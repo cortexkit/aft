@@ -83,7 +83,25 @@ fn support_status() -> serde_json::Value {
 
 impl Launch {
     fn start(&self) -> Result<i32, Box<dyn std::error::Error>> {
-        let profile = self.profile.clone().canonicalize_for_launch()?;
+        let launcher = windows_mxc::launcher_path()?.canonicalize()?;
+        let mut profile = self.profile.clone();
+        profile.data_policy.read_files.push(launcher.clone());
+        let profile = profile.canonicalize_for_launch()?;
+        let executable = aft_base::windows_path::normalize_windows_path(&launcher);
+        let scratch = aft_base::windows_path::normalize_windows_path(&profile.temp_dir);
+        let quote_path = |path: &std::path::Path| {
+            path.to_str()
+                .map(windows_mxc::quote_command_arg)
+                .ok_or_else(|| io::Error::other("non-Unicode MXC bootstrap path"))
+        };
+        // Windows assigns container TEMP/TMP during process creation. Run the
+        // bootstrap under the existing policy before it starts this command.
+        let command_line = format!(
+            "{} --task-child {} {}",
+            quote_path(&executable)?,
+            quote_path(&scratch)?,
+            windows_mxc::quote_command_arg(&self.command_line),
+        );
         let egress = mxc_policy::Egress::Allow;
         #[cfg(feature = "test-hooks")]
         let egress = if std::env::var_os("AFT_TEST_MXC_EGRESS_DENY").is_some() {
@@ -105,7 +123,7 @@ impl Launch {
             &profile.writable_roots,
         )?;
         request["process"] = json!({
-            "commandLine": self.command_line,
+            "commandLine": command_line,
             "cwd": self.cwd,
             "env": self.environment,
             "inheritDefaultEnv": false,
@@ -125,7 +143,7 @@ impl Launch {
             "exit": self.exit,
             "failure": self.failure,
         }))?;
-        let mut child = Command::new(windows_mxc::launcher_path()?)
+        let mut child = Command::new(launcher)
             .arg("--launch")
             .stdin(Stdio::piped())
             .spawn()?;

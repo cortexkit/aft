@@ -260,6 +260,22 @@ fn windows_mxc_denies_a_file_and_enforces_readonly_nested_in_a_writable_checkout
 }
 
 #[test]
+fn windows_mxc_bootstrap_child_cannot_write_outside_grants() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let protected = fixture.project.parent().unwrap().join("outside.txt");
+    std::fs::write(&protected, "unchanged").unwrap();
+    let command = format!(
+        r".\guest.exe write '{}'",
+        protected.to_str().unwrap().replace('\'', "''")
+    );
+    let mut aft = fixture.daemon(false, 0);
+    expect(&mut aft, &command, "WRITE_DENIED", 31);
+    assert_eq!(std::fs::read_to_string(protected).unwrap(), "unchanged");
+}
+
+#[test]
 fn windows_mxc_worker_checkout_keeps_project_controls_readonly() {
     use aft::bash_background::{BashShell, BgTaskRegistry, HardKill};
     use aft::config::{Config, SandboxMode, SandboxRoles};
@@ -451,6 +467,32 @@ fn windows_mxc_kill_ends_a_live_descendant() {
     assert!(
         !aft_base::process_identity::is_process_alive(leaf),
         "MXC descendant {leaf} survived the kill"
+    );
+}
+
+#[test]
+fn windows_mxc_timeout_ends_bootstrap_child_tree() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut aft = fixture.daemon(false, 0);
+    let command = r".\guest.exe tree";
+    let response = aft.send(
+        &json!({
+            "id": "mxc-bootstrap-timeout", "method": "bash", "session_id": SESSION,
+            "params": {"command": command, "shell": "powershell", "timeout": 10_000,
+                       "foreground_orchestrate": true, "permissions_granted": [command],
+                       "compressed": false},
+        })
+        .to_string(),
+    );
+    assert_eq!(response["timed_out"], true, "{response}");
+    let leaf = wait_file(&fixture.project.join("leaf.ready"))
+        .parse::<u32>()
+        .unwrap();
+    assert!(
+        !aft_base::process_identity::is_process_alive(leaf),
+        "MXC descendant {leaf} survived the timeout"
     );
 }
 

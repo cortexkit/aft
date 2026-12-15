@@ -54,6 +54,18 @@ fn main() -> io::Result<()> {
             }
             assert_eq!(args[1], r#"space and "quotes""#);
             assert_eq!(temp.file_name().and_then(|name| name.to_str()), Some("mxc-temp"));
+            let control = temp.parent().and_then(Path::parent).unwrap().join("control");
+            assert_eq!(
+                std::fs::read_dir(&control).err().map(|error| error.kind()),
+                Some(io::ErrorKind::PermissionDenied),
+                "the provider may not list the task control directory",
+            );
+            assert_eq!(
+                std::fs::write(control.join("provider-write-test"), "blocked")
+                    .err().map(|error| error.kind()),
+                Some(io::ErrorKind::PermissionDenied),
+                "the provider may not write task control files",
+            );
             std::fs::write(temp.join("provider-marker"), "MXC_PROVIDER_READY")?;
             println!(r#"{{"AFT_MXC_PROVIDER":"ready"}}"#);
             0

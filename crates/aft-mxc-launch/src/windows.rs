@@ -7,6 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 mod memory;
+mod task_child;
 
 const PROTOCOL: u32 = 1;
 
@@ -30,6 +31,7 @@ pub(super) fn main() -> i32 {
         .and_then(|arg| arg.to_str())
     {
         Some("--support") => support(),
+        Some("--task-child") => task_child::main(),
         Some("--launch") => {
             let Ok(launch) = serde_json::from_reader::<_, Launch>(io::stdin().lock()) else {
                 return 78;

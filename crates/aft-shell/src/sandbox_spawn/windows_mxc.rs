@@ -15,6 +15,8 @@ pub(super) fn host_shell_candidate() -> Option<&'static crate::windows_shell::Wi
     shells::probe_shell().ok()
 }
 mod spawn;
+#[doc(hidden)]
+pub use spawn::quote as quote_command_arg;
 pub(crate) use spawn::{cancel, spawn};
 
 const PROTOCOL: u32 = 1;

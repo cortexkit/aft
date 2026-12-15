@@ -285,7 +285,7 @@ fn start_process(
     })
 }
 
-pub(super) fn quote(arg: &str) -> String {
+pub fn quote(arg: &str) -> String {
     // The Windows C runtime treats backslashes specially only before quotes.
     let mut quoted = String::from("\"");
     let mut slashes = 0;
