@@ -181,7 +181,7 @@ mod tests {
         let (_, targets, unknown) = capture_list_argument_targets(
             || {
                 super::super::scan_with_project_root(
-                    "cp -P source out/copied; xcodebuild @out/copied",
+                    "cp -R -P source out/copied; xcodebuild @out/copied",
                     &root,
                     &root,
                 )
