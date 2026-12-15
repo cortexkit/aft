@@ -31,6 +31,9 @@ pub(crate) const CMD_WRAPPER_COMMAND_ENV: &str = "AFT_CMD_WRAPPER_COMMAND";
 #[path = "windows_shell/testable_types.rs"]
 pub(crate) mod testable_types;
 pub(crate) use testable_types::{CandidateFailure, PipedAttemptError, WindowsShell};
+#[cfg(any(windows, test, feature = "test-support"))]
+pub(crate) mod mxc;
+
 impl WindowsShell {
     /// Binary path to spawn. PowerShell/cmd variants resolve via PATH lookup;
     /// `Posix` carries an already-absolute path resolved at candidate-build
@@ -328,7 +331,7 @@ pub(crate) fn powershell_payload(command: &str, fallback_marker: Option<&Path>) 
     )
 }
 
-/// The shell plan shared by the Windows permission scan and both launchers.
+/// The shell plan shared by the Windows permission scan and the unsandboxed launchers.
 /// Keep only the preferred shell: permission checked in one grammar cannot
 /// authorize launch in another if the preferred executable is missing.
 pub(crate) fn bash_tool_candidates(shell: crate::bash_background::BashShell) -> Vec<WindowsShell> {

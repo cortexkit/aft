@@ -143,7 +143,7 @@ pub fn scan_with_cwd_for_session_and_launch_env(
     let Some(project_root) = ctx.config().project_root.clone() else {
         return Vec::new();
     };
-    let syntax = launch_shell_syntax();
+    let syntax = launch_shell_syntax(false);
     if !safe_locale && matches!(syntax, Some(LaunchSyntax::Posix(_))) {
         return vec![parse_failed_ask(true)];
     }
@@ -171,7 +171,11 @@ pub(super) enum LaunchSyntax {
 }
 
 /// The grammar of the shell that runs a bash tool command, if supported.
-fn launch_shell_syntax() -> Option<LaunchSyntax> {
+fn launch_shell_syntax(_use_mxc_shell: bool) -> Option<LaunchSyntax> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(shell) = crate::windows_shell::mxc::test_host::preferred_shell() {
+        return windows_launch_syntax(&[shell]);
+    }
     #[cfg(windows)]
     {
         windows_launch_syntax(&crate::windows_shell::bash_tool_candidates(
@@ -182,6 +186,12 @@ fn launch_shell_syntax() -> Option<LaunchSyntax> {
     {
         Some(LaunchSyntax::Posix(default_shell_syntax()))
     }
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn mock_windows_old_git_with_pwsh() -> impl Drop {
+    crate::windows_shell::mxc::test_host::with_old_git_and_pwsh()
 }
 
 /// The grammar of the preferred Windows shell. The command can only launch
@@ -4132,6 +4142,16 @@ mod tests {
 
     impl super::PermissionScanHost for ScannerFixture {}
     use super::*;
+
+    #[test]
+    fn mxc_permission_scan_matches_launch_with_old_git_and_pwsh() {
+        use crate::{bash_background::BashShell, windows_shell::mxc};
+
+        let _host = mxc::test_host::with_old_git_and_pwsh();
+        let launch = mxc::shell_for_launch(BashShell::Bash).unwrap();
+        assert_eq!(launch.binary(), "pwsh.exe");
+        assert_eq!(launch_shell_syntax(true), windows_launch_syntax(&[launch]));
+    }
 
     fn directory_paths(command: &str, cwd: &Path) -> Vec<PathBuf> {
         top_level_directory_targets(command, cwd, &|_| false)

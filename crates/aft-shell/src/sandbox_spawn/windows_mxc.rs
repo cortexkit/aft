@@ -9,10 +9,10 @@ use super::{AuthenticatedPrincipal, RequestedSandboxTier, SandboxHost, SandboxMo
 
 mod profile;
 pub(crate) mod provider;
-mod shells;
+use crate::windows_shell::mxc as shells;
 
 pub(super) fn host_shell_candidate() -> Option<&'static crate::windows_shell::WindowsShell> {
-    shells::shell().ok()
+    shells::probe_shell().ok()
 }
 mod spawn;
 pub(crate) use spawn::{cancel, spawn};
@@ -195,9 +195,10 @@ fn probe() -> Support {
     ) {
         (false, _) => Support::InvalidLauncher,
         (true, false) => Support::ProcessContainerUnavailable,
-        (true, true) => match shells::shell() {
+        (true, true) => match shells::probe_shell() {
             Ok(_) => Support::Available,
-            Err(reason) => *reason,
+            Err(shells::Unavailable::LegacyPowerShellOnly) => Support::LegacyPowerShellOnly,
+            Err(shells::Unavailable::ShellMissing) => Support::ShellMissing,
         },
     }
 }

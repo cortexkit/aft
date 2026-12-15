@@ -59,13 +59,8 @@ fn launch(
     handles: &TaskIoHandles,
     memory_mib: Option<u64>,
 ) -> Result<std::process::Child, Box<dyn std::error::Error>> {
-    let shell = if requested_shell.is_powershell() {
-        WindowsShell::Pwsh
-    } else {
-        super::shells::shell()
-            .cloned()
-            .map_err(|_| io::Error::other("no compatible shell"))?
-    };
+    let shell = super::shells::shell_for_launch(requested_shell)
+        .map_err(|_| io::Error::other("no compatible shell"))?;
     let executable =
         crate::windows_path::normalize_windows_path(&which::which(shell.binary().as_ref())?);
     let mut profile = profile.clone();

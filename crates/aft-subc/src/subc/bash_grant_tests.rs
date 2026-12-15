@@ -347,6 +347,40 @@ async fn untrusted_route_asks_the_consumer_even_with_a_forged_grant() {
 }
 
 #[tokio::test]
+async fn mxc_preconsent_uses_powershell_with_old_git_and_pwsh() {
+    let _host = crate::bash_permissions::scan::mock_windows_old_git_with_pwsh();
+    let case = grant_case(
+        "bash-elicitation-mxc-pwsh",
+        tool_provider::RouteRole::Legacy,
+        BindTrust::Untrusted,
+    );
+    let answer = call_bash(
+        &case.executor,
+        &case.routes,
+        8,
+        json!({"command": "gc notes.txt", "description": "Read notes"}),
+    )
+    .await;
+    let Answer::Frame(FrameType::Request, ask) = answer else {
+        panic!("expected a shell elicitation, got {answer:?}");
+    };
+    let asks = &ask["params"]["_meta"]["aft"]["asks"];
+    assert!(
+        asks.as_array()
+            .unwrap()
+            .iter()
+            .any(|ask| ask["always"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|pattern| pattern
+                    .as_str()
+                    .is_some_and(|p| p.eq_ignore_ascii_case("get-content *")))),
+        "PowerShell resolves gc to Get-Content: {asks}"
+    );
+}
+
+#[tokio::test]
 async fn plugin_route_retries_with_the_grants_its_prompt_approved() {
     // AFT's OpenCode and Pi plugins bind legacy first-party routes and add
     // grants only after the user approved their prompt; that retry must run.
