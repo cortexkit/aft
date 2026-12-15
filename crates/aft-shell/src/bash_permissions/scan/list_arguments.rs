@@ -177,22 +177,23 @@ mod tests {
         let target = root.join("fixture.txt");
         std::fs::write(&target, "test fixture").unwrap();
         std::os::unix::fs::symlink("fixture.txt", root.join("source")).unwrap();
-        let (_, targets, unknown) = capture_list_argument_targets(
-            || {
-                super::super::scan_with_project_root(
-                    "cp -P source copied; xcodebuild @copied",
-                    &root,
-                    &root,
-                )
-            },
-            &root,
-            |_| false,
+        let reads_target = |command| {
+            let (_, targets, unknown) = capture_list_argument_targets(
+                || super::super::scan_with_project_root(command, &root, &root),
+                &root,
+                |_| false,
+            );
+            assert!(!unknown, "{targets:?}");
+            targets
+                .iter()
+                .filter(|grant| grant.operation == AccessOperation::Read && grant.path == target)
+                .count()
+        };
+        // The copy itself can report the target; the later response-file
+        // argument must add another read of the same physical file.
+        assert!(
+            reads_target("cp -P source copied; xcodebuild @copied")
+                > reads_target("cp -P source copied; xcodebuild"),
         );
-        assert!(!unknown, "{targets:?}");
-        // The copy's write check also inspects the link, but only the later
-        // unmodeled operand reports that it reads the referent.
-        assert!(targets
-            .iter()
-            .any(|grant| grant.operation == AccessOperation::Read && grant.path == target));
     }
 }
