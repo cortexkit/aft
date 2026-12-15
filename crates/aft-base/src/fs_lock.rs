@@ -2315,6 +2315,8 @@ pub struct MacosKinfo {
     pub comm: String,
     pub ruid: u32,
     pub pgid: i32,
+    #[cfg(target_os = "macos")]
+    pub(crate) ppid: u32,
     #[cfg(any(test, feature = "test-support"))]
     pub state: u8,
     #[cfg(not(any(test, feature = "test-support")))]
@@ -2363,6 +2365,8 @@ fn decode_macos_kinfo(bytes: &[u8]) -> Option<MacosKinfo> {
     const P_COMM_LEN: usize = 17;
     const P_RUID_OFFSET: usize = 392;
     const E_PGID_OFFSET: usize = 564;
+    #[cfg(target_os = "macos")]
+    const E_PPID_OFFSET: usize = 560;
     if bytes.len() != MACOS_KINFO_SIZE {
         return None;
     }
@@ -2389,6 +2393,8 @@ fn decode_macos_kinfo(bytes: &[u8]) -> Option<MacosKinfo> {
         comm: String::from_utf8_lossy(&comm[..end]).into_owned(),
         ruid: read_u32(P_RUID_OFFSET),
         pgid: read_u32(E_PGID_OFFSET) as i32,
+        #[cfg(target_os = "macos")]
+        ppid: read_u32(E_PPID_OFFSET),
         state: bytes[P_STAT_OFFSET],
         flags: read_u32(P_FLAG_OFFSET),
         started_at_us,
