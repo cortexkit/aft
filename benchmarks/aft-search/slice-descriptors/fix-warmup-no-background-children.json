@@ -3,10 +3,7 @@
   "targeted_mechanism": "none",
   "kind": "readiness",
   "fixtures": [
-    "crates/aft/tests/integration/cli_ort_exit_test.rs",
-    "crates/aft/tests/integration/effective_path_cache_test.rs",
-    "scripts/lib/test_native_release_workflow.py"
+    "harness-goldens"
   ],
-  "slices": ["warmup-child-lifecycle"],
-  "note": "One-shot startup skips language-server installation during index warmup and detached PATH refresh on cache hits. The release smoke diagnoses failed workspace cleanup. Search ranking is unchanged."
+  "note": "One-shot startup skips language-server installation during index warmup and the detached PATH refresh on cache hits; the release smoke diagnoses failed workspace cleanup. Covered by the warmup and PATH-cache integration tests and the release workflow tests. Search ranking is unchanged."
 }
