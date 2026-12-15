@@ -191,20 +191,7 @@ pub(super) fn collect(
             }
         }
         "zip" | "scp" => {
-            if head == "zip" && zip_names::names_unknown(&decoded) {
-                return Err(Unknown::Tree);
-            }
-            // `zip -R` walks the working folder for files matching its
-            // patterns.
-            let patterns = head == "zip"
-                && decoded.iter().flatten().any(|word| {
-                    word == "--recurse-patterns"
-                        || (!word.starts_with("--")
-                            && word
-                                .strip_prefix('-')
-                                .is_some_and(|letters| letters.contains('R')))
-                });
-            if patterns {
+            if head == "zip" && zip_names::walks_cwd(&decoded).map_err(|()| Unknown::Tree)? {
                 report(literal_path_target(".", cwd), Read, true, budget)?;
             }
             // `scp -r` follows every link it meets, and `zip -r` does too

@@ -208,6 +208,8 @@ pub struct TaggedRendering {
     pub rendered_lines: BTreeSet<usize>,
     pub elided_range: Option<LineRange>,
     pub display_truncated_lines: BTreeSet<usize>,
+    /// The raw-text budget, rather than the display budget, ended the selection.
+    pub raw_text_truncated: bool,
 }
 
 impl TaggedRendering {
@@ -987,6 +989,10 @@ pub struct RenderOptions {
     /// Headroom for finalization notices. When nonzero, the `[path#TAG]` header
     /// and elision footer also fit inside the advertised limit, not after the body.
     pub reserved_bytes: usize,
+    /// When set, published rows also fit this JSON-escaped raw-text budget.
+    /// Rendering stops at the first omitted row so plain text can use the same
+    /// contiguous selection without making a second, narrower choice.
+    pub max_raw_text_json_bytes: Option<usize>,
 }
 
 impl Default for RenderOptions {
@@ -995,6 +1001,7 @@ impl Default for RenderOptions {
             max_output_bytes: MAX_RENDER_BYTES,
             max_line_length: MAX_RENDER_LINE_LENGTH,
             reserved_bytes: 0,
+            max_raw_text_json_bytes: None,
         }
     }
 }
@@ -1012,17 +1019,48 @@ pub fn render_tagged_snapshot_with_options(
     let mut display_truncated_lines = BTreeSet::new();
     let mut first_elided = None;
     let mut last_elided = None;
+    let last_selected_line = snapshot.records.keys().next_back().copied();
+    let mut raw_text_json_bytes = 0usize;
+    let mut raw_text_truncated = false;
 
     for (&line_number, record) in &snapshot.records {
+        let after_raw_text = if let Some(limit) = options.max_raw_text_json_bytes {
+            let ending: &[u8] = match record.terminator() {
+                TerminatorKind::Lf => b"\n",
+                TerminatorKind::CrLf => b"\r\n",
+                TerminatorKind::None => b"",
+            };
+            let row_bytes = record
+                .content()
+                .iter()
+                .chain(ending)
+                .fold(0usize, |bytes, &byte| {
+                    bytes.saturating_add(json_string_byte_len(byte))
+                });
+            if raw_text_json_bytes.saturating_add(row_bytes) > limit {
+                first_elided.get_or_insert(line_number);
+                last_elided = last_selected_line;
+                raw_text_truncated = true;
+                break;
+            }
+            raw_text_json_bytes + row_bytes
+        } else {
+            raw_text_json_bytes
+        };
         let content = String::from_utf8_lossy(&record.content);
         let (display, was_truncated) = truncate_display_line(&content, options.max_line_length);
         let line = format!("{line_number}:{display}\n");
         if body_bytes.saturating_add(line.len()) > body_limit {
             first_elided.get_or_insert(line_number);
+            if options.max_raw_text_json_bytes.is_some() {
+                last_elided = last_selected_line;
+                break;
+            }
             last_elided = Some(line_number);
             continue;
         }
         body_bytes = body_bytes.saturating_add(line.len());
+        raw_text_json_bytes = after_raw_text;
         text.push_str(&line);
         rendered_lines.insert(line_number);
         if was_truncated {
@@ -1045,6 +1083,7 @@ pub fn render_tagged_snapshot_with_options(
         rendered_lines,
         elided_range,
         display_truncated_lines,
+        raw_text_truncated,
     }
 }
 
@@ -1093,6 +1132,14 @@ fn render_tagless_snapshot_with_options(
         requested_path,
         rendered_lines,
         elided_range,
+    }
+}
+
+fn json_string_byte_len(byte: u8) -> usize {
+    match byte {
+        b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+        0..=0x1f => 6,
+        _ => 1,
     }
 }
 
@@ -1933,6 +1980,7 @@ mod tests {
                 max_output_bytes: 80,
                 max_line_length: MAX_RENDER_LINE_LENGTH,
                 reserved_bytes: 0,
+                max_raw_text_json_bytes: None,
             },
         )
         .unwrap();
