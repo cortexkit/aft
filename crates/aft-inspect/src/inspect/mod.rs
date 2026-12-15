@@ -49,7 +49,7 @@ pub(crate) use manager::scope_files as tier2_scope_files;
 pub use manager::InspectManager;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub use manager::{filter_payload_for_scope_for_test, InspectBuilderState, MetricsWaitForTest};
+pub use manager::{filter_payload_for_scope_for_test, InspectBuilderState, ScannerWaitForTest};
 pub use phase_log::{
     format_wait_text, inspect_phase_log_for_request, InspectPhaseEntry, InspectPhaseId,
     InspectPhaseLog, InspectPhaseLogSnapshot,
