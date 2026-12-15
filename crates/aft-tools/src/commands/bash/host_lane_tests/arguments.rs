@@ -101,13 +101,19 @@ fn saved_arguments_send_outside_project_asks_to_the_run_once_card() {
     let file = file.display();
     let [dd, head, sort] = [dd, head, sort].map(|p| p.display().to_string());
     for model_only in [true, false] {
-        expect_codes(&ctx, &[
-            format!("'{head}' '{file}'"),
-            format!("'{head}' -c 100 '{file}'"),
-            format!("'{dd}' 'if={file}' count=1"),
-            format!("'{sort}' '{file}'"),
-        ],
-        "sandbox_escape_required", model_only);
+        expect_codes(
+            &ctx,
+            &[
+                format!("'{head}' '{file}'"),
+                format!("'{head}' -c 100 '{file}'"),
+                format!("'{dd}' 'if={file}' count=1"),
+                format!("'{sort}' '{file}'"),
+                format!("'{sort}' -o '{file}' input.txt"),
+                format!("'{sort}' --output='{file}' input.txt"),
+            ],
+            "sandbox_escape_required",
+            model_only,
+        );
     }
 }
 
@@ -120,11 +126,13 @@ fn saved_argument_build_commands_keep_project_paths_and_card_system_paths() {
         "npm",
     ];
     let paths = fixture_programs(&base, &project, &ctx, &programs);
+    fs::create_dir(project.join("App.xcodeproj")).unwrap();
+    fs::create_dir(project.join("src")).unwrap();
     let command = |program: &str, args: &str| {
         let i = programs.iter().position(|name| *name == program).unwrap();
         format!("'{}' {args}", paths[i].display())
     };
-    let ask = |cmd, model_only| {
+    let ask = |cmd: &str, model_only| {
         crate::bash_permissions::with_no_shell_permission_responder(model_only, || {
             launch_and_settle(&ctx, &request(cmd))
         })
@@ -173,6 +181,32 @@ fn saved_argument_build_commands_keep_project_paths_and_card_system_paths() {
         }
     }
     assert!(unexpected.is_empty(), "expected Run once: {unexpected:?}");
+
+    expect_codes(
+        &ctx,
+        &[
+            command("make", "CC=clang -j8"),
+            command("make", "CC=/usr/bin/clang -j8"),
+            command("npm", "run build --prefix ."),
+        ],
+        ERROR_PERMISSION_REQUIRED,
+        true,
+    );
+}
+
+#[test]
+fn saved_visible_indirect_arguments_reach_run_once() {
+    let (_dir, base, project, ctx, _reader) = drained_project();
+    let paths = fixture_programs(&base, &project, &ctx, &["sort", "gcc", "grep"]);
+    fs::write(project.join("names"), "").unwrap();
+    let cases = [
+        format!("'{}' --files0-from=names", paths[0].display()),
+        format!("'{}' @names", paths[1].display()),
+        format!("'{}' -R pattern .", paths[2].display()),
+    ];
+    for model_only in [true, false] {
+        expect_codes(&ctx, &cases, "sandbox_escape_required", model_only);
+    }
 }
 
 #[test]
