@@ -14,18 +14,12 @@ pub(super) fn collect_inspect_lsp(
     req: &RawRequest,
     ctx: &AppContext,
     snapshot: &InspectSnapshot,
+    scope: &ParsedScope,
     applicability: &ApplicableServerSnapshot,
     reuse_slots: bool,
     phase_log: &InspectPhaseLog,
     deadline: InspectRequestDeadline,
 ) -> Result<(PreparedInspectLsp, Option<JobOutcome>), InspectTerminal> {
-    let scope = parse_scope(req, ctx, &snapshot.project_root).map_err(|response| {
-        InspectTerminal::PhaseFailed {
-            failed_phase: None,
-            failure_reason: "inspect_not_fresh",
-            failure_detail: response.data["message"].as_str().map(str::to_owned),
-        }
-    })?;
     let scope_roots = scope.roots.as_slice();
     let diagnostics_requested = scope_roots.is_empty() || diagnostics_selected(req);
     let include_tests = include_inspect_tests(req);
@@ -166,7 +160,9 @@ pub(super) fn prepare_inspect_lsp_batch(
         for (_, phase) in starts {
             phase.fail("inspect request cancelled");
         }
-        return Err(InspectTerminal::Interrupted);
+        return Err(InspectTerminal::Interrupted(
+            "cancelled during language-server startup",
+        ));
     }
     for ((server, phase), outcome) in starts.into_iter().zip(outcomes) {
         let deadline_exceeded = outcome.deadline_exceeded.is_some();
@@ -230,7 +226,9 @@ pub(super) fn prepare_inspect_lsp_batch(
         for phase in quiescence {
             phase.fail("inspect request cancelled");
         }
-        return Err(InspectTerminal::Interrupted);
+        return Err(InspectTerminal::Interrupted(
+            "cancelled while waiting for language-server quiescence",
+        ));
     }
     let (_, blocked, indexing_gaps) = match wait {
         Ok(wait) => wait,
