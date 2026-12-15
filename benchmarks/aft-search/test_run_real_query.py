@@ -26,6 +26,7 @@ import run_real_query
 from run_real_query import ROOT, NdjsonClient, assemble_score, attach_pinned_git_metadata, load_capability, load_inputs, parser as real_query_parser, score_manifest_rows, probe_pattern_capability
 from run_real_query import building_views_lexical_ready, full_views_coverage, make_readiness_request
 from search_quality_lib import (
+    BINARY_FIXTURE_CHECKS,
     D_0,
     EVIDENCE_SHA,
     INVARIANCE_DEPTH,
@@ -36,6 +37,7 @@ from search_quality_lib import (
     canonical_json,
     choose_stop,
     invariance_requests,
+    resolve_descriptor,
     validate_profile_score,
     validate_scored_population,
 )
@@ -307,6 +309,16 @@ class SplitQueryRunnerTests(unittest.TestCase):
             binary = root / "aft"
             binary.write_bytes(b"fake-aft-binary")
             return assemble_score(document, rows, "single_page", capability, "fixture-model", exact_report(), concept_report(), manifest_path, binary, root / "missing-reference.json")
+
+    def test_score_assembly_and_descriptor_validation_use_the_same_fixture_registry(self) -> None:
+        fixture = "extra-binary-fixture"
+        descriptor = {"slice_class": "non_ranking", "targeted_mechanism": "none",
+                      "kind": "harness", "fixtures": [fixture]}
+        capability = {"offset_declared": False, "pattern_declared": True}
+        with mock.patch.dict(BINARY_FIXTURE_CHECKS, {fixture: lambda _profile, _capability: False}):
+            score = self.assembled(capability)
+            self.assertIs(score["fixture_results"][fixture], False)
+            self.assertEqual(resolve_descriptor(descriptor, []), (descriptor, False))
 
     def test_score_names_split_rows_an_engine_ignoring_pattern_cannot_be_judged_on(self) -> None:
         base = {"schema_path": "fixture.json", "schema_sha256": "0" * 64, "offset_declared": False}
