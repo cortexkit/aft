@@ -148,9 +148,16 @@ static DEFERRED_INSPECT_ROOTS: LazyLock<(Mutex<BTreeSet<PathBuf>>, Condvar)> =
 #[cfg(any(test, feature = "test-support"))]
 struct DeferredInspectBodyGate {
     request_id: Option<String>,
-    started: mpsc::SyncSender<()>,
+    arrival: DeferredInspectGateArrival,
     release: mpsc::Receiver<()>,
     short_circuit_to_stat: bool,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+enum DeferredInspectGateArrival {
+    Started(mpsc::SyncSender<()>),
+    #[cfg(test)]
+    Checkpoint(tokio::sync::oneshot::Sender<()>),
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -184,16 +191,30 @@ fn install_deferred_inspect_body_gate(
     short_circuit_to_stat: bool,
 ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
     let (started_tx, started_rx) = mpsc::sync_channel(1);
+    let release_tx = arm_deferred_inspect_gate(
+        request_id,
+        short_circuit_to_stat,
+        DeferredInspectGateArrival::Started(started_tx),
+    );
+    (started_rx, release_tx)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn arm_deferred_inspect_gate(
+    request_id: Option<String>,
+    short_circuit_to_stat: bool,
+    arrival: DeferredInspectGateArrival,
+) -> mpsc::SyncSender<()> {
     let (release_tx, release_rx) = mpsc::sync_channel(1);
     *DEFERRED_INSPECT_BODY_GATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(DeferredInspectBodyGate {
         request_id,
-        started: started_tx,
+        arrival,
         release: release_rx,
         short_circuit_to_stat,
     });
-    (started_rx, release_tx)
+    release_tx
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -239,7 +260,18 @@ fn wait_at_deferred_inspect_body_gate_for_test(
     let Some(gate) = gate else {
         return false;
     };
-    let _ = gate.started.send(());
+    match gate.arrival {
+        DeferredInspectGateArrival::Started(started) => {
+            let _ = started.send(());
+        }
+        #[cfg(test)]
+        DeferredInspectGateArrival::Checkpoint(reached) => {
+            let _ = reached.send(());
+            // Hold the worker while the test advances the reply clock and checks the timeout response.
+            let _ = gate.release.recv();
+            return gate.short_circuit_to_stat;
+        }
+    }
     let hang_deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if inspect_cancellation_requested()
@@ -659,6 +691,14 @@ fn handle_inspect_payload(
         (timeout_payload, scoped_inventory, &scope_candidates)
     {
         timeout.publish_inventory(req, ctx, &snapshot, inventory, &candidates.files);
+        #[cfg(test)]
+        if let Some(deadline) = request_deadline {
+            wait_at_deferred_inspect_body_gate_for_test(
+                deadline,
+                &format!("{}:inventory", req.id),
+                true,
+            );
+        }
     }
     let diagnostics_requested = !scope_was_provided || sections.requests_scoped_diagnostics();
 
@@ -5789,7 +5829,7 @@ mod fresh_payload_tests {
             .extract_symbols(&source)
             .expect("cache the fixture's TypeScript symbols");
         let manager = ctx.inspect_manager();
-        let metrics_wait = manager.non_expiring_metrics_wait_for_test();
+        let metrics_wait = manager.non_expiring_scanner_wait_for_test(InspectCategory::Metrics);
         for params in [serde_json::json!({}), serde_json::json!({"scope":source})] {
             let req = RawRequest {
                 id: "off".to_string(),
@@ -7258,7 +7298,6 @@ mod deferred_terminal_tests {
     };
     mod mixed_scope_deadline_tests {
         use super::*;
-        use crate::lsp::registry::ServerKind;
 
         const FILES: [&str; 3] = ["document/first.rs", "document/second.rs", "reader/tests.rs"];
 
@@ -7279,6 +7318,9 @@ mod deferred_terminal_tests {
                 config,
             ));
             ctx.set_harness(crate::harness::Harness::Opencode);
+            // Keep diagnostics eligible, but don't start real servers to test
+            // the reply sent before any diagnostic results are available.
+            ctx.lsp().close_start_admission();
             // A direct inspect can reach the same checkpoint without sharing
             // the deferred request's timeout payload. Give each fixture its own gate ID.
             let fixture_id = root.path().file_name().unwrap().to_string_lossy();
@@ -7305,15 +7347,19 @@ mod deferred_terminal_tests {
             (checkout, file)
         }
 
-        fn cutoff(ctx: Arc<AppContext>, req: &RawRequest, wait_at_diagnostics: bool) -> Value {
+        fn cutoff(ctx: Arc<AppContext>, req: &RawRequest, after_inventory: bool) -> Value {
             let _serial = deferred_inspect_test_lock();
-            let gate_id = if wait_at_diagnostics {
-                format!("{}:diagnostics", req.id)
+            let gate_id = if after_inventory {
+                format!("{}:inventory", req.id)
             } else {
                 req.id.clone()
             };
-            let (entered, _release) =
-                install_deferred_inspect_body_gate_for_request_for_test(&gate_id);
+            let (reached, entered) = tokio::sync::oneshot::channel();
+            let release = arm_deferred_inspect_gate(
+                Some(gate_id.clone()),
+                false,
+                DeferredInspectGateArrival::Checkpoint(reached),
+            );
             // The real worker stays within budget while the injected reply clock
             // crosses the cutoff at a known point in the request.
             let start = Instant::now() + Duration::from_secs(60);
@@ -7331,24 +7377,30 @@ mod deferred_terminal_tests {
             ) else {
                 panic!("inspect must defer");
             };
-            // Positive waits: a loaded Windows runner can take several
-            // seconds to schedule the worker, so allow it generously.
-            entered
-                .recv_timeout(Duration::from_secs(30))
-                .expect("worker reached gate");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                tokio::select! {
+                    result = entered => result.expect("checkpoint sender dropped without signaling"),
+                    () = wake.notified() => panic!(
+                        "worker finished before checkpoint {gate_id} for scope {}: {:?}",
+                        req.params["scope"], (pending.poll)(&ctx),
+                    ),
+                }
+            });
             assert!((pending.poll)(&ctx).is_none());
             *clock.lock().unwrap() = start + Duration::from_millis(250);
             let response = (pending.poll)(&ctx).expect("reply cutoff must return a payload");
             assert!(response.success, "{response:?}");
             assert!((pending.poll)(&ctx).is_none(), "only one terminal reply");
-            let join_deadline = Instant::now() + Duration::from_secs(30);
-            while wake.generation() == 0 {
-                assert!(
-                    Instant::now() < join_deadline,
-                    "inspect ignored cancellation"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            assert!(pending
+                .cancellation
+                .as_ref()
+                .unwrap()
+                .cancel_requested_before_commit());
+            drop(release);
+            runtime.block_on(wake.notified());
             response.data
         }
 
@@ -7451,12 +7503,6 @@ mod deferred_terminal_tests {
             let typescript = checkout.path().join("src/side.ts");
             std::fs::write(&typescript, "export const side = 1;\n").unwrap();
             std::fs::write(checkout.path().join("tsconfig.json"), "{}").unwrap();
-            // Keep TypeScript eligible for diagnostics without letting an
-            // installed server's handshake delay the post-inventory gate.
-            ctx.lsp().override_binary(
-                ServerKind::TypeScript(None),
-                checkout.path().join("missing-typescript-language-server"),
-            );
             req.params["scope"] = serde_json::json!(typescript);
             for after_inventory in [false, true] {
                 let data = cutoff(Arc::clone(&ctx), &req, after_inventory);

@@ -1,3 +1,5 @@
+use aft_engine::test_bridge::search_misc::inspect::InspectManagerTest as _;
+
 use super::fresh_payload_tests::{fresh_payloads_for_all_categories, header_response};
 use super::*;
 
@@ -105,7 +107,12 @@ fn large_scoped_todo_section_keeps_the_wire_reply_bounded() {
     }
     let ctx = scoped_fixture_context(project.path());
     aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&ctx);
+    // The wire limit applies to a completed scan, however long the worker takes.
+    let wait = ctx
+        .inspect_manager()
+        .non_expiring_scanner_wait_for_test(InspectCategory::Todos);
     let response = handle_inspect(&scoped_fixture_request(&src, "todos"), &ctx);
+    assert!(wait.worker_was_held(), "TODO scan did not reach the gate");
     assert!(response.success, "{response:?}");
     assert_eq!(response.data["scope_files"], 64);
     assert_eq!(

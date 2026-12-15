@@ -5,7 +5,7 @@ use super::scanners::{cycles, dead_code, source_text, unused_exports};
 use crate::inspect;
 
 use super::cache::{InspectCache, InspectCacheError, Tier2ContributionUpdates};
-use super::manager::{InspectBuilderState, InspectManager, MetricsWaitForTest};
+use super::manager::{InspectBuilderState, InspectManager, ScannerWaitForTest};
 use super::{FileContribution, InspectCategory, InspectJob, InspectResult};
 
 pub const TIER2_CONTRIBUTION_CACHE_VERSION: u32 = super::cache::TIER2_CONTRIBUTION_CACHE_VERSION;
@@ -58,7 +58,7 @@ pub trait InspectManagerTest {
         &self,
         limiter: std::sync::Arc<crate::cold_build_limiter::ColdBuildLimiter>,
     );
-    fn non_expiring_metrics_wait_for_test(&self) -> MetricsWaitForTest;
+    fn non_expiring_scanner_wait_for_test(&self, category: InspectCategory) -> ScannerWaitForTest;
     fn set_dead_code_waiting_for_callgraph_for_test(&self, waiting: bool);
     fn hold_in_flight_lock_for_test(&self, while_held: impl FnOnce());
     fn set_tier2_in_flight_for_test(&self, category: InspectCategory, in_flight: bool);
@@ -78,8 +78,8 @@ impl InspectManagerTest for InspectManager {
     ) {
         self.set_cold_build_limiter(limiter);
     }
-    fn non_expiring_metrics_wait_for_test(&self) -> MetricsWaitForTest {
-        self.non_expiring_metrics_wait_for_test()
+    fn non_expiring_scanner_wait_for_test(&self, category: InspectCategory) -> ScannerWaitForTest {
+        self.non_expiring_scanner_wait_for_test(category)
     }
 
     fn set_dead_code_waiting_for_callgraph_for_test(&self, waiting: bool) {
