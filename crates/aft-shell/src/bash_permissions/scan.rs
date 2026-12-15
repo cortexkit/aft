@@ -1000,17 +1000,22 @@ fn scan_at_depth(
                 if capturing_omitted_targets() {
                     let extra = recovered.map_or(&[][..], Vec::as_slice);
                     let readers =
-                        super::working_directory::recursive_read_paths(node, source, extra, head);
+                        super::working_directory::recursive_reads(node, source, extra, head);
                     for cwd in tracked.bases() {
-                        recursive_operands::collect(head, &words, cwd, &settled);
-                        if let Some(paths) = &readers {
-                            let paths = if paths.is_empty() { &["."][..] } else { paths };
-                            for path in paths {
-                                recursive_operands::report(
-                                    path_arg_target(path, cwd),
-                                    AccessOperation::Read,
-                                );
+                        match recursive_operands::collect(
+                            head,
+                            &words,
+                            &readers,
+                            cwd,
+                            &settled,
+                            &mut copy_budget,
+                        ) {
+                            Ok(()) => {}
+                            Err(super::copied_links::Unknown::Folder) => unknown_cwd = true,
+                            Err(super::copied_links::Unknown::Budget) => {
+                                copy_budget_exhausted = true
                             }
+                            Err(super::copied_links::Unknown::Tree) => unreadable = true,
                         }
                     }
                 }
