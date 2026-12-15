@@ -1181,8 +1181,8 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
     ExclusionEntry {
         file: "hashline/snapshot/mod.rs",
         enclosing_item: "read_body_limit, render_tagged_snapshot_with_options, render_tagless_snapshot_with_options",
-        location_or_primitive: "hashline read byte budget with reserved finalization headroom",
-        reason: "a source-text byte ceiling, not a result list; elision is decided before publishing exactly the rendered seen-line set, and the existing footer names unaddressable lines; finalization preserves published rows and spends reserved headroom on notices",
+        location_or_primitive: "hashline display and raw-text JSON byte budgets with reserved finalization headroom",
+        reason: "source-text byte ceilings, not a result list; one contiguous selection is decided before publishing exactly the rendered seen-line set, and existing footers plus read continuation fields disclose elision; finalization preserves published rows and spends reserved headroom on notices",
     },
     ExclusionEntry {
         file: "commands/bash_watch.rs",
@@ -1596,12 +1596,6 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         enclosing_item: "take_line",
         location_or_primitive: "single-line byte budget cut",
         reason: "cuts the bytes of one selected line that alone exceeds the raw text budget and appends the read's existing size note; no files or result records are removed from a list",
-    },
-    ExclusionEntry {
-        file: "commands/read/raw_text.rs",
-        enclosing_item: "from_hashline_capture",
-        location_or_primitive: "structured text JSON byte budget",
-        reason: "bounds a single text field at whole rows and appends an existing read notice; the tagged display and the published snapshot are unchanged",
     },
     ExclusionEntry {
         file: "commands/lsp_diagnostics.rs",
