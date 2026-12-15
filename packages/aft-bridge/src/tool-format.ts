@@ -142,5 +142,6 @@ export function formatReadFooter(
 
   // CASE A: agent did not pick a range, response was clamped — hint is
   // useful, tell them how to read more.
-  return `\n(Showing lines ${startLine}-${endLine} of ${totalLines}. Use ${options.rangeHint} to read other sections.)`;
+  const displayEnd = data.lines_read === 0 ? Math.max(startLine, endLine) : endLine;
+  return `\n(Showing lines ${startLine}-${displayEnd} of ${totalLines}. Use ${options.rangeHint} to read other sections.)`;
 }
