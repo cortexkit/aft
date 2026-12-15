@@ -1,6 +1,6 @@
 {
-  "generation": "9ef1ea814b94f1d8e0488307dfbc4534b1637bbb7144a0cc4a2b586010fdb6fa",
-  "catalog_digest": "9ef1ea814b94f1d8e0488307dfbc4534b1637bbb7144a0cc4a2b586010fdb6fa",
+  "generation": "73a1d7f803bf68393a0bce89f4b9eb92fb71af7edd2df068915486eabba7fe04",
+  "catalog_digest": "73a1d7f803bf68393a0bce89f4b9eb92fb71af7edd2df068915486eabba7fe04",
   "tools": [
     {
       "remote": true,
@@ -20,7 +20,7 @@
         "shell.exec/v1",
         "call.yield/v1"
       ],
-      "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background as a task that never wakes you. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile, then wait on it with bash_watch before you report; never poll bash_status in a loop. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+      "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background as a task that never wakes you. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile, then wait on it with bash_watch before you report; never poll bash_status in a loop. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
       "reply": {
         "max_ms": 2040000
       },
@@ -43,7 +43,7 @@
             "type": "string"
           },
           "description": {
-            "description": "Human-readable description shown in UI (5-10 words)",
+            "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
             "type": "string"
           },
           "ptyCols": {
