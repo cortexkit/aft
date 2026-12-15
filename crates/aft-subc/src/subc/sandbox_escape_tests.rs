@@ -1037,6 +1037,81 @@ async fn head_bash_reply(
 }
 
 #[cfg(unix)]
+async fn unreadable_outside_escape(
+    outside_project: crate::config::OutsideProject,
+    protected: bool,
+) -> super::super::bash::BashDeferredCompletion {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let outside = f.dir.path().join("outside.txt");
+    std::fs::write(&outside, "fixture").unwrap();
+    f.ctx.update_config(|config| {
+        config.sandbox.profile.head = SandboxMode::Credentials;
+        config.file_access.outside_project = outside_project;
+        if protected {
+            config.sandbox.read_deny.push(outside.clone());
+        }
+    });
+    let reply = head_bash_reply(
+        &f,
+        &broca_head(&f),
+        "unreadable-outside-escape",
+        json!({
+            "command": format!("sed -n 'e :' f; cat '{}'", outside.display()),
+            "escape_sandbox": "Check permissions before a host launch.",
+        }),
+    )
+    .await;
+    assert!(f.fake.calls("consent.request").is_empty());
+    reply
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_unreadable_outside_ask_keeps_command_summary() {
+    let reply = unreadable_outside_escape(crate::config::OutsideProject::Ask, false).await;
+    let response = reply.response_for_test();
+    assert_eq!(
+        response.data["code"],
+        crate::protocol::ERROR_PERMISSION_REQUIRED
+    );
+    assert_eq!(
+        response.data["asks"],
+        json!([{"kind": "bash", "patterns": ["*"], "always": [], "unreadable": true}]),
+    );
+    let message = reply.text_for_test().unwrap();
+    assert!(
+        message.starts_with("Permission required to run sed -n 'e :' f; cat "),
+        "{message}"
+    );
+    assert!(
+        message
+            .ends_with(". This session cannot approve shell permissions. The command was not run."),
+        "{message}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_unreadable_outside_refuse_keeps_path_denial() {
+    let reply = unreadable_outside_escape(crate::config::OutsideProject::Refuse, false).await;
+    let response = reply.response_for_test();
+    assert_eq!(response.data["code"], "path_outside_root", "{response:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_unreadable_protected_path_is_refused_before_any_card() {
+    let reply = unreadable_outside_escape(crate::config::OutsideProject::Ask, true).await;
+    let response = reply.response_for_test();
+    assert_eq!(
+        response.data["code"],
+        crate::protocol::ERROR_PERMISSION_REQUIRED
+    );
+    assert_eq!(response.data["asks"][0]["unreadable"], true);
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_broca_checks_recursive_operands_before_the_card() {
     let _lock = CONSENT_TEST_LOCK.lock().await;

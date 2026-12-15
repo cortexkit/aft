@@ -573,18 +573,25 @@ fn scp_reader_does_not_treat_an_expanded_destination_as_known_remote() {
 fn rsync_expanded_destination_stays_unreadable_to_the_scanner() {
     let (_temp, project) = project();
     let scan = scanner(&project);
-    for line in [
-        r#"rsync --temp-dir /usr/temp f "$PWD/dest/""#,
-        r#"rsync --link-dest /usr/link f "$receiver""#,
+    for (line, literal) in [
+        (
+            r#"rsync --temp-dir /usr/temp f "$PWD/dest/""#,
+            Some("/usr/temp"),
+        ),
+        (r#"rsync --link-dest /usr/link f "$receiver""#, None),
     ] {
         let asks = scan(line);
-        assert!(
-            asks.len() == 1
-                && super::redirect_args_tests::unreadable(&asks)
-                && asks[0].always.is_empty()
-                && asks[0].targets.is_empty(),
+        assert_eq!(
+            serde_json::to_value(&asks).unwrap(),
+            serde_json::json!([{"kind": "bash", "patterns": ["*"], "always": [], "unreadable": true}]),
             "{line}: {asks:?}"
         );
+        let paths: Vec<_> = asks[0]
+            .targets
+            .iter()
+            .map(|target| target.path.as_path())
+            .collect();
+        assert_eq!(paths, literal.map(Path::new).as_slice(), "{line}: {asks:?}");
     }
 }
 

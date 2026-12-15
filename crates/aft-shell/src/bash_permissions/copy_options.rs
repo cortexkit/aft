@@ -385,6 +385,8 @@ pub(super) struct Reading {
     pub(super) auxiliary_outputs: Vec<(&'static str, Option<String>)>,
     /// The operands; `None` for a word with an expansion.
     pub(super) operands: Vec<Option<String>>,
+    /// Where rsync's final operand was written, even if it has an expansion.
+    pub(super) rsync_last_operand: Option<usize>,
 }
 
 impl Reading {
@@ -447,12 +449,15 @@ fn read(
     let target = spec.target.filter(|_| !bsd);
     let mut reading = Reading::default();
     let mut ended = false;
-    let mut words = words.iter();
-    while let Some(word) = words.next() {
+    let mut words = words.iter().enumerate();
+    while let Some((index, word)) = words.next() {
         let text = match word.as_deref() {
             Some(text) if !ended && text.starts_with('-') && text != "-" => text,
             _ => {
                 reading.operands.push(word.clone());
+                if rsync {
+                    reading.rsync_last_operand = Some(index);
+                }
                 ended |= !permute;
                 continue;
             }
@@ -475,7 +480,7 @@ fn read(
                 (No, None) => None,
                 (Optional, value) => value.map(|value| Some(value.to_owned())),
                 (Required, Some(value)) => Some(Some(value.to_owned())),
-                (Required, None) => Some(words.next()?.clone()),
+                (Required, None) => Some(words.next()?.1.clone()),
             };
             if full == "target-directory" && !bsd {
                 reading.folder = given;
@@ -501,7 +506,7 @@ fn read(
             if values.contains(flag) || target == Some(flag) {
                 let rest = &text[index + flag.len_utf8()..];
                 let value = if rest.is_empty() {
-                    words.next()?.clone()
+                    words.next()?.1.clone()
                 } else {
                     Some(rest.to_owned())
                 };

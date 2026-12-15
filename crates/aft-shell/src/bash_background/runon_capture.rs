@@ -1,6 +1,7 @@
 //! Coordinate local foreground shells with remote checkout capture.
 
 use super::{remote::RemoteTask, BgTask};
+use crate::bash_changed_files::Capture;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -60,14 +61,20 @@ struct Command {
     harness: Option<String>,
     session: String,
     workdir: PathBuf,
+    overlap: Overlap,
+}
+
+#[derive(Clone)]
+struct Overlap {
     short_line: String,
+    changes: Option<Arc<Capture>>,
 }
 
 struct CopyWindow {
     harness: Option<String>,
     session: String,
     checkout: PathBuf,
-    overlaps: Overlaps,
+    overlaps: BTreeMap<String, Overlap>,
 }
 
 impl CopyWindow {
@@ -107,14 +114,17 @@ impl LocalCommand {
             harness: task.db_harness.clone(),
             session: task.session_id.clone(),
             workdir: super::canonicalized_path(workdir),
-            short_line: short_command(command),
+            overlap: Overlap {
+                short_line: short_command(command),
+                changes: task.changed_files.clone(),
+            },
         };
         let mut activity = activity();
         for copy in activity.copying.values_mut() {
             // Latch the start even if the command ends before acceptance arrives.
             if copy.includes(&command) {
                 copy.overlaps
-                    .insert(task.task_id.clone(), command.short_line.clone());
+                    .insert(task.task_id.clone(), command.overlap.clone());
             }
         }
         activity.foreground.insert(task.task_id.clone(), command);
@@ -164,7 +174,7 @@ impl Submission {
             harness: self.task.db_harness.clone(),
             session: self.task.session_id.clone(),
             checkout: self.checkout.clone(),
-            overlaps: Overlaps::new(),
+            overlaps: BTreeMap::new(),
         };
         let mut waited_for = BTreeSet::new();
         let (id, cap_hit) = loop {
@@ -197,7 +207,7 @@ impl Submission {
                     // so no command can start between checking and arming the window.
                     if cap_hit {
                         window.overlaps = matching
-                            .map(|(id, command)| (id.clone(), command.short_line.clone()))
+                            .map(|(id, command)| (id.clone(), command.overlap.clone()))
                             .collect();
                     }
                     let id = activity.next_copy;
@@ -256,12 +266,27 @@ impl Copy {
 impl Drop for Copy {
     fn drop(&mut self) {
         let window = activity().copying.remove(&self.id);
-        if let Some(window) = window.filter(|window| !window.overlaps.is_empty()) {
+        if let Some(window) = window {
+            // Don't wait for commands or their watcher flush on the remote
+            // stream. Only a completed, gap-free report can clear an overlap.
+            let overlaps: Overlaps = window
+                .overlaps
+                .into_iter()
+                .filter(|(_, overlap)| {
+                    !overlap.changes.as_ref().is_some_and(|changes| {
+                        changes.finished_without_worktree_changes(&window.checkout)
+                    })
+                })
+                .map(|(id, overlap)| (id, overlap.short_line))
+                .collect();
+            if overlaps.is_empty() {
+                return;
+            }
             self.task
                 .runon_copy_overlaps
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend(window.overlaps);
+                .extend(overlaps);
         }
     }
 }

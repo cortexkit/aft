@@ -205,6 +205,8 @@ pub enum Script {
     CaptureCheckout {
         gated: bool,
     },
+    /// Signal the file read via `output_gate`, then wait to send Accepted.
+    CaptureCheckoutThenGate,
     /// A runner with a long queue: accepted at `position`, then queued for
     /// `queue` with no records, then one output record (it started), then
     /// after a further `run` it exits 0.
@@ -573,12 +575,16 @@ async fn daemon_with_options(
                          assert_eq!(header.epoch, route_epoch);
                      }
                      match body["method"].as_str().unwrap() {
-                        "exec.run" if matches!(script, Script::CaptureCheckout { .. }) => {
+                        "exec.run" if matches!(script, Script::CaptureCheckout { .. } | Script::CaptureCheckoutThenGate) => {
                             if matches!(script, Script::CaptureCheckout { gated: true }) {
                                 server_acceptance_gate.notified().await;
                             }
                             let root = Path::new(body["params"]["workspace_key"].as_str().unwrap());
                             let bytes = std::fs::read(root.join("tracked.txt")).unwrap();
+                            if matches!(script, Script::CaptureCheckoutThenGate) {
+                                server_output_gate.notify_one();
+                                server_acceptance_gate.notified().await;
+                            }
                             for record in [
                                 StreamRecord::Accepted(Accepted::new(id(), 1)),
                                 StreamRecord::Output(Output::new(0, OutputStream::Stdout, BytePayload(bytes))),

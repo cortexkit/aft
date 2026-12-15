@@ -40,3 +40,46 @@ fn runon_capture_keeps_its_warning_on_success_without_a_memory_cap_line() {
         Some("Copied while another command in this checkout was still running; its changes may be missing from the job.")
     );
 }
+
+#[test]
+fn runon_capture_requires_a_complete_quiet_report_for_the_checkout() {
+    use crate::bash_changed_files::{test_fixture::event, Capture, Journal};
+    use crate::config::BashChangedFiles;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let journal = Arc::new(Journal::default());
+    let begin = |active| {
+        Capture::begin(
+            root.to_owned(),
+            journal.clone(),
+            BashChangedFiles::List,
+            active,
+        )
+    };
+    let clean = begin(true);
+    assert!(!clean.finished_without_worktree_changes(root));
+
+    // Index stat refreshes are not changes to the runner's worktree files.
+    let write = notify::EventKind::Modify(notify::event::ModifyKind::Data(
+        notify::event::DataChange::Content,
+    ));
+    event(&journal, root, ".git/index", write);
+    clean.finish();
+    assert!(clean.finished_without_worktree_changes(root));
+    assert!(!clean.finished_without_worktree_changes(&root.join("other")));
+
+    let edited = begin(true);
+    event(&journal, root, "tracked.txt", write);
+    edited.finish();
+    assert!(!edited.finished_without_worktree_changes(root));
+
+    let overflowed = begin(true);
+    journal.gap();
+    overflowed.finish();
+    assert!(!overflowed.finished_without_worktree_changes(root));
+
+    let no_watcher = begin(false);
+    no_watcher.finish();
+    assert!(!no_watcher.finished_without_worktree_changes(root));
+}
