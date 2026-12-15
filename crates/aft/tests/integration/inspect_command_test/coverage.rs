@@ -10,24 +10,27 @@ fn scoped_diagnostics_counts_checked_script_not_yet_in_checkout_view() {
         config.inspect.categories.dead_code = false;
     });
     aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&ctx);
-    // The test context has no file watcher, so the checkout does not list the
-    // script yet. An explicit diagnostics request still checks it on disk.
-    write_file(&root, "check.sh", "#!/bin/bash\nexit 0\n");
     ctx.lsp()
         .override_binary(ServerKind::Bash, fake_server_path());
     ctx.lsp().set_extra_env("AFT_FAKE_LSP_PULL", "1");
     ctx.lsp().set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
-    let response = scoped_diagnostics_inspect(&ctx, "inspect-bash-scope", "check.sh");
-    let text = response["text"].as_str().unwrap_or_default();
-    assert!(
-        text.contains("Diagnostics: checked 1 of 1 scoped file"),
-        "{response:#}"
-    );
-    assert_eq!(response["scope_files"], 1, "{text}");
-    assert!(
-        text.lines().any(|line| line == "scope: 1 root, 1 file"),
-        "{text}"
-    );
+    // The test context has no file watcher, so the checkout does not list the
+    // new scripts yet. Explicit diagnostics still checks them on disk.
+    for path in ["check.sh", ".cortexkit/scripts/check.sh"] {
+        write_file(&root, path, "#!/bin/bash\nexit 0\n");
+        let response = scoped_diagnostics_inspect(&ctx, "inspect-bash-scope", path);
+        let text = response["text"].as_str().unwrap_or_default();
+        assert!(
+            text.lines()
+                .any(|line| line == "Diagnostics: checked 1 of 1 scoped file"),
+            "{response:#}"
+        );
+        assert_eq!(response["scope_files"], 1, "{text}");
+        assert!(
+            text.lines().any(|line| line == "scope: 1 root, 1 file"),
+            "{text}"
+        );
+    }
 }
 
 #[test]
