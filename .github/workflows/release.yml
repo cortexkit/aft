@@ -148,11 +148,24 @@ jobs:
               "Build Linux ARM64", "Build Linux x64",
               "Build Windows ARM64", "Build Windows x64",
           }
+          misses = 0
           while True:
-              pages = json.loads(subprocess.check_output([
-                  "gh", "api", "--paginate", "--slurp",
-                  f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
-              ], text=True))
+              # A transient API error (such as an HTTP 502) must not fail this
+              # job: it only reads, and the builds keep running without it.
+              # Give up only after ten failed polls in a row.
+              try:
+                  pages = json.loads(subprocess.check_output([
+                      "gh", "api", "--paginate", "--slurp",
+                      f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+                  ], text=True))
+              except (subprocess.CalledProcessError, json.JSONDecodeError) as error:
+                  misses += 1
+                  if misses >= 10:
+                      raise
+                  print(f"::warning::reading the build jobs failed ({error}); retrying", flush=True)
+                  time.sleep(30)
+                  continue
+              misses = 0
               builds = [job for page in pages for job in page["jobs"] if job["name"] in build_names]
               failed = [job for job in builds if job["status"] == "completed" and job["conclusion"] != "success"]
               if failed:

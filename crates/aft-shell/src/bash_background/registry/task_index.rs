@@ -168,6 +168,7 @@ impl BgTask {
                 status_reason: metadata.status_reason.clone(),
             },
             exit_code: metadata.exit_code,
+            timeout_cleanup: metadata.timeout_cleanup,
             exit_marker_unavailable: metadata.exit_marker_unavailable.clone(),
             child_pid: metadata.child_pid,
             workdir: metadata.workdir.display().to_string(),

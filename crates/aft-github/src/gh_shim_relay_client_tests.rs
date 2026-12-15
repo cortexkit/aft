@@ -2261,6 +2261,84 @@ impl ExchangeIo for RefusalRelay {
     }
 }
 
+async fn assert_bot_write_approval_not_sent(vector: &[u8], expected_line: &str) {
+    let vector: Value = serde_json::from_slice(vector).unwrap();
+    let started = Instant::now();
+    let io = RefusalRelay {
+        now: std::cell::Cell::new(started),
+        attempts: Default::default(),
+        sleeps: Default::default(),
+        sleep_overrun: Duration::ZERO,
+        reply: json!({"op": BOT_REQUEST_OPERATION, "status": "ok", "data": vector["reply"]}),
+        recover: false,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let paths = StatePaths::from_root(temp.path().join("state"));
+    let request = &vector["request"];
+    let binding = AgentBinding {
+        repo: request["repository"].as_str().unwrap().into(),
+        agent_id: request["metadata"]["agent_id"].as_str().unwrap().into(),
+    };
+    let mut manifest = v12_manifest();
+    manifest.manifest_version = request["manifest_version"].as_u64().unwrap();
+    manifest.bindings = [(binding.repo.clone(), binding.agent_id.clone())].into();
+    store_check(
+        &paths,
+        &BindingsCheck {
+            manifest_version: manifest.manifest_version,
+            repo_binding_generation: 1,
+            handles: Default::default(),
+        },
+    );
+    let stage = Mutex::new(ProbeStage::Request);
+    let timing = Exchange {
+        io: &io,
+        ticket: "test-ticket",
+        stage: &stage,
+        started,
+        budget: Duration::from_secs(5),
+    };
+    let body = json!({"op": BOT_REQUEST_OPERATION, "params": {
+        "ticket": "test-ticket", "request_nonce": "approval-nonce", "request": request,
+    }});
+    let outcome = exchange(
+        &timing,
+        &paths,
+        &binding,
+        &manifest,
+        &body,
+        [Duration::from_secs(1); 2],
+    )
+    .await;
+    assert_eq!(io.attempts.borrow().len(), 1, "never resend the bot write");
+    assert!(io.sleeps.borrow().is_empty(), "never wait to retry");
+
+    let (_capture, lines) = super::super::capture_refusals_for_test();
+    let status = super::super::governed_outcome_status(&paths, &binding, TEST_NOW, outcome);
+    assert_eq!(
+        (status, lines.lock().unwrap().as_slice()),
+        (86, &[expected_line.to_string()][..]),
+    );
+}
+
+#[tokio::test]
+async fn bot_write_approval_pending_is_not_sent() {
+    assert_bot_write_approval_not_sent(
+        include_bytes!("../fixtures/test-vectors/plexus-bot-request-replies-v1/issue-create-pending-approval.json"),
+        "gh-shim: gh_shim_seam_refusal: The bot write is waiting for approval. Nothing was sent to GitHub. The person must approve it; don't repeat the command now.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bot_write_approval_expired_is_not_sent() {
+    assert_bot_write_approval_not_sent(
+        include_bytes!("../fixtures/test-vectors/plexus-bot-request-replies-v1/issue-create-approval-expired.json"),
+        "gh-shim: gh_shim_seam_refusal: Approval for the bot write expired. Nothing was sent to GitHub. Ask the person for a new approval; don't repeat the command now.",
+    )
+    .await;
+}
+
 #[test]
 fn not_sent_pre_reads_retry_only_transient_reasons_once_with_the_same_nonce_and_deadline() {
     let mut cases = Vec::new();

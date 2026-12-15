@@ -1039,6 +1039,81 @@ async fn head_bash_reply(
 }
 
 #[cfg(unix)]
+async fn unreadable_outside_escape(
+    outside_project: crate::config::OutsideProject,
+    protected: bool,
+) -> super::super::bash::BashDeferredCompletion {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let outside = f.dir.path().join("outside.txt");
+    std::fs::write(&outside, "fixture").unwrap();
+    f.ctx.update_config(|config| {
+        config.sandbox.profile.head = SandboxMode::Credentials;
+        config.file_access.outside_project = outside_project;
+        if protected {
+            config.sandbox.read_deny.push(outside.clone());
+        }
+    });
+    let reply = head_bash_reply(
+        &f,
+        &broca_head(&f),
+        "unreadable-outside-escape",
+        json!({
+            "command": format!("sed -n 'e :' f; cat '{}'", outside.display()),
+            "escape_sandbox": "Check permissions before a host launch.",
+        }),
+    )
+    .await;
+    assert!(f.fake.calls("consent.request").is_empty());
+    reply
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_unreadable_outside_ask_keeps_command_summary() {
+    let reply = unreadable_outside_escape(crate::config::OutsideProject::Ask, false).await;
+    let response = reply.response_for_test();
+    assert_eq!(
+        response.data["code"],
+        crate::protocol::ERROR_PERMISSION_REQUIRED
+    );
+    assert_eq!(
+        response.data["asks"],
+        json!([{"kind": "bash", "patterns": ["*"], "always": [], "unreadable": true}]),
+    );
+    let message = reply.text_for_test().unwrap();
+    assert!(
+        message.starts_with("Permission required to run sed -n 'e :' f; cat "),
+        "{message}"
+    );
+    assert!(
+        message
+            .ends_with(". This session cannot approve shell permissions. The command was not run."),
+        "{message}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_unreadable_outside_refuse_keeps_path_denial() {
+    let reply = unreadable_outside_escape(crate::config::OutsideProject::Refuse, false).await;
+    let response = reply.response_for_test();
+    assert_eq!(response.data["code"], "path_outside_root", "{response:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_unreadable_protected_path_is_refused_before_any_card() {
+    let reply = unreadable_outside_escape(crate::config::OutsideProject::Ask, true).await;
+    let response = reply.response_for_test();
+    assert_eq!(
+        response.data["code"],
+        crate::protocol::ERROR_PERMISSION_REQUIRED
+    );
+    assert_eq!(response.data["asks"][0]["unreadable"], true);
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_broca_checks_recursive_operands_before_the_card() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -1047,15 +1122,15 @@ async fn sandbox_escape_broca_checks_recursive_operands_before_the_card() {
     let root = &identity.project_root;
     let private = root.join("private");
     let public = root.join("public");
-    let ordinary = root.join("ordinary");
-    for folder in [&private, &public, &ordinary] {
+    let assets = root.join("assets");
+    for folder in [&private, &public, &assets] {
         std::fs::create_dir(folder).unwrap();
     }
     let denied = private.join("denied.txt");
     let visible = private.join("x");
     std::fs::File::create(&denied).unwrap();
     std::fs::File::create(&visible).unwrap();
-    std::fs::File::create(ordinary.join("x")).unwrap();
+    std::fs::File::create(assets.join("x")).unwrap();
     f.ctx.update_config(|cfg| {
         cfg.sandbox.profile.head = SandboxMode::Credentials;
         cfg.sandbox.read_deny = vec![denied];
@@ -1080,11 +1155,25 @@ async fn sandbox_escape_broca_checks_recursive_operands_before_the_card() {
     );
     assert!(f.fake.calls("consent.request").is_empty());
 
+    let refused = head_bash_reply(
+        &f,
+        &identity,
+        "recursive-denied-root-destination",
+        arguments("cp -r private .".to_owned()),
+    )
+    .await;
+    assert_eq!(
+        refused.response_for_test().data["code"],
+        "path_access_denied"
+    );
+    assert!(f.fake.calls("consent.request").is_empty());
+
     for (index, (id, command)) in [
         (
             "recursive-public",
-            format!("cp -r '{}' '{}'", ordinary.display(), public.display()),
+            format!("cp -r '{}' '{}'", assets.display(), public.display()),
         ),
+        ("recursive-root-destination", "cp -r assets .".to_owned()),
         (
             "single-file",
             format!("cp '{}' '{}'", visible.display(), public.display()),
@@ -1104,6 +1193,58 @@ async fn sandbox_escape_broca_checks_recursive_operands_before_the_card() {
         decline_escape(&f, index, completed).await;
     }
     assert!(public.read_dir().unwrap().next().is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_broca_checks_links_even_with_a_proven_copy_landing() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let identity = broca_head(&f);
+    let root = &identity.project_root;
+    let assets = root.join("assets");
+    let denied_folder = root.join("private");
+    let linked_folder = root.join("linked-folder");
+    for folder in [&assets, &denied_folder, &linked_folder] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    std::fs::write(assets.join("logo.txt"), "asset").unwrap();
+    let denied_file = linked_folder.join("denied.txt");
+    std::fs::write(&denied_file, "fixture denied by policy").unwrap();
+    f.ctx.update_config(|cfg| {
+        cfg.sandbox.profile.head = SandboxMode::Credentials;
+        cfg.sandbox.read_deny = vec![denied_folder.clone(), denied_file];
+    });
+    assert!(!f.ctx.config().bash_permissions);
+
+    let arguments = |command: &str| json!({"command": command, "escape_sandbox": "Check the sandbox escape policy."});
+    let link = assets.join("link");
+    for (id, command, target) in [
+        // Plain cp preserves the link; the copied-link check sees its target.
+        ("copy-preserved-link", "cp -r assets .", &denied_folder),
+        // With -L the copy reads the protected descendant of the target.
+        ("copy-followed-link", "cp -RL assets .", &linked_folder),
+    ] {
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        let refused = head_bash_reply(&f, &identity, id, arguments(command)).await;
+        let response = refused.response_for_test();
+        assert_eq!(
+            response.data["code"], "path_access_denied",
+            "{id}: {response:?}"
+        );
+        assert!(f.fake.calls("consent.request").is_empty());
+        std::fs::remove_file(&link).unwrap();
+    }
+
+    // Neither protected path is in the landing tree once the link is gone.
+    let arguments = arguments("cp -r assets .");
+    let completed = {
+        let _route = crate::access_policy::ask_route_guard(Some(
+            access_grants::ask_route_for_call(&identity, "bash", &arguments),
+        ));
+        submit_scoped_bash(&f, &identity, "copy-unrelated-deny", arguments).0
+    };
+    decline_escape(&f, 0, completed).await;
 }
 
 /// A classic head with no shell-permission responder drops the scanner's
@@ -1153,6 +1294,10 @@ async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the
         ("cp-link", format!("cp -RL '{assets}' '{public}'")),
         ("tar-link", format!("tar -hcf '{archive}' '{assets}'")),
         ("find-link", format!("find -L '{assets}' -name denied.txt")),
+        (
+            "zip-pattern-walk",
+            format!("zip -R '{public}/out.zip' '*.txt'"),
+        ),
     ] {
         let refused = head_bash_reply(&f, &identity, id, arguments(command)).await;
         let response = refused.response_for_test();
@@ -1199,12 +1344,12 @@ async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the
     };
     decline_escape(&f, 0, completed).await;
 
-    // An `@` in the value of zip's `-O`, and a file named like an option
-    // after `--`, don't make zip read names from elsewhere.
+    // Neither `R` nor `@` in zip's output filename is a flag. A file named
+    // like an option after `--` doesn't enable an option either.
     for (index, (id, command)) in [
         (
             "zip-output-value",
-            format!("zip -O'{public}/release@2.zip' '{public}/existing.zip' '{assets}/logo.txt'"),
+            format!("zip -O'{public}/Release@2.zip' '{public}/existing.zip' '{assets}/logo.txt'"),
         ),
         (
             "zip-after-dashes",

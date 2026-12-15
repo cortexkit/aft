@@ -115,6 +115,8 @@ mod token_boundaries_tests;
 #[cfg(test)]
 mod tool_review_tests;
 mod tracked_cwd;
+#[cfg(all(test, unix))]
+mod unreadable_paths_tests;
 mod working_directory;
 pub use host::PermissionScanHost;
 use serde::{Deserialize, Serialize};
@@ -148,7 +150,11 @@ pub fn permission_required(
 ) -> crate::protocol::Response {
     use crate::access_policy::AccessOperation;
     let message = if no_shell_permission_responder() {
-        let target = asks.iter().flat_map(|ask| &ask.targets).next();
+        let target = asks
+            .iter()
+            .filter(|ask| !ask.has_refusal_only_targets())
+            .flat_map(|ask| &ask.targets)
+            .next();
         let summary = match target {
             Some(target) => {
                 let operation = match target.operation {
@@ -204,8 +210,17 @@ pub struct PermissionAsk {
     pub copy_budget_only: bool,
     /// Actual command targets, before an optional parent-folder scope is
     /// offered. Retry coverage must not depend on whether that probe succeeded.
+    /// On an unreadable Bash ask these are literal absolute paths checked only
+    /// for outside-project refusal, not additional paths to approve.
     #[serde(skip)]
     pub targets: Vec<crate::access_policy::AccessGrant>,
+}
+
+impl PermissionAsk {
+    /// These recovered paths are only used by the outside-project refusal check.
+    pub fn has_refusal_only_targets(&self) -> bool {
+        self.kind == PermissionKind::Bash && self.unreadable && !self.targets.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

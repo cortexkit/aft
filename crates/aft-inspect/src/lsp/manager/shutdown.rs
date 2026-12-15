@@ -10,6 +10,27 @@ impl LspManager {
         Self::shutdown_taken_clients(clients, self.child_registry.clone())
     }
 
+    /// Reclaim only manager-computed SourceKit indexes below a deleted checkout.
+    #[doc(hidden)]
+    pub fn remove_sourcekit_scratch_for_deleted_root(
+        &self,
+        cache_root: &Path,
+        deleted_root: &Path,
+    ) -> std::io::Result<()> {
+        let deleted_root = crate::path_identity::canonicalize_normalized(deleted_root);
+        let tracked = self
+            .sourcekit_scratch_paths
+            .iter()
+            .filter(|(workspace_root, _)| workspace_root.starts_with(&deleted_root))
+            .map(|(workspace_root, scratch)| (workspace_root.clone(), scratch.clone()))
+            .collect::<Vec<_>>();
+        crate::lsp::sourcekit::remove_sourcekit_scratch_for_deleted_root(
+            cache_root,
+            &deleted_root,
+            &tracked,
+        )
+    }
+
     /// Shut down clients collected from every root under one process-wide deadline.
     /// The registry also terminates server process groups whose replies never arrive.
     pub fn shutdown_taken_clients(

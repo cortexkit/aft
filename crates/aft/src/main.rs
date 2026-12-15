@@ -628,7 +628,11 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     // Daemon launches can miss user shell PATH entries. Initialize before any
     // AFT threads or executors start so all subprocesses inherit one PATH.
     startup_phase("path_start");
-    aft::effective_path::initialize_process_path();
+    if matches!(invocation.path(), "" | "--subc") {
+        aft::effective_path::initialize_process_path();
+    } else {
+        aft::effective_path::initialize_cli_path();
+    }
     #[cfg(windows)]
     let _ = aft::sandbox_spawn::windows_mxc::support();
     startup_phase("path_done");

@@ -7,6 +7,15 @@ impl App {
         Self::new_with_installer(provider_factory, InstallCoordinator::from_environment)
     }
 
+    /// Index warmup needs the app's storage services, not background language
+    /// server maintenance that can outlive the CLI command.
+    pub fn for_index_warmup() -> Arc<Self> {
+        Arc::new(Self::new_with_installer(
+            default_language_provider_factory,
+            |_| InstallCoordinator::disabled(),
+        ))
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn new_with_lsp_installer_for_test(inputs: crate::LspInstallerInputs) -> io::Result<Self> {
         let coordinator = InstallCoordinator::from_test_inputs(inputs)?;

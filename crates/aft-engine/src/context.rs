@@ -7724,7 +7724,7 @@ impl AppContext {
         self.bash_background.detach();
         self.bash_background.clear_db_pool();
         self.backup.lock().clear_db_pool();
-        self.lsp_manager.lock().shutdown_all();
+        self.shutdown_deleted_root_lsp();
     }
 
     /// Make a running rust-analyzer reload its workspace when its Cargo

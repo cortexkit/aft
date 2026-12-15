@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Bash permission scanning applies outside-project refusal to known absolute paths in partially readable commands; search ranking is unchanged."
+}

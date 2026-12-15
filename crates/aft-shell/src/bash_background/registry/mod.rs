@@ -646,6 +646,8 @@ pub struct BgTaskSnapshot {
     #[serde(flatten)]
     pub info: BgTaskInfo,
     pub exit_code: Option<i64>,
+    #[serde(skip)]
+    pub timeout_cleanup: Option<super::process::TimeoutCleanup>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_marker_unavailable: Option<String>,
     pub child_pid: Option<u32>,
@@ -1236,6 +1238,8 @@ pub(crate) struct RegistryInner {
     watchdog_started: AtomicBool,
     pub(crate) shutdown: AtomicBool,
     detached: AtomicBool,
+    #[cfg(unix)]
+    remote_detached: tokio_util::sync::CancellationToken,
     pub(crate) long_running_reminder_enabled: AtomicBool,
     pub(crate) long_running_reminder_interval_ms: AtomicU64,
     /// The worker wait limit (`bash.worker_wait_max_ms`) last seen, in ms.
@@ -2087,6 +2091,8 @@ impl BgTaskRegistry {
                 watchdog_started: AtomicBool::new(false),
                 shutdown: AtomicBool::new(false),
                 detached: AtomicBool::new(false),
+                #[cfg(unix)]
+                remote_detached: tokio_util::sync::CancellationToken::new(),
                 long_running_reminder_enabled: AtomicBool::new(true),
                 long_running_reminder_interval_ms: AtomicU64::new(600_000),
                 worker_wait_window_ms: AtomicU64::new(
@@ -2203,6 +2209,8 @@ impl BgTaskRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         self.prune_session_harnesses();
+        #[cfg(unix)]
+        self.inner.remote_detached.cancel();
     }
 
     pub fn shutdown(&self) {

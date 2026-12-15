@@ -439,6 +439,145 @@ fn outside_project_still_checks_known_writes_on_an_unreadable_shell_line() {
     }));
 }
 
+#[cfg(unix)]
+#[test]
+fn outside_project_refuses_fixed_link_destination_with_expanded_source() {
+    let f = Fixture::new();
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let _route = access_policy::ask_route_guard(Some(consent()));
+    let root = f.target.with_file_name("project");
+    let destination = f.ctx.storage_dir().join("new-link");
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+
+    for maker in ["ln -s", "link"] {
+        let command = format!(
+            "src=f; sed -n 'e :' f; {maker} \"$src\" '{}'",
+            destination.display()
+        );
+        let scan =
+            || aft_shell::bash_permissions::scan::scan_with_project_root(&command, &root, &root);
+
+        f.set(OutsideProject::Ask);
+        let mut asks = scan();
+        let [ask] = asks.as_slice() else {
+            panic!("expected one unreadable ask for {command}: {asks:?}");
+        };
+        assert!(ask.unreadable && ask.has_refusal_only_targets(), "{asks:?}");
+        assert!(ask.targets.iter().any(|grant| {
+            grant.path == destination && grant.operation == access_policy::AccessOperation::Write
+        }));
+        f.ctx
+            .filter_bash_outside_asks("outside", &mut asks, true)
+            .unwrap();
+
+        // Paths on an unreadable ask are checked only by the configured
+        // outside-project refusal. They are not ordinary write targets, so the
+        // escape preflight must not reject this one as a write in AFT's storage.
+        f.ctx
+            .check_shell_escape_targets("outside", &asks, &[])
+            .unwrap();
+
+        f.set(OutsideProject::Refuse);
+        let error = f
+            .ctx
+            .filter_bash_outside_asks("outside", &mut scan(), true)
+            .expect_err("the fixed link destination is outside the project");
+        assert_eq!(error.data["code"], "path_outside_root", "{command}");
+        assert!(!destination.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn outside_project_refuses_cd_directory_before_a_later_expansion() {
+    let f = Fixture::new();
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let _route = access_policy::ask_route_guard(Some(consent()));
+    let root = f.target.with_file_name("project");
+    let directory = f.target.with_file_name("outside-directory");
+    std::fs::create_dir(&directory).unwrap();
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+    let command = format!("sed -n 'e :' f; cd '{}' \"$later\"", directory.display());
+    let scan = || aft_shell::bash_permissions::scan::scan_with_project_root(&command, &root, &root);
+
+    f.set(OutsideProject::Ask);
+    let asks = scan();
+    assert!(asks.iter().flat_map(|ask| &ask.targets).any(|grant| {
+        grant.path == directory && grant.operation == access_policy::AccessOperation::Read
+    }));
+
+    f.set(OutsideProject::Refuse);
+    let error = f
+        .ctx
+        .filter_bash_outside_asks("outside", &mut scan(), true)
+        .expect_err("the first cd directory is outside the project");
+    assert_eq!(error.data["code"], "path_outside_root");
+}
+
+#[cfg(unix)]
+#[test]
+fn outside_project_refuses_literal_writes_in_unreadable_sed_and_rsync() {
+    let f = Fixture::new();
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let _route = access_policy::ask_route_guard(Some(consent()));
+    let root = f.target.with_file_name("project");
+    let target = f.target.display();
+    let outside = f.target.parent().unwrap().display();
+    for (command, refused, unreadable) in [
+        (format!("sed -n 'w {target}\ne :' f"), true, true),
+        (
+            format!(r#"rsync --temp-dir '{outside}' f "$PWD/dest/""#),
+            true,
+            true,
+        ),
+        (
+            format!(r#"HOME=host:; rsync --temp-dir '{outside}' f "$HOME/dest/""#),
+            false,
+            true,
+        ),
+        ("sed -n 'w ../outside.txt\ne :' f".into(), false, true),
+        (
+            r#"rsync --temp-dir "$PWD/.." f "$PWD/dest/""#.into(),
+            false,
+            true,
+        ),
+        ("sed -n 'w ../outside.txt' f".into(), true, false),
+    ] {
+        for setting in [
+            OutsideProject::Refuse,
+            OutsideProject::Ask,
+            OutsideProject::Allow,
+        ] {
+            f.set(setting);
+            let mut asks =
+                aft_shell::bash_permissions::scan::scan_with_project_root(&command, &root, &root);
+            let result = f.ctx.filter_bash_outside_asks("outside", &mut asks, true);
+            if refused && setting == OutsideProject::Refuse {
+                let err = result.expect_err(&command);
+                assert_eq!(err.data["code"], "path_outside_root", "{command}");
+            } else {
+                result.unwrap_or_else(|error| panic!("{command} under {setting:?}: {error:?}"));
+                if unreadable {
+                    let [ask] = asks.as_slice() else {
+                        panic!("expected one unreadable ask for {command}: {asks:?}");
+                    };
+                    assert!(ask.unreadable, "{command}: {asks:?}");
+                    assert_eq!(ask.patterns, ["*"]);
+                } else {
+                    assert!(asks.iter().all(|ask| !ask.unreadable), "{asks:?}");
+                    assert_eq!(
+                        asks.iter().any(|ask| !ask.targets.is_empty()),
+                        setting == OutsideProject::Ask,
+                        "{asks:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn outside_project_distinguishes_powershell_reads_and_writes() {
     use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};

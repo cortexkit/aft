@@ -205,6 +205,8 @@ pub enum Script {
     CaptureCheckout {
         gated: bool,
     },
+    /// Signal the file read via `output_gate`, then wait to send Accepted.
+    CaptureCheckoutThenGate,
     /// A runner with a long queue: accepted at `position`, then queued for
     /// `queue` with no records, then one output record (it started), then
     /// after a further `run` it exits 0.
@@ -573,12 +575,16 @@ async fn daemon_with_options(
                          assert_eq!(header.epoch, route_epoch);
                      }
                      match body["method"].as_str().unwrap() {
-                        "exec.run" if matches!(script, Script::CaptureCheckout { .. }) => {
+                        "exec.run" if matches!(script, Script::CaptureCheckout { .. } | Script::CaptureCheckoutThenGate) => {
                             if matches!(script, Script::CaptureCheckout { gated: true }) {
                                 server_acceptance_gate.notified().await;
                             }
                             let root = Path::new(body["params"]["workspace_key"].as_str().unwrap());
                             let bytes = std::fs::read(root.join("tracked.txt")).unwrap();
+                            if matches!(script, Script::CaptureCheckoutThenGate) {
+                                server_output_gate.notify_one();
+                                server_acceptance_gate.notified().await;
+                            }
                             for record in [
                                 StreamRecord::Accepted(Accepted::new(id(), 1)),
                                 StreamRecord::Output(Output::new(0, OutputStream::Stdout, BytePayload(bytes))),
@@ -1662,6 +1668,8 @@ pub enum OutageReplay {
     NotFound,
     Unknown,
     Close,
+    RejectedFrame,
+    RejectedFrameOnce,
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -1899,6 +1907,9 @@ async fn outage_daemon_with(
                                 }
                                 "exec.attach" => {
                                     assert_eq!(body["params"]["job_id"], id().to_string());
+                                    let reject_frame = matches!(replay, OutageReplay::RejectedFrame)
+                                        || (matches!(replay, OutageReplay::RejectedFrameOnce)
+                                            && log.lock().unwrap().iter().filter(|request| request["method"] == "exec.attach").count() == 1);
                                     if matches!(replay, OutageReplay::Close) {
                                         return;
                                     }
@@ -1908,6 +1919,9 @@ async fn outage_daemon_with(
                                         replies.push(frame_of(FrameType::StreamEnd, vec![]));
                                     } else if matches!(replay, OutageReplay::NotFound) {
                                         replies.push(reply(FrameType::Error, json!({"code":"job_not_found", "message":"job not found"})));
+                                    } else if reject_frame {
+                                        replies.push(frame_of(FrameType::StreamData, b"not JSON".to_vec()));
+                                        replies.push(frame_of(FrameType::StreamEnd, vec![]));
                                     } else if matches!(replay, OutageReplay::Queued | OutageReplay::QueuedWire(_) | OutageReplay::Silent) {
                                         // Attach need not replay Accepted. A queued job may send
                                         // only display progress, or stay quiet until it finishes.
