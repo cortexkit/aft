@@ -2,6 +2,6 @@
   "slice_class": "non_ranking",
   "targeted_mechanism": "none",
   "kind": "harness",
-  "fixtures": ["packages/pi-plugin/src/__tests__/e2e/codemode-hashline.test.ts"],
-  "note": "Pi tagged reads select one contiguous prefix for plain text, display rows, tag coverage, and continuation metadata under both output budgets. No search ranking or routing paths change."
+  "fixtures": ["harness-goldens"],
+  "note": "Pi tagged reads select one contiguous prefix for plain text, display rows, tag coverage, and continuation metadata under both output budgets. The plugin e2e suite covers this in packages/pi-plugin/src/__tests__/e2e/codemode-hashline.test.ts. No search ranking or routing paths change."
 }
