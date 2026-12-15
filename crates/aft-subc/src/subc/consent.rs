@@ -848,9 +848,12 @@ fn requested_permission(call: &HeldCall, response: &Response) -> Option<Permissi
     {
         return None;
     }
-    let plan =
-        super::bash::prepare_bash_elicitation_plan(&call.arguments, &call.identity.project_root)
-            .ok()?;
+    let plan = super::bash::prepare_bash_elicitation_plan(
+        &call.arguments,
+        &call.identity.project_root,
+        worker_escape || matches!(call.identity.trust, BindTrust::Untrusted),
+    )
+    .ok()?;
     let asks = response.data.get("asks")?.as_array()?;
     let mut permissions = Vec::new();
     for ask in asks {

@@ -122,6 +122,7 @@ pub fn scan_with_cwd_for_session(
         None,
         crate::agent_child_env::bash_launch_locale_is_safe(None),
         false,
+        false,
     )
 }
 
@@ -131,6 +132,9 @@ pub fn scan_with_cwd_for_session(
 /// `may_use_cdpath` is true when the launched shell may get a `CDPATH` this
 /// process doesn't have (the request's environment or a shell environment
 /// provider).
+/// `use_mxc_shell` selects the shell used by the local Windows sandbox. An
+/// approved escape also pins that shell to run the command outside the sandbox.
+#[allow(clippy::too_many_arguments)]
 pub fn scan_with_cwd_for_session_and_launch_env(
     command: &str,
     ctx: &dyn PermissionScanHost,
@@ -139,26 +143,29 @@ pub fn scan_with_cwd_for_session_and_launch_env(
     launch_names: Option<&HashSet<String>>,
     safe_locale: bool,
     may_use_cdpath: bool,
+    use_mxc_shell: bool,
 ) -> Vec<PermissionAsk> {
     let Some(project_root) = ctx.config().project_root.clone() else {
         return Vec::new();
     };
-    let syntax = launch_shell_syntax(false);
-    if !safe_locale && matches!(syntax, Some(LaunchSyntax::Posix(_))) {
-        return vec![parse_failed_ask(true)];
-    }
-    let registry = ctx.bash_background();
-    let owned_artifact = |path: &Path| registry.is_session_owned_artifact_path(session_id, path);
-    scan_in_launch_shell(
-        command,
-        &project_root,
-        cwd,
-        Some(&owned_artifact),
-        syntax,
-        ExecutableNames::HOST,
-        launch_names,
-        may_use_cdpath || inherited_cdpath(launch_names),
-    )
+    with_launch_shell(use_mxc_shell, |syntax| {
+        if !safe_locale && matches!(syntax, Some(LaunchSyntax::Posix(_))) {
+            return vec![parse_failed_ask(true)];
+        }
+        let registry = ctx.bash_background();
+        let owned_artifact =
+            |path: &Path| registry.is_session_owned_artifact_path(session_id, path);
+        scan_in_launch_shell(
+            command,
+            &project_root,
+            cwd,
+            Some(&owned_artifact),
+            syntax,
+            ExecutableNames::HOST,
+            launch_names,
+            may_use_cdpath || inherited_cdpath(launch_names),
+        )
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -170,22 +177,48 @@ pub(super) enum LaunchSyntax {
     },
 }
 
-/// The grammar of the shell that runs a bash tool command, if supported.
-fn launch_shell_syntax(_use_mxc_shell: bool) -> Option<LaunchSyntax> {
+/// Select the grammar, and keep path resolution in the same interpreter for
+/// the duration of the scan.
+fn with_launch_shell<T>(use_mxc_shell: bool, scan: impl FnOnce(Option<LaunchSyntax>) -> T) -> T {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(shell) = crate::windows_shell::mxc::test_host::preferred_shell() {
-        return windows_launch_syntax(&[shell]);
+        return with_windows_launch_shell(use_mxc_shell, Some(shell), scan);
     }
     #[cfg(windows)]
     {
-        windows_launch_syntax(&crate::windows_shell::bash_tool_candidates(
-            crate::bash_background::BashShell::Bash,
-        ))
+        let preferred = if use_mxc_shell {
+            None
+        } else {
+            crate::windows_shell::bash_tool_candidates(crate::bash_background::BashShell::Bash)
+                .into_iter()
+                .next()
+        };
+        with_windows_launch_shell(use_mxc_shell, preferred, scan)
     }
     #[cfg(not(windows))]
     {
-        Some(LaunchSyntax::Posix(default_shell_syntax()))
+        let _ = use_mxc_shell;
+        scan(Some(LaunchSyntax::Posix(default_shell_syntax())))
     }
+}
+
+#[cfg(any(windows, test, feature = "test-support"))]
+fn with_windows_launch_shell<T>(
+    use_mxc_shell: bool,
+    preferred: Option<crate::windows_shell::WindowsShell>,
+    scan: impl FnOnce(Option<LaunchSyntax>) -> T,
+) -> T {
+    let shell = if use_mxc_shell {
+        crate::windows_shell::mxc::shell_for_launch(crate::bash_background::BashShell::Bash).ok()
+    } else {
+        preferred
+    };
+    let syntax = windows_launch_syntax(shell.as_slice());
+    #[cfg(windows)]
+    if use_mxc_shell {
+        return super::msys_path::with_launch_shell(shell.as_ref(), || scan(syntax));
+    }
+    scan(syntax)
 }
 
 #[cfg(feature = "test-support")]
@@ -289,6 +322,32 @@ pub fn scan_with_project_root(
         None,
         super::executable_case::FOLD_EXECUTABLE_CASE,
     )
+}
+
+/// Scan before obtaining approval for a local sandboxed command. On Windows,
+/// read it in the grammar of the Windows sandbox's selected shell.
+pub fn scan_with_project_root_for_sandbox(
+    command: &str,
+    project_root: &Path,
+    cwd: &Path,
+) -> Vec<PermissionAsk> {
+    with_launch_shell(true, |syntax| {
+        if matches!(syntax, Some(LaunchSyntax::Posix(_)))
+            && !crate::agent_child_env::bash_launch_locale_is_safe(None)
+        {
+            return vec![parse_failed_ask(true)];
+        }
+        scan_in_launch_shell(
+            command,
+            project_root,
+            cwd,
+            None,
+            syntax,
+            ExecutableNames::HOST,
+            None,
+            inherited_cdpath(None),
+        )
+    })
 }
 
 fn default_shell_syntax() -> ShellSyntax {
@@ -4150,7 +4209,14 @@ mod tests {
         let _host = mxc::test_host::with_old_git_and_pwsh();
         let launch = mxc::shell_for_launch(BashShell::Bash).unwrap();
         assert_eq!(launch.binary(), "pwsh.exe");
-        assert_eq!(launch_shell_syntax(true), windows_launch_syntax(&[launch]));
+        assert_eq!(
+            with_launch_shell(true, |syntax| syntax),
+            windows_launch_syntax(&[launch])
+        );
+        assert_eq!(
+            with_launch_shell(false, |syntax| syntax),
+            Some(LaunchSyntax::Posix(ShellSyntax::Bash))
+        );
     }
 
     fn directory_paths(command: &str, cwd: &Path) -> Vec<PathBuf> {

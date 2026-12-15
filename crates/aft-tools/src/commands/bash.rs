@@ -470,6 +470,10 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
     crate::bash_background::enter_runon_phase("permission_preflight");
     let requires_strict = crate::sandbox_spawn::principal_requires_strict(&principal);
     let local_trusted_shell = !remote_requested && remote.is_none() && !requires_strict;
+    let use_mxc_shell = cfg!(windows)
+        && !remote_requested
+        && remote.is_none()
+        && crate::sandbox_spawn::native_sandbox_enforced(ctx, &principal);
     if host_requested && requires_strict {
         return Response::error(
             &req.id,
@@ -559,6 +563,7 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                     None,
                     crate::agent_child_env::bash_launch_locale_is_safe(None),
                     may_use_cdpath,
+                    use_mxc_shell,
                 )
             };
             let mut asks = if no_responder {
@@ -760,6 +765,7 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         launch_names.as_ref(),
         safe_locale,
         may_use_cdpath,
+        use_mxc_shell,
     );
     if let Err(response) =
         ctx.filter_bash_outside_asks(&req.id, &mut permission_asks, local_trusted_shell)
@@ -1049,13 +1055,12 @@ fn external_approval_covers(granted: &str, target: &crate::access_policy::Access
         .covers_kind(AccessOperation::Read, target_path, target.kind)
 }
 
-/// The shell scanner's asks for one command. The POSIX scanner runs when the
+/// The shell scanner's asks for one command. The scanner runs when the
 /// caller requested it, when bash permissions are configured, or when
 /// `force_scan` is set.
 ///
-/// The bash scanner parses POSIX grammar and must not treat PowerShell
-/// syntax as understood. PowerShell therefore takes an explicit, per-command
-/// approval path instead of a potentially unsafe rewrite or auto-allow.
+/// The explicit PowerShell tool keeps its exact-command approval path. The
+/// default shell tool scans using the grammar of the shell that will run it.
 fn scanner_permission_asks(
     params: &BashParams,
     ctx: &AppContext,
@@ -1066,10 +1071,8 @@ fn scanner_permission_asks(
     launch_names: Option<&std::collections::HashSet<String>>,
     safe_locale: bool,
     may_use_cdpath: bool,
+    use_mxc_shell: bool,
 ) -> Vec<crate::bash_permissions::PermissionAsk> {
-    // The bash scanner parses POSIX grammar and must not treat PowerShell
-    // syntax as understood. PowerShell therefore takes an explicit, per-command
-    // approval path instead of a potentially unsafe rewrite or auto-allow.
     if params.shell.is_powershell() {
         conservative_powershell_permission_asks(&params.command)
     } else if force_scan || params.permissions_requested || ctx.config().bash_permissions {
@@ -1081,6 +1084,7 @@ fn scanner_permission_asks(
             launch_names,
             safe_locale,
             may_use_cdpath,
+            use_mxc_shell,
         )
     } else {
         Vec::new()

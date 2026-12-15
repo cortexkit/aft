@@ -25,7 +25,8 @@ fn bash_permissions_unknown_cwd_forwards_rm_rule_resource() {
     let project = tempfile::tempdir().unwrap();
     let command = "cd \"$DEST\" && rm -rf build";
     let plan =
-        bash::prepare_bash_elicitation_plan(&json!({"command": command}), project.path()).unwrap();
+        bash::prepare_bash_elicitation_plan(&json!({"command": command}), project.path(), false)
+            .unwrap();
     let body = bash_elicitation_request_body(command, &plan.asks);
     let asks = body["params"]["_meta"]["aft"]["asks"].as_array().unwrap();
     assert!(
@@ -96,7 +97,19 @@ fn grant_test_route(
         session: SESSION.into(),
         role,
         trust,
-        spawn_principal: AuthenticatedPrincipal::FirstParty,
+        spawn_principal: if trust == BindTrust::Untrusted {
+            AuthenticatedPrincipal::RouteBind {
+                trust: trust.sandbox_trust(),
+                route_channel: 41,
+                route_epoch: 1,
+                project_root: root.as_path().into(),
+                harness: "runner".into(),
+                session_id: SESSION.into(),
+                principal_id: None,
+            }
+        } else {
+            AuthenticatedPrincipal::FirstParty
+        },
         consumer_elicitation_capable: trust == BindTrust::Untrusted,
         held_reply: false,
         held_update: false,
@@ -354,6 +367,10 @@ async fn mxc_preconsent_uses_powershell_with_old_git_and_pwsh() {
         tool_provider::RouteRole::Legacy,
         BindTrust::Untrusted,
     );
+    let identity = case.routes.get(&route_key(41, 1)).unwrap();
+    assert!(crate::sandbox_spawn::principal_requires_strict(
+        &identity.spawn_principal
+    ));
     let answer = call_bash(
         &case.executor,
         &case.routes,

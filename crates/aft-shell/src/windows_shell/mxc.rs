@@ -33,6 +33,7 @@ pub(crate) fn shell_for_launch(requested: BashShell) -> Result<WindowsShell, Una
 fn detect() -> Result<WindowsShell, Unavailable> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     let git_bash = which::which("git.exe").ok().and_then(|git| {
         let bash = git.parent()?.parent()?.join("bin").join("bash.exe");
@@ -41,7 +42,7 @@ fn detect() -> Result<WindowsShell, Unavailable> {
         }
         let version = Command::new(git)
             .arg("--version")
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .output()
             .ok()?;
