@@ -44,6 +44,11 @@ const MAX_GAP_REATTACHES: u8 = 3;
 // an entire large return in memory while later chunks wait for replay.
 pub(super) const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
 
+// Bound both tiny-record work before the worker can cancel and the bytes buffered
+// across a burst. Oversized records still take the ordinary single-record path.
+const MAX_OUTPUT_PASS_RECORDS: usize = 128;
+const MAX_OUTPUT_PASS_BYTES: usize = 256 * 1024;
+
 #[cfg(test)]
 thread_local! {
     /// Pending records visited by full re-sums of the buffered byte total.
@@ -97,6 +102,14 @@ pub trait OutputSink {
         self.unknown_output(started.seq, &[])
     }
     fn output(&mut self, seq: u64, stream: OutputStream, bytes: &[u8]) -> io::Result<()>;
+    /// Deliver a nonempty run of contiguous stdout/stderr records. Return the
+    /// number of records delivered, or an error without advancing over any of
+    /// them. A sink can stop at an output limit and deliver the rest separately.
+    fn output_pass(&mut self, records: &[Output]) -> io::Result<usize> {
+        let first = &records[0];
+        self.output(first.seq, first.stream.clone(), &first.bytes.0)?;
+        Ok(1)
+    }
     fn truncated(&mut self, before_seq: u64) -> io::Result<()>;
     /// Commit terminal proof and the retry count before dropping a gapped stream.
     fn gap_recovery(&mut self, _recovery: &GapRecovery) -> io::Result<()> {
@@ -286,10 +299,19 @@ impl StreamConsumer {
         bytes: &[u8],
         sink: &mut S,
     ) -> Result<bool, Error> {
+        let (seq, record) = self.decode_frame(bytes, true)?;
+        self.consume_decoded_frame(seq, record, sink)
+    }
+
+    fn decode_frame(
+        &mut self,
+        bytes: &[u8],
+        log_gap: bool,
+    ) -> Result<(Option<u64>, StreamRecord), Error> {
         let value: serde_json::Value =
             serde_json::from_slice(bytes).map_err(|e| Error::Protocol(e.to_string()))?;
         let seq = value.get("seq").and_then(serde_json::Value::as_u64);
-        if !self.logged_gap {
+        if log_gap && !self.logged_gap {
             if let (Some(seq), Ok(expected)) = (seq, self.next_seq()) {
                 if seq > expected {
                     let record_type = value.get("type").and_then(serde_json::Value::as_str);
@@ -303,6 +325,15 @@ impl StreamConsumer {
         }
         let record: StreamRecord =
             serde_json::from_value(value).map_err(|e| Error::Protocol(e.to_string()))?;
+        Ok((seq, record))
+    }
+
+    fn consume_decoded_frame<S: OutputSink>(
+        &mut self,
+        seq: Option<u64>,
+        record: StreamRecord,
+        sink: &mut S,
+    ) -> Result<bool, Error> {
         let progress = matches!(record, StreamRecord::Progress(_));
         match record {
             StreamRecord::Progress(_)
@@ -315,6 +346,79 @@ impl StreamConsumer {
             _ => self.consume_unknown(seq, sink),
         }
         .map(|_| !progress)
+    }
+
+    pub(crate) fn consume_frame_pass<F: AsRef<[u8]>, S: OutputSink>(
+        &mut self,
+        first: F,
+        mut next_ready: impl FnMut() -> Option<F>,
+        lookahead: &mut Option<F>,
+        sink: &mut S,
+    ) -> Result<bool, Error> {
+        fn joins_pass(output: &Output, expected: u64, remaining: usize) -> bool {
+            output.seq == expected
+                && output.seq != u64::MAX
+                && output.truncated_before_seq.is_none()
+                && matches!(output.stream, OutputStream::Stdout | OutputStream::Stderr)
+                && output.bytes.0.capacity() <= remaining
+        }
+
+        let (seq, record) = self.decode_frame(first.as_ref(), true)?;
+        let first = match record {
+            StreamRecord::Output(output)
+                if self.pending.is_empty()
+                    && self.terminal.is_none()
+                    && joins_pass(&output, self.next_seq()?, MAX_OUTPUT_PASS_BYTES) =>
+            {
+                output
+            }
+            record => return self.consume_decoded_frame(seq, record, sink),
+        };
+
+        let mut bytes = first.bytes.0.capacity();
+        let mut next = first.seq + 1;
+        let mut first = Some(first);
+        let mut batch = Vec::new();
+        while bytes < MAX_OUTPUT_PASS_BYTES && batch.len() < MAX_OUTPUT_PASS_RECORDS {
+            let Some(frame) = next_ready() else { break };
+            match self.decode_frame(frame.as_ref(), false) {
+                Ok((_, StreamRecord::Output(output)))
+                    if joins_pass(&output, next, MAX_OUTPUT_PASS_BYTES - bytes) =>
+                {
+                    bytes += output.bytes.0.capacity();
+                    next += 1;
+                    if let Some(first) = first.take() {
+                        batch.push(first);
+                    }
+                    batch.push(output);
+                }
+                _ => {
+                    // Finish the output before processing a control record,
+                    // a gap, or a protocol error. Process that frame normally next.
+                    *lookahead = Some(frame);
+                    break;
+                }
+            }
+        }
+        let mut records = match &first {
+            Some(first) => std::slice::from_ref(first),
+            None => &batch,
+        };
+        if records.iter().any(|output| !output.bytes.0.is_empty()) {
+            sink.observed_execution();
+        }
+        while !records.is_empty() {
+            let delivered = sink.output_pass(records)?;
+            if delivered == 0 || delivered > records.len() {
+                return Err(Error::Protocol("invalid output pass length".into()));
+            }
+            let seq = records[delivered - 1].seq;
+            let point = self.point.as_mut().unwrap();
+            point.last_seq = Some(seq);
+            point.last_output_seq = Some(seq);
+            records = &records[delivered..];
+        }
+        Ok(true)
     }
 
     /// First-seen wins for duplicate seqs, including conflicting duplicates.

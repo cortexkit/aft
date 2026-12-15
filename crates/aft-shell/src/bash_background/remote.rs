@@ -60,7 +60,9 @@ pub(super) use source_cancel::unknown_remote_cancel_job;
 #[cfg(unix)]
 use std::ffi::OsStr;
 #[cfg(unix)]
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io;
+#[cfg(all(unix, test))]
+use std::io::Write;
 use std::path::PathBuf;
 #[cfg(unix)]
 pub(super) use terminal_proof::{
@@ -1367,6 +1369,11 @@ impl TaskSink {
                 stderr: stderr_dirty,
                 unknown: unknown_dirty,
             },
+            written: output_progress::WrittenOutput {
+                stdout: Some(stdout_len),
+                stderr: Some(stderr_len),
+                unknown: Some(unknown_len),
+            },
             output_progress: OutputProgress {
                 stdout_len,
                 stderr_len,
@@ -1877,31 +1884,10 @@ impl OutputSink for TaskSink {
         Ok(())
     }
     fn output(&mut self, seq: u64, stream: OutputStream, bytes: &[u8]) -> io::Result<()> {
-        let stdout = stream == OutputStream::Stdout;
-        let offset = if stdout {
-            self.output_progress.stdout_len
-        } else {
-            self.output_progress.stderr_len
-        };
-        if self.drop_output_over_limit(seq, Some(&stream), offset, bytes.len() as u64)? {
-            return Ok(());
-        }
-        let file = if stdout {
-            &mut self.stdout
-        } else {
-            &mut self.stderr
-        };
-        file.seek(SeekFrom::Start(offset))?;
-        if stdout {
-            self.dirty.stdout = true;
-        } else {
-            self.dirty.stderr = true;
-        }
-        file.write_all(bytes)?;
-        file.set_len(offset + bytes.len() as u64)?;
-        self.progress(seq, Some(stream), offset + bytes.len() as u64)?;
-        let _ = self.registry.inner.wake_tx.try_send(());
-        Ok(())
+        self.write_single_output(seq, stream, bytes)
+    }
+    fn output_pass(&mut self, records: &[Output]) -> io::Result<usize> {
+        self.write_output_pass(records)
     }
     fn truncated(&mut self, before_seq: u64) -> io::Result<()> {
         self.truncate_output(before_seq, MissingRecords::NoLongerRetained)
@@ -1927,23 +1913,7 @@ impl OutputSink for TaskSink {
             return Ok(());
         }
         if !bytes.is_empty() {
-            if self.unknown.is_none() {
-                let layout = resolve_task_layout(&self.task.paths.session_dir, &self.task.task_id)?;
-                let name = OsStr::new("remote-unknown-output");
-                let file = match layout.dirs.io.open_new_file(name) {
-                    Ok(file) => file,
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        layout.dirs.io.open_file(name, true)?
-                    }
-                    Err(error) => return Err(error),
-                };
-                self.unknown = Some(file);
-            }
-            let file = self.unknown.as_mut().unwrap();
-            file.seek(SeekFrom::Start(offset))?;
-            self.dirty.unknown = true;
-            file.write_all(bytes)?;
-            file.set_len(offset + bytes.len() as u64)?;
+            self.write_unknown_output(offset, bytes)?;
         }
         self.progress(seq, None, offset + bytes.len() as u64)
     }
@@ -3644,7 +3614,7 @@ impl BgTaskRegistry {
             sink.sent_at = stream.sent_at();
             let first_attach_record = stream.is_attach() && !stream.received_frame();
             let result = tokio::select! {
-                result=stream.next(sink)=>result,
+                result=stream.next_output_pass(sink)=>result,
                 _=tokio::time::sleep(Duration::from_millis(50))=>{
                     continue;
                 }
