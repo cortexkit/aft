@@ -8519,13 +8519,10 @@ mod deferred_terminal_tests {
         let root = std::fs::canonicalize(temp.path()).expect("canonical root");
         let scope_root = root.join("src");
         std::fs::create_dir_all(&scope_root).expect("create source directory");
-        let files = (0..FILE_COUNT)
-            .map(|index| {
-                let file = scope_root.join(format!("file-{index}.ts"));
-                std::fs::write(&file, "export const value = 1;\n").expect("write source file");
-                file
-            })
-            .collect::<Vec<_>>();
+        for index in 0..FILE_COUNT {
+            let file = scope_root.join(format!("file-{index}.ts"));
+            std::fs::write(&file, "export const value = 1;\n").expect("write source file");
+        }
         let scope_roots = vec![scope_root];
         let scope = JobScope::from_roots(root.clone(), scope_roots.clone());
 
