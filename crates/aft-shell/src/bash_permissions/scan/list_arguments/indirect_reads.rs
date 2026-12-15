@@ -2,26 +2,70 @@ use super::{resolve, Path};
 use crate::bash_permissions::copy_options;
 
 const LIST_FILE_OPTIONS: &[&str] = &["files0-from", "files-from", "pathspec-from-file"];
+pub(super) const TAR_SHORT_VALUES: &str = "bCfFHIKLNQTXg";
+pub(super) const BSD_TAR_SHORT_VALUES: &str = "bCfFHIKNQTXg";
 
-pub(super) fn unresolved(program: &str, words: &[Option<String>], cwd: Option<&Path>) -> bool {
-    let program = match program {
-        "gcp" => "cp",
-        "gcpio" => "cpio",
-        "gdu" => "du",
+pub(super) fn program_family(program: &str) -> &str {
+    match program {
+        "gcp" | "uu-cp" => "cp",
+        "gcpio" | "bsdcpio" => "cpio",
+        "gdu" | "uu-du" => "du",
         "gfind" => "find",
         "ggrep" => "grep",
-        "gtar" => "tar",
+        "gtar" | "bsdtar" => "tar",
         "gxargs" => "xargs",
         _ => program,
-    };
-    let args = Args::read(program, words);
+    }
+}
 
+pub(super) fn short_values(program: &str) -> Option<&'static str> {
+    Some(match program {
+        "grep" => "ABCDdefm",
+        "rg" => "ABCEefgjMmrtT",
+        "tar" => TAR_SHORT_VALUES,
+        "zip" => "bintxO",
+        "cpio" => "CEFHIO",
+        "cp" => "St",
+        "sort" | "gsort" => "kSoTt",
+        _ => return None,
+    })
+}
+
+pub(super) fn unresolved(program: &str, words: &[Option<String>], cwd: Option<&Path>) -> bool {
+    let bsd_tar = matches!(program, "tar" | "bsdtar");
+    let program = program_family(program);
+    // On systems where tar is bsdtar, -L is a flag rather than an option
+    // that consumes a value, and -I is another name for -T.
+    (bsd_tar
+        && unresolved_args(
+            program,
+            &Args::read(program, words, BSD_TAR_SHORT_VALUES),
+            words,
+            cwd,
+            true,
+        ))
+        || unresolved_args(
+            program,
+            &Args::read(program, words, short_values(program).unwrap_or_default()),
+            words,
+            cwd,
+            false,
+        )
+}
+
+fn unresolved_args(
+    program: &str,
+    args: &Args<'_>,
+    words: &[Option<String>],
+    cwd: Option<&Path>,
+    bsd_tar: bool,
+) -> bool {
     // These options and stdin readers take names from data the shell scan
     // cannot inspect. Require one-time approval rather than opening that data.
     if args.has_long(LIST_FILE_OPTIONS)
         || match program {
-            "tar" => args.has_short('T'),
-            "zip" => args.has_short('@'),
+            "tar" => args.has_short('T') || (bsd_tar && args.has_short('I')),
+            "zip" => args.has_short('@') || args.has_long(&["names-stdin"]),
             "cpio" => {
                 args.has_short('o')
                     || args.has_short('p')
@@ -53,8 +97,20 @@ pub(super) fn unresolved(program: &str, words: &[Option<String>], cwd: Option<&P
         "rg" if args.has_short('L') || args.has_long(&["follow"]) => {
             reads_tree(args.search_paths(), true)
         }
-        "cp" => copy_options::readings(program, words).is_some_and(|readings| {
-            readings.iter().any(|reading| {
+        "cp" => {
+            let gnu = copy_options::readings(program, words);
+            let conservative = gnu.is_none()
+                && (args.has_short('r')
+                    || args.has_short('R')
+                    || args.has_short('a')
+                    || args.has_long(&["recursive", "archive"]))
+                && args.has_long(&["dereference", "dereference-command-line"])
+                && reads_tree(&args.operands, false);
+            let bsd = gnu
+                .is_none()
+                .then(|| copy_options::bsd_cp_reading(words))
+                .flatten();
+            gnu.into_iter().flatten().chain(bsd).any(|reading| {
                 reading.has(&["-r", "-R", "-a", "--recursive", "--archive"])
                     && reading.has(&["-L", "-H", "--dereference", "--dereference-command-line"])
                     && reading.split().is_some_and(|(_, sources)| {
@@ -63,18 +119,24 @@ pub(super) fn unresolved(program: &str, words: &[Option<String>], cwd: Option<&P
                             .flatten()
                             .any(|path| possible_directory(path, cwd))
                     })
-            })
-        }),
+            }) || conservative
+        }
         "du" if args.has_short('L') || args.has_long(&["dereference"]) => {
             reads_tree(&args.operands, true)
         }
-        "zip"
-            if (args.has_short('r') || args.has_long(&["recurse-paths"]))
-                && (!args.zip_stores_links || args.zip_disables_store_links) =>
-        {
-            reads_tree(args.operands.get(1..).unwrap_or_default(), false)
+        "zip" if !args.zip_stores_links || args.zip_disables_store_links => {
+            // Pattern recursion starts at the current folder rather than at
+            // a directory supplied as an operand.
+            args.has_short('R')
+                || args.has_long(&["recurse-patterns"])
+                || ((args.has_short('r') || args.has_long(&["recurse-paths"]))
+                    && reads_tree(args.operands.get(1..).unwrap_or_default(), false))
         }
-        "tar" if args.has_short('h') || args.has_long(&["dereference"]) => {
+        "tar"
+            if args.has_short('h')
+                || args.has_long(&["dereference"])
+                || (bsd_tar && args.has_short('L')) =>
+        {
             // After -C, an operand may be relative to a different directory.
             args.has_short('C') || args.has_long(&["directory"]) || reads_tree(&args.operands, true)
         }
@@ -97,9 +159,12 @@ fn follows_find(words: &[Option<String>], cwd: Option<&Path>) -> bool {
     let mut words = words.iter().flatten().map(String::as_str);
     while let Some(word) = words.next() {
         match word {
-            "-L" if !rooted => follows = true,
-            "-H" | "-P" | "-E" | "-X" | "-s" | "-x" | "-O0" | "-O1" | "-O2" | "-O3" | "--"
-                if !rooted => {}
+            "-D" if !rooted => {
+                words.next();
+            }
+            "-O0" | "-O1" | "-O2" | "-O3" | "--" if !rooted => {}
+            word if !rooted && word.starts_with("-D") => {}
+            word if !rooted && find_flags(word) => follows |= word.contains('L'),
             "-f" => {
                 rooted = true;
                 directory |= words
@@ -119,6 +184,12 @@ fn follows_find(words: &[Option<String>], cwd: Option<&Path>) -> bool {
     follows && (!rooted || directory)
 }
 
+fn find_flags(word: &str) -> bool {
+    word.strip_prefix('-').is_some_and(|flags| {
+        !flags.is_empty() && flags.chars().all(|flag| "HLPEXdsx".contains(flag))
+    })
+}
+
 #[derive(Default)]
 struct Args<'a> {
     short: Vec<char>,
@@ -129,17 +200,9 @@ struct Args<'a> {
 }
 
 impl<'a> Args<'a> {
-    fn read(program: &str, words: &'a [Option<String>]) -> Self {
+    fn read(program: &str, words: &'a [Option<String>], short_values: &str) -> Self {
         // Skip values rather than mistaking a pattern or archive name for
         // option letters. Short options can share a word up to its first value.
-        let short_values = match program {
-            "grep" => "ABCDdefm",
-            "rg" => "ABCEefgjMmrtT",
-            "tar" => "bCfFHIKLNQTXg",
-            "zip" => "bintx",
-            "cpio" => "CEFHIO",
-            _ => "",
-        };
         let mut args = Self::default();
         let mut words = words.iter().flatten().map(String::as_str).peekable();
         if program == "tar" {
@@ -200,7 +263,9 @@ impl<'a> Args<'a> {
     }
 
     fn has_long(&self, names: &[&str]) -> bool {
-        self.long.iter().any(|name| names.contains(name))
+        // GNU tools can accept abbreviated options; do not rely on an
+        // abbreviation being ambiguous in the version that will run.
+        self.long.iter().any(|name| long_prefix(names, name))
     }
 
     fn search_paths(&self) -> &[&'a str] {
@@ -212,6 +277,10 @@ impl<'a> Args<'a> {
             self.operands.get(1..).unwrap_or_default()
         }
     }
+}
+
+fn long_prefix(names: &[&str], name: &str) -> bool {
+    !name.is_empty() && names.iter().any(|listed| listed.starts_with(name))
 }
 
 fn takes_long_value(program: &str, name: &str) -> bool {
@@ -260,6 +329,10 @@ fn takes_long_value(program: &str, name: &str) -> bool {
         "tar" => matches!(
             name,
             "file" | "directory" | "exclude" | "exclude-from" | "transform" | "strip-components"
+        ),
+        "cp" => matches!(
+            name,
+            "target-directory" | "no-preserve" | "sparse" | "suffix"
         ),
         _ => false,
     }

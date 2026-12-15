@@ -4,6 +4,7 @@ use super::{AccessGrant, AccessOperation, GrantKind, Path, PathBuf, PermissionAs
 use crate::bash_parse::decode_literal_word;
 
 mod indirect_reads;
+mod option_values;
 
 struct Capture {
     project: PathBuf,
@@ -66,8 +67,8 @@ pub(super) fn collect(program: &str, args: &[String], cwd: Option<&Path>) {
 enum Candidate {
     Plain,
     ProtectedOnly,
-    ResponseFile,
-    ShortSuffix,
+    ResponseFile { may_be_missing: bool },
+    AttachedValue,
 }
 
 impl Capture {
@@ -79,6 +80,7 @@ impl Capture {
         // need not be the same when the program launches.
         self.unknown |= words.iter().any(Option::is_none);
         self.unknown |= indirect_reads::unresolved(program, &words, cwd);
+        let driver = option_values::Driver::for_program(program);
         let mut options = true;
         for word in words.iter().flatten().map(String::as_str) {
             if options && word == "--" {
@@ -98,37 +100,63 @@ impl Capture {
             };
             self.path(word, cwd, candidate);
             if let Some(value) = word.strip_prefix('@') {
-                self.path(value, cwd, ResponseFile);
+                self.path(
+                    value,
+                    cwd,
+                    ResponseFile {
+                        may_be_missing: driver.is_some(),
+                    },
+                );
             }
             if options || !word.starts_with('-') {
                 if let Some((_, value)) = word.split_once('=').filter(|(key, _)| option_key(key)) {
                     // This includes assignment-style operands such as `if=FILE`.
                     self.path(value, cwd, Plain);
                     if let Some(value) = value.strip_prefix('@') {
-                        self.path(value, cwd, ResponseFile);
+                        self.path(
+                            value,
+                            cwd,
+                            ResponseFile {
+                                may_be_missing: driver.is_some(),
+                            },
+                        );
                     }
                 }
                 if let Some(short) = word.strip_prefix('-').filter(|s| !s.starts_with('-')) {
-                    // A single dash does not tell us where the option name
-                    // ends. Check every possible value against protected files,
-                    // and use the card if any value could name an outside path.
+                    // Keep the wider protected-file check: an unrecognized
+                    // option can still contain the literal name of a denied file.
                     for (at, _) in short.char_indices().skip(1) {
-                        self.path(&short[at..], cwd, ShortSuffix);
+                        self.path(&short[at..], cwd, ProtectedOnly);
                     }
+                    option_values::attached(program, short, |value| {
+                        self.path(value, cwd, AttachedValue);
+                    });
+                }
+                if let Some(driver) = driver {
+                    self.unknown |= driver.uses_config(word);
+                    driver.forwarded_response_files(word, |value, may_be_missing| {
+                        self.path(value, cwd, ResponseFile { may_be_missing });
+                    });
                 }
             }
         }
     }
 
     fn path(&mut self, text: &str, cwd: Option<&Path>, candidate: Candidate) {
-        let response_file = matches!(candidate, Candidate::ResponseFile);
+        let response_file = matches!(candidate, Candidate::ResponseFile { .. });
+        let may_be_missing = matches!(
+            candidate,
+            Candidate::ResponseFile {
+                may_be_missing: true
+            }
+        );
         if text.is_empty() || (!response_file && remote_url(text)) {
             return;
         }
         if super::is_device_file(text) {
             // A device can supply response words even though plain device
             // operands do not need a file-access grant.
-            self.unknown |= response_file && Path::new(text).exists();
+            self.unknown |= response_file && (may_be_missing || Path::new(text).exists());
             return;
         }
         if text.split_once(':').is_some_and(|(scheme, rest)| {
@@ -148,11 +176,13 @@ impl Capture {
         };
         super::record_omitted_target(&path, AccessOperation::Read, kind);
         match candidate {
-            Candidate::ShortSuffix => self.unknown |= !super::within(&path, &self.project),
+            Candidate::AttachedValue => self.unknown |= !super::within(&path, &self.project),
             Candidate::ProtectedOnly => {}
-            Candidate::Plain | Candidate::ResponseFile => {
+            Candidate::Plain | Candidate::ResponseFile { .. } => {
                 // A response file can contain more paths than the shell sees.
-                self.unknown |= response_file && kind == GrantKind::File && path.exists();
+                // Compiler and linker response files can be created earlier in the line.
+                self.unknown |=
+                    response_file && kind == GrantKind::File && (may_be_missing || path.exists());
                 self.candidates.push(AccessGrant {
                     path,
                     operation: AccessOperation::Read,

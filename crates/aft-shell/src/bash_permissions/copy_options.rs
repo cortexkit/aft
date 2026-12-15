@@ -429,6 +429,13 @@ pub(super) fn readings(program: &str, words: &[Option<String>]) -> Option<Vec<Re
     Some(readings)
 }
 
+/// A BSD-only option can invalidate the GNU write analysis without making
+/// the BSD reading unavailable to the saved-program argument check.
+#[cfg(unix)]
+pub(super) fn bsd_cp_reading(words: &[Option<String>]) -> Option<Reading> {
+    read(&CP, words, false, true, false)
+}
+
 /// One reading of `words`; `None` when the tool refuses them. `permute`
 /// reads options after operands (GNU without `POSIXLY_CORRECT`, rsync).
 /// `bsd` reads the BSD tool's options.
