@@ -23,6 +23,7 @@ pub mod position;
 pub mod pull_params;
 pub mod registry;
 pub mod roots;
+mod sourcekit;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;
@@ -79,6 +80,21 @@ impl From<std::io::Error> for LspError {
 impl From<serde_json::Error> for LspError {
     fn from(value: serde_json::Error) -> Self {
         Self::Json(value)
+    }
+}
+
+pub(crate) fn merge_json_override(base: &mut serde_json::Value, override_value: serde_json::Value) {
+    match (base, override_value) {
+        (serde_json::Value::Object(base), serde_json::Value::Object(override_fields)) => {
+            for (key, value) in override_fields {
+                if let Some(existing) = base.get_mut(&key) {
+                    merge_json_override(existing, value);
+                } else {
+                    base.insert(key, value);
+                }
+            }
+        }
+        (base, value) => *base = value,
     }
 }
 

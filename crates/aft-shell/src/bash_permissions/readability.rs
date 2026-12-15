@@ -11,9 +11,9 @@ mod lines;
 mod numbers;
 mod words;
 use super::{executable_case::ExecutableNames, indirect::ShellSyntax};
-use commands::Assignment;
+use commands::{Assignment, CommandCheck};
 pub(super) use numbers::integer;
-pub(super) use words::bare_comparison_word;
+pub(super) use words::{bare_comparison_word, locale_quote};
 use words::{children, fields, fixed, name, text};
 
 #[derive(Default)]
@@ -81,6 +81,39 @@ struct Checker<'a> {
     readable: Readable,
 }
 
+/// Whether the parse's word boundaries can be used even if a later command
+/// or shell construct cannot be modeled.
+pub(super) fn trusted_boundaries(root: Node<'_>, source: &str, syntax: ShellSyntax) -> bool {
+    // The Bash grammar does not model zsh, whether it runs the line or a payload.
+    if syntax == ShellSyntax::Zsh {
+        return false;
+    }
+    if source.bytes().any(|b| matches!(b, b'\0' | b'\r' | 11 | 12)) {
+        return false;
+    }
+    if syntax == ShellSyntax::Posix && has_posix_divergence(root) {
+        return false;
+    }
+    if syntax == ShellSyntax::Bun && !bun_simple_commands(root, source) {
+        return false;
+    }
+    // No command owns the words after the target, so no argv shows them.
+    if super::redirect_args::orphaned(root) {
+        return false;
+    }
+    // Commands in a function definition's redirect words run at each call,
+    // in the directory of that moment, which the scan does not resolve them
+    // in.
+    if super::redirect_args::function_redirects(root)
+        .into_iter()
+        .any(super::redirect_args::runs_commands)
+    {
+        return false;
+    }
+    // A newline the grammar reads differently from bash can hide commands.
+    !lines::joins_lines(root, source)
+}
+
 pub(super) fn check(
     root: Node<'_>,
     source: &str,
@@ -90,36 +123,6 @@ pub(super) fn check(
     launch_names: Option<&HashSet<String>>,
     check_local_paths: bool,
 ) -> Option<Readable> {
-    // The Bash grammar does not model zsh, whether it runs the line or a payload.
-    if syntax == ShellSyntax::Zsh {
-        return None;
-    }
-    if source.bytes().any(|b| matches!(b, b'\0' | b'\r' | 11 | 12)) {
-        return None;
-    }
-    if syntax == ShellSyntax::Posix && has_posix_divergence(root) {
-        return None;
-    }
-    if syntax == ShellSyntax::Bun && !bun_simple_commands(root, source) {
-        return None;
-    }
-    // No command owns the words after the target, so no argv shows them.
-    if super::redirect_args::orphaned(root) {
-        return None;
-    }
-    // Commands in a function definition's redirect words run at each call,
-    // in the directory of that moment, which the scan does not resolve them
-    // in.
-    if super::redirect_args::function_redirects(root)
-        .into_iter()
-        .any(super::redirect_args::runs_commands)
-    {
-        return None;
-    }
-    // A newline the grammar reads differently from bash can hide commands.
-    if lines::joins_lines(root, source) {
-        return None;
-    }
     let classify = |launch_names: Option<&HashSet<String>>| {
         let mut checker = Checker {
             source,
@@ -155,6 +158,32 @@ pub(super) fn check(
     } else {
         Some(readable)
     }
+}
+
+/// Interpret one command to recover literal paths, without assuming anything
+/// about inherited exports or the current directory.
+pub(super) fn check_command_for_path_recovery<'a>(
+    node: Node<'_>,
+    source: &'a str,
+    input_tail: bool,
+    syntax: ShellSyntax,
+    names: ExecutableNames,
+    functions: HashSet<&'a str>,
+    local: bool,
+) -> Option<Readable> {
+    let mut checker = Checker {
+        source,
+        syntax,
+        input_tail,
+        names,
+        launch_names: None,
+        check_local_paths: true,
+        functions,
+        may_change_cwd: false,
+        readable: Readable::default(),
+    };
+    checker.command(node, local, CommandCheck::RecoverPaths)?;
+    Some(checker.readable)
 }
 
 fn bun_simple_commands(node: Node<'_>, source: &str) -> bool {
@@ -268,7 +297,7 @@ impl<'a> Checker<'a> {
                 }
                 Some(())
             }
-            "command" => self.command(node, local),
+            "command" => self.command(node, local, CommandCheck::Full),
             "declaration_command" => self.declaration(node, local),
             "unset_command" => self.unset(children(node).filter(Node::is_named)),
             "variable_assignment" => self.assignment(node, Assignment::Local, local),

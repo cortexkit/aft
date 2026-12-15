@@ -193,12 +193,12 @@ impl super::AppContext {
         local_shell: bool,
     ) -> Result<(), Response> {
         use crate::access_policy::AskRoute;
-        use crate::bash_permissions::PermissionKind::ExternalDirectory;
+        use crate::bash_permissions::{PermissionAsk, PermissionKind::ExternalDirectory};
 
-        let has_targets = asks
+        let has_external_targets = asks
             .iter()
             .any(|ask| ask.kind == ExternalDirectory && !ask.targets.is_empty());
-        if !has_targets {
+        if !has_external_targets && !asks.iter().any(PermissionAsk::has_refusal_only_targets) {
             return Ok(());
         }
         let config = self.config();
@@ -212,7 +212,7 @@ impl super::AppContext {
         if rule == OutsideRoots::Ask || (!local_shell && rule != OutsideRoots::Deny) {
             return Ok(());
         }
-        if rule == OutsideRoots::Deny && !has_targets {
+        if rule != OutsideRoots::Deny && !has_external_targets {
             return Ok(());
         }
         if rule == OutsideRoots::Allow
@@ -234,7 +234,7 @@ impl super::AppContext {
         if rule == OutsideRoots::Deny {
             for target in asks
                 .iter()
-                .filter(|ask| ask.kind == ExternalDirectory)
+                .filter(|ask| ask.kind == ExternalDirectory || ask.has_refusal_only_targets())
                 .flat_map(|ask| &ask.targets)
             {
                 if policy.decide_capability(
@@ -266,6 +266,67 @@ impl super::AppContext {
                 });
                 !ask.targets.is_empty()
             });
+        }
+        Ok(())
+    }
+
+    /// Escape approval is not file access approval. Refuse known policy denials
+    /// even when the ordinary shell permission scan omits a project or temp path.
+    pub fn check_shell_escape_targets(
+        &self,
+        req_id: &str,
+        asks: &[crate::bash_permissions::PermissionAsk],
+        omitted: &[access_policy::AccessGrant],
+    ) -> Result<(), Response> {
+        let policy = self.access_policy(req_id)?;
+        let named = asks
+            .iter()
+            .filter(|ask| !ask.has_refusal_only_targets())
+            .flat_map(|ask| &ask.targets)
+            .map(|target| (target, false));
+        for (target, captured) in named.chain(omitted.iter().map(|target| (target, true))) {
+            let path = target.path.as_path();
+            let (operation, kind) = (target.operation, target.kind);
+            let identity = shell_policy_path(path);
+            match policy.decide_capability(operation, kind, &identity) {
+                // The ordinary outside-ask filter handles configured outside
+                // refusal, without taking away project or temp exemptions.
+                AccessDecision::Allow
+                | AccessDecision::Ask
+                | AccessDecision::Deny(AccessDenial::OutsideRoots) => {}
+                AccessDecision::Deny(AccessDenial::Floor) => {
+                    return Err(Response::error(
+                        req_id,
+                        "path_access_denied",
+                        policy.floor_denial_message(operation, &identity, path, false),
+                    ));
+                }
+                AccessDecision::Deny(reason) => {
+                    return Err(Response::error(
+                        req_id,
+                        refusal_reason(&reason),
+                        format!("path '{}' is denied by the access policy", path.display()),
+                    ));
+                }
+            }
+            // Only workers whose sandbox protects project controls have
+            // this extra restriction. Keep ordinary working-directory
+            // checks out of the recursive write check.
+            if captured && operation == AccessOperation::Write && kind == GrantKind::Subtree {
+                match policy.decide_file_write(path, &identity, true) {
+                    AccessDecision::Deny(AccessDenial::ProjectControl) => {
+                        return Err(project_control_refusal(self, req_id, path));
+                    }
+                    AccessDecision::Deny(reason @ AccessDenial::ProjectControlUnverified(..)) => {
+                        return Err(Response::error(
+                            req_id,
+                            refusal_reason(&reason),
+                            format!("path '{}' is denied by the access policy", path.display()),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
         }
         Ok(())
     }
@@ -774,6 +835,49 @@ fn outside_project_keeps_restriction_readers_and_standalone_exemptions() {
 mod tests {
     use std::os::unix::fs::symlink;
     use std::path::Path;
+
+    #[test]
+    fn shell_escape_target_check_refuses_recursive_copy_of_protected_descendants() {
+        use crate::bash_permissions::scan::{capture_omitted_targets, scan_with_project_root};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("project");
+        let private = root.join("private");
+        let public = root.join("public");
+        let assets = root.join("assets");
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::create_dir_all(public.join("assets")).unwrap();
+        std::fs::create_dir(&assets).unwrap();
+        let blocked = private.join("denied.txt");
+        std::fs::File::create(&blocked).unwrap();
+        let ctx = super::super::AppContext::new(
+            Box::new(crate::language::StubProvider),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(dir.path().join("storage")),
+                ..Default::default()
+            },
+        );
+        ctx.update_config(|cfg| cfg.sandbox.read_deny.push(blocked));
+
+        let command = format!("cp -r '{}' '{}'", private.display(), public.display());
+        let (asks, omitted) =
+            capture_omitted_targets(|| scan_with_project_root(&command, &root, &root));
+        let denied = ctx
+            .check_shell_escape_targets("escape", &asks, &omitted)
+            .expect_err("the recursive source contains a protected descendant");
+        assert_eq!(denied.data["code"], "path_access_denied");
+
+        let protected_landing = public.join("assets/denied.txt");
+        std::fs::File::create(&protected_landing).unwrap();
+        ctx.update_config(|cfg| cfg.sandbox.read_deny.push(protected_landing));
+        let (asks, omitted) =
+            capture_omitted_targets(|| scan_with_project_root("cp -r assets public", &root, &root));
+        let denied = ctx
+            .check_shell_escape_targets("escape", &asks, &omitted)
+            .expect_err("the landing tree contains a protected descendant");
+        assert_eq!(denied.data["code"], "path_access_denied");
+    }
 
     #[test]
     fn ordinary_paths_keep_working_through_a_linked_project_parent() {

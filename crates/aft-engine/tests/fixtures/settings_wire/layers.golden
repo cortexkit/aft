@@ -125,6 +125,7 @@
 /remote_exec: all
 /remote_exec/default_demand: user
 /remote_exec/enabled: lower_only [false,true]
+/restrict_to_project_root: user
 /revision_reads: all
 /sandbox: all
 /sandbox/escape: user raise_only ["allow","ask"]

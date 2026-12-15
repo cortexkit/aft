@@ -27,6 +27,22 @@ pub const OMITTED_ARGUMENTS_MARKER: &str = "…";
 
 pub use crate::protocol::{LiveDescendant, LiveDescendantsUnavailable};
 
+#[cfg(target_os = "macos")]
+pub mod macos_ancestry;
+
+/// What a timeout cleanup could verify about the processes it tried to stop.
+#[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct TimeoutCleanup {
+    pub incomplete: bool,
+    pub observed_survivors: usize,
+}
+
+impl TimeoutCleanup {
+    pub fn is_unconfirmed(&self) -> bool {
+        self.incomplete || self.observed_survivors != 0
+    }
+}
+
 /// One check of a task's process group.
 #[derive(Debug, Clone)]
 pub struct GroupListing {
@@ -1465,6 +1481,7 @@ fn an_exiting_process_counts_as_exited_before_it_is_a_zombie() {
         comm: "sleep".into(),
         ruid: 0,
         pgid: 1,
+        ppid: 1,
         state: 2, // SRUN
         flags: P_WEXIT,
         started_at_us: Some(1),
@@ -1500,6 +1517,7 @@ fn macos_kinfo_reads_this_process() {
     let info = macos_kinfo(std::process::id()).expect("own process info");
     assert_eq!(info.ruid, unsafe { libc::getuid() });
     assert_eq!(info.pgid, unsafe { libc::getpgrp() });
+    assert_eq!(info.ppid, unsafe { libc::getppid() } as u32);
     assert_ne!(info.state, SZOMB, "the test process cannot be a zombie");
     assert!(!info.has_exited(), "the test process has not exited");
     assert_eq!(
