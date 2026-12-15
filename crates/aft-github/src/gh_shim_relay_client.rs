@@ -365,6 +365,21 @@ impl RefusalFacts {
 }
 
 fn refusal_text(origin: &str, code: &str, facts: &RefusalFacts, budget_ms: Option<u64>) -> String {
+    if origin == "Plexus" && facts.not_sent && facts.legs_sent.is_empty() {
+        match code {
+            "pending_approval" => {
+                return "The bot write is waiting for approval. Nothing was sent to GitHub. \
+                        The person must approve it; don't repeat the command now."
+                    .into();
+            }
+            "approval_expired" => {
+                return "Approval for the bot write expired. Nothing was sent to GitHub. \
+                        Ask the person for a new approval; don't repeat the command now."
+                    .into();
+            }
+            _ => {}
+        }
+    }
     let prefix = code_prefix(code);
     let digest_refusal =
         prefix == crate::gh_shim_relay::ACTION_DIGEST_UNSUPPORTED && facts.not_sent;
@@ -533,6 +548,18 @@ pub(super) fn parse_reply(bytes: &[u8]) -> Reply {
                     generation,
                     result: result.get("result").cloned().unwrap_or(Value::Null),
                 },
+                // The approval gate runs before dispatch to GitHub. The shim
+                // reports that state without polling or resending the write.
+                Some("pending_approval") => Reply::Refused {
+                    code: "pending_approval".to_string(),
+                    stage: PLEXUS_REPLY_STAGE.to_string(),
+                    message: String::new(),
+                    generation,
+                    facts: RefusalFacts {
+                        not_sent: true,
+                        ..RefusalFacts::from_reply(&result)
+                    },
+                },
                 Some("refused")
                     if result
                         .get("legs_sent")
@@ -575,13 +602,19 @@ pub(super) fn parse_reply(bytes: &[u8]) -> Reply {
                     }
                 }
                 Some("refused") => match facade_refusal_code(&reply) {
-                    Some(code) => Reply::Refused {
-                        code: code.to_string(),
-                        stage: PLEXUS_REPLY_STAGE.to_string(),
-                        message: String::new(),
-                        generation,
-                        facts: RefusalFacts::from_reply(&result),
-                    },
+                    Some(code) => {
+                        let mut facts = RefusalFacts::from_reply(&result);
+                        // Expired approval is a pre-dispatch refusal even
+                        // when the reply omits the transmission field.
+                        facts.not_sent |= code == "approval_expired";
+                        Reply::Refused {
+                            code: code.to_string(),
+                            stage: PLEXUS_REPLY_STAGE.to_string(),
+                            message: String::new(),
+                            generation,
+                            facts,
+                        }
+                    }
                     None => Reply::Malformed("plexus refused without a refusal_code".to_string()),
                 },
                 // New statuses need an explicit contract before they can authorize
