@@ -25,6 +25,44 @@ fn refusing(f: &Fixture, rel: &str) -> impl FnMut(&Path, &Path) -> Result<(), Pr
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn linux_refuses_language_runtime_shebangs() {
+    let f = Fixture::new();
+    f.add_tools(&[
+        "env",
+        "python3.13",
+        "nodejs",
+        "bun",
+        "deno",
+        "ruby3.3",
+        "perl",
+        "php8.4",
+        "lua5.4",
+    ]);
+    for runtime in [
+        "python3.13",
+        "nodejs",
+        "bun",
+        "deno",
+        "ruby3.3",
+        "perl",
+        "php8.4",
+        "lua5.4",
+    ] {
+        let direct = format!("#!{}", f.path(&format!("bin/{runtime}")).display());
+        let via_env = format!("#!{} {runtime}", f.path("bin/env").display());
+        for line in [direct, via_env] {
+            script(&f, "tools/tool", &line);
+            assert_eq!(
+                f.analyze("@/tools/tool"),
+                Err(NotProvable::Dispatcher),
+                "{runtime}: {line}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_script_interpreter_must_pass_the_program_check() {
     let f = Fixture::new();
     f.add_tools(&["python3"]);

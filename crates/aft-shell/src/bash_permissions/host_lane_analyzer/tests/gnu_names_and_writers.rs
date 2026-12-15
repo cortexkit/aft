@@ -76,6 +76,73 @@ fn time_and_flock_refuse_options_that_write_files() {
 }
 
 #[test]
+fn uutils_wrappers_model_their_child_and_refuse_multicall() {
+    let f = Fixture::new();
+    f.add_tools(&[
+        "uu-coreutils",
+        "uu-env",
+        "uu-timeout",
+        "uu-nohup",
+        "uu-nice",
+        "uu-stdbuf",
+        "uu-chroot",
+        "prog",
+    ]);
+    f.programs(
+        "uu-env @/bin/prog; uu-timeout 5 @/bin/prog; uu-nohup @/bin/prog; uu-nice @/bin/prog; uu-stdbuf -oL @/bin/prog",
+        &["bin/uu-env", "bin/uu-timeout", "bin/uu-nohup", "bin/uu-nice", "bin/uu-stdbuf", "bin/prog"],
+    );
+    f.refuses(&[
+        ("uu-coreutils --version", NotProvable::Dispatcher),
+        ("uu-chroot . @/bin/prog", NotProvable::Dispatcher),
+    ]);
+}
+
+#[test]
+fn updatedb_is_not_a_list_program() {
+    let f = Fixture::new();
+    f.add_tools(&["updatedb", "gupdatedb", "updatedb.findutils"]);
+    f.refuses(&[
+        ("updatedb --help", NotProvable::Dispatcher),
+        ("gupdatedb --help", NotProvable::Dispatcher),
+        ("updatedb.findutils --help", NotProvable::Dispatcher),
+    ]);
+}
+
+#[test]
+fn split_and_install_refuse_command_options_but_accept_plain_calls() {
+    let f = Fixture::new();
+    f.add_tools(&["split", "gsplit", "install", "ginstall"]);
+    f.refuses(&[
+        ("split --filter=placeholder", NotProvable::Dispatcher),
+        ("gsplit input --f placeholder", NotProvable::Dispatcher),
+        (
+            "install -s --strip-program placeholder",
+            NotProvable::Dispatcher,
+        ),
+        (
+            "ginstall -s --strip-prog=placeholder",
+            NotProvable::Dispatcher,
+        ),
+    ]);
+    f.programs(
+        "split -l 4 input; gsplit -b 1K input; install -m 644 src dest; ginstall --strip src dest",
+        &["bin/split", "bin/gsplit", "bin/install", "bin/ginstall"],
+    );
+}
+
+#[test]
+fn find_refuses_delete_as_an_action_but_not_as_predicate_data() {
+    let f = Fixture::new();
+    f.add_tools(&["find", "gfind"]);
+    f.refuses(&[
+        ("find . -delete", NotProvable::WrapperGrammar),
+        ("gfind . -name fixture -delete", NotProvable::WrapperGrammar),
+    ]);
+    f.programs("find . -name -delete -print", &["bin/find"]);
+}
+
+#[test]
 fn runners_named_by_the_third_review_are_dispatchers() {
     use NotProvable::Dispatcher;
     let f = Fixture::new();

@@ -61,6 +61,7 @@ fn grant_revoke_gate_withholds_programs_after_a_stale_probe() {
 #[derive(Default)]
 struct FakeBus {
     polled: Notify,
+    undelivered: std::sync::atomic::AtomicU64,
     acked: AtomicBool,
     reject_publish: AtomicBool,
     trace: Mutex<Vec<&'static str>>,
@@ -71,7 +72,10 @@ impl Bus for FakeBus {
     async fn pending(&self) -> Result<(u64, usize), &'static str> {
         // The dead instance fetched the only message, but never acked it.
         self.polled.notify_one();
-        Ok((0, usize::from(!self.acked.load(Ordering::Acquire))))
+        Ok((
+            self.undelivered.load(Ordering::Acquire),
+            usize::from(!self.acked.load(Ordering::Acquire)),
+        ))
     }
 
     async fn publish(&self, sequence: u64, body: Vec<u8>) -> Result<(), &'static str> {
@@ -84,6 +88,32 @@ impl Bus for FakeBus {
             .lock()
             .push(serde_json::from_slice(&body).unwrap());
         Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_consecutive_probes_with_undelivered_revokes_withhold_programs() {
+    let gate = Arc::new(Gate::default());
+    let _running = gate.begin().unwrap();
+    let _session = gate.session();
+    gate.drained();
+    let bus = Arc::new(FakeBus::default());
+    bus.acked.store(true, Ordering::Release);
+    let mut reader = FakeReader {
+        bus: bus.clone(),
+        redeliver: Arc::new(Notify::new()),
+        delivered: true,
+    };
+    let pull = next(&mut reader, bus.as_ref(), &gate);
+    tokio::pin!(pull);
+    for (pending, ready) in [(1, true), (0, true), (1, true), (2, false), (0, true)] {
+        bus.undelivered.store(pending, Ordering::Release);
+        tokio::select! {
+            biased;
+            _ = &mut pull => panic!("the pull must stay waiting for delivery"),
+            _ = bus.polled.notified() => {},
+        }
+        assert_eq!(gate.programs_ready(), ready, "pending: {pending}");
     }
 }
 
