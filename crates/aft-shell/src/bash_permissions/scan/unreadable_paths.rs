@@ -152,7 +152,7 @@ impl Recovery<'_> {
                 }
             } else if FILE_COMMANDS.contains(&program.as_ref()) && program != "cd" {
                 let exemption = (program == "cat").then_some(self.read_exemption).flatten();
-                for (word, operation) in file_operands(&program, &parts(), &words, None) {
+                for (word, operation, _) in file_operands(&program, &parts(), &words, None) {
                     report(word.literal_absolute_target(), operation, exemption);
                 }
             }

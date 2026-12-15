@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use tree_sitter::Node;
 
-use crate::access_policy::AccessOperation;
+use crate::access_policy::{AccessOperation, GrantKind};
 
 use super::super::{
     copied_links, copy_options, created_links, msys_path, option_paths, readability::Readable,
@@ -45,9 +45,10 @@ pub(super) fn file_operands<'a>(
     parts: &'a [Part],
     words: &[&'a str],
     cwd: Option<&Path>,
-) -> Vec<(PathWord<'a>, AccessOperation)> {
+) -> Vec<(PathWord<'a>, AccessOperation, GrantKind)> {
     use option_paths::OptionPath;
     use AccessOperation::{Read, Write};
+    use GrantKind::{File, Subtree};
 
     let generic = || {
         path_args(parts).map(PathWord::Raw).chain(
@@ -67,19 +68,29 @@ pub(super) fn file_operands<'a>(
             .collect();
         if let Some(readings) = copy_options::readings(head, &literal) {
             let mut paths = Vec::new();
-            let mut add = |word, operation| {
-                if let Some((_, prior)) = paths.iter_mut().find(|(path, _)| path == &word) {
+            let mut add = |word, operation, kind| {
+                if let Some((_, prior, scope)) = paths.iter_mut().find(|(path, _, _)| path == &word)
+                {
                     if operation == Write {
                         *prior = Write;
                     }
+                    if kind == Subtree {
+                        *scope = Subtree;
+                    }
                 } else {
-                    paths.push((word, operation));
+                    paths.push((word, operation, kind));
                 }
             };
             let mut unresolved = false;
+            let mut unresolved_kind = File;
             for reading in &readings {
                 let directories = head == "install" && reading.has(&["-d", "--directory"]);
                 let links = head == "cp" && reading.has(&["-l", "--link", "-s", "--symbolic-link"]);
+                let kind = if super::recursive_operands::copy_recurses(head, reading) {
+                    Subtree
+                } else {
+                    File
+                };
                 let preserves = head == "cp"
                     && reading.has(&[
                         "-a",
@@ -107,16 +118,23 @@ pub(super) fn file_operands<'a>(
                         add(
                             PathWord::Literal(source.clone()),
                             if writes { Write } else { Read },
+                            kind,
                         );
                     } else {
                         unresolved = true;
+                        if kind == Subtree {
+                            unresolved_kind = Subtree;
+                        }
                     }
                 }
                 if let Some(destination) = destination {
                     if let Some(destination) = destination {
-                        add(PathWord::Literal(destination.clone()), Write);
+                        add(PathWord::Literal(destination.clone()), Write, kind);
                     } else {
                         unresolved = true;
+                        if kind == Subtree {
+                            unresolved_kind = Subtree;
+                        }
                     }
                 }
             }
@@ -131,7 +149,7 @@ pub(super) fn file_operands<'a>(
                         PathWord::Unknown => true,
                     };
                     if unresolved {
-                        add(word, Write);
+                        add(word, Write, unresolved_kind);
                     }
                 }
             }
@@ -143,7 +161,8 @@ pub(super) fn file_operands<'a>(
     } else {
         Write
     };
-    generic().map(|word| (word, operation)).collect()
+    let kind = super::recursive_operands::file_command_scope(head, words);
+    generic().map(|word| (word, operation, kind)).collect()
 }
 
 pub(super) fn copy_path(word: &str, cwd: Option<&Path>) -> Result<Option<PathBuf>, ()> {

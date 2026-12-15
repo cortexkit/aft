@@ -6,7 +6,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::context::AppContext;
-use crate::protocol::{RawRequest, Response, ERROR_PERMISSION_REQUIRED};
+#[cfg(all(unix, test))]
+use crate::protocol::ERROR_PERMISSION_REQUIRED;
+use crate::protocol::{RawRequest, Response};
 
 // Foreground bash no longer has a 30s default kill cap. When `params.timeout`
 // is `None`, the spawn path passes `None` through and the registry applies
@@ -494,6 +496,54 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
             }
         };
         let shell_path = std::fs::canonicalize(&shell_path).unwrap_or_else(|_| shell_path.clone());
+        let no_responder = crate::bash_permissions::no_shell_permission_responder();
+        let escape_grant = params
+            .permissions_granted
+            .iter()
+            .find(|grant| grant.starts_with("esc_"));
+        if params.escape_sandbox.is_some() && (no_responder || escape_grant.is_none()) {
+            // Host questions come before escape approval. A call without a
+            // host responder still needs a safety scan before approval and launch.
+            let scan = || {
+                scanner_permission_asks(
+                    &params,
+                    ctx,
+                    analysis_command,
+                    analysis_workdir,
+                    req.session(),
+                    no_responder,
+                    None,
+                    crate::agent_child_env::bash_launch_locale_is_safe(None),
+                    may_use_cdpath,
+                )
+            };
+            let mut asks = if no_responder {
+                let (asks, omitted) = crate::bash_permissions::scan::capture_omitted_targets(scan);
+                if let Err(response) = ctx.check_shell_escape_targets(&req.id, &asks, &omitted) {
+                    return response;
+                }
+                asks
+            } else {
+                scan()
+            };
+            if let Err(response) =
+                ctx.filter_bash_outside_asks(&req.id, &mut asks, local_trusted_shell)
+            {
+                return response;
+            }
+            if no_responder {
+                retain_escape_safety_asks(ctx, &mut asks);
+            }
+            if (no_responder && !asks.is_empty())
+                || !permissions_granted_cover(&asks, &params.permissions_granted)
+            {
+                return crate::bash_permissions::permission_required(
+                    &req.id,
+                    &params.command,
+                    asks,
+                );
+            }
+        }
         let mut overrides = params.env.clone();
         let child_storage =
             crate::bash_background::storage_dir(ctx.config().storage_dir.as_deref());
@@ -506,11 +556,7 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         }
         let mut environment =
             crate::sandbox_spawn::approved_payload_environment(&overrides, &std::env::temp_dir());
-        if let Some(grant_id) = params
-            .permissions_granted
-            .iter()
-            .find(|grant| grant.starts_with("esc_"))
-        {
+        if let Some(grant_id) = escape_grant {
             if let Some(snapshot) = crate::sandbox_spawn::frozen_provider_approval(
                 ctx,
                 grant_id,
@@ -530,29 +576,6 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
             });
             spawn_workdir = cwd;
         } else {
-            // The approved escape reruns with only its own grant added, and the
-            // shell scanner still checks that rerun. Ask the scanner's
-            // questions first, so the caller answers them before the person
-            // is asked to approve the escape.
-            let mut asks = scanner_permission_asks(
-                &params,
-                ctx,
-                analysis_command,
-                analysis_workdir,
-                req.session(),
-                false,
-                None,
-                crate::agent_child_env::bash_launch_locale_is_safe(None),
-                may_use_cdpath,
-            );
-            if let Err(response) =
-                ctx.filter_bash_outside_asks(&req.id, &mut asks, local_trusted_shell)
-            {
-                return response;
-            }
-            if !permissions_granted_cover(&asks, &params.permissions_granted) {
-                return scanner_permission_required(&req.id, asks);
-            }
             let mut snapshot = None;
             if ctx.config().shell.env_provider.is_some() {
                 let mut overrides = params.env.clone();
@@ -672,10 +695,19 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
     {
         return response;
     }
+    if host_escalation.is_some() && crate::bash_permissions::no_shell_permission_responder() {
+        // The escape branch above already refused this rerun's remaining
+        // safety asks; the person's card approved the command itself.
+        retain_escape_safety_asks(ctx, &mut permission_asks);
+    }
     let scanner_requires_approval = !permission_asks.is_empty()
         && !permissions_granted_cover(&permission_asks, &params.permissions_granted);
     if !defer_permission_asks && scanner_requires_approval {
-        return scanner_permission_required(&req.id, permission_asks);
+        return crate::bash_permissions::permission_required(
+            &req.id,
+            &params.command,
+            permission_asks,
+        );
     }
 
     // Rewrite (cat→read, grep→grep tool, append→edit, …) resolves relative
@@ -984,16 +1016,27 @@ fn scanner_permission_asks(
     }
 }
 
-fn scanner_permission_required(
-    id: &str,
-    asks: Vec<crate::bash_permissions::PermissionAsk>,
-) -> Response {
-    Response::error_with_data(
-        id,
-        ERROR_PERMISSION_REQUIRED,
-        "bash command requires permission",
-        json!({ "asks": asks }),
-    )
+/// The asks that survive an escape on a route with nobody to answer shell
+/// questions. The server turns the scanner on for every head's escape, so it
+/// emits a plain Bash pattern ask for any command, there only for host
+/// allow/ask/deny rules. The person's escape card approves the exact command,
+/// so drop those plain patterns unless `bash_permissions` is configured. Keep
+/// every other kind of ask, and Bash asks that carry a reason, cannot be read,
+/// have no reusable pattern, or name a target path.
+fn retain_escape_safety_asks(
+    ctx: &AppContext,
+    asks: &mut Vec<crate::bash_permissions::PermissionAsk>,
+) {
+    if ctx.config().bash_permissions {
+        return;
+    }
+    asks.retain(|ask| {
+        ask.kind != crate::bash_permissions::PermissionKind::Bash
+            || ask.reason.is_some()
+            || ask.unreadable
+            || ask.always.is_empty()
+            || !ask.targets.is_empty()
+    });
 }
 
 fn conservative_powershell_permission_asks(
@@ -1718,7 +1761,8 @@ mod tests {
         asks: &[crate::bash_permissions::PermissionAsk],
         context: &str,
     ) {
-        let response = scanner_permission_required(context, asks.to_vec());
+        let response =
+            crate::bash_permissions::permission_required(context, context, asks.to_vec());
         assert_eq!(
             response.data["asks"],
             json!([{"kind": "bash", "patterns": ["*"], "always": [], "unreadable": true}]),

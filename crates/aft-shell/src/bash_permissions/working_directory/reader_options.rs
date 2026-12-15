@@ -19,6 +19,11 @@ pub(super) struct Options {
     /// Single letters whose value can only follow in the same word (`-uno`);
     /// they never take the next word.
     pub attached: &'static str,
+    /// Single letters among `flags` that GNU reads with a value, the rest of
+    /// the word or else the next word, where BSD reads a plain flag
+    /// (`ls -w 80`, `grep -C 3`). Only the check of the trees a recursive
+    /// reader walks reads them both ways.
+    pub gnu_valued: &'static str,
     /// Long options that take no value.
     pub long_flags: &'static [&'static str],
     /// Long options whose value follows `=` or is the next word.
@@ -55,6 +60,7 @@ pub(super) fn for_program(program: &str) -> Option<Options> {
         },
         "ls" => Options {
             flags: "1aAbBcCdfFgGhHiklLmnopqrRsStTuUvwxX",
+            gnu_valued: "Tw",
             long_flags: &[
                 "all",
                 "almost-all",
@@ -100,6 +106,7 @@ pub(super) fn for_program(program: &str) -> Option<Options> {
         "grep" | "egrep" | "fgrep" => Options {
             flags: "0123456789abcCEFGhHiIJlLnoOpPqrRsSTuUvVwxyzZ",
             valued: "ABdDefm",
+            gnu_valued: "C",
             long_flags: &[
                 "basic-regexp",
                 "byte-offset",
@@ -545,6 +552,7 @@ const FIND: Options = Options {
     flags: "",
     valued: "",
     attached: "",
+    gnu_valued: "",
     long_flags: &[],
     long_valued: &[],
     long_optional: &[],

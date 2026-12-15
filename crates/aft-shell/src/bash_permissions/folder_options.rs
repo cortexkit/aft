@@ -17,12 +17,68 @@
 use std::path::Path;
 
 use super::scan::PathArgTarget;
+use crate::access_policy::AccessOperation;
 use crate::bash_parse::decode_literal_word;
 
 mod awk;
 mod file_writes;
 mod outputs;
 mod writers;
+
+pub(super) fn recursive_copy_paths(
+    head: &str,
+    words: &[&str],
+) -> Vec<(FolderWord, AccessOperation)> {
+    use AccessOperation::{Read, Write};
+
+    let spec = match head {
+        "scp" => file_writes::scp_options(),
+        "zip" => Spec {
+            short: "O",
+            long: &["out", "output-file"],
+            bundles: true,
+            ..Spec::default()
+        },
+        _ => return Vec::new(),
+    };
+    if !option_words(&spec, words).any(|word| {
+        decode_literal_word(word).is_some_and(|word| {
+            (head == "zip" && word == "--recurse-paths")
+                || word.strip_prefix('-').is_some_and(|letters| {
+                    !letters.starts_with('-')
+                        && letters
+                            .chars()
+                            .take_while(|letter| {
+                                !spec.values.contains(*letter) && !spec.short.contains(*letter)
+                            })
+                            .any(|letter| letter == 'r')
+                })
+        })
+    }) {
+        return Vec::new();
+    }
+    let operands = file_writes::operands(&spec, words);
+    let (sources, destination) = if head == "zip" {
+        // The archive is a file, even when the inputs are walked recursively.
+        (operands.get(1..).unwrap_or_default(), None)
+    } else if let Some((destination, sources)) = operands.split_last() {
+        (sources, Some(*destination))
+    } else {
+        return Vec::new();
+    };
+    sources
+        .iter()
+        .copied()
+        .map(|word| (word, Read))
+        .chain(destination.map(|word| (word, Write)))
+        .filter(|(word, _)| {
+            head != "scp"
+                || !decode_literal_word(word)
+                    .is_some_and(|path| super::scan::recursive_operands::remote(&path))
+        })
+        .map(|(word, operation)| (FolderWord::Raw(word.to_owned()), operation))
+        .collect()
+}
 
 /// A folder named by an option, as the scan should check it.
 #[derive(Clone, Debug, PartialEq, Eq)]
