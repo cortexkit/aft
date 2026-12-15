@@ -480,9 +480,11 @@ fn assert_macos_timeout_ancestry(
 
     let dir = tempfile::tempdir().unwrap();
     let storage = dir.path().join("storage");
+    let fixture = dir.path().join("fixture");
+    std::fs::create_dir(&fixture).unwrap();
     let script = dir.path().join("escape.py");
     std::fs::write(&script, include_str!("fixtures/macos_timeout_children.py")).unwrap();
-    let unreadable = unreadable.map(|label| dir.path().join(format!("{label}.pid")));
+    let unreadable = unreadable.map(|label| fixture.join(format!("{label}.pid")));
     let mut aft = match unreadable {
         Some(path) => AftProcess::spawn_with_env(&[(
             "AFT_TEST_MACOS_TIMEOUT_ANCESTRY_UNREADABLE",
@@ -495,7 +497,7 @@ fn assert_macos_timeout_ancestry(
     let request = bash_request(
         "macos-timeout-ancestry",
         json!({
-            "command": format!("exec /usr/bin/python3 {} {} {}", shell_quote(&script), shell_quote(dir.path()), if exit_before_timeout { "detach" } else { "wait" }),
+            "command": format!("exec /usr/bin/python3 {} {} {}", shell_quote(&script), shell_quote(&fixture), if exit_before_timeout { "detach" } else { "wait" }),
             "foreground_orchestrate": true,
             "block_to_completion": true,
             "timeout": MACOS_ANCESTRY_TIMEOUT_MS,
@@ -506,14 +508,21 @@ fn assert_macos_timeout_ancestry(
     let started = Instant::now();
     let (response, children) = std::thread::scope(|scope| {
         let reply = scope.spawn(|| aft.send_with_timeout(&request, HANG_CATCH));
-        assert!(
-            wait_for_macos_fixture(timeout, || dir.path().join("ready").is_file()),
-            "Python fixture did not register both escaped children before the timeout"
-        );
-        let parent_pgid = std::fs::read_to_string(dir.path().join("parent.pgid")).unwrap();
+        let ready = fixture.join("ready");
+        wait_for_macos_fixture(timeout, || ready.is_file() || reply.is_finished());
+        if !ready.is_file() || reply.is_finished() {
+            let waited = started.elapsed();
+            let response = reply.join();
+            panic!(
+                "Python fixture did not register both escaped children in time ({waited:?}); \
+                 AFT reply: {response:?}; fixture files: {:?}",
+                macos_fixture_files(&fixture)
+            );
+        }
+        let parent_pgid = std::fs::read_to_string(fixture.join("parent.pgid")).unwrap();
         let children = ["first", "second"].map(|label| {
-            let pid = std::fs::read_to_string(dir.path().join(format!("{label}.pid"))).unwrap();
-            let pgid = std::fs::read_to_string(dir.path().join(format!("{label}.pgid"))).unwrap();
+            let pid = std::fs::read_to_string(fixture.join(format!("{label}.pid"))).unwrap();
+            let pgid = std::fs::read_to_string(fixture.join(format!("{label}.pgid"))).unwrap();
             assert_eq!(pid, pgid, "{label} did not create its own group");
             assert_ne!(
                 pgid, parent_pgid,
@@ -529,7 +538,7 @@ fn assert_macos_timeout_ancestry(
         });
         eprintln!("macOS ancestry fixture ready after {:?}", started.elapsed());
         if exit_before_timeout {
-            std::fs::write(dir.path().join("detach"), b"").unwrap();
+            std::fs::write(fixture.join("detach"), b"").unwrap();
         }
         (reply.join().unwrap(), children)
     });
@@ -561,11 +570,11 @@ fn assert_macos_timeout_ancestry(
     }
     // A surviving child must answer a challenge issued after the timeout reply;
     // an unreaped zombie or a reused numeric PID cannot write this marker.
-    std::fs::write(dir.path().join("after-reply"), b"").unwrap();
+    std::fs::write(fixture.join("after-reply"), b"").unwrap();
     assert!(
         wait_for_macos_fixture(REPLY_MARGIN, || survivors
             .iter()
-            .all(|label| dir.path().join(format!("{label}.alive")).is_file())),
+            .all(|label| fixture.join(format!("{label}.alive")).is_file())),
         "not all expected survivors ({survivors:?}) answered the challenge: {response:?}"
     );
     let output = response["output"].as_str().unwrap();
@@ -575,6 +584,26 @@ fn assert_macos_timeout_ancestry(
         "{response:?}"
     );
     assert!(aft.shutdown().success());
+}
+
+#[cfg(target_os = "macos")]
+fn macos_fixture_files(directory: &Path) -> Vec<String> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => return vec![format!("cannot list {}: {error}", directory.display())],
+    };
+    let mut files: Vec<_> = entries
+        .map(|entry| match entry {
+            Ok(entry) => format!(
+                "{}: {:?}",
+                entry.file_name().to_string_lossy(),
+                std::fs::read_to_string(entry.path())
+            ),
+            Err(error) => format!("cannot read directory entry: {error}"),
+        })
+        .collect();
+    files.sort_unstable();
+    files
 }
 
 #[cfg(target_os = "macos")]
