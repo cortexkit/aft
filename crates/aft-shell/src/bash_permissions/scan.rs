@@ -983,7 +983,9 @@ fn scan_at_depth(
             }
             if (FILE_COMMANDS.contains(&head) || link_maker) && !unreadable_code_file {
                 for cwd in tracked.bases() {
-                    for (word, operation, kind) in file_operands(head, &parts, &words, cwd) {
+                    for (word, operation, kind) in
+                        file_operands(head, &parts, &words, cwd, &settled)
+                    {
                         let exemption = if head == "cat" { read_exemption } else { None };
                         let mut report = |path: &Path| {
                             push_scoped_external_path(
@@ -1027,6 +1029,7 @@ fn scan_at_depth(
                             &words,
                             &readers,
                             cwd,
+                            &settled,
                             &mut copy_budget,
                         ) {
                             Ok(()) => {}

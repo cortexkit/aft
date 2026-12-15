@@ -45,6 +45,7 @@ pub(super) fn file_operands<'a>(
     parts: &'a [Part],
     words: &[&'a str],
     cwd: Option<&Path>,
+    settled: created_links::Settled<'_>,
 ) -> Vec<(PathWord<'a>, AccessOperation, GrantKind)> {
     use option_paths::OptionPath;
     use AccessOperation::{Read, Write};
@@ -129,7 +130,26 @@ pub(super) fn file_operands<'a>(
                 }
                 if let Some(destination) = destination {
                     if let Some(destination) = destination {
-                        add(PathWord::Literal(destination.clone()), Write, kind);
+                        let destination_kind = if kind == Subtree
+                            && super::capturing_omitted_targets()
+                            && super::recursive_operands::copy_landing::cp(
+                                reading,
+                                sources,
+                                destination,
+                                cwd,
+                                settled,
+                            ) {
+                            // Keep the named container check, but scope subtree
+                            // checks to the paths that receive the copy.
+                            File
+                        } else {
+                            kind
+                        };
+                        add(
+                            PathWord::Literal(destination.clone()),
+                            Write,
+                            destination_kind,
+                        );
                     } else {
                         unresolved = true;
                         if kind == Subtree {
