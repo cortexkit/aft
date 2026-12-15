@@ -17,6 +17,7 @@ use lsp_types::{
 pub use super::edit_diagnostics::PostEditWaitOutcome;
 use super::event_ingress::{EventIngress, EventReceiver, EVENT_CAP};
 use super::initialize_cancellation::InitializeCancellation;
+pub(super) use super::merge_json_override;
 pub(crate) use super::registry::language_id_for_extension;
 use super::typescript_temp::typescript_server_temp_dir;
 use crate::alert_state::AcceptedDiagnosticSnapshot;
@@ -950,6 +951,9 @@ pub struct LspManager {
     background_pull_idle_waiters: Vec<Sender<()>>,
     rust_worker_policy: Arc<RustAnalyzerPolicy>,
     quiesced: std::sync::atomic::AtomicBool,
+    /// AFT-computed SourceKit scratch by nearest package root, retained so
+    /// deleted-checkout teardown can reclaim nested packages too.
+    sourcekit_scratch_paths: HashMap<PathBuf, super::sourcekit::ScratchPath>,
     /// Active server instances, keyed by (ServerKind, workspace_root).
     clients: HashMap<ServerKey, LspClient>,
     inspect_rust_checks: HashMap<
@@ -1291,6 +1295,7 @@ impl LspManager {
             retired_events_dropped: 0,
             rust_worker_policy: Arc::default(),
             quiesced: std::sync::atomic::AtomicBool::new(false),
+            sourcekit_scratch_paths: HashMap::new(),
             clients: HashMap::new(),
             #[cfg(test)]
             startup_finished_hook: None,
@@ -6330,7 +6335,7 @@ impl LspManager {
 
     #[cfg(test)]
     fn prepare_spawn(
-        &self,
+        &mut self,
         def: &ServerDef,
         root: &Path,
         source_file: &Path,
@@ -6348,7 +6353,7 @@ impl LspManager {
     /// Gather everything a spawn needs from manager state, so the spawn and
     /// its `initialize` handshake can run without the manager lock.
     fn prepare_spawn_with_folders(
-        &self,
+        &mut self,
         def: &ServerDef,
         root: &Path,
         source_file: &Path,
@@ -6362,6 +6367,15 @@ impl LspManager {
         }
         let mut initialization_options =
             initialization_options_for_spawn(def, source_file, root, config)?;
+        if let Some(scratch) = super::sourcekit::computed_scratch_for_spawn(
+            def,
+            root,
+            config,
+            initialization_options.as_ref(),
+        ) {
+            let workspace_root = crate::path_identity::canonicalize_normalized(root);
+            self.sourcekit_scratch_paths.insert(workspace_root, scratch);
+        }
         let has_binary_override = self.binary_overrides.contains_key(&def.kind)
             || (matches!(def.kind, ServerKind::TypeScript(_))
                 && self
@@ -6742,7 +6756,7 @@ fn initialization_options_for_spawn(
         return Ok(Some(options));
     }
     if def.kind != ServerKind::Astro {
-        return Ok(def.initialization_options.clone());
+        return super::sourcekit::for_spawn(def, server_root, config);
     }
     if def
         .initialization_options
@@ -6901,21 +6915,6 @@ fn find_project_typescript_sdk(source_file: &Path, project_root: &Path) -> Optio
             return None;
         }
         directory = parent;
-    }
-}
-
-pub(super) fn merge_json_override(base: &mut serde_json::Value, override_value: serde_json::Value) {
-    match (base, override_value) {
-        (serde_json::Value::Object(base), serde_json::Value::Object(override_fields)) => {
-            for (key, value) in override_fields {
-                if let Some(existing) = base.get_mut(&key) {
-                    merge_json_override(existing, value);
-                } else {
-                    base.insert(key, value);
-                }
-            }
-        }
-        (base, value) => *base = value,
     }
 }
 
