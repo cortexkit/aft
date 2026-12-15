@@ -169,6 +169,100 @@ fn remote_url(text: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn unresolved(command: &str, root: &Path) -> bool {
+        let (_, _, unknown) = capture_list_argument_targets(
+            || super::super::scan_with_project_root(command, root, root),
+            root,
+            |_| false,
+        );
+        unknown
+    }
+
+    #[test]
+    fn list_arguments_flag_visible_indirect_names_without_opening_them() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::write(root.join("names"), "").unwrap();
+        let cases = [
+            "sort --files0-from=names",
+            "sort --files0-from names",
+            "wc --files0-from names",
+            "gcc @names",
+            "tar -cT names -f archive.tar",
+            "tar -cf archive.tar --files-from=names",
+            "git add --pathspec-from-file names",
+            "zip -@ archive.zip",
+            "cpio -o",
+            "cpio --pass-through dest",
+            "xargs",
+            "find . -print0 | sort --files0-from=-",
+            "find . -name '*.txt' -print0 | sort --files0-from=-",
+        ];
+        let missed: Vec<_> = cases.into_iter().filter(|cmd| !unresolved(cmd, &root)).collect();
+        assert!(missed.is_empty(), "not marked unresolved: {missed:?}");
+        for command in ["gcc @missing", "sort -- --files0-from=names", "cpio -i"] {
+            assert!(!unresolved(command, &root), "{command}");
+        }
+    }
+
+    #[test]
+    fn list_arguments_flag_recursive_link_following() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("fixtures")).unwrap();
+        std::fs::write(root.join("fixture.txt"), "test fixture").unwrap();
+        let cases = [
+            "grep -R pattern",
+            "grep -Rn pattern .",
+            "grep --dereference-recursive pattern fixtures",
+            "grep -rS pattern fixtures",
+            "find -L . -name '*.txt' | wc -l",
+            "find . -follow",
+            "rg -L pattern",
+            "rg --follow pattern fixtures",
+            "cp -rL fixtures dest",
+            "cp -Hr fixtures dest",
+            "du -L",
+            "zip -qr archive.zip fixtures",
+            "tar -chf archive.tar .",
+            "tar -cf archive.tar --dereference fixtures",
+            "tar chf archive.tar fixtures",
+        ];
+        let missed: Vec<_> = cases.into_iter().filter(|cmd| !unresolved(cmd, &root)).collect();
+        assert!(missed.is_empty(), "not marked unresolved: {missed:?}");
+        for command in [
+            "grep -R pattern fixture.txt",
+            "grep -epatternR fixture.txt",
+            "grep -- -R fixtures",
+            "rg --follow pattern fixture.txt",
+            "cp -L fixture.txt dest",
+            "cp -r fixtures dest",
+            "zip -qry archive.zip fixtures",
+            "tar -cf archive.tar fixtures",
+        ] {
+            assert!(!unresolved(command, &root), "{command}");
+        }
+    }
+
+    #[test]
+    fn list_arguments_flag_attached_outside_paths_even_in_temporary_folders() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let outside = root.with_file_name("fixture.txt");
+        std::fs::write(&outside, "test fixture").unwrap();
+        let outside = outside.display();
+        let cases = [
+            format!("sort -o'{outside}' fixture.txt"),
+            format!("tar -xOf'{outside}' fixture.txt"),
+            format!("gcc -include'{outside}' fixture.c"),
+            "sort -o../fixture.txt fixture.txt".into(),
+        ];
+        let missed: Vec<_> = cases.iter().filter(|cmd| !unresolved(cmd, &root)).collect();
+        assert!(missed.is_empty(), "not marked unresolved: {missed:?}");
+        assert!(!unresolved("gcc -Ifixtures fixture.c", &root));
+    }
+
     #[test]
     fn list_arguments_check_copied_link_targets_and_flag_unresolved_reads() {
         let project = tempfile::tempdir().unwrap();

@@ -144,7 +144,7 @@ impl Bus for FakeBus {
 }
 
 #[tokio::test(start_paused = true)]
-async fn two_consecutive_probes_with_undelivered_revokes_withhold_programs() {
+async fn two_consecutive_probes_with_unsettled_revokes_withhold_programs() {
     let gate = Arc::new(Gate::default());
     let _running = gate.begin().unwrap();
     let _session = gate.session();
@@ -158,14 +158,27 @@ async fn two_consecutive_probes_with_undelivered_revokes_withhold_programs() {
     };
     let pull = next(&mut reader, bus.as_ref(), &gate);
     tokio::pin!(pull);
-    for (pending, ready) in [(1, true), (0, true), (1, true), (2, false), (0, true)] {
+    for (pending, ack_pending, ready) in [
+        (1, false, true),
+        (0, false, true),
+        (1, false, true),
+        (2, false, false),
+        (0, false, true),
+        (0, true, true),
+        (0, true, false),
+        (0, false, true),
+        (1, false, true),
+        (0, true, false),
+        (0, false, true),
+    ] {
         bus.undelivered.store(pending, Ordering::Release);
+        bus.acked.store(!ack_pending, Ordering::Release);
         tokio::select! {
             biased;
             _ = &mut pull => panic!("the pull must stay waiting for delivery"),
             _ = bus.polled.notified() => {},
         }
-        assert_eq!(gate.programs_ready(), ready, "pending: {pending}");
+        assert_eq!(gate.programs_ready(), ready, "pending: {pending}, ack pending: {ack_pending}");
     }
 }
 

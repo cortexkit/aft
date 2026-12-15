@@ -87,7 +87,7 @@ fn saved_arguments_check_storage_floor() {
 }
 
 #[test]
-fn saved_arguments_cannot_skip_the_outside_project_ask() {
+fn saved_arguments_send_outside_project_asks_to_the_run_once_card() {
     let (_dir, base, project, ctx, _reader) = drained_project();
     let [dd, head, sort]: [PathBuf; 3] =
         fixture_programs(&base, &project, &ctx, &["dd", "head", "sort"])
@@ -100,17 +100,79 @@ fn saved_arguments_cannot_skip_the_outside_project_ask() {
     ctx.update_config(|cfg| cfg.file_access.outside_project = crate::config::OutsideProject::Ask);
     let file = file.display();
     let [dd, head, sort] = [dd, head, sort].map(|p| p.display().to_string());
-    expect_codes(
-        &ctx,
-        &[
+    for model_only in [true, false] {
+        expect_codes(&ctx, &[
             format!("'{head}' '{file}'"),
             format!("'{head}' -c 100 '{file}'"),
             format!("'{dd}' 'if={file}' count=1"),
             format!("'{sort}' '{file}'"),
         ],
-        ERROR_PERMISSION_REQUIRED,
-        true,
-    );
+        "sandbox_escape_required", model_only);
+    }
+}
+
+#[test]
+fn saved_argument_build_commands_keep_project_paths_and_card_system_paths() {
+    let (_dir, base, project, ctx, _reader) = drained_project();
+    ctx.update_config(|cfg| cfg.file_access.outside_project = crate::config::OutsideProject::Ask);
+    let programs = [
+        "xcodebuild", "ibtoold", "make", "cargo", "swift", "cmake", "git", "xcrun-like", "clang",
+        "npm",
+    ];
+    let paths = fixture_programs(&base, &project, &ctx, &programs);
+    let command = |program: &str, args: &str| {
+        let i = programs.iter().position(|name| *name == program).unwrap();
+        format!("'{}' {args}", paths[i].display())
+    };
+    let ask = |cmd, model_only| {
+        crate::bash_permissions::with_no_shell_permission_responder(model_only, || {
+            launch_and_settle(&ctx, &request(cmd))
+        })
+    };
+    for (program, args) in [
+        ("xcodebuild", "-project App.xcodeproj -scheme App -configuration Debug build"),
+        ("xcodebuild", "-scheme App -derivedDataPath build/DerivedData test"),
+        ("xcodebuild", "-scheme App -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 15' build"),
+        ("xcodebuild", "-showBuildSettings -xcconfig Config.xcconfig"),
+        ("ibtoold", "--compile build/Main.storyboardc src/Main.storyboard --output-format human-readable-text"),
+        ("make", "-j8 -C src all"),
+        ("cargo", "build --release --target-dir target"),
+        ("cargo", "test -p agent-file-tools --lib -- host_lane"),
+        ("swift", "build -c release --scratch-path .build"),
+        ("cmake", "-S . -B build -DCMAKE_BUILD_TYPE=Release"),
+        ("git", "log --oneline -n 5 origin/main"),
+        ("xcrun-like", "--sdk iphoneos --show-sdk-path"),
+        ("make", "-j8"),
+        ("npm", "run build"),
+        ("git", "diff HEAD -- src"),
+        ("git", "diff HEAD^ -- src"),
+        ("git", "show HEAD:src/main.c"),
+        ("xcodebuild", "-scheme App -destination 'generic/platform=iOS' build"),
+        ("xcodebuild", "-scheme App CODE_SIGN_IDENTITY=- build"),
+    ] {
+        let cmd = command(program, args);
+        let response = ask(&cmd, true);
+        assert!(response.success, "{cmd}: {:?}", response.data);
+    }
+
+    let mut unexpected = Vec::new();
+    for model_only in [true, false] {
+        for (program, args) in [
+            ("xcodebuild", "-scheme App -derivedDataPath /Users/fixture/Library/Developer/Xcode/DerivedData build"),
+            ("xcodebuild", "-scheme App -resultBundlePath /usr/local/share/r.xcresult test"),
+            ("clang", "-I /usr/include -o build/app src/main.c"),
+            ("clang", "-isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk -c src/main.c"),
+            ("clang", "-I/usr/include -L/usr/lib -o build/app src/main.c"),
+            ("git", "diff HEAD~1 -- src"),
+        ] {
+            let cmd = command(program, args);
+            let response = ask(&cmd, model_only);
+            if response.data["code"] != "sandbox_escape_required" {
+                unexpected.push((cmd, model_only, response.data["code"].clone()));
+            }
+        }
+    }
+    assert!(unexpected.is_empty(), "expected Run once: {unexpected:?}");
 }
 
 #[test]
