@@ -1,4 +1,4 @@
-//! Whether `zip` archives files its command line doesn't name.
+//! Whether `zip` walks its working directory or reads names from elsewhere.
 //!
 //! `zip -@` (`--names-stdin`) reads the names of the files to archive from
 //! standard input, and an include or exclude pattern written `@file`
@@ -126,67 +126,65 @@ const OPTIONS: &[(&str, &str, Takes)] = &[
     ("@", "names-stdin", NamesStdin),
 ];
 
-/// Whether zip, given these decoded arguments, reads file names from
-/// standard input or patterns from a file, or may do so as far as the scan
-/// can tell. A word that is not literal text (`None`) counts as unknown.
-pub(super) fn names_unknown(words: &[Option<String>]) -> bool {
+/// Whether zip walks its working directory for matching files. Refuse to
+/// classify the command if it reads names from standard input, reads patterns
+/// from a file, or has arguments whose meaning the scan can't determine.
+pub(super) fn walks_cwd(words: &[Option<String>]) -> Result<bool, ()> {
     let mut words = words.iter().map(Option::as_deref);
+    let mut walks_cwd = false;
     // After a pattern option, the words that don't start with `-` are more
     // patterns, not files to archive.
     let mut in_patterns = false;
     while let Some(word) = words.next() {
-        let Some(word) = word else {
-            return true;
-        };
+        let word = word.ok_or(())?;
         if in_patterns && !word.starts_with('-') {
             if word.starts_with('@') {
-                return true;
+                return Err(());
             }
             continue;
         }
         in_patterns = false;
         // Every word after `--` is a file name.
         if word == "--" {
-            return false;
+            break;
         }
         // zip reads options anywhere on the line, and `-` alone as a file.
         let Some(option) = word.strip_prefix('-').filter(|option| !option.is_empty()) else {
             continue;
         };
-        let parsed = match option.strip_prefix('-') {
+        let (takes, attached, recurse_patterns) = match option.strip_prefix('-') {
             Some(long) => long_option(long),
             None => short_options(option),
-        };
-        let Some((takes, attached)) = parsed else {
-            return true;
-        };
+        }
+        .ok_or(())?;
+        walks_cwd |= recurse_patterns;
         let value = match (takes, attached) {
-            (NamesStdin, _) | (Nothing, Some(_)) => return true,
+            (NamesStdin, _) | (Nothing, Some(_)) => return Err(()),
             (Nothing, None) => continue,
             (_, Some(value)) => value,
             (_, None) => match words.next() {
                 Some(Some(value)) => value,
-                Some(None) => return true,
+                Some(None) => return Err(()),
                 // zip stops with an error.
-                None => return false,
+                None => break,
             },
         };
         if takes == Patterns {
             if value.starts_with('@') {
-                return true;
+                return Err(());
             }
             in_patterns = true;
         }
     }
-    false
+    Ok(walks_cwd)
 }
 
-/// What a long option (the text after `--`) takes, and the value written
-/// with it after `=`. zip accepts an exact name or a prefix of only one
-/// name; anything else is `None`. So is a shortened `--recurse-paths` or
+/// What a long option (the text after `--`) takes, its attached value, and
+/// whether it walks the working directory. zip accepts an exact name or a
+/// unique prefix; anything else is `None`. So is a shortened `--recurse-paths` or
 /// `--recurse-patterns`, since the rest of the scan knows these two only by
 /// their full names.
-fn long_option(long: &str) -> Option<(Takes, Option<&str>)> {
+fn long_option(long: &str) -> Option<(Takes, Option<&str>, bool)> {
     let (name, value) = match long.split_once('=') {
         Some((name, value)) => (name, Some(value)),
         None => (long, None),
@@ -208,18 +206,20 @@ fn long_option(long: &str) -> Option<(Takes, Option<&str>)> {
     if *full != name && matches!(*full, "recurse-paths" | "recurse-patterns") {
         return None;
     }
-    Some((*takes, value))
+    Some((*takes, value, *full == "recurse-patterns"))
 }
 
 /// What the last option of a short option word (the text after `-`) takes,
-/// and the value attached to it. zip reads two-letter options before single
-/// letters, and a `-` after an option that takes nothing negates it. A
-/// letter zip doesn't know here is `None`.
-fn short_options(mut letters: &str) -> Option<(Takes, Option<&str>)> {
+/// its attached value, and whether the bundle requests a working-directory
+/// walk. zip reads two-letter options before single letters, and a `-`
+/// after an option that takes nothing negates it. An unknown letter returns
+/// `None`.
+fn short_options(mut letters: &str) -> Option<(Takes, Option<&str>, bool)> {
     let mut after_flag = false;
+    let mut recurse_patterns = false;
     loop {
         if letters.is_empty() {
-            return Some((Nothing, None));
+            return Some((Nothing, None, recurse_patterns));
         }
         if after_flag {
             if let Some(rest) = letters.strip_prefix('-') {
@@ -236,14 +236,16 @@ fn short_options(mut letters: &str) -> Option<(Takes, Option<&str>)> {
                     .iter()
                     .find(|option| option.0.len() == 1 && letters.starts_with(option.0))
             })?;
+        // Check the working directory for -RE too, in case zip reads -R separately.
+        recurse_patterns |= short.starts_with('R');
         letters = &letters[short.len()..];
         match takes {
             Nothing => after_flag = true,
-            NamesStdin => return Some((NamesStdin, None)),
+            NamesStdin => return Some((NamesStdin, None, recurse_patterns)),
             Value | Patterns => {
                 let value =
                     (!letters.is_empty()).then(|| letters.strip_prefix('=').unwrap_or(letters));
-                return Some((*takes, value));
+                return Some((*takes, value, recurse_patterns));
             }
         }
     }
@@ -251,11 +253,11 @@ fn short_options(mut letters: &str) -> Option<(Takes, Option<&str>)> {
 
 #[cfg(test)]
 mod tests {
-    use super::names_unknown;
+    use super::walks_cwd;
 
-    fn unknown(line: &str) -> bool {
+    fn scan(line: &str) -> Result<bool, ()> {
         let words: Vec<_> = line.split(' ').map(|word| Some(word.to_owned())).collect();
-        names_unknown(&words)
+        walks_cwd(&words)
     }
 
     #[test]
@@ -286,20 +288,20 @@ mod tests {
             "--recurse-paths=x out.zip src",
             "--s out.zip src",
         ] {
-            assert!(unknown(line), "{line}");
+            assert_eq!(scan(line), Err(()), "{line}");
         }
-        assert!(names_unknown(&[Some("-r".to_owned()), None]));
+        assert_eq!(walks_cwd(&[Some("-r".to_owned()), None]), Err(()));
     }
 
     #[test]
     fn option_values_and_files_after_the_end_of_options_are_not_options() {
         for line in [
-            "-Orelease@2.zip existing.zip assets/logo.txt",
-            "-O release@2.zip existing.zip assets/logo.txt",
+            "-ORelease@2.zip existing.zip assets/logo.txt",
+            "-O Release@2.zip existing.zip assets/logo.txt",
             "--output-file=release@2.zip existing.zip src",
             "--out release@2.zip existing.zip src",
             "out.zip -- --names-stdin",
-            "out.zip -- -@ -x@list",
+            "out.zip -- -@ -x@list -R --recurse-patterns",
             "-qr out.zip src",
             "-r9yq out.zip src -x *.o",
             "-r out.zip src -x a@b *.o -q",
@@ -316,9 +318,20 @@ mod tests {
             "-X- out.zip src",
             "out.zip -",
             "--recurse-paths out.zip src",
+        ] {
+            assert_eq!(scan(line), Ok(false), "{line}");
+        }
+    }
+
+    #[test]
+    fn recurse_patterns_walks_the_working_directory() {
+        for line in [
+            "-R out.zip *.c",
+            "-qR out.zip *.c",
+            "-RORelease@2.zip in.zip *.c",
             "--recurse-patterns out.zip *.c",
         ] {
-            assert!(!unknown(line), "{line}");
+            assert_eq!(scan(line), Ok(true), "{line}");
         }
     }
 }

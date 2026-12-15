@@ -117,6 +117,21 @@ struct Posts {
 }
 
 impl InstallCoordinator {
+    /// An empty installer state for one-shot commands that neither validate
+    /// nor install language servers. No worker starts or accepts project roots.
+    pub(crate) fn disabled() -> Self {
+        let writer = Arc::new(InstallerStateWriter::new());
+        writer.shutdown();
+        let (tx, rx) = mpsc::unbounded_channel();
+        drop(rx);
+        Self {
+            writer,
+            tx,
+            posts: Mutex::default(),
+            owner: Mutex::new(None),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn validation_only(root: PathBuf) -> Self {
         Self::start(
