@@ -28,6 +28,7 @@ const COMMENT_PATCH_SCOPE: &str = "edit: A patch on a GitHub comment can change 
 
 struct OwnedMvDestination {
     canonical_path: PathBuf,
+    write_path: Option<PathBuf>,
     requested_path: String,
 }
 
@@ -139,29 +140,30 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
                     _ => None,
                 });
             let owned = if let Some(requested_path) = destination {
-                let mut canonical_path = resolve_write_path(req, ctx, &root, requested_path)?;
-                if canonical_path == resolved_source.canonical_path
-                    && Path::new(&section.header.requested_path).file_name()
+                let canonical_path = resolve_write_path(req, ctx, &root, requested_path)?;
+                let write_path = if canonical_path != resolved_source.canonical_path
+                    || Path::new(&section.header.requested_path).file_name()
                         != Path::new(requested_path).file_name()
                 {
-                    // Snapshots use the canonical name, but a case-only rename
-                    // must retain the requested final component for the write.
+                    // Match an earlier REM by canonical identity, but keep the
+                    // requested case when recreating or renaming the entry.
                     let requested = crate::subc_translate::resolve_path_from_project_root(
                         &root,
                         requested_path,
                     );
-                    if let Some(leaf) = requested.file_name() {
+                    requested.file_name().and_then(|leaf| {
                         let spelling = canonical_path.with_file_name(leaf);
-                        if crate::edit::case_rename::is_case_only_alias(&canonical_path, &spelling)
+                        (crate::edit::case_rename::is_case_only_alias(&canonical_path, &spelling)
                             && !fs::symlink_metadata(&requested)
-                                .is_ok_and(|metadata| metadata.file_type().is_symlink())
-                        {
-                            canonical_path = spelling;
-                        }
-                    }
-                }
+                                .is_ok_and(|metadata| metadata.file_type().is_symlink()))
+                        .then_some(spelling)
+                    })
+                } else {
+                    None
+                };
                 Some(OwnedMvDestination {
                     canonical_path,
+                    write_path,
                     requested_path: requested_path.to_string(),
                 })
             } else {
@@ -188,6 +190,7 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
                     MvDestinationInput::observe(
                         &resolved.canonical_path,
                         &destination.canonical_path,
+                        destination.write_path.as_deref(),
                         &destination.requested_path,
                     )
                 });
@@ -206,12 +209,8 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
         let register_snapshot = binding.registers().clone();
         let (snapshots, registers) = binding.stores_mut();
         let paths = inputs.iter().flat_map(|input| {
-            std::iter::once(input.canonical_path).chain(
-                input
-                    .mv_destination
-                    .as_ref()
-                    .map(|dest| dest.canonical_path),
-            )
+            std::iter::once(input.canonical_path)
+                .chain(input.mv_destination.as_ref().map(|dest| dest.write_path))
         });
         // Other edit tools acquire file locks before accessing the backup store.
         let _admission = (!preview).then(|| {
@@ -1076,13 +1075,27 @@ mod tests {
         read.params["_hashline_requested_path"] = json!("dest.txt");
         let tagged = crate::commands::read::handle_read(&read, &ctx);
         let dest_tag = tagged.data["hashline_tag"].as_str().unwrap();
-        let move_section = format!("[sample.txt#{source_tag}]\nMV dest.txt");
+        let case_insensitive = root.join("DEST.txt").exists();
+        if std::env::var_os("AFT_REQUIRE_CASE_INSENSITIVE_TEST_VOLUME").is_some() {
+            assert!(case_insensitive, "test volume must be case insensitive");
+        }
+        let move_path = if case_insensitive {
+            "DEST.txt"
+        } else {
+            "dest.txt"
+        };
+        let has_entry = |name| {
+            fs::read_dir(&root)
+                .unwrap()
+                .any(|entry| entry.unwrap().file_name() == name)
+        };
+        let move_section = format!("[sample.txt#{source_tag}]\nMV {move_path}");
         let rem_section = format!("[dest.txt#{dest_tag}]\nREM");
 
         let patch = format!("{move_section}\n{rem_section}");
         let refused = handle_edit(&request("hashline_edit", json!({ "patch": patch })), &ctx);
         assert!(!refused.success, "{}", refused.data);
-        assert_eq!(refused.data["message"], "edit: MV destination already exists: dest.txt. Nothing was changed; remove it first with REM if you mean to replace it.");
+        assert_eq!(refused.data["message"], format!("edit: MV destination already exists: {move_path}. Nothing was changed; remove it first with REM if you mean to replace it."));
         assert_eq!(fs::read(&source).unwrap(), b"source\n");
         assert_eq!(fs::read(&dest).unwrap(), b"destination\n");
 
@@ -1091,11 +1104,17 @@ mod tests {
         let response = handle_edit(&request("hashline_edit", json!({ "patch": patch })), &ctx);
         assert!(response.success, "{}", response.data);
         assert!(!source.exists());
-        assert_eq!(fs::read(&dest).unwrap(), b"edited\n");
+        assert!(
+            has_entry(move_path),
+            "move must create the requested spelling: {move_path}"
+        );
+        assert_eq!(fs::read(root.join(move_path)).unwrap(), b"edited\n");
 
         let undo = crate::commands::undo::handle_undo(&request("undo", json!({})), &ctx);
         assert!(undo.success, "{}", undo.data);
         assert_eq!(fs::read(&source).unwrap(), b"source\n");
+        assert!(has_entry("dest.txt"));
+        assert!(!has_entry("DEST.txt"));
         assert_eq!(fs::read(&dest).unwrap(), b"destination\n");
     }
 

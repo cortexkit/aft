@@ -1,7 +1,7 @@
 use super::{
-    inspect_cancellation_requested, request_deadline_terminal, InspectCategory, InspectPhaseEntry,
-    InspectPhaseId, InspectPhaseLog, InspectRequestDeadline, InspectTerminal,
-    DEFERRED_INSPECT_ROOTS,
+    inspect_cancellation_requested, request_deadline_terminal, scoped_coverage_candidates,
+    InspectCategory, InspectPhaseEntry, InspectPhaseId, InspectPhaseLog, InspectRequestDeadline,
+    InspectSnapshot, InspectTerminal, JobScope, DEFERRED_INSPECT_ROOTS,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,12 +47,11 @@ impl Drop for DeferredInspectRootPermit {
     }
 }
 
-/// The stats and manifest hashes of a root's sources, its inventory, and the
-/// index-store checkout the inventory came from, if any: the final listing
-/// reads the same checkout, so both listings come from the same source.
+/// File stats and manifest hashes. Only a project-wide census carries the
+/// inventory shared by its scanners and the checkout that supplied it.
 pub(super) struct InspectRootStatSnapshot(
     pub(super) Vec<(PathBuf, u64, SystemTime)>,
-    pub(super) Arc<crate::inspect::inventory::InspectInventory>,
+    pub(super) Option<Arc<crate::inspect::inventory::InspectInventory>>,
     pub(super) Vec<(PathBuf, blake3::Hash)>,
     pub(super) Option<Arc<crate::data_layer::runtime::DataCheckout>>,
 );
@@ -76,6 +75,51 @@ impl PartialEq for InspectRootStatSnapshot {
 
 impl Eq for InspectRootStatSnapshot {}
 
+pub(super) enum InspectStatScope<'a> {
+    Project(&'a Path),
+    Diagnostics {
+        snapshot: &'a InspectSnapshot,
+        scope: &'a JobScope,
+        include_tests: bool,
+    },
+}
+
+impl InspectStatScope<'_> {
+    pub(super) fn capture(
+        &self,
+        deadline: InspectRequestDeadline,
+        checkout: Option<Arc<crate::data_layer::runtime::DataCheckout>>,
+        initial: bool,
+    ) -> Result<InspectRootStatSnapshot, String> {
+        match self {
+            Self::Project(root) => {
+                capture_inspect_root_stats_from(root, Some(deadline), checkout, initial)
+            }
+            Self::Diagnostics {
+                snapshot,
+                scope,
+                include_tests,
+            } => {
+                // The checker reads these files from disk, including explicit
+                // files the session project's index or source walker excludes.
+                let candidates = scoped_coverage_candidates(
+                    snapshot,
+                    scope,
+                    &snapshot.config,
+                    Some(deadline.work_at()),
+                    *include_tests,
+                );
+                let timeout = || deadline.timeout_detail(InspectPhaseId::StatVerification);
+                // Diagnostics reports a capped walk separately. Still verify
+                // the files it could enumerate within the request budget.
+                let files =
+                    capture_file_stats(&candidates.files, || deadline.has_work_budget(), timeout)?;
+                Ok(InspectRootStatSnapshot(files, None, Vec::new(), None))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) fn capture_inspect_root_stats_until(
     root: &Path,
@@ -87,7 +131,7 @@ pub(super) fn capture_inspect_root_stats_until(
 /// The root's stat snapshot, listing its sources from `checkout`'s current
 /// view when one is bound and stands in for a walk, and from a walk of the
 /// folder otherwise.
-pub(super) fn capture_inspect_root_stats_from(
+fn capture_inspect_root_stats_from(
     root: &Path,
     deadline: Option<InspectRequestDeadline>,
     checkout: Option<Arc<crate::data_layer::runtime::DataCheckout>>,
@@ -127,7 +171,6 @@ fn capture_root_stats(
 ) -> Result<InspectRootStatSnapshot, String> {
     #[cfg(test)]
     let _profile = crate::walk_profile::Walk::start("freshness_listing");
-    let mut files = Vec::new();
     let has_work_budget = Arc::new(has_work_budget);
     let walk_budget = Arc::clone(&has_work_budget);
     let from_store = checkout.as_ref().and_then(|checkout| {
@@ -138,16 +181,53 @@ fn capture_root_stats(
             inspect_cancellation_requested,
         )
     });
+    // If the initial census had to walk, use a walk again at verification,
+    // even if the checkout became ready in the meantime.
+    let checkout = from_store.as_ref().and(checkout);
     let inventory = Arc::new(from_store.unwrap_or_else(|| {
         crate::inspect::inventory::InspectInventory::collect(root, move || walk_budget())
     }));
-    for file in &inventory.sources {
+    let files = capture_file_stats(&inventory.sources, || has_work_budget(), &timeout_detail)?;
+    // Verify manifest membership as well as hashes so a manifest added during
+    // the request cannot make an earlier snapshot appear current.
+    let mut manifests = Vec::new();
+    for manifest in &inventory.manifests {
+        if !has_work_budget() {
+            return Err(timeout_detail());
+        }
+        let contents = crate::bounded_io::read(manifest, None).map_err(|error| {
+            format!(
+                "failed to stat {} during inspect verification: {error}",
+                manifest.display()
+            )
+        })?;
+        manifests.push((manifest.clone(), blake3::hash(&contents)));
+        crate::tool_progress::report();
+    }
+    if !has_work_budget() {
+        return Err(timeout_detail());
+    }
+    Ok(InspectRootStatSnapshot(
+        files,
+        Some(inventory),
+        manifests,
+        checkout,
+    ))
+}
+
+fn capture_file_stats(
+    sources: &[PathBuf],
+    has_work_budget: impl Fn() -> bool,
+    timeout_detail: impl Fn() -> String,
+) -> Result<Vec<(PathBuf, u64, SystemTime)>, String> {
+    let mut files = Vec::new();
+    for file in sources {
         if !has_work_budget() {
             return Err(timeout_detail());
         }
         #[cfg(test)]
         INSPECT_STAT_CALLS.with(|count| count.set(count.get() + 1));
-        match std::fs::metadata(&file) {
+        match std::fs::metadata(file) {
             Ok(metadata) => files.push((
                 file.clone(),
                 metadata.len(),
@@ -171,28 +251,7 @@ fn capture_root_stats(
         return Err(timeout_detail());
     }
     files.sort_by(|left, right| left.0.cmp(&right.0));
-    // Manifest membership is shared with hash calculations during the request.
-    // Fence it too, so an added manifest cannot make a snapshot appear current.
-    let mut manifests = Vec::new();
-    for manifest in &inventory.manifests {
-        if !has_work_budget() {
-            return Err(timeout_detail());
-        }
-        let contents = crate::bounded_io::read(manifest, None).map_err(|error| {
-            format!(
-                "failed to stat {} during inspect verification: {error}",
-                manifest.display()
-            )
-        })?;
-        manifests.push((manifest.clone(), blake3::hash(&contents)));
-        crate::tool_progress::report();
-    }
-    if !has_work_budget() {
-        return Err(timeout_detail());
-    }
-    Ok(InspectRootStatSnapshot(
-        files, inventory, manifests, checkout,
-    ))
+    Ok(files)
 }
 
 #[cfg(test)]
@@ -201,7 +260,7 @@ thread_local! {
 }
 
 pub(super) fn verify_final_root_stats(
-    project_root: &Path,
+    stat_scope: &InspectStatScope<'_>,
     initial_stats: &InspectRootStatSnapshot,
     phase_log: &InspectPhaseLog,
     deadline: InspectRequestDeadline,
@@ -213,19 +272,16 @@ pub(super) fn verify_final_root_stats(
         return Err(request_deadline_terminal(Some(phase_entry), deadline));
     }
     let stat_phase = phase_log.start(phase_entry);
-    match capture_inspect_root_stats_from(
-        project_root,
-        Some(deadline),
-        initial_stats.3.clone(),
-        false,
-    ) {
+    match stat_scope.capture(deadline, initial_stats.3.clone(), false) {
         Ok(final_stats) if final_stats == *initial_stats => {
             stat_phase.complete();
             Ok(())
         }
         Ok(_) => {
             stat_phase.fail("project files changed while inspect was running");
-            Err(InspectTerminal::Interrupted)
+            Err(InspectTerminal::Interrupted(
+                "files changed during stat verification",
+            ))
         }
         Err(detail) if detail.contains("inspect_request_timeout") => {
             stat_phase.fail(&detail);

@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "readiness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "One-shot startup skips language-server installation during index warmup and the detached PATH refresh on cache hits; the release smoke diagnoses failed workspace cleanup. Covered by the warmup and PATH-cache integration tests and the release workflow tests. Search ranking is unchanged."
+}

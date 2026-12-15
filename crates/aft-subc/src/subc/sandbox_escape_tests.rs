@@ -1104,6 +1104,206 @@ async fn sandbox_escape_broca_checks_recursive_operands_before_the_card() {
     assert!(public.read_dir().unwrap().next().is_none());
 }
 
+/// A classic head with no shell-permission responder drops the scanner's
+/// plain per-command ask before it files the sandbox escape card, so the
+/// read-deny check of the trees a recursive command reads is the only check
+/// left. A quoted recursive flag, and links that a recursive copy or reader
+/// follows into a read-denied folder, are refused before any card. A
+/// recursive read the scanner can't place keeps an ask, which also stops
+/// the call before a card. zip's option grammar decides whether it reads
+/// names from elsewhere: `-@` and `-x @list` keep an ask, an `@` in an
+/// option value or a file after `--` doesn't.
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the_card() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let identity = broca_head(&f);
+    let root = &identity.project_root;
+    let private = root.join("private");
+    let assets = root.join("assets");
+    let public = root.join("public");
+    for folder in [&private, &assets, &public] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    let denied = private.join("denied.txt");
+    std::fs::write(&denied, "fixture denied by policy").unwrap();
+    std::fs::write(assets.join("logo.txt"), "asset").unwrap();
+    std::os::unix::fs::symlink(&private, assets.join("link")).unwrap();
+    f.ctx.update_config(|cfg| {
+        cfg.sandbox.profile.head = SandboxMode::Credentials;
+        cfg.sandbox.read_deny = vec![denied];
+    });
+    assert!(!f.ctx.config().bash_permissions);
+
+    let arguments = |command: String| json!({"command": command, "escape_sandbox": "Check the sandbox escape policy."});
+    let (private, assets, public) = (
+        private.display().to_string(),
+        assets.display().to_string(),
+        public.display().to_string(),
+    );
+    let archive = format!("{public}/assets.tar");
+    for (id, command) in [
+        ("quoted-grep", format!("grep '-r' pattern '{private}'")),
+        ("quoted-ls", format!("ls \"-R\" '{private}'")),
+        ("scp-link", format!("scp -r '{assets}' '{public}'")),
+        ("grep-link", format!("grep -R pattern '{assets}'")),
+        ("cp-link", format!("cp -RL '{assets}' '{public}'")),
+        ("tar-link", format!("tar -hcf '{archive}' '{assets}'")),
+        ("find-link", format!("find -L '{assets}' -name denied.txt")),
+        (
+            "zip-pattern-walk",
+            format!("zip -R '{public}/out.zip' '*.txt'"),
+        ),
+    ] {
+        let refused = head_bash_reply(&f, &identity, id, arguments(command)).await;
+        let response = refused.response_for_test();
+        assert_eq!(
+            response.data["code"], "path_access_denied",
+            "{id}: {response:?}"
+        );
+    }
+    for (id, command) in [
+        (
+            "expanded-flag",
+            format!("grep \"$FLAG\" pattern '{private}'"),
+        ),
+        (
+            "unknown-option",
+            format!("grep --frobnicate -r pattern '{private}'"),
+        ),
+        ("files-from", format!("tar -T list -cf '{archive}'")),
+        // zip reads the names to archive from standard input, or its
+        // exclude patterns from a file.
+        ("zip-names-stdin", format!("zip -r -@ '{public}/out.zip'")),
+        (
+            "zip-pattern-file",
+            format!("zip -r '{public}/out.zip' '{public}' -x @list"),
+        ),
+    ] {
+        let asked = head_bash_reply(&f, &identity, id, arguments(command)).await;
+        let response = asked.response_for_test();
+        assert_eq!(
+            response.data["code"],
+            crate::protocol::ERROR_PERMISSION_REQUIRED,
+            "{id}: {response:?}"
+        );
+    }
+    assert!(f.fake.calls("consent.request").is_empty());
+
+    // A recursive read that doesn't follow the link still reaches the card.
+    let arguments = arguments(format!("grep -r pattern '{assets}'"));
+    let completed = {
+        let _route = crate::access_policy::ask_route_guard(Some(
+            access_grants::ask_route_for_call(&identity, "bash", &arguments),
+        ));
+        submit_scoped_bash(&f, &identity, "unfollowed-link", arguments).0
+    };
+    decline_escape(&f, 0, completed).await;
+
+    // Neither `R` nor `@` in zip's output filename is a flag. A file named
+    // like an option after `--` doesn't enable an option either.
+    for (index, (id, command)) in [
+        (
+            "zip-output-value",
+            format!("zip -O'{public}/Release@2.zip' '{public}/existing.zip' '{assets}/logo.txt'"),
+        ),
+        (
+            "zip-after-dashes",
+            format!("zip '{public}/out.zip' -- --names-stdin"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let arguments =
+            json!({"command": command, "escape_sandbox": "Check the sandbox escape policy."});
+        let completed = {
+            let _route = crate::access_policy::ask_route_guard(Some(
+                access_grants::ask_route_for_call(&identity, "bash", &arguments),
+            ));
+            submit_scoped_bash(&f, &identity, id, arguments).0
+        };
+        decline_escape(&f, index + 1, completed).await;
+    }
+    assert!(Path::new(&public).read_dir().unwrap().next().is_none());
+}
+
+/// On a classic head with no shell-permission responder, an option value
+/// decides whether a command walks a read-denied folder: a value `tar
+/// --exclude` takes from the next word is never read as `--no-recursion`,
+/// and a `grep -d` value the scanner can't read may be `recurse`. The first
+/// is refused and the second keeps an ask, both before any card.
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_broca_reads_option_values_before_the_card() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let identity = broca_head(&f);
+    let root = &identity.project_root;
+    let private = root.join("private");
+    let assets = root.join("assets");
+    let public = root.join("public");
+    for folder in [&private, &assets, &public] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    let denied = private.join("denied.txt");
+    std::fs::write(&denied, "fixture denied by policy").unwrap();
+    std::os::unix::fs::symlink(&private, assets.join("link")).unwrap();
+    f.ctx.update_config(|cfg| {
+        cfg.sandbox.profile.head = SandboxMode::Credentials;
+        cfg.sandbox.read_deny = vec![denied];
+    });
+    assert!(!f.ctx.config().bash_permissions);
+
+    let arguments = |command: String| json!({"command": command, "escape_sandbox": "Check the sandbox escape policy."});
+    let (private, assets, public) = (
+        private.display().to_string(),
+        assets.display().to_string(),
+        public.display().to_string(),
+    );
+    let archive = format!("{public}/private.tar");
+    for (id, command) in [
+        (
+            "tar-exclude-value",
+            format!("tar -cf '{archive}' --exclude --no-recursion '{private}'"),
+        ),
+        ("bsd-grep-link", format!("grep -rS pattern '{assets}'")),
+        ("cp-hard-links", format!("cp -rl '{assets}' '{public}'")),
+    ] {
+        let refused = head_bash_reply(&f, &identity, id, arguments(command)).await;
+        let response = refused.response_for_test();
+        assert_eq!(
+            response.data["code"], "path_access_denied",
+            "{id}: {response:?}"
+        );
+    }
+    for (id, command) in [
+        (
+            "grep-directories-value",
+            format!("grep -d \"${{MODE:-recurse}}\" pattern '{private}'"),
+        ),
+        (
+            "tar-either-reading",
+            format!("tar -c -L --no-recursion -f '{archive}' '{private}'"),
+        ),
+        (
+            "tar-exclude-from-value",
+            format!("tar -c -X --no-recursion -f '{archive}' '{private}'"),
+        ),
+    ] {
+        let asked = head_bash_reply(&f, &identity, id, arguments(command)).await;
+        let response = asked.response_for_test();
+        assert_eq!(
+            response.data["code"],
+            crate::protocol::ERROR_PERMISSION_REQUIRED,
+            "{id}: {response:?}"
+        );
+    }
+    assert!(f.fake.calls("consent.request").is_empty());
+    assert!(Path::new(&public).read_dir().unwrap().next().is_none());
+}
+
 /// Every head's sandbox escape keeps the shell scanner, whether or not its
 /// route can answer shell questions. So the outside-project policy refuses, or
 /// asks about, a named write outside the project before any escape card is

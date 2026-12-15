@@ -50,6 +50,7 @@ pub(super) fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnaps
             status_reason: metadata.status_reason,
         },
         exit_code: metadata.exit_code,
+        timeout_cleanup: metadata.timeout_cleanup,
         exit_marker_unavailable: metadata.exit_marker_unavailable,
         child_pid: metadata.child_pid,
         workdir: metadata.workdir.display().to_string(),
