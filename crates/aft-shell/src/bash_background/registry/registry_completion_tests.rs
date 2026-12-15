@@ -21,6 +21,7 @@ fn bash_background_timeout_cleanup_notice_survives_restart() {
         let dir = tempfile::tempdir().unwrap();
         let layout = create_task_layout(dir.path(), session, task_id).unwrap();
         fs::write(&layout.paths.stdout, "captured output\n").unwrap();
+        fs::write(&layout.paths.stderr, "").unwrap();
         let mut metadata = PersistedTask::starting(
             task_id.into(),
             session.into(),
@@ -34,6 +35,7 @@ fn bash_background_timeout_cleanup_notice_survives_restart() {
         metadata.harness = Some(Harness::Opencode.storage_segment());
         metadata.completion_has_env_secrets = Some(false);
         metadata.completion_has_non_ticket_env_secrets = Some(false);
+        write_task_at(&layout, &metadata).unwrap();
         metadata.mark_terminal(BgTaskStatus::TimedOut, Some(124), None);
         // Model the timeout's terminal record without needing macOS process cleanup.
         metadata.timeout_cleanup = Some(cleanup);
