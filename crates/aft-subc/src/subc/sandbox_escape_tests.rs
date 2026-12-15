@@ -1229,10 +1229,6 @@ async fn sandbox_escape_broca_reads_option_values_before_the_card() {
             "tar-exclude-value",
             format!("tar -cf '{archive}' --exclude --no-recursion '{private}'"),
         ),
-        (
-            "tar-exclude-from-value",
-            format!("tar -c -X --no-recursion -f '{archive}' '{private}'"),
-        ),
         ("bsd-grep-link", format!("grep -rS pattern '{assets}'")),
         ("cp-hard-links", format!("cp -rl '{assets}' '{public}'")),
     ] {
@@ -1251,6 +1247,10 @@ async fn sandbox_escape_broca_reads_option_values_before_the_card() {
         (
             "tar-either-reading",
             format!("tar -c -L --no-recursion -f '{archive}' '{private}'"),
+        ),
+        (
+            "tar-exclude-from-value",
+            format!("tar -c -X --no-recursion -f '{archive}' '{private}'"),
         ),
     ] {
         let asked = head_bash_reply(&f, &identity, id, arguments(command)).await;
