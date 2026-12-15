@@ -125,7 +125,6 @@ export function runHonestReportingSuite(
         "export function good() { return 1; }\n",
         "utf8",
       );
-      await writeFile(h.path("outline-small", "bad.ts"), "export function bad( {\n", "utf8");
 
       const output = toolResultText(
         await tools.aft_outline.execute({ target: "outline-small" }, sdkCtx),
@@ -136,8 +135,27 @@ export function runHonestReportingSuite(
       expect(output).toContain("good.ts");
       expect(output).toContain("good");
       expect(output).not.toContain("⚠ Partial result");
-      expect(output).toContain("Skipped 1 file(s):");
-      expect(output).toMatch(/bad\.ts — parse_error/);
+      expect(output).not.toContain("Skipped");
+    });
+
+    test("aft_outline directory mode reports recovered files as partial", async () => {
+      const { h, tools, sdkCtx } = await toolHarness();
+      await mkdir(h.path("outline-recovered"), { recursive: true });
+      await writeFile(
+        h.path("outline-recovered", "good.ts"),
+        "export function good() { return 1; }\n",
+        "utf8",
+      );
+      await writeFile(h.path("outline-recovered", "bad.ts"), "export function bad( {\n", "utf8");
+
+      const output = toolResultText(
+        await tools.aft_outline.execute({ target: "outline-recovered" }, sdkCtx),
+      );
+
+      expect(output).toContain("good.ts");
+      expect(output).toContain("bad.ts");
+      expect(output.match(/Partial outline:/g)).toHaveLength(1);
+      expect(output).not.toContain("Skipped");
     });
 
     test("aft_outline directory mode returns complete false when Rust walk truncates", async () => {
