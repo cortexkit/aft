@@ -1151,6 +1151,10 @@ async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the
         ("cp-link", format!("cp -RL '{assets}' '{public}'")),
         ("tar-link", format!("tar -hcf '{archive}' '{assets}'")),
         ("find-link", format!("find -L '{assets}' -name denied.txt")),
+        (
+            "zip-pattern-walk",
+            format!("zip -R '{public}/out.zip' '*.txt'"),
+        ),
     ] {
         let refused = head_bash_reply(&f, &identity, id, arguments(command)).await;
         let response = refused.response_for_test();
@@ -1197,12 +1201,12 @@ async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the
     };
     decline_escape(&f, 0, completed).await;
 
-    // An `@` in the value of zip's `-O`, and a file named like an option
-    // after `--`, don't make zip read names from elsewhere.
+    // Neither `R` nor `@` in zip's output filename is a flag. A file named
+    // like an option after `--` doesn't enable an option either.
     for (index, (id, command)) in [
         (
             "zip-output-value",
-            format!("zip -O'{public}/release@2.zip' '{public}/existing.zip' '{assets}/logo.txt'"),
+            format!("zip -O'{public}/Release@2.zip' '{public}/existing.zip' '{assets}/logo.txt'"),
         ),
         (
             "zip-after-dashes",
