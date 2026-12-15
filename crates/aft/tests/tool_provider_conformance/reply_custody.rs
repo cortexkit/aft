@@ -1,6 +1,5 @@
 use super::*;
 use cortexkit_role_harness::{KillMechanism, KillPoint};
-use cortexkit_role_tool_provider::CallMode;
 use cortexkit_role_tool_provider_conformance::{
     ReplyCustodyControl, ReplyCustodyFixture, ReplyCustodyScenario as Scenario,
 };
@@ -9,7 +8,7 @@ const CARRIER: &str = "reserved:broca";
 const CONTENT: &str = "custody fixture\n";
 const TARGET: &str = "custody-probe-write.txt";
 const READ_PATH: &str = ".cortexkit/no-such-file.txt";
-const HELD_COMMAND: &str = "while [ ! -f custody-release ]; do sleep 0.1; done; printf '%02000d\\n' 0; printf ran > custody-done";
+const HELD_COMMAND: &str = "printf 'start\\n' >> custody-start; while [ ! -f custody-release ]; do sleep 0.1; done; printf '%02000d\\n' 0; printf ran > custody-done";
 
 pub(super) const CAPABILITIES: [Capability; 5] = [
     Capability::ReplyCustody,
@@ -23,7 +22,7 @@ fn write_probe() -> CallSpec {
     ("write".into(), json!({"path":TARGET,"content":CONTENT}))
 }
 
-pub(super) fn configure(command: &mut Command, root: &Path, probes: &mut Vec<CallSpec>) {
+pub(super) fn configure(command: &mut Command, root: &Path) {
     if !root.join("custody-fixture").is_file() {
         return;
     }
@@ -38,24 +37,19 @@ pub(super) fn configure(command: &mut Command, root: &Path, probes: &mut Vec<Cal
             root.join("catalog-pure"),
         );
     if root.join("reduced-feed").is_file() {
-        // Shell replies contain task IDs and timing. Exercise the real feed's
-        // reduction so its outcome can be pinned independently of those values.
+        // Shell replies contain task IDs and timing. Lower the page budget to
+        // exercise late_results retaining only the outcome of an oversized reply.
         command.env("AFT_TEST_CONFORMANCE_CUSTODY_LATE_BODY_LIMIT", "500");
     }
-    probes.push(("write".into(), json!({"file":TARGET,"content":CONTENT})));
-    probes.push(write_probe());
 }
 
-async fn bind(
-    process: &Process,
-    mode: Option<CallMode>,
-    held: bool,
-) -> Result<Route, HarnessError> {
+async fn bind(process: &Process, held: bool, worker: bool) -> Result<Route, HarnessError> {
+    use subc_protocol::scope::ScopeKind;
     let mut caps = vec!["reply_custody", "late_results", "call_key"];
     if held {
         caps.extend(["tool-result/v1", "held-reply/v1", "call-yield/v1"]);
     }
-    bind_route_stamped_with_mode(
+    let mut route = bind_route_stamped_with_kind(
         process,
         &process.root.join("project"),
         "runner",
@@ -63,24 +57,34 @@ async fn bind(
         Some(BTreeMap::from([("tool-provider".into(), "v1".into())])),
         &scoped_stamp("broca", "prefrontal", "custody-scope"),
         Some(caps.into_iter().map(str::to_owned).collect()),
-        mode,
+        None,
+        if worker {
+            ScopeKind::Worker
+        } else {
+            ScopeKind::Head
+        },
     )
-    .await
+    .await?;
+    if worker {
+        route.scoped_preset = Some("worker");
+    }
+    Ok(route)
 }
 
 fn legacy_probe_reply(tool: &str, body: &Value, project: &Path) -> Value {
     let frozen = legacy_fixtures();
     let rows = legacy_rows_for_catalog(&frozen, "head", &BTreeSet::new());
     let row = legacy_row_for_probe(&rows, "head", tool, body);
-    expected_legacy_reply(tool, body, &row["reply"], project)
+    let mut reply = expected_legacy_reply(tool, body, &row["reply"], project);
+    // Broca's classic route gets the model-facing projection, on both paths.
+    reply.as_object_mut().unwrap().remove("structuredContent");
+    reply
 }
 
 fn unchanged_write_reply() -> Value {
     let message = "No change: the replacement is identical to the existing text.";
     json!({
-        "content":[{"type":"text","text":message}],"isError":true,
-        "structuredContent":{"id":"conformance-result-probe","success":false,
-            "code":"no_change", "message":message, "text":message}
+        "content":[{"type":"text","text":message}],"isError":true
     })
 }
 
@@ -97,16 +101,13 @@ pub(super) async fn fixture(
     if matches!(scenario, Held | PureHeld | RouteClose | FrozenCatalog) {
         std::fs::write(root.join("reduced-feed"), "").map_err(harness_error)?;
     }
-    let process = subject.spawn(root).await?;
     let project = root.join("project");
     let held = matches!(scenario, Held | PureHeld);
-    let route = bind(
-        &process,
-        (scenario == RefusalAfterDispatch).then_some(CallMode::Flow),
-        held,
-    )
-    .await?;
-    let reader = bind(&process, None, held).await?;
+    let shell_release = held.then(|| ShellRelease(project.join("custody-release")));
+    let process = subject.spawn(root).await?;
+    let worker = scenario == RefusalAfterDispatch;
+    let mut route = bind(&process, held, worker).await?;
+    let reader = bind(&process, held, false).await?;
     wait_for_route_ready(&reader, subject.quick_call()).await;
     let (call, result, outcome) = match scenario {
         PureDirect | PureRouteClose => {
@@ -115,18 +116,15 @@ pub(super) async fn fixture(
             (("read".into(), args), expected, "not_found")
         }
         RefusalAfterDispatch => (
-            (
-                "bash".into(),
-                json!({"command":"printf refused", "description":"Exercise custody refusal"}),
-            ),
-            json!({"code":"call_mode_unsupported","message":"tool does not serve the bind's call mode",
-                "detail":{"tool":"bash","mode":"flow"}}),
-            "call_mode_unsupported",
+            write_probe(),
+            json!({"code":"tool_not_offered_confined","message":"tool \"write\" is not offered in a confined session"}),
+            "tool_not_offered_confined",
         ),
         Held => (shell_probe(), Value::Null, "ok"),
         PureHeld => {
             let mut start = shell_probe();
-            start.1["wait"] = json!(false);
+            start.1.as_object_mut().unwrap().remove("wait");
+            start.1["background"] = json!(true);
             let result = reader
                 .request(json!({"name":start.0,"arguments":start.1}))
                 .await
@@ -143,8 +141,8 @@ pub(super) async fn fixture(
         }
         RouteClose | FrozenCatalog => {
             let mut call = write_probe();
-            // Enough file-path metadata to exercise feed reduction without
-            // making the call or its filesystem effect synthetic.
+            // Make the reply exceed the test's page budget so it retains a
+            // stable outcome instead of a potentially variable write payload.
             call.1["path"] = json!(long_write_path());
             (call, Value::Null, "ok")
         }
@@ -154,15 +152,24 @@ pub(super) async fn fixture(
             (write_probe(), unchanged_write_reply(), "no_change")
         }
     };
-    if scenario == RouteClose {
+    if matches!(scenario, RouteClose | RefusalAfterDispatch) {
         std::fs::write(root.join("admission-gate"), "").map_err(harness_error)?;
     } else if matches!(scenario, FrozenCatalog | PureRouteClose | Restart) {
         std::fs::write(root.join("native-gate"), "").map_err(harness_error)?;
+    }
+    close_call_route(&reader).await?;
+    if !result.is_null() && !worker {
+        route.legacy_diagnostics = Some(Arc::new(Mutex::new(HashMap::from([(
+            legacy_probe_key(&call.0, &call.1),
+            result.clone(),
+        )]))));
     }
     Ok(ReplyCustodyFixture::new(
         route.clone(),
         if scenario == Dependencies {
             suite_subject.catalog_arguments()
+        } else if worker {
+            json!({"preset":"worker"})
         } else {
             json!({"preset":"head"})
         },
@@ -173,11 +180,11 @@ pub(super) async fn fixture(
         Box::new(Control {
             subject,
             process: AsyncMutex::new(process),
-            reader,
             route,
             scenario,
             key: Mutex::default(),
             kill: Mutex::default(),
+            _shell_release: shell_release,
         }),
     ))
 }
@@ -194,13 +201,15 @@ fn long_write_path() -> String {
 }
 
 fn task_id(exchange: &Exchange) -> Result<String, HarnessError> {
+    let task_id = regex::Regex::new(r"bash-[0-9a-f]{16}").unwrap();
     for frame in &exchange.frames {
         if let ObservedFrame::Response(value) = frame {
             if let Some(task) = value
-                .pointer("/structuredContent/task_id")
+                .pointer("/content/0/text")
                 .and_then(Value::as_str)
+                .and_then(|text| task_id.find(text))
             {
-                return Ok(task.to_owned());
+                return Ok(task.as_str().to_owned());
             }
         }
     }
@@ -212,11 +221,20 @@ fn task_id(exchange: &Exchange) -> Result<String, HarnessError> {
 struct Control {
     subject: Subject,
     process: AsyncMutex<Process>,
-    reader: Route,
     route: Route,
     scenario: Scenario,
     key: Mutex<Option<String>>,
     kill: Mutex<Option<KillReport>>,
+    _shell_release: Option<ShellRelease>,
+}
+
+struct ShellRelease(PathBuf);
+
+impl Drop for ShellRelease {
+    fn drop(&mut self) {
+        // Release the command even if the provider or an assertion fails.
+        let _ = std::fs::write(&self.0, "");
+    }
 }
 
 fn dispatch_lines(root: &Path) -> u64 {
@@ -319,6 +337,26 @@ impl ReplyCustodyControl<Route> for Control {
                 yield_held(&self.route, &db, key).await?;
                 std::fs::write(root.join("project/custody-release"), "").map_err(harness_error)?;
             }
+            RefusalAfterDispatch => {
+                until("DispatchStarted", || {
+                    root.join("admission-gate.held").is_file()
+                        && ledger_matches(&db, key, "state = 'DispatchStarted'")
+                })
+                .await?;
+                // Change real worker policy after the write has its ledger row.
+                // The resumed dispatch, not initial admission, must refuse it.
+                let frozen = catalog_reply(
+                    &self.route,
+                    json!({"preset":"worker","params":{"confine":"root"}}),
+                )
+                .await;
+                assert!(frozen["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|tool| tool["name"] != "write"));
+                std::fs::remove_file(root.join("admission-gate")).map_err(harness_error)?;
+            }
             RouteClose | FrozenCatalog | PureRouteClose => {
                 if self.scenario == RouteClose {
                     until("durable admission", || {
@@ -363,7 +401,7 @@ impl ReplyCustodyControl<Route> for Control {
                 });
                 std::fs::remove_file(root.join("native-gate")).map_err(harness_error)?;
                 *process = self.subject.restart(&root).await?;
-                let reader = bind(&process, None, false).await?;
+                let reader = bind(&process, false, false).await?;
                 wait_for_route_ready(&reader, self.subject.quick_call()).await;
                 if root.join("project").join(TARGET).exists() {
                     return Err(HarnessError::new(
@@ -381,8 +419,12 @@ impl ReplyCustodyControl<Route> for Control {
         until("terminal settlement", || {
             ledger_matches(&db, key, "state = 'Settled'")
         })
-        .await?;
-        Ok(self.reader.clone())
+        .await
+        .map_err(|error| {
+            let observed = self.route.wire.last_exchange_outcome.lock().unwrap();
+            harness_error(format!("{error}; last exchange: {observed:?}"))
+        })?;
+        bind(&process, matches!(self.scenario, Held | PureHeld), false).await
     }
 
     async fn dispatch_count(&self) -> Result<u64, HarnessError> {
@@ -395,7 +437,15 @@ impl ReplyCustodyControl<Route> for Control {
             .clone()
             .ok_or_else(|| HarnessError::new("custody call did not start"))?;
         match self.scenario {
-            Scenario::Held => Ok(u64::from(root.join("project/custody-done").exists())),
+            Scenario::Held => {
+                if !root.join("project/custody-done").is_file() {
+                    return Err(HarnessError::new("held command did not finish"));
+                }
+                Ok(std::fs::read_to_string(root.join("project/custody-start"))
+                    .map_err(harness_error)?
+                    .lines()
+                    .count() as u64)
+            }
             Scenario::PureHeld => Ok(u64::from(ledger_matches(
                 &ledger_database(root).await,
                 &key,

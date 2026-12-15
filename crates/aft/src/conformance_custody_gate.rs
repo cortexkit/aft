@@ -7,7 +7,7 @@ use std::{
 };
 
 /// Count real native entries for the probe. A file gate can pause a native
-/// call before its effect without holding the frame loop or the ledger.
+/// call before its effect without blocking route teardown or ledger operations.
 pub(crate) fn enter(req: &RawRequest) {
     let Some(root) = std::env::var_os("AFT_TEST_CONFORMANCE_CUSTODY_ROOT").map(PathBuf::from)
     else {

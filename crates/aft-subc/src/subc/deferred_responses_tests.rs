@@ -1240,6 +1240,15 @@ fn same_root_deferred_inspects_are_single_flight() {
 
 #[test]
 fn cancelled_external_delete_keeps_its_partial_terminal() {
+    external_delete_terminal(false);
+}
+
+#[test]
+fn tool_provider_custody_keeps_a_deferred_delete_live_after_route_close() {
+    external_delete_terminal(true);
+}
+
+fn external_delete_terminal(custody: bool) {
     let executor = Executor::new();
     let (project, root) = test_root("cancelled-external-delete");
     let external = tempfile::tempdir().unwrap();
@@ -1272,7 +1281,11 @@ fn cancelled_external_delete_keeps_its_partial_terminal() {
         root.clone(),
         Lane::Mutating,
         "delete-cancel".into(),
-        RouteDetachPolicy::CancelOnDetach,
+        if custody {
+            RouteDetachPolicy::ReplyCustody
+        } else {
+            RouteDetachPolicy::CancelOnDetach
+        },
         "delete",
         test_request_meta(),
         Box::new(move |_| {
@@ -1292,7 +1305,8 @@ fn cancelled_external_delete_keeps_its_partial_terminal() {
     started.recv_timeout(Duration::from_secs(30)).unwrap();
     let mut responses = PendingSubcResponses::default();
     responses.register(PendingSubcResponse {
-        custody_identity: None,
+        custody_identity: custody
+            .then(|| super::test_support::route_identity(&root, "test").with_reply_custody(true)),
         io_budget: None,
         route,
         corr: 41,
@@ -1309,26 +1323,46 @@ fn cancelled_external_delete_keeps_its_partial_terminal() {
         phase_trace: PhaseTrace::new(Instant::now()),
         held_since: Instant::now(),
     });
-    let terminal_owner = cancel_active_tool_call(&active, &executor, route, 41, "Cancel frame");
-    let dropped = responses.cancel_request(route, 41);
-    release.send(()).unwrap();
-    assert!(
-        terminal_owner.is_none(),
-        "delete worker must own its detailed terminal"
-    );
-    assert!(
-        !dropped,
-        "Cancel must retain the pending partial-delete response"
-    );
+    if custody {
+        let drained = responses.drain_route(route, &executor);
+        let kept = apply_route_work_disposition(
+            &active,
+            &executor,
+            route,
+            RouteWorkDisposition::RetainStartedForReplay,
+            "Goodbye",
+        );
+        release.send(()).unwrap();
+        assert!(drained.is_empty(), "route close must not end the delete");
+        assert_eq!(kept, 1, "the worker still owns its terminal");
+    } else {
+        let terminal_owner = cancel_active_tool_call(&active, &executor, route, 41, "Cancel frame");
+        let dropped = responses.cancel_request(route, 41);
+        release.send(()).unwrap();
+        assert!(
+            terminal_owner.is_none(),
+            "delete worker must own its detailed terminal"
+        );
+        assert!(
+            !dropped,
+            "Cancel must retain the pending partial-delete response"
+        );
+    }
     assert!(active_tool_call_is_registered(&active, route, 41));
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let mut ready = responses.poll_ready(&executor);
         if let Some(resolved) = ready.pop() {
-            assert_eq!(resolved.response.data["code"], "request_cancelled");
-            assert_eq!(resolved.response.data["files_deleted"], 0);
-            assert_eq!(resolved.response.data["remaining_entries"], 2);
-            assert!(tree.join("leaf").exists());
+            if custody {
+                assert!(resolved.response.success, "{:?}", resolved.response);
+                assert_eq!(resolved.response.data["files_deleted"], 1);
+                assert!(!tree.exists(), "a retained delete must finish its effect");
+            } else {
+                assert_eq!(resolved.response.data["code"], "request_cancelled");
+                assert_eq!(resolved.response.data["files_deleted"], 0);
+                assert_eq!(resolved.response.data["remaining_entries"], 2);
+                assert!(tree.join("leaf").exists());
+            }
             assert!(claim_active_tool_call(&active, route, 41));
             finish_active_tool_call(&active, route, 41);
             break;

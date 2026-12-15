@@ -1008,6 +1008,8 @@ impl Harness for Subject {
         {
             command.env("AFT_TEST_CONFORMANCE_READ_GATE", root.join("project"));
             yield_fixture::configure(&mut command, root)?;
+            #[cfg(unix)]
+            reply_custody::configure(&mut command, root);
         }
         if let Some(bytes) = windows_sized_main_stack().filter(|_| self.one_mib_main_stack) {
             #[cfg(unix)]
@@ -1063,8 +1065,6 @@ impl Harness for Subject {
         // their request IDs just as for the exact tool-result probes.
         let mut response_id_probes = result_probes();
         response_id_probes.push(self.quick_call());
-        #[cfg(all(unix, feature = "test-hooks"))]
-        reply_custody::configure(&mut command, root, &mut response_id_probes);
         command.env(
             "AFT_TEST_CONFORMANCE_RESPONSE_ID",
             serde_json::to_string(&response_id_probes).unwrap(),
@@ -3334,6 +3334,32 @@ async fn bind_route_stamped_with_mode(
     consumer_capabilities: Option<Vec<String>>,
     mode: Option<cortexkit_role_tool_provider::CallMode>,
 ) -> Result<Route, HarnessError> {
+    bind_route_stamped_with_kind(
+        handle,
+        project,
+        harness,
+        session,
+        role_versions,
+        stamp,
+        consumer_capabilities,
+        mode,
+        subc_protocol::scope::ScopeKind::Head,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bind_route_stamped_with_kind(
+    handle: &Process,
+    project: &Path,
+    harness: &str,
+    session: &str,
+    role_versions: Option<BTreeMap<String, String>>,
+    stamp: &RouteStamp,
+    consumer_capabilities: Option<Vec<String>>,
+    mode: Option<cortexkit_role_tool_provider::CallMode>,
+    scope_kind: subc_protocol::scope::ScopeKind,
+) -> Result<Route, HarnessError> {
     let wire = handle.wire.clone();
     let channel = wire.next_channel.fetch_add(1, Ordering::SeqCst);
     let corr = wire.corr();
@@ -3356,7 +3382,7 @@ async fn bind_route_stamped_with_mode(
                         decode_principal(&scope.owner)?,
                         scope.scope_ref.clone(),
                         scope.scope_epoch,
-                        subc_protocol::scope::ScopeKind::Head,
+                        scope_kind.clone(),
                     )
                     .with_owner_authorized(true)
                     .with_attributes(
@@ -4541,12 +4567,8 @@ async fn every_catalog_preset_passes_the_conformance_suite() {
 /// inferred from live discovery, including the preset-less catalog's list.
 /// The feature-off build skips the cases that need `approval_execution`.
 ///
-/// Known gap in the conformance runner (the
-/// `cortexkit-role-tool-provider-conformance` dev-dependency, from 0.5.0 up
-/// to the pinned version): it never sets `preset` on a tool call, while AFT
-/// refuses a preset-less tool call on a scoped route. The route adapter
-/// (`Route::adapt_preset`) therefore adds the subject's preset to every
-/// scoped tool call that is not a role operation.
+/// AFT requires a preset on scoped tool calls. `Route::adapt_preset` adds
+/// the subject's preset because the conformance runner does not send one.
 async fn conformance_inventory(mut subject: Subject) {
     use cortexkit_role_tool_provider_conformance::{CaseOutcome, SuiteVerdict, CASES};
     subject.catalog_text_override = true;

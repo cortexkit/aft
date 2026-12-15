@@ -32,7 +32,8 @@ pub(super) fn declare_session_capabilities(answer: &mut CatalogAnswer, scoped: b
     answer
         .capabilities
         .insert(session_capabilities::CALL_KEY.into(), Value::Bool(true));
-    // A verified scope supplies the identity of the durable late-result entry.
+    // The daemon's scope stamp supplies the owner, reference and epoch of the
+    // durable late-result entry.
     if scoped {
         answer.capabilities.insert(
             session_capabilities::REPLY_CUSTODY.into(),

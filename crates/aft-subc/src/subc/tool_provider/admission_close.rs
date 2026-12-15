@@ -76,6 +76,8 @@ impl LedgerEdge {
         let mut waiting = self.waiting.lock().unwrap();
         let mut frames = Vec::new();
         waiting.retain(|key, wait| {
+            // A new custodied admission can finish with the authenticated
+            // identity it captured. A repeat is only waiting for an existing call.
             if key.0 != route || (wait.custody_identity.is_some() && !wait.attached_repeat) {
                 return true;
             }
