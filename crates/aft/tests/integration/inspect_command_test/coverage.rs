@@ -5,8 +5,9 @@ fn scoped_diagnostics_counts_checked_script_not_yet_in_checkout_view() {
     let (_temp, root) = fixture_project();
     write_file(&root, "package.json", "{}\n");
     write_file(&root, "README.md", "# Indexed before the script is added\n");
-    let ctx = configured_context_with_callgraph_store(&root, true);
+    let ctx = configured_context(&root);
     ctx.update_config(|config| {
+        config.indexes.trigram = true;
         config.inspect.categories.todos = false;
         config.inspect.categories.dead_code = false;
     });
