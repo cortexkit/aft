@@ -255,7 +255,7 @@ fn project_tier(schema: &Schema, view: &ConfigView) -> Result<ConfigTier, &'stat
     .map_err(|_| "invalid_settings_view")?;
     let mut effective = view.effective.clone();
     prioritize_layers_over_harnesses(&mut effective, &view.sources);
-    validate_user(&effective).map_err(|_| "invalid_settings_view")
+    validate_effective(&effective, &view.sources).map_err(|_| "invalid_settings_view")
 }
 
 fn prioritize_layers_over_harnesses(

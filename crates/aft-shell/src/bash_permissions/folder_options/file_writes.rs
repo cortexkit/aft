@@ -585,13 +585,16 @@ fn wget(words: &[&str]) -> Vec<FolderWord> {
 
 /// The local destination of `scp SOURCE… TARGET`: its last operand, unless
 /// that names a remote `host:path`.
-fn scp(words: &[&str]) -> Vec<FolderWord> {
-    let spec = Spec {
+pub(super) fn scp_options() -> Spec {
+    Spec {
         values: "cFiJloPSDX",
         bundles: true,
         ..Spec::default()
-    };
-    let operands = operands(&spec, words);
+    }
+}
+
+fn scp(words: &[&str]) -> Vec<FolderWord> {
+    let operands = operands(&scp_options(), words);
     let Some((target, _)) = operands
         .split_last()
         .filter(|(_, sources)| !sources.is_empty())

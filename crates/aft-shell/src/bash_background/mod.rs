@@ -1651,12 +1651,7 @@ pub fn spawn_with_secrets(
         if let Some(task) = unregistered_task.as_ref() {
             let _ = persistence::delete_resolved_task(task);
         }
-        return Response::error_with_data(
-            request_id,
-            crate::protocol::ERROR_PERMISSION_REQUIRED,
-            "bash command requires permission",
-            json!({ "asks": scanner_report }),
-        );
+        return crate::bash_permissions::permission_required(request_id, command, scanner_report);
     }
 
     let cleanup_plan = spawn_plan.clone();
