@@ -15,7 +15,7 @@ fn bash_background_timeout_cleanup_notice_survives_restart() {
                 incomplete: true,
                 observed_survivors: 0,
             },
-            format!("\n    {WARNING}"),
+            format!("    {WARNING}\n"),
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -47,7 +47,7 @@ fn bash_background_timeout_cleanup_notice_survives_restart() {
             assert_eq!(completion.exit_code, Some(124));
             let frame = serde_json::to_value(completion.into_push_frame()).unwrap();
             let notice = crate::bash_background::notice_text::completion(&frame);
-            assert_eq!(notice, format!("<system-reminder>\n[BACKGROUND BASH COMPLETED]\n- task {task_id} (timed out)\n    captured output{expected_warning}\n</system-reminder>"));
+            assert_eq!(notice, format!("<system-reminder>\n[BACKGROUND BASH COMPLETED]\n- task {task_id} (timed out)\n{expected_warning}    captured output\n</system-reminder>"));
         };
         assert_notice(wait_for_pending_completion(&original, session, task_id));
         original.detach();

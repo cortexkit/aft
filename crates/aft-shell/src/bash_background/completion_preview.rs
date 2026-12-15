@@ -114,10 +114,11 @@ impl BgCompletion {
             super::registry::timeout_cleanup_warning(&metadata.status, metadata.timeout_cleanup)
         {
             // Add the warning after redacting command output so its wording stays intact.
-            if !self.output_preview.is_empty() && !self.output_preview.ends_with('\n') {
-                self.output_preview.push('\n');
-            }
-            self.output_preview.push_str(warning);
+            self.output_preview = if self.output_preview.is_empty() {
+                warning.to_owned()
+            } else {
+                format!("{warning}\n{}", self.output_preview)
+            };
         }
         self
     }
