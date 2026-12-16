@@ -13,6 +13,7 @@ import {
   BinaryBridge,
   BridgeTransportUnavailableError,
   BridgeTransportUnknownOutcomeError,
+  externalTerminationSignal,
   isBridgeTransportTimeout,
 } from "../bridge.js";
 import type { Logger, LogMeta } from "../logger.js";
@@ -78,6 +79,66 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
       }
     },
   );
+
+  test.skipIf(process.platform === "win32")(
+    "caught SIGTERM/SIGINT exiting with 128+signal does not trigger crash auto-restart",
+    async () => {
+      // Mirrors crates/aft/src/main.rs install_signal_handler, which catches
+      // SIGTERM/SIGINT to clean up LSP children and detach bash jobs before
+      // exiting with `128 + signal` (so Node sees `code=143/130, signal=null`).
+      const script = writeExecutable(
+        "caught-signal-exit.js",
+        `#!/usr/bin/env node
+process.on("SIGTERM", () => process.exit(143));
+process.on("SIGINT", () => process.exit(130));
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id } = JSON.parse(line);
+  process.stdout.write(JSON.stringify({ id, success: true }) + "\\n");
+});
+`,
+      );
+      const bridge = new BinaryBridge(script, workDir, { maxRestarts: 3 });
+      const state = bridge as unknown as { process: ChildProcess | null; restartTimer: unknown };
+      try {
+        for (const [sig, expectedCode] of [
+          ["SIGTERM", 143],
+          ["SIGINT", 130],
+        ] as const) {
+          expect((await bridge.send("version")).success).toBe(true);
+          const child = state.process!;
+          const exited = once(child, "exit");
+          process.kill(child.pid!, sig);
+          const [exitCode, exitSignal] = await exited;
+          expect([exitCode, exitSignal]).toEqual([expectedCode, null]);
+          expect(bridge.isAlive()).toBe(false);
+          expect(bridge.restartCount).toBe(0);
+          expect(state.restartTimer).toBeNull();
+          expect(state.process).toBeNull();
+        }
+        // A later call still recovers on demand after a caught-signal exit.
+        expect((await bridge.send("version")).success).toBe(true);
+      } finally {
+        await bridge.shutdown();
+      }
+    },
+  );
+
+  test("externalTerminationSignal maps raw signals and Unix 128+signal exit codes", () => {
+    expect(externalTerminationSignal(null, "SIGTERM", "linux")).toBe("SIGTERM");
+    expect(externalTerminationSignal(null, "SIGKILL", "darwin")).toBe("SIGKILL");
+    expect(externalTerminationSignal(null, "SIGHUP", "linux")).toBe("SIGHUP");
+    expect(externalTerminationSignal(143, null, "darwin")).toBe("SIGTERM");
+    expect(externalTerminationSignal(130, null, "linux")).toBe("SIGINT");
+    // Uncaught signals (SIGKILL/SIGHUP) arrive with non-null `signal`, not numeric exit codes.
+    expect(externalTerminationSignal(129, null, "linux")).toBeNull();
+    expect(externalTerminationSignal(137, null, "linux")).toBeNull();
+    expect(externalTerminationSignal(1, null, "linux")).toBeNull();
+    expect(externalTerminationSignal(101, null, "linux")).toBeNull();
+    expect(externalTerminationSignal(0, null, "linux")).toBeNull();
+    // On Windows, numeric exit codes are not POSIX 128+signal conventions.
+    expect(externalTerminationSignal(143, null, "win32")).toBeNull();
+    expect(externalTerminationSignal(null, "SIGTERM", "win32")).toBe("SIGTERM");
+  });
 
   test("new demand waits out crash cooldown even with auto-restarts disabled", async () => {
     const script = writeExecutable(

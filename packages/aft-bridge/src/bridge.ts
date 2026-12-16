@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, constants as osConstants } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
@@ -37,6 +37,40 @@ import {
   WaitClock,
   waitForSharedWork,
 } from "./wait-clock.js";
+
+/**
+ * External termination signals that indicate an intentional kill rather than a
+ * crash. On Unix, the Rust `aft` binary catches SIGINT and SIGTERM so it can
+ * detach background bash jobs and kill LSP children before exiting with
+ * `128 + signal` (e.g. `code=143, signal=null` for SIGTERM; `code=130,
+ * signal=null` for SIGINT). Recognize both raw signal deaths and those
+ * conventional `128 + signal` exit codes so the avalanche guard (issue #14)
+ * still suppresses auto-restart when `aft` handles the signal itself.
+ */
+const EXTERNAL_TERMINATION_SIGNALS = ["SIGTERM", "SIGKILL", "SIGHUP", "SIGINT"] as const;
+// Only SIGINT and SIGTERM are caught by the Rust `aft` binary (which cleans up
+// and exits with `128 + signal`, so Node observes `code=130/143, signal=null`).
+// SIGKILL cannot be caught and SIGHUP is not caught, so keep numeric exit code
+// mapping narrow to avoid misclassifying unrelated non-zero exit codes.
+const CAUGHT_SIGNAL_EXIT_NAMES = ["SIGTERM", "SIGINT"] as const;
+
+export function externalTerminationSignal(
+  code: number | null,
+  signal: NodeJS.Signals | null,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.Signals | null {
+  if (signal !== null && (EXTERNAL_TERMINATION_SIGNALS as readonly string[]).includes(signal)) {
+    return signal;
+  }
+  if (platform === "win32" || signal !== null || code === null) return null;
+  for (const name of CAUGHT_SIGNAL_EXIT_NAMES) {
+    const signum = osConstants.signals[name];
+    if (typeof signum === "number" && code === 128 + signum) {
+      return name;
+    }
+  }
+  return null;
+}
 
 const DEFAULT_BRIDGE_TIMEOUT_MS = 30_000;
 const MUTATION_TIMEOUT_GUIDANCE =
@@ -1913,18 +1947,19 @@ export class BinaryBridge implements AftProjectTransport {
       // down, OS shutdown, or the user killing the host. Auto-restarting here
       // produces process avalanches (issue #14): N bridges all receive SIGTERM
       // simultaneously, each "auto-restarts", spawning N fresh processes that
-      // reload ONNX + semantic + trigram indexes. Real Rust panics/crashes exit
-      // with a non-null `code` and `signal === null`; those still restart.
-      if (
-        signal === "SIGTERM" ||
-        signal === "SIGKILL" ||
-        signal === "SIGHUP" ||
-        signal === "SIGINT"
-      ) {
+      // reload ONNX + semantic + trigram indexes. The Rust binary catches
+      // SIGTERM/SIGINT to detach background bash jobs and clean up LSP children,
+      // then exits with `128 + signal` (`code=143`/`130`, `signal=null`), so
+      // check both raw signals and conventional `128 + signal` exit codes. Real
+      // Rust panics/crashes exit with other non-zero codes and still restart.
+      const terminationSignal = externalTerminationSignal(code, signal, this.platform);
+      if (terminationSignal !== null) {
         this.process = null;
         this.forgetDeadChildState();
         this.rejectAllPending(
-          new BridgeTransportUnknownOutcomeError(`${this.errorPrefix} Binary killed by ${signal}`),
+          new BridgeTransportUnknownOutcomeError(
+            `${this.errorPrefix} Binary killed by ${terminationSignal}`,
+          ),
         );
         return;
       }
