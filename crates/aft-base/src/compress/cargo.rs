@@ -1443,8 +1443,11 @@ error: could not compile `demo` (lib test) due to 1 previous error
         let result = compress_test(output, Some(0));
 
         assert!(
-            result.text.lines().any(|line| line
-                == "cargo test total: 5 passed, 0 failed, 0 ignored across 2 binaries"),
+            result
+                .text
+                .lines()
+                .any(|line| line
+                    == "cargo test total: 5 passed, 0 failed, 0 ignored across 2 binaries"),
             "{}",
             result.text
         );
