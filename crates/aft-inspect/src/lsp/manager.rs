@@ -3952,10 +3952,10 @@ impl LspManager {
         self.diagnostics.filtered_error_warning_counts(keep)
     }
 
-    /// Status-bar counts and readiness for the same set of files.
+    /// Status-bar counts and readiness for the selected producer/file reports.
     pub fn filtered_error_warning_counts_with_readiness(
         &self,
-        keep: impl FnMut(&std::path::Path) -> bool,
+        keep: impl FnMut(&ServerKey, &std::path::Path) -> bool,
     ) -> ((usize, usize), super::diagnostics::CountReadiness) {
         self.diagnostics
             .filtered_error_warning_counts_with_readiness(keep)

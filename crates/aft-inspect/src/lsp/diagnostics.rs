@@ -1003,21 +1003,24 @@ impl DiagnosticsStore {
     /// and de-duplicating diagnostics that multiple servers reported for the
     /// same location. This matches `aft_inspect`'s warm semantics
     /// (`inspect/diagnostics_category.rs`: project-root filter +
-    /// tsconfig-membership skip + environmental filter + `sort_and_dedup`) so
-    /// the agent status bar's E/W agree with `aft_inspect`/`tsc` instead of
-    /// counting build-excluded files and double-counting multi-server overlaps.
+    /// producer-specific config filter + environmental filter + `sort_and_dedup`)
+    /// without double-counting multi-server overlaps.
     ///
     /// The store itself holds no tsconfig/project policy — the caller encodes
     /// it in `keep` (see `LspManager::filtered_error_warning_counts`). `keep`
     /// is `FnMut` because the membership cache resolves lazily.
-    pub fn filtered_error_warning_counts(&self, keep: impl FnMut(&Path) -> bool) -> (usize, usize) {
-        self.filtered_error_warning_counts_with_readiness(keep).0
-    }
-
-    /// Return status-bar counts plus the readiness of the kept reports.
-    pub fn filtered_error_warning_counts_with_readiness(
+    pub fn filtered_error_warning_counts(
         &self,
         mut keep: impl FnMut(&Path) -> bool,
+    ) -> (usize, usize) {
+        self.filtered_error_warning_counts_with_readiness(|_, file| keep(file))
+            .0
+    }
+
+    /// Return status-bar counts plus readiness after filtering by producer and file.
+    pub fn filtered_error_warning_counts_with_readiness(
+        &self,
+        mut keep: impl FnMut(&ServerKey, &Path) -> bool,
     ) -> ((usize, usize), CountReadiness) {
         // Dedup key mirrors `sort_and_dedup` in inspect/diagnostics_category.rs
         // exactly (file, range, severity, message, source) so the bar and
@@ -1035,12 +1038,13 @@ impl DiagnosticsStore {
         let mut errors = 0usize;
         let mut warnings = 0usize;
         let mut readiness = CountReadiness::Current;
-        for ((_, file), entry) in &self.entries {
+        for ((producer, file), entry) in &self.entries {
             // All diagnostics in an entry share the entry's file, so the keep
             // predicate (the cost center: tsconfig resolution) runs once per
             // (server, file) entry, not once per diagnostic.
             let entry_readiness = entry.count_readiness();
-            if (entry.stale && entry_readiness == CountReadiness::Current) || !keep(file) {
+            if (entry.stale && entry_readiness == CountReadiness::Current) || !keep(producer, file)
+            {
                 continue;
             }
             readiness = readiness.max(entry_readiness);
