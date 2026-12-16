@@ -1,9 +1,8 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
+$cell = if ($env:PROBE_CELL) { $env:PROBE_CELL } else { 'unknown' }
 $test = 'windows_mxc::windows_mxc_git_bash_uses_the_portable_git_installation'
-$target = 'aarch64-pc-windows-msvc'
-$toolchain = "stable-$target"
 $artifactDir = Join-Path $env:RUNNER_TEMP 'mxc-git-bash-av-probe'
 $dumpDir = Join-Path $artifactDir 'dumps'
 $summary = Join-Path $artifactDir 'summary.txt'
@@ -17,69 +16,6 @@ $dumpSettings = @{
 function Write-ProbeSummary([string]$message) {
     Write-Host $message
     Add-Content -LiteralPath $summary -Value $message -Encoding utf8
-}
-
-function Build-ProbeFixture {
-    $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-    $product = Get-CimInstance Win32_OperatingSystem
-    $floor = @{26100 = 9278; 26200 = 9278; 26300 = 9550; 28000 = 2804}
-    $build = [int]$os.CurrentBuildNumber
-    $ubr = [int]$os.UBR
-    Write-ProbeSummary "OS=$($product.Caption) build=$build.$ubr architecture=$env:RUNNER_ARCH"
-    if ($product.ProductType -ne 1 -or $env:RUNNER_ARCH -ne 'ARM64' -or
-        -not $floor.ContainsKey($build) -or $ubr -lt $floor[$build]) {
-        throw 'The runner is not an ARM64 Windows client with native ProcessContainer support.'
-    }
-    rustup run $toolchain rustc -vV
-
-    # Match the archive and checksum in the Windows MXC backend gate.
-    $gitArchive = Join-Path $env:RUNNER_TEMP 'PortableGit-2.98.0-rc0-arm64.7z.exe'
-    $gitDir = Join-Path $env:RUNNER_TEMP 'mxc-git'
-    $uri = 'https://github.com/git-for-windows/git/releases/download/v2.98.0-rc0.windows.1/PortableGit-2.98.0-rc0-arm64.7z.exe'
-    Invoke-WebRequest -Uri $uri -OutFile $gitArchive -TimeoutSec 120
-    $gitHash = (Get-FileHash -Algorithm SHA256 $gitArchive).Hash.ToLowerInvariant()
-    if ($gitHash -ne '9322a267d121d855433e1031a5194afcf327f77cadf53a8faf85ccd5b9e80971') {
-        throw "Unexpected portable Git checksum: $gitHash"
-    }
-    & (Join-Path $env:ProgramFiles '7-Zip\7z.exe') x -y "-o$gitDir" $gitArchive
-    Push-Location $gitDir
-    try {
-        # Upstream post-install can exit 1 after successfully deleting itself.
-        $PSNativeCommandUseErrorActionPreference = $false
-        .\post-install.bat
-        if ($LASTEXITCODE -ne 0 -and ($LASTEXITCODE -ne 1 -or (Test-Path .\post-install.bat))) {
-            throw "Portable Git post-install exited $LASTEXITCODE"
-        }
-    } finally {
-        $PSNativeCommandUseErrorActionPreference = $true
-        Pop-Location
-    }
-    $env:PATH = (Join-Path $gitDir 'cmd') + ';' + $env:PATH
-    $env:AFT_TEST_WINDOWS_MXC_BASH = Join-Path $gitDir 'bin\bash.exe'
-    & (Join-Path $gitDir 'cmd\git.exe') --version
-    & $env:AFT_TEST_WINDOWS_MXC_BASH --version
-
-    rustup run $toolchain cargo fetch --locked --target $target
-    rustup run $toolchain cargo build --locked --offline --target $target -p aft-mxc-launch -j 2
-    $guest = Join-Path $PWD "target/$target/debug/mxc-test-guest.exe"
-    rustup run $toolchain rustc --edition 2021 --target $target crates/aft/tests/fixtures/windows_mxc_guest.rs -o $guest
-    $env:AFT_TEST_WINDOWS_MXC_GUEST = $guest
-    $env:AFT_MXC_LAUNCHER_DEBUG = '1'
-
-    # Build the integration test binary once and run it directly, so each sample
-    # measures the test itself rather than Cargo's freshness check.
-    $json = rustup run $toolchain cargo test --locked --offline --target $target --features test-hooks `
-        -p agent-file-tools --test integration -j 2 --no-run --message-format=json
-    $exe = $json | ForEach-Object {
-        try { $_ | ConvertFrom-Json -ErrorAction Stop } catch { $null }
-    } | Where-Object {
-        $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'integration' -and $_.executable
-    } | Select-Object -Last 1 -ExpandProperty executable
-    if (-not $exe -or -not (Test-Path -LiteralPath $exe)) {
-        throw 'Cargo did not report the integration test executable.'
-    }
-    Write-ProbeSummary "integration test binary: $exe"
-    return $exe
 }
 
 # Saves the named registry values so they can be put back exactly, including
@@ -227,15 +163,81 @@ function Get-CrashEvents([datetime]$since) {
     }
 }
 
-# Native PowerShell output in the build function would otherwise become part of
-# its return value; show it and keep only the final line, the test executable.
+function Read-GateResults([string]$path) {
+    $phase = 'setup'
+    $sample = 0
+    $lastTest = 'none'
+    $gitBashRuns = 0
+    $pathControlExit = 'not-reached'
+    $suiteExit = 'not-reported'
+    $declaredSampleFailures = 'not-reported'
+    $failures = @()
+    foreach ($line in @(Get-Content -LiteralPath $path -ErrorAction SilentlyContinue)) {
+        if ($line -match '^MXC path control \(Git Bash with pipes\): exit (?<exit>-?\d+)') {
+            $pathControlExit = [int]$Matches.exit
+        }
+        if ($line -match '^MXC Git Bash sample (?<sample>\d+)/10') {
+            $sample = [int]$Matches.sample
+            $phase = "extra-serial-sample-$sample"
+            continue
+        }
+        if ($line -match '^MXC Git Bash samples failed: (?<failures>\d+)/10; integration suite exit: (?<exit>-?\d+)') {
+            $declaredSampleFailures = [int]$Matches.failures
+            $suiteExit = [int]$Matches.exit
+            $phase = 'post-samples'
+            continue
+        }
+        if ($line -notmatch '^test\s+(?<name>\S+)\s+\.\.\.\s+(?<status>ok|FAILED|ignored)\b') {
+            continue
+        }
+        $name = $Matches.name
+        $status = $Matches.status
+        if ($sample -eq 0 -and $name -like 'windows_mxc::*') {
+            $phase = 'whole-module'
+        } elseif ($phase -eq 'post-samples') {
+            $phase = 'library-mxc'
+        }
+        $ordinal = $null
+        if ($name -eq $test) {
+            $gitBashRuns++
+            $ordinal = $gitBashRuns
+        }
+        if ($status -eq 'FAILED') {
+            $failures += [pscustomobject]@{
+                Test = $name
+                Phase = $phase
+                PreviousTest = $lastTest
+                GitBashTestOrdinal = $ordinal
+            }
+        }
+        if ($status -ne 'ignored') {
+            $lastTest = $name
+        }
+    }
+    return [pscustomobject]@{
+        Failures = @($failures)
+        LastPhase = $phase
+        GitBashTestRuns = $gitBashRuns
+        GitBashPathControlExit = $pathControlExit
+        SuiteExit = $suiteExit
+        DeclaredSampleFailures = $declaredSampleFailures
+    }
+}
+
 $null = New-Item -ItemType Directory -Force $artifactDir, $dumpDir
-$testExe = $null
-Build-ProbeFixture | ForEach-Object { Write-Host $_; $testExe = $_ }
 $logDir = Join-Path $artifactDir 'logs'
 $stackdumpDir = Join-Path $artifactDir 'stackdumps'
 $werReportDir = Join-Path $artifactDir 'wer-reports'
 $null = New-Item -ItemType Directory -Force $logDir, $stackdumpDir, $werReportDir
+$gateStdout = Join-Path $logDir 'gate.stdout.log'
+$gateStderr = Join-Path $logDir 'gate.stderr.log'
+$launcherDebug = Join-Path $artifactDir 'launcher-debug.log'
+$gateScript = (Resolve-Path 'scripts/windows-mxc-backend.ps1').Path
+$gateHash = (Get-FileHash -Algorithm SHA256 $gateScript).Hash.ToLowerInvariant()
+Write-ProbeSummary "MXC Git Bash access violation probe v2 cell=$cell"
+Write-ProbeSummary "gate: scripts/windows-mxc-backend.ps1 sha256=$gateHash"
+Write-ProbeSummary 'test mode: unchanged gate defaults; whole windows_mxc module and 10 exact Git Bash samples all run with --test-threads=1'
+
 $werRoot = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting'
 $werReportStores = @(
     (Join-Path $env:ProgramData 'Microsoft\Windows\WER\ReportArchive'),
@@ -246,17 +248,16 @@ $werReportStores = @(
 $werService = Get-Service WerSvc -ErrorAction SilentlyContinue
 Write-ProbeSummary "WER before probe: service=$($werService.Status)/$($werService.StartType) settings=$((Get-ItemProperty $werRoot -ErrorAction SilentlyContinue | Select-Object Disabled, DontShowUI | ConvertTo-Json -Compress))"
 
-$maxRuns = 100
-$maxFailures = 5
-$runTimeoutMs = 300000
-$failures = 0
-$runs = 0
+# Match the backend gate's 55-minute job budget, then leave time to upload dumps.
+$runTimeoutMs = 3300000
+$gateExit = 'not-run'
+$probeError = $null
+$since = Get-Date
 $werState = Save-RegistryState $werRoot @('Disabled', 'DontShowUI')
 $dumpState = Save-RegistryState $werKey @($dumpSettings.Keys)
 $serviceStartType = $werService.StartType
 try {
-    # Enable local dumps only for the sampling loop; the finally block restores
-    # every value, the key itself and the service start type.
+    # Keep LocalDumps and the stackdump watcher active for setup, builds and all tests.
     New-ItemProperty -Path $werRoot -Name Disabled -Value 0 -PropertyType DWord -Force | Out-Null
     New-ItemProperty -Path $werRoot -Name DontShowUI -Value 1 -PropertyType DWord -Force | Out-Null
     $null = New-Item -Path $werKey -Force
@@ -265,62 +266,26 @@ try {
     }
     if ($werService -and $werService.StartType -eq 'Disabled') { Set-Service WerSvc -StartupType Manual }
     [MxcStackdumpCollector]::Start([IO.Path]::GetTempPath(), $stackdumpDir)
-    # The test binary runs outside cargo, so give it the variable cargo would set.
-    $env:CARGO_MANIFEST_DIR = (Resolve-Path 'crates/aft').Path
-    Push-Location (Join-Path $PWD 'crates/aft')
-    try {
-        while ($runs -lt $maxRuns -and $failures -lt $maxFailures) {
-            $runs++
-            $since = Get-Date
-            $knownDumps = @(Get-ChildItem -LiteralPath $dumpDir -File | ForEach-Object Name)
-            $knownStackdumps = @(Get-ChildItem -LiteralPath $stackdumpDir -File | ForEach-Object Name)
-            $stdout = Join-Path $logDir ('run-{0:d3}.stdout.log' -f $runs)
-            $stderr = Join-Path $logDir ('run-{0:d3}.stderr.log' -f $runs)
-            $process = Start-Process -FilePath $testExe -NoNewWindow -PassThru `
-                -RedirectStandardOutput $stdout -RedirectStandardError $stderr `
-                -ArgumentList @($test, '--exact', '--test-threads=1', '--nocapture')
-            $null = $process.Handle  # keeps the exit code readable after exit
-            if (-not $process.WaitForExit($runTimeoutMs)) {
-                & taskkill.exe /T /F /PID $process.Id | Out-Null
-                $process.WaitForExit()
-                $exit = 'timeout'
-            } else {
-                $exit = $process.ExitCode
-            }
-            Write-Host ('run {0}/{1}: test exit {2}; failures so far {3}' -f $runs, $maxRuns, $exit, ($failures + [int]($exit -ne 0)))
-            if ($exit -eq 0) { continue }
-            $failures++
-            # WER and Cygwin can finish writing shortly after the test observes the exit.
-            Start-Sleep -Seconds 5
-            $output = (Get-Content -Raw -LiteralPath $stdout, $stderr -ErrorAction SilentlyContinue) -join "`n"
-            $commandExit = [regex]::Matches($output, '"exit(?:_c|C)ode":\s*(-?\d+)') | ForEach-Object { [int64]$_.Groups[1].Value } | Select-Object -Unique
-            $commandExit = @($commandExit | ForEach-Object { '{0} (0x{1:x8})' -f $_, ([int64]$_ -band 0xffffffffL) }) -join ', '
-            $newDumps = @(Get-ChildItem -LiteralPath $dumpDir -File | Where-Object { $_.Name -notin $knownDumps } | ForEach-Object Name)
-            $newStackdumps = @(Get-ChildItem -LiteralPath $stackdumpDir -File | Where-Object { $_.Name -notin $knownStackdumps } | ForEach-Object Name)
-            $reports = foreach ($store in $werReportStores) {
-                Get-ChildItem -LiteralPath $store -Directory -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $since }
-            }
-            foreach ($report in $reports) {
-                try {
-                    Copy-Item -LiteralPath $report.FullName -Destination (Join-Path $werReportDir $report.Name) -Recurse -Force
-                } catch {
-                    Write-ProbeSummary "  could not copy WER report $($report.Name): $($_.Exception.Message)"
-                }
-            }
-            Write-ProbeSummary ''
-            Write-ProbeSummary ('FAILURE {0} at run {1}: test exit {2}; command exit {3}' -f $failures, $runs, $exit, $(if ($commandExit) { $commandExit } else { 'not in output' }))
-            Write-ProbeSummary "  logs: $(Split-Path -Leaf $stdout), $(Split-Path -Leaf $stderr)"
-            Write-ProbeSummary "  WER dumps (process.pid.dmp): $(if ($newDumps) { $newDumps -join ', ' } else { 'none' })"
-            Write-ProbeSummary "  Cygwin stack dumps: $(if ($newStackdumps) { $newStackdumps -join ', ' } else { 'none' })"
-            Write-ProbeSummary "  WER report folders: $(if ($reports) { ($reports | ForEach-Object Name) -join ', ' } else { 'none' })"
-            foreach ($line in @(Get-CrashEvents $since)) { Write-ProbeSummary "  event: $line" }
-            foreach ($name in $newDumps) {
-                Write-ProbeSummary "  dump $name : $(Read-MinidumpFault (Join-Path $dumpDir $name))"
-            }
-        }
-    } finally {
-        Pop-Location
+    $since = Get-Date
+    $pwsh = (Get-Command pwsh.exe -ErrorAction Stop).Source
+    $process = Start-Process -FilePath $pwsh -NoNewWindow -PassThru -WorkingDirectory $PWD `
+        -RedirectStandardOutput $gateStdout -RedirectStandardError $gateStderr `
+        -ArgumentList @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', "`"$gateScript`"")
+    $null = $process.Handle  # keeps the exit code readable after exit
+    if (-not $process.WaitForExit($runTimeoutMs)) {
+        & taskkill.exe /T /F /PID $process.Id | Out-Null
+        $process.WaitForExit()
+        $gateExit = 'timeout'
+    } else {
+        $gateExit = $process.ExitCode
     }
+    Write-ProbeSummary "gate completed: exit=$gateExit"
+    # WER and Cygwin can finish writing shortly after the test process exits.
+    Start-Sleep -Seconds 5
+} catch {
+    $probeError = $_
+    $gateExit = 'probe-error'
+    Write-ProbeSummary "probe error: $($_.Exception.Message)"
 } finally {
     [MxcStackdumpCollector]::Stop()
     Restore-RegistryState $dumpState
@@ -329,13 +294,91 @@ try {
     Write-ProbeSummary "WER settings restored: $((Get-ItemProperty $werRoot -ErrorAction SilentlyContinue | Select-Object Disabled, DontShowUI | ConvertTo-Json -Compress)); LocalDumps key present=$(Test-Path $werKey)"
 }
 
-Write-ProbeSummary ''
-Write-ProbeSummary "MXC Git Bash samples: $failures failed of $runs run (limit $maxRuns runs or $maxFailures failures)"
+$reports = @(foreach ($store in $werReportStores) {
+    Get-ChildItem -LiteralPath $store -Directory -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $since }
+})
+foreach ($report in $reports) {
+    try {
+        Copy-Item -LiteralPath $report.FullName -Destination (Join-Path $werReportDir $report.Name) -Recurse -Force
+    } catch {
+        Write-ProbeSummary "could not copy WER report $($report.Name): $($_.Exception.Message)"
+    }
+}
+$allDumps = @(Get-ChildItem -LiteralPath $dumpDir -Filter *.dmp -File)
+$allStackdumps = @(Get-ChildItem -LiteralPath $stackdumpDir -File)
+Write-ProbeSummary "gate stdout: logs/gate.stdout.log; launcher debug output: launcher-debug.log"
+Write-ProbeSummary "WER dumps (process.pid.dmp): $(if ($allDumps) { $allDumps.Name -join ', ' } else { 'none' })"
+Write-ProbeSummary "Cygwin stack dumps: $(if ($allStackdumps) { $allStackdumps.Name -join ', ' } else { 'none' })"
+Write-ProbeSummary "WER report folders: $(if ($reports) { ($reports | ForEach-Object Name) -join ', ' } else { 'none' })"
+foreach ($line in @(Get-CrashEvents $since)) { Write-ProbeSummary "event: $line" }
+foreach ($dump in $allDumps) {
+    try {
+        $fault = Read-MinidumpFault $dump.FullName
+    } catch {
+        $fault = "could not read dump: $($_.Exception.Message)"
+    }
+    Write-ProbeSummary "dump $($dump.Name): $fault"
+}
+if (Test-Path -LiteralPath $gateStderr) {
+    Copy-Item -LiteralPath $gateStderr -Destination $launcherDebug -Force
+    $launcherDebugLines = @(Get-Content -LiteralPath $gateStderr).Count
+} else {
+    $null = New-Item -ItemType File -Path $launcherDebug -Force
+    $launcherDebugLines = 0
+}
+Write-ProbeSummary "launcher debug stderr lines: $launcherDebugLines"
+
+$observation = Read-GateResults $gateStdout
+$failureList = @($observation.Failures | Where-Object { $null -ne $_ })
+if ($observation.SuiteExit -is [int] -and $observation.SuiteExit -ne 0 -and
+    -not ($failureList | Where-Object { $_.Phase -eq 'whole-module' })) {
+    $failureList = @([pscustomobject]@{
+        Test = 'not-reported'
+        Phase = 'whole-module'
+        PreviousTest = 'see-gate.stdout.log'
+        GitBashTestOrdinal = $null
+    }) + $failureList
+}
+$recordedSampleFailures = @($failureList | Where-Object { $_.Phase -like 'extra-serial-sample-*' }).Count
+if ($observation.DeclaredSampleFailures -is [int] -and $observation.DeclaredSampleFailures -gt $recordedSampleFailures) {
+    $failureList += [pscustomobject]@{
+        Test = 'not-reported'
+        Phase = 'extra-serial-sample-unresolved'
+        PreviousTest = 'see-gate.stdout.log'
+        GitBashTestOrdinal = $null
+    }
+}
+if ($failureList.Count -eq 0 -and $gateExit -ne 0) {
+    $failureList = @([pscustomobject]@{
+        Test = 'not-reported'
+        Phase = $observation.LastPhase
+        PreviousTest = 'see-gate.stdout.log'
+        GitBashTestOrdinal = $null
+    })
+}
+Write-ProbeSummary "module exit=$($observation.SuiteExit); declared extra-sample failures=$($observation.DeclaredSampleFailures); Git Bash test results observed=$($observation.GitBashTestRuns)"
+Write-ProbeSummary "pre-module Git Bash path control exit=$($observation.GitBashPathControlExit); this is the only gate run on this fresh VM"
+Write-ProbeSummary 'the gate runs bash --version and its Git Bash path control before the integration tests, so first-Git-Bash-test below does not mean the first bash.exe process'
+foreach ($failure in $failureList) {
+    $ordinalText = if ($null -ne $failure.GitBashTestOrdinal) { "$($failure.GitBashTestOrdinal)" } else { 'not-applicable' }
+    $firstText = if ($null -ne $failure.GitBashTestOrdinal) { "$($failure.GitBashTestOrdinal -eq 1)" } else { 'not-applicable' }
+    Write-ProbeSummary "failure: phase=$($failure.Phase) test=$($failure.Test) previous_test=$($failure.PreviousTest) git_bash_test_ordinal=$ordinalText first_git_bash_test_on_vm=$firstText"
+}
+
+$result = if ($gateExit -eq 0) { 'passed' } else { 'failed' }
+$firstFailure = if ($failureList.Count -gt 0) { $failureList[0] } else { $null }
+$failurePhase = if ($firstFailure) { $firstFailure.Phase } else { 'none' }
+$failedTest = if ($firstFailure) { $firstFailure.Test } else { 'none' }
+$previousTest = if ($firstFailure) { $firstFailure.PreviousTest } else { 'none' }
+$failedOrdinal = if ($firstFailure -and $null -ne $firstFailure.GitBashTestOrdinal) { "$($firstFailure.GitBashTestOrdinal)" } else { 'not-applicable' }
+$firstGitBashTest = if ($firstFailure -and $null -ne $firstFailure.GitBashTestOrdinal) { "$($firstFailure.GitBashTestOrdinal -eq 1)" } else { 'not-applicable' }
+$resultLine = "cell=$cell fresh_vm=true result=$result gate_exit=$gateExit failure_phase=$failurePhase failed_test=$failedTest previous_test=$previousTest failure_count=$($failureList.Count) git_bash_test_ordinal=$failedOrdinal first_git_bash_test_on_vm=$firstGitBashTest module_exit=$($observation.SuiteExit) extra_sample_failures=$($observation.DeclaredSampleFailures) dumps=$($allDumps.Count) stackdumps=$($allStackdumps.Count) launcher_debug=launcher-debug.log"
+Set-Content -LiteralPath (Join-Path $artifactDir 'job-result.txt') -Value $resultLine -Encoding utf8
+Write-ProbeSummary "job result: $resultLine"
 
 # A debugger stack names the faulting function as well as the module. The
 # image may not include one; the minidump summary above still names the module.
 $debugger = Find-Debugger
-$allDumps = @(Get-ChildItem -LiteralPath $dumpDir -Filter *.dmp -File)
 if ($allDumps) {
     if ($debugger) {
         Write-ProbeSummary "debugger: $debugger"
@@ -354,9 +397,9 @@ if ($allDumps) {
         Write-ProbeSummary 'debugger: no cdb.exe on the image; see the minidump summaries above.'
     }
 }
-if ($env:GITHUB_STEP_SUMMARY) {
-    Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ("``````text`n" + (Get-Content -Raw -LiteralPath $summary) + "``````") -Encoding utf8
+if ($probeError) {
+    throw "The probe wrapper failed: $($probeError.Exception.Message)"
 }
-if ($failures -gt 0) {
-    throw "Reproduced $failures Git Bash failure(s) in $runs runs; see the uploaded summary and dumps."
+if ($gateExit -ne 0) {
+    throw "Windows MXC backend gate exited $gateExit; see the uploaded summary, logs and dumps."
 }
