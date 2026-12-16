@@ -784,6 +784,7 @@ fn finalize_prefix(
     allow_bg_completions: bool,
 ) {
     acknowledge_terminal_bash_reply(response, ctx, session_id, attach_command);
+    drop(std::mem::take(&mut response.notices.terminal_watch));
     // Dispatch attaches these before tool text is rendered. Direct protocol
     // callers also need them; attachment is idempotent for the pinned outcome.
     if allow_bg_completions {

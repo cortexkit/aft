@@ -252,59 +252,15 @@ impl BgTaskRegistry {
         };
         let render = terminal_render.or(owned_render.as_ref());
 
-        // Completion reminders use the already-rendered terminal output and a
-        // smaller, exit-aware head+tail cap. They never invoke the compressor
-        // themselves.
-        let (output_preview, output_truncated, bash_output_list_envelope) =
-            if let Some(saved) = self.saved_completion_preview(metadata) {
-                (
-                    saved.output_preview,
-                    saved.output_truncated,
-                    saved.bash_output_list_envelope,
-                )
-            } else {
-                let (mut output_preview, output_truncated, blob_lines) = render
-                    .map(|cache| self.completion_preview_for_notice(metadata, cache, paths))
-                    .unwrap_or_else(|| (String::new(), false, None));
-                if let Some(note) = completion_preview::completion_note(metadata) {
-                    output_preview = format!("{note}\n{output_preview}");
-                }
-                append_remote_report(&mut output_preview, metadata);
-                let note = render.and_then(|cache| cache.read_only_note.as_deref());
-                push_read_only_note(&mut output_preview, note);
-                if metadata.status == BgTaskStatus::Failed
-                    || metadata.status == BgTaskStatus::FateUnknown
-                {
-                    if let Some(reason) = metadata
-                        .status_reason
-                        .as_deref()
-                        .filter(|reason| *reason != STOPPED_BY_PERSON_REASON)
-                    {
-                        output_preview = if output_preview.is_empty() {
-                            reason.to_string()
-                        } else {
-                            format!("{reason}\n{output_preview}")
-                        };
-                    }
-                }
-                self.append_db_hint(&metadata.task_id, &mut output_preview);
-                let bash_output_list_envelope = render.and_then(|cache| {
-                    append_bash_output_envelope(cache, &mut output_preview, blob_lines)
-                });
-
-                self.mask_completion_text(&metadata.task_id, &mut output_preview);
-                let saved = self.save_completion_preview(
-                    &metadata.task_id,
-                    &output_preview,
-                    output_truncated,
-                    &bash_output_list_envelope,
-                );
-                (
-                    saved.output_preview,
-                    saved.output_truncated,
-                    saved.bash_output_list_envelope,
-                )
-            };
+        let preview = self.saved_completion_preview(metadata).unwrap_or_else(|| {
+            let preview = self.completion_output(metadata, render, paths);
+            self.save_completion_preview(
+                &metadata.task_id,
+                &preview.output_preview,
+                preview.output_truncated,
+                &preview.bash_output_list_envelope,
+            )
+        });
         // Rendering may call an external compressor, so do not hold the
         // publication mutex across it. Recheck afterwards: a concurrent kill
         // can publish while the original completion is being rendered.
@@ -313,6 +269,13 @@ impl BgTaskRegistry {
                 return;
             };
             if notice.routed || self.awaited_opening(task) {
+                return;
+            }
+            if notice.inline_watchers > 0 {
+                let (emit, _) = notice
+                    .deferred_notice
+                    .get_or_insert((emit_frame, token_policy));
+                *emit |= emit_frame;
                 return;
             }
             notice.routed = true;
@@ -338,9 +301,9 @@ impl BgTaskRegistry {
             status: metadata.status.clone(),
             exit_code: metadata.exit_code,
             command: metadata.command.clone(),
-            output_preview,
-            bash_output_list_envelope,
-            output_truncated,
+            output_preview: preview.output_preview,
+            bash_output_list_envelope: preview.bash_output_list_envelope,
+            output_truncated: preview.output_truncated,
             original_tokens: token_counts.original_tokens,
             compressed_tokens: token_counts.compressed_tokens,
             tokens_skipped: token_counts.tokens_skipped,
@@ -930,6 +893,64 @@ mod tests {
         registry.enqueue_completion_if_needed(&metadata, Some(&task.paths), true);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn inline_watch_defers_awaited_finish_until_reply_or_drop() {
+        use super::awaited_work::{Event, Sink};
+
+        #[derive(Default)]
+        struct SinkEvents(Mutex<Vec<Event>>);
+
+        impl Sink for SinkEvents {
+            fn submit(
+                self: Arc<Self>,
+                _: BgTaskRegistry,
+                _: Arc<BgTask>,
+                _: String,
+                event: Event,
+                _: Option<PushFrame>,
+                _: bool,
+            ) {
+                self.0.lock().unwrap().push(event);
+            }
+
+            fn replay_terminal(&self, run: Box<dyn FnOnce() + Send>) {
+                run();
+            }
+        }
+
+        for acknowledged in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let registry = BgTaskRegistry::default();
+            registry
+                .inner
+                .watchdog_started
+                .store(true, Ordering::SeqCst);
+            let task = registry.seed_awaited_task_for_test(dir.path(), dir.path());
+            let sink = Arc::new(SinkEvents::default());
+            registry.attach_awaited_for_test(sink.clone());
+            let hold = registry
+                .hold_completion_for_watch(&task, "shell-session")
+                .unwrap();
+            registry.publish_awaited_for_test(&task);
+            assert!(
+                sink.0.lock().unwrap().is_empty(),
+                "published before watch reply"
+            );
+            if acknowledged {
+                assert!(registry.ack_awaited_terminal_reply(&task, "shell-session"));
+            }
+            drop(hold);
+            registry.flush_released_watch_notices();
+            let events = sink.0.lock().unwrap();
+            if acknowledged {
+                assert!(matches!(events.as_slice(), [Event::Cancel]));
+            } else {
+                assert!(matches!(events.as_slice(), [Event::Finish { .. }]));
+            }
+        }
+    }
+
     fn install_terminal_watch(registry: &BgTaskRegistry, task: &BgTask) {
         registry
             .register_watch(
@@ -1062,6 +1083,56 @@ mod tests {
     thread_local! {
         pub(super) static BEFORE_REMINDER_SEND: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inline_watch_acknowledges_runon_completion_without_a_notice() {
+        use super::super::remote::fixture;
+        use crate::bash_background::HardKill;
+        use crate::exec_remote::wire_fixture::{daemon, Script};
+
+        let server = daemon(Script::GatedStages { position: 1 }, "exec-remote/v1").await;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = BgTaskRegistry::default();
+        registry
+            .inner
+            .watchdog_started
+            .store(true, Ordering::SeqCst);
+        let mut launch = fixture::launch(server.connection.clone());
+        launch.explicit_runon = true;
+        let task = fixture::start_with_launch(
+            &registry,
+            dir.path(),
+            launch,
+            HardKill::After(Duration::from_secs(30)),
+        );
+        let hold = registry
+            .hold_completion_for_watch(&task, "session")
+            .unwrap();
+        server.output_gate.notify_one();
+        server.completion_gate.notify_one();
+        fixture::remote_worker_exited(&task).await;
+
+        assert_eq!(
+            registry
+                .observed_status(&task, "session", 0)
+                .unwrap()
+                .info
+                .status,
+            BgTaskStatus::Completed
+        );
+        assert!(!registry.has_completions_for_session(Some("session")));
+        registry.ack_terminal_watch_reply(&task, "session");
+        drop(hold);
+        registry.flush_released_watch_notices();
+        assert!(
+            registry
+                .notice_metadata(&task)
+                .unwrap()
+                .completion_delivered
+        );
+        assert!(!registry.has_completions_for_session(Some("session")));
     }
 
     #[cfg(unix)]
