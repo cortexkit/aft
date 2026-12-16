@@ -839,6 +839,73 @@ mod tests {
     }
 
     #[test]
+    fn status_pages_fit_in_the_rendered_reply_and_continue_both_streams() {
+        use base64::Engine as _;
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        let stdout = "stdout fixture row: café\n".repeat(3_100);
+        let stderr = "stderr fixture row: 🦀\n".repeat(3_200);
+        fs::write(&fixture.running.stdout, &stdout).unwrap();
+        fs::write(&fixture.running.stderr, &stderr).unwrap();
+
+        let mut offsets = [0; 2];
+        for _ in 0..32 {
+            let request: RawRequest = serde_json::from_value(serde_json::json!({
+                "id": "rendered-page", "command": "bash_status", "session_id": SESSION,
+                "params": { "task_id": RUNNING_TASK, "output_offset": offsets[0], "stderr_offset": offsets[1] },
+            }))
+            .unwrap();
+            let response = super::handle(&request, &fixture.ctx);
+            assert!(response.success, "{response:?}");
+            let rendered = crate::subc_format::format_response("bash_status", &response, false);
+            let mut delivered = rendered.clone();
+            crate::tool_output::cap(
+                &fixture.ctx,
+                SESSION,
+                "bash_status",
+                &response,
+                &mut delivered,
+            );
+            assert_eq!(delivered.len(), rendered.len(), "transport cut the page");
+            for (index, (stream, cursor, original)) in [
+                ("output", "outputOffset", &stdout),
+                ("stderr", "stderrOffset", &stderr),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let next = response.data[format!("{stream}_next_offset")]
+                    .as_u64()
+                    .unwrap() as usize;
+                let has_more = next < original.len();
+                assert_eq!(response.data[format!("{stream}_has_more")], has_more);
+                let expected = &original[offsets[index]..next];
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(
+                        response.data[format!("{stream}_chunk_base64")]
+                            .as_str()
+                            .unwrap(),
+                    )
+                    .unwrap();
+                assert_eq!(raw, expected.as_bytes());
+                assert!(
+                    delivered.contains(&format!(
+                        "{stream} page (next {cursor}: {next}, has_more: {has_more}):\n{expected}"
+                    )),
+                    "{stream} cursor does not match the delivered bytes"
+                );
+                if offsets[index] < original.len() {
+                    assert!(next > offsets[index], "{stream} cursor did not advance");
+                }
+                offsets[index] = next;
+            }
+            if offsets == [stdout.len(), stderr.len()] {
+                return;
+            }
+        }
+        panic!("paging did not reach both ends: {offsets:?}");
+    }
+
+    #[test]
     fn future_bash_task_restore_preserves_output_even_after_failed_gc() {
         for harness in [Harness::Opencode, Harness::Pi, Harness::Runner] {
             let fixture = RestoreFixture::new(harness);

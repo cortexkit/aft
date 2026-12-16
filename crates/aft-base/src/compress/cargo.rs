@@ -1219,6 +1219,74 @@ error: could not compile `demo` (lib test) due to 1 previous error
     }
 
     #[test]
+    fn cargo_test_total_ignores_nested_test_that_exits_before_its_result() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/aft_shell-123)\n",
+            "\nrunning 354 tests\n",
+            "\nrunning 1 test\n",
+            "test launch::tests::parent_death_before_release_kills_the_suspended_target ... ok\n",
+            "\ntest result: ok. 339 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out\n",
+            "     Running tests/probe_release_isolation.rs (target/debug/deps/probe_release_isolation-456)\n",
+            "\nrunning 2 tests\n",
+            "\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+        );
+
+        let result = compress_test(output, Some(0));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 341 passed, 0 failed, 15 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_does_not_count_nested_test_result() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/aft_shell-123)\n",
+            "\nrunning 354 tests\n",
+            "\nrunning 1 test\n",
+            "test launch::tests::parent_death_before_release_kills_the_suspended_target ... ok\n",
+            "\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "\ntest result: ok. 339 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out\n",
+            "     Running tests/probe_release_isolation.rs (target/debug/deps/probe_release_isolation-456)\n",
+            "\nrunning 2 tests\n",
+            "\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+        );
+
+        let result = compress_test(output, Some(0));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 341 passed, 0 failed, 15 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_ignores_cargo_runner_line_arriving_after_result() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/aft_shell-123)\n",
+            "\nrunning 354 tests\n",
+            "\ntest result: ok. 339 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out\n",
+            "\nrunning 2 tests\n",
+            "\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "     Running tests/probe_release_isolation.rs (target/debug/deps/probe_release_isolation-456)\n",
+        );
+
+        let result = compress_test(output, Some(0));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 341 passed, 0 failed, 15 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
     fn cargo_verdict_keeps_aggregate_total_for_byte_capped_replies() {
         let lines = [
             "running 1 test",

@@ -361,6 +361,43 @@ mod walk_permission_gap_tests {
             assert!(text.ends_with("shown 1 of 1 files"));
         });
     }
+
+    #[test]
+    fn macos_walk_permission_gap_does_not_repeat_generic_skip_rows() {
+        let root = Path::new("/walk");
+        let mut budget = Budget::after(IO_BUDGET);
+        budget.walk_root = Some(root.to_path_buf());
+        let error = io::Error::from_raw_os_error(1);
+        let reason = error.to_string();
+        with_budget(Some(budget), || {
+            let response = with_skip_disclosure(|| {
+                for index in 0..50 {
+                    let folder = root.join(format!("protected-{index:02}"));
+                    observe_permission(&folder, &Err(io::Error::from_raw_os_error(1)), true);
+                    note_skipped_file(&folder, &reason);
+                }
+                note_skipped_file(&root.join("protected-00"), "another cause");
+                note_skipped_file(&root.join("other.rs"), &reason);
+                finish_response(Response::success(
+                    "walk",
+                    serde_json::json!({"text":"readable.rs"}),
+                ))
+            });
+            let text = response.data["text"].as_str().unwrap();
+            assert!(
+                text.contains("macOS did not let AFT read 50 folders"),
+                "{text}"
+            );
+            assert!(!text.contains("shown 20 of"), "{text}");
+            assert_eq!(
+                response.data["skipped_files"],
+                serde_json::json!([
+                    {"file":"/walk/other.rs", "reason":reason},
+                    {"file":"/walk/protected-00", "reason":"another cause"},
+                ])
+            );
+        });
+    }
 }
 
 fn observe_permission(path: &Path, result: &io::Result<Access>, macos: bool) {
