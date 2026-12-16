@@ -165,6 +165,11 @@ fn render_profile(profile: &SandboxProfile) -> Result<String, String> {
     Ok(source)
 }
 
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub(super) fn render_for_golden(profile: &SandboxProfile) -> Result<String, String> {
+    render_profile(profile)
+}
+
 fn render_credentials_profile(profile: &SandboxProfile) -> Result<String, String> {
     let mut source = String::from("(version 1)\n(allow default)\n");
     render_signal_scope(&mut source, profile);

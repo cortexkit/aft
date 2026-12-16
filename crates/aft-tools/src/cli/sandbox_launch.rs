@@ -23,6 +23,9 @@ mod bubblewrap;
 mod landlock_backend;
 #[cfg(any(windows, test))]
 mod mxc_policy;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[path = "sandbox_launch/tests/policy_goldens.rs"]
+mod policy_goldens;
 #[cfg(any(target_os = "macos", test))]
 mod seatbelt;
 #[cfg(windows)]

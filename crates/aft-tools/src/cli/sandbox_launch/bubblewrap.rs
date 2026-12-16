@@ -345,11 +345,16 @@ fn exec_bwrap(args: &LaunchArgs, mut profile: SandboxProfile) -> Result<(), Sand
 
     let mut command = bwrap_command(Path::new(BWRAP));
     let (_mount_args, _empty_files) = append_mounts(&mut command, snapshot).map_err(unavailable)?;
+    append_target(&mut command, args, &executable, profile_fd.as_raw_fd());
+    handoff.supervise(&mut command)
+}
+
+fn append_target(command: &mut Command, args: &LaunchArgs, executable: &Path, profile_fd: RawFd) {
     command
         .arg("--")
         .arg(executable)
         .args(["sandbox-launch", "--bwrap-inner", "--profile-fd"])
-        .arg(profile_fd.as_raw_fd().to_string());
+        .arg(profile_fd.to_string());
     if let Some(path) = &args.failure_marker {
         command.arg("--failure-marker").arg(path);
     }
@@ -358,8 +363,11 @@ fn exec_bwrap(args: &LaunchArgs, mut profile: SandboxProfile) -> Result<(), Sand
         .arg(handoff::INNER_FD.to_string())
         .arg("--")
         .args(&args.command);
-    handoff.supervise(&mut command)
 }
+
+#[cfg(test)]
+#[path = "tests/bubblewrap_golden_support.rs"]
+pub(super) mod golden_support;
 
 fn write_inner_launch(
     inner: InnerProfile,

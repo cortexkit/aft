@@ -1,7 +1,7 @@
 use aft::config::SandboxMode;
 use aft::sandbox_profile::SandboxProfile;
 use aft_db::sandbox_profile::read_split::{
-    paths_overlap, split_root_read_grants, SecureReadDirectoryLister,
+    paths_overlap, split_root_read_grants, ReadDirectoryLister, SecureReadDirectoryLister,
 };
 use landlock::{
     AccessFs, BitFlags, CompatLevel, Compatible, LandlockStatus, PathBeneath, Ruleset, RulesetAttr,
@@ -14,6 +14,9 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
 use std::{borrow::Cow, collections::BTreeMap};
 
+#[cfg(test)]
+#[path = "tests/landlock_golden_support.rs"]
+pub(super) mod golden_support;
 mod remote_writes;
 
 /// Highest ABI understood by the pinned landlock crate.
@@ -41,7 +44,11 @@ pub(super) fn apply(
         profile.mode,
         SandboxMode::Standard | SandboxMode::Credentials
     ) {
-        return apply_split_root_reads(profile);
+        #[cfg(test)]
+        if let Some(mut lister) = golden_support::fixture_lister() {
+            return apply_split_root_reads(profile, &mut lister);
+        }
+        return apply_split_root_reads(profile, &mut SecureReadDirectoryLister);
     }
     apply_with_write_policy(profile, None, listing_dirs, exact_write_denies)
 }
@@ -60,9 +67,11 @@ pub(super) fn apply_inside_bubblewrap(
     apply_with_write_policy(profile, None, listing_dirs, &[])
 }
 
-fn apply_split_root_reads(profile: &SandboxProfile) -> Result<AppliedLandlock, String> {
-    let (reads, listed) =
-        split_root_read_grants(&profile.read_deny, &mut SecureReadDirectoryLister)?;
+fn apply_split_root_reads(
+    profile: &SandboxProfile,
+    lister: &mut impl ReadDirectoryLister,
+) -> Result<AppliedLandlock, String> {
+    let (reads, listed) = split_root_read_grants(&profile.read_deny, lister)?;
     let unenforced_reads = profile
         .read_deny
         .iter()
@@ -355,6 +364,8 @@ fn apply_paths<'a>(
     // rules keeps in-root renames working without allowing access widening.
     let mut write_access = AccessFs::from_write(TARGET_ABI) & !AccessFs::IoctlDev;
     let handled_access = read_access | write_access;
+    #[cfg(test)]
+    golden_support::trace(format_args!("handle {handled_access:?}"));
     if remote {
         write_access &= !AccessFs::Refer;
     }
@@ -393,6 +404,8 @@ fn apply_paths<'a>(
             write_access
         };
         let access = access_for_opened_path(access, opened.is_dir);
+        #[cfg(test)]
+        golden_support::trace_rule(path.as_ref(), access);
         ruleset = ruleset
             .add_rule(PathBeneath::new(opened.fd, access))
             .map_err(|error| {
@@ -408,6 +421,8 @@ fn apply_paths<'a>(
             continue;
         };
         let access = access_for_opened_path(read_access, opened.is_dir);
+        #[cfg(test)]
+        golden_support::trace_rule(path, access);
         ruleset = ruleset
             .add_rule(PathBeneath::new(opened.fd, access))
             .map_err(|error| {
@@ -428,11 +443,11 @@ fn apply_paths<'a>(
                 path.display()
             ));
         }
+        let access = access_for_opened_path(read_access, false);
+        #[cfg(test)]
+        golden_support::trace_rule(path, access);
         ruleset = ruleset
-            .add_rule(PathBeneath::new(
-                opened.fd,
-                access_for_opened_path(read_access, false),
-            ))
+            .add_rule(PathBeneath::new(opened.fd, access))
             .map_err(|error| format!("failed to grant Landlock task output read: {error}"))?;
     }
 
@@ -471,6 +486,8 @@ fn apply_signal_scope() -> Result<bool, String> {
     // Keep optional ABI 6 signal scoping separate from mandatory filesystem
     // rights: an older kernel must not downgrade the filesystem enforcement
     // check merely because it cannot mediate signals.
+    #[cfg(test)]
+    golden_support::trace(format_args!("scope Signal"));
     let status = Ruleset::default()
         .set_compatibility(CompatLevel::BestEffort)
         .scope(Scope::Signal)
