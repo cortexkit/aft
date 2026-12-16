@@ -511,7 +511,7 @@ fn launch_and_settle(ctx: &AppContext, req: &RawRequest) -> Response {
 #[test]
 fn sandbox_escape_list_project_strict_cannot_trust_a_program_other_projects_can_change() {
     let (_dir, base, project, ctx, _reader) = drained_project();
-    let tool = tool_copy(&base, "/bin/true", "saved-tool");
+    let tool = tool_copy(&base, "/usr/bin/true", "saved-tool");
     grant_paths(&ctx, &project, std::slice::from_ref(&tool));
     let req = request(&format!("'{}'", tool.display()));
     assert_header(&output(&ctx, &req, &launch(&req, &ctx)));
