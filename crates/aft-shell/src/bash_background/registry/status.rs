@@ -227,8 +227,7 @@ impl BgTaskRegistry {
         Some(self.snapshot_with_terminal_cache(&task, preview_bytes))
     }
 
-    /// A watch delivers the result in place of its completion notice. Keep the
-    /// notice's bounded preview here without changing ordinary status reads.
+    /// Prefer the bounded completion preview for an owning terminal watch.
     pub fn apply_terminal_watch_preview(&self, session_id: &str, snapshot: &mut BgTaskSnapshot) {
         if !snapshot.info.status.is_terminal() || snapshot.info.mode != BgMode::Pipes {
             return;
@@ -241,6 +240,25 @@ impl BgTaskRegistry {
         };
         let metadata = state.metadata.clone();
         drop(state);
+        let has_placeholders = metadata
+            .completion_has_secret_placeholders
+            .unwrap_or_else(|| {
+                !crate::bash_background::secrets::labels(&metadata.command).is_empty()
+            });
+        if metadata.completion_has_env_secrets.is_none()
+            && metadata.completion_has_non_ticket_env_secrets.is_none()
+            && metadata.completion_ticket_digest.is_none()
+            && !has_placeholders
+            && task
+                .completion_secrets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none()
+        {
+            // Without a recorded environment, the notice withholds the capture.
+            // Keep the preview this session is already authorized to read via status.
+            return;
+        }
         let preview = self.saved_completion_preview(&metadata).unwrap_or_else(|| {
             let cache = self.ensure_terminal_output_cache(&task);
             self.completion_output(&metadata, cache.as_ref(), Some(&task.paths))
