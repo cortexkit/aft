@@ -608,6 +608,9 @@ mod tests {
                     false,
                 );
                 metadata.harness = Some(harness.storage_segment());
+                metadata.completion_has_secret_placeholders = Some(false);
+                metadata.completion_has_env_secrets = Some(false);
+                metadata.completion_has_non_ticket_env_secrets = Some(false);
                 if terminal {
                     metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
                     metadata.completion_delivered = delivered;
