@@ -3787,7 +3787,7 @@ impl BgTaskRegistry {
                         return Ok(());
                     }
                     if !platform_ok {
-                        return Err("remote outcome unknown: Windows platform was not acknowledged; result not trusted".into());
+                        return self.finish_unacknowledged_platform_terminal(&task);
                     }
                     if verdict == Verdict::OutcomeUnknown
                         && task.state.lock().is_ok_and(|state| {
