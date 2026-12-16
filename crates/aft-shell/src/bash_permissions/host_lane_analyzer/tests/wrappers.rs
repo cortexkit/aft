@@ -141,14 +141,16 @@ fn wrapped_argument_scan_requires_approval_with_a_runtime_child_directory() {
 
     let f = Fixture::new();
     f.add_tools(&["find", "prog"]);
-    let root = f.root.path();
+    // The host lane passes a canonical project root to the argument capture.
+    // macOS may spell a temporary directory through /var instead of /private/var.
+    let root = f.root.path().canonicalize().unwrap();
     for (action, needs_card) in [("-execdir", true), ("-exec", false)] {
         let script = format!("find . {action} @/bin/prog item ';'");
         f.programs(&script, &["bin/find", "bin/prog"]);
         let command = f.command(&script);
         let (_, _, unknown) = capture_list_argument_targets(
-            || scan_with_project_root(&command, root, root),
-            root,
+            || scan_with_project_root(&command, &root, &root),
+            &root,
             |_| false,
         );
         assert_eq!(unknown, needs_card, "{action}");
