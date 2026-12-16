@@ -634,6 +634,9 @@ fn catalog_runon_policy(
     if !enabled {
         return Err("remote_exec");
     }
+    if super::remote_builds_presence::known_absent() {
+        return Err("remote_builds_absent");
+    }
     Ok(())
 }
 
