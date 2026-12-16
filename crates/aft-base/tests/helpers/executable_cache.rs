@@ -453,6 +453,9 @@ mod tests {
         let bytes = b"fake server bytes";
         fs::write(&source, bytes).unwrap();
         let destination = root.path().join("bin").join("fake-lsp-server");
+        // `link_cached_path` creates the destination parent before linking;
+        // mirror that setup so the seam under test sees the same layout.
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
         // Hosted Windows stages the shared fixture on another drive than the
         // test temp dir, so the fast link fails with `CrossesDevices`.
         let linked = link_or_copy(&source, &destination, |_, _| {
