@@ -535,9 +535,8 @@ fn configure_sleep_delay(req: &RawRequest) -> Option<Duration> {
 fn max_paths_single_event() {
     subc_bridge_test::run_subc_bridge_test_with_dispatch(
         "max_paths_single_event",
-        // Windows CI runs the integration binary up to 5x slower under
-        // contention (memory 6987); the watchdog is a hang backstop, not a
-        // performance bound, so keep it generous.
+        // The driver watchdog covers the whole scenario. Separate assertions
+        // bound the watcher event and the interactive read.
         Duration::from_secs(120),
         drive_max_paths_single_event,
         |_, _, _| {},
@@ -643,17 +642,34 @@ async fn drive_max_paths_single_event_with_report(input: FakeDaemonInput) {
     drive_max_paths_single_event_inner(input, true).await;
 }
 
-async fn drive_max_paths_single_event_inner(input: FakeDaemonInput, report: bool) {
+async fn drive_max_paths_single_event_inner(input: FakeDaemonInput, benchmark: bool) {
+    let setup_started = Instant::now();
+    let phase = |label| {
+        eprintln!(
+            "max_paths_single_event: {label} at {:?}",
+            setup_started.elapsed()
+        );
+    };
     let session = subc_bridge_test::open_fake_daemon_session(input).await;
+    phase("session open");
     let root = session.root1.clone();
     prepare_storm_root(&root);
     let paths = (0..WATCHER_DISPATCH_PATH_CAP)
         .map(|index| format!("src/max_path_{index:04}.rs"))
         .collect::<Vec<_>>();
+    let updated_samples = [0, paths.len() / 2, paths.len() - 1];
+    // Seed only the files whose updates the test checks. All paths will exist
+    // when the event is sent. Committing and building the initial search index
+    // for the whole batch adds filesystem work before the watcher is exercised.
+    // The opt-in benchmark still updates an existing file for every path.
     for (index, path) in paths.iter().enumerate() {
-        write_storm_file(&root.join(path), &format!("max_old_{index:04}"));
+        if benchmark || updated_samples.contains(&index) {
+            write_storm_file(&root.join(path), &format!("max_old_{index:04}"));
+        }
     }
+    phase("seed files written");
     init_git(&root);
+    phase("git fixture committed");
 
     let (tx, mut rx) = start_io(session.stream);
     let mut corr = 30_000_u64;
@@ -666,9 +682,11 @@ async fn drive_max_paths_single_event_inner(input: FakeDaemonInput, report: bool
         "max-paths",
     )
     .await;
+    phase("search root ready");
     for (index, path) in paths.iter().enumerate() {
         write_storm_file(&root.join(path), &format!("max_new_{index:04}"));
     }
+    phase("batch files written; injecting event");
 
     corr += 1;
     let started = Instant::now();
@@ -680,6 +698,7 @@ async fn drive_max_paths_single_event_inner(input: FakeDaemonInput, report: bool
         json!({ "events": [{ "paths": paths }] }),
     );
     let injected = expect_tool_response(&mut rx, corr, TOOL_BOUND).await;
+    phase("event acknowledged");
     assert_eq!(injected.get("events").and_then(Value::as_u64), Some(1));
     assert_eq!(
         injected.get("paths").and_then(Value::as_u64),
@@ -697,12 +716,14 @@ async fn drive_max_paths_single_event_inner(input: FakeDaemonInput, report: bool
     );
     expect_tool_response(&mut rx, corr, WATCHER_SLICE_READ_BOUND).await;
     let read_elapsed = read_started.elapsed();
+    phase("interactive read completed");
     assert!(
         read_elapsed <= WATCHER_SLICE_READ_BOUND,
         "read queued during watcher drain took {read_elapsed:?}"
     );
 
     wait_for_watcher_empty(&tx, &mut rx, &mut corr).await;
+    phase("watcher drained");
     let slices_after = watcher_progress(&tx, &mut rx, &mut corr)
         .await
         .get("slices")
@@ -713,15 +734,17 @@ async fn drive_max_paths_single_event_inner(input: FakeDaemonInput, report: bool
         slice_count, 1,
         "1,024 paths must fit one 2,048-path watcher slice"
     );
-    for marker in ["max_new_0000", "max_new_0512", "max_new_1023"] {
-        wait_for_grep_total(&tx, &mut rx, &mut corr, marker, 1).await;
+    for index in updated_samples {
+        let marker = format!("max_new_{index:04}");
+        wait_for_grep_total(&tx, &mut rx, &mut corr, &marker, 1).await;
     }
     let elapsed = started.elapsed();
+    phase("sampled edits searchable");
     assert!(
         elapsed <= WATCHER_SINGLE_EVENT_BOUND,
         "1,024-path watcher event took {elapsed:?}; mid-drain read took {read_elapsed:?}"
     );
-    if report {
+    if benchmark {
         eprintln!(
             "max_paths_single_event: slices={slice_count} total={elapsed:?} mid_drain_read={read_elapsed:?}"
         );
