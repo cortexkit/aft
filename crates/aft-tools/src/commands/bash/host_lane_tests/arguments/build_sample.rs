@@ -95,19 +95,36 @@ fn saved_argument_build_sample_keeps_in_project_values_on_the_list() {
     ];
     assert_eq!(on_list.len() + card.len() + ordinary_asks.len(), 66);
 
+    let gate = ctx.app().grant_revoke_gate().clone();
+    let run = |command: &str| {
+        // The fake reader does not send keepalive probes. Simulate a healthy
+        // reader so a slow run tests argument routing, not probe expiry.
+        gate.drain_for_test();
+        crate::bash_permissions::with_no_shell_permission_responder(true, || {
+            launch_and_settle(&ctx, &request(command))
+        })
+    };
     let mut unexpected = Vec::new();
     for policy in [crate::config::OutsideProject::Ask, crate::config::OutsideProject::Allow] {
         ctx.update_config(|cfg| cfg.file_access.outside_project = policy);
         for (program, args) in on_list {
-            let response = crate::bash_permissions::with_no_shell_permission_responder(true, || {
-                launch_and_settle(&ctx, &request(&cmd(program, args)))
-            });
+            let response = run(&cmd(program, args));
             if !response.success {
-                unexpected.push((program, args, response.data["code"].clone()));
+                unexpected.push((policy, program, args, response.data));
             }
         }
-        expect_codes(&ctx, &card, "sandbox_escape_required", true);
-        expect_codes(&ctx, &ordinary_asks, ERROR_PERMISSION_REQUIRED, true);
+        for (cases, code) in [
+            (&card[..], "sandbox_escape_required"),
+            (&ordinary_asks[..], ERROR_PERMISSION_REQUIRED),
+        ] {
+            for command in cases {
+                let response = run(command);
+                assert_eq!(
+                    response.data["code"], code,
+                    "{policy:?}: {command}: {:?}", response.data,
+                );
+            }
+        }
     }
     assert!(unexpected.is_empty(), "expected saved launch: {unexpected:?}");
 }
