@@ -1,0 +1,12 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "slices": [
+    "config-live-vault-parent-test"
+  ],
+  "note": "Train of #2040, #2042, #2034, #2029, #2028, #2047, #2048, #2053, #2056, #2025, #2024, #2043, #2044, #2045, #2052, #2035; strictest member class, from #2040, #2042, #2034, #2029, #2028, #2047, #2048, #2053, #2056, #2025, #2024, #2043, #2044, #2045, #2052, #2035."
+}
