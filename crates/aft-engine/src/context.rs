@@ -3062,7 +3062,7 @@ impl AppContext {
                 let root = crate::path_identity::normalize_path(&root);
                 let mut membership = self.tsconfig_membership.lock();
                 lsp.filtered_error_warning_counts_with_readiness(|file| {
-                    file.starts_with(&root) && !membership.should_skip_diagnostics(file)
+                    file.starts_with(&root) && !membership.should_skip_diagnostics(file, &root)
                 })
             }
             None => lsp.warm_error_warning_counts_with_readiness(),
