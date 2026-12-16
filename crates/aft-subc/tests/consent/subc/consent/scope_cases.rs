@@ -976,7 +976,14 @@ async fn consent_scope_held_probe_at_settlement_keeps_advertised_tree_and_siblin
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     set_hold_budget_for_test(Some(Duration::from_millis(100)));
-    let target = f.head_root.join("shared.txt");
+    let grant = AccessGrant {
+        path: f.head_root.join("shared.txt"),
+        kind: GrantKind::File,
+        operation: AccessOperation::Read,
+    };
+    // Seed a completed probe so offering directory access does not depend on probe timing.
+    directory_scope_with_probe(&grant, |_, _| Ok(true));
+    let target = grant.path;
     assert_eq!(
         code(&f.read(&f.worker, &target, 201).await),
         "access_pending"
@@ -987,16 +994,9 @@ async fn consent_scope_held_probe_at_settlement_keeps_advertised_tree_and_siblin
     assert_eq!(request["head_policy"], "allow");
     // A head may answer after the directory memo expires, while another
     // filesystem probe owns the only permit.
-    if let Some(probe) = DIRECTORY_SCOPE_PROBES
-        .lock()
-        .unwrap()
-        .probes
-        .get(&f.head_root)
-    {
-        if let Some((at, _)) = probe.answer.lock().unwrap().as_mut() {
-            *at -= DIRECTORY_SCOPE_MEMO_TTL;
-        }
-    }
+    let probe = Arc::clone(&DIRECTORY_SCOPE_PROBES.lock().unwrap().probes[&f.head_root]);
+    probe.answer.lock().unwrap().as_mut().unwrap().0 -= DIRECTORY_SCOPE_MEMO_TTL;
+    wait_for_scope_probe_idle().await;
     let _permit = DIRECTORY_SCOPE_PROBE_LIMITER
         .try_acquire()
         .expect("the test owns the directory probe permit");
