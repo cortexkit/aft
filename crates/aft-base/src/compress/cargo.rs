@@ -785,12 +785,22 @@ impl LibtestEvent {
             });
             return Some(Self::Result(counts));
         }
-        // Cargo's capitalized `Running ...` line is on stderr. It can arrive
-        // after the matching libtest verdict, so it cannot delimit a run.
         let mut words = line.strip_prefix("running ")?.split_whitespace();
         let count = words.next()?.parse().ok()?;
         matches!(words.next(), Some("test" | "tests")).then_some(Self::Start(count))
     }
+}
+
+fn is_cargo_test_launcher_line(line: &str) -> bool {
+    let line = line.trim();
+    if let Some(crate_name) = line.strip_prefix("Doc-tests ") {
+        return !crate_name.is_empty() && !crate_name.contains(char::is_whitespace);
+    }
+    line.strip_prefix("Running ")
+        .and_then(|run| run.split_once(".rs ("))
+        .is_some_and(|(source, executable)| {
+            !source.is_empty() && executable.len() > 1 && executable.ends_with(')')
+        })
 }
 
 fn libtest_result_count(counts: &[Option<usize>; 4]) -> Option<usize> {
@@ -806,16 +816,30 @@ fn cargo_test_total_line(lines: &[&str]) -> Option<String> {
     let mut failed = 0usize;
     let mut ignored = 0usize;
     let mut binaries = 0usize;
+    let mut cut_off_binaries = 0usize;
     let mut unparsed_binaries = 0usize;
 
     let mut starts = Vec::new();
+    let mut saw_launcher = false;
     let mut events = lines
         .iter()
-        .filter_map(|line| LibtestEvent::parse(line))
+        .filter_map(|line| {
+            if is_cargo_test_launcher_line(line) {
+                saw_launcher = true;
+                return None;
+            }
+            LibtestEvent::parse(line).map(|event| (std::mem::take(&mut saw_launcher), event))
+        })
         .peekable();
-    while let Some(event) = events.next() {
+    while let Some((after_launcher, event)) = events.next() {
         let counts = match event {
             LibtestEvent::Start(count) => {
+                // Cargo writes launchers to stderr, so a launcher immediately
+                // before a verdict may be late. Only split at a libtest start.
+                if after_launcher && !starts.is_empty() {
+                    cut_off_binaries += 1;
+                    starts.clear();
+                }
                 starts.push(count);
                 continue;
             }
@@ -827,10 +851,11 @@ fn cargo_test_total_line(lines: &[&str]) -> Option<String> {
                 .rposition(|&count| count == reported)
                 .filter(|&index| index > 0)
             {
-                // A child can exit without a verdict. Prefer the outer run
-                // when both counts fit unless another outer verdict follows.
+                // Without a launcher between starts, a later binary is
+                // indistinguishable from a nested child. Prefer the outer run
+                // when both counts fit unless another matching verdict follows.
                 if reported != outer
-                    || matches!(events.peek(), Some(LibtestEvent::Result(next)) if libtest_result_count(next) == Some(outer))
+                    || matches!(events.peek(), Some((_, LibtestEvent::Result(next))) if libtest_result_count(next) == Some(outer))
                 {
                     starts.truncate(inner);
                     continue;
@@ -849,12 +874,13 @@ fn cargo_test_total_line(lines: &[&str]) -> Option<String> {
         }
     }
 
-    if binaries < 2 {
+    if binaries == 0 || binaries + cut_off_binaries < 2 {
         return None;
     }
 
+    let binary_label = if binaries == 1 { "binary" } else { "binaries" };
     let mut total = format!(
-        "cargo test total: {passed} passed, {failed} failed, {ignored} ignored across {binaries} binaries"
+        "cargo test total: {passed} passed, {failed} failed, {ignored} ignored across {binaries} {binary_label}"
     );
     let mut incomplete = Vec::new();
     if lines
@@ -863,8 +889,13 @@ fn cargo_test_total_line(lines: &[&str]) -> Option<String> {
     {
         incomplete.push("one or more test binaries failed to compile".to_string());
     }
-    if !starts.is_empty() {
+    cut_off_binaries += usize::from(!starts.is_empty());
+    if cut_off_binaries == 1 {
         incomplete.push("1 test binary was cut off before reporting a result".to_string());
+    } else if cut_off_binaries > 1 {
+        incomplete.push(format!(
+            "{cut_off_binaries} test binaries were cut off before reporting a result"
+        ));
     }
     if unparsed_binaries == 1 {
         incomplete.push("1 test result could not be parsed".to_string());
@@ -1393,6 +1424,27 @@ error: could not compile `demo` (lib test) due to 1 previous error
         assert!(
             result.text.lines().any(|line| line
                 == "cargo test total: 341 passed, 0 failed, 15 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_ignores_launcher_between_its_start_and_result() {
+        let output = concat!(
+            "running 3 tests\n",
+            "     Running unittests src/lib.rs (target/debug/deps/example-123)\n",
+            "test result: ok. 3 passed; 0 failed; 0 ignored\n",
+            "     Running tests/foo.rs (target/debug/deps/foo-456)\n",
+            "running 2 tests\n",
+            "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+        );
+
+        let result = compress_test(output, Some(0));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 5 passed, 0 failed, 0 ignored across 2 binaries"),
             "{}",
             result.text
         );
