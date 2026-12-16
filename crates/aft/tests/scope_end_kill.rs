@@ -767,6 +767,14 @@ async fn drain_detaches_keyed_and_keyless_calls_and_retains_only_real_exit() {
                 && message.contains("\nDetached because AFT is restarting."),
             "{response}"
         );
+        // A direct route keeps the structured launch result; Broca gets text only.
+        if channel == 2 {
+            let launch = &response["structuredContent"];
+            assert_eq!(launch["task_id"], task, "{response}");
+            assert_eq!(launch["status"], "running", "{response}");
+            assert_eq!(launch["output"], message, "{response}");
+            assert_eq!(launch["mode"], "pipes", "{response}");
+        }
     }
     for (index, task) in tasks.iter().enumerate() {
         let records = task_metadata(&root);
