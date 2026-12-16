@@ -1,5 +1,10 @@
 use super::*;
 
+#[path = "pyright_refresh.rs"]
+mod pyright_refresh;
+pub(crate) use pyright_refresh::PyrightRefresh;
+pub(in crate::lsp) use pyright_refresh::RESTART_PYRIGHT;
+
 impl LspManager {
     #[doc(hidden)]
     pub fn pending_change_slot(&self) -> super::super::pending_changes::PendingLspChangeSlot {

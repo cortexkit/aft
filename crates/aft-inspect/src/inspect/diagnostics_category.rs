@@ -1052,7 +1052,14 @@ fn collect_warm_batch(
                         .insert(server.clone(), reason.into());
                 }
             }
-            if !lsp.producer_has_settled(server) && !collection.checking_producers.contains(&key) {
+            // Pyright's in-process refresh can still be reporting workspace
+            // progress after all requested document pulls have already answered.
+            let scoped_pyright_answered = scope_producers.is_some()
+                && sweep.is_some_and(|sweep| sweep.pyright_pull_covers_scope(server));
+            if !scoped_pyright_answered
+                && !lsp.producer_has_settled(server)
+                && !collection.checking_producers.contains(&key)
+            {
                 collection.servers_pending.insert(key);
             }
         }
