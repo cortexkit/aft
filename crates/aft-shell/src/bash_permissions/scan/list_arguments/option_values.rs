@@ -155,8 +155,12 @@ pub(super) fn driver_value(word: &str) -> Option<&str> {
     let body = short.strip_prefix('-').unwrap_or(short);
     let start = body.find(|c: char| !option_name_byte(c))?;
     let value = &body[start..];
-    (start != 0 && (value.starts_with(['/', '~']) || value == ".." || value.starts_with("../")))
-        .then_some(value)
+    (start != 0
+        && (value.starts_with(['/', '~'])
+            || value == ".."
+            || value.starts_with("../")
+            || value.starts_with("./")))
+    .then_some(value)
 }
 
 fn option_name_byte(c: char) -> bool {

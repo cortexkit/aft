@@ -109,9 +109,12 @@ impl Capture {
         use Candidate::*;
 
         let previous = std::mem::replace(&mut stream.previous, word);
+        let forwarded = program.is_none();
         let options = stream.options();
         if options && word == "--" {
-            stream.end_of_options = true;
+            // The recipient may consume a forwarded marker as an option
+            // value. Keep checking the remaining words as possible options.
+            stream.end_of_options = !forwarded;
             return;
         }
         if word.is_empty() || (options && word == "-") {
@@ -130,7 +133,6 @@ impl Capture {
             return;
         }
         let is_flag = options && word.starts_with('-');
-        let forwarded = program.is_none();
         if is_flag {
             self.protected_option(word, cwd);
         } else {

@@ -26,6 +26,7 @@ fn list_arguments_parse_forwarded_options_as_target_arguments() {
             "gcc -Xpreprocessor -I/fixtures",
             "gcc -Xassembler -I/fixtures",
             "clang --for-linker=-L/fixtures",
+            "clang -Wl,--,-L/fixtures",
         ],
         true,
     );
@@ -53,6 +54,7 @@ fn list_arguments_check_paths_attached_to_driver_options() {
             "clang -ivfsoverlay/fixtures/overlay.yaml",
             "clang -test-option~/fixtures",
             "clang -test-option../fixtures",
+            "clang -test-option./../fixtures",
             "clang --test-option=/fixtures",
             "clang --test-option=../fixtures",
         ],
@@ -64,6 +66,7 @@ fn list_arguments_check_paths_attached_to_driver_options() {
             "clang -Isrc/include",
             "clang -isystemsrc/include",
             "clang -fmodule-map-file=src/module.modulemap",
+            "clang -test-option./src/include",
             "clang -DNAME=two/three",
             "clang -O2 -Wall -std=c++20",
         ],

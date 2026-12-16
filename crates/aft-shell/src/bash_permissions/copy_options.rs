@@ -407,17 +407,17 @@ impl Reading {
     }
 }
 
+#[cfg(unix)]
+pub(super) fn known_cp_long_option(name: &str) -> bool {
+    CP.long.iter().any(|(option, _)| *option == name)
+}
+
 /// Every way `program` may read `words` (`None` for a word with an
 /// expansion, read as an operand): GNU's, GNU's under `POSIXLY_CORRECT`,
 /// and the BSD tool's, which refuses an option it doesn't know and then
 /// does nothing. `None` when the scan doesn't know the program's options,
 /// or GNU's reading has an option the scan doesn't know or one that lacks
 /// its value: where the command writes is then unknown.
-#[cfg(unix)]
-pub(super) fn known_cp_long_option(name: &str) -> bool {
-    CP.long.iter().any(|(option, _)| *option == name)
-}
-
 pub(super) fn readings(program: &str, words: &[Option<String>]) -> Option<Vec<Reading>> {
     let spec = spec(program)?;
     let mut readings: Vec<Reading> = Vec::new();
