@@ -460,6 +460,8 @@ pub(crate) fn sweep_scoped_files_in_pass(
         approved_folders,
         deadline,
     );
+    // Keep the original deadline in the sweep for Pyright's final input check.
+    let deadline = pyright_refresh.work_deadline(deadline);
     // A check an earlier request expected and that never began is asked for
     // again now, so it can run while the files are opened.
     let mut push_reports = {
@@ -807,7 +809,10 @@ pub(crate) fn sweep_scoped_files_in_pass(
             let analysis_pending = involved
                 .iter()
                 .filter(|key| {
+                    // A current pull answers its file even when Pyright is
+                    // still analyzing files outside the scope.
                     lsp.analysis_progress_authority(key) == Some("analysis_progress_pending")
+                        && !pyright_refresh.pulls_answered(key, &pulled)
                 })
                 .cloned()
                 .collect::<HashSet<_>>();
