@@ -24,8 +24,8 @@ mod fixture_io {
         ))
     }
 
-    pub(super) async fn tool<T>(call: impl Future<Output = T>) -> T {
-        aft_subc::testing::with_tool_access_budget_for_test(ACCESS_CAP, call).await
+    pub(super) fn tool<T>(call: impl Future<Output = T>) -> impl Future<Output = T> {
+        aft_subc::testing::with_tool_access_budget_for_test(ACCESS_CAP, call)
     }
 }
 
