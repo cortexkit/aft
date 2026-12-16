@@ -24,9 +24,10 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.0.0
         with:
           persist-credentials: false
-      - name: Sample interleaved direct and MXC Git Bash launches
+      - name: Sample direct, production MXC and low-level MXC Git Bash launches
         env:
           PROBE_CELL: ${{ matrix.cell }}
+          PROBE_ITERATIONS: '300'
           RUSTFLAGS: '-A deprecated'
           MXC_TELEMETRY_COMPONENT_PATH: ''
           AFT_MXC_LAUNCHER_DEBUG: '1'
