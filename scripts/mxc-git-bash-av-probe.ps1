@@ -371,6 +371,11 @@ try {
         COMSPEC = $env:ComSpec
         PATH = (Join-Path $gitDir 'cmd') + ';' + (Join-Path $gitDir 'bin') + ';' + (Join-Path $env:SystemRoot 'System32') + ';' + $env:SystemRoot
         HOME = $workDir
+        # MXC refuses a container whose explicit environment lacks LOCALAPPDATA;
+        # AFT's own launches pass these through from the host environment.
+        LOCALAPPDATA = $env:LOCALAPPDATA
+        APPDATA = $env:APPDATA
+        USERPROFILE = $env:USERPROFILE
         TEMP = $tempDir
         TMP = $tempDir
         TMPDIR = $tempDir
