@@ -3,7 +3,7 @@ use crate::log_redact::SECRET_PLACEHOLDER;
 
 #[test]
 fn bash_background_recovered_owner_watch_keeps_legacy_output_without_unmasking_notices() {
-    use persistence::{create_task_layout, write_task_at, PersistedTask};
+    use crate::bash_background::persistence::{create_task_layout, write_task_at, PersistedTask};
 
     const TASK: &str = "bash-0123456789abcdef";
     const SESSION: &str = "session";
