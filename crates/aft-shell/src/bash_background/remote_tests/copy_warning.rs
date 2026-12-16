@@ -63,7 +63,10 @@ async fn assert_no_copy_warning_for_refusal(script: Script, reason: &str) {
     let done = terminal(&registry, &job).await;
     let refusal = done.remote_refusal.expect("runner refusal");
     assert!(refusal.message.contains(reason), "{refusal:?}");
-    assert!(refusal.message.contains("command was not run"), "{refusal:?}");
+    assert!(
+        refusal.message.contains("command was not run"),
+        "{refusal:?}"
+    );
     let task = registry.task(&job).unwrap();
     let completion = registry.completion_snapshot_for_task(&task).unwrap();
     for preview in [&done.output_preview, &completion.output_preview] {
