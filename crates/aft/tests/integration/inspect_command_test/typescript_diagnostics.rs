@@ -210,3 +210,40 @@ fn scoped_mjs_inspect_does_not_use_tsconfig_above_external_workspace() {
     );
     assert_module_coverage(&response, 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn scoped_mjs_inspect_names_its_own_workspace_config_exclusion() {
+    let Some(modules) = managed_ts5_modules() else {
+        return;
+    };
+    let (temp, root) = fixture_project();
+    let external = temp.path().join("side-checkout");
+    write_catalog(&external);
+    write_file(
+        &external,
+        "workers/catalog/jsconfig.json",
+        r#"{"include":["scripts"]}"#,
+    );
+    let response =
+        inspect_with_managed_typescript(&modules, &root, temp.path(), external.join(MODULES[1]));
+    assert_eq!(response["complete"], false, "{response:#}");
+    assert_eq!(
+        response["text"]
+            .as_str()
+            .and_then(|text| text.lines().next()),
+        Some("PARTIAL: Files weren't checked for errors (their tsconfig excludes them)."),
+        "{response:#}"
+    );
+    assert!(
+        !response["text"].as_str().unwrap().contains("Retry"),
+        "{response:#}"
+    );
+    assert!(
+        !response["partial_reason"]
+            .as_str()
+            .unwrap()
+            .contains("retry"),
+        "{response:#}"
+    );
+}
