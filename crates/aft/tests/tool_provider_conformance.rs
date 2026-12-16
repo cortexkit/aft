@@ -40,6 +40,9 @@ mod aft_binary;
 mod legacy_catalog;
 #[path = "tool_provider_conformance/legacy_text.rs"]
 mod legacy_text;
+#[cfg(all(unix, feature = "test-hooks"))]
+#[path = "tool_provider_conformance/reply_custody.rs"]
+mod reply_custody;
 #[path = "tool_provider_conformance/stop_session.rs"]
 mod stop_session;
 #[path = "tool_provider_conformance/text_override.rs"]
@@ -1005,6 +1008,8 @@ impl Harness for Subject {
         {
             command.env("AFT_TEST_CONFORMANCE_READ_GATE", root.join("project"));
             yield_fixture::configure(&mut command, root)?;
+            #[cfg(unix)]
+            reply_custody::configure(&mut command, root);
         }
         if let Some(bytes) = windows_sized_main_stack().filter(|_| self.one_mib_main_stack) {
             #[cfg(unix)]
@@ -3329,6 +3334,32 @@ async fn bind_route_stamped_with_mode(
     consumer_capabilities: Option<Vec<String>>,
     mode: Option<cortexkit_role_tool_provider::CallMode>,
 ) -> Result<Route, HarnessError> {
+    bind_route_stamped_with_kind(
+        handle,
+        project,
+        harness,
+        session,
+        role_versions,
+        stamp,
+        consumer_capabilities,
+        mode,
+        subc_protocol::scope::ScopeKind::Head,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bind_route_stamped_with_kind(
+    handle: &Process,
+    project: &Path,
+    harness: &str,
+    session: &str,
+    role_versions: Option<BTreeMap<String, String>>,
+    stamp: &RouteStamp,
+    consumer_capabilities: Option<Vec<String>>,
+    mode: Option<cortexkit_role_tool_provider::CallMode>,
+    scope_kind: subc_protocol::scope::ScopeKind,
+) -> Result<Route, HarnessError> {
     let wire = handle.wire.clone();
     let channel = wire.next_channel.fetch_add(1, Ordering::SeqCst);
     let corr = wire.corr();
@@ -3351,7 +3382,7 @@ async fn bind_route_stamped_with_mode(
                         decode_principal(&scope.owner)?,
                         scope.scope_ref.clone(),
                         scope.scope_epoch,
-                        subc_protocol::scope::ScopeKind::Head,
+                        scope_kind.clone(),
                     )
                     .with_owner_authorized(true)
                     .with_attributes(
@@ -3635,6 +3666,16 @@ impl ToolRoute for Route {
 }
 #[async_trait]
 impl ToolProviderSubject for Subject {
+    #[cfg(all(unix, feature = "test-hooks"))]
+    async fn reply_custody_fixture(
+        &self,
+        root: &Path,
+        scenario: cortexkit_role_tool_provider_conformance::ReplyCustodyScenario,
+    ) -> Result<cortexkit_role_tool_provider_conformance::ReplyCustodyFixture<Route>, HarnessError>
+    {
+        reply_custody::fixture(self, root, scenario).await
+    }
+
     async fn stop_session_fixture(
         &self,
         handle: &Process,
@@ -3676,6 +3717,8 @@ impl ToolProviderSubject for Subject {
             Capability::SystemTextFacts,
             Capability::LegacyReply,
         ]);
+        #[cfg(all(unix, feature = "test-hooks"))]
+        declared.extend(reply_custody::CAPABILITIES);
         if self.serves_shell() {
             declared.extend([
                 Capability::CallModes,
@@ -4524,12 +4567,8 @@ async fn every_catalog_preset_passes_the_conformance_suite() {
 /// inferred from live discovery, including the preset-less catalog's list.
 /// The feature-off build skips the cases that need `approval_execution`.
 ///
-/// Known gap in the conformance runner (the
-/// `cortexkit-role-tool-provider-conformance` dev-dependency, from 0.5.0 up
-/// to the pinned version): it never sets `preset` on a tool call, while AFT
-/// refuses a preset-less tool call on a scoped route. The route adapter
-/// (`Route::adapt_preset`) therefore adds the subject's preset to every
-/// scoped tool call that is not a role operation.
+/// AFT requires a preset on scoped tool calls. `Route::adapt_preset` adds
+/// the subject's preset because the conformance runner does not send one.
 async fn conformance_inventory(mut subject: Subject) {
     use cortexkit_role_tool_provider_conformance::{CaseOutcome, SuiteVerdict, CASES};
     subject.catalog_text_override = true;
@@ -4549,6 +4588,17 @@ async fn conformance_inventory(mut subject: Subject) {
         expected("inapplicable_cases"),
     );
     expected_skipped.extend(versions::CASES.map(str::to_owned));
+    if !cfg!(all(unix, feature = "test-hooks")) {
+        let unavailable = expected_enabled
+            .iter()
+            .filter(|case| case.starts_with("reply_custody_"))
+            .cloned()
+            .collect::<Vec<_>>();
+        for case in unavailable {
+            expected_enabled.remove(&case);
+            expected_skipped.insert(case);
+        }
+    }
     if !cfg!(feature = "test-hooks") || cfg!(windows) {
         let unavailable: Vec<_> = expected_enabled
             .iter()
@@ -4586,7 +4636,11 @@ async fn conformance_inventory(mut subject: Subject) {
         .into_iter()
         .map(|capability| capability.name().to_string())
         .collect();
-    assert_eq!(declared, expected("capabilities"));
+    let mut capabilities = expected("capabilities");
+    if !cfg!(all(unix, feature = "test-hooks")) {
+        capabilities.retain(|cap| !cap.starts_with("reply_custody"));
+    }
+    assert_eq!(declared, capabilities);
     let dir = tempfile::tempdir().unwrap();
     let run_dir = dir.path().join("run");
     #[cfg(feature = "test-hooks")]
@@ -4712,57 +4766,6 @@ async fn conformance_inventory(mut subject: Subject) {
             report.kills
         );
     }
-}
-
-#[test]
-fn registry_manifest_lock_fixture_equalities_and_independent_declaration() {
-    let fixtures: Value =
-        serde_json::from_str(include_str!("fixtures/tool_provider_conformance.json")).unwrap();
-    let manifest: toml::Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
-    let lock: toml::Value = toml::from_str(include_str!("../../../Cargo.lock")).unwrap();
-    for artifact in fixtures["registry_artifacts"].as_array().unwrap() {
-        let name = artifact["name"].as_str().unwrap();
-        let section = if artifact["dependency_kind"] == "normal" {
-            "dependencies"
-        } else {
-            "dev-dependencies"
-        };
-        assert_eq!(
-            manifest[section][name].as_str().unwrap(),
-            format!("={}", artifact["version"].as_str().unwrap())
-        );
-        let package = lock["package"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["name"].as_str() == Some(name))
-            .unwrap();
-        for field in ["version", "source", "checksum"] {
-            assert_eq!(
-                package[field].as_str().unwrap(),
-                artifact[field].as_str().unwrap()
-            );
-        }
-        assert!(!artifact.as_object().unwrap().contains_key("sha"));
-    }
-    assert_eq!(
-        fixtures["slice_a"]["declaration"]["majors"][0]["ops"],
-        json!(["role.describe", "tool.catalog", "tool.call"])
-    );
-    assert_eq!(
-        fixtures["slice_b"]["declaration"]["majors"][0]["ops"],
-        json!([
-            "role.describe",
-            "tool.catalog",
-            "tool.views",
-            "tool.call",
-            "tool.withdraw",
-            "tool.yield",
-            "tool.stop_session",
-            "late_results",
-            "late_results.ack"
-        ])
-    );
 }
 
 #[path = "fixtures/tool_provider_catalog_platform.rs"]

@@ -802,6 +802,7 @@ fn effective_identity(
             run_principal: run.spawn_principal.clone(),
         })),
     }))
+    .inherit_reply_custody(run)
 }
 
 /// Record who a codemode call ran for. Every admitted call writes one line.

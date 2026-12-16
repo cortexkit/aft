@@ -57,6 +57,19 @@ pub struct RouteBashCancel {
     pub(super) active_waits: usize,
 }
 
+impl RouteBashCancel {
+    pub(super) fn wait_signal(&self, reply_custody: bool) -> PersistentCancelSignal {
+        if reply_custody {
+            // Losing the route must not stop observation of the command's
+            // exit and output for the late-results feed.
+            // Explicit stops and scope end still act on the call or task.
+            PersistentCancelSignal::new()
+        } else {
+            self.token.clone()
+        }
+    }
+}
+
 pub(super) struct BashElicitationPlan {
     pub(super) command: String,
     pub(super) asks: Vec<crate::bash_permissions::PermissionAsk>,
@@ -78,6 +91,12 @@ pub struct BashDeferredCompletion {
     /// root and route wait counts. A panic observed after a deadline reply sets
     /// this false because that reply already settled those counts.
     settles_hold: bool,
+}
+
+impl BashDeferredCompletion {
+    pub(super) fn request(&self) -> (RouteChannel, u64) {
+        (self.route, self.corr)
+    }
 }
 
 #[cfg(any(test, all(unix, feature = "test-hooks")))]
@@ -4949,7 +4968,10 @@ async fn send_bash_fast_handoff(
 pub async fn handle_bash_deferred_completion(
     tx: &WriterSender,
     done: BashDeferredCompletion,
-    routes: &HashMap<RouteChannel, RouteIdentity>,
+    (routes, custody_identity): (
+        &HashMap<RouteChannel, RouteIdentity>,
+        Option<&RouteIdentity>,
+    ),
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     route_bash_cancels: &mut HashMap<RouteChannel, RouteBashCancel>,
     shutdown: &Arc<Notify>,
@@ -4979,7 +5001,7 @@ pub async fn handle_bash_deferred_completion(
         return send_reliable_writer_frame(tx, metrics, frame, "running hold").await;
     }
     if let Some(result) = done.result {
-        if let Some(identity) = routes.get(&route_id) {
+        if let Some(identity) = routes.get(&route_id).or(custody_identity) {
             let mut frame = build_tool_response_frame(
                 done.ver,
                 done.route,
@@ -5898,7 +5920,7 @@ mod grant_path_tests {
         handle_bash_deferred_completion(
             &tx,
             done,
-            &HashMap::new(),
+            (&HashMap::new(), None),
             &mut roots,
             &mut cancels,
             &shutdown,
@@ -10961,6 +10983,7 @@ mod grant_path_tests {
         let mut pending = HashMap::from([(
             ReverseCorrKey { route, corr: 2 },
             PendingBashAsk {
+                custody_identity: None,
                 handles_progress: false,
                 route,
                 tool_corr: 1,

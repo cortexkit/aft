@@ -27,6 +27,7 @@ fn ledger_call(root: &ProjectRootId, key: &Key, shell: bool, detached: bool) -> 
         yieldable: None,
         yielded: false,
         expires_at: Instant::now() + Duration::from_secs(60),
+        custody_identity: None,
     }
 }
 
@@ -553,6 +554,7 @@ fn route_close_tells_attached_repeats_the_call_keeps_running() {
                 undispatched: None,
                 attached_repeat: attached,
                 stop_report: None,
+                custody_identity: None,
             },
         );
     }

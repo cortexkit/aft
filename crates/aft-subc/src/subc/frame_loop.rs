@@ -780,7 +780,18 @@ pub(super) async fn run_module_loop_with_task_scopes(
                     settings_waits.cancel(route_key(frame.frame.header.channel, frame.frame.header.epoch));
                 }
 
-                if !(ledger_waited && ledger_edge.is_withdrawn(&frame.frame)) && !ingress_route_should_be_processed(
+                let frame_route = route_key(frame.frame.header.channel, frame.frame.header.epoch);
+                let custody_handoff = if ledger_waited && !routes.contains_key(&frame_route) {
+                    ledger_edge.custody_handoff(frame_route, frame.frame.header.corr)
+                } else {
+                    None
+                };
+                let custody_approval = ledger_waited
+                    && matches!(frame.frame.header.ty, FrameType::Response | FrameType::Error)
+                    && pending_bash_asks.get(&ReverseCorrKey {
+                        route: frame_route, corr: frame.frame.header.corr,
+                    }).is_some_and(|ask| ask.custody_identity.is_some());
+                if custody_handoff.is_none() && !custody_approval && !(ledger_waited && ledger_edge.is_withdrawn(&frame.frame)) && !ingress_route_should_be_processed(
                     &installed_route_epochs,
                     &reclaimed_routes,
                     &frame.frame,
@@ -1120,7 +1131,11 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         // every step below sees the owner-derived identity.
                         let codemode_routes;
                         ledger_edge.note_received(&decoded, &routes);
-                        let (mut decoded, routes_for_call, codemode_call) = match codemode_owners::admit_frame(&routes, route, decoded, &mut database_waits, &executor) {
+                        let (mut decoded, routes_for_call, codemode_call) = if let Some(identity) = custody_handoff {
+                            // Admission and authority already came from the live route.
+                            codemode_routes = codemode::overlay(&routes, route, identity);
+                            (decoded, &codemode_routes, false)
+                        } else { match codemode_owners::admit_frame(&routes, route, decoded, &mut database_waits, &executor) {
                             codemode_owners::FrameAdmission::Ready(decoded, None) => (decoded, &routes, false),
                             codemode_owners::FrameAdmission::Ready(decoded, Some(effective)) => {
                                 codemode_routes = codemode::overlay(&routes, route, effective);
@@ -1136,7 +1151,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                 }
                                 continue;
                             }
-                        };
+                        }};
                         decoded.phase_trace.set_stop_owner(routes_for_call.get(&route).and_then(stop_session::key_for_route));
                         // The run route's own health counter notes its calls; the
                         // head-derived identity does not count them again.
@@ -1548,7 +1563,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
             }
             Some(pending) = deferred_response_rx.recv() => {
                 dispatch_path_metrics.mark_frame_loop_step("PendingSubcResponses::register", "", pending.corr);
-                if routes.contains_key(&pending.route)
+                if (routes.contains_key(&pending.route) || pending.custody_identity.is_some())
                     && active_tool_call_is_registered(
                         &active_tool_calls,
                         pending.route,
@@ -1657,10 +1672,16 @@ pub(super) async fn run_module_loop_with_task_scopes(
             Some(done) = bash_deferred_rx.recv() => {
                 dispatch_path_metrics.mark_frame_loop_step("bash::handle_bash_deferred_completion", "", 0);
                 decrement_counted_channel(&dispatch_path_metrics.bash_deferred_queued);
+                let request = done.request();
+                let custody = if routes.contains_key(&request.0) {
+                    None
+                } else {
+                    ledger_edge.custody_reply_identity(request)
+                };
                 if let Err(error) = bash::handle_bash_deferred_completion(
                     &writer_tx,
                     done,
-                    &routes,
+                    (&routes, custody.as_ref()),
                     &mut live_roots,
                     &mut route_bash_cancels,
                     &shutdown,

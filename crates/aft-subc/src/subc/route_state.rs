@@ -157,10 +157,14 @@ pub(super) async fn teardown_installed_route(
     lifecycle_probe: Option<&SubcTestLifecycleProbe>,
     delivery: &RouteDeliverySessions,
 ) -> Result<(), SubcError> {
+    if let Some(identity) = routes.get(&channel) {
+        identity.mark_custody_route_closed();
+    }
     queued_call::close_admissions(channel, tx, metrics, ledger, run_scopes).await?;
     // A replacement project route keeps replayable calls, even those still
     // waiting in the executor. Release queued calls only when no project route
-    // replaces the old handle; already-running mutations keep their result.
+    // replaces the old handle. Custodied calls remain owned by the provider
+    // regardless of replacement.
     if replacement_root.is_none() {
         let queued =
             queued_call::release_route(active_tool_calls, executor, channel, pending_responses);
@@ -169,10 +173,9 @@ pub(super) async fn teardown_installed_route(
             send_reliable_writer_frame(tx, metrics, terminal, "released queued call").await?;
         }
     }
-    // Only the consumer's own close withdraws held permission asks. A
-    // higher-epoch allocation is a new daemon route/client handle. AFT retains
-    // scoped permission work by its call identity, not by that old route handle.
-    // A transport drop never reaches here.
+    // Only the consumer's own close withdraws route-bound permission asks;
+    // custody holds do not register for that signal. A higher-epoch allocation
+    // is a new route handle. A transport drop never reaches here.
     if cancellation_reason == "Goodbye" {
         consent::note_route_closed(channel);
     }
@@ -235,9 +238,9 @@ pub(super) async fn teardown_installed_route(
     }
     // AFT keeps registered native work across higher-epoch replacement using
     // its retained call/job records; the daemon does not preserve the old handle.
-    // An explicit close keeps only calls that
-    // already started; pre-execution work has no response to replay and must
-    // not retain scheduler capacity or an epoch-reader admission.
+    // An explicit close keeps custodied calls and any replayable calls that
+    // already started. Other pre-execution work must not retain scheduler
+    // capacity or an epoch-reader admission.
     let work_disposition = if replacement_root.is_some() {
         RouteWorkDisposition::RetainForReplay
     } else {

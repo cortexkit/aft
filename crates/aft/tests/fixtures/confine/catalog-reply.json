@@ -1,6 +1,6 @@
 {
-  "generation": "a6f473e50fc5275bbdc3151a1bf88a8704d6dc7b47334914fcd8de93f1184872",
-  "catalog_digest": "a6f473e50fc5275bbdc3151a1bf88a8704d6dc7b47334914fcd8de93f1184872",
+  "generation": "94988c2dc01c692f154681baaaca391aede00dea767ea2bee2a894815afa36ec",
+  "catalog_digest": "94988c2dc01c692f154681baaaca391aede00dea767ea2bee2a894815afa36ec",
   "tools": [
     {
       "read_only": true,
@@ -19,6 +19,7 @@
         "append"
       ],
       "result_format": "tool-result/v1",
+      "execution_mode": "pure",
       "capabilities": [
         "code.read/v1"
       ],
@@ -74,6 +75,7 @@
         "flow"
       ],
       "result_format": "tool-result/v1",
+      "execution_mode": "pure",
       "capabilities": [
         "code.search/v1"
       ],
@@ -117,6 +119,7 @@
         "flow"
       ],
       "result_format": "tool-result/v1",
+      "execution_mode": "pure",
       "capabilities": [
         "code.files/v1"
       ],
@@ -150,6 +153,7 @@
         "flow"
       ],
       "result_format": "tool-result/v1",
+      "execution_mode": "pure",
       "capabilities": [
         "code.outline/v1"
       ],
@@ -188,6 +192,8 @@
     }
   ],
   "capabilities": {
-    "late_results": true
+    "late_results": true,
+    "call_key": true,
+    "reply_custody": true
   }
 }

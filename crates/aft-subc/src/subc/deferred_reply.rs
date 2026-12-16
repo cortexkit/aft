@@ -121,7 +121,7 @@ fn prepare(
         meta.note_activity();
     }
 
-    let Some(identity) = routes.get(&entry.route) else {
+    let Some(identity) = routes.get(&entry.route).or(entry.custody_identity.as_ref()) else {
         finish_active_tool_call(active_tool_calls, entry.route, entry.corr);
         log::debug!(
             "subc attach: dropping deferred {} response {} for unbound route {}",

@@ -888,7 +888,7 @@ pub(super) async fn end_withdrawn_bash_ask(
             pending.root,
             pending.request_id,
         ),
-        routes,
+        (routes, pending.custody_identity.as_ref()),
         live_roots,
         route_bash_cancels,
         shutdown,

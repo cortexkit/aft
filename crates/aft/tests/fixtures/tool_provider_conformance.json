@@ -209,16 +209,7 @@
             "held_release_other_scope_unknown_call",
             "held_release_undeclared_route_unknown_call",
             "held_release_withdraw_completed",
-            "held_release_after_restart_yield"
-          ],
-          "skipped_cases": [
-            "user_commands_reply",
-            "user_commands_repeat",
-            "user_commands_codemode_refused",
-            "user_commands_flow_refused",
-            "user_commands_accepted_late",
-            "tool_result_held_reply_route_gating",
-            "system_text_preset_optional_served",
+            "held_release_after_restart_yield",
             "reply_custody_dependencies",
             "reply_custody_immediate",
             "reply_custody_held",
@@ -232,10 +223,24 @@
             "reply_custody_pure_held",
             "reply_custody_pure_route_close"
           ],
+          "skipped_cases": [
+            "user_commands_reply",
+            "user_commands_repeat",
+            "user_commands_codemode_refused",
+            "user_commands_flow_refused",
+            "user_commands_accepted_late",
+            "tool_result_held_reply_route_gating",
+            "system_text_preset_optional_served"
+          ],
           "inapplicable_cases": [
             "system_text_default_served"
           ],
           "capabilities": [
+            "reply_custody",
+            "reply_custody_catalog_change_fixture",
+            "reply_custody_held_fixture",
+            "reply_custody_pure_fixture",
+            "reply_custody_refusal_fixture",
             "disable_tool",
             "legacy_reply",
             "cancellation",
@@ -323,20 +328,7 @@
             "held_release_other_scope_unknown_call",
             "held_release_undeclared_route_unknown_call",
             "held_release_withdraw_completed",
-            "held_release_after_restart_yield"
-          ],
-          "skipped_cases": [
-            "user_commands_reply",
-            "user_commands_repeat",
-            "user_commands_codemode_refused",
-            "user_commands_flow_refused",
-            "user_commands_accepted_late",
-            "tool_result_held_reply_route_gating",
-            "late_results_cursor_round_trip",
-            "late_results_ack",
-            "crash_after_prepared_not_started",
-            "crash_after_authorized_not_started",
-            "system_text_preset_optional_served",
+            "held_release_after_restart_yield",
             "reply_custody_dependencies",
             "reply_custody_immediate",
             "reply_custody_held",
@@ -350,10 +342,28 @@
             "reply_custody_pure_held",
             "reply_custody_pure_route_close"
           ],
+          "skipped_cases": [
+            "user_commands_reply",
+            "user_commands_repeat",
+            "user_commands_codemode_refused",
+            "user_commands_flow_refused",
+            "user_commands_accepted_late",
+            "tool_result_held_reply_route_gating",
+            "late_results_cursor_round_trip",
+            "late_results_ack",
+            "crash_after_prepared_not_started",
+            "crash_after_authorized_not_started",
+            "system_text_preset_optional_served"
+          ],
           "inapplicable_cases": [
             "system_text_default_served"
           ],
           "capabilities": [
+            "reply_custody",
+            "reply_custody_catalog_change_fixture",
+            "reply_custody_held_fixture",
+            "reply_custody_pure_fixture",
+            "reply_custody_refusal_fixture",
             "disable_tool",
             "legacy_reply",
             "cancellation",
@@ -430,16 +440,7 @@
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
             "stop_session_label_bounded",
-            "stop_session_items_bounded"
-          ],
-          "skipped_cases": [
-            "user_commands_reply",
-            "user_commands_repeat",
-            "user_commands_codemode_refused",
-            "user_commands_flow_refused",
-            "user_commands_accepted_late",
-            "tool_result_held_reply_route_gating",
-            "system_text_preset_optional_served",
+            "stop_session_items_bounded",
             "reply_custody_dependencies",
             "reply_custody_immediate",
             "reply_custody_held",
@@ -452,6 +453,15 @@
             "reply_custody_pure_direct",
             "reply_custody_pure_held",
             "reply_custody_pure_route_close"
+          ],
+          "skipped_cases": [
+            "user_commands_reply",
+            "user_commands_repeat",
+            "user_commands_codemode_refused",
+            "user_commands_flow_refused",
+            "user_commands_accepted_late",
+            "tool_result_held_reply_route_gating",
+            "system_text_preset_optional_served"
           ],
           "inapplicable_cases": [
             "held_release_accepted_single_result",
@@ -473,6 +483,11 @@
             "call_yield_non_carrier_unknown_call_urgent_notice"
           ],
           "capabilities": [
+            "reply_custody",
+            "reply_custody_catalog_change_fixture",
+            "reply_custody_held_fixture",
+            "reply_custody_pure_fixture",
+            "reply_custody_refusal_fixture",
             "disable_tool",
             "legacy_reply",
             "cancellation",
@@ -544,20 +559,7 @@
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
             "stop_session_label_bounded",
-            "stop_session_items_bounded"
-          ],
-          "skipped_cases": [
-            "user_commands_reply",
-            "user_commands_repeat",
-            "user_commands_codemode_refused",
-            "user_commands_flow_refused",
-            "user_commands_accepted_late",
-            "tool_result_held_reply_route_gating",
-            "late_results_cursor_round_trip",
-            "late_results_ack",
-            "crash_after_prepared_not_started",
-            "crash_after_authorized_not_started",
-            "system_text_preset_optional_served",
+            "stop_session_items_bounded",
             "reply_custody_dependencies",
             "reply_custody_immediate",
             "reply_custody_held",
@@ -570,6 +572,19 @@
             "reply_custody_pure_direct",
             "reply_custody_pure_held",
             "reply_custody_pure_route_close"
+          ],
+          "skipped_cases": [
+            "user_commands_reply",
+            "user_commands_repeat",
+            "user_commands_codemode_refused",
+            "user_commands_flow_refused",
+            "user_commands_accepted_late",
+            "tool_result_held_reply_route_gating",
+            "late_results_cursor_round_trip",
+            "late_results_ack",
+            "crash_after_prepared_not_started",
+            "crash_after_authorized_not_started",
+            "system_text_preset_optional_served"
           ],
           "inapplicable_cases": [
             "held_release_accepted_single_result",
@@ -591,6 +606,11 @@
             "call_yield_non_carrier_unknown_call_urgent_notice"
           ],
           "capabilities": [
+            "reply_custody",
+            "reply_custody_catalog_change_fixture",
+            "reply_custody_held_fixture",
+            "reply_custody_pure_fixture",
+            "reply_custody_refusal_fixture",
             "disable_tool",
             "legacy_reply",
             "cancellation",
@@ -651,7 +671,19 @@
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
             "stop_session_label_bounded",
-            "stop_session_items_bounded"
+            "stop_session_items_bounded",
+            "reply_custody_dependencies",
+            "reply_custody_immediate",
+            "reply_custody_held",
+            "reply_custody_refusal_after_dispatch",
+            "reply_custody_route_close",
+            "reply_custody_restart",
+            "reply_custody_retention_ack",
+            "reply_custody_fresh_key",
+            "reply_custody_frozen_catalog",
+            "reply_custody_pure_direct",
+            "reply_custody_pure_held",
+            "reply_custody_pure_route_close"
           ],
           "skipped_cases": [
             "user_commands_reply",
@@ -676,19 +708,7 @@
             "crash_after_prepared_not_started",
             "crash_after_authorized_not_started",
             "call_mode_matches_catalog",
-            "system_text_preset_optional_served",
-            "reply_custody_dependencies",
-            "reply_custody_immediate",
-            "reply_custody_held",
-            "reply_custody_refusal_after_dispatch",
-            "reply_custody_route_close",
-            "reply_custody_restart",
-            "reply_custody_retention_ack",
-            "reply_custody_fresh_key",
-            "reply_custody_frozen_catalog",
-            "reply_custody_pure_direct",
-            "reply_custody_pure_held",
-            "reply_custody_pure_route_close"
+            "system_text_preset_optional_served"
           ],
           "inapplicable_cases": [
             "held_release_accepted_single_result",
@@ -710,6 +730,11 @@
             "call_yield_non_carrier_unknown_call_urgent_notice"
           ],
           "capabilities": [
+            "reply_custody",
+            "reply_custody_catalog_change_fixture",
+            "reply_custody_held_fixture",
+            "reply_custody_pure_fixture",
+            "reply_custody_refusal_fixture",
             "disable_tool",
             "legacy_reply",
             "call_key",
@@ -762,7 +787,19 @@
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
             "stop_session_label_bounded",
-            "stop_session_items_bounded"
+            "stop_session_items_bounded",
+            "reply_custody_dependencies",
+            "reply_custody_immediate",
+            "reply_custody_held",
+            "reply_custody_refusal_after_dispatch",
+            "reply_custody_route_close",
+            "reply_custody_restart",
+            "reply_custody_retention_ack",
+            "reply_custody_fresh_key",
+            "reply_custody_frozen_catalog",
+            "reply_custody_pure_direct",
+            "reply_custody_pure_held",
+            "reply_custody_pure_route_close"
           ],
           "skipped_cases": [
             "user_commands_reply",
@@ -787,19 +824,7 @@
             "crash_after_prepared_not_started",
             "crash_after_authorized_not_started",
             "call_mode_matches_catalog",
-            "system_text_preset_optional_served",
-            "reply_custody_dependencies",
-            "reply_custody_immediate",
-            "reply_custody_held",
-            "reply_custody_refusal_after_dispatch",
-            "reply_custody_route_close",
-            "reply_custody_restart",
-            "reply_custody_retention_ack",
-            "reply_custody_fresh_key",
-            "reply_custody_frozen_catalog",
-            "reply_custody_pure_direct",
-            "reply_custody_pure_held",
-            "reply_custody_pure_route_close"
+            "system_text_preset_optional_served"
           ],
           "inapplicable_cases": [
             "held_release_accepted_single_result",
@@ -821,6 +846,11 @@
             "call_yield_non_carrier_unknown_call_urgent_notice"
           ],
           "capabilities": [
+            "reply_custody",
+            "reply_custody_catalog_change_fixture",
+            "reply_custody_held_fixture",
+            "reply_custody_pure_fixture",
+            "reply_custody_refusal_fixture",
             "disable_tool",
             "legacy_reply",
             "call_key",

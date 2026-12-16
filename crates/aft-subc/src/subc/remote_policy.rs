@@ -338,7 +338,14 @@ fn catalog_inner(
             powershell,
             (runon, ctx.config().revision_reads),
             worker_wait_max_ms,
-            confined,
+            (
+                confined,
+                identity.role == tool_provider::RouteRole::ToolProviderV1
+                    && tool_provider::supports_reply_custody(
+                        flow_read::bind_principal_id(&identity.spawn_principal),
+                        identity.scope.as_ref(),
+                    ),
+            ),
             head,
             selected.as_ref(),
         )

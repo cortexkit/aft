@@ -8,7 +8,7 @@ use subc_protocol::{
 
 const BASAL_PRINCIPAL: &str = "reserved:basal";
 
-fn bind_principal_id(principal: &AuthenticatedPrincipal) -> Option<&str> {
+pub(super) fn bind_principal_id(principal: &AuthenticatedPrincipal) -> Option<&str> {
     match principal {
         AuthenticatedPrincipal::RouteBind { principal_id, .. } => principal_id.as_deref(),
         _ => None,

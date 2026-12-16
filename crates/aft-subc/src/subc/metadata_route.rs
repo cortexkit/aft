@@ -119,7 +119,7 @@ fn metadata_catalog(
         false,
         (false, false),
         crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
-        false,
+        (false, false),
         tool_provider::HeadSettings::from_config(&crate::config::Config::default()),
         selected.as_ref(),
     )

@@ -13,9 +13,8 @@ use cortexkit_role_tool_provider::call::SchemaPin;
 use cortexkit_role_tool_provider::{
     call::check_versioned_call,
     catalog::{
-        composition_digest, schema_digest, select_direct, select_tools, session_capabilities,
-        system_text_digest, CatalogAnswer, CatalogRequest, CatalogTextOverride, CatalogTool, Reply,
-        SystemTextAnswer,
+        composition_digest, schema_digest, select_direct, select_tools, system_text_digest,
+        CatalogAnswer, CatalogRequest, CatalogTextOverride, CatalogTool, Reply, SystemTextAnswer,
     },
     errors,
 };
@@ -26,12 +25,16 @@ use super::manifest;
 use crate::hashline::integration::RegistrationRequest;
 
 mod admission_close;
+mod late_results;
+pub(super) use late_results::project_free_custody;
+use late_results::{late_custody_request, run_late_custody};
 mod attach;
 mod catalog_contract;
 #[cfg(test)]
 pub(super) use catalog_contract::describe;
 pub(super) use catalog_contract::{
-    describe_with_overrides, validate_catalog_request, validate_catalog_request_with_default,
+    describe_with_overrides, supports_reply_custody, validate_catalog_request,
+    validate_catalog_request_with_default,
 };
 mod catalog_guides;
 mod offered_schemas;
@@ -757,7 +760,7 @@ pub(super) fn catalog_for_request(
         powershell_available,
         (runon, revision_reads),
         worker_wait_max_ms,
-        false,
+        (false, false),
         HeadSettings::from_config(&crate::config::Config::default()),
         None,
     )
@@ -811,7 +814,7 @@ pub(super) fn catalog_for_route(
         powershell_available,
         offers,
         worker_wait_max_ms,
-        confined,
+        (confined, false),
         head,
         None,
     )
@@ -828,7 +831,7 @@ pub(super) fn catalog_for_route_with_override(
     powershell_available: bool,
     offers: (bool, bool),
     worker_wait_max_ms: u64,
-    confined: bool,
+    (confined, custody): (bool, bool),
     head: HeadSettings,
     text_override: Option<&text_overrides::Selection>,
 ) -> Result<RenderedCatalog, ErrorBody> {
@@ -842,6 +845,7 @@ pub(super) fn catalog_for_route_with_override(
         RenderOptions {
             confined,
             rich_ui: false,
+            custody,
             head,
         },
         text_override,
@@ -868,6 +872,7 @@ pub(super) fn catalog_for_rich_ui_request(
         RenderOptions {
             confined,
             rich_ui: true,
+            custody: false,
             head,
         },
         text_override,
@@ -1209,6 +1214,7 @@ fn render_tool_reference_names(text: &str, references: Vec<ToolReference>) -> St
 struct RenderOptions {
     confined: bool,
     rich_ui: bool,
+    custody: bool,
     /// What a runner head's catalog follows; unused for every other catalog.
     head: HeadSettings,
 }
@@ -1441,17 +1447,26 @@ fn render_catalog_answer(
         }
     }
     versions::prepare_catalog(&mut answer.tools);
+    use cortexkit_role_tool_provider::reply_custody::ExecutionMode;
     for tool in &mut answer.tools {
         tool.remote = super::remote_calls::catalog_serves_remotely(preset, tool);
+        tool.execution_mode = Some(
+            match crate::host_tool_names::tool_execution_mode(&tool.name) {
+                subc_protocol::manifest::ExecutionMode::Pure => ExecutionMode::Pure,
+                subc_protocol::manifest::ExecutionMode::Mutating => ExecutionMode::Mutating,
+                subc_protocol::manifest::ExecutionMode::Unfenceable => ExecutionMode::Unfenceable,
+            },
+        );
+        #[cfg(feature = "test-hooks")]
+        if tool.name == "write"
+            && std::env::var_os("AFT_TEST_CONFORMANCE_CUSTODY_PURE")
+                .is_some_and(|path| std::path::Path::new(&path).is_file())
+        {
+            tool.execution_mode = Some(ExecutionMode::Pure);
+        }
     }
     declare_result_format(&mut answer.tools, super::result_body::DECLARE_RESULT_FORMAT);
-    // Every preset can settle a keyed call after its reply (a held shell
-    // call, or a scoped call whose end was never observed), so every catalog
-    // declares the session capability that lets a custodian pull those
-    // results.
-    answer
-        .capabilities
-        .insert(session_capabilities::LATE_RESULTS.into(), json!(true));
+    catalog_contract::declare_session_capabilities(&mut answer, options.custody);
     if matches!(preset, CatalogPreset::Head | CatalogPreset::Worker) {
         match worker_wait_max_ms.checked_add(WORKER_REPLY_MARGIN_MS)
             .filter(|max_ms| *max_ms <= MAX_DECLARED_REPLY_MS)
@@ -2077,6 +2092,7 @@ struct LedgerWait {
     /// the tool did not run.
     attached_repeat: bool,
     stop_report: Option<tokio::sync::oneshot::Sender<LedgerStopOutcome>>,
+    custody_identity: Option<super::RouteIdentity>,
 }
 
 pub(super) enum LedgerStopOutcome {
@@ -2104,6 +2120,7 @@ struct LedgerCall {
     /// A `tool.yield` was accepted for this call; a repeat answers
     /// `unknown_call`, as the contract asks.
     yielded: bool,
+    custody_identity: Option<super::RouteIdentity>,
 }
 
 /// Test-only gate between a keyed call's durable admission and the frame
@@ -2111,8 +2128,8 @@ struct LedgerCall {
 /// permission question). Lets a real-process test withdraw the call in that
 /// window. With `AFT_TEST_LEDGER_ADMISSION_GATE` naming a path and a file at
 /// that path, the admission writes `<path>.held` and waits, at most 60 s,
-/// until the file is removed. Compiled only with `test-timing-hooks`.
-#[cfg(feature = "test-timing-hooks")]
+/// until the file is removed.
+#[cfg(any(feature = "test-timing-hooks", feature = "test-hooks"))]
 async fn admission_gate() {
     let Some(gate) = std::env::var_os("AFT_TEST_LEDGER_ADMISSION_GATE") else {
         return;
@@ -2131,7 +2148,7 @@ async fn admission_gate() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
-#[cfg(not(feature = "test-timing-hooks"))]
+#[cfg(not(any(feature = "test-timing-hooks", feature = "test-hooks")))]
 async fn admission_gate() {}
 
 /// The role operations that read or change the call ledger.
@@ -2216,130 +2233,6 @@ fn custody_request(
         }
         _ => late_custody_request(op, arguments()).map(Custody::Late),
     }
-}
-
-fn late_custody_request(op: &str, arguments: Value) -> Result<LateCustody, ErrorBody> {
-    use cortexkit_role_tool_provider::late_results::{AckRequest, LateResultsRequest};
-    match op {
-        "late_results" => {
-            serde_json::from_value::<LateResultsRequest>(arguments).map(LateCustody::Read)
-        }
-        _ => serde_json::from_value::<AckRequest>(arguments).map(LateCustody::Ack),
-    }
-    .map_err(|error| errors::invalid_request("arguments", error.to_string()))
-}
-
-fn run_late_custody(
-    conn: &rusqlite::Connection,
-    request: LateCustody,
-    custodian: &str,
-    held_updates: bool,
-) -> Result<Vec<u8>, ErrorBody> {
-    use crate::db::call_ledger as ledger;
-    let unavailable = |error: rusqlite::Error| {
-        ErrorBody::new("database_unavailable", error.to_string())
-            .with_detail(json!({"retryable":false}))
-    };
-    match request {
-        LateCustody::Read(request) => ledger::late_results_for_consumer(
-            conn,
-            custodian,
-            ledger::provider_incarnation(),
-            request.since.as_ref(),
-            request.limit,
-            ledger::now_ms(),
-            ROLE_REPLY_BODY_LIMIT,
-            held_updates,
-        )
-        .map_err(unavailable)?,
-        LateCustody::Ack(request) => ledger::ack_through(
-            conn,
-            custodian,
-            ledger::provider_incarnation(),
-            &request.through,
-        )
-        .map_err(unavailable)?
-        .map(|_| b"{}".to_vec()),
-    }
-}
-
-/// A project-free feed uses the same ledger and rules about which callers
-/// receive structured result data as a project route. Database work stays off
-/// the frame loop.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn project_free_custody(
-    writer: &super::WriterSender,
-    frame: &subc_protocol::Frame,
-    metrics: &std::sync::Arc<super::DispatchPathMetrics>,
-    app: std::sync::Arc<crate::context::App>,
-    database: std::path::PathBuf,
-    op: &str,
-    arguments: Value,
-    custodian: String,
-    model_only: bool,
-    held_updates: bool,
-) {
-    let request = frame.clone();
-    let writer = writer.clone();
-    let metrics = metrics.clone();
-    let decoded = late_custody_request(op, arguments);
-    let op = op.to_owned();
-    tokio::spawn(async move {
-        let result = match decoded {
-            Err(error) => Err(error),
-            Ok(decoded) => tokio::task::spawn_blocking(move || {
-                let unavailable = |message: String| {
-                    ErrorBody::new("database_unavailable", message)
-                        .with_detail(json!({"retryable":false}))
-                };
-                let db = app
-                    .open_db(&database)
-                    .map_err(|error| unavailable(error.to_string()))?;
-                let conn = db
-                    .lock()
-                    .map_err(|_| unavailable("call ledger database mutex is poisoned".into()))?;
-                run_late_custody(&conn, decoded, &custodian, held_updates)
-            })
-            .await
-            .unwrap_or_else(|_| {
-                Err(ErrorBody::new(
-                    "executor_failure",
-                    format!("{op} did not complete"),
-                ))
-            }),
-        };
-        let result = result.and_then(|body| {
-            let mut policy = super::wire::ToolResponsePolicy::for_retention();
-            policy.model_only = model_only;
-            policy.project_custody_body(body).map_err(|_| {
-                ErrorBody::new("internal_error", "retained tool reply could not be decoded")
-            })
-        });
-        match result {
-            Err(error) => {
-                let _ = super::send_provider_error(&writer, &metrics, &request, error).await;
-            }
-            Ok(body) => {
-                if let Ok(frame) = subc_protocol::Frame::build_with_version(
-                    request.header.ver,
-                    subc_protocol::FrameType::Response,
-                    request.header.flags,
-                    request.header.channel,
-                    request.header.epoch,
-                    request.header.corr,
-                    body,
-                ) {
-                    let _ = super::send_reliable_writer_frame(
-                        &writer,
-                        &metrics,
-                        frame,
-                        "custody reply",
-                    )
-                    .await;
-                }
-            }
-        }
-    });
 }
 
 /// What a custody executor job produced: the reply body, and whether a held
@@ -2598,6 +2491,7 @@ impl LedgerEdge {
                 withdrawn: None,
                 yieldable: None,
                 yielded: false,
+                custody_identity: None,
             },
         );
     }
@@ -2971,6 +2865,7 @@ impl LedgerEdge {
                 undispatched: None,
                 attached_repeat: false,
                 stop_report: None,
+                custody_identity: identity.reply_custody().then(|| identity.clone()),
             },
         );
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
@@ -3053,6 +2948,7 @@ impl LedgerEdge {
                                     yielded: false,
                                     detached: false,
                                     detach_ready: None,
+                                    custody_identity: wait.custody_identity.clone(),
                                 },
                             );
                             if let Some(received) = edge
@@ -4009,6 +3905,34 @@ impl LedgerEdge {
             })
     }
 
+    /// Only a new call the ledger is handing back can use its saved identity
+    /// after route removal. Traffic from the retired route cannot use it.
+    pub(super) fn custody_handoff(
+        &self,
+        route: super::RouteChannel,
+        corr: u64,
+    ) -> Option<super::RouteIdentity> {
+        self.waiting
+            .lock()
+            .unwrap()
+            .get(&(route, corr))
+            .filter(|wait| wait.undispatched.is_some())?
+            .custody_identity
+            .clone()
+    }
+
+    pub(super) fn custody_reply_identity(
+        &self,
+        request: (super::RouteChannel, u64),
+    ) -> Option<super::RouteIdentity> {
+        self.calls
+            .lock()
+            .unwrap()
+            .get(&request)?
+            .custody_identity
+            .clone()
+    }
+
     fn cancelled_frame(
         request: &subc_protocol::Frame,
     ) -> Result<subc_protocol::Frame, super::SubcError> {
@@ -4262,6 +4186,7 @@ impl LedgerEdge {
                 // call-ledger lane it does not wait for the root's reads,
                 // maintenance or a running writer.
                 let detach_ready = call.detach_ready.take();
+                let custody = call.custody_identity.take();
                 let executor = executor.clone();
                 let submit =
                     move || {
@@ -4388,7 +4313,11 @@ impl LedgerEdge {
                         outgoing.frame = uncertain_settlement_frame(&outgoing);
                     }
                     if let Some(ticket) = ticket {
-                        order.complete(ticket, Some(outgoing), &actual).await;
+                        let reply = (!custody
+                            .as_ref()
+                            .is_some_and(RouteIdentity::custody_route_closed))
+                        .then_some(outgoing);
+                        order.complete(ticket, reply, &actual).await;
                     }
                 });
             }
@@ -6080,7 +6009,7 @@ mod tests {
                 available,
                 (runon, false),
                 crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
-                false,
+                (false, false),
                 head_settings(fixture),
                 selected.as_ref(),
             )
@@ -13294,6 +13223,7 @@ mod ledger_terminal_tests {
                 undispatched: None,
                 attached_repeat: false,
                 stop_report: None,
+                custody_identity: None,
             },
         );
         let census = crate::subc::drain::held_request_census(
@@ -13341,6 +13271,7 @@ mod ledger_terminal_tests {
                 undispatched: None,
                 attached_repeat: false,
                 stop_report: None,
+                custody_identity: None,
             },
         );
         let frame = edge
@@ -13453,6 +13384,7 @@ mod settlement_failure_tests {
                 yieldable: None,
                 yielded: false,
                 expires_at: Instant::now() + Duration::from_secs(60),
+                custody_identity: None,
             },
         );
         let metrics = Arc::new(DispatchPathMetrics::new());
@@ -13634,6 +13566,7 @@ mod authorization_failure_tests {
         let identity =
             test_support::route_identity_with_trust(root, "authorization", BindTrust::Untrusted);
         PendingBashAsk {
+            custody_identity: None,
             handles_progress: false,
             route: route_key(42, 3),
             tool_corr: 78,
@@ -13715,6 +13648,7 @@ mod authorization_failure_tests {
                 yieldable: None,
                 yielded: false,
                 expires_at: Instant::now() + Duration::from_secs(60),
+                custody_identity: None,
             },
         );
         let reverse = ReverseCorrKey { route, corr: 100 };

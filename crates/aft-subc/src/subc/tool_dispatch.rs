@@ -655,9 +655,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
         )
         .await;
     }
-    let restore_watcher = live_roots
-        .get(&identity.root)
-        .is_some_and(|meta| meta.idle_artifacts_evicted);
+    let route_closed = identity.custody_route_closed();
+    let restore_watcher = !route_closed
+        && live_roots
+            .get(&identity.root)
+            .is_some_and(|meta| meta.idle_artifacts_evicted);
     if let Some(ctx) = executor.actor_context(&identity.root) {
         identity.output_scope.get_or_init(|| {
             Arc::new(crate::output_store::OutputScope::new(
@@ -668,7 +670,13 @@ pub(super) async fn handle_tool_call_with_capabilities(
         });
     }
     if let Some(meta) = live_roots.get_mut(&identity.root) {
-        meta.reactivate_bound();
+        if route_closed {
+            // Dispatch after route close is not a rebind. Keep the root's
+            // quiescence deadline if this was the last route.
+            meta.note_activity();
+        } else {
+            meta.reactivate_bound();
+        }
     }
     if restore_watcher {
         if let Some(ctx) = executor.actor_context(&identity.root) {
@@ -1042,6 +1050,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         .as_deref()
         .filter(|_| identity.role == tool_provider::RouteRole::ToolProviderV1)
         .map(|key| tool_provider::LedgerEdge::key(&identity, key));
+    let reply_custody = ledger_key.is_some() && identity.reply_custody();
     let bare_name = call.name;
     metrics.mark_frame_loop_tool(&bare_name, frame.header.corr);
     codemode::audit_call(&identity, &bare_name, frame.header.corr);
@@ -1340,7 +1349,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
                 .entry(identity.root.clone())
                 .or_insert_with(|| RootMeta::new(Instant::now()));
             meta.active_bash_waits = meta.active_bash_waits.saturating_add(1);
-            meta.reactivate_bound();
+            if !route_closed {
+                meta.reactivate_bound();
+            }
 
             let route_cancel =
                 route_bash_cancels
@@ -1363,7 +1374,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                     .as_ref()
                     .map(|owner| owner.ledger_carrier()),
                 connection: connection_cancel.clone(),
-                route: route_cancel.token.clone(),
+                route: route_cancel.wait_signal(reply_custody),
                 drain: module_drain.clone(),
             };
             pending_bash_asks.insert(
@@ -1372,6 +1383,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                     corr: reverse_corr,
                 },
                 PendingBashAsk {
+                    custody_identity: reply_custody.then(|| identity.clone()),
                     handles_progress: call.handles_progress,
                     route: route_id,
                     tool_corr: frame.header.corr,
@@ -1404,7 +1416,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
             .entry(identity.root.clone())
             .or_insert_with(|| RootMeta::new(Instant::now()));
         meta.active_bash_waits = meta.active_bash_waits.saturating_add(1);
-        meta.reactivate_bound();
+        if !route_closed {
+            meta.reactivate_bound();
+        }
 
         let route_cancel =
             route_bash_cancels
@@ -1427,7 +1441,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                 .as_ref()
                 .map(|owner| owner.ledger_carrier()),
             connection: connection_cancel.clone(),
-            route: route_cancel.token.clone(),
+            route: route_cancel.wait_signal(reply_custody),
             drain: module_drain.clone(),
         };
 
@@ -1810,7 +1824,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
             identity.root.clone(),
             lane,
             request_id.clone(),
-            RouteDetachPolicy::CancelOnDetach,
+            if reply_custody {
+                RouteDetachPolicy::ReplyCustody
+            } else {
+                RouteDetachPolicy::CancelOnDetach
+            },
             &bare_name,
             request_meta,
             job,
@@ -1855,6 +1873,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                         bind_trust,
                         pending,
                         ledger_key,
+                        custody_identity: reply_custody.then(|| identity.clone()),
                         surface_downgraded,
                         phase_trace,
                         held_since: Instant::now(),
@@ -2028,7 +2047,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
         identity.root.clone(),
         lane,
         request_id.clone(),
-        RouteDetachPolicy::RetainForReplay,
+        if reply_custody {
+            RouteDetachPolicy::ReplyCustody
+        } else {
+            RouteDetachPolicy::RetainForReplay
+        },
         &bare_name_for_frame,
         request_meta,
         job,

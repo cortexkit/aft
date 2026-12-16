@@ -141,7 +141,7 @@ where
     F: FnMut(AskRoute) -> Fut,
     Fut: std::future::Future<Output = (Response, String)>,
 {
-    let route_hold = consent::RouteHold::new(call.route);
+    let route_hold = consent::RouteHold::for_call(&call);
     let deadline = approval_deadline(
         Instant::now(),
         call.reply_deadline,

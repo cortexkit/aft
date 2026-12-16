@@ -1264,6 +1264,37 @@ fn fetch(plan: &Value) -> Value {
     request
 }
 
+fn catalog_before_runon_diagnostics(
+    body: Value,
+    route: &RouteIdentity,
+    ctx: &AppContext,
+    runon: bool,
+    confined: bool,
+) -> Value {
+    let (request, preset) = tool_provider::validate_catalog_request(body).unwrap();
+    // Reply custody contributes to the digest separately from whether the
+    // bash schema exposes `runon`, so the baseline must match the route.
+    let custody = route.role == tool_provider::RouteRole::ToolProviderV1
+        && tool_provider::supports_reply_custody(
+            flow_read::bind_principal_id(&route.spawn_principal),
+            route.scope.as_ref(),
+        );
+    let config = ctx.config();
+    tool_provider::catalog_for_route_with_override(
+        request,
+        preset,
+        &route.disabled_tools,
+        crate::bash_background::powershell_available(),
+        (runon, config.revision_reads),
+        config.bash.worker_wait_max_ms,
+        (confined, custody),
+        tool_provider::HeadSettings::from_config(&crate::config::Config::default()),
+        None,
+    )
+    .unwrap()
+    .answer
+}
+
 #[cfg(unix)]
 mod catalog_runon_log_tests {
     use super::*;
@@ -1317,22 +1348,13 @@ mod catalog_runon_log_tests {
                 params.remove("remote_exec");
                 params.remove("confine");
             }
-            let (request, preset) = tool_provider::validate_catalog_request(request).unwrap();
-            let render = if confined(&self.ctx, &self.route).unwrap() {
-                tool_provider::catalog_for_confined_request
-            } else {
-                tool_provider::catalog_for_request
-            };
-            render(
+            catalog_before_runon_diagnostics(
                 request,
-                preset,
-                &self.route.disabled_tools,
-                crate::bash_background::powershell_available(),
+                &self.route,
+                &self.ctx,
                 offered,
-                self.ctx.config().revision_reads,
-                self.ctx.config().bash.worker_wait_max_ms,
+                confined(&self.ctx, &self.route).unwrap(),
             )
-            .unwrap()
         }
 
         fn check(
@@ -1602,18 +1624,8 @@ fn catalog_runon_log_platform_gate() {
     let storage = tempfile::tempdir().unwrap();
     let ctx = context(root.path(), storage.path(), None);
     let route = identity(root.path(), "catalog-diagnostic", 7, true);
-    let (request, preset) =
-        tool_provider::validate_catalog_request(json!({"preset":"worker"})).unwrap();
-    let before = tool_provider::catalog_for_request(
-        request,
-        preset,
-        &route.disabled_tools,
-        crate::bash_background::powershell_available(),
-        false,
-        ctx.config().revision_reads,
-        ctx.config().bash.worker_wait_max_ms,
-    )
-    .unwrap();
+    let before =
+        catalog_before_runon_diagnostics(json!({"preset":"worker"}), &route, &ctx, false, false);
     let (answer, lines) = crate::logging::capture_log_lines(|| {
         catalog(
             json!({"preset":"worker","params":{"remote_exec":{"enabled":true}}}),

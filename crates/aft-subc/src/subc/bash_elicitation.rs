@@ -13,6 +13,7 @@ pub struct ReverseCorrKey {
 }
 
 pub struct PendingBashAsk {
+    pub(super) custody_identity: Option<RouteIdentity>,
     pub(super) handles_progress: bool,
     pub(super) route: RouteChannel,
     pub(super) tool_corr: u64,
@@ -223,7 +224,7 @@ async fn settle_pending_bash_ask_denied(
     bash::handle_bash_deferred_completion(
         tx,
         completion,
-        routes,
+        (routes, pending.custody_identity.as_ref()),
         live_roots,
         route_bash_cancels,
         shutdown,
@@ -332,7 +333,7 @@ pub(super) async fn settle_pending_bash_asks_for_module_drain(
         bash::handle_bash_deferred_completion(
             tx,
             completion,
-            routes,
+            (routes, pending.custody_identity.as_ref()),
             live_roots,
             route_bash_cancels,
             shutdown,
@@ -421,7 +422,7 @@ pub(super) async fn handle_bash_elicitation_reply(
         return bash::handle_bash_deferred_completion(
             tx,
             completion,
-            routes,
+            (routes, pending.custody_identity.as_ref()),
             live_roots,
             route_bash_cancels,
             shutdown,
@@ -431,21 +432,15 @@ pub(super) async fn handle_bash_elicitation_reply(
     }
 
     if frame.header.ty == FrameType::Response && bash_elicitation_reply_is_allow(&frame.body) {
-        if routes.contains_key(&key.route) {
-            let _secret_identity = secret_consent::SecretIdentityGuard::install_optional(
-                routes.get(&key.route).cloned(),
-            );
-            let _grant_scope = crate::access_policy::scope_guard(
-                routes.get(&key.route).map(access_grants::policy_scope_key),
-            );
+        if let Some(identity) = routes.get(&key.route).or(pending.custody_identity.as_ref()) {
+            let _secret_identity = secret_consent::SecretIdentityGuard::install(identity.clone());
+            let _grant_scope =
+                crate::access_policy::scope_guard(Some(access_grants::policy_scope_key(identity)));
             let _grants = crate::access_policy::scope_grants_guard(
-                routes
-                    .get(&key.route)
-                    .and_then(access_grants::scope_grants_denial),
+                access_grants::scope_grants_denial(identity),
             );
-            let _ask_route = crate::access_policy::ask_route_guard(
-                routes.get(&key.route).map(access_grants::ask_route),
-            );
+            let _ask_route =
+                crate::access_policy::ask_route_guard(Some(access_grants::ask_route(identity)));
             bash::submit_deferred_bash(
                 pending.handles_progress,
                 executor,
@@ -475,12 +470,8 @@ pub(super) async fn handle_bash_elicitation_reply(
                 pending.repeat,
                 pending.worker_session,
                 pending.worker_preset,
-                routes
-                    .get(&key.route)
-                    .is_some_and(access_grants::alfonso_worker),
-                routes.get(&key.route).is_some_and(|identity| {
-                    identity.role == tool_provider::RouteRole::ToolProviderV1
-                }),
+                access_grants::alfonso_worker(identity),
+                identity.role == tool_provider::RouteRole::ToolProviderV1,
                 // A call admitted through a permission prompt runs on a bind
                 // without first-party trust; remote runs are not offered there.
                 remote_policy::RemoteSource::None,
