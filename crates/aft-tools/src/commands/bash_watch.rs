@@ -2274,6 +2274,9 @@ mod tests {
                 false,
             );
             metadata.mark_terminal(BgTaskStatus::Failed, Some(1), None);
+            metadata.completion_has_secret_placeholders = Some(false);
+            metadata.completion_has_env_secrets = Some(false);
+            metadata.completion_has_non_ticket_env_secrets = Some(false);
             write_task_at(&resolved, &metadata).unwrap();
             std::fs::write(&resolved.paths.stdout, "durable worker output\n").unwrap();
             std::fs::write(&resolved.paths.stderr, "").unwrap();
@@ -2348,13 +2351,13 @@ mod tests {
         let storage = tempfile::tempdir().unwrap();
         let ctx = context(project.path(), storage.path());
         persist_failed_task(&ctx);
-        let storage = crate::bash_background::task_storage_dir(&ctx);
-        let layout = resolve_task_layout(&session_tasks_dir(&storage, SESSION), TASK).unwrap();
+        let layout = with_authenticated_principal(principal(project.path()), || {
+            let storage = crate::bash_background::task_storage_dir(&ctx);
+            resolve_task_layout(&session_tasks_dir(&storage, SESSION), TASK).unwrap()
+        });
         let mut metadata = read_task_at(&layout).unwrap();
         metadata.command = "cargo test".into();
         metadata.compressed = false;
-        metadata.completion_has_env_secrets = Some(false);
-        metadata.completion_has_non_ticket_env_secrets = Some(false);
         write_task_at(&layout, &metadata).unwrap();
         let verdict =
             "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
