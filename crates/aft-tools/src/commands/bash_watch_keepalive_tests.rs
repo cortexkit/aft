@@ -11,6 +11,9 @@ struct QuietWatch {
     token: crate::executor::JobCancellation,
     clock: Arc<AtomicU64>,
     pushes: std::sync::mpsc::Receiver<()>,
+    /// When the watch's reply window opened, after the context and the child
+    /// task were set up, so timing checks exclude setup on a loaded runner.
+    reply_opened: Instant,
 }
 
 impl QuietWatch {
@@ -68,6 +71,7 @@ impl QuietWatch {
             token,
             clock,
             pushes,
+            reply_opened: now,
         }
     }
 
@@ -127,7 +131,6 @@ fn bash_watch_keepalive_stalled_state_read_goes_silent() {
 
 #[test]
 fn bash_watch_keepalive_does_not_extend_reply_deadline() {
-    let started = Instant::now();
     let mut h = QuietWatch::start(Duration::from_secs(2));
     for at in [30_000, 60_000, 90_000] {
         h.tick(at);
@@ -135,7 +138,10 @@ fn bash_watch_keepalive_does_not_extend_reply_deadline() {
     let response = h.result();
     assert_eq!(response.data["status"], "running", "{response:?}");
     assert_eq!(response.data["waited"]["reason"], "timeout", "{response:?}");
-    assert!(started.elapsed() < Duration::from_secs(3));
+    // Measured from the reply window's start: the 2 s window plus scheduling
+    // slack, well under the 30 s that one keepalive tick would add if it
+    // extended the deadline.
+    assert!(h.reply_opened.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
