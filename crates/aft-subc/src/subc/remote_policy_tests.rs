@@ -1582,7 +1582,10 @@ mod catalog_runon_log_tests {
             "state": state,
             "roles": [],
             "control_ops": [],
-            "capabilities": {"provides": provides, "requires": ["exec-remote/v1"]}
+            "capabilities": {
+                "provides": provides,
+                "requires": [{"capability": "exec-remote/v1", "need": "optional"}]
+            }
         }))
         .unwrap()
     }
