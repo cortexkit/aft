@@ -14,6 +14,8 @@ mod resolve;
 mod syntax;
 #[cfg(unix)]
 mod wrappers;
+#[cfg(unix)]
+pub(super) use wrappers::scan_children;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod writability;
 

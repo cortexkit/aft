@@ -1,7 +1,8 @@
 use std::cell::RefCell;
 
-use super::{AccessGrant, AccessOperation, GrantKind, Path, PathBuf, PermissionAsk};
+use super::{basename, AccessGrant, AccessOperation, GrantKind, Path, PathBuf, PermissionAsk};
 use crate::bash_parse::decode_literal_word;
+use crate::bash_permissions::host_lane_analyzer::scan_children;
 
 mod indirect_reads;
 mod option_values;
@@ -74,10 +75,25 @@ enum Candidate {
 impl Capture {
     fn collect(&mut self, program: &str, args: &[String], cwd: Option<&Path>) {
         let words: Vec<_> = args.iter().map(|arg| decode_literal_word(arg)).collect();
+        self.collect_words(basename(program), &words, cwd);
+        if scan_children(program, args, |child, words, caller_directory| {
+            // A find directory action runs at each match, not where the
+            // scanner saw the wrapper. Require approval for that unknown cwd.
+            self.unknown |= !caller_directory;
+            self.collect_words(child, words, cwd.filter(|_| caller_directory));
+        })
+        .is_err()
+        {
+            // Do not mistake an unrecognized wrapper form for a leaf command.
+            self.unknown = true;
+        }
+    }
+
+    fn collect_words(&mut self, program: &str, words: &[Option<String>], cwd: Option<&Path>) {
         // Bash can compute arguments at runtime; even today's glob matches
         // need not be the same when the program launches.
         self.unknown |= words.iter().any(Option::is_none);
-        self.unknown |= indirect_reads::unresolved(program, &words, cwd);
+        self.unknown |= indirect_reads::unresolved(program, words, cwd);
         let driver = option_values::Driver::for_program(program);
         let mut direct = ArgumentStream::default();
         let mut forwarded = option_values::Forwarded::default();
@@ -452,9 +468,6 @@ mod tests {
             "tar --deref -cf archive.tar fixtures",
             "tar --files-f=names -cf archive.tar",
             "git add --pathspec-from=names",
-            "find -D tree -L .",
-            "find -sL .",
-            "find -d -L .",
             "cp -cRL fixtures dest",
             "cp -XRL fixtures dest",
         ];
@@ -463,8 +476,28 @@ mod tests {
             .filter(|command| !unresolved_words(command, &root))
             .collect();
         assert!(missed.is_empty(), "not marked unresolved: {missed:?}");
-        for command in ["find -d .", "find -D tree .", "cp -cR fixtures dest"] {
-            assert!(!unresolved_words(command, &root), "{command}");
+        assert!(!unresolved_words("cp -cR fixtures dest", &root));
+
+        // The link-following check still distinguishes these options. The
+        // shared wrapper grammar cannot prove any of these find invocations,
+        // so the saved-program scan requires approval regardless of links.
+        for (args, follows_links) in [
+            ("-D tree -L .", true),
+            ("-sL .", true),
+            ("-d -L .", true),
+            ("-d .", false),
+            ("-D tree .", false),
+        ] {
+            let words: Vec<_> = args
+                .split_whitespace()
+                .map(|arg| Some(arg.into()))
+                .collect();
+            assert_eq!(
+                indirect_reads::unresolved("find", &words, Some(&root)),
+                follows_links,
+                "find {args}",
+            );
+            assert!(unresolved_words(&format!("find {args}"), &root));
         }
     }
 

@@ -11,6 +11,33 @@ fn assert_words(root: &Path, commands: &[&str], expected: bool) {
     );
 }
 
+fn assert_wrapper_checks_compiler_config(wrapper: &str) {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    std::fs::write(root.join("options.cfg"), "# Empty compiler configuration\n").unwrap();
+    // Collecting arguments must not open even a project-local config. Its
+    // contents are not part of the command the saved-program scanner checks.
+    assert!(unresolved_words(
+        &format!("{wrapper} /toolchain/bin/clang --config=options.cfg sample.c"),
+        &root,
+    ));
+    assert!(!unresolved_words(
+        &format!("{wrapper} /toolchain/bin/clang -c sample.c"),
+        &root,
+    ));
+}
+
+#[test]
+fn wrapped_argument_scan_checks_gnu_nohup_child_options() {
+    assert_wrapper_checks_compiler_config("gnohup --");
+    assert_wrapper_checks_compiler_config("gnohup -- /toolchain/bin/uu-env");
+}
+
+#[test]
+fn wrapped_argument_scan_checks_uutils_env_child_options() {
+    assert_wrapper_checks_compiler_config("uu-env");
+}
+
 #[test]
 fn list_arguments_parse_forwarded_options_as_target_arguments() {
     let project = tempfile::tempdir().unwrap();

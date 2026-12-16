@@ -1,15 +1,21 @@
 use std::path::Path;
 
-use super::syntax::{assignment_name, Word};
+use super::syntax::{argument, assignment_name, Word};
 use super::NotProvable as Refusal;
 
 mod find;
 
 #[derive(Clone, Copy)]
 pub(super) struct Invocation<'a> {
-    pub program: &'a Word,
+    pub program: &'a str,
     pub args: &'a [Word],
-    pub find_action: bool,
+    pub find_action: Option<FindAction>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FindAction {
+    CallerDirectory,
+    MatchDirectory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,7 +43,7 @@ pub(super) fn children<'a>(
         args,
         find_action,
     } = invocation;
-    let typed = basename(Path::new(&program.text))?;
+    let typed = basename(Path::new(program))?;
     let real = basename(canonical)?;
     // Name rules ignore letter case: a case-insensitive volume finds the same
     // file under any spelling the agent types.
@@ -57,6 +63,52 @@ pub(super) fn children<'a>(
         return Err(Refusal::RenamedProgram);
     }
     Ok(children)
+}
+
+/// Visit each child the saved-program argument scan must check. The program
+/// proof already requires the typed and canonical basenames to match, so the
+/// scanner can use the typed path without resolving or opening an executable.
+pub(in crate::bash_permissions) fn scan_children(
+    program: &str,
+    raw_args: &[String],
+    mut visit: impl FnMut(&str, &[Option<String>], bool),
+) -> Result<(), Refusal> {
+    let lower = basename(Path::new(program))?.to_ascii_lowercase();
+    let name = gnu_name(&lower);
+    if Wrapper::named(name).is_none() {
+        return Ok(());
+    }
+    let args = raw_args
+        .iter()
+        .map(|raw| argument(raw))
+        .collect::<Result<Vec<_>, _>>()?;
+    let initial = Invocation {
+        program,
+        args: &args,
+        find_action: None,
+    };
+    let mut pending = unwrap(initial, name, name)?;
+    while let Some(child) = pending.pop() {
+        let lower = basename(Path::new(child.program))?.to_ascii_lowercase();
+        let name = gnu_name(&lower);
+        let words: Vec<_> = child
+            .args
+            .iter()
+            .map(|arg| {
+                // find replaces its placeholder at runtime, even in a
+                // quoted argument. It does not preserve the scanned word.
+                (!arg.glob && !(child.find_action.is_some() && arg.text.contains("{}")))
+                    .then(|| arg.text.clone())
+            })
+            .collect();
+        visit(
+            name,
+            &words,
+            child.find_action != Some(FindAction::MatchDirectory),
+        );
+        pending.extend(unwrap(child, name, name)?);
+    }
+    Ok(())
 }
 
 fn unwrap<'a>(
@@ -90,7 +142,7 @@ fn unwrap<'a>(
         }
         Wrapper::Stdbuf => stdbuf(&mut words)?,
         Wrapper::Setsid => setsid(&mut words)?,
-        Wrapper::Time if Path::new(&program.text).is_absolute() => time(&mut words)?,
+        Wrapper::Time if Path::new(program).is_absolute() => time(&mut words)?,
         Wrapper::Time | Wrapper::Open => return Err(Refusal::WrapperGrammar),
         Wrapper::Arch => arch(&mut words)?,
         Wrapper::Caffeinate => {
@@ -251,7 +303,7 @@ impl Wrapper {
     }
 }
 
-fn dispatcher(name: &str, args: &[Word], find_action: bool) -> Result<bool, Refusal> {
+fn dispatcher(name: &str, args: &[Word], find_action: Option<FindAction>) -> Result<bool, Refusal> {
     let mut words = Operands {
         rest: args,
         find_action,
@@ -278,7 +330,7 @@ fn dispatcher(name: &str, args: &[Word], find_action: bool) -> Result<bool, Refu
                 .split_once('=')
                 .map_or(arg.text.as_str(), |(name, _)| name);
             arg.glob
-                || (find_action && arg.text.contains("{}"))
+                || (find_action.is_some() && arg.text.contains("{}"))
                 || (option.starts_with(shortest) && full.starts_with(option))
         }));
     }
@@ -289,7 +341,7 @@ fn dispatcher(name: &str, args: &[Word], find_action: bool) -> Result<bool, Refu
         let Some(arg) = args.first() else {
             return Ok(true);
         };
-        if find_action && arg.text.contains("{}") {
+        if find_action.is_some() && arg.text.contains("{}") {
             return Err(Refusal::FindSubstitution);
         }
         return Ok(arg.glob || !matches!(arg.text.as_str(), "build" | "test" | "package"));
@@ -565,7 +617,7 @@ const FIXED: &[&str] = &[
 
 struct Operands<'a> {
     rest: &'a [Word],
-    find_action: bool,
+    find_action: Option<FindAction>,
 }
 
 impl<'a> Operands<'a> {
@@ -591,15 +643,15 @@ impl<'a> Operands<'a> {
         if word.glob {
             return Err(Refusal::WrapperGrammar);
         }
-        if self.find_action && word.text.contains("{}") {
+        if self.find_action.is_some() && word.text.contains("{}") {
             return Err(Refusal::FindSubstitution);
         }
         Ok(&word.text)
     }
 
     fn program(mut self) -> Result<Invocation<'a>, Refusal> {
-        let program = self.rest.first().ok_or(Refusal::WrapperGrammar)?;
-        if !Path::new(self.take()?).is_absolute() {
+        let program = self.take()?;
+        if !Path::new(program).is_absolute() {
             return Err(Refusal::WrapperGrammar);
         }
         Ok(Invocation {

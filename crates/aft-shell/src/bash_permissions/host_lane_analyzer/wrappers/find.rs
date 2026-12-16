@@ -1,4 +1,4 @@
-use super::{Invocation, Operands, Refusal, Word};
+use super::{FindAction, Invocation, Operands, Refusal, Word};
 
 pub(super) fn actions(invocation: Invocation<'_>) -> Result<Vec<Invocation<'_>>, Refusal> {
     let args = invocation.args;
@@ -7,7 +7,7 @@ pub(super) fn actions(invocation: Invocation<'_>) -> Result<Vec<Invocation<'_>>,
     }
     // An outer find can replace a word with an action delimiter or a
     // predicate, so no argument of a nested find can contain its placeholder.
-    if invocation.find_action && args.iter().any(|word| word.text.contains("{}")) {
+    if invocation.find_action.is_some() && args.iter().any(|word| word.text.contains("{}")) {
         return Err(Refusal::FindSubstitution);
     }
     let mut pos = 0;
@@ -38,7 +38,14 @@ pub(super) fn actions(invocation: Invocation<'_>) -> Result<Vec<Invocation<'_>>,
             "-a" | "-and" | "-o" | "-or" | "," if !expect_primary => expect_primary = true,
             "-exec" | "-execdir" | "-ok" | "-okdir" => {
                 let plus = matches!(word.text.as_str(), "-exec" | "-execdir");
-                let (action, consumed) = exec_clause(&args[pos..], plus)?;
+                let directory = if matches!(word.text.as_str(), "-execdir" | "-okdir")
+                    || invocation.find_action == Some(FindAction::MatchDirectory)
+                {
+                    FindAction::MatchDirectory
+                } else {
+                    FindAction::CallerDirectory
+                };
+                let (action, consumed) = exec_clause(&args[pos..], plus, directory)?;
                 children.push(action);
                 pos += consumed;
                 expect_primary = false;
@@ -68,7 +75,11 @@ pub(super) fn actions(invocation: Invocation<'_>) -> Result<Vec<Invocation<'_>>,
     Ok(children)
 }
 
-fn exec_clause(args: &[Word], plus: bool) -> Result<(Invocation<'_>, usize), Refusal> {
+fn exec_clause(
+    args: &[Word],
+    plus: bool,
+    directory: FindAction,
+) -> Result<(Invocation<'_>, usize), Refusal> {
     let end = args
         .iter()
         .enumerate()
@@ -78,7 +89,7 @@ fn exec_clause(args: &[Word], plus: bool) -> Result<(Invocation<'_>, usize), Ref
         .ok_or(Refusal::WrapperGrammar)?;
     let action = Operands {
         rest: &args[..end],
-        find_action: true,
+        find_action: Some(directory),
     }
     .program()?;
     Ok((action, end + 1))

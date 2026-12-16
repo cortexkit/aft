@@ -138,14 +138,14 @@ impl<F: FnMut(&Path, &Path) -> Result<(), ProgramRefusal>> Analyzer<'_, F> {
             self.resolve_bare(&command.text, &folders)?
         };
         let initial = wrappers::Invocation {
-            program: command,
+            program: &command.text,
             args,
-            find_action: false,
+            find_action: None,
         };
         let mut pending = wrappers::children(initial, &canonical)?;
         pending.reverse();
         while let Some(invocation) = pending.pop() {
-            let canonical = self.resolve_explicit(&invocation.program.text)?;
+            let canonical = self.resolve_explicit(invocation.program)?;
             pending.extend(
                 wrappers::children(invocation, &canonical)?
                     .into_iter()

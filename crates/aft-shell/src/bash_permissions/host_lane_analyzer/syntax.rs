@@ -37,6 +37,15 @@ pub(super) fn parse(source: &str) -> Result<Script, Refusal> {
     Ok(script)
 }
 
+pub(super) fn argument(source: &str) -> Result<Word, Refusal> {
+    let mut parser = ScriptParser { rest: source };
+    let word = parser.word()?;
+    if source.contains('\0') || !parser.rest.is_empty() {
+        return Err(Refusal::Parse);
+    }
+    Ok(word)
+}
+
 fn check_tree(node: Node<'_>) -> Result<(), Refusal> {
     match node.kind() {
         "program" | "list" | "pipeline" | "redirected_statement" | "command" => {

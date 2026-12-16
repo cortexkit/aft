@@ -884,8 +884,8 @@ fn scan_at_depth(
             .iter()
             .any(|file| !file.is_ordinary(code_cwd, local_project));
         unreadable |= unreadable_code_file;
-        let head = program_name(basename(decoded), names);
-        let head = head.as_ref();
+        let program = program_name(decoded, names);
+        let head = basename(program.as_ref());
         parts[0].text = head.to_owned();
         let tokens: Vec<String> = parts.iter().map(|part| part.text.clone()).collect();
 
@@ -899,7 +899,7 @@ fn scan_at_depth(
         #[cfg(unix)]
         if !cwd_builtin && list_arguments::active() {
             for cwd in tracked.bases() {
-                list_arguments::collect(head, &tokens[1..], cwd);
+                list_arguments::collect(program.as_ref(), &tokens[1..], cwd);
             }
         }
         if function_call

@@ -136,6 +136,26 @@ fn closed_wrapper_grammars_record_wrappers_and_their_absolute_programs() {
 }
 
 #[test]
+fn wrapped_argument_scan_requires_approval_with_a_runtime_child_directory() {
+    use crate::bash_permissions::scan::{capture_list_argument_targets, scan_with_project_root};
+
+    let f = Fixture::new();
+    f.add_tools(&["find", "prog"]);
+    let root = f.root.path();
+    for (action, needs_card) in [("-execdir", true), ("-exec", false)] {
+        let script = format!("find . {action} @/bin/prog item ';'");
+        f.programs(&script, &["bin/find", "bin/prog"]);
+        let command = f.command(&script);
+        let (_, _, unknown) = capture_list_argument_targets(
+            || scan_with_project_root(&command, root, root),
+            root,
+            |_| false,
+        );
+        assert_eq!(unknown, needs_card, "{action}");
+    }
+}
+
+#[test]
 fn typed_and_canonical_wrapper_names_are_both_authoritative() {
     use NotProvable::{ConflictingWrappers, Dispatcher, RenamedProgram, WrapperGrammar};
     let f = Fixture::new();
