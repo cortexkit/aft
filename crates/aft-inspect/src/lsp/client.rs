@@ -28,6 +28,7 @@ pub(crate) const INTERACTIVE_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const HANDSHAKE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const BIOME_STARTUP_DRAIN_GRACE: Duration = Duration::from_millis(500);
 const PROXY_DISCONNECT_GRACE: Duration = Duration::from_millis(500);
 const STDERR_TAIL_LINES: usize = 64;
 const STDERR_LINE_BYTES: usize = 4 * 1024;
@@ -1189,6 +1190,7 @@ pub struct LspClient {
     /// `child.id()` later because Drop ordering with the Child can race.
     child_pid: u32,
     writer: LspWriter,
+    biome_startup_registration_sent: Option<Arc<AtomicBool>>,
 
     /// Pending request responses, keyed by request ID.
     pending: Arc<Mutex<PendingMap>>,
@@ -1535,6 +1537,9 @@ impl LspClient {
         let reader_allow_diagnostic_registration = Arc::clone(&allow_diagnostic_registration);
         let reader_pending = Arc::clone(&pending);
         let reader_writer = writer.clone();
+        let biome_startup_registration_sent =
+            (kind == ServerKind::Biome).then(|| Arc::new(AtomicBool::new(false)));
+        let reader_biome_registration = biome_startup_registration_sent.clone();
         let reader_watched_file_registrations = Arc::clone(&watched_file_registrations);
         let reader_kind = kind.clone();
         let reader_root = root.clone();
@@ -1666,9 +1671,23 @@ impl LspClient {
                             params.as_ref(),
                         );
                         if let Ok(payload) = serde_json::to_string(&response) {
+                            let biome_startup_registration =
+                                reader_biome_registration.as_deref().filter(|sent| {
+                                    method == "client/registerCapability"
+                                        && !sent.load(Ordering::Acquire)
+                                });
+                            let answered = if let Some(sent) = biome_startup_registration {
+                                // Biome waits for this final startup reply. A
+                                // queued write does not prove it preceded EOF.
+                                let written = reader_writer.send_ordered(payload).is_ok();
+                                sent.store(written, Ordering::Release);
+                                written
+                            } else {
+                                reader_writer.enqueue_bounded(payload)
+                            };
                             // The FIFO writer must queue registration acknowledgement
                             // before any caller can queue a diagnostic pull.
-                            if reader_writer.enqueue_bounded(payload)
+                            if answered
                                 && reader_allow_diagnostic_registration.load(Ordering::SeqCst)
                                 && method == "client/registerCapability"
                             {
@@ -1732,6 +1751,7 @@ impl LspClient {
             watched_epoch: 0,
             child_pid,
             writer,
+            biome_startup_registration_sent,
             pending,
             reopen_barriers,
             last_used_at: Instant::now(),
@@ -3262,11 +3282,31 @@ impl LspClient {
         stop_tracked_child(&self.child_registry, &self.child_process, &mut self.child);
     }
 
+    pub(super) fn wait_for_biome_startup_registration(&self, timeout: Duration) -> bool {
+        let Some(sent) = &self.biome_startup_registration_sent else {
+            return false;
+        };
+        let deadline = Instant::now() + timeout;
+        while !sent.load(Ordering::Acquire) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
+        true
+    }
+
     fn disconnect_proxy(&mut self) -> Result<(), LspError> {
         if self.state == ServerState::Exited {
             return Ok(());
         }
         let was_ready = self.state == ServerState::Ready;
+        if was_ready {
+            // If Biome is still waiting for a startup reply when the socket
+            // closes, its connection handler may never drop the session.
+            self.wait_for_biome_startup_registration(BIOME_STARTUP_DRAIN_GRACE);
+        }
         // Biome forwards stdin EOF to its daemon socket. The stdout reader
         // holds a writer clone until EOF itself, so dropping the client alone
         // cannot send stdin EOF while the daemon still holds stdout open.
