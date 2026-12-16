@@ -1,5 +1,30 @@
 use super::*;
 
+/// Classify a failure before a server process starts. A missing executable,
+/// unsafe cache path or denied permission won't change on a retry; other I/O
+/// errors may not recur.
+pub(super) fn process_start_durability(error: &LspError) -> FailureDurability {
+    match error {
+        LspError::Io(io)
+            if io.get_ref().is_some_and(|cause| {
+                cause.is::<crate::lsp::client::RustAnalyzerCapacityExhausted>()
+            }) =>
+        {
+            FailureDurability::Capacity
+        }
+        LspError::NotFound(_) | LspError::ServerNotReady(_) => FailureDurability::Permanent,
+        LspError::Io(io)
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            FailureDurability::Permanent
+        }
+        _ => FailureDurability::Transient,
+    }
+}
+
 pub(super) fn log_spawn_failure(
     def: &ServerDef,
     key: &ServerKey,

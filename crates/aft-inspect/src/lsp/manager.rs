@@ -6367,7 +6367,7 @@ impl LspManager {
         }
         let mut initialization_options =
             initialization_options_for_spawn(def, source_file, root, config)?;
-        super::sourcekit::track_computed_scratch(
+        let sourcekit_scratch = super::sourcekit::track_computed_scratch(
             def,
             root,
             config,
@@ -6478,6 +6478,7 @@ impl LspManager {
             args: def.spawn_args_for_binary(&binary),
             select_sourcekit_toolchain: !has_binary_override
                 && super::sourcekit::uses_apple_launcher(def, config, &binary),
+            sourcekit_scratch,
             binary,
             env,
             event_tx: self.event_tx.clone(),
@@ -7253,6 +7254,7 @@ struct PreparedSpawn {
     root: PathBuf,
     binary: PathBuf,
     select_sourcekit_toolchain: bool,
+    sourcekit_scratch: Option<super::sourcekit::ScratchPath>,
     args: Vec<String>,
     env: HashMap<String, String>,
     event_tx: EventIngress,
@@ -7384,9 +7386,18 @@ impl PreparedSpawn {
                 .map(Some),
             (false, _) => Ok(None),
         };
-        if self.select_sourcekit_toolchain {
-            super::sourcekit::select_toolchain(&self.root, &mut self.binary, &mut self.env);
-        }
+        super::sourcekit::prepare_toolchain_for_spawn(
+            &self.root,
+            &mut self.binary,
+            &mut self.env,
+            self.select_sourcekit_toolchain,
+            self.sourcekit_scratch.as_ref(),
+            &mut self.initialization_options,
+        )
+        .map_err(|error| SpawnFailure::NotStarted {
+            error,
+            exit_log_line: String::new(),
+        })?;
         let mut client = match permit.and_then(|permit| {
             LspClient::spawn_with_worker_permit(
                 self.kind.clone(),
@@ -8659,33 +8670,8 @@ fn prepare_failure(error: LspError) -> StartFailure {
     StartFailure { error, durability }
 }
 
-/// Classify a failure to start the server process itself. A binary that is
-/// missing or that the system refuses to execute stays that way; any other
-/// I/O error may not recur.
-fn process_start_durability(error: &LspError) -> FailureDurability {
-    match error {
-        LspError::Io(io)
-            if io.get_ref().is_some_and(|cause| {
-                cause.is::<super::client::RustAnalyzerCapacityExhausted>()
-            }) =>
-        {
-            FailureDurability::Capacity
-        }
-        LspError::NotFound(_) => FailureDurability::Permanent,
-        LspError::Io(io)
-            if matches!(
-                io.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-            ) =>
-        {
-            FailureDurability::Permanent
-        }
-        _ => FailureDurability::Transient,
-    }
-}
-
 mod spawn_failure;
-use spawn_failure::{log_spawn_failure, typescript_sdk_error};
+use spawn_failure::{log_spawn_failure, process_start_durability, typescript_sdk_error};
 
 /// Classify a server that died or failed during or after `initialize` from
 /// its failure text and stderr. Only configuration errors AFT recognises are
