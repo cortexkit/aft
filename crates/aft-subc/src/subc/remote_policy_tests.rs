@@ -33,9 +33,7 @@ fn confined_catalog_offers_only_root_readers() {
         .collect();
     assert_eq!(
         names,
-        ["read", "grep", "glob", "aft_outline"]
-            .into_iter()
-            .collect()
+        ["read", "grep", "glob", "outline"].into_iter().collect()
     );
 }
 

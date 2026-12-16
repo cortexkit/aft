@@ -98,9 +98,9 @@ mod sink_tests {
 pub const CODE_SEARCH: &str = "aft.bash.code_search";
 pub(crate) const PREFER_TOOL: &str = "aft.bash.prefer_tool";
 
-const SEARCH_REDIRECT: &str = "Use the `aft_search` tool instead (it auto-routes concepts, identifiers, regex, and literals).";
+const PLUGIN_SEARCH_REDIRECT: &str = "Use the `aft_search` tool instead (it auto-routes concepts, identifiers, regex, and literals).";
 const GREP_REDIRECT: &str = "Use the `grep` tool instead (indexed and ranked).";
-const WORKER_SEARCH_REDIRECT: &str =
+const CATALOG_SEARCH_REDIRECT: &str =
     "Use the `search` tool instead (it auto-routes concepts, identifiers, regex, and literals).";
 
 #[doc(hidden)]
@@ -115,14 +115,14 @@ fn shell_slot() -> Slot {
 }
 
 #[doc(hidden)]
-pub fn bash_templates(worker: bool) -> Vec<Template> {
+pub fn bash_templates() -> Vec<Template> {
     vec![
         Template::new(
             CODE_SEARCH,
             "DO NOT search code by running grep/rg in {shell} — it is unindexed, unranked, and serial. {redirect}",
             BTreeMap::from([
                 ("shell".into(), shell_slot()),
-                ("redirect".into(), enumeration(&[if worker { WORKER_SEARCH_REDIRECT } else { SEARCH_REDIRECT }, GREP_REDIRECT])),
+                ("redirect".into(), enumeration(&[CATALOG_SEARCH_REDIRECT, GREP_REDIRECT])),
             ]),
         ),
         Template::new(
@@ -139,8 +139,8 @@ pub fn bash_templates(worker: bool) -> Vec<Template> {
 #[doc(hidden)]
 pub fn code_search_slots(search_tool: Option<&str>, shell: &str) -> Value {
     json!({"shell": shell, "redirect": match search_tool {
-        Some("search") => WORKER_SEARCH_REDIRECT,
-        Some(_) => SEARCH_REDIRECT,
+        Some("search") => CATALOG_SEARCH_REDIRECT,
+        Some(_) => PLUGIN_SEARCH_REDIRECT,
         None => GREP_REDIRECT,
     }})
 }

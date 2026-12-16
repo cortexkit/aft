@@ -2183,11 +2183,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
 /// capability refusals run first and never need a database lookup.
 ///
 /// A call cannot escape a saved worker fence by claiming another preset or by
-/// sending a tool that was absent from its catalog. A confined catalog offers
-/// outline under the public name `aft_outline` (see
-/// `tool_provider::render_catalog`), so a confined call by that name is
-/// renamed to the internal `outline` command here; call-mode admission, the
-/// manifest check and dispatch only know `outline`. `confinement` is the saved
+/// sending a tool that was absent from its catalog. A confined call using
+/// `aft_outline` from an older catalog is still accepted as `outline`, the
+/// name used for call-mode admission and dispatch. `confinement` is the saved
 /// policy read off the frame loop for this call, if memory could not answer
 /// (see `DecodedFrame::confinement`).
 pub(super) fn admit_confined_call_name(
