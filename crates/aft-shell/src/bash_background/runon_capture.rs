@@ -29,10 +29,11 @@ pub(super) fn render_warning(
     // outcome, including expired history, does not prove that it never ran.
     let never_ran = remote.pre_start_refusal.is_some()
         || match &remote.terminal {
-            Some(record) => {
-                record.ran == Some(Ran::None)
-                    || matches!(exec_remote::grade(record), Verdict::RunLocally { .. })
-            }
+            Some(record) => match exec_remote::grade(record) {
+                Verdict::RunLocally { .. } => true,
+                Verdict::Cancelled => record.ran == Some(Ran::None),
+                _ => false,
+            },
             None => {
                 metadata.status == BgTaskStatus::Failed
                     && remote.explicit_runon
