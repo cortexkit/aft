@@ -144,7 +144,8 @@ jobs:
           run_id = os.environ["GITHUB_RUN_ID"]
           attempt = os.environ["GITHUB_RUN_ATTEMPT"]
           build_names = {
-              "Build JS packages", "Build macOS ARM64", "Build macOS x64",
+              "Build JS packages",
+              "Build macOS / Build macOS ARM64", "Build macOS / Build macOS x64",
               "Build Linux ARM64", "Build Linux x64",
               "Build Windows ARM64", "Build Windows x64",
           }
@@ -191,8 +192,7 @@ jobs:
     needs:
       - gate
       - build-js-packages
-      - build-darwin-arm64
-      - build-darwin-x64
+      - build-macos
       - build-linux-arm64
       - build-linux-x64
       - build-win32-arm64
@@ -223,98 +223,20 @@ jobs:
   # Budgets below use recent release durations on the current runner types,
   # rather than the slower macOS GitHub-hosted runners used for v0.62.0.
   # ---------------------------------------------------------------------------
-  build-darwin-arm64:
-    name: Build macOS ARM64
+  # The runner group allows the reusable release workflow at main, so tag
+  # releases can reach the Mac mini without allowlisting release.yml per tag.
+  # A public repo's reusable workflow can be called from elsewhere; its job
+  # guards reject forks and PR events before any Mac mini runner is assigned.
+  build-macos:
+    name: Build macOS
     needs: mac-mini-window
     if: needs.mac-mini-window.outputs.allowed == 'true'
-    # The macOS release jobs run on CortexKit's own Mac mini (Apple M6, 12
-    # cores, 16 GB, one job at a time, checkouts kept warm between jobs).
-    # GitHub's free 7 GB runner swaps on the shipped-profile library compile,
-    # which peaks near 12 GB, and needed close to its 360-minute maximum. The
-    # rented Mac used before downloads GitHub artifacts and caches at about
-    # 80 KB/s, too slow for these jobs. The Mac mini has no Rust or Bun on its
-    # PATH, so every job installs its toolchains.
-    runs-on: [self-hosted, mac-mini]
-    # Allow 50 minutes for the fleet VM scheduler to grant exclusive use.
-    timeout-minutes: 200
-    outputs:
-      rust_version: ${{ steps.bundle.outputs.rust_version }}
-      hold_granted: ${{ steps.hold.outputs.granted }}
+    uses: cortexkit/aft/.github/workflows/_release-macos.yml@refs/heads/main
+    # Called jobs can reduce, but not elevate, the permissions granted here.
     permissions:
-      contents: read
+      contents: write
+      id-token: write
       actions: read
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
-    steps:
-      - uses: actions/checkout@v5
-        id: checkout
-
-      - uses: ./.github/actions/native-ci-state
-        id: python-preflight
-        with:
-          phase: python
-
-      - name: Acquire MOTOR macOS hold
-        id: hold
-        uses: ./.github/actions/macos-hold
-        with:
-          phase: acquire
-          release-window: "true"
-
-      # The job timeout includes the drain wait. Cap the work separately so an
-      # early grant cannot leave the build running past its renewed lease.
-      - name: Build and package macOS ARM64
-        id: bundle
-        if: steps.hold.outputs.granted == 'true'
-        uses: ./.github/actions/release-darwin-arm64
-        timeout-minutes: 150
-
-      - name: Release MOTOR macOS hold
-        if: always() && steps.python-preflight.outcome == 'success'
-        uses: ./.github/actions/macos-hold
-        with:
-          phase: release
-
-  build-darwin-x64:
-    name: Build macOS x64
-    needs: mac-mini-window
-    if: needs.mac-mini-window.outputs.allowed == 'true'
-    # Same runner and limit as the ARM64 build; see the note there.
-    runs-on: [self-hosted, mac-mini]
-    # Allow 50 minutes for the fleet VM scheduler to grant exclusive use.
-    timeout-minutes: 200
-    outputs:
-      hold_granted: ${{ steps.hold.outputs.granted }}
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
-    steps:
-      - uses: actions/checkout@v5
-        id: checkout
-
-      - uses: ./.github/actions/native-ci-state
-        id: python-preflight
-        with:
-          phase: python
-
-      - name: Acquire MOTOR macOS hold
-        id: hold
-        uses: ./.github/actions/macos-hold
-        with:
-          phase: acquire
-          release-window: "true"
-
-      - name: Build and package macOS x64
-        if: steps.hold.outputs.granted == 'true'
-        uses: ./.github/actions/release-darwin-x64
-        timeout-minutes: 150
-
-      - name: Release MOTOR macOS hold
-        if: always() && steps.python-preflight.outcome == 'success'
-        uses: ./.github/actions/macos-hold
-        with:
-          phase: release
 
   build-linux-arm64:
     name: Build Linux ARM64
@@ -758,8 +680,8 @@ jobs:
   # only on success. Publication consumes these tested bundles, not build output.
   e2e-darwin-arm64:
     name: Shipped E2E (macOS ARM64)
-    needs: build-darwin-arm64
-    if: needs.build-darwin-arm64.outputs.hold_granted == 'true'
+    needs: build-macos
+    if: needs.build-macos.outputs.darwin_arm64_hold_granted == 'true'
     # Stays on GitHub's runner: the rented Mac downloads the 135 MB tested
     # bundle at about 160 KB/s (14 minutes), while the suite itself takes a
     # few minutes here.
@@ -770,7 +692,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: ${{ needs.build-darwin-arm64.outputs.rust_version }}
+          toolchain: ${{ needs.build-macos.outputs.rust_version }}
       - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
@@ -1009,8 +931,8 @@ jobs:
     name: Rehearse crates.io and npm packaging
     if: >-
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
-      needs.build-darwin-arm64.outputs.hold_granted == 'true' &&
-      needs.build-darwin-x64.outputs.hold_granted == 'true'
+      needs.build-macos.outputs.darwin_arm64_hold_granted == 'true' &&
+      needs.build-macos.outputs.darwin_x64_hold_granted == 'true'
     runs-on: ubuntu-latest
     # No rehearsal timing yet: v0.63.4 Linux builds peaked at 27.2 min and
     # v0.62.0 npm took 5.8. Allow over twice their sum for package verification.
@@ -1020,8 +942,7 @@ jobs:
       actions: read
     needs:
       - build-js-packages
-      - build-darwin-arm64
-      - build-darwin-x64
+      - build-macos
       - build-linux-arm64
       - build-linux-x64
       - build-win32-arm64
@@ -1188,8 +1109,7 @@ jobs:
     needs:
       - gate
       - build-js-packages
-      - build-darwin-arm64
-      - build-darwin-x64
+      - build-macos
       - build-linux-arm64
       - build-linux-x64
       - build-win32-arm64
@@ -1414,8 +1334,7 @@ jobs:
     needs:
       - gate
       - build-js-packages
-      - build-darwin-arm64
-      - build-darwin-x64
+      - build-macos
       - build-linux-arm64
       - build-linux-x64
       - build-win32-arm64
