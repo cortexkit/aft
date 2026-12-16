@@ -70,9 +70,23 @@ fn sandbox_escape_saves_and_uses_programs_with_enforced_managed_shims() {
         let _reader = gate.start_for_test();
         gate.drain_for_test();
         enable_shim(&ctx, &base);
-        let req = worker_request("seq 2", jailed);
+        let mut req = worker_request("seq 2", jailed);
+        req.session_id = Some(if jailed { "shim-worker" } else { "shim-head" }.into());
         with_backend(Some(ENFORCED), jailed, || {
             let id = card(&launch(&req, &ctx));
+            let session = crate::bash_background::persistence::session_tasks_dir(
+                &crate::bash_background::task_storage_dir(&ctx),
+                req.session(),
+            );
+            // The card holds its image unlaunched; a completed command's
+            // image may already have been reclaimed by the watchdog.
+            assert!(fs::read_dir(session).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .join("io/startup-image/shims/gh")
+                    .is_file()
+            }));
             let offer = sandbox_escape::make_program_offer(&ctx, &id)
                 .expect("shim PATH should not suppress the save offer");
             let programs = offer
@@ -88,15 +102,6 @@ fn sandbox_escape_saves_and_uses_programs_with_enforced_managed_shims() {
             grant_paths(&ctx, &project, &programs);
             let response = launch(&req, &ctx);
             assert_header(&output(&ctx, &req, &response));
-            let task = response.data["task_id"].as_str().unwrap();
-            let session = crate::bash_background::persistence::session_tasks_dir(
-                &crate::bash_background::task_storage_dir(&ctx),
-                req.session(),
-            );
-            assert!(session
-                .join(task)
-                .join("io/startup-image/shims/gh")
-                .is_file());
         });
     }
 }
