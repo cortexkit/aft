@@ -225,13 +225,17 @@ jobs:
   # ---------------------------------------------------------------------------
   # The runner group allows the reusable release workflow at main, so tag
   # releases can reach the Mac mini without allowlisting release.yml per tag.
+  # GitHub matches the group's allowlist entry
+  # (`.../_release-macos.yml@refs/heads/main`) against the called workflow's
+  # ref, but `uses:` itself takes the plain branch name; a fully qualified
+  # `refs/heads/main` here fails to resolve.
   # A public repo's reusable workflow can be called from elsewhere; its job
   # guards reject forks and PR events before any Mac mini runner is assigned.
   build-macos:
     name: Build macOS
     needs: mac-mini-window
     if: needs.mac-mini-window.outputs.allowed == 'true'
-    uses: cortexkit/aft/.github/workflows/_release-macos.yml@refs/heads/main
+    uses: cortexkit/aft/.github/workflows/_release-macos.yml@main
     # Called jobs can reduce, but not elevate, the permissions granted here.
     permissions:
       contents: write

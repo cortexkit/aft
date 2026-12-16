@@ -384,7 +384,7 @@ class ReleaseMacMiniWindowTests(unittest.TestCase):
         call = self.jobs["build-macos"]
         self.assertEqual(call["needs"], "mac-mini-window")
         self.assertEqual(call["if"], "needs.mac-mini-window.outputs.allowed == 'true'")
-        self.assertEqual(call["uses"], "cortexkit/aft/.github/workflows/_release-macos.yml@refs/heads/main")
+        self.assertEqual(call["uses"], "cortexkit/aft/.github/workflows/_release-macos.yml@main")
         self.assertNotIn("secrets", call)
 
     def test_all_reusable_jobs_reject_other_repositories_and_non_release_events(self) -> None:
