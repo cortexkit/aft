@@ -1,6 +1,7 @@
 //! Wire reply for a shell that is still running after its held call ends.
 
 use super::*;
+use crate::bash_background::registry::BashDrainReplyState;
 
 /// A tool-provider call ends successfully when AFT takes over delivery of
 /// the running command's completion. Bridge clients still read `detached`.
@@ -11,11 +12,12 @@ pub(super) fn build_drain_detach_reply(
     corr: u64,
 ) -> Result<WriterFrame, SubcError> {
     let mut reply = if identity.role == tool_provider::RouteRole::ToolProviderV1 {
-        let text = detached_call_message(target);
+        let cached = target.reply_cache.snapshot();
+        let text = detached_call_message(target, &cached);
         let result = ToolCallResult {
             response: Response::success(
                 &target.request_id,
-                json!({"task_id": target.task_id, "status": "running", "output": text}),
+                json!({"task_id": target.task_id, "status": "running", "output": text, "mode": cached.mode}),
             ),
             text,
         };
@@ -49,9 +51,11 @@ pub(super) fn build_detached_frame(
         epoch,
         corr,
         serde_json::to_vec(
-            &ErrorBody::new("detached", detached_call_message(target)).with_detail(
-                json!({"task_id": target.task_id, "late_results": target.late_results}),
-            ),
+            &ErrorBody::new(
+                "detached",
+                detached_call_message(target, &target.reply_cache.snapshot()),
+            )
+            .with_detail(json!({"task_id": target.task_id, "late_results": target.late_results})),
         )
         .map_err(SubcError::Json)?,
     )
@@ -60,8 +64,7 @@ pub(super) fn build_detached_frame(
 
 /// The text of a restart handoff, formatted only from values the task
 /// published with its metadata: the module loop must not read task state.
-fn detached_call_message(target: &drain::BashDetachTarget) -> String {
-    let cached = target.reply_cache.snapshot();
+fn detached_call_message(target: &drain::BashDetachTarget, cached: &BashDrainReplyState) -> String {
     format!(
         "{}{}",
         format_detached_call_message(
