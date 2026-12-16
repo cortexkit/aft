@@ -25,7 +25,13 @@ pub(crate) use launch_names::launch_locale_is_safe;
 pub use launch_names::{bash_launch_environment_names, bash_launch_locale_is_safe};
 
 #[cfg(unix)]
+mod host_path;
+#[cfg(unix)]
 pub(crate) mod worker_shell;
+#[cfg(unix)]
+pub use host_path::HostPathEntries;
+#[cfg(unix)]
+pub(crate) use host_path::ManagedPathEntry;
 
 pub const GIT_HOOKS_DIR_NAME: &str = "git-hooks";
 const ALFONSO_TEST_THREADS_FILE: &str = "alfonso-test-threads";

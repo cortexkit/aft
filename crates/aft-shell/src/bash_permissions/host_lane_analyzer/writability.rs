@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use aft_base::pinned_executable::{initialized_pin_directories, TASK_IMAGE_DIR};
 
 use super::{authority, Analysis, NotProvable, ProgramRefusal, ProjectInputs};
+use crate::agent_child_env::ManagedPathEntry;
 use crate::bash_background::BashShell;
 use crate::sandbox_spawn::host_lane_bounds::{self, WriteBounds};
 
@@ -28,8 +29,19 @@ pub fn analyze_for_project(
     let legacy_shims = project
         .storage_root
         .join(aft_base::gh_shim_paths::SHIMS_DIR_NAME);
+    let storage = project.storage_root;
+    let managed = project.managed_path;
     let policy = host_lane_bounds::derive(project)
-        .and_then(ProgramPolicy::new)
+        .and_then(|bounds| {
+            let managed = match managed {
+                Some((entries, task_io, _)) if bounds.managed_paths_protected => {
+                    entries.retained(storage, task_io, environment)?
+                }
+                Some(_) => return Err(io::Error::other("managed PATH writes are not confined")),
+                None => Vec::new(),
+            };
+            ProgramPolicy::new(bounds, managed)
+        })
         .and_then(|mut policy| {
             // Standalone hosts can install their managed shim without an
             // initialized startup pin; that layout is also one-shot only.
@@ -60,15 +72,17 @@ struct ProgramPolicy {
     write: PathSet,
     pin: PathSet,
     task: PathSet,
+    managed: Vec<ManagedPathEntry>,
 }
 
 impl ProgramPolicy {
-    fn new(bounds: WriteBounds) -> io::Result<Self> {
+    fn new(bounds: WriteBounds, managed: Vec<ManagedPathEntry>) -> io::Result<Self> {
         let mut policy = Self {
             broad: bounds.broad,
             write: PathSet::default(),
             pin: PathSet::default(),
             task: PathSet::default(),
+            managed,
         };
         for path in bounds.trees {
             policy.write.insert(&path, true)?;
@@ -76,11 +90,29 @@ impl ProgramPolicy {
         for path in bounds.files {
             policy.write.insert(&path, false)?;
         }
+        // A managed entry is not an excuse to ignore an independent grant.
+        // Check before adding the coarse bounds for ordinary task artifacts.
+        for entry in &policy.managed {
+            for path in std::iter::once(&entry.path).chain(entry.launcher.iter()) {
+                let resolved = path.canonicalize()?;
+                if policy.write.covers(path, &path.symlink_metadata()?)?
+                    || policy
+                        .write
+                        .covers(&resolved, &resolved.symlink_metadata()?)?
+                    || policy.write.names_below(path)
+                {
+                    return Err(io::Error::other(
+                        "managed PATH overlaps an agent write grant",
+                    ));
+                }
+            }
+        }
         for pin in initialized_pin_directories() {
             policy.pin.insert(pin, true)?;
         }
         for root in bounds.task_roots {
             policy.task.insert(&root, true)?;
+            policy.write.insert(&root, true)?;
         }
         Ok(policy)
     }
@@ -123,13 +155,25 @@ impl ProgramPolicy {
             if !entry.is_absolute() {
                 return Err(NotProvable::RelativePathEntry);
             }
+            if let Some(managed) = self
+                .managed
+                .iter()
+                .find(|managed| managed.path.as_os_str() == entry.as_os_str())
+            {
+                if !managed.same_directory() {
+                    return Err(NotProvable::ProgramPolicy(ProgramRefusal::AgentWritable));
+                }
+                self.check_folder_links(&entry, managed.launcher.as_deref())
+                    .map_err(NotProvable::ProgramPolicy)?;
+                continue;
+            }
             let mut chain = Chain::new(self, Walk::Folder);
             let mut folder = PathBuf::new();
             chain
                 .walk(&entry, &mut folder)
                 .map_err(NotProvable::ProgramPolicy)?;
             if !chain.missing {
-                self.check_folder_links(&folder)
+                self.check_folder_links(&folder, None)
                     .map_err(NotProvable::ProgramPolicy)?;
             }
         }
@@ -141,7 +185,11 @@ impl ProgramPolicy {
     /// a global bin folder that points into a project). Only symlinks are
     /// followed, each target walked like a PATH folder. A folder with more
     /// entries than the scan allows is refused rather than partly checked.
-    fn check_folder_links(&self, folder: &Path) -> Result<(), ProgramRefusal> {
+    fn check_folder_links(
+        &self,
+        folder: &Path,
+        task_launcher: Option<&Path>,
+    ) -> Result<(), ProgramRefusal> {
         const ENTRY_LIMIT: usize = 10_000;
         let refused = |_| ProgramRefusal::AgentWritable;
         // Bash skips a PATH entry that is not a folder.
@@ -157,6 +205,11 @@ impl ProgramPolicy {
                 continue;
             }
             let target = fs::read_link(entry.path()).map_err(refused)?;
+            // This one link was installed and checked while retaining the task
+            // image. Other links still go through the ordinary write bounds.
+            if entry.file_name() == "gh" && task_launcher == Some(target.as_path()) {
+                continue;
+            }
             Chain::new(self, Walk::Folder).walk(&target, &mut folder.to_path_buf())?;
         }
         Ok(())

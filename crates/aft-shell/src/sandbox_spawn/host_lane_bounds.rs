@@ -10,7 +10,7 @@ use aft_base::config_resolve::resolve_sandbox_for_all_harnesses;
 use aft_db::access_policy::{expand_home, GrantKind};
 use aft_db::db::{access_grant_rows, program_grants, remote_grant_rows};
 
-use crate::bash_permissions::host_lane_analyzer::ProjectInputs;
+use crate::bash_permissions::host_lane_analyzer::{ManagedPathBackend, ProjectInputs};
 
 mod worktrees;
 pub(crate) use worktrees::registered_worktrees;
@@ -18,6 +18,7 @@ pub(crate) use worktrees::registered_worktrees;
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct WriteBounds {
     pub broad: bool,
+    pub managed_paths_protected: bool,
     pub trees: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
     pub task_roots: Vec<PathBuf>,
@@ -52,6 +53,17 @@ fn derive_with_home(
             .into_iter()
             .any(|mode| matches!(mode, SandboxMode::Standard | SandboxMode::Credentials))
     });
+    let managed_paths_protected = project.managed_path.is_some_and(|(_, _, backend)| {
+        user_resolutions.iter().all(|(_, sandbox)| {
+            [sandbox.profile.head, sandbox.profile.worker]
+                .into_iter()
+                .all(|mode| match mode {
+                    SandboxMode::Off | SandboxMode::Strict => true,
+                    SandboxMode::Standard => matches!(backend, ManagedPathBackend::Seatbelt),
+                    SandboxMode::Credentials => false,
+                })
+        })
+    });
     // Still validate the full configuration and account for project harnesses.
     let resolutions = if user_tiers.len() == project.tiers.len() {
         user_resolutions
@@ -61,6 +73,7 @@ fn derive_with_home(
     };
     let mut bounds = WriteBounds {
         broad,
+        managed_paths_protected,
         task_roots: task_artifact_candidates(project.storage_root)?,
         ..WriteBounds::default()
     };
@@ -86,7 +99,6 @@ fn derive_with_home(
                 .map(|path| expand_home(path, &home)),
         );
     }
-    bounds.trees.extend(bounds.task_roots.iter().cloned());
     bounds
         .trees
         .extend(super::worker_reads::default_cache_roots(&home));

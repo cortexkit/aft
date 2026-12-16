@@ -54,6 +54,7 @@ impl Fixture {
             task_roots: &[],
             known_roots: &self.known_roots,
             db: &self.db,
+            managed_path: None,
         }
     }
 
@@ -298,7 +299,7 @@ fn bounds_include_task_artifacts_and_linux_settings_without_a_backend_probe() {
     };
     let bounds = derive("/usr/bin");
     assert_eq!(bounds, derive("/no-bwrap"));
-    assert!(bounds.trees.contains(&artifact));
+    assert!(bounds.task_roots.contains(&artifact));
     assert!(bounds.trees.contains(&xdg.join("cortexkit")));
     assert!(!xdg.exists());
 }

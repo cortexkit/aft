@@ -22,6 +22,12 @@ mod writability;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use writability::analyze_for_project;
 
+#[derive(Clone, Copy)]
+pub enum ManagedPathBackend {
+    Seatbelt,
+    Bubblewrap,
+}
+
 /// A fresh project's complete input set, not just the active harness's
 /// effective configuration. The caller must supply the live owning connection
 /// and all task artifact roots (including layouts outside the storage root).
@@ -35,6 +41,12 @@ pub struct ProjectInputs<'a> {
     /// their own roots and worktrees, so those count as write bounds here too.
     pub known_roots: &'a [PathBuf],
     pub db: &'a rusqlite::Connection,
+    #[cfg(unix)]
+    pub managed_path: Option<(
+        &'a crate::agent_child_env::HostPathEntries,
+        &'a Path,
+        ManagedPathBackend,
+    )>,
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

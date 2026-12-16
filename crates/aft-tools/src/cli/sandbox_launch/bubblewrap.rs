@@ -75,6 +75,10 @@ fn probe() -> Result<Option<Fallback>, String> {
     probe_at(Path::new(BWRAP))
 }
 
+pub(super) fn available() -> bool {
+    matches!(probe(), Ok(None))
+}
+
 fn probe_at(path: &Path) -> Result<Option<Fallback>, String> {
     match std::fs::metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

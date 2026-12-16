@@ -31,6 +31,11 @@ pub(crate) fn install(storage_root: &Path) -> Result<Shims, String> {
 }
 
 impl Shims {
+    #[cfg(unix)]
+    pub(super) fn path(&self) -> &Path {
+        &self.0
+    }
+
     pub(crate) fn prepend_path(
         &self,
         environment: &mut HashMap<String, String>,
@@ -73,6 +78,19 @@ impl Shims {
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+pub(super) fn is_refusal_shim(name: &str, path: &Path) -> bool {
+    PROGRAMS.contains(&name)
+        && std::fs::metadata(path).is_ok_and(|meta| name_matches_regular(&meta))
+        && std::fs::read(path).is_ok_and(|bytes| bytes == script(name).as_bytes())
+}
+
+#[cfg(unix)]
+fn name_matches_regular(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_file() && meta.nlink() == 1 && meta.len() < 1024 && meta.mode() & 0o777 == 0o700
 }
 
 fn without_shim_path(path: &OsStr, dir: &Path) -> Result<OsString, std::env::JoinPathsError> {

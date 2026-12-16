@@ -77,13 +77,8 @@ pub(in crate::sandbox_spawn) fn mint_host_escalation_grant_at(
 ) -> Result<String, String> {
     let payload = EscapePayload::prepare(storage_dir, session_id, environment)?;
     let analysis = analyze(payload.environment());
-    let mut approval = EscapeCardApproval::at_mint();
-    let pin_prefix = analysis.map_or_else(String::new, |analysis| {
-        approval.programs = Some(analysis.programs);
-        analysis.pin_prefix
-    });
-    payload.mint(
-        ctx, principal, command, root, cwd, shell_path, now, approval, pin_prefix,
+    payload.mint_card_at(
+        ctx, principal, command, root, cwd, shell_path, analysis, now,
     )
 }
 
@@ -103,14 +98,73 @@ impl EscapePayload {
         let task = persistence::allocate_task_layout(storage_dir, session_id)
             .map_err(|error| format!("failed to allocate escalation payload bundle: {error}"))?;
         let environment = task_payload_environment(&task, base);
-        Ok(Self {
+        let payload = Self {
             task: Some(task),
             environment,
-        })
+        };
+        // PATH analysis must see the actual retained shim. An absent shim
+        // could make it resolve a program that the task image later shadows.
+        crate::pinned_executable::with_task_image(payload.task_io(), || ())
+            .map_err(|error| format!("failed to retain task startup image: {error}"))?;
+        Ok(payload)
     }
 
     pub fn environment(&self) -> &ChildEnvironment {
         &self.environment
+    }
+
+    pub fn task_io(&self) -> &Path {
+        &self
+            .task
+            .as_ref()
+            .expect("an unbound escape owns its layout")
+            .paths
+            .io_dir
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mint_card(
+        self,
+        ctx: &dyn SandboxHost,
+        principal: &AuthenticatedPrincipal,
+        command: &[u8],
+        root: &Path,
+        cwd: &Path,
+        shell_path: &Path,
+        analysis: Option<Analysis>,
+    ) -> Result<String, String> {
+        self.mint_card_at(
+            ctx,
+            principal,
+            command,
+            root,
+            cwd,
+            shell_path,
+            analysis,
+            Instant::now(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mint_card_at(
+        self,
+        ctx: &dyn SandboxHost,
+        principal: &AuthenticatedPrincipal,
+        command: &[u8],
+        root: &Path,
+        cwd: &Path,
+        shell_path: &Path,
+        analysis: Option<Analysis>,
+        now: Instant,
+    ) -> Result<String, String> {
+        let mut approval = EscapeCardApproval::at_mint();
+        let pin_prefix = analysis.map_or_else(String::new, |analysis| {
+            approval.programs = Some(analysis.programs);
+            analysis.pin_prefix
+        });
+        self.mint(
+            ctx, principal, command, root, cwd, shell_path, now, approval, pin_prefix,
+        )
     }
 
     /// The caller must hold the owning database lock from coverage through this

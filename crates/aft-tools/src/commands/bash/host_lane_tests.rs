@@ -6,6 +6,9 @@ use std::{fs, sync::{Arc, Mutex}, time::Instant};
 mod arguments {
     include!("host_lane_tests/arguments.rs");
 }
+mod managed_path {
+    include!("host_lane_tests/managed_path.rs");
+}
 
 const HEADER: &str = "sandbox escape: ran outside the sandbox (programs allowed for this project)";
 

@@ -3,11 +3,12 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use aft_engine::bash_permissions::host_lane_analyzer::{
-    analyze_for_project, Analysis, ProjectInputs,
+    analyze_for_project, Analysis, ManagedPathBackend, ProjectInputs,
 };
 use aft_engine::config_live::TierSource;
 
 use super::{AppContext, BashParams, Response};
+use crate::agent_child_env::HostPathEntries;
 use crate::bash_background::BashShell;
 use crate::config_resolve::{ConfigMode, ConfigTier};
 use crate::sandbox_spawn::sandbox_escape::{self, EscapePayload};
@@ -24,7 +25,37 @@ pub(super) type ProviderPreflight = (
 /// list without a card.
 pub(super) struct Prepared {
     pub snapshot: ProviderApprovalSnapshot,
-    pub list_environment: bool,
+    list_environment: bool,
+    managed_path: HostPathEntries,
+    backend: Option<ManagedPathBackend>,
+}
+
+fn managed_path_backend() -> Option<ManagedPathBackend> {
+    #[cfg(test)]
+    if let Some(backend) = TEST_BACKEND.with(std::cell::Cell::get) {
+        return backend;
+    }
+    crate::cli::sandbox_launch::managed_path_backend()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BACKEND: std::cell::Cell<Option<Option<ManagedPathBackend>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_managed_path_backend<T>(
+    backend: Option<ManagedPathBackend>,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<Option<ManagedPathBackend>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_BACKEND.with(|current| current.set(self.0));
+        }
+    }
+    let _reset = Reset(TEST_BACKEND.with(|current| current.replace(Some(backend))));
+    run()
 }
 
 pub(super) fn prepare_environment(
@@ -38,10 +69,11 @@ pub(super) fn prepare_environment(
     let mut overrides = input.clone();
     let (failure, preflight_layout) = host_preflight(ctx, cwd, &mut overrides);
     let list_environment = agent_names_are_inert(input, &overrides);
-    if worker {
-        crate::agent_child_env::inject_worker_host_shims(storage, &mut overrides)?;
-    }
-    crate::agent_child_env::inject(ctx.config().as_ref(), storage, &mut overrides, None)?;
+    let managed_path =
+        HostPathEntries::inject(ctx.config().as_ref(), storage, worker, &mut overrides)?;
+    let backend = (!managed_path.is_empty())
+        .then(managed_path_backend)
+        .flatten();
     Ok(Prepared {
         snapshot: ProviderApprovalSnapshot {
             input: input.clone(),
@@ -53,6 +85,8 @@ pub(super) fn prepare_environment(
             preflight_layout,
         },
         list_environment,
+        managed_path,
+        backend,
     })
 }
 
@@ -99,8 +133,7 @@ pub(super) struct Escape<'a> {
 impl Escape<'_> {
     pub(super) fn mint_match(
         &self,
-        snapshot: &ProviderApprovalSnapshot,
-        list_environment: bool,
+        prepared: &Prepared,
         request_id: &str,
         params: &BashParams,
     ) -> Result<Option<String>, Response> {
@@ -108,7 +141,7 @@ impl Escape<'_> {
             |error| Response::error(request_id, "sandbox_escalation_denied", error);
         let gate = self.ctx.grant_revoke_gate();
         if !cfg!(any(target_os = "macos", target_os = "linux"))
-            || !list_environment
+            || !prepared.list_environment
             || !gate.running()
             || !self.can_analyze()
         {
@@ -117,9 +150,12 @@ impl Escape<'_> {
         let Some(db) = self.ctx.db() else {
             return Ok(None);
         };
-        let payload =
-            EscapePayload::prepare(self.task_storage, self.session, &snapshot.environment)
-                .map_err(escalation_error)?;
+        let payload = EscapePayload::prepare(
+            self.task_storage,
+            self.session,
+            &prepared.snapshot.environment,
+        )
+        .map_err(escalation_error)?;
         let Some(known_roots) = bound_roots(self.ctx) else {
             return Ok(None);
         };
@@ -132,7 +168,7 @@ impl Escape<'_> {
             if !program_grants::writable_store(&conn).unwrap_or(false) {
                 return Ok(None);
             }
-            let Some(analysis) = self.analyze(&conn, payload.environment(), &known_roots) else {
+            let Some(analysis) = self.analyze(&conn, &payload, prepared, &known_roots) else {
                 return Ok(None);
             };
             let programs = analysis.programs.iter().cloned().collect::<Vec<_>>();
@@ -249,9 +285,9 @@ impl Escape<'_> {
         &self,
         request_id: &str,
         params: &BashParams,
-        snapshot: ProviderApprovalSnapshot,
+        prepared: Prepared,
     ) -> Response {
-        let grant_id = match self.mint_card(&snapshot) {
+        let grant_id = match self.mint_card(&prepared) {
             Ok(id) => id,
             Err(error) => return Response::error(request_id, "sandbox_escalation_denied", error),
         };
@@ -262,7 +298,7 @@ impl Escape<'_> {
                 sandbox_escape::UNAVAILABLE,
             );
         }
-        sandbox_spawn::save_provider_approval(self.ctx, &grant_id, snapshot);
+        sandbox_spawn::save_provider_approval(self.ctx, &grant_id, prepared.snapshot);
         let plan = sandbox_escape::EscapePlan {
             grant_id,
             command: params.command.clone(),
@@ -283,23 +319,26 @@ impl Escape<'_> {
         )
     }
 
-    fn mint_card(&self, snapshot: &ProviderApprovalSnapshot) -> Result<String, String> {
-        sandbox_escape::mint_host_escape_card(
+    fn mint_card(&self, prepared: &Prepared) -> Result<String, String> {
+        let payload = EscapePayload::prepare(
+            self.task_storage,
+            self.session,
+            &prepared.snapshot.environment,
+        )?;
+        let analysis = (|| {
+            let known_roots = bound_roots(self.ctx)?;
+            let db = self.ctx.db()?;
+            let conn = db.lock().ok()?;
+            self.analyze(&conn, &payload, prepared, &known_roots)
+        })();
+        payload.mint_card(
             self.ctx,
             self.principal,
             self.command.as_bytes(),
             self.root,
             self.cwd,
             self.shell_path,
-            &snapshot.environment,
-            self.task_storage,
-            self.session,
-            |environment| {
-                let known_roots = bound_roots(self.ctx)?;
-                let db = self.ctx.db()?;
-                let conn = db.lock().ok()?;
-                self.analyze(&conn, environment, &known_roots)
-            },
+            analysis,
         )
     }
 
@@ -320,13 +359,19 @@ impl Escape<'_> {
     fn analyze(
         &self,
         conn: &rusqlite::Connection,
-        environment: &BTreeMap<OsString, OsString>,
+        payload: &EscapePayload,
+        prepared: &Prepared,
         known_roots: &[PathBuf],
     ) -> Option<Analysis> {
         if !self.can_analyze() {
             return None;
         }
-        analyze_project(self, conn, environment, known_roots)
+        let managed_path = if prepared.managed_path.is_empty() {
+            None
+        } else {
+            Some((&prepared.managed_path, payload.task_io(), prepared.backend?))
+        };
+        analyze_project(self, conn, payload.environment(), known_roots, managed_path)
     }
 }
 
@@ -350,6 +395,7 @@ fn analyze_project(
     conn: &rusqlite::Connection,
     env: &BTreeMap<OsString, OsString>,
     known_roots: &[PathBuf],
+    managed_path: Option<(&HostPathEntries, &Path, ManagedPathBackend)>,
 ) -> Option<Analysis> {
     let ctx = escape.ctx;
     let sources = ctx.config_live().sources()?;
@@ -394,6 +440,7 @@ fn analyze_project(
                 task_roots: &task_roots,
                 known_roots,
                 db: conn,
+                managed_path,
             },
         )
         .ok()

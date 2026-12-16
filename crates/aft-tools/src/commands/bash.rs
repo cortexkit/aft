@@ -669,10 +669,7 @@ fn handle_with_preflight(
             });
             spawn_workdir = cwd;
         } else {
-            let host_lane::Prepared {
-                snapshot,
-                list_environment,
-            } = match host_lane::prepare_environment(
+            let prepared = match host_lane::prepare_environment(
                 ctx,
                 &cwd,
                 &child_storage,
@@ -699,8 +696,9 @@ fn handle_with_preflight(
                 command: &execution_command,
                 session: req.session(),
             };
-            match escape.mint_match(&snapshot, list_environment, &req.id, &params) {
+            match escape.mint_match(&prepared, &req.id, &params) {
                 Ok(Some(grant_id)) => {
+                    let snapshot = prepared.snapshot;
                     host_provider_failure = snapshot.failure.clone();
                     host_escalation = Some(crate::sandbox_spawn::HostEscalationAttempt {
                         grant_id: grant_id.clone(),
@@ -715,7 +713,7 @@ fn handle_with_preflight(
                     list_scanner_checked = true;
                 }
                 Ok(None) => {
-                    return escape.file_card(&req.id, &params, snapshot);
+                    return escape.file_card(&req.id, &params, prepared);
                 }
                 Err(response) => return response,
             }

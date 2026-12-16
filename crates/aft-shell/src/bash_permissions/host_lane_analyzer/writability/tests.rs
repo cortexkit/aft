@@ -2,12 +2,15 @@ use super::*;
 use std::os::unix::fs::{symlink, PermissionsExt};
 
 fn policy(broad: bool, trees: Vec<PathBuf>, files: Vec<PathBuf>) -> ProgramPolicy {
-    ProgramPolicy::new(WriteBounds {
-        broad,
-        trees,
-        files,
-        task_roots: vec![],
-    })
+    ProgramPolicy::new(
+        WriteBounds {
+            broad,
+            trees,
+            files,
+            ..Default::default()
+        },
+        Vec::new(),
+    )
     .unwrap()
 }
 
