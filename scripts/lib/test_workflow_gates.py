@@ -3406,7 +3406,7 @@ while [[ "$1" != --output ]]; do shift; done
 
     def test_self_hosted_workflows_validate_system_python_instead_of_running_its_installer(self) -> None:
         suites = self.suites + [workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows" / name))
-                                for name in ("tests.yml", "release.yml")]
+                                for name in ("tests.yml", "release.yml", "_release-macos.yml")]
         checked = 0
         for suite in suites:
             for name, job in suite["jobs"].items():
