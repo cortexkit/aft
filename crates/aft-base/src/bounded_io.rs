@@ -168,6 +168,7 @@ pub struct Budget {
 #[derive(Default)]
 struct SkipCollector {
     files: std::collections::BTreeMap<PathBuf, std::collections::BTreeSet<String>>,
+    walk_permission_denials: HashMap<PathBuf, String>,
     scopes: usize,
 }
 impl Budget {
@@ -361,23 +362,61 @@ mod walk_permission_gap_tests {
             assert!(text.ends_with("shown 1 of 1 files"));
         });
     }
+
+    #[test]
+    fn macos_walk_permission_gap_does_not_repeat_generic_skip_rows() {
+        let root = Path::new("/walk");
+        let mut budget = Budget::after(IO_BUDGET);
+        budget.walk_root = Some(root.to_path_buf());
+        let error = io::Error::from_raw_os_error(1);
+        let reason = error.to_string();
+        with_budget(Some(budget), || {
+            let response = with_skip_disclosure(|| {
+                for index in 0..50 {
+                    let folder = root.join(format!("protected-{index:02}"));
+                    observe_permission(&folder, &Err(io::Error::from_raw_os_error(1)), true);
+                    note_skipped_file(&folder, &reason);
+                }
+                note_skipped_file(&root.join("protected-00"), "another cause");
+                note_skipped_file(&root.join("other.rs"), &reason);
+                finish_response(Response::success(
+                    "walk",
+                    serde_json::json!({"text":"readable.rs"}),
+                ))
+            });
+            let text = response.data["text"].as_str().unwrap();
+            assert!(
+                text.contains("macOS did not let AFT read 50 folders"),
+                "{text}"
+            );
+            assert!(!text.contains("shown 20 of"), "{text}");
+            assert_eq!(
+                response.data["skipped_files"],
+                serde_json::json!([
+                    {"file":root.join("other.rs"), "reason":reason},
+                    {"file":root.join("protected-00"), "reason":"another cause"},
+                ])
+            );
+        });
+    }
 }
 
 fn observe_permission(path: &Path, result: &io::Result<Access>, macos: bool) {
     if !macos {
         return;
     }
-    let readable = match result {
-        Ok(_) => true,
-        Err(error) if error.raw_os_error() == Some(1) => false,
+    let denied = match result {
+        Ok(_) => None,
+        Err(error) if error.raw_os_error() == Some(1) => Some(error),
         _ => return,
     };
     if let Some(budget) = current() {
         let folder = permission_folder(path);
-        if let Some(root) = budget
+        if let Some((root, error)) = budget
             .walk_root
             .as_ref()
-            .filter(|root| !readable && folder != **root && folder.starts_with(root))
+            .zip(denied)
+            .filter(|(root, _)| folder != **root && folder.starts_with(root))
         {
             budget
                 .walk_permissions
@@ -386,13 +425,24 @@ fn observe_permission(path: &Path, result: &io::Result<Access>, macos: bool) {
                 .entry(root.clone())
                 .or_default()
                 .insert(folder);
+            // The folder summary uses the protected folder, but the walker
+            // records the failed probe's path and error as a generic skip.
+            budget
+                .large_read_skips
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .walk_permission_denials
+                .insert(path.to_path_buf(), error.to_string());
             return;
         }
         budget
             .permissions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(PermissionObservation { folder, readable });
+            .push(PermissionObservation {
+                folder,
+                readable: denied.is_none(),
+            });
     }
 }
 
@@ -682,11 +732,20 @@ pub(crate) fn disclose_large_read_skips(response: &mut Response) {
             }
         }
     }
-    if skipped.files.is_empty() {
+    let SkipCollector { files, walk_permission_denials, .. } = &mut *skipped;
+    for (path, reason) in walk_permission_denials {
+        if let Some(reasons) = files.get_mut(path) {
+            reasons.remove(reason.as_str());
+            if reasons.is_empty() {
+                files.remove(path);
+            }
+        }
+    }
+    if files.is_empty() {
         return;
     }
-    let total = skipped.files.len();
-    let names = skipped.files.iter().take(20).map(|(path, reasons)| {
+    let total = files.len();
+    let names = files.iter().take(20).map(|(path, reasons)| {
         let mut entry = serde_json::json!({"file":path,"reason":reasons.iter().cloned().collect::<Vec<_>>().join("; ")});
         if reasons.len() > 1 { entry["reasons"] = serde_json::json!(reasons); }
         entry

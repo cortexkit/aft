@@ -1546,6 +1546,20 @@ mod tests {
     }
 
     #[test]
+    fn glob_renders_enveloped_skipped_files_once() {
+        let response = crate::bounded_io::with_skip_disclosure(|| {
+            crate::bounded_io::note_skipped_file(Path::new("large.rs"), "read limit exceeded");
+            Response::success(
+                "glob",
+                serde_json::json!({"text":"1 file matching *.rs\n\nsmall.rs"}),
+            )
+        });
+        let rendered = crate::subc_format::format_response("glob", &response, false);
+        assert_eq!(rendered.matches("large.rs").count(), 1, "{rendered}");
+        assert!(rendered.contains("read limit exceeded"), "{rendered}");
+    }
+
+    #[test]
     fn glob_groups_directories_without_omitting_names() {
         let text = format_glob_text(
             &files(&[
