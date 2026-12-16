@@ -2410,48 +2410,90 @@ async fn consent_head_revocation_during_resolution_is_judged_by_the_new_policy()
     assert!(f.asks().is_empty(), "the declined ask is discarded");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+const CONSENT_ROUTE_TEST_TIMEOUT: Duration = Duration::from_millis(100);
+
+#[tokio::test]
 async fn consent_completed_and_failed_calls_close_scoped_routes() {
     let daemon =
         aft_engine::test_bridge::search_misc::synapse_embed::route_tests::Daemon::start(1, false);
-    let consumer = Arc::new(
-        subc_client_rs::SubcConsumer::connect(
-            &daemon.path(),
-            subc_client_rs::ConsumerOptions::default(),
-        )
-        .await
-        .unwrap(),
-    );
-    let transport = Arc::new(SubcConsentTransport::new(daemon.path().clone()));
-    *transport.consumer.lock().await = Some(Arc::clone(&consumer));
-    let call = |method, timeout_ms| ConsentCall {
-        scope: selector(&stamp("worker", "worker", Some("head"))),
-        project_root: PathBuf::from("/project"),
-        session: "consent-close".into(),
-        method,
-        params: json!({}),
-        timeout: Duration::from_millis(timeout_ms),
+    let transport = authenticated_consent_transport(&daemon).await;
+    // Keep the connection alive so the daemon can observe Goodbye even after
+    // the timeout evicts the consumer from the transport.
+    let _consumer = transport.consumer.lock().await.clone().unwrap();
+    let call = |method, timeout| ConsentCall {
+        timeout,
+        ..transport_consent_call("worker", method)
     };
-    // Only the timeout case uses a short deadline: on a busy CI machine,
-    // opening the route alone can take longer than 100 ms.
-    let send = |method, timeout_ms| transport.clone().send(call(method, timeout_ms));
+    let send = |method| transport.clone().send(call(method, Duration::from_secs(30)));
     assert_eq!(
-        send("consent.request", 30_000).await.unwrap(),
+        send("consent.request").await.unwrap(),
         json!({"ok":true})
     );
-    daemon.wait_closed();
+    wait_consent_counts(&daemon, |counts| counts.closes() >= 1).await;
     assert!(matches!(
-        send("consent.test_error", 30_000).await,
+        send("consent.test_error").await,
         Err(ConsentError::Refused { .. })
     ));
-    daemon.wait_closed();
-    assert!(matches!(
-        send("consent.test_timeout", 100).await,
-        Err(ConsentError::Unavailable(_))
-    ));
-    daemon.wait_closed();
-    assert_eq!(daemon.counts().0.lock().unwrap().opens(), 3);
+    wait_consent_counts(&daemon, |counts| counts.closes() >= 2).await;
+
+    // The short deadline also applies to opening the route. Wait until the
+    // daemon receives the request before letting virtual time elapse, so this
+    // exercises cleanup of an established route rather than an open timeout.
+    tokio::time::pause();
+    let pending = tokio::spawn(
+        transport
+            .clone()
+            .send(call("consent.test_timeout", CONSENT_ROUTE_TEST_TIMEOUT)),
+    );
+    wait_consent_counts(&daemon, |counts| counts.queries() == 1).await;
+    tokio::time::advance(CONSENT_ROUTE_TEST_TIMEOUT).await;
+    tokio::time::resume();
+    let result = pending.await.unwrap();
+    assert!(
+        matches!(&result, Err(ConsentError::Unavailable(message)) if message.contains("timed out at its deadline")),
+        "expected an application request timeout, got {result:?}"
+    );
+    wait_consent_counts(&daemon, |counts| counts.closes() >= 3).await;
+    let (opens, closes, active) = {
+        let counts = daemon.counts().0.lock().unwrap();
+        (counts.opens(), counts.closes(), counts.active())
+    };
+    assert_eq!((opens, closes, active), (3, 3, 0));
     assert!(transport.routes.lock().unwrap().is_empty());
+    daemon.finish();
+}
+
+#[tokio::test]
+async fn consent_open_timeout_closes_a_late_accepted_route() {
+    let call = ConsentCall {
+        timeout: CONSENT_ROUTE_TEST_TIMEOUT,
+        ..transport_consent_call("late-open-worker", "consent.test_timeout")
+    };
+    let daemon = aft_engine::test_bridge::search_misc::synapse_embed::route_tests::Daemon::with_held_consent_open(
+        serde_json::to_value(&call.scope).unwrap(),
+    );
+    let transport = authenticated_consent_transport(&daemon).await;
+    // Keep the connection alive after the failed call forgets its consumer so
+    // the test can distinguish an explicit Goodbye from socket teardown.
+    let _consumer = transport.consumer.lock().await.clone().unwrap();
+    tokio::time::pause();
+    let pending = tokio::spawn(transport.clone().send(call));
+    wait_consent_counts(&daemon, |counts| counts.opens() == 1).await;
+    tokio::time::advance(CONSENT_ROUTE_TEST_TIMEOUT).await;
+    tokio::time::resume();
+    let result = pending.await.unwrap();
+    assert!(
+        matches!(&result, Err(ConsentError::Unavailable(message)) if message.contains("timed out at its deadline")),
+        "expected a route.open timeout, got {result:?}"
+    );
+    assert!(transport.routes.lock().unwrap().is_empty());
+
+    // The acceptance can arrive after the call returns. It must still be
+    // closed by the SDK, and no application request should have been sent.
+    daemon.release_consent_open();
+    wait_consent_counts(&daemon, |counts| counts.closes() == 1).await;
+    let queries = daemon.counts().0.lock().unwrap().queries();
+    assert_eq!(queries, 0);
     daemon.finish();
 }
 
@@ -2587,18 +2629,32 @@ async fn consent_real_transport_applies_receipt_before_releasing_lease() {
 
 async fn wait_consent_counts(
     daemon: &aft_engine::test_bridge::search_misc::synapse_embed::route_tests::Daemon,
-    ready: impl Fn(&aft_engine::test_bridge::search_misc::synapse_embed::route_tests::Counts) -> bool,
+    ready: impl Fn(&aft_engine::test_bridge::search_misc::synapse_embed::route_tests::Counts) -> bool
+        + Send
+        + 'static,
 ) {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if ready(&daemon.counts().0.lock().unwrap()) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    let counts = daemon.counts().clone();
+    // A real-time condvar wait lets the fake daemon run on its own thread
+    // without auto-advancing any paused Tokio deadlines on the client.
+    let reached = tokio::task::spawn_blocking(move || {
+        let (counter, signal) = &*counts;
+        let (counts, _) = signal
+            .wait_timeout_while(
+                counter
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                Duration::from_secs(30),
+                |counts| !ready(counts),
+            )
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ready(&counts)
     })
     .await
-    .expect("expected consent traffic did not reach the authenticated daemon");
+    .unwrap();
+    assert!(
+        reached,
+        "expected consent traffic did not reach the daemon"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
