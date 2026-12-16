@@ -1324,6 +1324,36 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn runner_restart_watch_reattaches_after_aft_restart_without_resetting_its_timer() {
+        const CHILD: &str = "AFT_TEST_HELD_RESTART_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // An unsandboxed command inherits the daemon environment. Run the
+            // fixture in a child test process without ambient credentials.
+            let test = concat!(
+                module_path!(),
+                "::runner_restart_watch_reattaches_after_aft_restart_without_resetting_its_timer"
+            );
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            for key in aft_base::test_env::secret_named_environment_keys(
+                aft_base::log_redact::is_secret_environment_key,
+            ) {
+                command.env_remove(key);
+            }
+            let output = command
+                .args(["--exact", test.split_once("::").unwrap().1, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success()
+                    && stdout
+                        .lines()
+                        .any(|line| line.starts_with("test result: ok. 1 passed;")),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         crate::subc::lower_hooks::register();
         use crate::db::call_ledger as ledger;
         let dir = tempfile::tempdir().unwrap();
@@ -1331,9 +1361,6 @@ mod tests {
         let storage = dir.path().join("storage");
         std::fs::create_dir_all(&root).unwrap();
         let old = recovery_context(&root, &storage);
-        old.update_config(|config| {
-            config.sandbox.profile.head = crate::config::SandboxMode::Credentials;
-        });
         let release = root.join("release");
         let command = format!(
             "{}; echo restart-released",
@@ -1356,6 +1383,7 @@ mod tests {
             }
         }
         let _stop = StopChild(metadata.pgid.unwrap());
+        assert_eq!(metadata.completion_has_env_secrets, Some(false));
         let watch: crate::protocol::RawRequest = serde_json::from_value(json!({"id":"watch", "command":"bash_watch", "session_id":"restart-worker", "task_id":task,"timeout_ms":3000})).unwrap();
         let budget = crate::blocking_wait::ReplyBudget::with_deadline(
             std::time::Instant::now() - std::time::Duration::from_millis(750),
