@@ -162,6 +162,13 @@ pub enum Script {
         refusals: u32,
         retry_after_ms: Option<u64>,
     },
+    /// Accept a job into the queue, then refuse it when the runner drains.
+    /// Attaching or replaying its submission key reads the stored refusal.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    QueuedThenDraining {
+        /// Hide submission keys on the second connection and refuse its run too.
+        unkeyed_retry: bool,
+    },
     DiskFull {
         refusals: u32,
         retry_after_ms: Option<u64>,
@@ -480,7 +487,8 @@ async fn daemon_with_options(
         let mut retry_cancels = 0;
         let mut attaches = 0;
         let mut submission: Option<Value> = None;
-        for _ in 0..clients {
+        for client_index in 0..clients {
+            let unkeyed_retry = matches!(script, Script::QueuedThenDraining { unkeyed_retry: true }) && client_index == 1;
             let (mut socket, _) = listener.accept().await.unwrap();
             server_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             subc_transport::authenticate_server(
@@ -542,7 +550,8 @@ async fn daemon_with_options(
                              route_closed = true;
                              warming = true;
                          }
-                          let mut module = json!({"module_id":"executor-picked-by-capability", "roles":[], "control_ops":[], "capabilities":{"provides":claims, "requires":[]}});
+                           let provided = claims.iter().filter(|claim| !unkeyed_retry || claim.as_str() != SUBMISSION_KEY_CAPABILITY).collect::<Vec<_>>();
+                           let mut module = json!({"module_id":"executor-picked-by-capability", "roles":[], "control_ops":[], "capabilities":{"provides":provided, "requires":[]}});
                            if let Some(state) = catalog_state(route_epoch) {
                                module["state"] = json!(state);
                                module["ready"] = json!(state == "running");
@@ -940,6 +949,27 @@ async fn daemon_with_options(
                                     replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Output(Output::new(seq, OutputStream::Stdout, BytePayload(format!("line-{seq}\n").into_bytes())))).unwrap()));
                                 }
                                 replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(TerminalRecord::new(id(), Outcome::Exit { code: 0 }, 0, 0, 0))).unwrap()));
+                                replies.push(reply(FrameType::StreamEnd, Value::Null));
+                            } else if matches!(script, Script::QueuedThenDraining { .. }) {
+                                let request = &body["params"];
+                                let first = !attaching && runs == 1;
+                                let stored = attaching || submission.as_ref().is_some_and(|old| {
+                                    request["submission_key"].is_string() && old["submission_key"] == request["submission_key"]
+                                });
+                                let refused = first || stored || unkeyed_retry;
+                                let job = if first || stored { id() } else if unkeyed_retry { Uuid::from_bytes([0x77; 16]) } else { Uuid::from_bytes([0x88; 16]) };
+                                if first { submission = Some(request.clone()); }
+                                if !attaching {
+                                    replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Accepted(Accepted::new(job, 1).with_attached(stored))).unwrap()));
+                                }
+                                let record = if refused {
+                                    TerminalRecord::new(job, Outcome::RefusedBeforeStart { reason: RefusalReason::RunnerDraining }, 0, 100, 0)
+                                        .with_ran(Ran::None)
+                                        .with_refusal_detail("runner draining before queued command started")
+                                } else {
+                                    TerminalRecord::new(job, Outcome::Exit { code: 0 }, 1, 0, 0)
+                                };
+                                replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(record)).unwrap()));
                                 replies.push(reply(FrameType::StreamEnd, Value::Null));
                             } else if let Script::Submission { never_accepted, mismatch, always_unknown, disconnect } = script {
                                 let mut request = body["params"].clone();
