@@ -14,6 +14,11 @@ pub(crate) struct Batch {
     pub ids: Vec<String>,
     pub invalid: Vec<OsString>,
     pub names: Vec<OsString>,
+    /// The listing stamp was taken before opening this session, not when a
+    /// later slice resumed its iterator.
+    pub listing_stamp: Option<super::gc_memo::Stamp>,
+    pub listing_started: bool,
+    pub listing_finished: bool,
 }
 
 #[derive(Default)]
@@ -30,7 +35,7 @@ pub(crate) struct BatchResult {
 pub(crate) struct Cursor {
     root: PathBuf,
     sessions: Entries,
-    tasks: Option<(PathBuf, Entries)>,
+    tasks: Option<(PathBuf, Entries, Option<super::gc_memo::Stamp>, bool)>,
     first_error: Option<String>,
     pub finished: bool,
 }
@@ -59,7 +64,7 @@ impl Cursor {
         })
     }
 
-    pub fn next_batch(&mut self) -> BatchResult {
+    pub fn next_batch(&mut self, mut inspect_listing: impl FnMut(&Path) -> Listing) -> BatchResult {
         let mut batches: Vec<Batch> = Vec::new();
         let mut unreadable_sessions = 0usize;
         let mut unreadable_session_paths = Vec::new();
@@ -67,7 +72,7 @@ impl Cursor {
         let mut root_directory_read_error = false;
         let mut ids = BTreeSet::new();
         for _ in 0..GC_ENTRY_BUDGET {
-            if let Some((session, entries)) = &mut self.tasks {
+            if let Some((session, entries, stamp, started)) = &mut self.tasks {
                 if batches.last().is_none_or(|batch| &batch.session != session) {
                     ids.clear();
                     batches.push(Batch {
@@ -75,9 +80,13 @@ impl Cursor {
                         ids: Vec::new(),
                         invalid: Vec::new(),
                         names: Vec::new(),
+                        listing_stamp: *stamp,
+                        listing_started: std::mem::take(started),
+                        listing_finished: false,
                     });
                 }
                 let Some(entry) = entries.next() else {
+                    batches.last_mut().expect("session batch").listing_finished = true;
                     self.tasks = None;
                     continue;
                 };
@@ -145,8 +154,12 @@ impl Cursor {
                         continue;
                     }
                 }
+                let stamp = match inspect_listing(&session) {
+                    Listing::Skip => continue,
+                    Listing::Read(stamp) => stamp,
+                };
                 match Entries::open(&session) {
-                    Ok(entries) => self.tasks = Some((session, entries)),
+                    Ok(entries) => self.tasks = Some((session, entries, stamp, true)),
                     Err(error) => {
                         unreadable_sessions = unreadable_sessions.saturating_add(1);
                         unreadable_session_paths.push(session.clone());
@@ -169,6 +182,11 @@ impl Cursor {
             first_error: self.first_error.clone(),
         }
     }
+}
+
+pub(crate) enum Listing {
+    Skip,
+    Read(Option<super::gc_memo::Stamp>),
 }
 
 /// Count advancement at the actual iterator boundary, so eagerly collecting

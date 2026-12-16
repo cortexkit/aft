@@ -1,5 +1,6 @@
 //! Scheduled persisted sweeps, finished task deletion, and task scratch cleanup.
 
+use super::super::{gc_cursor::Listing, gc_memo::Validation};
 use super::*;
 
 /// A finished persisted-task sweep covers later requests for the same storage
@@ -44,7 +45,7 @@ fn modified_within(path: &Path, grace: Duration) -> bool {
 fn gc_quarantine(registry: &BgTaskRegistry, storage_dir: &Path) {
     let root = storage_dir.join("bash-tasks-quarantine");
     let key = canonicalized_path(&root);
-    let walk = gc_batches(&root, key);
+    let walk = gc_batches(&root, key, |_| Listing::Read(None));
     if let Some(error) = &walk.error {
         crate::slog_warn!(
             "incomplete background task quarantine walk {} ({} unreadable sessions, {} directory read errors): {error}",
@@ -136,7 +137,7 @@ struct GcWalk {
 
 /// The next budgeted slice of the walk over `root`, resuming where the
 /// previous pass over the same canonical root (`key`) stopped.
-fn gc_batches(root: &Path, key: PathBuf) -> GcWalk {
+fn gc_batches(root: &Path, key: PathBuf, inspect_listing: impl FnMut(&Path) -> Listing) -> GcWalk {
     static CURSORS: std::sync::OnceLock<Mutex<HashMap<PathBuf, super::super::gc_cursor::Cursor>>> =
         std::sync::OnceLock::new();
     let mut cursors = CURSORS
@@ -179,7 +180,7 @@ fn gc_batches(root: &Path, key: PathBuf) -> GcWalk {
         }
     }
     let cursor = cursors.get_mut(&key).expect("GC cursor inserted");
-    let result = cursor.next_batch();
+    let result = cursor.next_batch(inspect_listing);
     let finished = cursor.finished;
     if finished {
         cursors.remove(&key);
@@ -435,7 +436,7 @@ impl BgTaskRegistry {
     /// Run one explicit bounded validation slice and any due deadline work.
     /// Recurring/replay requests additionally rate-limit validation slices.
     pub fn maybe_gc_persisted(&self, storage_dir: &Path) -> Result<usize, String> {
-        self.gc_persisted_with_clock(storage_dir, SystemTime::now, true)
+        self.gc_persisted(storage_dir, SystemTime::now, Some(Validation::Deep), None)
     }
 
     pub(super) fn scheduled_gc_persisted(
@@ -446,14 +447,30 @@ impl BgTaskRegistry {
     ) -> Result<usize, String> {
         let memo =
             super::super::gc_memo::GcMemo::new(canonicalized_path(&storage_dir.join("bash-tasks")));
-        self.gc_persisted_with_clock(storage_dir, clock, memo.validation_due(now))
+        self.gc_persisted(storage_dir, clock, memo.validation_due(now), Some(now))
     }
 
+    #[cfg(test)]
     pub(super) fn gc_persisted_with_clock(
         &self,
         storage_dir: &Path,
-        mut clock: impl FnMut() -> SystemTime,
+        clock: impl FnMut() -> SystemTime,
         validate: bool,
+    ) -> Result<usize, String> {
+        self.gc_persisted(
+            storage_dir,
+            clock,
+            validate.then_some(Validation::Deep),
+            None,
+        )
+    }
+
+    fn gc_persisted(
+        &self,
+        storage_dir: &Path,
+        mut clock: impl FnMut() -> SystemTime,
+        validation: Option<Validation>,
+        scheduled_at: Option<Instant>,
     ) -> Result<usize, String> {
         let now = clock();
         #[cfg(test)]
@@ -513,8 +530,10 @@ impl BgTaskRegistry {
         );
         let root_key = canonicalized_path(&root);
         let memo = super::super::gc_memo::GcMemo::new(root_key.clone());
-        let walk = if validate {
-            gc_batches(&root, root_key)
+        let walk = if let Some(mode) = validation {
+            gc_batches(&root, root_key, |session| {
+                memo.inspect_listing(session, mode)
+            })
         } else {
             GcWalk::default()
         };
@@ -526,7 +545,8 @@ impl BgTaskRegistry {
         }
         let mut pass = super::super::gc_memo::PassReport {
             walk_finished: walk.finished,
-            validation_skipped: !validate,
+            validation_skipped: validation.is_none(),
+            scheduled_at,
             root_missing: walk.missing,
             error: walk.error,
             unreadable_sessions: walk.unreadable_sessions,
@@ -572,6 +592,7 @@ impl BgTaskRegistry {
                 };
                 let task_ids = batch.ids;
                 let invalid_entries = batch.invalid;
+                let clean_listing = invalid_entries.is_empty();
                 for entry in invalid_entries {
                     if !undisturbed(self) {
                         break;
@@ -594,6 +615,7 @@ impl BgTaskRegistry {
                 // layout created or removed beside them while the batch runs
                 // invalidates what this batch remembers about them.
                 let session_stamp = super::super::gc_memo::Stamp::of(&session_dir).ok();
+                let mut quiet_tasks = 0;
                 for task_id in &task_ids {
                     #[cfg(target_os = "linux")]
                     if protected_scope_ids.contains(task_id) {
@@ -607,7 +629,8 @@ impl BgTaskRegistry {
                     let examined_at = clock();
                     let write_generation = memo.write_generation(&session_dir);
                     // Reuse a keep verdict only while its filesystem evidence holds.
-                    if memo.still_waiting(
+                    let mut image_absent = false;
+                    if let Some(quiet) = memo.still_waiting(
                         &session_dir,
                         session_stamp.as_ref(),
                         task_id,
@@ -618,11 +641,12 @@ impl BgTaskRegistry {
                                 self.cleanup_saved_task_image(&session_dir, task_id, || {
                                     undisturbed(self) && !live_in_db(self, task_id)
                                 });
-                            let absent = result.remaining == 0;
+                            image_absent = result.remaining == 0;
                             image_cleanup.record(result);
-                            absent
+                            image_absent
                         },
                     ) {
+                        quiet_tasks += usize::from(quiet);
                         pass.unchanged += 1;
                         continue;
                     }
@@ -711,7 +735,8 @@ impl BgTaskRegistry {
                         super::super::gc_memo::within_grace_at(at, PERSISTED_GC_GRACE, examined_at)
                     }) {
                         if let Some(evidence) = evidence.take() {
-                            memo.remember_grace(&session_dir, task_id, evidence);
+                            let time_only = memo.remember_grace(&session_dir, task_id, evidence);
+                            quiet_tasks += usize::from(image_absent && time_only);
                         }
                         continue;
                     }
@@ -748,10 +773,14 @@ impl BgTaskRegistry {
                         }
                     };
                     // An unloaded project has no watchdog left to publish an exit.
-                    if matches!(
+                    let running_or_killing = matches!(
                         metadata.status,
                         BgTaskStatus::Running | BgTaskStatus::Killing
-                    ) && !Self::persisted_task_process_is_alive(&metadata)
+                    );
+                    let abandoned_launch = modified.is_some()
+                        && persisted_exit_recovery::abandoned_delivered_launch(&metadata, now_ms);
+                    if (running_or_killing || abandoned_launch)
+                        && !Self::persisted_task_process_is_alive(&metadata)
                         && !live_in_db(self, task_id)
                         && undisturbed(self)
                     {
@@ -786,12 +815,13 @@ impl BgTaskRegistry {
                         // unfinished task is judged every time.
                         if metadata.status.is_terminal() {
                             if let Some(evidence) = evidence.take() {
-                                memo.remember_undelivered(
+                                let time_only = memo.remember_undelivered(
                                     &session_dir,
                                     task_id,
                                     evidence,
                                     metadata.finished_at,
                                 );
+                                quiet_tasks += usize::from(image_absent && time_only);
                             }
                         } else if matches!(
                             metadata.status,
@@ -900,7 +930,15 @@ impl BgTaskRegistry {
                     }
                 }
                 if discovery {
-                    memo.session_read(&session_dir);
+                    memo.session_batch(
+                        &session_dir,
+                        batch.listing_stamp,
+                        batch.listing_started,
+                        batch.listing_finished,
+                        clean_listing && quiet_tasks == task_ids.len(),
+                    );
+                } else if quiet_tasks != task_ids.len() {
+                    memo.session_needs_validation(&session_dir);
                 }
                 if let Err(error) = self.prune_gc_session_if_empty(&session_dir, batch.names.last())
                 {
