@@ -40,7 +40,8 @@ fn run(name: &str, test: fn()) {
         .unwrap();
     assert!(
         result.status.success(),
-        "{name}\n{}\n{}",
+        "{name} subprocess failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        result.status,
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
@@ -1281,21 +1282,34 @@ fn todos_during_publication(deferred: bool) {
         let low = aft_base::disk_full::fail_write_for_test(&f.storage, "publish");
         drop(publication);
         runtime.wait_for_memory_profile_idle_for_test();
+        let failure = runtime.last_failure();
+        assert!(
+            failure
+                .as_ref()
+                .is_some_and(|failure| aft_base::view_disk_full::is_message(&failure.error)),
+            "expected delta publication to hit disk-full backoff, got {failure:?}"
+        );
         (None, Some(low))
     } else {
         (Some(publication), None)
     };
     let view = runtime.view().unwrap();
-    assert!(view.current_state().skipped_parses().is_empty());
-    assert!(runtime.checkout().has_unpublished_grammar_changes());
+    assert!(
+        view.current_state().skipped_parses().is_empty(),
+        "grammar refresh did not resolve the Luau parse gap"
+    );
+    assert!(
+        runtime.checkout().has_unpublished_grammar_changes(),
+        "grammar changes should still be unpublished before TODO inspection"
+    );
+    // The delta gate is after refresh. Inspect must find the marker in the
+    // live changes on its first lookup, while the delta is held or fails.
+    aft_engine::test_bridge::search_misc::inspect::data_sources::set_todo_store_wait_for_test(
+        &f.root,
+        Duration::ZERO,
+    );
     for _ in 0..2 {
-        let start = Instant::now();
         let response = inspect_category(&f.ctx, &f.root, "todos");
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "TODO query waited for delta publication: {:?}",
-            response.data
-        );
         assert!(response.success, "{:?}", response.data);
         assert_eq!(
             response.data["summary"]["todos"]["count"], 1,
@@ -1308,6 +1322,10 @@ fn todos_during_publication(deferred: bool) {
             .unwrap()
             .contains("ready marker"));
     }
+    assert!(
+        runtime.checkout().has_unpublished_grammar_changes(),
+        "TODO inspection must succeed without publishing the grammar changes"
+    );
     drop(publication);
 }
 
