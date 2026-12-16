@@ -1,6 +1,48 @@
 use super::*;
 
 use super::super::fixture::persist_accepted_with_snapshot_scope;
+
+#[tokio::test]
+async fn local_fallback_records_and_masks_credentials_not_forwarded_to_runon() {
+    const TOKEN: &str = "synthetic-local-credential";
+    let daemon = daemon(Script::KnownRefused, "exec-remote/v1").await;
+    let dir = tempfile::tempdir().unwrap();
+    ensure_git_fixture(dir.path());
+    let registry = registry();
+    let task_id = registry
+        .spawn_remote(
+            launch(daemon.connection.clone()),
+            SpawnPlan::Unsandboxed,
+            "printf 'fallback %s\\n' \"$AFT_TEST_FALLBACK_API_TOKEN\"",
+            resolve_posix_shell(),
+            "session".into(),
+            dir.path().into(),
+            HashMap::from([("AFT_TEST_FALLBACK_API_TOKEN".into(), TOKEN.into())]),
+            crate::bash_background::HardKill::After(Duration::from_secs(30)),
+            None,
+            dir.path().into(),
+            crate::bash_background::TaskSlot::Background { max: 10 },
+            true,
+            false,
+            Some(dir.path().into()),
+        )
+        .unwrap();
+    let done = terminal(&registry, &task_id).await;
+    assert_eq!(done.info.status, BgTaskStatus::Completed, "{done:?}");
+    assert!(done.output_preview.contains(TOKEN));
+
+    let task = registry.task(&task_id).unwrap();
+    let saved = read_task(&task.paths.json).unwrap();
+    assert!(saved.local_fallback_started);
+    assert_eq!(saved.completion_has_env_secrets, Some(true));
+    assert_eq!(saved.completion_has_non_ticket_env_secrets, Some(true));
+    let notice = registry.completion_snapshot_for_task(&task).unwrap();
+    assert!(notice
+        .output_preview
+        .contains(crate::log_redact::SECRET_PLACEHOLDER));
+    assert!(!notice.output_preview.contains(TOKEN));
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires a systemd user manager"]
