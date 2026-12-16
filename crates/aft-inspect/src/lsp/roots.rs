@@ -87,6 +87,21 @@ pub(crate) fn find_workspace_root_with_mode<S: AsRef<str>>(
     project_root: Option<&Path>,
     mode: RootPathMode,
 ) -> Option<PathBuf> {
+    find_workspace_root_matching(file_path, project_root, mode, |dir| {
+        markers.iter().any(|marker| {
+            let path = dir.join(marker.as_ref());
+            observe_path(&path);
+            path.exists()
+        })
+    })
+}
+
+pub(super) fn find_workspace_root_matching(
+    file_path: &Path,
+    project_root: Option<&Path>,
+    mode: RootPathMode,
+    mut matches: impl FnMut(&Path) -> bool,
+) -> Option<PathBuf> {
     // Route canonicalization through `canonicalize_normalized` so the returned
     // root is never a Windows verbatim (`\\?\C:\...`) path. This root flows into
     // `LspClient::spawn` -> `Command::current_dir(&root)`, and `CreateProcess`
@@ -135,11 +150,7 @@ pub(crate) fn find_workspace_root_with_mode<S: AsRef<str>>(
         {
             break;
         }
-        if markers.iter().any(|marker| {
-            let path = dir.join(marker.as_ref());
-            observe_path(&path);
-            path.exists()
-        }) {
+        if matches(dir) {
             return Some(dir.to_path_buf());
         }
 
