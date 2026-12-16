@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Makes scoped consent route cleanup tests deterministic and keeps their fake daemon from panicking on a poisoned fixture lock. No production search changes."
+}
