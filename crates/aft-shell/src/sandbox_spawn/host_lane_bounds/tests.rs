@@ -116,6 +116,31 @@ fn checks_other_harnesses_and_forced_strict_with_off_roles() {
 }
 
 #[test]
+fn host_lane_project_strict_modes_keep_the_user_broad_write_bound() {
+    let f = Fixture::new();
+    let configs = [
+        tier(
+            json!({"profile": {"head": "standard", "worker": "standard"}}),
+            json!({}),
+        ),
+        ConfigTier {
+            tier: "project".into(),
+            source: "project settings".into(),
+            doc: json!({"sandbox": {"profile": {"head": "strict", "worker": "strict"}}})
+                .to_string(),
+        },
+    ];
+    let effective = resolve_sandbox_for_all_harnesses(&configs, ConfigMode::Standalone).unwrap();
+    assert!(effective.iter().all(|(_, sandbox)| {
+        sandbox.profile.head == SandboxMode::Strict && sandbox.profile.worker == SandboxMode::Strict
+    }));
+    assert!(
+        f.bounds(&configs).unwrap().broad,
+        "the project is strict, but other projects can still use the user's standard profile"
+    );
+}
+
+#[test]
 fn enumerates_all_saved_writes_without_backfill_or_profile_setup() {
     let f = Fixture::new();
     let foreign = f.root.join("other-project");

@@ -36,10 +36,34 @@ fn derive_with_home(
 ) -> io::Result<WriteBounds> {
     let home = existing_dir(home)?;
     let project_root = existing_dir(project.project_root)?;
-    let resolutions = resolve_sandbox_for_all_harnesses(project.tiers, project.config_mode)
+    let user_tiers = project
+        .tiers
+        .iter()
+        .filter(|tier| tier.tier == "user")
+        .cloned()
+        .collect::<Vec<_>>();
+    let user_resolutions = resolve_sandbox_for_all_harnesses(&user_tiers, project.config_mode)
         .map_err(io::Error::other)?;
-    let mut bounds = WriteBounds::default();
-    bounds.task_roots = task_artifact_candidates(project.storage_root)?;
+    // A project may choose Strict even when the user's profile lets agents
+    // in other projects write outside their checkout. Bound that authority
+    // before applying this project's restrictions.
+    let broad = user_resolutions.iter().any(|(_, sandbox)| {
+        [sandbox.profile.head, sandbox.profile.worker]
+            .into_iter()
+            .any(|mode| matches!(mode, SandboxMode::Standard | SandboxMode::Credentials))
+    });
+    // Still validate the full configuration and account for project harnesses.
+    let resolutions = if user_tiers.len() == project.tiers.len() {
+        user_resolutions
+    } else {
+        resolve_sandbox_for_all_harnesses(project.tiers, project.config_mode)
+            .map_err(io::Error::other)?
+    };
+    let mut bounds = WriteBounds {
+        broad,
+        task_roots: task_artifact_candidates(project.storage_root)?,
+        ..WriteBounds::default()
+    };
     bounds
         .task_roots
         .push(super::managed_task_temp_root().to_path_buf());
@@ -53,9 +77,6 @@ fn derive_with_home(
                     .join("bash-tasks"),
             );
         }
-        bounds.broad |= [sandbox.profile.head, sandbox.profile.worker]
-            .into_iter()
-            .any(|mode| matches!(mode, SandboxMode::Standard | SandboxMode::Credentials));
         // Off contributes no authority, but an untrusted route using this
         // resolution can still be forced Strict with its shell write allows.
         bounds.trees.extend(

@@ -506,6 +506,24 @@ fn launch_and_settle(ctx: &AppContext, req: &RawRequest) -> Response {
 }
 
 #[test]
+fn sandbox_escape_list_project_strict_cannot_trust_a_program_other_projects_can_change() {
+    let (_dir, base, project, ctx, _reader) = drained_project();
+    let tool = tool_copy(&base, "/bin/true", "saved-tool");
+    grant_paths(&ctx, &project, std::slice::from_ref(&tool));
+    let req = request(&format!("'{}'", tool.display()));
+    assert_header(&output(&ctx, &req, &launch(&req, &ctx)));
+
+    let mut sources = ctx.config_live().sources().unwrap();
+    sources.user.text = Some(r#"{"sandbox":{"profile":{"head":"standard","worker":"standard"}}}"#.into());
+    sources.project.text = Some(r#"{"sandbox":{"profile":{"head":"strict","worker":"strict"}}}"#.into());
+    stage_configure_sources(sources);
+    finish_configure(&ctx, true);
+
+    let grant_id = card(&launch_and_settle(&ctx, &req));
+    assert!(crate::sandbox_spawn::sandbox_escape::make_program_offer(&ctx, &grant_id).is_none());
+}
+
+#[test]
 fn sandbox_escape_list_treats_homebrew_gnu_names_as_their_wrappers() {
     let (_dir, base, project, ctx, _reader) = drained_project();
     // Homebrew installs GNU env on macOS as a real file named `genv`.
