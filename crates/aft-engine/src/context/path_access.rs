@@ -11,7 +11,7 @@ use crate::policy_path::{
 };
 use crate::protocol::Response;
 
-use super::{AppContext, ReadPathPurpose};
+use super::{revoke_policy::StoredPolicy, AppContext, ReadPathPurpose};
 
 impl AppContext {
     /// Validate a read path. Saved tool results, registered bash output and a task's
@@ -336,6 +336,15 @@ impl super::AppContext {
         &self,
         req_id: &str,
     ) -> Result<crate::access_policy::AccessPolicy, crate::protocol::Response> {
+        self.build_access_policy_snapshot(req_id, None)
+            .map(|(policy, _)| policy)
+    }
+
+    pub(super) fn build_access_policy_snapshot(
+        &self,
+        req_id: &str,
+        requested: Option<&access_policy::AccessGrant>,
+    ) -> Result<(AccessPolicy, bool), Response> {
         #[cfg(any(test, feature = "test-support"))]
         super::policy_load_probe::policy(req_id);
         let config = self.config();
@@ -373,48 +382,12 @@ impl super::AppContext {
             .map(PathBuf::from)
             .unwrap_or_default();
         let storage = self.storage_dir();
-        let (grants, mode, worker) = if let Some(scope) = crate::access_policy::current_scope() {
-            #[cfg(any(test, feature = "test-support"))]
-            super::policy_load_probe::grants(req_id);
-            match self.db() {
-                Some(db) => {
-                    let conn = db.lock().map_err(|_| {
-                        crate::protocol::Response::error(
-                            req_id,
-                            "grants_unavailable",
-                            "grant database lock poisoned",
-                        )
-                    })?;
-                    let grants =
-                        crate::db::access_grants::list(&conn, &scope).map_err(|error| {
-                            crate::protocol::Response::error(
-                                req_id,
-                                "grants_unavailable",
-                                error.to_string(),
-                            )
-                        })?;
-                    let mode = crate::db::access_grants::mode(&conn, &scope).map_err(|error| {
-                        crate::protocol::Response::error(
-                            req_id,
-                            "grants_unavailable",
-                            error.to_string(),
-                        )
-                    })?;
-                    let worker =
-                        crate::db::access_grants::is_worker(&conn, &scope).map_err(|error| {
-                            crate::protocol::Response::error(
-                                req_id,
-                                "grants_unavailable",
-                                error.to_string(),
-                            )
-                        })?;
-                    (grants, mode, worker)
-                }
-                None => (Vec::new(), Default::default(), false),
-            }
-        } else {
-            (Vec::new(), Default::default(), false)
-        };
+        let StoredPolicy {
+            grants,
+            mode,
+            worker,
+            person_could_cover,
+        } = self.stored_policy_for_revoke_gate(req_id, requested)?;
         let elicitation = matches!(
             crate::access_policy::current_ask_route(),
             crate::access_policy::AskRoute::Elicitation { .. }
@@ -459,7 +432,7 @@ impl super::AppContext {
                     policy.outside = AccessDecision::Ask;
                 }
             }
-            policy
+            (policy, person_could_cover)
         };
         if crate::bounded_io::current().is_some() {
             crate::bounded_io::run(Path::new("."), None, move |_| Ok(build())).map_err(|error| {

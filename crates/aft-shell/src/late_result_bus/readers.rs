@@ -222,6 +222,11 @@ pub struct Receipt {
 }
 impl Receipt {
     #[doc(hidden)]
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    #[doc(hidden)]
     pub fn applied(self) {
         for (seq, receipts) in self.pending {
             self.wake.applied.lock().insert(seq);

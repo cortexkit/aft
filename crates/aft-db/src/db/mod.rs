@@ -30,6 +30,8 @@ pub mod deferred_checkpoint;
 pub mod display_records;
 pub mod gh_speech;
 pub mod github_read_cache;
+mod grant_ids;
+pub mod program_grants;
 pub mod remote_audit_rows;
 pub mod remote_exec;
 pub mod remote_grant_rows;
@@ -717,6 +719,7 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
         call_ledger::ensure_first_reply_held(&conn)?;
         display_records::install(&conn)?;
         sandbox_escape_records::install(&conn)?;
+        program_grants::install(&conn)?;
         codemode_owners::install(&conn)?;
         access_scope_ends::install(&conn)?;
         clear_stored_compression_commands(&mut conn)?;
@@ -755,6 +758,7 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
             call_ledger::ensure_first_reply_held(&conn)?;
             display_records::install(&conn)?;
             sandbox_escape_records::install(&conn)?;
+            program_grants::install(&conn)?;
             codemode_owners::install(&conn)?;
             access_scope_ends::install(&conn)?;
             clear_stored_compression_commands(&mut conn)?;

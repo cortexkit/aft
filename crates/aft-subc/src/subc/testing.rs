@@ -60,6 +60,8 @@ pub mod consent {
     }
 
     pub mod sandbox_escape {
+        #[cfg(unix)]
+        pub use super::super::super::consent::sandbox_escape::decode_answer;
         pub use super::super::super::consent::sandbox_escape::{
             complete, decode_elicitation_id, decode_record, dispatch_with_setting,
             preflight_response, prepare, refused_answer, request_params, requested_permission,
@@ -135,7 +137,22 @@ pub mod keepalive {
 }
 
 pub mod permissions {
+    #[cfg(unix)]
+    pub use super::super::permissions::{answer, apply_revoke, RevokedGrant};
     pub use super::super::permissions::{home_folders, list, stop_folder_tasks_in};
+
+    #[cfg(unix)]
+    pub fn admit_from_cingulate(
+        body: &serde_json::Value,
+    ) -> Result<super::super::permissions::Request, subc_protocol::ErrorBody> {
+        let identity = super::super::ManagementIdentity {
+            principal: Some(subc_protocol::Principal::Reserved {
+                module_id: "cingulate".into(),
+            }),
+            ..Default::default()
+        };
+        super::super::permissions::admit(&identity, body)
+    }
 }
 
 pub mod persistence {

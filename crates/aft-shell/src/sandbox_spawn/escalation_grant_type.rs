@@ -56,6 +56,7 @@ impl EscalationGrantStore {
     /// Even a mismatched invocation burns the grant. Keep the record so
     /// callers can distinguish an attempted replay from an unknown grant.
     /// An unapproved worker escape remains unspent until its card is answered.
+    #[cfg(windows)]
     pub(super) fn check_and_consume(
         &mut self,
         principal: &AuthenticatedPrincipal,
@@ -81,10 +82,6 @@ impl EscalationGrantStore {
         } else {
             return Ok(grant);
         };
-        #[cfg(unix)]
-        {
-            grant.refused = true;
-        }
         Err(refusal)
     }
 }

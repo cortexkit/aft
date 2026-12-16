@@ -417,7 +417,10 @@ impl BgTaskRegistry {
             (spawn_plan.with_prepared_task(prepared), task)
         };
         let layout_cleanup = UncommittedLayout::new(&task_layout);
-        if !spawn_plan.is_native_launcher() {
+        // A verified host escape already retained its image during grant handling.
+        if !spawn_plan.is_native_launcher()
+            && !matches!(spawn_plan.policy(), SpawnPlan::Host { .. })
+        {
             crate::pinned_executable::retain_task_environment(&task_layout.paths.io_dir, &mut env)
                 .map_err(|error| format!("failed to retain task startup image: {error}"))?;
         }
@@ -1001,7 +1004,9 @@ impl BgTaskRegistry {
         let task_layout = allocate_task_layout(&storage_dir, &session_id)
             .map_err(|error| format!("failed to create PTY task layout: {error}"))?;
         let layout_cleanup = UncommittedLayout::new(&task_layout);
-        if !spawn_plan.is_native_launcher() {
+        if !spawn_plan.is_native_launcher()
+            && !matches!(spawn_plan.policy(), SpawnPlan::Host { .. })
+        {
             crate::pinned_executable::retain_task_environment(&task_layout.paths.io_dir, &mut env)
                 .map_err(|error| format!("failed to retain task startup image: {error}"))?;
         }

@@ -23,6 +23,7 @@ pub use host::{SpawnHost, TaskRegistryAccess};
 mod memory_limit;
 #[cfg(feature = "test-support")]
 pub(crate) use memory_limit::MemoryPolicy as MemoryPolicyForTest;
+pub(crate) mod escape_output;
 #[doc(hidden)]
 pub mod notice_text;
 pub mod output;

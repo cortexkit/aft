@@ -297,7 +297,8 @@ impl BgBuffer {
         bump_tail_read_count(self);
         match self {
             Self::Pipes { stdout, stderr } => read_two_file_tails(stdout, stderr, max_bytes),
-            Self::Pty { combined } => match read_source_tail(combined, max_bytes) {
+            Self::Pty { combined } => match read_source_tail_with_notice(combined, max_bytes, true)
+            {
                 Ok((bytes, truncated)) => (
                     String::from_utf8_lossy(&bytes).into_owned(),
                     truncated,
@@ -577,19 +578,43 @@ pub fn combine_streams(stdout: &str, stderr: &str) -> String {
 }
 
 fn read_source_tail(source: &ArtifactSource, max_bytes: usize) -> io::Result<(Vec<u8>, bool)> {
-    let (mut bytes, truncated) = retry_artifact_read(|| {
+    read_source_tail_with_notice(source, max_bytes, false)
+}
+
+fn read_source_tail_with_notice(
+    source: &ArtifactSource,
+    max_bytes: usize,
+    keep_notice: bool,
+) -> io::Result<(Vec<u8>, bool)> {
+    retry_artifact_read(|| {
         let mut file = source.open_once()?;
         if max_bytes == 0 {
             return Ok((Vec::new(), source.len(&file)? > 0));
         }
-        source.record_result("read_tail", file.tail(max_bytes), |(bytes, _)| {
-            Some(bytes.len() as u64)
-        })
-    })?;
-    if truncated {
-        bytes = align_start_to_utf8(bytes);
-    }
-    Ok((bytes, truncated))
+        let (mut bytes, truncated) =
+            source.record_result("read_tail", file.tail(max_bytes), |(bytes, _)| {
+                Some(bytes.len() as u64)
+            })?;
+        if truncated {
+            let mut first = if keep_notice {
+                source
+                    .read_range(&mut file, 0, super::escape_output::MAX_HEADER_BYTES)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let header = super::escape_output::header_len(&first);
+            let from = bytes.len().saturating_sub(max_bytes.saturating_sub(header));
+            bytes.drain(..from);
+            bytes = align_start_to_utf8(bytes);
+            if header > 0 {
+                first.truncate(header);
+                first.extend(bytes);
+                bytes = first;
+            }
+        }
+        Ok((bytes, truncated))
+    })
 }
 
 #[cfg(test)]
@@ -841,8 +866,8 @@ fn read_two_file_tails(
         );
     }
     let (first_budget, second_budget) = split_stream_budget(first_len, second_len, max_bytes);
-    let (first_bytes, first_truncated) =
-        read_source_tail(first, first_budget).unwrap_or_else(|error| {
+    let (first_bytes, first_truncated) = read_source_tail_with_notice(first, first_budget, true)
+        .unwrap_or_else(|error| {
             note(0, &error);
             (Vec::new(), first_len > first_budget as u64)
         });

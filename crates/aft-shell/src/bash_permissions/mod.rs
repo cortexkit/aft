@@ -5,6 +5,7 @@
 //! match permission rules.
 
 pub mod arity;
+pub mod host_lane_analyzer;
 pub mod scan;
 #[doc(hidden)]
 pub mod synthetic_load;

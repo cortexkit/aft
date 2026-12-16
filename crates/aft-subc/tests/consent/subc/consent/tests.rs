@@ -599,9 +599,8 @@ mod program_approvals {
 #[path = "sandbox_escape_tests.rs"]
 mod sandbox_escape_tests;
 
-// Consent workflow/vector cases use the consent service's '/'-rooted path
-// contract on Unix, pinned to Cingulate 6bb5f4d. Windows drive and UNC paths
-// have no agreed representation; fail-closed tests below check zero traffic.
+// Cingulate's decoder at 6bb5f4d accepts '/'-rooted paths. Windows drive and
+// UNC paths have no agreed representation; fail-closed tests check zero traffic.
 
 /// Consent tests share a fake transport and time limits for approval answers and directory checks.
 static CONSENT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -635,6 +634,8 @@ struct FakeState {
     withdrawn: std::collections::HashSet<String>,
     /// Pending sandbox approval requests, keyed by their elicitation ID.
     sandbox_requests: HashMap<String, Value>,
+    #[cfg(unix)]
+    sandbox_escape_always: bool,
     report_refusal: Option<String>,
     macos: bool,
     cards: HashMap<(String, String), String>,
@@ -646,30 +647,11 @@ impl FakeState {
         self.next_id += 1;
         format!("acc_{}", self.next_id)
     }
-
-    fn new_escape_id(&mut self) -> String {
-        self.next_id += 1;
-        format!("el_{}", self.next_id)
-    }
-
-    fn sandbox_record(&self, id: &str, state: &str, choice: Option<&str>) -> Value {
-        let mut record = json!({
-            "kind": "sandbox_escape",
-            "state": state,
-            "sandbox_escape": self.sandbox_requests[id]["sandbox_escape"],
-            "answered_device": choice.map(|_| "fixture-device"),
-        });
-        if let Some(choice) = choice {
-            record["answered_choice_id"] = json!(choice);
-        }
-        record
-    }
 }
 
 // Accept only declared fields, correct types, absolute paths, nonblank strings
-// and applicable size/line limits, matching Cingulate's decoder in
-// crates/cingulate-decode/src/access.rs at 6bb5f4d. Malformed requests receive
-// the same named refusal instead of a permissive test-double success.
+// and applicable size/line limits, matching Cingulate's access request decoder.
+// Malformed requests receive the same named refusal instead of a test-double success.
 #[derive(serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum FakeAccessRequest {
@@ -839,17 +821,9 @@ impl FakeCingulate {
             "consent.request" => {
                 let key = match FakeAccessRequest::decode(params)? {
                     FakeAccessRequest::SandboxEscape { sandbox_escape } => {
-                        let key = sandbox_escape.call_key;
-                        let id = match state.asks.get(&key) {
-                            Some(id) => id.clone(),
-                            None => {
-                                let id = state.new_escape_id();
-                                state.asks.insert(key, id.clone());
-                                id
-                            }
-                        };
-                        state.sandbox_requests.insert(id.clone(), params.clone());
-                        return Ok(Some(json!({"elicitation_id":id})));
+                        return Ok(Some(
+                            state.file_sandbox_request(sandbox_escape.call_key, params),
+                        ));
                     }
                     FakeAccessRequest::ToolPermission { call_key, .. } => call_key,
                     FakeAccessRequest::MacosPermission {
@@ -882,6 +856,15 @@ impl FakeCingulate {
                     }
                 };
                 Ok(Some(json!({"elicitation_id":id})))
+            }
+            "consent.get" => {
+                let id = params["elicitation_id"].as_str().unwrap();
+                Ok(state.answers.get(id).cloned().or_else(|| {
+                    state
+                        .sandbox_requests
+                        .contains_key(id)
+                        .then(|| state.sandbox_record(id, "pending", None))
+                }))
             }
             "consent.await" => {
                 let id = params["elicitation_id"].as_str().unwrap();
@@ -951,6 +934,12 @@ struct SharedFake(Arc<FakeCingulate>);
 const ANSWER_APPLICATION_DELAY: Duration = Duration::ZERO;
 
 impl ConsentTransport for SharedFake {
+    #[cfg(unix)]
+    fn sandbox_escape_always(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
+        let advertised = self.0.state.lock().unwrap().sandbox_escape_always;
+        Box::pin(async move { advertised })
+    }
+
     fn call(&self, call: ConsentCall) -> ConsentFuture {
         let fake = Arc::clone(&self.0);
         Box::pin(async move {

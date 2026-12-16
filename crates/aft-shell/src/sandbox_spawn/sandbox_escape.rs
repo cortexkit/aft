@@ -2,6 +2,8 @@
 
 use crate::config::SandboxMode;
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::path::Path;
 use std::path::PathBuf;
 
 pub const REQUIRED_CODE: &str = "sandbox_escape_required";
@@ -27,11 +29,151 @@ pub const APPROVAL_REQUIRED: &str = "Sandbox escape needs approval on an approvi
 
 pub const EXPIRES_IN_MS: u64 = 600_000;
 
+#[cfg(unix)]
+mod grant;
+#[cfg(unix)]
+pub(super) use grant::consume_host_escalation_grant_at;
+#[cfg(all(unix, test))]
+pub(super) use grant::mint_host_escalation_grant_at;
+#[cfg(unix)]
+pub use grant::{mint_host_escalation_grant, mint_host_escape_card, EscapePayload};
+
+#[cfg(unix)]
+pub fn is_registered_worktree_of(root: &Path, worktree: &Path) -> bool {
+    super::host_lane_bounds::registered_worktrees(root)
+        .is_ok_and(|trees| trees.iter().any(|tree| tree == worktree))
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlwaysPrograms {
+    pub project_root: String,
+    pub programs: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_worktrees"
+    )]
+    pub worktrees: Option<Vec<String>>,
+}
+
+#[cfg(unix)]
+fn present_worktrees<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(d).map(Some)
+}
+
+#[cfg(unix)]
+impl AlwaysPrograms {
+    pub fn path_is_representable(path: &str) -> bool {
+        path.starts_with('/') && path.len() <= 1024 && !path.contains('\0')
+    }
+
+    pub fn is_valid(&self) -> bool {
+        let paths_valid = |paths: &[String]| {
+            (1..=32).contains(&paths.len()) && paths.iter().all(|p| Self::path_is_representable(p))
+        };
+        Self::path_is_representable(&self.project_root)
+            && paths_valid(&self.programs)
+            && self.programs.windows(2).all(|pair| pair[0] < pair[1])
+            && self.worktrees.as_ref().is_none_or(|trees| {
+                paths_valid(trees)
+                    && trees.iter().collect::<std::collections::HashSet<_>>().len() == trees.len()
+                    && !trees.contains(&self.project_root)
+            })
+    }
+
+    fn for_project(root: &Path, programs: &std::collections::BTreeSet<PathBuf>) -> Option<Self> {
+        let project_root = root
+            .to_str()
+            .filter(|s| Self::path_is_representable(s))?
+            .to_owned();
+        // Cingulate sorts programs by their path strings, not their components.
+        let mut programs = paths_for_offer(programs.iter())?;
+        programs.sort_unstable();
+        let worktrees = super::host_lane_bounds::registered_worktrees(root)
+            .ok()
+            .and_then(|trees| paths_for_offer(trees.iter()));
+        Some(Self {
+            project_root,
+            programs,
+            worktrees,
+        })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod offer_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn sandbox_escape_program_offer_validates_path_bytes_before_sending() {
+        let programs = BTreeSet::from([PathBuf::from("/a/tool"), PathBuf::from("/a-tool")]);
+        let root = format!("/{}", "a/".repeat(511)) + "a";
+        assert_eq!(root.len(), 1024);
+        let offer = AlwaysPrograms::for_project(Path::new(&root), &programs).unwrap();
+        assert_eq!(offer.project_root, root);
+        assert_eq!(offer.programs, ["/a-tool", "/a/tool"]);
+        assert!(offer.is_valid());
+        assert!(AlwaysPrograms::for_project(Path::new(&format!("{root}a")), &programs).is_none());
+        let invalid = PathBuf::from(std::ffi::OsString::from_vec(b"/bad-\xff".to_vec()));
+        assert!(AlwaysPrograms::for_project(&invalid, &programs).is_none());
+        assert!(AlwaysPrograms::for_project(Path::new("/a"), &BTreeSet::from([invalid])).is_none());
+    }
+}
+
+#[cfg(unix)]
+fn paths_for_offer<'a>(paths: impl ExactSizeIterator<Item = &'a PathBuf>) -> Option<Vec<String>> {
+    if !(1..=32).contains(&paths.len()) {
+        return None;
+    }
+    paths
+        .map(|path| {
+            path.to_str()
+                .filter(|s| AlwaysPrograms::path_is_representable(s))
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// Shared by the two settlement observers. Only the live grant owns this plan;
+/// the database ask retains the card's identity, never the offered paths.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct ProgramOffer {
+    pub member: AlwaysPrograms,
+    save: std::sync::OnceLock<()>,
+    watch: std::sync::OnceLock<()>,
+}
+
+#[cfg(unix)]
+impl ProgramOffer {
+    /// Run synchronously on a blocking thread. Other observers wait for this
+    /// attempt, including an unsuccessful one, before approving the launch.
+    pub fn save_once(&self, save: impl FnOnce()) {
+        self.save.get_or_init(save);
+    }
+
+    pub fn start_watch(&self) -> bool {
+        self.watch.set(()).is_ok()
+    }
+}
+
 #[cfg(any(unix, windows))]
 #[derive(Clone, Debug)]
 pub(super) struct EscapeCardApproval {
     worker_minted: bool,
     approved_escape_card: bool,
+    #[cfg(unix)]
+    pub(super) programs: Option<std::collections::BTreeSet<PathBuf>>,
+    #[cfg(unix)]
+    pub(super) offer: Option<std::sync::Arc<ProgramOffer>>,
+    #[cfg(unix)]
+    pub(super) retained_image: bool,
 }
 
 #[cfg(any(unix, windows))]
@@ -40,16 +182,84 @@ impl EscapeCardApproval {
         Self {
             worker_minted: super::worker_jail_active(),
             approved_escape_card: false,
+            #[cfg(unix)]
+            programs: None,
+            #[cfg(unix)]
+            offer: None,
+            #[cfg(unix)]
+            retained_image: false,
         }
     }
 
     pub(super) fn approval_missing(&self) -> bool {
         // A worker's grant keeps its approval requirement even if the spender
         // is not jailed. A jailed spender also cannot use an ordinary grant.
-        (self.worker_minted || super::worker_jail_active()) && !self.approved_escape_card
+        #[cfg(unix)]
+        let offered_programs = self.offer.is_some();
+        #[cfg(windows)]
+        let offered_programs = false;
+        (offered_programs || self.worker_minted || super::worker_jail_active())
+            && !self.approved_escape_card
     }
 }
 
+#[cfg(unix)]
+pub fn program_offer(
+    ctx: &dyn super::SandboxHost,
+    grant_id: &str,
+) -> Option<std::sync::Arc<ProgramOffer>> {
+    let store = ctx.escalation_grants().inner_lock();
+    let grant = store.grants.get(grant_id)?;
+    (!grant.consumed && std::time::Instant::now() < grant.expires_at)
+        .then(|| grant.escape_card.offer.clone())
+        .flatten()
+}
+
+/// Freeze the offered member once, when filing the card for this token.
+#[cfg(unix)]
+pub fn make_program_offer(
+    ctx: &dyn super::SandboxHost,
+    grant_id: &str,
+) -> Option<std::sync::Arc<ProgramOffer>> {
+    let (root, programs) = {
+        let mut store = ctx.escalation_grants().inner_lock();
+        let grant = store.grants.get_mut(grant_id)?;
+        (grant.root.clone(), grant.escape_card.programs.take()?)
+    };
+    let member = AlwaysPrograms::for_project(&root, &programs)?;
+    let mut store = ctx.escalation_grants().inner_lock();
+    let grant = store.grants.get_mut(grant_id)?;
+    if grant.consumed || std::time::Instant::now() >= grant.expires_at {
+        return None;
+    }
+    let offer = std::sync::Arc::new(ProgramOffer {
+        member,
+        save: Default::default(),
+        watch: Default::default(),
+    });
+    grant.escape_card.offer = Some(offer.clone());
+    Some(offer)
+}
+
+#[cfg(unix)]
+pub fn refuse_host_escape(ctx: &dyn super::SandboxHost, grant_id: &str) {
+    let mut store = ctx.escalation_grants().inner_lock();
+    if let Some(grant) = store
+        .grants
+        .get_mut(grant_id)
+        .filter(|grant| !grant.consumed)
+    {
+        grant.escape_card.offer = None;
+        grant.consumed = true;
+        grant.refused = true;
+        grant.provider_snapshot = None;
+    }
+    let payloads = store.take_unclaimable_payloads(std::time::Instant::now());
+    drop(store);
+    super::delete_unclaimable_payloads(payloads);
+}
+
+#[cfg(any(unix, windows))]
 pub fn retain_host_escalation_for_escape(
     ctx: &dyn super::SandboxHost,
     grant_id: &str,

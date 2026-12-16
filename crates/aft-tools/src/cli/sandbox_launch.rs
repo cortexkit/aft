@@ -30,6 +30,19 @@ mod windows;
 
 pub const SANDBOX_UNAVAILABLE_EXIT_CODE: i32 = 78;
 
+#[cfg(unix)]
+pub(crate) fn managed_path_backend(
+) -> Option<aft::bash_permissions::host_lane_analyzer::ManagedPathBackend> {
+    use aft::bash_permissions::host_lane_analyzer::ManagedPathBackend;
+    #[cfg(target_os = "macos")]
+    // The launcher applies Seatbelt for every non-Off mode and fails closed on error.
+    return Some(ManagedPathBackend::Seatbelt);
+    #[cfg(target_os = "linux")]
+    return bubblewrap::available().then_some(ManagedPathBackend::Bubblewrap);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    return None;
+}
+
 #[derive(Debug)]
 pub struct SandboxLaunchError {
     message: String,

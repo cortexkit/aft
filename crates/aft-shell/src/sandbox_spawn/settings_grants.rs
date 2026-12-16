@@ -1,9 +1,21 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub(super) fn absolute_env_path(name: &str) -> Option<PathBuf> {
     crate::environment::non_empty_os_var(name)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn candidate_paths(
+    home: &Path,
+    xdg_config_home: Option<&Path>,
+) -> impl Iterator<Item = PathBuf> {
+    std::iter::once(home.join(".config/cortexkit")).chain(
+        xdg_config_home
+            .filter(|path| path.is_absolute())
+            .map(|base| base.join("cortexkit")),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -26,11 +38,7 @@ fn add_existing_from(
 ) -> Result<(), String> {
     // Landlock is additive: settings need explicit grants, not just no deny.
     // Missing folders stay missing; granting their parents would expose credentials.
-    for path in std::iter::once(home.join(".config/cortexkit")).chain(
-        xdg_config_home
-            .filter(|path| path.is_absolute())
-            .map(|base| base.join("cortexkit")),
-    ) {
+    for path in candidate_paths(home, xdg_config_home) {
         if path.is_dir() {
             let path = path.canonicalize().map_err(|error| error.to_string())?;
             profile.read_allow.push(path.clone());

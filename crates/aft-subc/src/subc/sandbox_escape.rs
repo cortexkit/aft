@@ -9,6 +9,8 @@ use super::*;
 use crate::config::{SandboxEscape, SandboxMode};
 use crate::db::access_asks::{self as asks, Permission};
 use crate::db::sandbox_escape_records::{self as records, NewRecord};
+#[cfg(unix)]
+use aft_engine::sandbox_spawn::sandbox_escape::AlwaysPrograms;
 use aft_engine::sandbox_spawn::sandbox_escape::{EscapePlan, REFUSED_CODE};
 use std::collections::HashMap;
 use subc_protocol::scope::{ScopeKind, ScopeStamp};
@@ -16,6 +18,16 @@ use subc_protocol::scope::{ScopeKind, ScopeStamp};
 const RUN_ONCE: &str = "run_once";
 const ALLOWED_BY_SETTING: &str = "allowed_by_setting";
 const DECLINE: &str = "decline";
+#[cfg(unix)]
+const ALWAYS_PROGRAMS: &str = "always_programs";
+#[cfg(unix)]
+const LIVE_ESCAPE_ONLY: &str = "_live_escape_only";
+#[cfg(unix)]
+pub(super) const ALWAYS_CAPABILITY: &str = "sandbox-escape-always/v1";
+
+#[cfg(unix)]
+#[path = "sandbox_escape/program_offer.rs"]
+mod program_offer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -23,7 +35,7 @@ pub enum CardKind {
     SandboxEscape,
 }
 
-/// The exact closed object accepted by Cingulate 0.28.0.
+/// The closed sandbox-escape request object accepted by Cingulate.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CardFields {
@@ -35,6 +47,20 @@ pub struct CardFields {
     pub background: bool,
     pub reason: String,
     pub expires_in_ms: u64,
+    #[cfg(unix)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_offer"
+    )]
+    pub always_programs: Option<AlwaysPrograms>,
+}
+
+#[cfg(unix)]
+fn present_offer<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<AlwaysPrograms>, D::Error> {
+    AlwaysPrograms::deserialize(d).map(Some)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -68,6 +94,14 @@ impl CardFields {
             .contains(&self.expires_in_ms)
         {
             return Err("expires_in_ms is out of range");
+        }
+        #[cfg(unix)]
+        if self
+            .always_programs
+            .as_ref()
+            .is_some_and(|offer| !offer.is_valid())
+        {
+            return Err("always_programs is not a valid program offer");
         }
         Ok(())
     }
@@ -373,6 +407,7 @@ pub fn is_escape(permission: &Permission) -> bool {
 
 #[cfg(any(unix, windows))]
 pub(super) fn approve_worker_grant(call: &HeldCall, permission: &Permission) {
+    #[cfg(windows)]
     if !access_grants::alfonso_worker(&call.identity) {
         return;
     }
@@ -433,6 +468,8 @@ fn fields(call_key: &str, permission: &Permission) -> CardFields {
         background: *background,
         reason: reason.clone(),
         expires_in_ms: aft_engine::sandbox_spawn::sandbox_escape::EXPIRES_IN_MS,
+        #[cfg(unix)]
+        always_programs: None,
     }
 }
 
@@ -461,18 +498,85 @@ pub fn decode_elicitation_id(request: &Value, result: &Value) -> Result<String, 
 }
 
 pub fn decode_record(record: &Value) -> Result<Settlement, ConsentError> {
+    decode_answer(record, None).map(|(settled, _)| settled)
+}
+
+#[cfg(unix)]
+pub(super) fn decode_for_prep(
+    prep: &Prepared,
+    record: &Value,
+    elicitation: &str,
+) -> Result<(Settlement, Option<bool>), ConsentError> {
+    if !is_escape(&prep.grant) {
+        return super::decode_record(record).map(|settled| (settled, None));
+    }
+    let offer = prep.request["sandbox_escape"].get(ALWAYS_PROGRAMS);
+    // The local offer, not the echoed card body, determines which flag is legal.
+    let decoded = decode_answer(record, offer.map(|offer| offer.get("worktrees").is_some()))?;
+    if decoded.1.is_some()
+        && (record["elicitation_id"].as_str() != Some(elicitation)
+            || record["sandbox_escape"]["call_key"].as_str() != Some(prep.call_key.as_str()))
+    {
+        return Ok((
+            Settlement::Refused(aft_engine::sandbox_spawn::sandbox_escape::DECLINED_CODE.into()),
+            None,
+        ));
+    }
+    Ok(decoded)
+}
+
+#[cfg(not(unix))]
+pub(super) fn decode_for_prep(
+    _prep: &Prepared,
+    record: &Value,
+    _elicitation: &str,
+) -> Result<(Settlement, Option<bool>), ConsentError> {
+    super::decode_record(record).map(|settled| (settled, None))
+}
+
+pub fn decode_answer(
+    record: &Value,
+    #[cfg_attr(not(unix), allow(unused_variables))] offered_worktrees: Option<bool>,
+) -> Result<(Settlement, Option<bool>), ConsentError> {
     let record: RequesterRecord = serde_json::from_value(record.clone())
         .map_err(|_| super::malformed("the sandbox escape record is not understood"))?;
-    match record.state.as_str() {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut save_worktrees = None;
+    #[cfg(unix)]
+    let flag = record.metadata.get("include_worktrees");
+    let run_once_valid = || {
+        #[cfg(unix)]
+        if flag.is_some() {
+            return false;
+        }
+        answered_by_person(&record)
+    };
+    let declined =
+        || Settlement::Refused(aft_engine::sandbox_spawn::sandbox_escape::DECLINED_CODE.into());
+    let allow = || Settlement::Allow {
+        scope: false,
+        by_user: true,
+    };
+    let result = match record.state.as_str() {
         "pending" => Ok(Settlement::Pending),
         "answered" => match record.answered_choice_id.as_deref() {
-            Some(RUN_ONCE) if answered_by_person(&record) => Ok(Settlement::Allow {
-                scope: false,
-                by_user: true,
-            }),
-            Some(RUN_ONCE | DECLINE) => Ok(Settlement::Refused(
-                aft_engine::sandbox_spawn::sandbox_escape::DECLINED_CODE.into(),
-            )),
+            Some(RUN_ONCE) if run_once_valid() => Ok(allow()),
+            #[cfg(unix)]
+            Some(ALWAYS_PROGRAMS) if answered_by_person(&record) => {
+                save_worktrees = match (offered_worktrees, flag) {
+                    (Some(true), Some(flag)) => flag.as_bool(),
+                    (Some(false), None) => Some(false),
+                    _ => None,
+                };
+                Ok(if save_worktrees.is_some() {
+                    allow()
+                } else {
+                    declined()
+                })
+            }
+            #[cfg(unix)]
+            Some(ALWAYS_PROGRAMS) => Ok(declined()),
+            Some(RUN_ONCE | DECLINE) => Ok(declined()),
             _ => Err(super::malformed("the sandbox escape answer is unknown")),
         },
         "expired" => Ok(Settlement::Refused(
@@ -482,7 +586,72 @@ pub fn decode_record(record: &Value) -> Result<Settlement, ConsentError> {
             aft_engine::sandbox_spawn::sandbox_escape::WITHDRAWN_CODE.into(),
         )),
         _ => Err(super::malformed("the sandbox escape state is unknown")),
+    }?;
+    Ok((result, save_worktrees))
+}
+
+/// A resend of a live-only card starts at the saved ask, not at command
+/// preparation. In particular it must not run a provider or mint a new token.
+#[cfg(unix)]
+pub(in crate::subc) async fn resume_live_escape(call: &HeldCall) -> Option<(Response, String)> {
+    argument(&call.arguments)?;
+    if args(&call.arguments)
+        .get("permissions_granted")
+        .and_then(Value::as_array)
+        .is_some_and(|grants| {
+            grants
+                .iter()
+                .any(|grant| grant.as_str().is_some_and(|id| id.starts_with("esc_")))
+        })
+    {
+        return None;
     }
+    let key = AskKey {
+        scope: access_grants::scope_key(&call.identity),
+        args_hash: args_hash(&call.identity, &call.tool, &call.arguments),
+    };
+    let grant = with_db(call, move |conn, _| {
+        Ok(asks::get(conn, &key)?.and_then(|row| {
+            row.request
+                .as_ref()
+                .is_some_and(recovery_is_live_only)
+                .then_some(row.pending)
+                .flatten()
+        }))
+    })
+    .await
+    .ok()??;
+    let Permission::SandboxEscape {
+        command,
+        cwd,
+        permissions,
+        shell,
+        escapes_level,
+        background,
+        reason,
+    } = grant
+    else {
+        return None;
+    };
+    let plan = EscapePlan {
+        grant_id: permissions.into_iter().next()?,
+        command,
+        cwd,
+        shell,
+        escapes_level: serde_json::from_value(json!(escapes_level)).ok()?,
+        background,
+        reason,
+    };
+    use aft_engine::sandbox_spawn::sandbox_escape::{APPROVAL_REQUIRED, REQUIRED_CODE};
+    Some((
+        Response::error_with_data(
+            &call.request_id,
+            REQUIRED_CODE,
+            APPROVAL_REQUIRED,
+            json!({"sandbox_escape": plan}),
+        ),
+        String::new(),
+    ))
 }
 
 fn answered_by_person(record: &RequesterRecord) -> bool {
@@ -500,6 +669,7 @@ fn answered_by_person(record: &RequesterRecord) -> bool {
 
 /// Prepare a sandbox card in the same access_asks row machinery as a shell
 /// permission. The row's added variant remains readable as Shell by old builds.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare(
     conn: &rusqlite::Connection,
     identity: &RouteIdentity,
@@ -508,6 +678,7 @@ pub fn prepare(
     permission: &Permission,
     own_holder: Option<&str>,
     card_check: CardCheck,
+    offer_context: Option<(&AppContext, bool)>,
 ) -> rusqlite::Result<Prep> {
     let stamp =
         consent_stamp(identity).expect("sandbox escape preflight requires an approval scope");
@@ -519,7 +690,8 @@ pub fn prepare(
     };
     let selector = selector(stamp);
     if let Some(record) = asks::get(conn, &key)? {
-        if let (Some(call_key), Some(request), Some(grant)) = (
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        if let (Some(call_key), Some(mut request), Some(grant)) = (
             record.call_key.clone(),
             record
                 .request
@@ -527,6 +699,31 @@ pub fn prepare(
                 .filter(|request| presence::matches(request, card_check)),
             record.pending.clone(),
         ) {
+            #[cfg(unix)]
+            let grant = if recovery_is_live_only(&request) {
+                if let Some((ctx, _)) = offer_context {
+                    if let Some(offer) = program_offer::existing(ctx, &grant) {
+                        request
+                            .as_object_mut()
+                            .expect("escape request is an object")
+                            .remove(LIVE_ESCAPE_ONLY);
+                        request["sandbox_escape"][ALWAYS_PROGRAMS] = json!(&offer.member);
+                    }
+                    if grant != *permission {
+                        program_offer::refuse(ctx, permission);
+                    }
+                }
+                // This card cannot accept a replacement token, including on
+                // a retry after the process that filed it has gone away.
+                if recovery_is_live_only(&request) {
+                    asks::discard(conn, &key)?;
+                    return Ok(Prep::LostEscape);
+                }
+                grant
+            } else {
+                refreshed_grant(conn, &key, &call_key, &request, grant, permission)?
+            };
+            #[cfg(not(unix))]
             let grant = refreshed_grant(conn, &key, &call_key, &request, grant, permission)?;
             return Ok(Prep::Ask(Prepared {
                 key,
@@ -545,13 +742,26 @@ pub fn prepare(
         }
     }
     let call_key = new_call_key();
-    let request = request_params(&call_key, permission, card_check);
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut request = request_params(&call_key, permission, card_check);
+    #[cfg(unix)]
+    if let Some((ctx, true)) = offer_context {
+        if ctx.grant_revoke_gate().programs_ready()
+            && crate::db::program_grants::writable_store(conn).unwrap_or(false)
+        {
+            if let Some(offer) = program_offer::freeze(ctx, permission) {
+                request["sandbox_escape"][ALWAYS_PROGRAMS] = json!(&offer.member);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = offer_context;
     asks::open_permission(
         conn,
         &key,
         &call_key,
         &serde_json::to_value(&selector).expect("scope selector is JSON"),
-        &request,
+        &stored_request(&request),
         permission,
         crate::db::call_ledger::now_ms(),
     )?;
@@ -586,6 +796,72 @@ pub fn prepare(
         selector,
         grant: permission.clone(),
     }))
+}
+
+pub(super) fn stored_request(request: &Value) -> Value {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut stored = request.clone();
+    #[cfg(unix)]
+    if let Some(fields) = stored
+        .get_mut("sandbox_escape")
+        .and_then(Value::as_object_mut)
+    {
+        if fields.remove(ALWAYS_PROGRAMS).is_some() {
+            // A restart may see this card id, but must never rebuild its offer
+            // or attach a fresh token to an already-approved invocation.
+            stored[LIVE_ESCAPE_ONLY] = json!(true);
+        }
+    }
+    stored
+}
+
+#[cfg(unix)]
+pub(super) fn recovery_is_live_only(request: &Value) -> bool {
+    request.get(LIVE_ESCAPE_ONLY).is_some()
+}
+
+pub(super) fn refuse_token(call: &HeldCall, grant: &Permission) {
+    #[cfg(unix)]
+    if is_escape(grant) {
+        if let Some(ctx) = call.executor.actor_context(&call.identity.root) {
+            program_offer::refuse(&ctx, grant);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (call, grant);
+}
+
+pub(super) fn watch_offer(
+    call: &HeldCall,
+    prep: &Prepared,
+    elicitation: &str,
+    transport: Arc<dyn ConsentTransport>,
+) {
+    #[cfg(unix)]
+    program_offer::watch(call, prep, elicitation, transport);
+    #[cfg(not(unix))]
+    let _ = (call, prep, elicitation, transport);
+}
+
+pub(super) async fn save_observed(
+    call: &HeldCall,
+    prep: &Prepared,
+    elicitation: &str,
+    settled: Settlement,
+    save_worktrees: Option<bool>,
+) -> Settlement {
+    if let Some(include) = save_worktrees {
+        #[cfg(unix)]
+        if program_offer::save(call, prep, elicitation, include).await {
+            return settled;
+        }
+        #[cfg(not(unix))]
+        let _ = (call, prep, elicitation, include);
+        return Settlement::Refused(
+            aft_engine::sandbox_spawn::sandbox_escape::DECLINED_CODE.into(),
+        );
+    }
+    settled
 }
 
 fn escape_record(

@@ -270,6 +270,11 @@ pub trait ConsentTransport: Send + Sync {
         Box::pin(async { false })
     }
 
+    #[cfg(unix)]
+    fn sandbox_escape_always(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
+        Box::pin(async { false })
+    }
+
     /// Apply a reply before asynchronous transport cleanup can release or
     /// delay the held call. Simple transports have no separate cleanup phase.
     fn call_with_receipt(&self, call: ConsentCall, receipt: ConsentReceipt) -> ConsentFuture {
@@ -797,6 +802,27 @@ impl ConsentTransport for SharedSubcConsent {
         Box::pin(Arc::clone(&self.0).send_with_receipt(call, Some(receipt)))
     }
 
+    #[cfg(unix)]
+    fn sandbox_escape_always(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
+        let transport = Arc::clone(&self.0);
+        Box::pin(async move {
+            let Ok(consumer) = transport.consumer().await else {
+                return false;
+            };
+            consumer.catalog_list().await.is_ok_and(|catalog| {
+                catalog.modules.iter().any(|module| {
+                    module.is_running()
+                        && module.module_id == CINGULATE_MODULE_ID
+                        && module.capabilities.as_ref().is_some_and(|caps| {
+                            caps.provides
+                                .iter()
+                                .any(|claim| claim == sandbox_escape::ALWAYS_CAPABILITY)
+                        })
+                })
+            })
+        })
+    }
+
     fn withdraw_idle(&self, id: String, timeout: Duration) -> ConsentFuture {
         Box::pin(expiry::withdraw_on_own_route(
             Arc::clone(&self.0),
@@ -1201,8 +1227,14 @@ async fn try_apply_covering_grant(
     let covered: bool = tokio::task::spawn_blocking(move || {
         let conn = db.lock().ok()?;
         let scope = access_grants::policy_scope_key(&identity);
-        let grants = crate::db::access_grants::list(&conn, &scope).ok()?;
-        Some(grants.into_iter().any(|grant| {
+        let rows = crate::db::access_grants::list_for_policy(
+            &conn,
+            &scope,
+            ctx.grant_revoke_gate().hold_person(),
+            |_| false,
+        )
+        .ok()?;
+        Some(rows.grants.into_iter().any(|grant| {
             grant.operation == pending.operation && grant.covers(pending.operation, &pending.path)
         }))
     })
@@ -1574,7 +1606,7 @@ impl ClaimedAsk {
                         &holder,
                         &original.call_key,
                         Some(&elicitation),
-                        &original.request,
+                        &sandbox_escape::stored_request(&original.request),
                         &original.grant,
                     ),
                     None => asks::consume(&conn, &key, &holder),
@@ -1879,6 +1911,9 @@ pub enum Prep {
     Ask(Prepared),
     /// Another dispatch of the same call is running with this call's approvals.
     Busy,
+    /// The process that owned the offered escape token is gone.
+    #[cfg(unix)]
+    LostEscape,
 }
 
 pub fn selector(stamp: &subc_protocol::scope::ScopeStamp) -> ScopeSelector {
@@ -1897,7 +1932,7 @@ fn operation_name(operation: AccessOperation) -> &'static str {
 }
 
 impl HeldCall {
-    fn card_check(&self) -> Option<CardCheck> {
+    pub(super) fn card_check(&self) -> Option<CardCheck> {
         // A held call can outlive the configuration it was dispatched with.
         self.executor
             .actor_context(&self.identity.root)
@@ -1931,22 +1966,45 @@ fn with_head_policy<T, R>(
     db: &std::sync::Mutex<crate::db::TrackedConnection>,
     ctx: &AppContext,
     identity: &RouteIdentity,
-    needed: bool,
+    requested: Option<&AccessGrant>,
     check: impl Fn(Option<AccessPolicy>) -> R,
     commit: impl FnOnce(&rusqlite::Connection, R) -> rusqlite::Result<T>,
 ) -> Result<T, String> {
     let storage = ctx.storage_dir();
+    let gate = ctx.grant_revoke_gate();
+    let waited = std::cell::Cell::new(false);
+    let timed_out = std::cell::Cell::new(false);
     access_grants::resolve_unlocked(
         db,
         |conn| {
-            if needed {
-                access_grants::consent_head_snapshot(conn, identity)
-                    .map_err(|error| error.to_string())
+            if let Some(requested) = requested {
+                access_grants::consent_head_snapshot(
+                    conn,
+                    identity,
+                    timed_out.get() || gate.hold_person(),
+                    requested,
+                )
+                .map_err(|error| error.to_string())
             } else {
                 Ok(access_grants::HeadSnapshot::default())
             }
         },
-        |head| check(head.resolve(&storage)),
+        |head| {
+            let policy = head.resolve(&storage);
+            if head.person_could_cover()
+                && requested
+                    .is_some_and(|grant| head_policy(policy.as_ref(), grant) != HeadPolicy::Allow)
+                && !waited.replace(true)
+            {
+                timed_out
+                    .set(!gate.wait_for_drain(
+                        crate::bounded_io::current().map(|budget| budget.deadline),
+                    ));
+                // resolve_unlocked re-reads after a drain and discards this result
+                // if the stored authority changed. A timeout uses the ungated copy.
+            }
+            check(policy)
+        },
         |conn, checked| commit(conn, checked).map_err(|error| error.to_string()),
         || POISONED.to_string(),
     )
@@ -1984,7 +2042,7 @@ pub fn prepare(
         db,
         ctx,
         identity,
-        worker,
+        worker.then_some(grant),
         |head| head,
         |conn, head| {
             prepare_locked(
@@ -2115,11 +2173,6 @@ fn prepare_shell(
     own_holder: Option<&str>,
     card_check: CardCheck,
 ) -> rusqlite::Result<Prep> {
-    if sandbox_escape::is_escape(permission) {
-        return sandbox_escape::prepare(
-            conn, identity, tool, arguments, permission, own_holder, card_check,
-        );
-    }
     let stamp = identity
         .scope
         .as_ref()
@@ -2629,6 +2682,7 @@ fn consent_call(
 }
 
 async fn withdraw(call: &HeldCall, prep: &Prepared, elicitation: &str) {
+    sandbox_escape::refuse_token(call, &prep.grant);
     if let Some(transport) = transport() {
         if let Err(error) = transport
             .call(consent_call(
@@ -2688,6 +2742,7 @@ async fn withdraw(call: &HeldCall, prep: &Prepared, elicitation: &str) {
 }
 
 async fn discard(call: &HeldCall, prep: &Prepared) {
+    sandbox_escape::refuse_token(call, &prep.grant);
     // A retry after changing approvals.card_check can replace an open card for
     // the same arguments. Settling the old card must not delete its replacement.
     let key = prep.key.clone();
@@ -2739,6 +2794,18 @@ pub async fn hold(
         ),
         None => None,
     };
+    #[cfg(unix)]
+    let advertised_always = if sandbox_escape::is_escape(&asked) {
+        if let Some(transport) = sandbox_escape::card_transport() {
+            tokio::time::timeout(UNARY_TIMEOUT, transport.sandbox_escape_always())
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     let prepared = with_db_handle(call, move |db, ctx| match &asked {
         Permission::File(grant) => prepare(
             db,
@@ -2750,7 +2817,24 @@ pub async fn hold(
             directory_scope.as_ref().expect("file scope was probed"),
             own_holder.as_deref(),
         ),
-        Permission::Shell { .. } | Permission::SandboxEscape { .. } => {
+        Permission::SandboxEscape { .. } => {
+            let conn = db.lock().map_err(|error| error.to_string())?;
+            sandbox_escape::prepare(
+                &conn,
+                &identity,
+                &tool,
+                &arguments,
+                &asked,
+                own_holder.as_deref(),
+                ctx.config_unpinned().approvals.card_check,
+                #[cfg(unix)]
+                Some((ctx, advertised_always)),
+                #[cfg(not(unix))]
+                None,
+            )
+            .map_err(|error| error.to_string())
+        }
+        Permission::Shell { .. } => {
             let conn = db.lock().map_err(|error| error.to_string())?;
             prepare_shell(
                 &conn,
@@ -2767,6 +2851,10 @@ pub async fn hold(
     .await;
     let prep = match prepared {
         Ok(Prep::Ask(prep)) => prep,
+        #[cfg(unix)]
+        Ok(Prep::LostEscape) => {
+            return Hold::Answer(sandbox_escape::unavailable_answer(call));
+        }
         Ok(Prep::Busy) => {
             let other = (call.card_check() == Some(flight.card_check))
                 .then(|| flight.other_settled(false))
@@ -2859,6 +2947,7 @@ pub async fn hold(
         withdraw_covered_ask(&covered, &covering).await;
     }
     sandbox_escape::note_filed(call, &prep, &elicitation).await;
+    sandbox_escape::watch_offer(call, &prep, &elicitation, Arc::clone(&transport));
     // Await at least once, even with no budget left, so an ask that already
     // settled (a retry after the answer) is applied rather than parked.
     let mut first = true;
@@ -2901,13 +2990,15 @@ pub async fn hold(
             ),
             Box::new(move |record| {
                 Box::pin(async move {
-                    if let Ok(settled) = decode_record(&record) {
-                        if settled != Settlement::Pending {
+                    if let Ok(decoded) =
+                        sandbox_escape::decode_for_prep(&receipt_prep, &record, &ask_id)
+                    {
+                        if decoded.0 != Settlement::Pending {
                             receipt_settled.store(true, Ordering::SeqCst);
                             let check = receipt_call.card_check().unwrap_or_default();
                             let other = (check == receipt_flight.card_check
                                 && presence::matches(&receipt_prep.request, check)
-                                && (!matches!(settled, Settlement::Allow { .. })
+                                && (!matches!(decoded.0, Settlement::Allow { .. })
                                     || presence::accepts(&receipt_prep.request, &record, check)))
                             .then(|| receipt_flight.other_settled(true))
                             .flatten();
@@ -2924,14 +3015,14 @@ pub async fn hold(
                             }
                             log_consent(
                                 &receipt_call.identity.session,
-                                ConsentEvent::Settled(&settled),
+                                ConsentEvent::Settled(&decoded.0),
                                 &ask_id,
                                 &receipt_prep.grant,
                             );
                             let result = finish(
                                 &receipt_call,
                                 &receipt_prep,
-                                settled,
+                                decoded,
                                 &record,
                                 check,
                                 receipt_retry,
@@ -3006,14 +3097,17 @@ pub async fn hold(
             return result;
         }
         match reply.map(|reply| {
-            reply.and_then(|record| decode_record(&record).map(|settled| (settled, record)))
+            reply.and_then(|record| {
+                sandbox_escape::decode_for_prep(&prep, &record, &elicitation)
+                    .map(|decoded| (decoded, record))
+            })
         }) {
-            None | Some(Ok((Settlement::Pending, _))) => {}
-            Some(Ok((settled, record))) => {
+            None | Some(Ok(((Settlement::Pending, _), _))) => {}
+            Some(Ok((decoded, record))) => {
                 return finish(
                     call,
                     &prep,
-                    settled,
+                    decoded,
                     &record,
                     call.card_check().unwrap_or_default(),
                     retry_after_deadline,
@@ -3059,7 +3153,7 @@ pub enum Applied {
 async fn finish(
     call: &HeldCall,
     prep: &Prepared,
-    settled: Settlement,
+    (settled, save_worktrees): (Settlement, Option<bool>),
     record: &Value,
     check: CardCheck,
     retry_after_deadline: Arc<AtomicBool>,
@@ -3082,6 +3176,8 @@ async fn finish(
         discard(call, prep).await;
         return presence_answer(call, &prep.grant);
     }
+    let settled =
+        sandbox_escape::save_observed(call, prep, elicitation, settled, save_worktrees).await;
     sandbox_escape::note_settlement(call, prep, &settled, elicitation).await;
     if call.identity.run_owner.is_some() {
         if call
@@ -3307,7 +3403,8 @@ pub fn apply_allow(
         }
     };
     let mut granted_card = None;
-    let result = with_head_policy(db, ctx, identity, !by_user, check, |conn, checked| {
+    let requested = if by_user { None } else { grant.file() };
+    let result = with_head_policy(db, ctx, identity, requested, check, |conn, checked| {
         let mut apply = || -> rusqlite::Result<Applied> {
             let tx = rusqlite::Transaction::new_unchecked(
                 conn,
@@ -3489,6 +3586,14 @@ pub static REATTACHED: LazyLock<StdMutex<HashSet<(String, String, u64)>>> =
     LazyLock::new(|| StdMutex::new(HashSet::new()));
 
 pub fn open_prepared(record: asks::AskRecord) -> Option<(Prepared, Option<String>)> {
+    #[cfg(unix)]
+    if record
+        .request
+        .as_ref()
+        .is_some_and(sandbox_escape::recovery_is_live_only)
+    {
+        return None;
+    }
     Some((
         Prepared {
             key: record.key,

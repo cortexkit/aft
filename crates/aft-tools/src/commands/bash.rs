@@ -10,6 +10,9 @@ use crate::context::AppContext;
 use crate::protocol::ERROR_PERMISSION_REQUIRED;
 use crate::protocol::{RawRequest, Response};
 
+#[cfg(unix)]
+mod host_lane;
+
 // Foreground bash no longer has a 30s default kill cap. When `params.timeout`
 // is `None`, the spawn path passes `None` through and the registry applies
 // `DEFAULT_BG_TIMEOUT` (30 min) — same default as explicit `background: true`.
@@ -73,6 +76,23 @@ fn hard_kill_for(params: &BashParams) -> crate::bash_background::HardKill {
 }
 
 pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
+    handle_with_preflight(
+        req,
+        ctx,
+        #[cfg(unix)]
+        crate::shell_env_provider::host_preflight,
+    )
+}
+
+fn handle_with_preflight(
+    req: &RawRequest,
+    ctx: &AppContext,
+    #[cfg(unix)] host_preflight: impl FnOnce(
+        &AppContext,
+        &Path,
+        &mut HashMap<String, String>,
+    ) -> host_lane::ProviderPreflight,
+) -> Response {
     super::register_shell_handlers();
     let launch_started = std::time::Instant::now();
     let raw_params = req
@@ -124,13 +144,22 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
     let _runon_timings =
         remote_requested.then(|| crate::bash_background::RunonTimingScope::start(launch_started));
     let principal = crate::sandbox_spawn::current_authenticated_principal();
+    #[cfg(any(unix, windows))]
+    let host_grant_id = params
+        .permissions_granted
+        .iter()
+        .find(|grant| grant.starts_with("esc_"));
     let host_requested = params.escape_sandbox.is_some();
+    #[cfg(unix)]
+    let host_requested = host_requested || host_grant_id.is_some();
     if let Some(reason) = params.escape_sandbox.as_deref() {
         if let Some(refusal) =
             aft_engine::sandbox_spawn::sandbox_escape::validate_fields(&params.command, reason)
         {
             return Response::error(&req.id, refusal.code, refusal.message);
         }
+    }
+    if host_requested {
         if remote_requested {
             return Response::error(
                 &req.id,
@@ -161,7 +190,7 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         );
     }
     if let Some(requirement) = sandbox_requirement {
-        let tier = if params.escape_sandbox.is_some() {
+        let tier = if host_requested {
             crate::sandbox_spawn::RequestedSandboxTier::Host
         } else {
             crate::sandbox_spawn::RequestedSandboxTier::Native
@@ -314,6 +343,13 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         },
     };
 
+    if host_requested && remote.is_some() {
+        return Response::error(
+            &req.id,
+            aft_engine::sandbox_spawn::sandbox_escape::REFUSED_CODE,
+            aft_engine::sandbox_spawn::sandbox_escape::LOCAL_ONLY,
+        );
+    }
     if let Some(launch) = remote.as_mut() {
         // Submission counts only the session's saved grants: a worker's plan
         // grants were saved by its catalog fetch.
@@ -332,10 +368,6 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         }
         launch.configured_env_names = configured_env_names;
     }
-    let host_grant_id = params
-        .permissions_granted
-        .iter()
-        .find(|grant| grant.starts_with("esc_"));
     #[cfg(windows)]
     let (resolved_shell, pinned_shell) =
         if host_requested && crate::sandbox_spawn::sandbox_required(ctx) {
@@ -496,11 +528,12 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
     let mut host_provider_failure: Option<String> = None;
     #[cfg(not(unix))]
     let host_provider_failure: Option<String> = None;
-    if let Some(reason) = params
-        .escape_sandbox
-        .clone()
-        .filter(|_| crate::sandbox_spawn::sandbox_required(ctx))
-    {
+    #[cfg(unix)]
+    let mut list_scanner_checked = false;
+    #[cfg(not(unix))]
+    let list_scanner_checked = false;
+    #[cfg(any(unix, windows))]
+    if host_requested && crate::sandbox_spawn::sandbox_required(ctx) {
         let configured_root = ctx
             .config()
             .project_root
@@ -527,7 +560,10 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
             }
         };
         #[cfg(unix)]
-        let shell_path = std::fs::canonicalize(&shell_path).unwrap_or_else(|_| shell_path.clone());
+        let shell_spelling = &shell_path;
+        #[cfg(unix)]
+        let shell_path =
+            std::fs::canonicalize(shell_spelling).unwrap_or_else(|_| shell_spelling.clone());
         #[cfg(windows)]
         let (cwd, shell_path) = (
             aft_engine::windows_path::normalize_windows_path(&cwd),
@@ -549,9 +585,11 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
             }
         };
         let no_responder = crate::bash_permissions::no_shell_permission_responder();
-        if no_responder || host_grant_id.is_none() {
-            // Host questions come before escape approval. A call without a
-            // host responder still needs a safety scan before approval and launch.
+        if params.escape_sandbox.is_some() && (no_responder || host_grant_id.is_none()) {
+            // Host questions come before escape approval, including approval
+            // from the project's program list on Unix. Without a host responder,
+            // keep safety asks but leave ordinary host-pattern approval to the
+            // escape card or, on Unix, the saved program list.
             let scan = || {
                 scanner_permission_asks(
                     &params,
@@ -597,28 +635,30 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         let child_storage =
             crate::bash_background::storage_dir(ctx.config().storage_dir.as_deref());
         #[cfg(unix)]
-        let mut environment = {
-            let mut overrides = params.env.clone();
-            if req.worker_session() {
-                if let Err(error) =
-                    crate::agent_child_env::inject_worker_host_shims(&child_storage, &mut overrides)
-                {
-                    return Response::error(&req.id, "child_environment_unavailable", error);
-                }
-            }
-            crate::sandbox_spawn::approved_payload_environment(&overrides, &std::env::temp_dir())
-        };
         if let Some(grant_id) = host_grant_id {
-            #[cfg(unix)]
-            if let Some(snapshot) = crate::sandbox_spawn::frozen_provider_approval(
+            let environment = if let Some(snapshot) = crate::sandbox_spawn::frozen_provider_approval(
                 ctx,
                 grant_id,
                 &principal,
                 &params.env,
             ) {
-                environment = snapshot.environment;
                 host_provider_failure = snapshot.failure;
-            }
+                snapshot.environment
+            } else {
+                let mut overrides = params.env.clone();
+                if req.worker_session() {
+                    if let Err(error) = crate::agent_child_env::inject_worker_host_shims(
+                        &child_storage,
+                        &mut overrides,
+                    ) {
+                        return Response::error(&req.id, "child_environment_unavailable", error);
+                    }
+                }
+                crate::sandbox_spawn::approved_payload_environment(
+                    &overrides,
+                    &std::env::temp_dir(),
+                )
+            };
             host_escalation = Some(crate::sandbox_spawn::HostEscalationAttempt {
                 grant_id: grant_id.clone(),
                 command: execution_command.as_bytes().to_vec(),
@@ -629,110 +669,111 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
             });
             spawn_workdir = cwd;
         } else {
-            #[cfg(unix)]
-            let mut snapshot = None;
-            #[cfg(unix)]
-            if ctx.config().shell.env_provider.is_some() {
-                let mut overrides = params.env.clone();
-                let (failure, preflight_layout) =
-                    crate::shell_env_provider::host_preflight(ctx, &cwd, &mut overrides);
-                if let Err(error) = crate::agent_child_env::inject(
-                    ctx.config().as_ref(),
-                    &child_storage,
-                    &mut overrides,
-                    None,
-                ) {
-                    return Response::error(&req.id, "child_environment_unavailable", error);
-                }
-                if req.worker_session() {
-                    if let Err(error) = crate::agent_child_env::inject_worker_host_shims(
-                        &child_storage,
-                        &mut overrides,
-                    ) {
-                        return Response::error(&req.id, "child_environment_unavailable", error);
-                    }
-                }
-                environment = crate::sandbox_spawn::approved_payload_environment(
-                    &overrides,
-                    &std::env::temp_dir(),
-                );
-                snapshot = Some(crate::sandbox_spawn::ProviderApprovalSnapshot {
-                    input: params.env.clone(),
-                    environment: environment.clone(),
-                    failure,
-                    preflight_layout,
-                });
-            }
-            #[cfg(unix)]
-            let minted = crate::sandbox_spawn::mint_host_escalation_grant(
+            let prepared = match host_lane::prepare_environment(
                 ctx,
-                &principal,
-                execution_command.as_bytes(),
-                &root,
                 &cwd,
-                &shell_path,
-                &environment,
-                &crate::bash_background::task_storage_dir(ctx),
-                req.session(),
-            );
-            #[cfg(windows)]
-            let minted = {
-                let Some(shell) = pinned_shell else {
-                    return sandbox_escape_unavailable(&req.id);
-                };
-                crate::sandbox_spawn::windows_host::mint(
-                    ctx,
-                    &principal,
-                    &crate::sandbox_spawn::HostEscalationAttempt {
-                        grant_id: String::new(),
+                &child_storage,
+                &params.env,
+                req.worker_session(),
+                host_preflight,
+            ) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    return Response::error(&req.id, "child_environment_unavailable", error)
+                }
+            };
+            let task_storage = crate::bash_background::task_storage_dir(ctx);
+            let escape = host_lane::Escape {
+                ctx,
+                principal: &principal,
+                root: &root,
+                storage: &child_storage,
+                task_storage: &task_storage,
+                shell: params.shell,
+                shell_spelling,
+                shell_path: &shell_path,
+                cwd: &cwd,
+                command: &execution_command,
+                session: req.session(),
+            };
+            match escape.mint_match(&prepared, &req.id, &params) {
+                Ok(Some(grant_id)) => {
+                    let snapshot = prepared.snapshot;
+                    host_provider_failure = snapshot.failure.clone();
+                    host_escalation = Some(crate::sandbox_spawn::HostEscalationAttempt {
+                        grant_id: grant_id.clone(),
                         command: execution_command.as_bytes().to_vec(),
                         root,
                         cwd: cwd.clone(),
-                        shell_path: shell_path.clone(),
-                        environment,
-                    },
-                    shell,
-                )
-            };
-            let grant_id = match minted {
-                Ok(grant_id) => grant_id,
-                Err(error) => {
-                    return Response::error(&req.id, "sandbox_escalation_denied", error);
+                        shell_path,
+                        environment: snapshot.environment.clone(),
+                    });
+                    crate::sandbox_spawn::save_provider_approval(ctx, &grant_id, snapshot);
+                    spawn_workdir = cwd;
+                    list_scanner_checked = true;
                 }
+                Ok(None) => {
+                    return escape.file_card(&req.id, &params, prepared);
+                }
+                Err(response) => return response,
+            }
+        }
+        #[cfg(windows)]
+        if let Some(grant_id) = host_grant_id {
+            host_escalation = Some(crate::sandbox_spawn::HostEscalationAttempt {
+                grant_id: grant_id.clone(),
+                command: execution_command.as_bytes().to_vec(),
+                root,
+                cwd: cwd.clone(),
+                shell_path,
+                environment,
+            });
+            spawn_workdir = cwd;
+        } else {
+            let Some(shell) = pinned_shell else {
+                return sandbox_escape_unavailable(&req.id);
             };
-            if crate::sandbox_spawn::sandbox_escape::retain_host_escalation_for_escape(
-                ctx, &grant_id,
-            )
-            .is_err()
-            {
-                return Response::error(
-                    &req.id,
-                    aft_engine::sandbox_spawn::sandbox_escape::UNAVAILABLE_CODE,
-                    aft_engine::sandbox_spawn::sandbox_escape::UNAVAILABLE,
-                );
+            let grant_id = match crate::sandbox_spawn::windows_host::mint(
+                ctx,
+                &principal,
+                &crate::sandbox_spawn::HostEscalationAttempt {
+                    grant_id: String::new(),
+                    command: execution_command.as_bytes().to_vec(),
+                    root,
+                    cwd: cwd.clone(),
+                    shell_path: shell_path.clone(),
+                    environment,
+                },
+                shell,
+            ) {
+                Ok(grant_id) => grant_id,
+                Err(error) => return Response::error(&req.id, "sandbox_escalation_denied", error),
+            };
+            use aft_engine::sandbox_spawn::sandbox_escape;
+            if sandbox_escape::retain_host_escalation_for_escape(ctx, &grant_id).is_err() {
+                return sandbox_escape_unavailable(&req.id);
             }
-            #[cfg(unix)]
-            if let Some(snapshot) = snapshot {
-                crate::sandbox_spawn::save_provider_approval(ctx, &grant_id, snapshot);
-            }
-            let plan = aft_engine::sandbox_spawn::sandbox_escape::EscapePlan {
+            let plan = sandbox_escape::EscapePlan {
                 grant_id,
                 command: params.command.clone(),
                 cwd,
                 shell: shell_path,
                 escapes_level: crate::sandbox_spawn::effective_sandbox_mode(ctx, &principal),
                 background: params.background || params.pty,
-                reason,
+                reason: params
+                    .escape_sandbox
+                    .clone()
+                    .expect("Windows escape reason"),
             };
             return Response::error_with_data(
                 &req.id,
-                aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE,
-                aft_engine::sandbox_spawn::sandbox_escape::APPROVAL_REQUIRED,
+                sandbox_escape::REQUIRED_CODE,
+                sandbox_escape::APPROVAL_REQUIRED,
                 json!({"sandbox_escape": plan}),
             );
         }
     }
-    if params.escape_sandbox.is_some() && host_escalation.is_none() {
+    if host_requested && host_escalation.is_none() {
         return sandbox_escape_unavailable(&req.id);
     }
     // Only first-party strict requests may defer approval until the resolved
@@ -755,18 +796,22 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
     let safe_locale = crate::agent_child_env::bash_launch_locale_is_safe(
         launch_names.as_ref().map(|_| &params.env),
     );
-    let mut permission_asks = scanner_permission_asks(
-        &params,
-        ctx,
-        analysis_command,
-        analysis_workdir,
-        req.session(),
-        defer_permission_asks,
-        launch_names.as_ref(),
-        safe_locale,
-        may_use_cdpath,
-        use_mxc_shell,
-    );
+    let mut permission_asks = if list_scanner_checked {
+        Vec::new()
+    } else {
+        scanner_permission_asks(
+            &params,
+            ctx,
+            analysis_command,
+            analysis_workdir,
+            req.session(),
+            defer_permission_asks,
+            launch_names.as_ref(),
+            safe_locale,
+            may_use_cdpath,
+            use_mxc_shell,
+        )
+    };
     if let Err(response) =
         ctx.filter_bash_outside_asks(&req.id, &mut permission_asks, local_trusted_shell)
     {
@@ -3628,6 +3673,11 @@ mod tests {
     #[cfg(unix)]
     mod optional_broker_tests {
         include!("bash_optional_broker_tests.rs");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    mod host_lane_tests {
+        include!("bash/host_lane_tests.rs");
     }
 
     #[cfg(unix)]

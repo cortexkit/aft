@@ -31,7 +31,11 @@ pub fn capture_omitted_targets<T>(scan: impl FnOnce() -> T) -> (T, OmittedTarget
     (result, OMITTED_TARGETS.replace(None).unwrap_or_default())
 }
 
+#[cfg(unix)]
+mod list_arguments;
 mod operands;
+#[cfg(unix)]
+pub use list_arguments::capture_list_argument_targets;
 pub(super) mod recursive_operands;
 mod unreadable_paths;
 use operands::{copy_path, copy_tar_reader, file_operands, symbolic_link_path};
@@ -880,8 +884,8 @@ fn scan_at_depth(
             .iter()
             .any(|file| !file.is_ordinary(code_cwd, local_project));
         unreadable |= unreadable_code_file;
-        let head = program_name(basename(decoded), names);
-        let head = head.as_ref();
+        let program = program_name(decoded, names);
+        let head = basename(program.as_ref());
         parts[0].text = head.to_owned();
         let tokens: Vec<String> = parts.iter().map(|part| part.text.clone()).collect();
 
@@ -892,6 +896,12 @@ fn scan_at_depth(
         let function_call = functions.contains(decoded);
         let cwd_builtin = CWD_COMMANDS.contains(&decoded) && !function_call;
         let known = known_program(node, decoded);
+        #[cfg(unix)]
+        if !cwd_builtin && list_arguments::active() {
+            for cwd in tracked.bases() {
+                list_arguments::collect(program.as_ref(), &tokens[1..], cwd);
+            }
+        }
         if function_call
             || !known
             || may_change_names(node, head)
@@ -4024,11 +4034,18 @@ pub(super) fn resolve_on_disk(path: &Path) -> PathBuf {
 /// `created_links`). `None` when it leads through one whose target the
 /// scan can't tell, or through a per-process folder (see [`on_disk`]).
 pub(super) fn resolve_physical(path: &Path) -> Option<PathBuf> {
+    resolve_physical_using(path, on_disk)
+}
+
+fn resolve_physical_using(
+    path: &Path,
+    resolve_on_disk: impl FnOnce(&Path) -> Option<PathBuf>,
+) -> Option<PathBuf> {
     if super::msys_path::readings_differ(path) {
         return None;
     }
     match super::created_links::resolve(path) {
-        super::created_links::Resolved::Unaffected => on_disk(path),
+        super::created_links::Resolved::Unaffected => resolve_on_disk(path),
         super::created_links::Resolved::Through(path) => Some(super::normalize_path(&path)),
         super::created_links::Resolved::Unknown => None,
     }

@@ -58,129 +58,7 @@ use crate::access_policy::linked_worktree;
 use crate::backup::hash_session;
 use crate::backup::BackupStore;
 
-mod read_policy_cache {
-    use crate::{access_policy::AccessPolicy, db::access_grants::ScopeKey};
-    use std::{cell::RefCell, rc::Rc, sync::Arc};
-
-    // Synchronous request lifetime only. Context, scope and approval-route
-    // identity keep nested calls from borrowing another authority snapshot.
-    pub(super) struct Entry {
-        context: usize,
-        request: String,
-        scope: Option<ScopeKey>,
-        scope_grants_denial: Option<crate::access_policy::ScopeGrantsDenial>,
-        route_generation: u64,
-        policy: RefCell<Option<Arc<AccessPolicy>>>,
-        unrestored: RefCell<Option<Vec<crate::context::launch_grants::UnrestoredGrant>>>,
-    }
-
-    impl Entry {
-        fn clear(&self) {
-            self.policy.borrow_mut().take();
-            self.unrestored.borrow_mut().take();
-        }
-
-        pub(super) fn get(&self) -> Option<Arc<AccessPolicy>> {
-            self.policy.borrow().clone()
-        }
-        pub(super) fn set(&self, policy: Arc<AccessPolicy>) {
-            *self.policy.borrow_mut() = Some(policy);
-        }
-        pub(super) fn unrestored(
-            &self,
-        ) -> Option<Vec<crate::context::launch_grants::UnrestoredGrant>> {
-            self.unrestored.borrow().clone()
-        }
-        pub(super) fn set_unrestored(
-            &self,
-            grants: Vec<crate::context::launch_grants::UnrestoredGrant>,
-        ) {
-            *self.unrestored.borrow_mut() = Some(grants);
-        }
-    }
-
-    thread_local! {
-        static CURRENT: RefCell<Option<Rc<Entry>>> = const { RefCell::new(None) };
-    }
-
-    pub(super) fn current(context: usize, request: &str) -> Option<Rc<Entry>> {
-        CURRENT.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .filter(|entry| {
-                    let authority_matches = crate::access_policy::scope_matches(&entry.scope)
-                        && entry.scope_grants_denial == crate::access_policy::scope_grants_denial()
-                        && entry.route_generation == crate::access_policy::ask_route_generation();
-                    if !authority_matches {
-                        entry.clear();
-                    }
-                    entry.context == context && entry.request == request && authority_matches
-                })
-                .cloned()
-        })
-    }
-
-    pub(super) fn with<R>(context: usize, request: &str, run: impl FnOnce() -> R) -> R {
-        struct Restore(Option<Rc<Entry>>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                CURRENT.with(|slot| {
-                    slot.replace(self.0.take());
-                });
-            }
-        }
-        let entry = Rc::new(Entry {
-            context,
-            request: request.to_owned(),
-            scope: crate::access_policy::current_scope(),
-            scope_grants_denial: crate::access_policy::scope_grants_denial(),
-            route_generation: crate::access_policy::ask_route_generation(),
-            policy: RefCell::new(None),
-            unrestored: RefCell::new(None),
-        });
-        let previous = CURRENT.with(|slot| slot.replace(Some(entry)));
-        let _restore = Restore(previous);
-        if let Some(previous) = &_restore.0 {
-            // A nested call under another authority must not revive the outer
-            // call's old grants when its cache slot is restored on return.
-            if !crate::access_policy::scope_matches(&previous.scope)
-                || previous.scope_grants_denial != crate::access_policy::scope_grants_denial()
-                || previous.route_generation != crate::access_policy::ask_route_generation()
-            {
-                previous.clear();
-            }
-        }
-        run()
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn read_policy_cache_restores_outer_entry_and_clears_on_unwind() {
-            assert!(CURRENT.with(|slot| slot.borrow().is_none()));
-            with(7, "same-request", || {
-                let outer = current(7, "same-request").unwrap();
-                with(7, "same-request", || {
-                    let inner = current(7, "same-request").unwrap();
-                    assert!(!Rc::ptr_eq(&outer, &inner));
-                });
-                assert!(Rc::ptr_eq(&outer, &current(7, "same-request").unwrap()));
-            });
-            assert!(CURRENT.with(|slot| slot.borrow().is_none()));
-            let panicked = std::panic::catch_unwind(|| {
-                with(7, "same-request", || panic!("cache lifetime probe"));
-            });
-            assert!(panicked.is_err());
-            assert!(CURRENT.with(|slot| slot.borrow().is_none()));
-            with(7, "same-request", || {
-                assert!(current(7, "same-request").is_some())
-            });
-            assert!(CURRENT.with(|slot| slot.borrow().is_none()));
-        }
-    }
-}
+mod read_policy_cache;
 
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod policy_load_probe;
@@ -1967,6 +1845,7 @@ pub struct App {
     /// actor points at this handle so roots do not open duplicate SQLite/WAL
     /// descriptors for the same database.
     db: parking_lot::Mutex<Option<(PathBuf, Arc<Mutex<TrackedConnection>>)>>,
+    grant_revokes: Arc<aft_shell::late_result_bus::grant_revokes::Gate>,
     /// The authenticated module connection's endpoint, independent of model
     /// backend configuration. Consumer routes must use this same daemon.
     subc_connection_file: parking_lot::RwLock<Option<PathBuf>>,
@@ -2777,6 +2656,7 @@ pub fn callgraph_cold_build_spawn_count_for_test() -> usize {
 mod lsp_access;
 mod lsp_applicability;
 mod post_edit_diagnostics;
+mod revoke_policy;
 mod route_lifetime;
 pub use route_lifetime::MeaningOpenerGuard;
 #[path = "context/runtime_handles.rs"]
@@ -8861,8 +8741,10 @@ impl AppContext {
             };
             identity.starts_with(crate::path_identity::normalize_path(&absolute))
         });
-        let policy = self.access_policy(req_id)?;
         let operation = AccessOperation::Read;
+        let policy = self.policy_for_saved_path(req_id, operation, &identity, false, |policy| {
+            !denied && policy.decide(operation, &identity, false) == AccessDecision::Ask
+        })?;
         let decision = policy.decide(operation, &identity, false);
         if denied || matches!(decision, AccessDecision::Deny(_)) {
             return Err(crate::protocol::Response::error(
@@ -8996,19 +8878,6 @@ impl AppContext {
             ));
         }
         self.check_unrestored_path(req_id, &identity, artifact_session, preserve_final)?;
-        let mut policy = self.shared_access_policy(req_id)?;
-        // An implicit member check may use grants, but may not turn a question
-        // the route couldn't ask into an allowance.
-        if !allow_approval && policy.outside == AccessDecision::Allow {
-            Arc::make_mut(&mut policy).outside = AccessDecision::Ask;
-        }
-        path_access::check_read_link_floor(self, req_id, original, &links, &policy)?;
-        // A lost thread-local route must not turn a known plugin host into the
-        // legacy CLI allow path, even if that root's config has no harness yet.
-        // It is reported after the policy decision so a path the policy denies
-        // anyway (outside a restricted root, under a floor) keeps that answer.
-        let route_missing = self.missing_plugin_route()
-            && !policy.roots.iter().any(|root| identity.starts_with(root));
         let decide = |policy: &crate::access_policy::AccessPolicy| {
             path_access::decide(
                 self,
@@ -9020,6 +8889,35 @@ impl AppContext {
                 owned_artifact,
             )
         };
+        // An implicit member check may use grants, but may not turn a question
+        // the route couldn't ask into an allowance.
+        let implicit_ask = |policy: &crate::access_policy::AccessPolicy| {
+            !allow_approval && policy.outside == AccessDecision::Allow
+        };
+        let mut policy =
+            self.policy_for_saved_path(req_id, operation, &identity, preserve_final, |policy| {
+                let mut restricted;
+                let policy = if implicit_ask(policy) {
+                    restricted = policy.clone();
+                    restricted.outside = AccessDecision::Ask;
+                    &restricted
+                } else {
+                    policy
+                };
+                decide(policy) == AccessDecision::Ask
+                    && path_access::check_read_link_floor(self, req_id, original, &links, policy)
+                        .is_ok()
+            })?;
+        if implicit_ask(&policy) {
+            Arc::make_mut(&mut policy).outside = AccessDecision::Ask;
+        }
+        path_access::check_read_link_floor(self, req_id, original, &links, &policy)?;
+        // A lost thread-local route must not turn a known plugin host into the
+        // legacy CLI allow path, even if that root's config has no harness yet.
+        // It is reported after the policy decision so a path the policy denies
+        // anyway (outside a restricted root, under a floor) keeps that answer.
+        let route_missing = self.missing_plugin_route()
+            && !policy.roots.iter().any(|root| identity.starts_with(root));
         let mut decision = decide(&policy);
         if let crate::access_policy::AskRoute::Plugin { scope, .. } =
             crate::access_policy::current_ask_route()

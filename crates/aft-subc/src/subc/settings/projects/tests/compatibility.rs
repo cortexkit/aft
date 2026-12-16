@@ -18,8 +18,9 @@ fn control_frame(kind: FrameType, corr: u64, body: Value) -> Frame {
 async fn negotiate(projects: bool) -> bool {
     let (module, mut daemon) = tokio::io::duplex(64 * 1024);
     let (mut read, mut write) = tokio::io::split(module);
+    let revokes = Default::default();
     let (hello, ()) = tokio::join!(
-        startup::negotiate(&mut read, &mut write, None, true, true),
+        startup::negotiate(&mut read, &mut write, None, true, true, &revokes),
         async {
             let hello = subc_transport::read_frame(&mut daemon)
                 .await

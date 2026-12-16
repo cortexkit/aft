@@ -12,6 +12,40 @@ use aft_subc::testing::consent::sandbox_escape as escape;
 use std::sync::atomic::AtomicU64;
 
 #[cfg(unix)]
+#[path = "sandbox_escape_tests/always.rs"]
+mod always;
+
+impl FakeState {
+    pub(super) fn file_sandbox_request(&mut self, key: String, params: &Value) -> Value {
+        let id = match self.asks.get(&key) {
+            Some(id) => id.clone(),
+            None => {
+                self.next_id += 1;
+                let id = format!("el_{}", self.next_id);
+                self.asks.insert(key, id.clone());
+                id
+            }
+        };
+        self.sandbox_requests.insert(id.clone(), params.clone());
+        json!({"elicitation_id": id})
+    }
+
+    pub(super) fn sandbox_record(&self, id: &str, state: &str, choice: Option<&str>) -> Value {
+        let mut record = json!({
+            "kind": "sandbox_escape",
+            "elicitation_id": id,
+            "state": state,
+            "sandbox_escape": self.sandbox_requests[id]["sandbox_escape"],
+            "answered_device": choice.map(|_| "fixture-device"),
+        });
+        if let Some(choice) = choice {
+            record["answered_choice_id"] = json!(choice);
+        }
+        record
+    }
+}
+
+#[cfg(unix)]
 static CORR: AtomicU64 = AtomicU64::new(20_000);
 
 #[cfg(any(unix, windows))]
@@ -2058,6 +2092,7 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
             &before_restart,
             None,
             CardCheck::Tap,
+            None,
         )
         .unwrap() else {
             panic!("the saved card was not opened");

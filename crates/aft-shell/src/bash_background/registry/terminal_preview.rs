@@ -97,11 +97,23 @@ impl BgTaskRegistry {
             {
                 git_blob::render(buffer, &raw, disk_truncation, artifact_access)
             } else {
-                let endings = stream_endings([&raw.text[..stdout_end], &raw.text[stdout_end..]]);
+                // Keep the launch notice outside the compressor: it is not tool
+                // output and some filters replace or reorder the entire stream.
+                let header_len =
+                    super::super::escape_output::header_len(&raw.text.as_bytes()[..stdout_end]);
+                let (header, body) = raw.text.split_at(header_len);
+                let endings =
+                    stream_endings([&raw.text[header_len..stdout_end], &raw.text[stdout_end..]]);
                 let mut compressed =
-                    self.compress_output(&metadata.command, raw.text, metadata.exit_code);
+                    self.compress_output(&metadata.command, body.to_owned(), metadata.exit_code);
                 // Restore the last lines from stdout and stderr before capping the preview.
                 let final_lines = restore_stream_endings(&mut compressed.text, &endings);
+                compressed.text.insert_str(0, header);
+                compressed.input_line_count += usize::from(header_len > 0);
+                if header_len > 0 {
+                    compressed.offset_start_line =
+                        compressed.offset_start_line.map(|line| line + 1);
+                }
                 render_compressed_with_recovery(
                     buffer,
                     compressed,
