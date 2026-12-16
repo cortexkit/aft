@@ -6,7 +6,7 @@ use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use serde_json::Value;
 
 use crate::jsonc::strip_jsonc;
-use crate::lsp::roots::{find_workspace_root_with_mode, RootPathMode};
+use crate::lsp::roots::{find_workspace_root_with_mode, RootPathMode, ServerKey};
 
 const TSCONFIG_JSON: &str = "tsconfig.json";
 const CONFIG_MARKERS: [&str; 2] = [TSCONFIG_JSON, "jsconfig.json"];
@@ -55,6 +55,12 @@ impl TsconfigMembershipCache {
     #[doc(hidden)]
     pub fn generation(&self) -> u64 {
         self.clear_generation
+    }
+
+    /// Only TypeScript's diagnostics depend on membership in its project config.
+    #[doc(hidden)]
+    pub fn excludes_producer(&mut self, file: &Path, producer: &ServerKey) -> bool {
+        producer.kind.is_typescript() && self.should_skip_diagnostics(file, &producer.root)
     }
 
     #[doc(hidden)]
@@ -555,7 +561,7 @@ fn has_wildcard(pattern: &str) -> bool {
     pattern.contains('*') || pattern.contains('?')
 }
 
-fn is_ts_js_file(path: &Path) -> bool {
+pub(crate) fn is_ts_js_file(path: &Path) -> bool {
     let filename = path
         .file_name()
         .and_then(|name| name.to_str())

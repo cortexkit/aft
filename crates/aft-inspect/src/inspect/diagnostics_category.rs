@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use super::diagnostics_host::DiagnosticsHost;
 use super::job::{language_name, InspectSnapshot, JobOutcome, JobScope};
 use super::scoped_diagnostics_sweep::{
-    producer_keys_for_file, sweep_scoped_files, sweep_scoped_files_in_pass, ScopedSweep,
-    SCOPED_SWEEP_FILE_CAP, STILL_CHECKING_REASON,
+    producer_key_for_server, producer_keys_for_file, sweep_scoped_files,
+    sweep_scoped_files_in_pass, ScopedSweep, SCOPED_SWEEP_FILE_CAP, STILL_CHECKING_REASON,
 };
 use crate::config::{
     Config, MAX_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MIN_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
@@ -21,9 +21,9 @@ use crate::lsp::manager::{
     language_id_for_extension, ApplicableServerFailure, LspManager, NotApplicableServer,
     ServerAttemptResult,
 };
-use crate::lsp::registry::{servers_for_file, ServerDef, ServerKind};
+use crate::lsp::registry::{servers_for_file, ServerKind};
 use crate::lsp::roots::ServerKey;
-use crate::lsp::tsconfig_membership::TsconfigMembershipCache;
+use crate::lsp::tsconfig_membership::{is_ts_js_file, TsconfigMembershipCache};
 
 /// Why diagnostics are unknown while rust-analyzer's `cargo check` (started
 /// by an edit's save, or by the server's first analysis) has not finished,
@@ -358,6 +358,12 @@ fn collect_diagnostics_category(
     // server started earlier for another part of the project cannot add its
     // notes or failures to this answer.
     let scoped = scope_was_provided.then(|| {
+        let mut membership = TsconfigMembershipCache::new();
+        let mut applicable_keys = |file: &Path| {
+            let mut keys = inspect_producer_keys_for_file(snapshot, file);
+            keys.retain(|key| !membership.excludes_producer(file, key));
+            keys
+        };
         let mut candidates = scope_candidates.map_or_else(
             || {
                 scoped_coverage_candidates(
@@ -373,7 +379,7 @@ fn collect_diagnostics_category(
         let scope_files = candidates.files.len();
         if let Some(batch_keys) = keys {
             candidates.files.retain(|file| {
-                let keys = inspect_producer_keys_for_file(snapshot, file);
+                let keys = applicable_keys(file);
                 keys.iter().any(|key| batch_keys.contains(key))
                     || (include_unmatched && keys.is_empty())
             });
@@ -381,7 +387,7 @@ fn collect_diagnostics_category(
         let producer_keys = candidates
             .files
             .iter()
-            .flat_map(|file| inspect_producer_keys_for_file(snapshot, file))
+            .flat_map(|file| applicable_keys(file))
             .filter(accepts)
             .collect::<HashSet<_>>();
         (candidates, producer_keys, scope_files)
@@ -938,7 +944,7 @@ fn collect_warm_batch(
                     && !replaced_by_scoped_request(server, file)
                     && accepts_file(file)
                     && accepts_diagnostics_boundary(snapshot, server, file)
-                    && !tsconfig_membership.should_skip_diagnostics(file, &server.root)
+                    && !tsconfig_membership.excludes_producer(file, server)
             })
             .map(|(server, file, diagnostics)| {
                 (
@@ -1087,9 +1093,7 @@ fn collect_warm_batch(
 
     if let Some(sweep) = sweep {
         for ((file, server), result) in &sweep.requested_reports {
-            if !accepts_file(file)
-                || tsconfig_membership.should_skip_diagnostics(file, &server.root)
-            {
+            if !accepts_file(file) || tsconfig_membership.excludes_producer(file, server) {
                 continue;
             }
             if let Ok(diagnostics) = result {
@@ -1111,16 +1115,11 @@ fn collect_warm_batch(
     }
 
     collection.diagnostics.retain(|diagnostic| {
-        let server_root = diagnostic
-            .producer
-            .as_ref()
-            .map_or(project_root.as_path(), |key| key.root.as_path());
         accepts_file(&diagnostic.diagnostic.file)
             && diagnostic.producer.as_ref().is_none_or(|key| {
                 accepts_diagnostics_boundary(snapshot, key, &diagnostic.diagnostic.file)
+                    && !tsconfig_membership.excludes_producer(&diagnostic.diagnostic.file, key)
             })
-            && !tsconfig_membership
-                .should_skip_diagnostics(&diagnostic.diagnostic.file, server_root)
     });
     collection
 }
@@ -1138,8 +1137,6 @@ enum ScopedFileCoverage {
     /// Only warming (provisional) reports exist: the reporting server has not
     /// reached quiescence yet.
     Warming,
-    /// An explicitly scoped external file is excluded from its TypeScript project.
-    ExcludedByTsconfig,
 }
 
 /// Test hook: force every scoped file to read as authoritatively covered.
@@ -1175,6 +1172,7 @@ fn scoped_file_coverage(
     snapshot: &InspectSnapshot,
     file: &Path,
     batch_keys: Option<&HashSet<ServerKey>>,
+    excluded_typescript: bool,
 ) -> ScopedFileCoverage {
     if FORCE_SCOPED_DIAGNOSTIC_COVERAGE.with(std::cell::Cell::get) {
         return ScopedFileCoverage::Covered;
@@ -1188,12 +1186,13 @@ fn scoped_file_coverage(
     let accepts = |key: &ServerKey| {
         batch_keys.is_none_or(|keys| keys.contains(key))
             && accepts_diagnostics_boundary(snapshot, key, &file)
+            && !(excluded_typescript && key.kind.is_typescript())
     };
     if lsp.has_authoritative_report_for_file_matching(&file, accepts) {
         return ScopedFileCoverage::Covered;
     }
     if batch_keys.map_or_else(
-        || lsp.has_diagnostic_report_for_file(&file),
+        || !excluded_typescript && lsp.has_diagnostic_report_for_file(&file),
         |keys| {
             keys.iter()
                 .any(|key| accepts(key) && lsp.has_diagnostic_report_for_server_file(key, &file))
@@ -1273,8 +1272,8 @@ pub fn scope_walk_gap() -> Value {
 /// project census and the language-server discovery exclusions;
 /// only files with a registered producer are candidates there, because
 /// directories inevitably contain non-code files nobody expects diagnostics
-/// for. In-root files a tsconfig excludes are skipped. Explicit external files
-/// remain candidates so an excluded file is named as unchecked rather than clean.
+/// for. Files excluded by TypeScript's config remain candidates if another
+/// producer applies. Explicit file roots stay candidates even when excluded.
 #[doc(hidden)]
 pub fn scoped_coverage_candidates(
     snapshot: &InspectSnapshot,
@@ -1314,11 +1313,6 @@ fn scoped_coverage_candidates_with_budget(
     let mut tsconfig_membership = TsconfigMembershipCache::new();
     for root in roots {
         if root.is_file() {
-            if root.starts_with(&snapshot.project_root)
-                && tsconfig_membership.should_skip_diagnostics(&root, &snapshot.project_root)
-            {
-                continue;
-            }
             candidates.insert(root);
             continue;
         }
@@ -1345,15 +1339,27 @@ fn scoped_coverage_candidates_with_budget(
         );
         for path in walker {
             let servers = servers_for_file(&path, config);
-            if servers.is_empty()
-                || excluded_by_typescript_config(
-                    &mut tsconfig_membership,
-                    snapshot,
-                    &path,
-                    &servers,
-                )
-            {
+            if servers.is_empty() {
                 continue;
+            }
+            if servers.iter().any(|server| server.kind.is_typescript()) {
+                let mut keys = servers
+                    .into_iter()
+                    .filter_map(|def| {
+                        producer_key_for_server(
+                            &path,
+                            config,
+                            &snapshot.project_root,
+                            &snapshot.approved_project_folders,
+                            def,
+                        )
+                    })
+                    .peekable();
+                if keys.peek().is_some()
+                    && keys.all(|key| tsconfig_membership.excludes_producer(&path, &key))
+                {
+                    continue;
+                }
             }
             candidates.insert(path);
         }
@@ -1365,36 +1371,6 @@ fn scoped_coverage_candidates_with_budget(
     }
 }
 
-fn excluded_by_typescript_config(
-    membership: &mut TsconfigMembershipCache,
-    snapshot: &InspectSnapshot,
-    file: &Path,
-    servers: &[ServerDef],
-) -> bool {
-    if file.starts_with(&snapshot.project_root) {
-        return membership.should_skip_diagnostics(file, &snapshot.project_root);
-    }
-    // Outside the project, TypeScript serves the file from its own workspace.
-    // A config above that workspace cannot exclude the file from that server.
-    servers
-        .iter()
-        .find(|def| {
-            matches!(
-                def.kind,
-                ServerKind::TypeScript(_) | ServerKind::TypeScriptNative(_)
-            )
-        })
-        .and_then(|def| {
-            let project_root = snapshot
-                .config
-                .project_root
-                .as_deref()
-                .unwrap_or(&snapshot.project_root);
-            def.workspace_root_for_file_with_project_root(file, Some(project_root))
-        })
-        .is_some_and(|root| membership.should_skip_diagnostics(file, &root))
-}
-
 /// The language servers that would analyze the files of a request scope.
 #[doc(hidden)]
 pub fn scope_producer_keys(
@@ -1402,10 +1378,15 @@ pub fn scope_producer_keys(
     scope: &JobScope,
     include_tests: bool,
 ) -> HashSet<ServerKey> {
+    let mut membership = TsconfigMembershipCache::new();
     scoped_coverage_candidates(snapshot, scope, &snapshot.config, None, include_tests)
         .files
         .iter()
-        .flat_map(|file| inspect_producer_keys_for_file(snapshot, file))
+        .flat_map(|file| {
+            let mut keys = inspect_producer_keys_for_file(snapshot, file);
+            keys.retain(|key| !membership.excludes_producer(file, key));
+            keys
+        })
         .collect()
 }
 
@@ -1624,10 +1605,34 @@ impl DiagnosticsCollection {
         };
         let mut tsconfig_membership = TsconfigMembershipCache::new();
         for file in candidates {
-            let failed = manager.lock().failed_diagnostic_producer(file, |key| {
+            let mut excluded_typescript = false;
+            if is_ts_js_file(file) {
+                let keys = inspect_producer_keys_for_file(snapshot, file);
+                if let Some(key) = keys
+                    .iter()
+                    .find(|key| tsconfig_membership.excludes_producer(file, key))
+                {
+                    let reason = "the file is excluded from diagnostics by its tsconfig";
+                    self.scope_coverage_gaps.push(ScopedCoverageGap {
+                        file: file.clone(),
+                        reason,
+                        cause: CoverageCause {
+                            reason_code: Some(EXCLUDED_BY_TSCONFIG_REASON_CODE),
+                            ..CoverageCause::for_producer(key, reason.into())
+                        },
+                    });
+                    excluded_typescript = true;
+                    if keys.iter().all(|key| key.kind.is_typescript()) {
+                        continue;
+                    }
+                }
+            }
+            let accepts = |key: &ServerKey| {
                 batch_keys.is_none_or(|keys| keys.contains(key))
                     && accepts_diagnostics_boundary(snapshot, key, file)
-            });
+                    && !(excluded_typescript && key.kind.is_typescript())
+            };
+            let failed = manager.lock().failed_diagnostic_producer(file, accepts);
             if let Some(key) = failed {
                 let reason = manager.lock().checker_crash_reason(&key, file);
                 self.scope_coverage_gaps.push(ScopedCoverageGap {
@@ -1650,24 +1655,16 @@ impl DiagnosticsCollection {
                 self.scope_coverage_gaps.extend(gaps);
                 continue;
             }
-            let coverage = if !file.starts_with(&snapshot.project_root)
-                && excluded_by_typescript_config(
-                    &mut tsconfig_membership,
-                    snapshot,
-                    file,
-                    &servers_for_file(file, &snapshot.config),
-                ) {
-                ScopedFileCoverage::ExcludedByTsconfig
-            } else {
-                scoped_file_coverage(ctx, snapshot, file, batch_keys)
-            };
+            let coverage =
+                scoped_file_coverage(ctx, snapshot, file, batch_keys, excluded_typescript);
             let requested = sweep
-                .filter(|_| !matches!(coverage, ScopedFileCoverage::ExcludedByTsconfig))
                 .map(|sweep| {
                     sweep
                         .requested_reports
                         .iter()
-                        .filter(|((requested, _), _)| requested == file)
+                        .filter(|((requested, key), _)| {
+                            requested == file && !(excluded_typescript && key.kind.is_typescript())
+                        })
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
@@ -1745,16 +1742,11 @@ impl DiagnosticsCollection {
             }
             if !matches!(
                 coverage,
-                ScopedFileCoverage::Covered
-                    | ScopedFileCoverage::NoProducer
-                    | ScopedFileCoverage::ExcludedByTsconfig
+                ScopedFileCoverage::Covered | ScopedFileCoverage::NoProducer
             ) && manager
                 .lock()
                 .unverified_diagnostic_file(file)
-                .is_some_and(|key| {
-                    batch_keys.is_none_or(|keys| keys.contains(&key))
-                        && accepts_diagnostics_boundary(snapshot, &key, file)
-                })
+                .is_some_and(|key| accepts(&key))
             {
                 self.scope_coverage_gaps.push(ScopedCoverageGap {
                     file: file.clone(),
@@ -1774,23 +1766,22 @@ impl DiagnosticsCollection {
                 ScopedFileCoverage::Warming => {
                     "the reporting LSP server has not reached quiescence yet"
                 }
-                ScopedFileCoverage::ExcludedByTsconfig => {
-                    "the file is excluded from diagnostics by its tsconfig"
-                }
             };
-            let cause = if matches!(
-                coverage,
-                ScopedFileCoverage::NoProducer | ScopedFileCoverage::ExcludedByTsconfig
-            ) {
-                CoverageCause {
-                    reason_code: (coverage == ScopedFileCoverage::ExcludedByTsconfig)
-                        .then_some(EXCLUDED_BY_TSCONFIG_REASON_CODE),
-                    ..CoverageCause::unattributed(reason)
-                }
+            let cause = if coverage == ScopedFileCoverage::NoProducer {
+                CoverageCause::unattributed(reason)
             } else {
                 sweep
                     .and_then(|sweep| sweep_cause(sweep, file))
-                    .or_else(|| self.uncovered_file_cause(ctx, snapshot, &active, file, batch_keys))
+                    .or_else(|| {
+                        self.uncovered_file_cause(
+                            ctx,
+                            snapshot,
+                            &active,
+                            file,
+                            batch_keys,
+                            excluded_typescript,
+                        )
+                    })
                     .unwrap_or_else(|| CoverageCause::unattributed(reason))
             };
             self.scope_coverage_gaps.push(ScopedCoverageGap {
@@ -1872,6 +1863,7 @@ impl DiagnosticsCollection {
         active: &HashSet<ServerKey>,
         file: &Path,
         batch_keys: Option<&HashSet<ServerKey>>,
+        excluded_typescript: bool,
     ) -> Option<CoverageCause> {
         let config = &snapshot.config;
         let project_root = config
@@ -1896,6 +1888,9 @@ impl DiagnosticsCollection {
         let lsp = manager.lock();
         let mut best: Option<(u8, CoverageCause)> = None;
         for def in servers {
+            if excluded_typescript && def.kind.is_typescript() {
+                continue;
+            }
             let producer = def.kind.id_str().to_string();
             let root = def.workspace_root_with_approved_folders(
                 file,
@@ -2122,7 +2117,11 @@ impl DiagnosticsCollection {
                     })
                 }),
         );
-        gaps.extend(self.scope_coverage_gaps.iter().map(|gap| {
+        let mut tsconfig_exclusions = HashSet::new();
+        gaps.extend(self.scope_coverage_gaps.iter().filter(|gap| {
+            gap.cause.reason_code != Some(EXCLUDED_BY_TSCONFIG_REASON_CODE)
+                || tsconfig_exclusions.insert(&gap.file)
+        }).map(|gap| {
             let mut row = serde_json::json!({
                 "kind": "uncovered_file",
                 "file": display_path(snapshot, &gap.file),
@@ -3194,11 +3193,17 @@ mod payload_count_tests {
             Default::default(),
         );
         assert_eq!(
-            super::scoped_file_coverage(&ctx, &snapshot, &lookup, None),
+            super::scoped_file_coverage(&ctx, &snapshot, &lookup, None, false),
             super::ScopedFileCoverage::Covered
         );
         assert_eq!(
-            super::scoped_file_coverage(&ctx, &snapshot, &lookup, Some(&HashSet::from([producer]))),
+            super::scoped_file_coverage(
+                &ctx,
+                &snapshot,
+                &lookup,
+                Some(&HashSet::from([producer])),
+                false
+            ),
             super::ScopedFileCoverage::Covered
         );
         let batch = HashSet::from([ServerKey {
@@ -3206,7 +3211,7 @@ mod payload_count_tests {
             root,
         }]);
         assert_eq!(
-            super::scoped_file_coverage(&ctx, &snapshot, &lookup, Some(&batch)),
+            super::scoped_file_coverage(&ctx, &snapshot, &lookup, Some(&batch), false),
             super::ScopedFileCoverage::NoReport
         );
     }
