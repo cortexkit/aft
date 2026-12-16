@@ -1417,7 +1417,7 @@ async fn first_read_path_response(
     preset: &str,
     target: Option<PathBuf>,
 ) -> Value {
-    crate::fixture_io::tool(send_first_read(ctx, identity, preset, target)).await
+    crate::fixture_io::tool(Box::pin(send_first_read(ctx, identity, preset, target))).await
 }
 
 async fn send_first_read(

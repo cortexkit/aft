@@ -31,11 +31,11 @@ tokio::task_local! {
 /// Set the OS-access cap for tool calls submitted by this fixture future.
 /// Each executor job captures the cap in its budget before leaving the task.
 #[cfg(feature = "test-hooks")]
-pub async fn with_tool_access_budget_for_test<T>(
+pub fn with_tool_access_budget_for_test<T>(
     cap: Duration,
     call: impl std::future::Future<Output = T>,
-) -> T {
-    TOOL_ACCESS_BUDGET_FOR_TEST.scope(cap, call).await
+) -> impl std::future::Future<Output = T> {
+    TOOL_ACCESS_BUDGET_FOR_TEST.scope(cap, call)
 }
 
 pub(super) fn tool_call_io_budget(window: Duration) -> crate::bounded_io::Budget {

@@ -1317,8 +1317,11 @@ impl Fixture {
         preview: bool,
         preset: Option<&str>,
     ) -> (WriterSender, mpsc::Receiver<WriterFrame>) {
-        let call =
-            self.send_tool_request(identity, name, arguments, corr, dispatch, preview, preset);
+        // Keep the frame handler's large future off the test thread's stack
+        // when wrapping it in the task-local budget scope.
+        let call = Box::pin(
+            self.send_tool_request(identity, name, arguments, corr, dispatch, preview, preset),
+        );
         if self.production_os_access_cap {
             call.await
         } else {
