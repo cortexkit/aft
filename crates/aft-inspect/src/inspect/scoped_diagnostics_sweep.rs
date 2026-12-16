@@ -88,6 +88,7 @@ pub(crate) fn producer_keys_for_file(
 #[derive(Debug, Default)]
 pub(crate) struct ScopedSweep {
     requested_content: HashMap<(PathBuf, ServerKey), [u8; 32]>,
+    pyright_expected_pulls: HashMap<ServerKey, usize>,
     /// Explicit per-file results take precedence over that server's previously
     /// published diagnostics, even if the request failed. TypeScript results
     /// are used only for this sweep; Python pulls also update the diagnostics
@@ -118,6 +119,19 @@ pub(crate) struct ScopedSweep {
 }
 
 impl ScopedSweep {
+    pub(crate) fn pyright_pull_covers_scope(&self, key: &ServerKey) -> bool {
+        self.pyright_expected_pulls
+            .get(key)
+            .is_some_and(|expected| {
+                *expected
+                    == self
+                        .requested_reports
+                        .iter()
+                        .filter(|((_, producer), result)| producer == key && result.is_ok())
+                        .count()
+            })
+    }
+
     pub(crate) fn revalidate_requested_reports(&mut self) {
         for (key, result) in &mut self.requested_reports {
             if result.is_ok()

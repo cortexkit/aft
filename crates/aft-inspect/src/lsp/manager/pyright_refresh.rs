@@ -34,7 +34,9 @@ impl PyrightRefresh {
         if let Some(request) = request {
             request.wait(deadline.saturating_duration_since(Instant::now()))?;
             // Pulls must follow the reply, not merely the command's write to stdin.
-            manager.lock().drain_events();
+            let mut lsp = manager.lock();
+            lsp.drain_events();
+            lsp.rearm_pyright_push_after_refresh(key, epoch)?;
         }
         Ok(Some(Self {
             epoch,
@@ -136,5 +138,25 @@ impl LspManager {
                 work_done_progress_params: Default::default(),
             })?;
         Ok((epoch, Some(request)))
+    }
+
+    fn rearm_pyright_push_after_refresh(
+        &mut self,
+        key: &ServerKey,
+        epoch: (ServerInstanceId, u64),
+    ) -> Result<(), LspError> {
+        if self.pyright_refresh_epoch(key) != Some(epoch) {
+            return Err(LspError::ServerNotReady(
+                "Pyright refresh is no longer current".into(),
+            ));
+        }
+        let client = &self.clients[key];
+        if let Some(store) = self.documents.get_mut(key) {
+            // Pyright can suppress a push when reanalysis leaves the report
+            // unchanged. Send a new document version so push-only files can
+            // replace the old reports AFT withdrew before the restart.
+            store.mark_for_analysis_resync(|file| !client.uses_document_pull(Some(file)));
+        }
+        Ok(())
     }
 }

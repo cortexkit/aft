@@ -74,7 +74,9 @@ impl Refreshes {
             let mut lsp = manager.lock();
             let current = inputs_current && refresh.is_current(&lsp, &key);
             let mut answered = false;
+            let mut selected_count = 0;
             for (file, _) in selected.iter().filter(|(_, keys)| keys.contains(&key)) {
+                selected_count += 1;
                 let report_key = (file.clone(), key.clone());
                 if !current {
                     sweep
@@ -87,6 +89,12 @@ impl Refreshes {
                         candidate == &key
                     });
                 }
+            }
+            if selected_count != 0 && !sweep.not_examined.values().any(|producer| producer == &key)
+            {
+                sweep
+                    .pyright_expected_pulls
+                    .insert(key.clone(), selected_count);
             }
             if !inputs_current {
                 refresh.invalidate(&mut lsp, &key);
