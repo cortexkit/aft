@@ -67,6 +67,8 @@ struct InspectRequestDeadline {
     work_at: Instant,
     #[cfg(test)]
     content_read_limit: Option<usize>,
+    #[cfg(test)]
+    checkpoint_worker: bool,
 }
 
 impl InspectRequestDeadline {
@@ -96,6 +98,8 @@ impl InspectRequestDeadline {
             work_at,
             #[cfg(test)]
             content_read_limit: None,
+            #[cfg(test)]
+            checkpoint_worker: false,
         }
     }
 
@@ -116,6 +120,10 @@ impl InspectRequestDeadline {
     }
 
     fn phase_deadline(self, phase_limit: Duration) -> Instant {
+        #[cfg(test)]
+        if self.checkpoint_worker {
+            return self.work_at;
+        }
         let now = Instant::now();
         now + (self.work_at.saturating_duration_since(now) / 2).min(phase_limit)
     }
@@ -1344,6 +1352,9 @@ pub(crate) fn handle_inspect_deferred_with_clock(
     std::thread::Builder::new()
         .name("aft-inspect-request".into())
         .spawn(move || {
+            #[cfg(test)]
+            let (deadline, io_budget) =
+                deferred_terminal_tests::checkpoint_worker_budget(&request.id, deadline, io_budget);
             let _io = crate::bounded_io::enter(io_budget);
             let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));
             let _grant_scope = crate::access_policy::scope_guard(grant_scope);
@@ -7316,6 +7327,40 @@ mod deferred_terminal_tests {
     use aft_engine::test_bridge::search_misc::inspect::{
         InspectBuilderState, InspectCacheTest as _, InspectManagerTest as _,
     };
+
+    pub(super) fn checkpoint_worker_budget(
+        request_id: &str,
+        deadline: InspectRequestDeadline,
+        io_budget: Option<crate::bounded_io::Budget>,
+    ) -> (InspectRequestDeadline, Option<crate::bounded_io::Budget>) {
+        let is_checkpoint_worker = DEFERRED_INSPECT_BODY_GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|gate| {
+                matches!(gate.arrival, DeferredInspectGateArrival::Checkpoint(_))
+                    && gate.request_id.as_deref().is_some_and(|id| {
+                        id == request_id || id.strip_suffix(":inventory") == Some(request_id)
+                    })
+            });
+        if !is_checkpoint_worker {
+            return (deadline, io_budget);
+        }
+
+        // The checkpoint and cancellation end the worker's wait. Use a far-future
+        // sentinel where the worker's census and I/O helpers require an Instant.
+        const CHECKPOINT_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+        let io_budget =
+            crate::bounded_io::Budget::after(CHECKPOINT_WAIT).with_access_budget(CHECKPOINT_WAIT);
+        let deadline = InspectRequestDeadline {
+            terminal_at: io_budget.deadline,
+            work_at: io_budget.deadline,
+            checkpoint_worker: true,
+            ..deadline
+        };
+        (deadline, Some(io_budget))
+    }
+
     mod mixed_scope_deadline_tests {
         use super::*;
 
@@ -7380,9 +7425,8 @@ mod deferred_terminal_tests {
                 false,
                 DeferredInspectGateArrival::Checkpoint(reached),
             );
-            // The real worker stays within budget while the injected reply clock
-            // crosses the cutoff at a known point in the request.
-            let start = Instant::now() + Duration::from_secs(60);
+            // Advance the reply clock to the cutoff only after the worker reaches the checkpoint.
+            let start = Instant::now();
             let clock = Arc::new(Mutex::new(start));
             let now = Arc::clone(&clock);
             let wake = crate::response_finalize::DeferredResponseWake::default();

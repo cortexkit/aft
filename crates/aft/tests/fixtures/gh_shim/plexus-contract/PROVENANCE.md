@@ -3,17 +3,19 @@
 Copied byte-for-byte from the Plexus repository (`cortexkit/plexus`),
 `crates/plexus-core/tests/fixtures/gh_shim_wire/`:
 
-- `README.md` and `replies-contract/` (27 vectors): commit
+- `README.md` and 27 `replies-contract/` vectors: commit
   `92aeb8771f5ecfb7c86a5048cbd2c68f6e3c3eb8` (2026-11-08), which carries
   `092b2776` ("github catalog: dequeue sends GitHub's id input field"). Only
   `pr-dequeue-own.json` and `pr-dequeue-graphql-errors.json` changed since
   the previous import from `4afa4f9e`: their GitHub-side query now names the
   dequeue input field `id`.
+- Two additional `replies-contract/` vectors: commit
+  `1ccdb827e1225b1520a0bf7c01f04ef2a0336718` (2026-12-15). The first records
+  a GitHub HTTP 500 on a pull request creation; the second records the same
+  unknown outcome with no GitHub write when the nonce is reused.
 - `bot-request-replies-v1/` (2 vectors): commit `e288d0edcf8a` (2026-12-14,
   tag `bot-request-replies-v1`), Service Connections' replies for a bot write
-  held for approval and for an expired approval. They live outside
-  `replies-contract/` because they carry no GitHub reads, which that
-  directory's wire tests require.
+  held for approval and for an expired approval.
 - `requests-contract/` (162 vectors): base import of 159 vectors from commit
   `3a702b4dc39eca2013407c8bed82b2adc5bc968b` (2026-10-29,
   "mason: add owned bot pull request merge queue operations"), with four
@@ -45,6 +47,8 @@ The hashes below cover the exact Git blob bytes at the pinned Plexus commit;
 | `replies-contract/comment-edit-pre-read-unknown.json` | `f46647cf863fdeb0919f38df2e530df1ac1860a5b88462defbc19aad038a8331` |
 | `bot-request-replies-v1/issue-create-approval-expired.json` | `8d066f5cc8e9bd821710a27cd6b2f6ea5fe7a5251afd807169eb7c0e568cc17e` |
 | `bot-request-replies-v1/issue-create-pending-approval.json` | `29c79b3b7757491d268d7390a4b099b5a80e951da24d65818b45c832ddc42b68` |
+| `replies-contract/pr-create-vendor-500-outcome-unknown.json` | `ad46d40c62d5da7a1cd476e541ad06d99adcf9255371f4e125e7488ca5dae003` |
+| `replies-contract/pr-create-vendor-500-same-nonce-retry.json` | `89ed11365efe3dbb1a672e18f86eac53768dcbe25ea5fc9c7752a5344e480f61` |
 | `replies-contract/pr-dequeue-closed.json` | `c4e5799d628eb35cc662c5952158df984b78bd10aa4407d802f60039352136e8` |
 | `replies-contract/pr-dequeue-graphql-errors.json` | `6f7fb14918d3df5e7b92c0b37a4c6a7da4ed166acb8210e0e27f6aff17ac1711` |
 | `replies-contract/pr-dequeue-not-own.json` | `3a44f8aef93ec5ffd4e9867fdf7f4a92a12305dc90ebec5990f9781ddb33e036` |

@@ -436,6 +436,9 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
         .expect("AFT's display name is valid display text")
         .module_name(Some("AFT".to_string()))
         .expect("AFT's module name is valid display text")
+        // A Lucide icon name; apps draw a generic icon without one.
+        .icon("wrench")
+        .expect("AFT's icon is a valid Lucide name")
         .protocol_ver(PROTOCOL_VERSION)
         .trust_tier(Some(TrustTier::FirstParty))
         .ready(false)
@@ -901,6 +904,12 @@ mod tests {
 
         assert!(!by_name.contains_key("status"));
         assert!(!by_name.contains_key("apply_patch"));
+    }
+
+    /// The desktop's Settings list draws AFT's row with this Lucide icon.
+    #[test]
+    fn manifest_names_its_icon() {
+        assert_eq!(build_manifest().icon.as_deref(), Some("wrench"));
     }
 
     /// A consumer may select `write` without `edit`, so the manifest's write
@@ -1553,6 +1562,7 @@ mod tests {
             None
         );
         assert_eq!(top.insert("module_name".to_owned(), json!("AFT")), None);
+        assert_eq!(top.insert("icon".to_owned(), json!("wrench")), None);
         // The daemon needs `hosts_third_party_code: false` alongside the
         // Callosum declaration in the fixture to publish paired-device grants.
         assert_eq!(

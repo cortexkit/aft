@@ -61,6 +61,14 @@ fn refused(response: &Response, path: &str) {
 
 #[test]
 fn project_control_file_tools_follow_worker_level() {
+    // File tools enforce project controls even without a native shell sandbox.
+    crate::sandbox_spawn::with_implicit_profile_availability_for_test(
+        false,
+        assert_project_control_file_tools_follow_worker_level,
+    );
+}
+
+fn assert_project_control_file_tools_follow_worker_level() {
     type Handler = fn(&RawRequest, &AppContext) -> Response;
     let operations: [(&str, Handler, Value, &str, bool); 6] = [
         (

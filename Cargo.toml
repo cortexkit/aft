@@ -10,6 +10,7 @@ members = [
     "crates/aft-index",
     "crates/aft-inspect",
     "crates/aft-lsp-install",
+    "crates/aft-mxc-launch",
     "crates/aft-parse",
     "crates/aft-shell",
     "crates/aft-store",

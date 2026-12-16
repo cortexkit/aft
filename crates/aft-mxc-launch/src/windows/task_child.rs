@@ -1,0 +1,142 @@
+use std::ffi::OsStr;
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::{
+    DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::System::Console::{
+    GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+};
+use windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW;
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, GetCurrentProcess, GetExitCodeProcess, WaitForSingleObject, INFINITE,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+};
+
+pub(super) fn main() -> i32 {
+    match run() {
+        Ok(code) => code,
+        Err(error) => {
+            debug(&format!("MXC task child setup failed: {error}"));
+            78
+        }
+    }
+}
+
+fn run() -> io::Result<i32> {
+    let mut args = std::env::args_os().skip(2);
+    let (Some(scratch), Some(command_line), None) = (args.next(), args.next(), args.next()) else {
+        return Err(io::Error::other("invalid MXC task child arguments"));
+    };
+    // Windows replaces TEMP and TMP when it creates the sandbox. Restore
+    // them from TMPDIR only if it still names the scratch chosen by AFT.
+    let path = Path::new(&scratch);
+    if path.is_absolute()
+        && path.file_name() == Some(OsStr::new("mxc-temp"))
+        && std::env::var_os("TMPDIR").as_deref() == Some(scratch.as_os_str())
+    {
+        std::env::set_var("TEMP", &scratch);
+        std::env::set_var("TMP", &scratch);
+    } else {
+        debug("MXC task scratch is unavailable; leaving the container's TEMP and TMP unchanged");
+    }
+    launch(&command_line)
+}
+
+fn launch(command_line: &OsStr) -> io::Result<i32> {
+    let mut command_line = wide(command_line);
+    let stdin = duplicate_standard_handle(STD_INPUT_HANDLE)?;
+    let stdout = duplicate_standard_handle(STD_OUTPUT_HANDLE)?;
+    let stderr = duplicate_standard_handle(STD_ERROR_HANDLE)?;
+    let handle = |owned: &Option<OwnedHandle>| {
+        owned
+            .as_ref()
+            .map_or_else(null_mut, OwnedHandle::as_raw_handle)
+    };
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        dwFlags: STARTF_USESTDHANDLES,
+        hStdInput: handle(&stdin),
+        hStdOutput: handle(&stdout),
+        hStdError: handle(&stderr),
+        ..Default::default()
+    };
+    let mut process = PROCESS_INFORMATION::default();
+    // Keep the command line intact, including the selected shell's own quoting.
+    // Ordinary process creation inherits this sandbox and job; do not request
+    // breakaway, a different token, or any replacement sandbox attributes.
+    // SAFETY: the command line is writable and NUL-terminated, and the startup
+    // handles and out-parameter stay valid for this call.
+    if unsafe {
+        CreateProcessW(
+            null(),
+            command_line.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            0,
+            null(),
+            null(),
+            &startup,
+            &mut process,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateProcessW returned ownership of both handles on success.
+    let process_handle = unsafe { OwnedHandle::from_raw_handle(process.hProcess) };
+    drop(unsafe { OwnedHandle::from_raw_handle(process.hThread) });
+    drop((stdin, stdout, stderr));
+    // SAFETY: the owned process handle remains valid throughout the wait.
+    if unsafe { WaitForSingleObject(process_handle.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut code = 0;
+    // SAFETY: the handle and writable exit-code buffer are valid.
+    if unsafe { GetExitCodeProcess(process_handle.as_raw_handle(), &mut code) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(code as i32)
+}
+
+fn duplicate_standard_handle(which: STD_HANDLE) -> io::Result<Option<OwnedHandle>> {
+    // SAFETY: the selector is one of the Win32 standard handle constants.
+    let original = unsafe { GetStdHandle(which) };
+    if original.is_null() || original == INVALID_HANDLE_VALUE {
+        return Ok(None);
+    }
+    let mut duplicate: HANDLE = null_mut();
+    // SAFETY: duplicate the borrowed handle into our own process; we own
+    // the output handle only if DuplicateHandle succeeds.
+    let current = unsafe { GetCurrentProcess() };
+    if unsafe {
+        DuplicateHandle(
+            current,
+            original,
+            current,
+            &mut duplicate,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(unsafe { OwnedHandle::from_raw_handle(duplicate) }))
+}
+
+fn debug(message: &str) {
+    let message = wide(OsStr::new(message));
+    // SAFETY: the message buffer is NUL-terminated and lives through the call.
+    // Use the Windows debugger channel, not the command's captured stderr.
+    unsafe { OutputDebugStringW(message.as_ptr()) };
+}
+
+fn wide(text: &OsStr) -> Vec<u16> {
+    text.encode_wide().chain([0]).collect()
+}
