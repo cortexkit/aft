@@ -121,6 +121,9 @@ jobs:
       - name: Verify the Cargo archive build's freshness
         run: python3 scripts/ci-workspace-cache.py verify --log "$RUNNER_TEMP/workspace-cache-cargo.jsonl"
 
+      - name: Stage the fake LSP server for archive shards
+        run: python3 scripts/ci-fake-lsp-helper.py stage "$RUNNER_TEMP"
+
       - name: Stamp the archive for the independent inventory proof
         run: python3 scripts/rust-test-inventory-proof.py
         env:
@@ -143,6 +146,7 @@ jobs:
             ${{ runner.temp }}/linux-nextest.tar.zst
             ${{ runner.temp }}/linux-nextest.tar.zst.size
             ${{ runner.temp }}/linux-nextest.tar.json
+            ${{ runner.temp }}/fake-lsp-server
           compression-level: 0
           if-no-files-found: error
 
@@ -348,6 +352,8 @@ jobs:
           name: linux-nextest-archive
           path: ${{ runner.temp }}
           verify-zstd: linux-nextest.tar.zst
+      - name: Prepare the archived fake LSP server
+        run: python3 scripts/ci-fake-lsp-helper.py prepare "$RUNNER_TEMP"
       - name: Run Linux unit archive partition
         run: ./scripts/rust-test-gate.sh
         env:
@@ -1017,6 +1023,10 @@ jobs:
       - name: Capture integration source inventory
         run: python3 scripts/ci-macos-integration-archive.py list --output "$AFT_CI_ARCHIVE_DIR/macos-integration-inventory.json"
 
+      - name: Stage the fake LSP server for archive shards
+        if: runner.environment == 'github-hosted'
+        run: python3 scripts/ci-fake-lsp-helper.py stage "$AFT_CI_ARCHIVE_DIR"
+
       - name: Capture doctest inventory
         run: |
           inventory="$AFT_CI_ARCHIVE_DIR/macos-doctest-inventory.txt"
@@ -1045,6 +1055,7 @@ jobs:
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-integration-inventory.json
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-doctest-inventory.txt
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-doctest-inventory.txt.stderr
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/fake-lsp-server
           compression-level: 0
           if-no-files-found: error
 
@@ -1138,6 +1149,10 @@ jobs:
       - name: Capture lib source inventory
         run: cargo nextest list --features wasm-grammars --workspace --lib --features test-hooks --profile gate -T json --cargo-quiet --config "$LIBTEST_CARGO_CONFIG" > "$AFT_CI_ARCHIVE_DIR/macos-libtest-inventory.json"
 
+      - name: Stage the fake LSP server for archive shards
+        if: runner.environment == 'github-hosted'
+        run: python3 scripts/ci-fake-lsp-helper.py stage "$AFT_CI_ARCHIVE_DIR"
+
       - name: Report macOS libtest archive size
         run: |
           bytes=$(stat -f %z "$MACOS_LIBTEST_ARCHIVE")
@@ -1154,6 +1169,7 @@ jobs:
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-nextest.tar.zst
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-nextest.tar.zst.size
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-inventory.json
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/fake-lsp-server
           compression-level: 0
           if-no-files-found: error
 
@@ -1583,6 +1599,10 @@ jobs:
           path: ${{ env.AFT_CI_ARCHIVE_DIR }}
           verify-zstd: macos-bin-nextest.tar.zst
 
+      - name: Prepare the archived fake LSP server
+        if: runner.environment == 'github-hosted'
+        run: python3 scripts/ci-fake-lsp-helper.py prepare "$AFT_CI_ARCHIVE_DIR"
+
       - name: Rust libtest shard (nextest archive)
         run: |
           unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
@@ -1951,6 +1971,11 @@ jobs:
       - name: Verify the Cargo archive build's freshness
         run: python scripts/ci-workspace-cache.py verify --log "$env:RUNNER_TEMP/workspace-cache-cargo.jsonl"
 
+      - name: Stage the fake LSP server for archive shards
+        if: runner.environment == 'github-hosted'
+        run: python scripts/ci-fake-lsp-helper.py stage "$env:AFT_CI_ARCHIVE_DIR"
+        shell: pwsh
+
       # Run the exact archive-built harness while its local PDB still exists.
       # A package-scoped cargo test --features wasm-grammars changes workspace feature unification and
       # recompiles it; direct execution preserves both symbols and build reuse.
@@ -1988,6 +2013,7 @@ jobs:
           path: |
             ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
             ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst.size
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/fake-lsp-server.exe
             ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.json
           compression-level: 0
           if-no-files-found: error
@@ -2171,6 +2197,11 @@ jobs:
           name: ${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-nextest-archive
           path: ${{ env.AFT_CI_ARCHIVE_DIR }}
           verify-zstd: windows-nextest.tar.zst
+
+      - name: Prepare the archived fake LSP server
+        if: runner.environment == 'github-hosted'
+        run: python scripts/ci-fake-lsp-helper.py prepare "$env:AFT_CI_ARCHIVE_DIR"
+        shell: pwsh
 
       - name: Rust libtest shard (nextest archive)
         # The gate writes AFT_GATE_LOG itself; do not pipe it through `tee`.
