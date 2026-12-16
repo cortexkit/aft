@@ -10,6 +10,8 @@ use ast_grep_core::matcher::PatternError;
 use ast_grep_core::tree_sitter::{LanguageExt, StrDoc, TSLanguage};
 use ast_grep_core::Pattern;
 
+pub mod systemverilog;
+
 /// Supported languages for AST pattern matching via ast-grep.
 ///
 /// TOML remains outside this enum, like YAML: its data-oriented grammar does

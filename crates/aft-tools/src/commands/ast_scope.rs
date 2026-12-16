@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::ast_grep_lang::AstGrepLang;
 use crate::context::{AppContext, WorkerSearchTool};
 use crate::protocol::Response;
 
 use super::multi_path::{canonical_key, resolve_path_or_multi, SearchPathResolution};
+pub(crate) mod language;
+use language::AstLanguage;
 
 pub(crate) struct AstScope {
     pub files: Vec<PathBuf>,
@@ -26,7 +27,7 @@ pub(crate) fn collect_ast_files(
     command: &str,
     ctx: &AppContext,
     project_root: &Path,
-    lang: &AstGrepLang,
+    lang: &AstLanguage,
     paths: &[String],
     globs: &[String],
 ) -> Result<AstScope, Response> {
@@ -47,8 +48,17 @@ pub(crate) fn collect_ast_files(
         }
     }
 
-    let files = walk_roots(project_root, &roots, lang, globs);
-    let scope_warnings = scope_warnings(project_root, &roots, lang, globs, &files);
+    let incomplete = |error: ignore::Error| {
+        Response::error_with_data(
+            req_id,
+            "incomplete_analysis",
+            format!("SystemVerilog AST scope could not be enumerated: {error}"),
+            serde_json::json!({"complete": false}),
+        )
+    };
+    let files = walk_roots(project_root, &roots, lang, globs).map_err(incomplete)?;
+    let scope_warnings =
+        scope_warnings(project_root, &roots, lang, globs, &files).map_err(incomplete)?;
     let no_files_matched_scope = files.is_empty();
 
     Ok(AstScope {
@@ -121,10 +131,10 @@ fn dedupe_search_roots(roots: Vec<SearchRoot>) -> Vec<SearchRoot> {
 fn scope_warnings(
     project_root: &Path,
     roots: &[SearchRoot],
-    lang: &AstGrepLang,
+    lang: &AstLanguage,
     globs: &[String],
     files: &[PathBuf],
-) -> Vec<String> {
+) -> Result<Vec<String>, ignore::Error> {
     let mut warnings = Vec::new();
     let has_include_globs = globs.iter().any(|glob| !glob.starts_with('!'));
 
@@ -137,7 +147,7 @@ fn scope_warnings(
             // case, do one unfiltered walk for the explicit root so we preserve
             // the existing diagnostic distinction: path has no files vs. glob
             // matched no files.
-            !walk_root(project_root, root, lang, &[]).is_empty()
+            !walk_root(project_root, root, lang, &[])?.is_empty()
         } else {
             false
         };
@@ -170,7 +180,7 @@ fn scope_warnings(
 
     warnings.sort();
     warnings.dedup();
-    warnings
+    Ok(warnings)
 }
 
 fn relative_path_for_globs(project_root: &Path, roots: &[SearchRoot], file: &Path) -> String {
@@ -203,9 +213,9 @@ fn glob_matcher(glob: &str) -> Option<ignore::overrides::Override> {
 fn walk_roots(
     project_root: &Path,
     roots: &[SearchRoot],
-    lang: &AstGrepLang,
+    lang: &AstLanguage,
     globs: &[String],
-) -> Vec<PathBuf> {
+) -> Result<Vec<PathBuf>, ignore::Error> {
     // One walk never yields a path twice (symlinks are not followed), so
     // canonicalizing every file to dedupe is only needed when several roots
     // can overlap. Canonicalizing is a filesystem call per file.
@@ -213,15 +223,17 @@ fn walk_roots(
         return walk_root(project_root, root, lang, globs);
     }
     let mut seen = HashSet::new();
-    roots
-        .iter()
-        .flat_map(|root| walk_root(project_root, root, lang, globs))
-        .filter(|file| {
+    let mut files = Vec::new();
+    for root in roots {
+        for file in walk_root(project_root, root, lang, globs)? {
             #[cfg(test)]
             work_counters::FILE_CANONICALIZATIONS.with(|count| count.set(count.get() + 1));
-            seen.insert(canonical_key(file))
-        })
-        .collect()
+            if seen.insert(canonical_key(&file)) {
+                files.push(file);
+            }
+        }
+    }
+    Ok(files)
 }
 
 /// Per-thread counts of the filesystem and glob work a scope walk does, so
@@ -239,9 +251,9 @@ mod work_counters {
 fn walk_root(
     project_root: &Path,
     root: &SearchRoot,
-    lang: &AstGrepLang,
+    lang: &AstLanguage,
     globs: &[String],
-) -> Vec<PathBuf> {
+) -> Result<Vec<PathBuf>, ignore::Error> {
     use ignore::WalkBuilder;
 
     let filter_root = if root.path.starts_with(project_root) {
@@ -290,14 +302,22 @@ fn walk_root(
         builder.overrides(overrides);
     }
 
-    builder
-        .build()
-        .filter_map(|entry| entry.ok())
-        .inspect(|_| crate::tool_progress::report())
-        .filter(|entry| entry.file_type().map_or(false, |ft| ft.is_file()))
-        .map(|entry| entry.into_path())
-        .filter(|path| lang.matches_path(path))
-        .collect()
+    let mut files = Vec::new();
+    for entry in builder.build() {
+        if lang.is_hdl() && aft_base::work_deadline::expired() {
+            break;
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if lang.is_hdl() => return Err(error),
+            Err(_) => continue,
+        };
+        crate::tool_progress::report();
+        if entry.file_type().is_some_and(|kind| kind.is_file()) && lang.matches_path(entry.path()) {
+            files.push(entry.into_path());
+        }
+    }
+    Ok(files)
 }
 
 fn build_overrides(root: &Path, globs: &[String]) -> Option<ignore::overrides::Override> {
@@ -338,7 +358,7 @@ mod tests {
             ..Config::default()
         };
         let ctx = crate::test_context(Box::new(TreeSitterProvider::new()), config);
-        let lang = AstGrepLang::from_str("typescript").unwrap();
+        let lang = AstLanguage::from_str("typescript").unwrap();
         let globs = vec!["src/**".to_string(), "missing/**".to_string()];
 
         let globs_before = work_counters::GLOB_BUILDS.with(|count| count.get());
@@ -380,7 +400,7 @@ mod tests {
         std::fs::create_dir_all(root.join("src/inner")).unwrap();
         std::fs::write(root.join("src/a.ts"), "const a = 1;\n").unwrap();
         std::fs::write(root.join("src/inner/b.ts"), "const b = 1;\n").unwrap();
-        let lang = AstGrepLang::from_str("typescript").unwrap();
+        let lang = AstLanguage::from_str("typescript").unwrap();
         let roots = vec![
             SearchRoot {
                 path: root.join("src"),
@@ -391,7 +411,7 @@ mod tests {
                 label: Some("src/inner".into()),
             },
         ];
-        let mut files = walk_roots(&root, &roots, &lang, &[]);
+        let mut files = walk_roots(&root, &roots, &lang, &[]).unwrap();
         files.sort();
         assert_eq!(
             files,

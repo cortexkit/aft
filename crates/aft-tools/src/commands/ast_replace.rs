@@ -5,12 +5,15 @@
 
 use std::path::{Path, PathBuf};
 
-use ast_grep_core::tree_sitter::LanguageExt;
 use rayon::prelude::*;
 
 use crate::ast_grep_hints::{detect_compile_error_hint, detect_pattern_hint};
-use crate::ast_grep_lang::AstGrepLang;
+use crate::ast_grep_lang::systemverilog::HdlRewrite;
 use crate::commands::ast_scope::collect_ast_files;
+use crate::commands::ast_scope::language::{
+    hdl_gap, hdl_timeout_gap, hdl_timeout_response, io_error, within_deadline, AstDocument,
+    AstLanguage,
+};
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
 
@@ -41,18 +44,22 @@ struct DryRunResult {
 /// This stays private to ast_replace because it is now the only command whose
 /// plugin API exposes dry-run mutation previews.
 fn dry_run_diff(original: &str, proposed: &str, path: &Path) -> DryRunResult {
+    let diff = render_diff(original, proposed, path);
+    let syntax_valid = crate::edit::validate_syntax_str(proposed, path);
+    DryRunResult { diff, syntax_valid }
+}
+
+fn render_diff(original: &str, proposed: &str, path: &Path) -> String {
     let display_path = path.display().to_string();
     let text_diff = similar::TextDiff::from_lines(original, proposed);
-    let diff = text_diff
+    text_diff
         .unified_diff()
         .context_radius(3)
         .header(
             &format!("a/{}", display_path),
             &format!("b/{}", display_path),
         )
-        .to_string();
-    let syntax_valid = crate::edit::validate_syntax_str(proposed, path);
-    DryRunResult { diff, syntax_valid }
+        .to_string()
 }
 
 /// Handle an `ast_replace` request.
@@ -100,7 +107,12 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
     // silently destroying captured content. Reject that shape up front
     // with actionable guidance instead of producing literal `$$$` strings
     // in the agent's source files.
-    if has_anonymous_variadic(&rewrite) {
+    let hdl_requested = req
+        .params
+        .get("lang")
+        .and_then(|v| v.as_str())
+        .is_some_and(|lang| lang.eq_ignore_ascii_case("systemverilog"));
+    if !hdl_requested && has_anonymous_variadic(&rewrite) {
         return Response::error(
             &req.id,
             "invalid_rewrite",
@@ -124,7 +136,7 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
         .difference(&pattern_vars)
         .cloned()
         .collect::<Vec<_>>();
-    if !unbound.is_empty() {
+    if !hdl_requested && !unbound.is_empty() {
         let mut unbound = unbound;
         unbound.sort();
         return Response::error(
@@ -163,14 +175,14 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
-    let lang = match AstGrepLang::from_str(lang_str) {
+    let lang = match AstLanguage::from_str(lang_str) {
         Some(l) => l,
         None => {
             return Response::error(
                 &req.id,
                 "invalid_request",
                 format!(
-                    "ast_replace: unsupported language '{}'. Supported: typescript, tsx, javascript, python, rust, go, c, cpp, cuda, metal, zig, csharp, solidity, scss, vue, json, java, ruby, kotlin, swift, php, lua, perl, pascal, r, groovy, objc, nix",
+                    "ast_replace: unsupported language '{}'. Supported: typescript, tsx, javascript, python, rust, go, c, cpp, cuda, metal, zig, csharp, solidity, scss, vue, json, java, ruby, kotlin, swift, php, lua, perl, pascal, r, groovy, objc, nix, systemverilog",
                     lang_str
                 ),
             );
@@ -215,53 +227,84 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
     // the same parsed pattern instead of re-parsing it per file. This is the
     // big perf win — ast-grep's `find_all(&str)` / `replace_all(&str, ...)`
     // re-parse the pattern via tree-sitter on every call.
-    let compiled_pattern = match lang.compile_pattern(&pattern) {
-        Ok(p) => p,
-        Err(e) => {
-            // Attach a hint when the pattern looks like a regex or a
-            // language-specific shape mistake. See ast_grep_hints.
-            let mut message = format!(
-                "ast_replace: invalid pattern '{}': {}. Patterns must be complete AST nodes.",
-                pattern, e
-            );
-            if let Some(hint) = detect_compile_error_hint(&pattern, &lang) {
-                message.push_str("\n\n");
-                message.push_str(&hint);
+    let deadline = lang.deadline();
+    let (hdl, compiled_pattern) = if let Some(linked) = lang.linked() {
+        match linked.compile_pattern(&pattern) {
+            Ok(p) => (None, p),
+            Err(e) => {
+                // Attach a hint when the pattern looks like a regex or a
+                // language-specific shape mistake. See ast_grep_hints.
+                let mut message = format!(
+                    "ast_replace: invalid pattern '{}': {}. Patterns must be complete AST nodes.",
+                    pattern, e
+                );
+                if let Some(hint) = detect_compile_error_hint(&pattern, linked) {
+                    message.push_str("\n\n");
+                    message.push_str(&hint);
+                }
+                return Response::error(&req.id, "invalid_pattern", message);
             }
-            return Response::error(&req.id, "invalid_pattern", message);
+        }
+    } else {
+        match within_deadline(deadline, || lang.compile_hdl(&req.id, ctx, &pattern)) {
+            Ok(Ok((hdl, pattern))) => (Some(hdl), pattern),
+            Ok(Err(response)) => return response,
+            Err(_) => return hdl_timeout_response(&req.id),
         }
     };
-
-    let scope = match collect_ast_files(
-        &req.id,
-        None,
-        "ast_replace",
-        ctx,
-        &project_root,
-        &lang,
-        &paths,
-        &globs,
-    ) {
-        Ok(scope) => scope,
-        Err(resp) => return resp,
+    let hdl_rewrite = if hdl.is_some() {
+        match HdlRewrite::new(&rewrite, &compiled_pattern) {
+            Ok(template) => Some(template),
+            Err(message) => return Response::error(&req.id, "invalid_rewrite", message),
+        }
+    } else {
+        None
     };
 
-    // Phase 1 — parallel compute. Each worker reads, parses, computes edits,
-    // and produces the new content. No mutation of shared state, no ctx access.
-    let progress = crate::executor::current_job_cancellation();
-    let outcomes: Vec<Result<Option<FileChange>, (PathBuf, String)>> = scope
-        .files
-        .par_iter()
-        .map(|file_path| {
-            let (original, observation) = crate::edit::read_edit_source(file_path.as_path())
-                .map_err(|err| (file_path.clone(), err.to_string()))?;
+    let scope = match within_deadline(deadline, || {
+        collect_ast_files(
+            &req.id,
+            None,
+            "ast_replace",
+            ctx,
+            &project_root,
+            &lang,
+            &paths,
+            &globs,
+        )
+    }) {
+        Ok(Ok(scope)) => scope,
+        Ok(Err(resp)) => return resp,
+        Err(_) => return hdl_timeout_response(&req.id),
+    };
 
-            let root = lang.ast_grep(&original);
-            // Use replace_all to get ALL edits — root.replace() only replaces the FIRST match.
-            // Pass the precompiled `&Pattern` rather than `&str` so we don't reparse per file.
-            let mut edits = root.root().replace_all(&compiled_pattern, rewrite.as_str());
+    // Compute candidate bytes before taking writer locks. Linked-language
+    // files use the parallel path. HDL files use this thread's reusable parser
+    // and share the command's work deadline.
+    let progress = crate::executor::current_job_cancellation();
+    let compute = |file_path: &PathBuf| {
+        let scan = || {
+            let (original, observation) = if lang.is_hdl() {
+                crate::parser::downloaded::check_file_size(file_path)?;
+                crate::edit::read_hdl_edit_source(file_path)
+            } else {
+                crate::edit::read_edit_source(file_path)
+            }
+            .map_err(|error| io_error(file_path, error))?;
+            let Some(document) = lang.document(hdl.as_ref(), file_path, &original)? else {
+                return Ok((false, None));
+            };
+            let mut edits = match document {
+                AstDocument::Linked(root) => {
+                    root.root().replace_all(&compiled_pattern, rewrite.as_str())
+                }
+                AstDocument::SystemVerilog(document) => hdl_rewrite
+                    .as_ref()
+                    .expect("validated HDL template")
+                    .edits(&document, &compiled_pattern),
+            };
             if edits.is_empty() {
-                return Ok(None);
+                return Ok((true, None));
             }
 
             let replacement_count = edits.len();
@@ -280,30 +323,52 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
             let new_bytes = apply_descending_edits(original.as_bytes(), &spans);
             let new_content = String::from_utf8(new_bytes).unwrap_or_else(|_| original.clone());
 
-            Ok(Some(FileChange {
-                file_path: file_path.clone(),
-                original,
-                new_content,
-                replacement_count,
-                observation,
-            }))
-        })
-        .inspect(|outcome| {
-            if outcome.is_ok() {
-                if let Some(progress) = &progress {
-                    progress.report_progress();
-                }
+            Ok::<_, crate::error::AftError>((
+                true,
+                Some(FileChange {
+                    file_path: file_path.clone(),
+                    original,
+                    new_content,
+                    replacement_count,
+                    observation,
+                }),
+            ))
+        };
+        let outcome = match within_deadline(deadline, scan) {
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(error)) if lang.is_hdl() => Err((file_path.clone(), hdl_gap(file_path, &error))),
+            Ok(Err(error)) => Err((
+                file_path.clone(),
+                serde_json::json!({
+                    "file":file_path,
+                    "reason":format!("read_error: {}", match &error {
+                        crate::error::AftError::IoError { message, .. } => message.clone(),
+                        _ => error.to_string(),
+                    }),
+                }),
+            )),
+            Err(_) => Err((file_path.clone(), hdl_timeout_gap(file_path))),
+        };
+        if outcome.is_ok() {
+            if let Some(progress) = &progress {
+                progress.report_progress();
             }
-        })
-        .collect();
+        }
+        outcome
+    };
+    let outcomes: Vec<_> = if lang.is_hdl() {
+        scope.files.iter().map(compute).collect()
+    } else {
+        scope.files.par_iter().map(compute).collect()
+    };
 
     let mut computed = Vec::new();
     let mut read_errors = Vec::new();
     let mut files_searched = 0usize;
     for outcome in outcomes {
         match outcome {
-            Ok(change) => {
-                files_searched += 1;
+            Ok((searched, change)) => {
+                files_searched += usize::from(searched);
                 if let Some(change) = change {
                     computed.push(change);
                 }
@@ -314,15 +379,16 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
 
     if !read_errors.is_empty() {
         read_errors.sort_by(|a, b| a.0.cmp(&b.0));
-        let failed_files: Vec<serde_json::Value> = read_errors
-            .iter()
-            .map(|(path, err)| {
-                serde_json::json!({
-                    "file": path.display().to_string(),
-                    "reason": format!("read_error: {err}"),
-                })
-            })
-            .collect();
+        let failed_files: Vec<serde_json::Value> =
+            read_errors.iter().map(|(_, gap)| gap.clone()).collect();
+        if lang.is_hdl() {
+            return Response::error_with_data(
+                &req.id, "incomplete_analysis",
+                format!("SystemVerilog AST analysis skipped {} file(s); no files were written. First gap: {}.",
+                    failed_files.len(), first_hdl_gap(&failed_files)),
+                serde_json::json!({"complete":false,"failed_files":failed_files,"files_searched":files_searched,"rolled_back":true}),
+            );
+        }
         return Response::error_with_data(
             &req.id,
             "io_error",
@@ -344,6 +410,44 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
     let mut file_results: Vec<serde_json::Value> = Vec::new();
     let mut invalid_rewrites: Vec<String> = Vec::new();
 
+    if lang.is_hdl() {
+        let mut unchecked = Vec::new();
+        for change in &computed {
+            let file = &change.file_path;
+            match within_deadline(deadline, || {
+                crate::edit::check_edited_source_syntax(file, &change.new_content)
+            }) {
+                Ok(verdict) if verdict.valid == Some(true) => (),
+                Ok(verdict) if verdict.valid == Some(false) => {
+                    invalid_rewrites.push(file.display().to_string())
+                }
+                Ok(verdict) => unchecked.push(serde_json::json!({
+                    "file":file,
+                    "reason":verdict.skipped_reason.unwrap_or("syntax_unchecked"),
+                })),
+                Err(_) => unchecked.push(hdl_timeout_gap(file)),
+            }
+        }
+        if !unchecked.is_empty() {
+            return Response::error_with_data(
+                &req.id,
+                "syntax_unchecked",
+                format!("SystemVerilog rewrite could not be syntax-checked for {} file(s); no files were written. First gap: {}.",
+                    unchecked.len(), first_hdl_gap(&unchecked)),
+                serde_json::json!({"complete":false,"failed_files":unchecked,"rolled_back":true}),
+            );
+        }
+        if !invalid_rewrites.is_empty() {
+            invalid_rewrites.sort();
+            return Response::error_with_data(
+                &req.id,
+                "invalid_rewrite",
+                "SystemVerilog rewrite failed syntax validation; no files were written.",
+                serde_json::json!({"invalid_files":invalid_rewrites,"dry_run":dry_run,"rolled_back":true}),
+            );
+        }
+    }
+
     let _file_locks = if dry_run {
         Vec::new()
     } else {
@@ -363,6 +467,9 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
                 return Response::error(&req.id, error.code(), error.to_string());
             }
         }
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return hdl_timeout_response(&req.id);
+        }
         locks
     };
 
@@ -374,11 +481,18 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
         total_files += 1;
 
         if dry_run {
-            let diff_result = dry_run_diff(
-                &change.original,
-                &change.new_content,
-                change.file_path.as_path(),
-            );
+            let diff_result = if lang.is_hdl() {
+                DryRunResult {
+                    diff: render_diff(&change.original, &change.new_content, &change.file_path),
+                    syntax_valid: Some(true),
+                }
+            } else {
+                dry_run_diff(
+                    &change.original,
+                    &change.new_content,
+                    change.file_path.as_path(),
+                )
+            };
             // Apply refuses a rewrite that fails syntax validation, so the
             // preview must refuse it too rather than promise the change.
             if diff_result.syntax_valid == Some(false) {
@@ -398,8 +512,9 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
                     Err(resp) => return resp,
                 };
 
-            if crate::edit::validate_syntax_str(&change.new_content, validated_path.as_path())
-                == Some(false)
+            if !lang.is_hdl()
+                && crate::edit::validate_syntax_str(&change.new_content, validated_path.as_path())
+                    == Some(false)
             {
                 invalid_rewrites.push(change.file_path.display().to_string());
                 continue;
@@ -540,13 +655,15 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     }
 
+    let no_files_matched_scope =
+        scope.no_files_matched_scope || (lang.is_hdl() && files_searched == 0);
     let mut payload = serde_json::json!({
         "files": file_results,
         "total_replacements": total_replacements,
         "total_files": total_files,
         "files_with_matches": files_with_matches,
         "files_searched": files_searched,
-        "no_files_matched_scope": scope.no_files_matched_scope,
+        "no_files_matched_scope": no_files_matched_scope,
         "scope_warnings": scope.scope_warnings,
         "dry_run": dry_run,
     });
@@ -555,14 +672,26 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
     // valid scope, attach a hint when the pattern looks like a common mistake.
     // Especially important for replace, where "0 replacements" looks like a
     // clean no-op but may actually be silent corruption (today's `|` bug).
-    if total_replacements == 0 && !scope.no_files_matched_scope {
-        if let Some(hint) = detect_pattern_hint(&pattern, &lang) {
+    if total_replacements == 0 && !no_files_matched_scope {
+        if let Some(hint) = lang
+            .linked()
+            .and_then(|lang| detect_pattern_hint(&pattern, lang))
+        {
             payload["hint"] = serde_json::Value::String(hint);
         }
     }
     crate::edit::attach_backup_skipped_reason(&mut payload, ctx, req.session(), &op_id, None);
 
     Response::success(&req.id, payload)
+}
+
+fn first_hdl_gap(gaps: &[serde_json::Value]) -> String {
+    let first = &gaps[0];
+    format!(
+        "{} ({})",
+        first["file"].as_str().unwrap_or("unknown file"),
+        first["reason"].as_str().unwrap_or("unknown reason")
+    )
 }
 
 #[cfg(test)]

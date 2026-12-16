@@ -1543,6 +1543,22 @@ pub fn read_edit_source(path: &Path) -> std::io::Result<(String, EditObservation
     Ok((text, observation))
 }
 
+/// Observe the same bounded HDL source that the structural matcher reads.
+#[doc(hidden)]
+pub fn read_hdl_edit_source(path: &Path) -> std::io::Result<(String, EditObservation)> {
+    let mut expected = mutation::Version::existing(path, std::sync::Arc::from([]));
+    let text = crate::parser::read_source(path)?;
+    expected.set_bytes(std::sync::Arc::from(text.as_bytes()));
+    Ok((
+        text,
+        EditObservation {
+            capture: None,
+            version: None,
+            expected,
+        },
+    ))
+}
+
 #[doc(hidden)]
 pub fn read_edit_bytes(path: &Path) -> std::io::Result<(std::sync::Arc<[u8]>, EditObservation)> {
     let mut expected = mutation::Version::existing(path, std::sync::Arc::from([]));
