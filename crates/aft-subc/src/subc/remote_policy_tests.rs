@@ -2688,9 +2688,10 @@ async fn drained_detached_body(
             .unwrap(),
         1
     );
-    let frame = frames.recv().await.unwrap();
+    let mut frame = frames.recv().await.unwrap();
     assert_eq!(frame.header.ty, FrameType::Response);
-    serde_json::from_slice(&frame.body).unwrap()
+    frame.prepare_client_delivery().unwrap();
+    serde_json::from_slice(frame.body()).unwrap()
 }
 
 /// The result on drain names the continuing build-server task: before the
@@ -2744,6 +2745,10 @@ async fn drained_remote_call_names_its_task_and_remote_job() {
     let submitting = drained_detached_body(&registry, dir.path(), &task, 1).await;
     assert_ne!(submitting["isError"], true, "{submitting}");
     assert!(submitting.get("held").is_none(), "{submitting}");
+    assert!(
+        submitting.get("structuredContent").is_none(),
+        "{submitting}"
+    );
     let message = submitting["content"][0]["text"].as_str().unwrap();
     assert!(
         message.starts_with(&format!(
