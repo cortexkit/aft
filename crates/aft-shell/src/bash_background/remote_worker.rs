@@ -417,6 +417,19 @@ pub(super) fn run(
                 &task,
                 replaying_cancel,
             ));
+            #[cfg(test)]
+            {
+                let root = task
+                    .lock_state()
+                    .ok()
+                    .and_then(|state| state.metadata.project_root.clone());
+                if let Some(root) = root {
+                    rt.block_on(seams::draining_gate(
+                        &root,
+                        seams::DrainingGate::BeforeWorkerExit,
+                    ));
+                }
+            }
         }
     };
     #[cfg(any(test, feature = "test-support"))]

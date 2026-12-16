@@ -1,5 +1,6 @@
 use super::*;
 use crate::exec_remote::wire_fixture::daemon_with_capabilities;
+use futures_util::FutureExt;
 
 #[tokio::test]
 async fn runon_queued_draining_refusal_uses_fresh_admission() {
@@ -88,10 +89,17 @@ async fn runon_draining_retry_does_not_reuse_its_original_key_when_capability_re
     clock.expect_sleep(first, first + 1000).await;
     clock.advance(5000);
     gate.reached().await;
+    let mut before_exit = HeldDrainingGate::arm(root, DrainingGate::BeforeWorkerExit);
     stopped_draining_roots().lock().unwrap().insert(root.into());
     drop(gate);
     clock.expect_event(DrainingClockEvent::Stopped).await;
-    remote_worker_exited(&task).await;
+    before_exit.reached().await;
+    assert!(
+        remote_workers_exited(&task, 2).now_or_never().is_none(),
+        "the first worker's exit must not let replay skip the still-running second worker"
+    );
+    drop(before_exit);
+    remote_workers_exited(&task, 2).await;
     drop(second);
 
     let third = registry();
