@@ -93,6 +93,35 @@ fn perf_sweep_success_shape_and_thread_rules() {
     assert_eq!(report["log"]["error"], 1);
     assert_eq!(report["log"]["panic"], 1);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn perf_sweep_proc_snapshot_preserves_process_metrics() {
+    let stat =
+        b"42 (odd ) R \xff\n) S 4 5 6 7 8 9 10 11 12 13 300 200 16 17 18 19 20 21 8750 23 37 25";
+    let report = parse_proc_snapshot(stat, "107.50 100.00", 100, 4096).unwrap();
+    assert_eq!(
+        report,
+        json!({"uptime":"00:20", "cpu_percent":25.0, "rss_bytes":151_552})
+    );
+    for (boot_uptime, elapsed) in [
+        ("3748.50 0.00", "01:01:01"),
+        ("90148.50 0.00", "1-01:01:01"),
+    ] {
+        assert_eq!(
+            parse_proc_snapshot(stat, boot_uptime, 100, 4096).unwrap()["uptime"],
+            elapsed
+        );
+    }
+    let just_started = parse_proc_snapshot(stat, "87.50 0.00", 100, 4096).unwrap();
+    assert_eq!(just_started["uptime"], "00:00");
+    assert_eq!(just_started["cpu_percent"], 0.0);
+    assert_eq!(
+        parse_proc_snapshot(b"42 (truncated) S", "107.50 0.00", 100, 4096).unwrap_err(),
+        "/proc/self/stat: invalid utime"
+    );
+}
+
 #[test]
 fn perf_sweep_profile_timeout_is_gap_not_lost_log_metrics() {
     let dir = tempfile::tempdir().unwrap();
@@ -406,7 +435,10 @@ fn perf_sweep_symbolication_failure_is_named_gap_with_stderr_and_metrics() {
         .contains("stderr tail:\ncould not find a DWARF/debug file"));
     assert_eq!(report["threads"], json!([]));
     assert_eq!(report["log"]["error"], 1);
-    assert!(report["rss_bytes"].as_u64().unwrap() > 0);
+    assert!(
+        report["rss_bytes"].as_u64().is_some_and(|rss| rss > 0),
+        "{report}"
+    );
 }
 
 #[cfg(target_os = "macos")]
