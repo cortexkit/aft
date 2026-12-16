@@ -147,6 +147,7 @@ fn handle_on_route(req: &RawRequest, ctx: &AppContext, dispatch: &DispatchFn<'_>
         dispatch,
         Some(&finalizer),
         None,
+        None,
     ) {
         ToolCallOutcome::Unary(result) => response_with_text(result.response, result.text),
     }
