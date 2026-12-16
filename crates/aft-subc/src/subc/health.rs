@@ -3260,7 +3260,13 @@ impl HealthRollupCache {
         self.census_waiters.load(Ordering::Acquire) > 0
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    /// Only the Linux/macOS rollup profile tests and the `test-hooks`
+    /// health-status harness read this; elsewhere it is unused and
+    /// `-D warnings` fails the build.
+    #[cfg(any(
+        feature = "test-hooks",
+        all(test, any(target_os = "linux", target_os = "macos"))
+    ))]
     pub fn census_builds_for_test(&self) -> u64 {
         self.census_builds.load(Ordering::Relaxed)
     }

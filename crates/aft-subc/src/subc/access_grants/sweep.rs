@@ -81,8 +81,10 @@ where
     .await
 }
 
-/// One page of the saved-grant paging, as its own pass.
-#[cfg(any(test, feature = "test-hooks"))]
+/// One page of the saved-grant paging, as its own pass. The only `cfg(test)`
+/// caller is `tick_covered`, which needs a POSIX shell, so plain unit-test
+/// builds on other platforms leave this unused and `-D warnings` fails.
+#[cfg(any(feature = "test-hooks", all(test, unix)))]
 pub async fn tick_unwatched<F, Fut, C>(
     db: Db,
     cursor: &mut Option<store::ScopeKey>,
