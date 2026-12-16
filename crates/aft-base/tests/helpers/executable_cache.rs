@@ -145,15 +145,38 @@ fn publish_with_pruner_and_warmup(
 }
 
 /// Make a named fixture resolve to an already cached executable without copying it.
+///
+/// The link is the fast path. Hosted Windows shards stage the shared fixture
+/// on another drive than the test temp dir, so the hard link fails with
+/// `CrossesDevices`; that falls back to a copy. `fs::copy` preserves the
+/// permission bits, so the copy stays executable on Unix, and Windows runs
+/// `.exe` files by extension anyway.
 pub fn link_cached_path(source: &Path, destination: &Path) -> io::Result<PathBuf> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(source, destination)?;
-    #[cfg(windows)]
-    fs::hard_link(source, destination)?;
-    Ok(destination.to_path_buf())
+    link_or_copy(source, destination, |source, destination| {
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(source, destination);
+        #[cfg(windows)]
+        return fs::hard_link(source, destination);
+    })
+}
+
+/// Run `link`, falling back to a copy when source and destination span volumes.
+fn link_or_copy(
+    source: &Path,
+    destination: &Path,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    match link(source, destination) {
+        Ok(()) => Ok(destination.to_path_buf()),
+        Err(error) if crate::cross_volume::is_cross_device(&error) => {
+            fs::copy(source, destination)?;
+            Ok(destination.to_path_buf())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Make a named fixture resolve to the shared executable without copying it.
@@ -421,5 +444,43 @@ mod tests {
         .unwrap();
         assert_eq!(retry, path);
         assert!(warmed.get(), "the republished image must finish warmup");
+    }
+
+    #[test]
+    fn link_falls_back_to_a_copy_across_volumes() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let bytes = b"fake server bytes";
+        fs::write(&source, bytes).unwrap();
+        let destination = root.path().join("bin").join("fake-lsp-server");
+        // `link_cached_path` creates the destination parent before linking;
+        // mirror that setup so the seam under test sees the same layout.
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        // Hosted Windows stages the shared fixture on another drive than the
+        // test temp dir, so the fast link fails with `CrossesDevices`.
+        let linked = link_or_copy(&source, &destination, |_, _| {
+            Err(io::Error::from(io::ErrorKind::CrossesDevices))
+        })
+        .unwrap();
+        assert_eq!(linked, destination);
+        assert_eq!(
+            fs::read(&destination).unwrap(),
+            bytes,
+            "the cross-volume fallback must copy the fixture"
+        );
+        // Any other link failure still refuses instead of copying.
+        let elsewhere = root.path().join("elsewhere");
+        let error = link_or_copy(&source, &elsewhere, |_, _| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected link failure",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            !elsewhere.exists(),
+            "a refused link must not leave a copy behind"
+        );
     }
 }
