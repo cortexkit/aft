@@ -227,6 +227,29 @@ impl BgTaskRegistry {
         Some(self.snapshot_with_terminal_cache(&task, preview_bytes))
     }
 
+    /// A watch delivers the result in place of its completion notice. Keep the
+    /// notice's bounded preview here without changing ordinary status reads.
+    pub fn apply_terminal_watch_preview(&self, session_id: &str, snapshot: &mut BgTaskSnapshot) {
+        if !snapshot.info.status.is_terminal() || snapshot.info.mode != BgMode::Pipes {
+            return;
+        }
+        let Some(task) = self.task_for_session(&snapshot.info.task_id, session_id) else {
+            return;
+        };
+        let Ok(state) = task.lock_state() else {
+            return;
+        };
+        let metadata = state.metadata.clone();
+        drop(state);
+        let preview = self.saved_completion_preview(&metadata).unwrap_or_else(|| {
+            let cache = self.ensure_terminal_output_cache(&task);
+            self.completion_output(&metadata, cache.as_ref(), Some(&task.paths))
+        });
+        snapshot.output_preview = preview.output_preview;
+        snapshot.output_truncated = preview.output_truncated;
+        snapshot.bash_output_list_envelope = preview.bash_output_list_envelope;
+    }
+
     /// Read existing task facts and output without adopting, polling, renewing,
     /// acknowledging, or populating output caches. If the task is not already
     /// registered, read its session's persisted bundle without starting recovery

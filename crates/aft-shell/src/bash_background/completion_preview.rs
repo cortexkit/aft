@@ -414,6 +414,49 @@ pub(super) const WATCH_PREVIEW_SOURCE_BYTES: usize =
     2 * (WATCH_PREVIEW_LINE_CAP_BYTES + WATCH_CROSS_LINE_HALO_BYTES);
 
 impl BgTaskRegistry {
+    /// Project the cached terminal render for a completion notice or watch reply.
+    pub(super) fn completion_output(
+        &self,
+        metadata: &PersistedTask,
+        render: Option<&TerminalOutputCache>,
+        paths: Option<&TaskPaths>,
+    ) -> crate::bash_background::persistence::PersistedCompletionPreview {
+        let (mut output_preview, output_truncated, blob_lines) = render
+            .map(|cache| self.completion_preview_for_notice(metadata, cache, paths))
+            .unwrap_or_else(|| (String::new(), false, None));
+        if let Some(note) = completion_note(metadata) {
+            output_preview = format!("{note}\n{output_preview}");
+        }
+        append_remote_report(&mut output_preview, metadata);
+        let note = render.and_then(|cache| cache.read_only_note.as_deref());
+        push_read_only_note(&mut output_preview, note);
+        if matches!(
+            metadata.status,
+            BgTaskStatus::Failed | BgTaskStatus::FateUnknown
+        ) {
+            if let Some(reason) = metadata
+                .status_reason
+                .as_deref()
+                .filter(|reason| *reason != STOPPED_BY_PERSON_REASON)
+            {
+                output_preview = if output_preview.is_empty() {
+                    reason.to_string()
+                } else {
+                    format!("{reason}\n{output_preview}")
+                };
+            }
+        }
+        self.append_db_hint(&metadata.task_id, &mut output_preview);
+        let bash_output_list_envelope = render
+            .and_then(|cache| append_bash_output_envelope(cache, &mut output_preview, blob_lines));
+        self.mask_completion_text(&metadata.task_id, &mut output_preview);
+        crate::bash_background::persistence::PersistedCompletionPreview {
+            output_preview,
+            output_truncated,
+            bash_output_list_envelope,
+        }
+    }
+
     pub(super) fn saved_completion_preview(
         &self,
         metadata: &PersistedTask,
