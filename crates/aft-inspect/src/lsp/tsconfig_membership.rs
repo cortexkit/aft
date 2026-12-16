@@ -6,9 +6,10 @@ use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use serde_json::Value;
 
 use crate::jsonc::strip_jsonc;
-use crate::lsp::roots::find_workspace_root;
+use crate::lsp::roots::{find_workspace_root_with_mode, RootPathMode};
 
 const TSCONFIG_JSON: &str = "tsconfig.json";
+const CONFIG_MARKERS: [&str; 2] = [TSCONFIG_JSON, "jsconfig.json"];
 const MAX_EXTENDS_DEPTH: usize = 16;
 const TS_JS_EXTENSIONS: &[&str] = &[
     "ts", "tsx", "d.ts", "js", "jsx", "mjs", "cjs", "mts", "cts", "d.mts", "d.cts",
@@ -17,17 +18,17 @@ const TS_JS_EXTENSIONS: &[&str] = &[
 /// Per-inspect-call cache for TypeScript project membership decisions.
 ///
 /// `typescript-language-server` falls back to an inferred project when AFT opens
-/// a TS/JS file that is excluded from the nearest tsconfig. That inferred project
+/// a TS/JS file that is excluded from the nearest tsconfig or jsconfig. That inferred project
 /// does not inherit the build's `types`, `paths`, or other compiler options, so
 /// diagnostics can diverge from `tsc -p`. This cache resolves the nearest
-/// tsconfig once and lets callers suppress diagnostics for files that the build
-/// would not check.
+/// config within the server's workspace and lets callers suppress diagnostics
+/// for files that the build would not check.
 #[derive(Default)]
 #[doc(hidden)]
 pub struct TsconfigMembershipCache {
     projects: HashMap<PathBuf, Option<ResolvedTsConfig>>,
-    canonical_files: HashMap<PathBuf, PathBuf>,
-    file_projects: HashMap<PathBuf, Option<PathBuf>>,
+    canonical_paths: HashMap<PathBuf, PathBuf>,
+    file_projects: HashMap<PathBuf, HashMap<PathBuf, Option<PathBuf>>>,
     clear_generation: u64,
 }
 
@@ -46,7 +47,7 @@ impl TsconfigMembershipCache {
     #[doc(hidden)]
     pub fn clear(&mut self) {
         self.projects.clear();
-        self.canonical_files.clear();
+        self.canonical_paths.clear();
         self.file_projects.clear();
         self.clear_generation = self.clear_generation.wrapping_add(1);
     }
@@ -57,29 +58,46 @@ impl TsconfigMembershipCache {
     }
 
     #[doc(hidden)]
-    pub fn should_skip_diagnostics(&mut self, file: &Path) -> bool {
+    pub fn should_skip_diagnostics(&mut self, file: &Path, workspace_root: &Path) -> bool {
         if !is_ts_js_file(file) {
             return false;
         }
 
         let canonical_file = self
-            .canonical_files
+            .canonical_paths
             .entry(file.to_path_buf())
             .or_insert_with(|| canonical_or_normalized(file))
             .clone();
-        let tsconfig_dir = self
+        let boundary = self
+            .canonical_paths
+            .entry(workspace_root.to_path_buf())
+            .or_insert_with(|| canonical_or_normalized(workspace_root));
+        let config_path = self
             .file_projects
+            .entry(boundary.clone())
+            .or_default()
             .entry(canonical_file.clone())
-            .or_insert_with(|| find_workspace_root(&canonical_file, &[TSCONFIG_JSON]))
-            .clone();
-        let Some(tsconfig_dir) = tsconfig_dir else {
+            .or_insert_with(|| {
+                let dir = find_workspace_root_with_mode(
+                    &canonical_file,
+                    &CONFIG_MARKERS,
+                    Some(boundary),
+                    RootPathMode::WalkEntry,
+                )?;
+                // TypeScript prefers tsconfig.json over jsconfig.json in the same directory.
+                CONFIG_MARKERS
+                    .iter()
+                    .map(|name| dir.join(name))
+                    .find(|path| path.exists())
+            });
+        let Some(config_path) = config_path else {
             return false;
         };
 
         let project = self
             .projects
-            .entry(tsconfig_dir.clone())
-            .or_insert_with(|| load_project(&tsconfig_dir));
+            .entry(config_path.clone())
+            .or_insert_with(|| load_project(config_path));
 
         match project {
             Some(project) => !project.contains_canonical(&canonical_file),
@@ -158,15 +176,14 @@ struct ResolvedFields {
     out_dir: Option<Field<String>>,
 }
 
-fn load_project(tsconfig_dir: &Path) -> Option<ResolvedTsConfig> {
-    let tsconfig_path = tsconfig_dir.join(TSCONFIG_JSON);
+fn load_project(config_path: &Path) -> Option<ResolvedTsConfig> {
     let mut visiting = HashSet::new();
-    match resolve_tsconfig_fields(&tsconfig_path, 0, &mut visiting) {
-        Ok(fields) => build_resolved_config(tsconfig_dir, fields),
+    match resolve_tsconfig_fields(config_path, 0, &mut visiting) {
+        Ok(fields) => build_resolved_config(config_path.parent()?, fields),
         Err(message) => {
             crate::slog_warn!(
                 "[inspect:diagnostics] unable to resolve {}: {message}",
-                tsconfig_path.display()
+                config_path.display()
             );
             None
         }
@@ -599,8 +616,42 @@ mod tests {
         write(&src_file, "export const x = 1;\n");
 
         let mut cache = TsconfigMembershipCache::new();
-        assert!(cache.should_skip_diagnostics(&test_file));
-        assert!(!cache.should_skip_diagnostics(&src_file));
+        assert!(cache.should_skip_diagnostics(&test_file, root));
+        assert!(!cache.should_skip_diagnostics(&src_file, root));
+    }
+
+    #[test]
+    fn nearer_jsconfig_wins_but_tsconfig_wins_a_tie() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let package = root.join("workers/catalog");
+        let file = package.join("test/registry.node.mjs");
+        write(&file, "export const value = 1;\n");
+        write(&root.join("tsconfig.json"), r#"{"include":["src"]}"#);
+        write(
+            &package.join("jsconfig.json"),
+            r#"{"include":["**/*.mjs"]}"#,
+        );
+        let mut cache = TsconfigMembershipCache::new();
+        assert!(!cache.should_skip_diagnostics(&file, root));
+
+        write(&package.join("tsconfig.json"), r#"{"include":["src"]}"#);
+        cache.clear();
+        assert!(cache.should_skip_diagnostics(&file, root));
+    }
+
+    #[test]
+    fn cached_membership_respects_each_server_workspace() {
+        let dir = tempdir().unwrap();
+        let parent = dir.path();
+        let workspace = parent.join("side-checkout");
+        let file = workspace.join("index.mjs");
+        write(&file, "export const value = 1;\n");
+        write(&parent.join("tsconfig.json"), r#"{"include":["src"]}"#);
+        let mut cache = TsconfigMembershipCache::new();
+        assert!(cache.should_skip_diagnostics(&file, parent));
+        assert!(!cache.should_skip_diagnostics(&file, &workspace));
+        assert!(cache.should_skip_diagnostics(&file, parent));
     }
 
     #[test]
@@ -618,7 +669,7 @@ mod tests {
         write(&test_file, "export const x = 1;\n");
 
         let mut cache = TsconfigMembershipCache::new();
-        assert!(!cache.should_skip_diagnostics(&test_file));
+        assert!(!cache.should_skip_diagnostics(&test_file, root));
     }
 
     #[test]
@@ -641,9 +692,9 @@ mod tests {
 
         let mut cache = TsconfigMembershipCache::new();
         // Listed file is a member (not skipped).
-        assert!(!cache.should_skip_diagnostics(&listed));
+        assert!(!cache.should_skip_diagnostics(&listed, root));
         // Unlisted file is NOT a member → skipped.
-        assert!(cache.should_skip_diagnostics(&unlisted));
+        assert!(cache.should_skip_diagnostics(&unlisted, root));
     }
 
     #[test]
@@ -663,8 +714,8 @@ mod tests {
         write(&included, "export const a = 1;\n");
         write(&excluded, "export const b = 2;\n");
         let mut cache = TsconfigMembershipCache::new();
-        assert!(!cache.should_skip_diagnostics(&included));
-        assert!(cache.should_skip_diagnostics(&excluded));
+        assert!(!cache.should_skip_diagnostics(&included, root));
+        assert!(cache.should_skip_diagnostics(&excluded, root));
     }
 
     #[test]
@@ -678,7 +729,7 @@ mod tests {
         );
         let excluded = root.join("packages/pkg/scripts/b.ts");
         write(&excluded, "export const b = 2;\n");
-        assert!(TsconfigMembershipCache::new().should_skip_diagnostics(&excluded));
+        assert!(TsconfigMembershipCache::new().should_skip_diagnostics(&excluded, root));
     }
 
     #[test]
@@ -756,7 +807,7 @@ mod tests {
             error.contains("unsupported or missing tsconfig extends 'not-installed'"),
             "{error}"
         );
-        assert!(!TsconfigMembershipCache::new().should_skip_diagnostics(&excluded));
+        assert!(!TsconfigMembershipCache::new().should_skip_diagnostics(&excluded, root));
     }
 
     #[test]
@@ -780,6 +831,6 @@ mod tests {
         write(&file, "export const x = 1;\n");
 
         let mut cache = TsconfigMembershipCache::new();
-        assert!(!cache.should_skip_diagnostics(&file));
+        assert!(!cache.should_skip_diagnostics(&file, root));
     }
 }

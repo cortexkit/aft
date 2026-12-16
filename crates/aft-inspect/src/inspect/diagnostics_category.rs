@@ -21,7 +21,7 @@ use crate::lsp::manager::{
     language_id_for_extension, ApplicableServerFailure, LspManager, NotApplicableServer,
     ServerAttemptResult,
 };
-use crate::lsp::registry::{servers_for_file, ServerKind};
+use crate::lsp::registry::{servers_for_file, ServerDef, ServerKind};
 use crate::lsp::roots::ServerKey;
 use crate::lsp::tsconfig_membership::TsconfigMembershipCache;
 
@@ -57,6 +57,8 @@ pub const CURRENT_CONTENT_UNVERIFIED_REASON: &str =
 const NO_DIAGNOSTICS_PRODUCER_REASON: &str = "no LSP producer is registered for this file type";
 #[doc(hidden)]
 pub const UNSUPPORTED_DIAGNOSTICS_REASON_CODE: &str = "language_unsupported";
+#[doc(hidden)]
+pub const EXCLUDED_BY_TSCONFIG_REASON_CODE: &str = "excluded_by_tsconfig";
 #[doc(hidden)]
 pub const OUTSIDE_PROJECT_REASON_CODE: &str = "outside_project_folders";
 #[doc(hidden)]
@@ -936,7 +938,7 @@ fn collect_warm_batch(
                     && !replaced_by_scoped_request(server, file)
                     && accepts_file(file)
                     && accepts_diagnostics_boundary(snapshot, server, file)
-                    && !tsconfig_membership.should_skip_diagnostics(file)
+                    && !tsconfig_membership.should_skip_diagnostics(file, &server.root)
             })
             .map(|(server, file, diagnostics)| {
                 (
@@ -1085,7 +1087,9 @@ fn collect_warm_batch(
 
     if let Some(sweep) = sweep {
         for ((file, server), result) in &sweep.requested_reports {
-            if !accepts_file(file) || tsconfig_membership.should_skip_diagnostics(file) {
+            if !accepts_file(file)
+                || tsconfig_membership.should_skip_diagnostics(file, &server.root)
+            {
                 continue;
             }
             if let Ok(diagnostics) = result {
@@ -1107,11 +1111,16 @@ fn collect_warm_batch(
     }
 
     collection.diagnostics.retain(|diagnostic| {
+        let server_root = diagnostic
+            .producer
+            .as_ref()
+            .map_or(project_root.as_path(), |key| key.root.as_path());
         accepts_file(&diagnostic.diagnostic.file)
             && diagnostic.producer.as_ref().is_none_or(|key| {
                 accepts_diagnostics_boundary(snapshot, key, &diagnostic.diagnostic.file)
             })
-            && !tsconfig_membership.should_skip_diagnostics(&diagnostic.diagnostic.file)
+            && !tsconfig_membership
+                .should_skip_diagnostics(&diagnostic.diagnostic.file, server_root)
     });
     collection
 }
@@ -1306,7 +1315,7 @@ fn scoped_coverage_candidates_with_budget(
     for root in roots {
         if root.is_file() {
             if root.starts_with(&snapshot.project_root)
-                && tsconfig_membership.should_skip_diagnostics(&root)
+                && tsconfig_membership.should_skip_diagnostics(&root, &snapshot.project_root)
             {
                 continue;
             }
@@ -1335,8 +1344,15 @@ fn scoped_coverage_candidates_with_budget(
             move || walk_budget.keep_walking(),
         );
         for path in walker {
-            let has_producer = !servers_for_file(&path, config).is_empty();
-            if tsconfig_membership.should_skip_diagnostics(&path) || !has_producer {
+            let servers = servers_for_file(&path, config);
+            if servers.is_empty()
+                || excluded_by_typescript_config(
+                    &mut tsconfig_membership,
+                    snapshot,
+                    &path,
+                    &servers,
+                )
+            {
                 continue;
             }
             candidates.insert(path);
@@ -1347,6 +1363,36 @@ fn scoped_coverage_candidates_with_budget(
         files: candidates.into_iter().collect(),
         walk_complete: budget.complete(),
     }
+}
+
+fn excluded_by_typescript_config(
+    membership: &mut TsconfigMembershipCache,
+    snapshot: &InspectSnapshot,
+    file: &Path,
+    servers: &[ServerDef],
+) -> bool {
+    if file.starts_with(&snapshot.project_root) {
+        return membership.should_skip_diagnostics(file, &snapshot.project_root);
+    }
+    // Outside the project, TypeScript serves the file from its own workspace.
+    // A config above that workspace cannot exclude the file from that server.
+    servers
+        .iter()
+        .find(|def| {
+            matches!(
+                def.kind,
+                ServerKind::TypeScript(_) | ServerKind::TypeScriptNative(_)
+            )
+        })
+        .and_then(|def| {
+            let project_root = snapshot
+                .config
+                .project_root
+                .as_deref()
+                .unwrap_or(&snapshot.project_root);
+            def.workspace_root_for_file_with_project_root(file, Some(project_root))
+        })
+        .is_some_and(|root| membership.should_skip_diagnostics(file, &root))
 }
 
 /// The language servers that would analyze the files of a request scope.
@@ -1605,8 +1651,12 @@ impl DiagnosticsCollection {
                 continue;
             }
             let coverage = if !file.starts_with(&snapshot.project_root)
-                && tsconfig_membership.should_skip_diagnostics(file)
-            {
+                && excluded_by_typescript_config(
+                    &mut tsconfig_membership,
+                    snapshot,
+                    file,
+                    &servers_for_file(file, &snapshot.config),
+                ) {
                 ScopedFileCoverage::ExcludedByTsconfig
             } else {
                 scoped_file_coverage(ctx, snapshot, file, batch_keys)
@@ -1732,7 +1782,11 @@ impl DiagnosticsCollection {
                 coverage,
                 ScopedFileCoverage::NoProducer | ScopedFileCoverage::ExcludedByTsconfig
             ) {
-                CoverageCause::unattributed(reason)
+                CoverageCause {
+                    reason_code: (coverage == ScopedFileCoverage::ExcludedByTsconfig)
+                        .then_some(EXCLUDED_BY_TSCONFIG_REASON_CODE),
+                    ..CoverageCause::unattributed(reason)
+                }
             } else {
                 sweep
                     .and_then(|sweep| sweep_cause(sweep, file))
