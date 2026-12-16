@@ -329,7 +329,7 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
         } else {
             format!(" {action}")
         };
-        let subject = if names == "Diagnostics" {
+        let subject = if names == "Diagnostics" || cause == Cause::ExcludedByTsconfig {
             "Files"
         } else {
             names.as_str()
