@@ -1326,7 +1326,11 @@ fn outline_multi_file_truncates_when_output_exceeds_30kb() {
         ));
     }
 
-    let mut aft = AftProcess::spawn();
+    // Let the byte budget end this request, not the default filesystem deadline.
+    let mut aft = AftProcess::spawn_with_env(&[(
+        "AFT_TEST_OUTLINE_IGNORE_REQUEST_DEADLINE",
+        std::ffi::OsStr::new("1"),
+    )]);
     assert_eq!(aft.configure(dir.path())["success"], true);
 
     let resp = send(
@@ -1335,6 +1339,7 @@ fn outline_multi_file_truncates_when_output_exceeds_30kb() {
     );
 
     assert_eq!(resp["success"], true, "outline should succeed: {:?}", resp);
+    assert_ne!(resp["deadline_reached"], true, "{resp}");
     let text = resp["text"].as_str().expect("outline text");
     assert!(
         text.contains("shown ") && text.contains(" of 24 files (budget)"),
