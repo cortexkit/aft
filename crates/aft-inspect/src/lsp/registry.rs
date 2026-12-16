@@ -250,6 +250,10 @@ pub enum ServerKind {
 }
 
 impl ServerKind {
+    pub(crate) fn is_typescript(&self) -> bool {
+        matches!(self, Self::TypeScript(_) | Self::TypeScriptNative(_))
+    }
+
     pub(super) fn pyright_diagnostic_source(&self) -> Option<&'static str> {
         match self {
             Self::Python => Some("Pyright"),
