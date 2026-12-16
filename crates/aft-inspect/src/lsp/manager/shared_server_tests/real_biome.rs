@@ -271,6 +271,9 @@ fn real_biome_force_stopping_a_stuck_proxy_preserves_its_daemon() {
     let (mut first, mut second) = (LspManager::new(), LspManager::new());
     let mut a = f.start(&mut first);
     let mut b = f.start(&mut second);
+    // Request a response after acknowledging registration so we know the
+    // daemon received the startup replies before we suspend the proxy.
+    assert!(a.wait_for_biome_startup_registration(WAIT));
     rage(&mut a);
     assert!(rage(&mut b), "the two proxies did not share a daemon");
 
