@@ -204,6 +204,8 @@ pub mod standalone {
     };
 }
 
+#[cfg(feature = "test-hooks")]
+pub use super::tool_dispatch::with_tool_access_budget_for_test;
 pub use super::tool_dispatch::PLAIN_RUN_IO_BUDGET_FOR_TEST;
 
 #[cfg(unix)]

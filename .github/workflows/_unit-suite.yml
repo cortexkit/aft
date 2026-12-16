@@ -2053,6 +2053,7 @@ jobs:
         env:
           AFT_PROOF_CAPTURE_INVENTORY: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-source-inventory.json
           AFT_UNIT_PARTITION_COUNT: "9"
+          AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS: "1"
       - uses: ./.github/actions/upload-artifact-retry
         with:
           name: ${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-source-inventory
@@ -2105,6 +2106,7 @@ jobs:
           AFT_PROOF_VERIFY_INVENTORY: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-source-inventory.json
           # Must equal the unit-windows-libtest-shard matrix size.
           AFT_UNIT_PARTITION_COUNT: "9"
+          AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS: "1"
 
   unit-windows-libtest-shard:
     name: Cargo libtest shard ${{ matrix.shard }}/9 (Windows)
@@ -2186,7 +2188,7 @@ jobs:
           AFT_UNIT_TEST_RUNNER: nextest
           AFT_GATE_PHASES: lib-shard
           AFT_NEXTEST_ARCHIVE_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
-          AFT_NEXTEST_INCLUDE_SUBC_SPLIT_TARGETS: "1"
+          AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS: "1"
           AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/9
           AFT_GATE_SKIP_RELEASE_STORM: "1"
           NEXTEST_TEST_THREADS: "4"

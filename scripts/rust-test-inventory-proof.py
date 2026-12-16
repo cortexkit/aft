@@ -6,6 +6,7 @@ By default, this script captures the current workspace inventory from `cargo tes
 `scripts/rust-test-gate.sh`:
 
 * `cargo nextest list --features test-hooks --workspace --lib --bins`
+  (including the split aft-subc targets on Windows)
 * `cargo nextest list --features test-hooks --workspace -E 'kind(test) - binary(=watcher_integration)'`
 * `cargo test --features test-hooks -p agent-file-tools --test watcher_integration`
 
@@ -236,6 +237,17 @@ def parse_nextest_list(
 INTEGRATION_PARTITION_COUNT = 3
 
 
+def shard_filters() -> tuple[str, set[str], str]:
+    # Match rust-test-gate.sh: only the unit shards run the split aft-subc
+    # targets on Windows.
+    unit, kinds = "kind(lib) | kind(bin)", {"lib", "bin"}
+    integration = "kind(test) - binary(=watcher_integration)"
+    if os.environ.get("AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS") == "1":
+        split = "(package(=aft-subc) & kind(test) & (binary(=consent) | binary(=health_status)))"
+        return f"{unit} | {split}", kinds | {"test"}, f"{integration} - {split}"
+    return unit, kinds, integration
+
+
 def unit_partition_count() -> int:
     """Return how many hash partitions the calling platform's lib/bin shards use.
 
@@ -335,13 +347,14 @@ def verify_combined_archive(archive_path: Path, source_path: Path) -> None:
         reused = [*common, "--cargo-metadata", str(target / "nextest/cargo-metadata.json"),
                   "--binaries-metadata", str(target / "nextest/binaries-metadata.json"),
                   "--target-dir-remap", str(target)]
+        unit_filter, unit_kinds, integration_filter = shard_filters()
         unit = partition_nextest_entries([
-            *reused, "-E", "kind(lib) | kind(bin)", "--",
+            *reused, "-E", unit_filter, "--",
             "--skip", "platform_verifier_tls_client_subprocess",
             "--skip", "panic_hook_preserves_default_backtrace_behavior_and_persists",
-        ], {"lib", "bin"}, unit_partition_count())
+        ], unit_kinds, unit_partition_count())
         integration = partition_nextest_entries([
-            *reused, "-E", "kind(test) - binary(=watcher_integration)",
+            *reused, "-E", integration_filter,
         ])
         for bucket, partitions in (("unit", unit), ("integration", integration)):
             for index, (expected, actual) in enumerate(zip(source[bucket], partitions), 1):
@@ -728,6 +741,8 @@ baseline_entries = run_cargo_list(
     ["cargo", "test", "--workspace", "--features", "wasm-grammars,test-hooks", "--", "--list"]
 )
 
+unit_filter, unit_kinds, integration_filter = shard_filters()
+unit_bin_targets = ["-E", unit_filter] if "test" in unit_kinds else ["--lib", "--bins"]
 unit_bin_command = [
     "cargo",
     "nextest",
@@ -739,14 +754,13 @@ unit_bin_command = [
     "--features",
     "wasm-grammars,test-hooks",
     "--workspace",
-    "--lib",
-    "--bins",
+    *unit_bin_targets,
     "-T",
     "json",
     "--cargo-quiet",
 ]
 unit_bin_output = run_command(unit_bin_command)
-unit_bin_entries = parse_nextest_list(unit_bin_output, {"lib", "bin"})
+unit_bin_entries = parse_nextest_list(unit_bin_output, unit_kinds)
 unit_bin_partition_command = [
     *unit_bin_command,
     "--",
@@ -757,11 +771,11 @@ unit_bin_partition_command = [
 ]
 unit_bin_partition_output = run_command(unit_bin_partition_command)
 unit_bin_shardable_entries = parse_nextest_list(
-    unit_bin_partition_output, {"lib", "bin"}, matching_tests_only=True
+    unit_bin_partition_output, unit_kinds, matching_tests_only=True
 )
 unit_bin_partitions_total = unit_partition_count()
 unit_bin_partitions = partition_nextest_entries(
-    unit_bin_partition_command, {"lib", "bin"}, unit_bin_partitions_total
+    unit_bin_partition_command, unit_kinds, unit_bin_partitions_total
 )
 serial_tls_candidates = [
     entry
@@ -797,7 +811,7 @@ nextest_command = [
     "gate",
     "--workspace",
     "-E",
-    "kind(test) - binary(=watcher_integration)",
+    integration_filter,
     "-T",
     "json",
     "--cargo-quiet",
@@ -805,8 +819,9 @@ nextest_command = [
 nextest_output = run_command(nextest_command)
 nextest_entries = parse_nextest_list(nextest_output)
 nextest_shardable_entries = parse_nextest_list(nextest_output, matching_tests_only=True)
-require_consent_suite(nextest_shardable_entries)
-require_health_status_suite(nextest_shardable_entries)
+subc_split_lane = unit_bin_shardable_entries if "test" in unit_kinds else nextest_shardable_entries
+require_consent_suite(subc_split_lane)
+require_health_status_suite(subc_split_lane)
 nextest_partitions = partition_nextest_entries(nextest_command)
 
 archive_entries: list[NextestEntry] | None = None

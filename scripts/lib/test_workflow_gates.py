@@ -1935,6 +1935,20 @@ class UnitShardPartitionCountTests(unittest.TestCase):
                 )
                 self.assertEqual(proof["env"].get("AFT_UNIT_PARTITION_COUNT"), str(count))
 
+    def test_split_subc_targets_share_a_lane_with_the_windows_inventory_proof(self) -> None:
+        key = "AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS"
+        for job, marker in (
+            ("unit-windows-libtest-shard", "AFT_NEXTEST_PARTITION"),
+            ("unit-windows-native-inputs", "AFT_PROOF_CAPTURE_INVENTORY"),
+            ("unit-windows-inventory-proof", "AFT_PROOF_VERIFY_INVENTORY"),
+        ):
+            env = next(step["env"] for step in self.jobs[job]["steps"] if marker in step.get("env", {}))
+            self.assertEqual(env.get(key), "1", job)
+        action = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/actions/integration-shard/action.yml"))
+        steps = {step["if"]: step for step in action["runs"]["steps"] if "./scripts/rust-test-gate.sh" in step.get("run", "")}
+        self.assertEqual(steps["inputs.platform == 'windows'"]["env"].get(key), "1")
+        self.assertNotIn(key, steps["inputs.platform != 'windows'"]["env"])
+
     def test_combined_archive_requires_its_source_capture_and_stamp(self) -> None:
         for platform, python in (("linux", "python3"), ("windows", "python")):
             with self.subTest(platform=platform):

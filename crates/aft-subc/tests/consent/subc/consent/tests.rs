@@ -1073,6 +1073,7 @@ struct Fixture {
     fake: Arc<FakeCingulate>,
     metrics: StdMutex<HashMap<u64, Arc<DispatchPathMetrics>>>,
     deadlines: StdMutex<HashMap<u64, u64>>,
+    production_os_access_cap: bool,
 }
 
 // Some macOS runners put TMPDIR in a system tree that only permits file grants.
@@ -1144,6 +1145,7 @@ fn fixture_with_worker_directory(
         fake,
         metrics: StdMutex::default(),
         deadlines: StdMutex::default(),
+        production_os_access_cap: false,
     }
 }
 impl Drop for Fixture {
@@ -1199,6 +1201,11 @@ fn ast_search_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
 }
 
 impl Fixture {
+    fn with_production_os_access_cap(mut self) -> Self {
+        self.production_os_access_cap = true;
+        self
+    }
+
     /// Send one `read` tool call on `identity`'s route and return the reply body.
     async fn read(&self, identity: &RouteIdentity, path: &Path, corr: u64) -> Value {
         receive_tool_reply(self.send_read(identity, path, corr).await).await
@@ -1301,6 +1308,28 @@ impl Fixture {
     }
 
     async fn send_tool_options(
+        &self,
+        identity: &RouteIdentity,
+        name: &str,
+        arguments: Value,
+        corr: u64,
+        dispatch: DispatchFn,
+        preview: bool,
+        preset: Option<&str>,
+    ) -> (WriterSender, mpsc::Receiver<WriterFrame>) {
+        // Keep the frame handler's large future off the test thread's stack
+        // when wrapping it in the task-local budget scope.
+        let call = Box::pin(
+            self.send_tool_request(identity, name, arguments, corr, dispatch, preview, preset),
+        );
+        if self.production_os_access_cap {
+            call.await
+        } else {
+            crate::fixture_io::tool(call).await
+        }
+    }
+
+    async fn send_tool_request(
         &self,
         identity: &RouteIdentity,
         name: &str,

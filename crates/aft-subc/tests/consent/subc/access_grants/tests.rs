@@ -557,9 +557,7 @@ fn assert_saved_scope_grants(
         .unwrap();
     }
     assert_eq!(scope_grants_denial(route), denial);
-    let _io = aft_base::bounded_io::enter(Some(aft_base::bounded_io::Budget::after(
-        Duration::from_secs(5),
-    )));
+    let _io = crate::fixture_io::enter();
     call_policy::with_tool_call_policy(
         ctx,
         route,
@@ -740,6 +738,7 @@ fn linked_worktree_reads_follow_only_the_authenticated_heads_repository() {
     });
 
     let check = |route: &RouteIdentity, trust, path: &Path, operation, expected: Option<&str>| {
+        let _io = crate::fixture_io::enter();
         let req = "linked-worktree-read";
         let read = operation == AccessOperation::Read;
         #[cfg(unix)]
@@ -979,6 +978,7 @@ fn outside_project_keeps_real_scope_grants_denials() {
             (OutsideProject::Allow, AccessDecision::Allow),
         ] {
             ctx.update_config(|config| config.file_access.outside_project = setting);
+            let _io = crate::fixture_io::enter();
             let policy = call_policy::with_tool_call_policy(
                 &ctx,
                 &identity,
@@ -1034,6 +1034,7 @@ fn outside_project_root_matrix_and_untrusted_bind_decisions() {
             ),
         ] {
             ctx.update_config(|config| config.file_access.outside_project = setting);
+            let _io = crate::fixture_io::enter();
             call_policy::with_tool_call_policy(
                 &ctx,
                 &head,
@@ -1071,6 +1072,7 @@ fn outside_project_root_matrix_and_untrusted_bind_decisions() {
         ] {
             for setting in [OutsideProject::Ask, OutsideProject::Allow] {
                 ctx.update_config(|config| config.file_access.outside_project = setting);
+                let _io = crate::fixture_io::enter();
                 call_policy::with_tool_call_policy(
                     &ctx,
                     &head,
@@ -1410,6 +1412,15 @@ async fn first_read_response(ctx: Arc<AppContext>, identity: RouteIdentity, pres
 }
 
 async fn first_read_path_response(
+    ctx: Arc<AppContext>,
+    identity: RouteIdentity,
+    preset: &str,
+    target: Option<PathBuf>,
+) -> Value {
+    crate::fixture_io::tool(Box::pin(send_first_read(ctx, identity, preset, target))).await
+}
+
+async fn send_first_read(
     ctx: Arc<AppContext>,
     identity: RouteIdentity,
     preset: &str,
@@ -2283,6 +2294,7 @@ fn grants_policy_reads_revocation_on_the_next_check() {
     )
     .unwrap();
     ctx.update_config(|config| config.project_root = Some(worker.project_root.clone()));
+    let _io = crate::fixture_io::enter();
     aft_engine::access_policy::with_scope(Some(scope_key(&worker)), || {
         assert_eq!(
             ctx.access_policy("check").unwrap().decide(
@@ -2661,6 +2673,7 @@ fn grants_codemode_run_uses_agent_policy_and_revocation_without_copying() {
     assert_ne!(run_key, worker_key);
     let db = ctx.db().unwrap();
     store::insert(&db.lock().unwrap(), &worker_key, &grant).unwrap();
+    let _io = crate::fixture_io::enter();
     aft_engine::access_policy::with_scope(Some(policy_scope_key(&run)), || {
         assert!(ctx.validate_read_path("run-check", "worker", &path).is_ok());
         operation(json!({"path":path}), "grants.revoke", &worker, &ctx).unwrap();
