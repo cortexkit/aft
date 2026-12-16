@@ -34,6 +34,7 @@ fn fixture(case: Case, root: &Path, fallback: bool) -> SandboxProfile {
         if case.mode == SandboxMode::Strict {
             mounts.fallback_write_deny.push(credential);
             mounts.task_executable_alias = Some(root.join("task-temp/aft"));
+            profile.data_policy.read_allow.push(profile.temp_dir.clone());
             profile.read_allow = vec![
                 executable(root),
                 root.join("store/public"),
