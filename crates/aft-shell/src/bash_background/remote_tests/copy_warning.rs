@@ -1,4 +1,100 @@
 use super::*;
+use crate::bash_background::{BashShell, HardKill, TaskSlot};
+
+#[tokio::test]
+async fn runon_capture_hides_copy_warning_when_queue_expires_before_acceptance() {
+    assert_no_copy_warning_for_refusal(
+        Script::GatedPreStartRefusal {
+            reason: "queue_wait_exceeded",
+            detail: None,
+        },
+        "queue_wait_exceeded",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn runon_capture_hides_copy_warning_when_accepted_job_is_refused_before_start() {
+    assert_no_copy_warning_for_refusal(Script::GatedAcceptanceThenRefused, "unreachable").await;
+}
+
+#[tokio::test]
+async fn runon_capture_ignores_commands_started_after_first_progress() {
+    let daemon = crate::exec_remote::wire_fixture::daemon_with_capabilities(
+        Script::GatedAcceptanceThenExit,
+        &["exec-remote/v1", PROGRESS_CAPABILITY],
+        1,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let registry = registry();
+    let job = start_runon_retry(&registry, &root, daemon.connection.clone());
+    let task = registry.task(&job).unwrap();
+    wait_for("AFT must consume progress before acceptance", || {
+        let state = task.state.lock().unwrap();
+        state.remote_admission_note.as_ref().map(|_| ())
+    })
+    .await;
+
+    run_late_local_command(&registry, &root).await;
+    daemon.acceptance_gate.notify_one();
+    let done = terminal(&registry, &job).await;
+    assert_eq!(done.exit_code, Some(0), "{done:?}");
+    assert!(
+        !done.output_preview.contains("Copied while another command"),
+        "{}",
+        done.output_preview
+    );
+}
+
+async fn assert_no_copy_warning_for_refusal(script: Script, reason: &str) {
+    let daemon = daemon(script, "exec-remote/v1").await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let registry = registry();
+    let job = start_runon_retry(&registry, &root, daemon.connection.clone());
+    daemon.wait_for_requests("exec.run", 1).await;
+
+    // Keep the terminal reply gated until a foreground shell has run after dispatch.
+    run_late_local_command(&registry, &root).await;
+    daemon.acceptance_gate.notify_one();
+
+    let done = terminal(&registry, &job).await;
+    let refusal = done.remote_refusal.expect("runner refusal");
+    assert!(refusal.message.contains(reason), "{refusal:?}");
+    assert!(refusal.message.contains("command was not run"), "{refusal:?}");
+    let task = registry.task(&job).unwrap();
+    let completion = registry.completion_snapshot_for_task(&task).unwrap();
+    for preview in [&done.output_preview, &completion.output_preview] {
+        assert!(
+            !preview.contains("Copied while another command"),
+            "{preview}"
+        );
+    }
+}
+
+async fn run_late_local_command(registry: &BgTaskRegistry, root: &Path) {
+    let local = registry
+        .spawn_with_shell_in_slot(
+            SpawnPlan::Unsandboxed,
+            "printf late-local-command",
+            BashShell::Bash,
+            resolve_posix_shell(),
+            "session".into(),
+            root.to_owned(),
+            HashMap::new(),
+            HardKill::Default,
+            None,
+            root.to_owned(),
+            TaskSlot::Foreground,
+            false,
+            false,
+            Some(root.to_owned()),
+        )
+        .unwrap();
+    assert_eq!(terminal(registry, &local).await.exit_code, Some(0));
+}
 
 #[test]
 fn runon_capture_renders_the_old_warning_from_a_record_without_command_names() {
