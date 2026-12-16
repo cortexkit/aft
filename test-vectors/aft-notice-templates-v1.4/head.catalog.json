@@ -1,6 +1,6 @@
 {
-  "generation": "0304aebce6e9f70e1847ad99bb6d8a51758a4c8c5da9f7d95e74b04f92d9933b",
-  "catalog_digest": "0304aebce6e9f70e1847ad99bb6d8a51758a4c8c5da9f7d95e74b04f92d9933b",
+  "generation": "b50fa867344e6030103eaedff315b79ca0865b4c6552e6c98e9d5912d1ca7ad5",
+  "catalog_digest": "b50fa867344e6030103eaedff315b79ca0865b4c6552e6c98e9d5912d1ca7ad5",
   "tools": [
     {
       "remote": true,
@@ -1104,7 +1104,7 @@
         "redirect": {
           "type": "enum",
           "values": [
-            "Use the `aft_search` tool instead (it auto-routes concepts, identifiers, regex, and literals).",
+            "Use the `search` tool instead (it auto-routes concepts, identifiers, regex, and literals).",
             "Use the `grep` tool instead (indexed and ranked)."
           ]
         },
