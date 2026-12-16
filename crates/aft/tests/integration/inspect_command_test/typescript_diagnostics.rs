@@ -101,15 +101,6 @@ fn inspect_with_managed_typescript(
         .to_string(),
     );
     assert_eq!(response["success"], true, "{response:#}");
-    assert!(
-        response["lsp_runtime_notes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .any(|note| note.contains("AFT cache fallback")),
-        "expected the managed TypeScript SDK: {response:#}"
-    );
     response
 }
 
@@ -123,6 +114,15 @@ fn write_catalog(root: &Path) {
 
 #[cfg(unix)]
 fn assert_module_coverage(response: &Value, errors: usize) {
+    assert!(
+        response["lsp_runtime_notes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|note| note.contains("AFT cache fallback")),
+        "expected the managed TypeScript SDK: {response:#}"
+    );
     assert_eq!(response["complete"], true, "{response:#}");
     assert_eq!(
         response["summary"]["diagnostics"]["coverage"]["authoritative"],

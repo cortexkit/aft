@@ -194,6 +194,21 @@ fn inspect_diagnostics_scoped_names_explicit_tsconfig_exclusion() {
             .is_none_or(Vec::is_empty),
         "{response:#}"
     );
+
+    let directory = inspect(
+        &ctx,
+        json!({
+            "id": "inspect-diagnostics-tsconfig-directory",
+            "command": "inspect",
+            "sections": ["diagnostics"],
+            "scope": "packages/pkg/src",
+        }),
+    );
+    assert_eq!(directory["complete"], true, "{directory:#}");
+    assert_eq!(
+        directory["summary"]["diagnostics"]["errors"], 0,
+        "{directory:#}"
+    );
 }
 
 fn assert_tsconfig_exclusion(response: &Value, excluded: &str) {
@@ -211,6 +226,10 @@ fn assert_tsconfig_exclusion(response: &Value, excluded: &str) {
     assert_eq!(
         text.lines().next(),
         Some("PARTIAL: Files weren't checked for errors (their tsconfig excludes them)."),
+        "{text}"
+    );
+    assert!(
+        text.contains("- TypeScript errors: 1 file; their tsconfig excludes them."),
         "{text}"
     );
     assert!(!text.contains("Retry"), "{text}");
