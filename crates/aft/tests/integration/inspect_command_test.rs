@@ -3550,28 +3550,8 @@ fn scoped_typescript_sync_empty_then_real_reports_the_semantic_error() {
     assert!(uncovered_files(&response).is_empty(), "{response:#}");
 }
 
-#[test]
-fn scoped_typescript_sync_clean_file_is_authoritative() {
-    let (_temp, root, file) = external_typescript_fixture();
-    std::fs::write(file, "export const clean: number = 1;\n").unwrap();
-    let ctx = configured_context(&root);
-    configure_fake_rust_and_typescript_lsp(&ctx);
-    ctx.lsp()
-        .set_extra_env("AFT_FAKE_LSP_TYPESCRIPT_SYNC", "clean");
-
-    let response = crate::helpers::inspect_retrying_cold_deadline(|| {
-        scoped_diagnostics_inspect(&ctx, "ts-sync-clean", "broken.ts")
-    });
-    assert_eq!(
-        response["summary"]["diagnostics"]["errors"], 0,
-        "{response:#}"
-    );
-    assert_eq!(
-        response["summary"]["diagnostics"]["coverage"]["authoritative"], 1,
-        "{response:#}"
-    );
-    assert!(uncovered_files(&response).is_empty(), "{response:#}");
-}
+#[path = "inspect_command_test/typescript_diagnostics.rs"]
+mod typescript_diagnostics;
 
 #[test]
 fn scoped_typescript_sync_unsupported_is_pending_not_clean() {
