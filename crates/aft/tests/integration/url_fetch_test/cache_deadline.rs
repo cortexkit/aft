@@ -70,6 +70,9 @@ fn assert_redacted_deadline(tool: &str, data: &Value, message: &Value, meta: &Pa
 
 #[test]
 fn standalone_tool_call_hides_url_cache_paths_on_request_deadline() {
+    // The daemon fixture overrides AFT_STORAGE_DIR process-wide. Keep it from
+    // changing the cache root between seeding, reading, and redacting this URL.
+    let _env = crate::test_helpers::process_env_lock();
     let project = TempDir::new().unwrap();
     let storage = TempDir::new().unwrap();
     let ctx = AppContext::new(
