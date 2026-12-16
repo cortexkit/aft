@@ -1,6 +1,61 @@
 use super::*;
 use crate::log_redact::SECRET_PLACEHOLDER;
 
+#[test]
+fn bash_background_recovered_owner_watch_keeps_legacy_output_without_unmasking_notices() {
+    use persistence::{create_task_layout, write_task_at, PersistedTask};
+
+    const TASK: &str = "bash-0123456789abcdef";
+    const SESSION: &str = "session";
+    const OUTPUT: &str = "durable task output\n";
+    for (command, has_placeholders, has_env_secrets, keeps_output) in [
+        ("echo output", Some(false), None, true),
+        ("echo output", None, None, true),
+        ("echo output", Some(false), Some(true), false),
+        ("echo '{{ck-secret:test}}'", None, None, false),
+    ] {
+        let storage = tempfile::tempdir().unwrap();
+        let layout = create_task_layout(storage.path(), SESSION, TASK).unwrap();
+        let mut metadata = PersistedTask::starting(
+            TASK.into(),
+            SESSION.into(),
+            command.into(),
+            storage.path().into(),
+            Some(storage.path().into()),
+            None,
+            false,
+            false,
+        );
+        metadata.completion_has_secret_placeholders = has_placeholders;
+        metadata.completion_has_env_secrets = has_env_secrets;
+        metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
+        write_task_at(&layout, &metadata).unwrap();
+        std::fs::write(&layout.paths.stdout, OUTPUT).unwrap();
+        std::fs::write(&layout.paths.stderr, "").unwrap();
+
+        let registry = BgTaskRegistry::default();
+        registry.replay_session(storage.path(), SESSION).unwrap();
+        let task = registry.task_for_session(TASK, SESSION).unwrap();
+        let mut watch = registry.observed_status(TASK, SESSION, 4096).unwrap();
+        registry.apply_terminal_watch_preview(SESSION, &mut watch);
+        assert_eq!(
+            watch.output_preview.contains(OUTPUT.trim_end()),
+            keeps_output,
+            "{command}: {:?}",
+            watch.output_preview
+        );
+
+        let notice = registry.completion_snapshot_for_task(&task).unwrap();
+        assert!(notice
+            .output_preview
+            .starts_with(completion_preview::RESTART_PREVIEW_WITHHELD));
+        assert!(!notice.output_preview.contains(OUTPUT.trim_end()));
+        let (matched, context) = registry.render_watch_preview(TASK, OUTPUT.as_bytes(), 0..7);
+        assert_eq!(matched, SECRET_PLACEHOLDER);
+        assert!(context.starts_with(completion_preview::RESTART_WATCH_PREVIEW_WITHHELD));
+    }
+}
+
 fn restart_placeholder_preview(command: &str, legacy: bool) -> BgCompletion {
     let fixture = tempfile::tempdir().unwrap();
     let original = BgTaskRegistry::default();
