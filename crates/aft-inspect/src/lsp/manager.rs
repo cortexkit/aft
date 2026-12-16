@@ -132,7 +132,7 @@ mod shutdown;
 mod start_signal;
 mod typescript_sdk;
 use typescript_sdk::typescript_runtime_options;
-mod watched_overflow;
+pub(crate) mod watched_freshness;
 mod worker_analyzer;
 mod workspace_pulls;
 pub use worker_analyzer::{start_applicable_server_unlocked, start_inspect_server_ordered};

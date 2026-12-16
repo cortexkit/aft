@@ -1201,6 +1201,8 @@ pub struct LspClient {
     /// `None` until `initialize()` succeeds; conservative defaults thereafter
     /// when the server doesn't advertise diagnosticProvider.
     diagnostic_caps: Option<ServerDiagnosticCapabilities>,
+    pub(super) supports_pyright_restart: bool,
+    pub(super) pyright_scoped_inputs: Option<blake3::Hash>,
     diagnostic_registrations: Arc<Mutex<super::diagnostic_registration::DiagnosticRegistrations>>,
     allow_diagnostic_registration: Arc<AtomicBool>,
     pull_diagnostics_disabled: bool,
@@ -1416,6 +1418,22 @@ impl LspClient {
             // can be distinguished from an ordinary source diagnostic.
             command.env("VSCODE_NLS_CONFIG", r#"{"locale":"en"}"#);
         }
+        // The VS Code Pyright extension invokes its restart command directly.
+        // Pyright handles it even when its initialize command list is empty.
+        let is_pyright_launcher = kind == ServerKind::Python
+            && binary
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    [
+                        "pyright-langserver",
+                        "pyright-langserver.cmd",
+                        "pyright-langserver.exe",
+                        "pyright-langserver.bat",
+                    ]
+                    .iter()
+                    .any(|launcher| launcher.eq_ignore_ascii_case(name))
+                });
         #[cfg(not(windows))]
         let mut command = command.build();
         #[cfg(not(windows))]
@@ -1719,6 +1737,8 @@ impl LspClient {
             diagnostic_input_generation: 0,
             next_id: AtomicI64::new(1),
             diagnostic_caps: None,
+            supports_pyright_restart: is_pyright_launcher,
+            pyright_scoped_inputs: None,
             diagnostic_registrations,
             allow_diagnostic_registration,
             pull_diagnostics_disabled: false,
@@ -1917,6 +1937,16 @@ impl LspClient {
             .cloned()
             .unwrap_or_else(|| serde_json::to_value(&result.capabilities).unwrap_or(Value::Null));
         self.diagnostic_caps = Some(parse_diagnostic_capabilities(&caps_value));
+        self.supports_pyright_restart |= result
+            .capabilities
+            .execute_command_provider
+            .as_ref()
+            .is_some_and(|provider| {
+                provider
+                    .commands
+                    .iter()
+                    .any(|command| command == super::manager::watched_freshness::RESTART_PYRIGHT)
+            });
         self.save_notification = parse_save_notification(&caps_value);
         // rust-analyzer checks on save only when it hears of saves. Another
         // server run for Rust that does not ask for them runs no checks AFT

@@ -4,8 +4,8 @@ use std::sync::{Arc, OnceLock};
 
 use crate::config::{Config, UserServerDef};
 use crate::lsp::roots::{
-    find_rust_workspace_root_with_mode, find_workspace_root_with_mode,
-    outermost_marker_root_with_mode, RootPathMode,
+    find_rust_workspace_root_with_mode, find_workspace_root_matching,
+    find_workspace_root_with_mode, outermost_marker_root_with_mode, RootPathMode,
 };
 use crate::lsp::typescript_project::{typescript_for_server, NATIVE_SERVER_ARGS};
 
@@ -519,6 +519,34 @@ impl ServerDef {
         mode: RootPathMode,
     ) -> Option<PathBuf> {
         let boundary = project_root.filter(|_| bounded_to_project);
+        if self.kind == ServerKind::Python && !self.priority_root_markers.is_empty() {
+            // Compare config folders by distance, not by filename. An inner
+            // pyproject with Pyright settings takes precedence over outer JSON.
+            let root = find_workspace_root_matching(file_path, boundary, mode, |dir| {
+                self.priority_root_markers.iter().any(|marker| {
+                    let path = dir.join(marker);
+                    super::applicability_cache::observe_path(&path);
+                    if !path.is_file() {
+                        return false;
+                    }
+                    if marker == "pyproject.toml" {
+                        crate::bounded_io::read_content_to_string(path)
+                            .ok()
+                            .and_then(|text| text.parse::<toml::Value>().ok())
+                            .is_some_and(|doc| {
+                                doc.get("tool")
+                                    .and_then(|tool| tool.get("pyright"))
+                                    .is_some_and(toml::Value::is_table)
+                            })
+                    } else {
+                        true
+                    }
+                })
+            });
+            return root.or_else(|| {
+                find_workspace_root_with_mode(file_path, &self.root_markers, boundary, mode)
+            });
+        }
         for marker in &self.priority_root_markers {
             let root = find_workspace_root_with_mode(file_path, &[marker.as_str()], boundary, mode);
             if let Some(root) = root {
@@ -4021,6 +4049,31 @@ mod tests {
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].kind, ServerKind::Python);
         assert_eq!(servers[0].binary, "pyright-langserver");
+    }
+
+    #[test]
+    fn pyright_prefers_nearest_config_over_outer_json_and_inner_packaging_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(tmp.path());
+        let design = root.join("design");
+        let package = design.join("package");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(root.join("pyrightconfig.json"), "{}").unwrap();
+        std::fs::write(design.join("pyproject.toml"), "[tool.pyright]\n").unwrap();
+        std::fs::write(
+            package.join("pyproject.toml"),
+            "[project]\nname = 'package'\n",
+        )
+        .unwrap();
+        let pyright = builtin_servers()
+            .into_iter()
+            .find(|server| server.kind == ServerKind::Python)
+            .unwrap();
+        assert_eq!(
+            pyright
+                .workspace_root_for_file_with_project_root(&package.join("main.py"), Some(&root)),
+            Some(design)
+        );
     }
 
     #[test]
