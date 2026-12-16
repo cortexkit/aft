@@ -983,10 +983,20 @@ impl RepeatObservation {
     /// afterward would make identical results appear different forever and
     /// silently prevent the breaker from firing.
     pub fn observe(self, app_ctx: &AppContext, response: &mut Response, text: &mut String) {
-        self.observe_at(app_ctx, response, text, None, Instant::now());
+        self.observe_at(app_ctx, response, text, Instant::now());
     }
 
     pub(crate) fn observe_at(
+        self,
+        app_ctx: &AppContext,
+        response: &mut Response,
+        text: &mut String,
+        now: Instant,
+    ) {
+        self.observe_with_run_at(app_ctx, response, text, None, now);
+    }
+
+    fn observe_with_run_at(
         self,
         app_ctx: &AppContext,
         response: &mut Response,
@@ -1284,7 +1294,7 @@ fn run_tool_call_with_origin(
     };
 
     if let (Some(repeat), CallOrigin::Agent { codemode_run_id }) = (repeat, origin) {
-        repeat.observe_at(
+        repeat.observe_with_run_at(
             app_ctx,
             &mut result.response,
             &mut result.text,

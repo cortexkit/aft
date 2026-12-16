@@ -15,7 +15,11 @@ impl aft_base::pending_notices::NoticeSink for RepeatNotices {
     }
 }
 
-fn assert_status_repeats(run_ids: [Option<&str>; 3], status_reply: Response, warn_on_third: bool) {
+fn assert_status_repeats(
+    run_ids: [Option<&str>; 3],
+    status_reply: impl Fn() -> Response,
+    warn_on_third: bool,
+) {
     let temp = tempfile::tempdir().unwrap();
     let config = crate::config::Config {
         project_root: Some(temp.path().to_owned()),
@@ -32,14 +36,14 @@ fn assert_status_repeats(run_ids: [Option<&str>; 3], status_reply: Response, war
             let mut text = body.to_owned();
             RepeatObservation::for_agent_call("owner", tool, &args, false, false, true)
                 .unwrap()
-                .observe_at(&ctx, &mut response, &mut text, run_id, now);
+                .observe_with_run_at(&ctx, &mut response, &mut text, run_id, now);
             assert_eq!(text, body, "routed notices do not modify the tool text");
             std::mem::take(&mut *notices.0.lock().unwrap())
         };
         let sent = observe(
             "bash_status",
             json!({"taskId": "task-1"}),
-            status_reply.clone(),
+            status_reply(),
             "stable task snapshot",
         );
         if warn_on_third && index == 2 {
@@ -71,49 +75,55 @@ fn completed_status() -> Response {
 
 #[test]
 fn terminal_status_repeats_do_not_accumulate_across_codemode_runs() {
-    assert_status_repeats(DISTINCT_RUNS, completed_status(), false);
+    assert_status_repeats(DISTINCT_RUNS, completed_status, false);
     assert_status_repeats(
         DISTINCT_RUNS,
-        Response::success(
-            "status",
-            json!({"status": BgTaskStatus::Failed, "exit_code": 1}),
-        ),
+        || {
+            Response::success(
+                "status",
+                json!({"status": BgTaskStatus::Failed, "exit_code": 1}),
+            )
+        },
         false,
     );
 }
 
 #[test]
 fn terminal_status_repeats_still_warn_within_one_codemode_run() {
-    assert_status_repeats([Some("run-1"); 3], completed_status(), true);
+    assert_status_repeats([Some("run-1"); 3], completed_status, true);
 }
 
 #[test]
 fn in_flight_status_repeats_still_warn_across_codemode_runs() {
     assert_status_repeats(
         DISTINCT_RUNS,
-        Response::success(
-            "status",
-            json!({"status": BgTaskStatus::Running, "exit_code": null}),
-        ),
+        || {
+            Response::success(
+                "status",
+                json!({"status": BgTaskStatus::Running, "exit_code": null}),
+            )
+        },
         true,
     );
 }
 
 #[test]
 fn terminal_status_repeats_still_warn_outside_codemode() {
-    assert_status_repeats([None; 3], completed_status(), true);
+    assert_status_repeats([None; 3], completed_status, true);
 }
 
 #[test]
 fn status_lookup_error_repeats_still_warn_across_codemode_runs() {
     assert_status_repeats(
         DISTINCT_RUNS,
-        Response::error_with_data(
-            "status",
-            "artifact_refused",
-            "artifact read refused",
-            json!({"status": BgTaskStatus::Completed}),
-        ),
+        || {
+            Response::error_with_data(
+                "status",
+                "artifact_refused",
+                "artifact read refused",
+                json!({"status": BgTaskStatus::Completed}),
+            )
+        },
         true,
     );
 }
