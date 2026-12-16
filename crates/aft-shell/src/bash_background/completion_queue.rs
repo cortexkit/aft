@@ -1067,7 +1067,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stale_runon_reminder_is_not_enqueued_after_inline_result() {
-        use super::super::remote::{fixture, seams::wait_for};
+        use super::super::remote::{fixture, seams::wait_for, RemotePhase};
         use crate::bash_background::{watchdog, HardKill};
         use crate::exec_remote::wire_fixture::{daemon, Script};
 
@@ -1095,7 +1095,11 @@ mod tests {
         );
         let task = registry.task(&id).unwrap();
         server.output_gate.notify_one();
-        wait_for("the job must have emitted its output", || {
+        // The output file can be readable before the Running transition is published.
+        wait_for("the first output must mark the job running", || {
+            registry
+                .remote_progress(&id, "session")
+                .filter(|progress| progress.phase == RemotePhase::Running)?;
             registry
                 .status(&id, "session", None, None, 8192)?
                 .output_preview
