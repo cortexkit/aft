@@ -210,7 +210,7 @@ fn invalid(message: &str) -> ErrorBody {
 }
 
 /// A request that may run: its operation and its parameters object.
-pub(super) struct Request {
+pub struct Request {
     operation: &'static str,
     params: Map<String, Value>,
     needs_confirmation: bool,
@@ -288,7 +288,7 @@ pub(super) fn display_path(path: &Path, homes: &[PathBuf]) -> String {
 /// The person's home folder as written and as grants store it (grants keep
 /// the canonical path, so on macOS a home under /var or a symlinked home
 /// appears in its resolved form).
-pub(super) fn home_folders() -> Vec<PathBuf> {
+pub fn home_folders() -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -421,7 +421,7 @@ fn program_row_json(row: program_grants::Row) -> Value {
 }
 
 /// `permissions.list`: every live saved grant, or one agent's.
-pub(super) fn list(
+pub fn list(
     conn: &rusqlite::Connection,
     agent_id: Option<&str>,
     homes: &[PathBuf],
@@ -539,7 +539,7 @@ pub(super) fn stop_folder_tasks(executor: &Executor, scope: &ScopeKey, path: &Pa
     stop_folder_tasks_in(&registries, scope, path)
 }
 
-pub(super) fn stop_folder_tasks_in(
+pub fn stop_folder_tasks_in(
     registries: &[crate::bash_background::registry::BgTaskRegistry],
     scope: &ScopeKey,
     path: &Path,
@@ -577,7 +577,7 @@ pub(super) fn stop_folder_tasks_in(
     count
 }
 
-pub(super) enum RevokedGrant<'a> {
+pub enum RevokedGrant<'a> {
     Local(&'a GrantRow),
     Remote(&'a str),
 }
@@ -620,7 +620,7 @@ pub(super) fn start_revoke_reader(
 }
 
 /// Delete before stopping commands, so later calls cannot get the revoked grant.
-pub(super) fn answer(
+pub fn answer(
     db: Option<&GrantDb>,
     request: &Request,
     stop: impl FnOnce(RevokedGrant<'_>) -> usize,
@@ -640,7 +640,7 @@ pub(super) fn answer(
     })
 }
 
-pub(super) fn apply_revoke(
+pub fn apply_revoke(
     db: &std::sync::Mutex<crate::db::TrackedConnection>,
     id: &str,
     requested_at_ms: Option<i64>,

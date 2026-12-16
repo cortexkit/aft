@@ -197,8 +197,8 @@ pub(super) fn heap_module_future<F: std::future::Future>(
 }
 
 /// Test entry point for the module frame loop.
-#[cfg(test)]
-pub(super) async fn run_module_loop<R, W>(
+#[cfg(any(test, feature = "test-hooks"))]
+pub async fn run_module_loop<R, W>(
     read: R,
     write: W,
     connection_file_path: &Path,
@@ -212,8 +212,8 @@ pub(super) async fn run_module_loop<R, W>(
     storage_dir: &Path,
     connection_end_lsp: QuiescedLsp,
     runtime_metrics: Option<Arc<DispatchPathMetrics>>,
-    standing_actor_override: Option<Arc<standing::StandingActor>>,
-    watchdog_test: Option<stall_watchdog::FrameLoopTestHooks>,
+    #[cfg(test)] standing_actor_override: Option<Arc<standing::StandingActor>>,
+    #[cfg(test)] watchdog_test: Option<stall_watchdog::FrameLoopTestHooks>,
 ) -> Result<ModuleLoopExit, SubcError>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -238,7 +238,9 @@ where
             connection_end_lsp,
             runtime_metrics,
             false,
+            #[cfg(test)]
             standing_actor_override,
+            #[cfg(test)]
             watchdog_test,
         )
     })

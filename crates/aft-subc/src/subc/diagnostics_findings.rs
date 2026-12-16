@@ -51,7 +51,7 @@ enum Severity {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub(super) struct Finding {
+pub struct Finding {
     check: String,
     key: String,
     severity: Severity,
@@ -316,20 +316,20 @@ fn root_key(root: &Value) -> String {
     format!("{:x}", Sha256::digest(label.as_bytes()))
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 #[derive(Clone, Copy)]
 struct RootScanClock {
     elapsed: Duration,
     budget: Option<Duration>,
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 thread_local! {
     static ROOT_SCAN_CLOCK_FOR_TEST: std::cell::Cell<Option<RootScanClock>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
-pub(super) fn with_root_scan_clock_for_test<T>(
+#[cfg(feature = "test-hooks")]
+pub fn with_root_scan_clock_for_test<T>(
     elapsed: Duration,
     budget: Option<Duration>,
     run: impl FnOnce() -> T,
@@ -355,9 +355,9 @@ pub(super) fn from_health(
 ) -> Vec<Finding> {
     let started_at = Instant::now();
     let budget = Duration::from_millis(20);
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     let clock = ROOT_SCAN_CLOCK_FOR_TEST.get();
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     let budget = clock.and_then(|clock| clock.budget).unwrap_or(budget);
     let deadline = started_at + budget;
     from_health_with_budget(
@@ -368,7 +368,7 @@ pub(super) fn from_health(
         index_plane_outages,
         || {
             let now = Instant::now();
-            #[cfg(test)]
+            #[cfg(feature = "test-hooks")]
             let now = clock.map_or(now, |clock| started_at + clock.elapsed);
             now >= deadline
         },

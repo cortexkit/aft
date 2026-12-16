@@ -50,6 +50,10 @@ use std::future::Future;
 use std::pin::Pin;
 use subc_protocol::scope::ScopeSelector;
 
+#[cfg(any(test, feature = "test-hooks"))]
+#[path = "consent_test_hooks.rs"]
+pub(in crate::subc) mod test_hooks;
+
 #[path = "consent_expiry.rs"]
 pub(super) mod expiry;
 #[path = "card_presence.rs"]
@@ -68,7 +72,7 @@ const MAX_AWAIT: Duration = Duration::from_millis(120_000);
 /// (the shortest supported transport deadline).
 const UNDECLARED_REPLY_BUDGET: Duration = Duration::from_secs(25);
 /// Time kept back from the reply budget to run the approved call and deliver it.
-pub(super) const RERUN_MARGIN: Duration = Duration::from_secs(5);
+pub const RERUN_MARGIN: Duration = Duration::from_secs(5);
 /// Direct calls are never held longer than this, whatever their reply budget.
 const MAX_HOLD: Duration = Duration::from_secs(100);
 /// Mirrors the Basal codemode runner's ten-minute person-wait allowance;
@@ -76,7 +80,7 @@ const MAX_HOLD: Duration = Duration::from_secs(100);
 /// Basal's authoritative accounting survives restarts. This allowance resets
 /// with a fresh RunScope; pending calls fail closed as not_started on restart.
 const RUN_PERMISSION_ALLOWANCE: Duration = Duration::from_secs(10 * 60);
-const ACCESS_TIMEOUT: &str = "access_timeout";
+pub const ACCESS_TIMEOUT: &str = "access_timeout";
 
 pub(super) fn program_reply_deadline() -> Instant {
     Instant::now() + RUN_PERMISSION_ALLOWANCE + UNDECLARED_REPLY_BUDGET
@@ -123,7 +127,7 @@ async fn approved_command_started(call: &HeldCall, approval_key: &str) -> Result
 }
 
 #[derive(Default)]
-pub(super) struct RunPermissionBudget(StdMutex<RunPermissionClock>);
+pub struct RunPermissionBudget(StdMutex<RunPermissionClock>);
 
 #[derive(Default)]
 struct RunPermissionClock {
@@ -131,14 +135,14 @@ struct RunPermissionClock {
     waiting: u32,
     updated: Option<Instant>,
     calls: std::collections::HashSet<(RouteChannel, u64)>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     now: Option<Instant>,
 }
 
 impl RunPermissionClock {
     fn update(&mut self) {
         let now = Instant::now();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let now = self.now.unwrap_or(now);
         if let Some(previous) = self.updated {
             self.spent = self.spent.saturating_add(
@@ -151,7 +155,7 @@ impl RunPermissionClock {
 }
 
 impl RunPermissionBudget {
-    fn remaining(&self) -> Duration {
+    pub fn remaining(&self) -> Duration {
         let mut clock = self
             .0
             .lock()
@@ -187,8 +191,8 @@ impl RunPermissionBudget {
         }
     }
 
-    #[cfg(all(test, unix))]
-    fn advance(&self, elapsed: Duration) {
+    #[cfg(all(feature = "test-hooks", unix))]
+    pub fn advance(&self, elapsed: Duration) {
         let mut clock = self.0.lock().unwrap();
         let now = clock.now.unwrap_or_else(Instant::now);
         clock.now = Some(now + elapsed);
@@ -215,15 +219,15 @@ fn run_permission_budget(call: &HeldCall) -> Option<&Arc<RunPermissionBudget>> {
 /// How often a held call checks for cancellation, route close and scope end.
 const SIGNAL_POLL: Duration = Duration::from_millis(100);
 /// Bound on one `consent.request` or `consent.withdraw` round trip.
-const UNARY_TIMEOUT: Duration = Duration::from_secs(10);
+pub const UNARY_TIMEOUT: Duration = Duration::from_secs(10);
 /// A received answer must not depend on a second notification from Cingulate.
 const SETTLED_WAIT: Duration = Duration::from_secs(5);
-const ACCESS_RETRY_MESSAGE: &str = "The permission answer has been received but is still being applied. Retry this same call now; do not wait for another resume.";
+pub const ACCESS_RETRY_MESSAGE: &str = "The permission answer has been received but is still being applied. Retry this same call now; do not wait for another resume.";
 
 fn settled_wait_budget() -> Duration {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     {
-        let ms = tests::SETTLED_WAIT_OVERRIDE_MS.load(Ordering::SeqCst);
+        let ms = test_hooks::SETTLED_WAIT_OVERRIDE_MS.load(Ordering::SeqCst);
         if ms > 0 {
             return Duration::from_millis(ms);
         }
@@ -232,7 +236,7 @@ fn settled_wait_budget() -> Duration {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum ConsentError {
+pub enum ConsentError {
     /// Cingulate or the daemon could not be reached.
     Unavailable(String),
     /// Cingulate answered with a named refusal.
@@ -243,23 +247,23 @@ pub(super) enum ConsentError {
     ScopeGone(String),
 }
 
-pub(super) type ConsentFuture = Pin<Box<dyn Future<Output = Result<Value, ConsentError>> + Send>>;
-pub(super) type ConsentReceipt = Box<dyn FnOnce(Value) -> ConsentFuture + Send>;
+pub type ConsentFuture = Pin<Box<dyn Future<Output = Result<Value, ConsentError>> + Send>>;
+pub type ConsentReceipt = Box<dyn FnOnce(Value) -> ConsentFuture + Send>;
 
 /// One consent method sent under the asking route's scope.
 #[derive(Clone, Debug)]
-pub(super) struct ConsentCall {
-    pub(super) scope: ScopeSelector,
-    pub(super) project_root: PathBuf,
-    pub(super) session: String,
-    pub(super) method: &'static str,
-    pub(super) params: Value,
-    pub(super) timeout: Duration,
+pub struct ConsentCall {
+    pub scope: ScopeSelector,
+    pub project_root: PathBuf,
+    pub session: String,
+    pub method: &'static str,
+    pub params: Value,
+    pub timeout: Duration,
 }
 
 /// The outbound consent channel. Production talks to Cingulate over the
 /// daemon; tests install a fake.
-pub(super) trait ConsentTransport: Send + Sync {
+pub trait ConsentTransport: Send + Sync {
     fn call(&self, call: ConsentCall) -> ConsentFuture;
 
     fn supports_card_presence(&self, _timeout: Duration) -> presence::CapabilityFuture {
@@ -290,39 +294,41 @@ pub(super) trait ConsentTransport: Send + Sync {
 static TRANSPORT: LazyLock<StdMutex<Option<Arc<dyn ConsentTransport>>>> =
     LazyLock::new(|| StdMutex::new(None));
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 static TEST_TRANSPORT: LazyLock<StdMutex<Option<Arc<dyn ConsentTransport>>>> =
     LazyLock::new(|| StdMutex::new(None));
 
 /// Serializes tests that change the process-wide consent transport or timing overrides.
-#[cfg(test)]
-static CONSENT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[cfg(any(test, feature = "test-hooks"))]
+pub static CONSENT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-#[cfg(test)]
-pub(super) struct TestTransportGuard {
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct TestTransportGuard {
     _lock: tokio::sync::MutexGuard<'static, ()>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl TestTransportGuard {
-    pub(super) async fn lock() -> Self {
+    pub async fn lock() -> Self {
         Self {
             _lock: CONSENT_TEST_LOCK.lock().await,
         }
     }
 
+    #[cfg(test)]
     pub(super) fn blocking_lock() -> Self {
         Self {
             _lock: CONSENT_TEST_LOCK.blocking_lock(),
         }
     }
 
+    #[cfg(test)]
     pub(super) fn install(&self, transport: Arc<dyn ConsentTransport>) {
         install_test_transport(Some(transport));
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for TestTransportGuard {
     fn drop(&mut self) {
         install_test_transport(None);
@@ -349,15 +355,15 @@ mod provider_vault;
 
 /// Replace the test transport while holding `CONSENT_TEST_LOCK`. The module
 /// loop's production install never overrides it.
-#[cfg(test)]
-fn install_test_transport(transport: Option<Arc<dyn ConsentTransport>>) {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn install_test_transport(transport: Option<Arc<dyn ConsentTransport>>) {
     *TEST_TRANSPORT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = transport;
 }
 
-pub(super) fn transport() -> Option<Arc<dyn ConsentTransport>> {
-    #[cfg(test)]
+pub fn transport() -> Option<Arc<dyn ConsentTransport>> {
+    #[cfg(any(test, feature = "test-hooks"))]
     {
         let test = TEST_TRANSPORT
             .lock()
@@ -373,11 +379,11 @@ pub(super) fn transport() -> Option<Arc<dyn ConsentTransport>> {
         .clone()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 static HOLD_OVERRIDE_MS: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(test)]
-pub(super) fn set_hold_budget_for_test(budget: Option<Duration>) {
+#[cfg(feature = "test-hooks")]
+pub fn set_hold_budget_for_test(budget: Option<Duration>) {
     HOLD_OVERRIDE_MS.store(
         budget.map_or(0, |budget| budget.as_millis().max(1) as u64),
         Ordering::SeqCst,
@@ -388,8 +394,8 @@ pub(super) fn set_hold_budget_for_test(budget: Option<Duration>) {
 /// A tool that declares a reply budget is held for that budget, otherwise for
 /// the shortest client transport deadline, less a margin to run the approved
 /// call and deliver it, and never longer than 100 s.
-pub(super) fn hold_budget(declared_reply: Option<Duration>) -> Duration {
-    #[cfg(test)]
+pub fn hold_budget(declared_reply: Option<Duration>) -> Duration {
+    #[cfg(any(test, feature = "test-hooks"))]
     {
         let ms = HOLD_OVERRIDE_MS.load(Ordering::SeqCst);
         if ms > 0 {
@@ -399,7 +405,7 @@ pub(super) fn hold_budget(declared_reply: Option<Duration>) -> Duration {
     declared_hold_budget(declared_reply)
 }
 
-fn declared_hold_budget(declared_reply: Option<Duration>) -> Duration {
+pub fn declared_hold_budget(declared_reply: Option<Duration>) -> Duration {
     declared_reply
         .unwrap_or(UNDECLARED_REPLY_BUDGET)
         .saturating_sub(RERUN_MARGIN)
@@ -408,17 +414,17 @@ fn declared_hold_budget(declared_reply: Option<Duration>) -> Duration {
 
 /// Production transport over the daemon's own authenticated subc connection,
 /// as `reserved:aft`. The connection opens lazily and reopens after a failure.
-struct SubcConsentTransport {
+pub struct SubcConsentTransport {
     connection_file: PathBuf,
-    consumer: tokio::sync::Mutex<Option<Arc<subc_client_rs::SubcConsumer>>>,
-    routes: StdMutex<HashMap<ConsentRouteKey, ConsentRouteEntry>>,
+    pub consumer: tokio::sync::Mutex<Option<Arc<subc_client_rs::SubcConsumer>>>,
+    pub routes: StdMutex<HashMap<ConsentRouteKey, ConsentRouteEntry>>,
 }
 
 // subc-client-rs 0.28.0 consumer.rs: RouteKey and ScopeKey include the bind
 // identity and every selector field. Target, consumer identity, capabilities
 // and role versions are fixed for this transport's consent opens.
 #[derive(Clone, Hash, PartialEq, Eq)]
-struct ConsentRouteKey {
+pub struct ConsentRouteKey {
     project_root: PathBuf,
     harness: String,
     session: String,
@@ -428,7 +434,7 @@ struct ConsentRouteKey {
 }
 
 impl ConsentRouteKey {
-    fn new(
+    pub fn new(
         identity: &subc_protocol::BindIdentity,
         scope: &ScopeSelector,
         project_root: &Path,
@@ -446,21 +452,21 @@ impl ConsentRouteKey {
 }
 
 #[derive(Default)]
-struct ConsentRouteState {
+pub struct ConsentRouteState {
     gate: tokio::sync::Mutex<()>,
-    leases: StdMutex<HashMap<subc_client_rs::RouteHandle, usize>>,
+    pub leases: StdMutex<HashMap<subc_client_rs::RouteHandle, usize>>,
 }
 
 #[derive(Default)]
-struct ConsentRouteEntry {
+pub struct ConsentRouteEntry {
     state: Arc<ConsentRouteState>,
     users: usize,
 }
 
-struct ConsentRouteIdentity {
+pub struct ConsentRouteIdentity {
     transport: Arc<SubcConsentTransport>,
     key: ConsentRouteKey,
-    state: Arc<ConsentRouteState>,
+    pub state: Arc<ConsentRouteState>,
 }
 
 impl Drop for ConsentRouteIdentity {
@@ -511,7 +517,7 @@ impl Drop for ConsentRoute {
 }
 
 impl SubcConsentTransport {
-    fn new(connection_file: PathBuf) -> Self {
+    pub fn new(connection_file: PathBuf) -> Self {
         Self {
             connection_file,
             consumer: tokio::sync::Mutex::new(None),
@@ -595,7 +601,7 @@ impl ConsentRouteIdentity {
 }
 
 impl SubcConsentTransport {
-    fn route_identity(self: &Arc<Self>, key: ConsentRouteKey) -> ConsentRouteIdentity {
+    pub fn route_identity(self: &Arc<Self>, key: ConsentRouteKey) -> ConsentRouteIdentity {
         let mut routes = self
             .routes
             .lock()
@@ -609,11 +615,11 @@ impl SubcConsentTransport {
         }
     }
 
-    async fn send(self: Arc<Self>, call: ConsentCall) -> Result<Value, ConsentError> {
+    pub async fn send(self: Arc<Self>, call: ConsentCall) -> Result<Value, ConsentError> {
         self.send_with_receipt(call, None).await
     }
 
-    async fn send_with_receipt(
+    pub async fn send_with_receipt(
         self: Arc<Self>,
         call: ConsentCall,
         receipt: Option<ConsentReceipt>,
@@ -734,7 +740,7 @@ fn sorted_keys(value: &Value) -> Value {
 /// The request envelope for one consent method: `{"method", "params"}`, compact,
 /// with sorted keys. Cingulate refuses envelopes over its size cap, so an
 /// oversized one is refused here by the same name instead of being sent.
-pub(super) fn encode(method: &str, params: &Value) -> Result<Vec<u8>, ConsentError> {
+pub fn encode(method: &str, params: &Value) -> Result<Vec<u8>, ConsentError> {
     let body = serde_json::to_vec(&sorted_keys(&json!({"method": method, "params": params})))
         .map_err(|error| ConsentError::Unavailable(error.to_string()))?;
     if body.len() > MAX_ENVELOPE_BYTES {
@@ -748,7 +754,7 @@ pub(super) fn encode(method: &str, params: &Value) -> Result<Vec<u8>, ConsentErr
 
 /// The `result` of a reply envelope `{"result": ...}`. Refusals never arrive
 /// here: Cingulate sends them as module error frames.
-pub(super) fn decode_result(bytes: &[u8]) -> Result<Value, ConsentError> {
+pub fn decode_result(bytes: &[u8]) -> Result<Value, ConsentError> {
     let envelope: Value = serde_json::from_slice(bytes)
         .map_err(|_| ConsentError::Unavailable("cingulate's reply was not JSON".into()))?;
     match envelope {
@@ -909,17 +915,17 @@ fn requested_permission(call: &HeldCall, response: &Response) -> Option<Permissi
 }
 
 /// Calls currently held on each route, so a route close can withdraw their asks.
-static HELD: LazyLock<StdMutex<HashMap<RouteChannel, Vec<Arc<AtomicBool>>>>> =
+pub static HELD: LazyLock<StdMutex<HashMap<RouteChannel, Vec<Arc<AtomicBool>>>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 /// Marks one held call on its route for the length of the hold.
-pub(super) struct RouteHold {
+pub struct RouteHold {
     route: RouteChannel,
     closed: Arc<AtomicBool>,
 }
 
 impl RouteHold {
-    pub(super) fn new(route: RouteChannel) -> Self {
+    pub fn new(route: RouteChannel) -> Self {
         let closed = Arc::new(AtomicBool::new(false));
         HELD.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -929,7 +935,7 @@ impl RouteHold {
         Self { route, closed }
     }
 
-    pub(super) fn closed(&self) -> bool {
+    pub fn closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
 }
@@ -950,7 +956,7 @@ impl Drop for RouteHold {
 
 /// The consumer closed `route` (a Goodbye, not a transport drop or a
 /// higher-epoch rebind): every call held on it withdraws its ask.
-pub(super) fn note_route_closed(route: RouteChannel) {
+pub fn note_route_closed(route: RouteChannel) {
     if let Some(flags) = HELD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -970,7 +976,7 @@ pub(super) fn note_route_closed(route: RouteChannel) {
 /// identities (`policy_path` on insert and on the ask), so the coverage check
 /// below compares them the same way the grant check does.
 #[derive(Clone)]
-struct LiveCoverable {
+pub struct LiveCoverable {
     key: AskKey,
     session: String,
     grant_scope: crate::db::access_grants::ScopeKey,
@@ -991,9 +997,9 @@ struct CoveringGrant {
 
 // A persisted call key can be reused by another session. Share overlapping
 // holds only within one session, which is also the principal for withdrawal.
-type LiveCoverKey = (String, String);
+pub type LiveCoverKey = (String, String);
 
-static LIVE_COVERABLE: LazyLock<StdMutex<HashMap<LiveCoverKey, LiveCoverable>>> =
+pub static LIVE_COVERABLE: LazyLock<StdMutex<HashMap<LiveCoverKey, LiveCoverable>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 /// Removes the live entry when its last overlapping hold ends, on every return path.
@@ -1058,7 +1064,12 @@ fn track_live_coverable(call: &HeldCall, prep: &Prepared) -> LiveCoverGuard {
 /// One info line per withdrawn ask, naming the grant that covered it. The
 /// covering grant's path is logged as a hash, like every other consent grant
 /// line, so no raw path leaves the daemon in logs.
-fn log_covered_withdrawn(session: &str, withdrawn: &str, covering_ask: &str, grant: &AccessGrant) {
+pub fn log_covered_withdrawn(
+    session: &str,
+    withdrawn: &str,
+    covering_ask: &str,
+    grant: &AccessGrant,
+) {
     if !crate::logging::slog_info_enabled(module_path!()) {
         return;
     }
@@ -1301,20 +1312,20 @@ async fn try_apply_covering_grant(
 
 /// The parts of a held call the consent flow reads.
 #[derive(Clone)]
-pub(super) struct HeldCall {
-    pub(super) reply_deadline: Instant,
-    pub(super) identity: RouteIdentity,
-    pub(super) tool: String,
-    pub(super) arguments: Value,
-    pub(super) request_id: String,
-    pub(super) executor: Arc<Executor>,
-    pub(super) route: RouteChannel,
-    pub(super) corr: u64,
-    pub(super) active: ActiveToolCalls,
-    pub(super) connection_cancel: PersistentCancelSignal,
-    pub(super) drain: drain::ModuleDrainWindow,
-    pub(super) ledger_key: Option<crate::db::call_ledger::Key>,
-    pub(super) shell_claim: Option<Arc<drain::BashCallClaim>>,
+pub struct HeldCall {
+    pub reply_deadline: Instant,
+    pub identity: RouteIdentity,
+    pub tool: String,
+    pub arguments: Value,
+    pub request_id: String,
+    pub executor: Arc<Executor>,
+    pub route: RouteChannel,
+    pub corr: u64,
+    pub active: ActiveToolCalls,
+    pub connection_cancel: PersistentCancelSignal,
+    pub drain: drain::ModuleDrainWindow,
+    pub ledger_key: Option<crate::db::call_ledger::Key>,
+    pub shell_claim: Option<Arc<drain::BashCallClaim>>,
 }
 
 pub(super) async fn persist_permission_hold(call: &HeldCall) -> Result<(), String> {
@@ -1337,7 +1348,7 @@ pub(super) async fn persist_permission_hold(call: &HeldCall) -> Result<(), Strin
 }
 
 /// What a held call does after its ask was handled.
-enum Hold {
+pub enum Hold {
     /// Run the call again with these capabilities. `claim` owns call-bound
     /// approvals until the call finishes; saved scope grants need no claim.
     Run {
@@ -1364,11 +1375,11 @@ struct SharedReply {
 }
 
 /// Tracks only overlapping dispatches, not a cache of reusable approvals.
-struct SettlementFlight {
+pub struct SettlementFlight {
     root: PathBuf,
     session: String,
     binding: Value,
-    key: AskKey,
+    pub key: AskKey,
     card_check: CardCheck,
     member: Arc<()>,
     group: Arc<SettlementGroup>,
@@ -1385,10 +1396,10 @@ struct SettlementGroup {
 static SETTLEMENT_FLIGHTS: LazyLock<StdMutex<Vec<std::sync::Weak<SettlementFlight>>>> =
     LazyLock::new(|| StdMutex::new(Vec::new()));
 
-struct SettlementOwner(Arc<SettlementFlight>);
+pub struct SettlementOwner(pub Arc<SettlementFlight>);
 
 impl SettlementOwner {
-    fn new(call: &HeldCall) -> Self {
+    pub fn new(call: &HeldCall) -> Self {
         let mut flight = SettlementFlight {
             root: call.identity.root.clone().into(),
             session: call.identity.session.clone(),
@@ -1407,9 +1418,9 @@ impl SettlementOwner {
         };
         let mut flights = SETTLEMENT_FLIGHTS.lock().unwrap();
         let retain_overlap = true;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let retain_overlap =
-            retain_overlap && tests::SETTLED_GROUP_RETENTION_ENABLED.load(Ordering::SeqCst);
+            retain_overlap && test_hooks::SETTLED_GROUP_RETENTION_ENABLED.load(Ordering::SeqCst);
         if retain_overlap {
             if let Some(other) = flights
                 .iter()
@@ -1475,8 +1486,8 @@ impl SettlementFlight {
 
     /// Elect one application owner even if two open awaits receive the answer.
     fn other_settled(self: &Arc<Self>, receiving: bool) -> Option<Arc<SettlementGroup>> {
-        #[cfg(test)]
-        if !tests::SETTLED_JOIN_ENABLED.load(Ordering::SeqCst) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if !test_hooks::SETTLED_JOIN_ENABLED.load(Ordering::SeqCst) {
             return None;
         }
         let mut owner = self.group.owner.lock().unwrap();
@@ -1505,8 +1516,8 @@ impl SettlementGroup {
         route_hold: &RouteHold,
     ) -> Option<(Response, Option<String>)> {
         let mut done = self.done.subscribe();
-        #[cfg(test)]
-        tests::settled_waiter_joined();
+        #[cfg(any(test, feature = "test-hooks"))]
+        test_hooks::settled_waiter_joined();
         let wait = settled_wait_budget().min(
             call.reply_deadline
                 .saturating_duration_since(Instant::now()),
@@ -1555,7 +1566,7 @@ impl SettlementGroup {
 /// Keep ownership of an approval from the blocking claim through its rerun.
 /// Cancellation consumes an unused claim; hold expiry can return a one-time
 /// answer to its original ask so an identical retry does not need approval again.
-struct ClaimedAsk {
+pub struct ClaimedAsk {
     db: Arc<StdMutex<crate::db::TrackedConnection>>,
     key: AskKey,
     holder: String,
@@ -1623,7 +1634,7 @@ impl Drop for ClaimedAsk {
 /// check asks. `first` is the call's first response; `rerun` runs it again
 /// with approved capabilities installed. Returns the final response with its
 /// formatted text when the run produced one, or `None` when nobody waits.
-pub(super) async fn run_with_consent<F, Fut>(
+pub async fn run_with_consent<F, Fut>(
     call: HeldCall,
     first: (Response, String),
     rerun: F,
@@ -1838,7 +1849,7 @@ fn consent_path_representable(path: &Path) -> bool {
         .is_some_and(|path| path.starts_with('/') && !path.contains('\0'))
 }
 
-async fn with_db<T: Send + 'static>(
+pub async fn with_db<T: Send + 'static>(
     call: &HeldCall,
     work: impl FnOnce(&rusqlite::Connection, &AppContext) -> rusqlite::Result<T> + Send + 'static,
 ) -> Result<T, String> {
@@ -1853,7 +1864,7 @@ const POISONED: &str = "aft.db mutex is poisoned";
 
 /// Run `work` on a blocking thread with the aft.db handle unlocked, for work
 /// that takes the lock itself, possibly more than once.
-async fn with_db_handle<T: Send + 'static>(
+pub async fn with_db_handle<T: Send + 'static>(
     call: &HeldCall,
     work: impl FnOnce(&std::sync::Mutex<crate::db::TrackedConnection>, &AppContext) -> Result<T, String>
         + Send
@@ -1874,16 +1885,16 @@ async fn with_db_handle<T: Send + 'static>(
 
 /// One ask ready to send.
 #[derive(Clone)]
-struct Prepared {
-    key: AskKey,
-    call_key: String,
-    reused_file_card: bool,
-    request: Value,
-    selector: ScopeSelector,
-    grant: Permission,
+pub struct Prepared {
+    pub key: AskKey,
+    pub call_key: String,
+    pub reused_file_card: bool,
+    pub request: Value,
+    pub selector: ScopeSelector,
+    pub grant: Permission,
 }
 
-enum Prep {
+pub enum Prep {
     Ask(Prepared),
     /// Another dispatch of the same call is running with this call's approvals.
     Busy,
@@ -1892,7 +1903,7 @@ enum Prep {
     LostEscape,
 }
 
-pub(super) fn selector(stamp: &subc_protocol::scope::ScopeStamp) -> ScopeSelector {
+pub fn selector(stamp: &subc_protocol::scope::ScopeStamp) -> ScopeSelector {
     ScopeSelector::new(
         stamp.owner.clone(),
         stamp.scope_ref.clone(),
@@ -1918,7 +1929,7 @@ impl HeldCall {
 
 /// The ask's identity: tool, canonical arguments, resolved cwd, and the asking
 /// scope at its epoch. A changed cwd or epoch is a different ask.
-fn args_hash(identity: &RouteIdentity, tool: &str, arguments: &Value) -> String {
+pub fn args_hash(identity: &RouteIdentity, tool: &str, arguments: &Value) -> String {
     let stamp = identity.scope.as_ref();
     cortexkit_role_tool_provider::catalog::composition_digest(&json!({
         "tool": tool,
@@ -1997,7 +2008,7 @@ pub(super) fn new_call_key() -> String {
 /// on disk with the aft.db lock released; the ask's records are read and
 /// written under the lock.
 #[allow(clippy::too_many_arguments)]
-fn prepare(
+pub fn prepare(
     db: &std::sync::Mutex<crate::db::TrackedConnection>,
     ctx: &AppContext,
     identity: &RouteIdentity,
@@ -2219,11 +2230,11 @@ fn prepare_shell(
 }
 
 const READ_TREE_SCOPE_REASON: &str = "Allow scope: read-only access for all AFT read tools within the directory tree rooted at {path}. Protected paths remain denied.";
-const READ_FILE_SCOPE_REASON: &str = "Allow scope: read-only access for all AFT read tools to the displayed file only. Protected paths remain denied.";
-const WRITE_TREE_SCOPE_REASON: &str = "Allow scope: read/write access for all AFT file tools within the displayed directory tree. Protected paths remain denied.";
+pub const READ_FILE_SCOPE_REASON: &str = "Allow scope: read-only access for all AFT read tools to the displayed file only. Protected paths remain denied.";
+pub const WRITE_TREE_SCOPE_REASON: &str = "Allow scope: read/write access for all AFT file tools within the displayed directory tree. Protected paths remain denied.";
 const WRITE_FILE_SCOPE_REASON: &str = "Allow scope: read/write access for all AFT file tools to the displayed file only. Protected paths remain denied.";
 
-fn scope_reason(grant: &AccessGrant) -> String {
+pub fn scope_reason(grant: &AccessGrant) -> String {
     match (grant.operation, grant.kind) {
         (AccessOperation::Read, GrantKind::Subtree) => {
             let budget = 160 - READ_TREE_SCOPE_REASON.replace("{path}", "").chars().count();
@@ -2236,7 +2247,7 @@ fn scope_reason(grant: &AccessGrant) -> String {
     }
 }
 
-fn scope_reason_path(path: &Path, homes: &[PathBuf], budget: usize) -> String {
+pub fn scope_reason_path(path: &Path, homes: &[PathBuf], budget: usize) -> String {
     let displayed = super::permissions::display_path(path, homes);
     if displayed.chars().count() <= budget {
         return displayed;
@@ -2286,10 +2297,7 @@ fn scope_reason_path(path: &Path, homes: &[PathBuf], budget: usize) -> String {
 
 pub(crate) use crate::access_policy::directory_scope;
 use crate::access_policy::directory_scope::worker_read_scope;
-#[cfg(test)]
-use crate::access_policy::directory_scope::*;
-
-async fn scope_before_db(grant: &AccessGrant, worker: bool) -> AccessGrant {
+pub async fn scope_before_db(grant: &AccessGrant, worker: bool) -> AccessGrant {
     let probing = grant.clone();
     // A bounded helper still waits for its deadline. Keep that wait off the
     // async executor and outside the database mutex used for head-policy checks.
@@ -2306,7 +2314,7 @@ async fn scope_before_db(grant: &AccessGrant, worker: bool) -> AccessGrant {
 
 /// Settle the persisted card, not a fresh probe that can time out minutes after
 /// the directory was offered. Older file-only cards must stay file-only.
-fn advertised_scope(prep: &Prepared) -> Option<AccessGrant> {
+pub fn advertised_scope(prep: &Prepared) -> Option<AccessGrant> {
     let grant = prep.grant.file()?;
     if prep.request.get("kind").and_then(Value::as_str) != Some("tool_permission")
         || prep.request.get("operation").and_then(Value::as_str)
@@ -2344,7 +2352,7 @@ fn advertised_scope(prep: &Prepared) -> Option<AccessGrant> {
 
 /// The display pattern Cingulate shows for the capability an answer grants:
 /// the path itself, or `<path>/**` for a whole directory tree.
-fn pattern(grant: &AccessGrant) -> String {
+pub fn pattern(grant: &AccessGrant) -> String {
     let path = grant.path.to_string_lossy();
     match grant.kind {
         GrantKind::File => path.into_owned(),
@@ -2352,14 +2360,14 @@ fn pattern(grant: &AccessGrant) -> String {
     }
 }
 
-enum ConsentEvent<'a> {
+pub enum ConsentEvent<'a> {
     Filed { tool: &'a str, epoch: u64 },
     Settled(&'a Settlement),
     Granted { epoch: u64 },
     CoveredByGrant,
 }
 
-fn log_consent(session: &str, event: ConsentEvent<'_>, ask: &str, grant: &Permission) {
+pub fn log_consent(session: &str, event: ConsentEvent<'_>, ask: &str, grant: &Permission) {
     if !crate::logging::slog_info_enabled(module_path!()) {
         return;
     }
@@ -2419,7 +2427,7 @@ fn head_policy_name(policy: HeadPolicy) -> &'static str {
 /// since it refuses unknown ones. Shell requests additionally supply `command`
 /// and use the `exec` operation; they never create filesystem capabilities.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn request_params(
+pub fn request_params(
     call_key: &str,
     tool: &str,
     operation: &str,
@@ -2447,7 +2455,7 @@ pub(super) fn request_params(
 
 /// Cingulate's answer as AFT applies it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Settlement {
+pub enum Settlement {
     Pending,
     Allow { scope: bool, by_user: bool },
     Deny { note: Option<String> },
@@ -2459,7 +2467,7 @@ fn malformed(what: &str) -> ConsentError {
 }
 
 /// The id in a `consent.request` result `{"elicitation_id": "acc_..."}`.
-pub(super) fn decode_elicitation_id(result: &Value) -> Result<String, ConsentError> {
+pub fn decode_elicitation_id(result: &Value) -> Result<String, ConsentError> {
     result
         .as_object()
         .filter(|object| object.len() == 1)
@@ -2476,7 +2484,7 @@ pub(super) fn decode_elicitation_id(result: &Value) -> Result<String, ConsentErr
 /// head's, so `finish` checks again that the head itself still holds the
 /// access. `refused:<code>` (withdrawn, head gone) grants nothing, and the held
 /// call ends with that `<code>` as its error code.
-pub(super) fn decode_record(record: &Value) -> Result<Settlement, ConsentError> {
+pub fn decode_record(record: &Value) -> Result<Settlement, ConsentError> {
     if record.get("kind").and_then(Value::as_str) == Some("sandbox_escape") {
         return sandbox_escape::decode_record(record);
     }
@@ -2526,7 +2534,7 @@ fn answer(call: &HeldCall, code: &str, message: String, prep_grant: &Permission)
     Response::error_with_data(&call.request_id, code, message, json!({"ask": prep_grant}))
 }
 
-fn pending_answer(call: &HeldCall, grant: &Permission) -> Response {
+pub fn pending_answer(call: &HeldCall, grant: &Permission) -> Response {
     let recipient = if access_grants::alfonso_worker(&call.identity) {
         "your head"
     } else {
@@ -2565,7 +2573,12 @@ fn unavailable_answer(call: &HeldCall, grant: &Permission, detail: &str) -> Resp
     )
 }
 
-fn refused_answer(call: &HeldCall, grant: &Permission, code: &str, note: Option<&str>) -> Response {
+pub fn refused_answer(
+    call: &HeldCall,
+    grant: &Permission,
+    code: &str,
+    note: Option<&str>,
+) -> Response {
     if sandbox_escape::is_escape(grant) {
         return sandbox_escape::refused_answer(call, code);
     }
@@ -2727,7 +2740,7 @@ async fn discard(call: &HeldCall, prep: &Prepared) {
     .await;
 }
 
-async fn hold(
+pub async fn hold(
     call: &HeldCall,
     grant: Permission,
     deadline: Instant,
@@ -3035,15 +3048,15 @@ async fn hold(
                         }
                         None if Instant::now() >= deadline => {
                             let received_settlement = settled_received.load(Ordering::SeqCst);
-                            #[cfg(test)]
-                            let received_settlement = received_settlement && tests::SETTLED_DEADLINE_ENABLED.load(Ordering::SeqCst);
+                            #[cfg(any(test, feature = "test-hooks"))]
+                            let received_settlement = received_settlement && test_hooks::SETTLED_DEADLINE_ENABLED.load(Ordering::SeqCst);
                             if received_settlement {
                                 if let Some(result) = applied.lock().unwrap().take() {
                                     return result;
                                 }
                                 let bound = local_deadline.get_or_insert_with(|| (Instant::now() + settled_wait_budget()).min(call.reply_deadline));
-                                #[cfg(test)]
-                                tests::settled_deadline_waiting();
+                                #[cfg(any(test, feature = "test-hooks"))]
+                                test_hooks::settled_deadline_waiting();
                                 if Instant::now() < *bound {
                                     continue;
                                 }
@@ -3114,7 +3127,7 @@ async fn failed(call: &HeldCall, prep: &Prepared, error: ConsentError) -> Hold {
     }
 }
 
-enum Applied {
+pub enum Applied {
     Run(Vec<Permission>),
     /// The head no longer holds what it allowed.
     HeadNotHeld,
@@ -3171,10 +3184,10 @@ async fn finish(
             budget.stop(call.route, call.corr);
         }
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if matches!(settled, Settlement::Deny { .. } | Settlement::Refused(_)) {
         let request = call.request_id.clone();
-        tokio::task::spawn_blocking(move || tests::wait_at_finish(&request, false))
+        tokio::task::spawn_blocking(move || test_hooks::wait_at_finish(&request, false))
             .await
             .expect("refusal application gate completes");
     }
@@ -3261,13 +3274,13 @@ async fn finish(
             });
             let ownership = Arc::clone(&claim);
             let claimant = holder.clone();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             let request_id = call.request_id.clone();
             let (applied, sweep) = tokio::task::spawn_blocking(move || {
                 // Blocking work survives cancellation of the waiting future.
                 // The captured owner keeps the claim alive through the commit.
-                #[cfg(test)]
-                tests::wait_at_finish(&request_id, false);
+                #[cfg(any(test, feature = "test-hooks"))]
+                test_hooks::wait_at_finish(&request_id, false);
                 let applied = apply_allow(
                     &db,
                     &ctx,
@@ -3280,8 +3293,8 @@ async fn finish(
                     scope,
                     by_user,
                 );
-                #[cfg(test)]
-                tests::wait_at_finish(&request_id, true);
+                #[cfg(any(test, feature = "test-hooks"))]
+                test_hooks::wait_at_finish(&request_id, true);
                 let sweep = grant
                     .file()
                     .filter(|_| scope && matches!(&applied, Ok(Applied::Run(_))))
@@ -3331,7 +3344,7 @@ fn presence_answer(call: &HeldCall, grant: &Permission) -> Hold {
 /// store the grant. A head's answer is first checked against the head's
 /// current policy, resolved on disk with the aft.db lock released.
 #[allow(clippy::too_many_arguments)]
-fn apply_allow(
+pub fn apply_allow(
     db: &std::sync::Mutex<crate::db::TrackedConnection>,
     ctx: &AppContext,
     identity: &RouteIdentity,
@@ -3518,11 +3531,11 @@ fn park(call: &HeldCall, prep: &Prepared, elicitation: &str) {
 }
 
 /// An ask left open by a run-scoped call.
-pub(super) struct ParkedAsk {
-    call: ConsentCall,
-    key: AskKey,
-    file_call_key: Option<String>,
-    db: Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
+pub struct ParkedAsk {
+    pub call: ConsentCall,
+    pub key: AskKey,
+    pub file_call_key: Option<String>,
+    pub db: Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
 }
 
 /// Withdraw the asks a codemode run left open, once its scope has ended.
@@ -3556,10 +3569,10 @@ pub(super) async fn withdraw_parked(parked: Vec<ParkedAsk>) {
     }
 }
 
-static REATTACHED: LazyLock<StdMutex<HashSet<(String, String, u64)>>> =
+pub static REATTACHED: LazyLock<StdMutex<HashSet<(String, String, u64)>>> =
     LazyLock::new(|| StdMutex::new(HashSet::new()));
 
-fn open_prepared(record: asks::AskRecord) -> Option<(Prepared, Option<String>)> {
+pub fn open_prepared(record: asks::AskRecord) -> Option<(Prepared, Option<String>)> {
     #[cfg(unix)]
     if record
         .request
@@ -3743,11 +3756,7 @@ async fn reconcile_covering_asks(call: &HeldCall, pending: &AccessGrant) -> Opti
 /// On the first bind of a worker scope, re-send open asks under their original
 /// call keys and poll once for approvals answered while AFT was down. Claimed
 /// approvals from an earlier process are discarded, never reused.
-pub(super) fn reattach(
-    ctx: &Arc<AppContext>,
-    identity: &RouteIdentity,
-    runtime: &tokio::runtime::Handle,
-) {
+pub fn reattach(ctx: &Arc<AppContext>, identity: &RouteIdentity, runtime: &tokio::runtime::Handle) {
     if !access_grants::alfonso_worker(identity) {
         return;
     }
@@ -3798,15 +3807,11 @@ pub(super) fn reattach(
     }
 }
 
-#[cfg(test)]
-#[path = "consent_tests.rs"]
-mod tests;
-
 // Informational cards never hold a tool call. Serializing their updates keeps
 // concurrent probes from publishing two cards or withdrawing an unrecorded id.
 static MACOS_CARDS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn macos_request_params(folder: &str, program: &str, steps: &str) -> Value {
+pub fn macos_request_params(folder: &str, program: &str, steps: &str) -> Value {
     json!({"kind":"macos_permission","folder":folder,"program":program,"steps":steps})
 }
 
@@ -3830,8 +3835,8 @@ pub(super) fn start_macos_permission_cleanup(app: Arc<crate::context::App>, path
     });
 }
 
-#[cfg(any(target_os = "macos", test))]
-pub(super) async fn withdraw_macos_permission_cards(
+#[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+pub async fn withdraw_macos_permission_cards(
     db: Arc<StdMutex<crate::db::TrackedConnection>>,
 ) -> Result<usize, ConsentError> {
     use rusqlite::params;
@@ -3929,7 +3934,7 @@ pub(super) async fn withdraw_macos_permission_cards(
     Ok(withdrawn)
 }
 
-pub(super) async fn macos_permissions(
+pub async fn macos_permissions(
     db: Arc<StdMutex<crate::db::TrackedConnection>>,
     identity: RouteIdentity,
     observations: Vec<crate::bounded_io::PermissionObservation>,

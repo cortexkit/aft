@@ -15,7 +15,7 @@ thread_local! {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::subc) fn submit_deferred_bash(
+pub fn submit_deferred_bash(
     handles_progress: bool,
     executor: &Arc<Executor>,
     completion_tx: &mpsc::Sender<BashDeferredCompletion>,
@@ -140,7 +140,7 @@ pub(in crate::subc) fn submit_deferred_bash(
     } else {
         reply_budget.received_at
     };
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, feature = "test-hooks")))]
     let timing_for_test = BASH_TIMING_FOR_TEST.with(|slot| slot.borrow().clone());
     let state = executor.try_actor_context(&root);
     // Keep the frame loop's 5 ms probe, but a preempted scheduler lock holder
@@ -249,7 +249,7 @@ pub(in crate::subc) fn submit_deferred_bash(
             startup_started_at,
             spawn_ctx,
             retry,
-            #[cfg(test)]
+            #[cfg(any(test, all(unix, feature = "test-hooks")))]
             timing_for_test,
         );
     };

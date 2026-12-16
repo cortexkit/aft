@@ -2186,6 +2186,7 @@ jobs:
           AFT_UNIT_TEST_RUNNER: nextest
           AFT_GATE_PHASES: lib-shard
           AFT_NEXTEST_ARCHIVE_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
+          AFT_NEXTEST_INCLUDE_SUBC_SPLIT_TARGETS: "1"
           AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/9
           AFT_GATE_SKIP_RELEASE_STORM: "1"
           NEXTEST_TEST_THREADS: "4"

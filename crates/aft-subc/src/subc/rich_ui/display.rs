@@ -125,13 +125,13 @@ struct Publication {
 }
 #[cfg(test)]
 thread_local! { static TEST_SINK: RefCell<Option<Vec<Publication>>> = const { RefCell::new(None) }; }
-#[cfg(all(test, unix))]
+#[cfg(all(feature = "test-hooks", unix))]
 mod routed_test_sink;
-#[cfg(all(test, unix))]
-pub(in crate::subc) use routed_test_sink::RoutedTestSink;
+#[cfg(all(feature = "test-hooks", unix))]
+pub use routed_test_sink::RoutedTestSink;
 
 pub(crate) fn enabled() -> bool {
-    #[cfg(all(test, unix))]
+    #[cfg(all(feature = "test-hooks", unix))]
     if routed_test_sink::active() {
         return true;
     }
@@ -168,7 +168,7 @@ fn display_switch() -> Result<(), &'static str> {
     }
 }
 
-pub(crate) fn health() -> Value {
+pub fn health() -> Value {
     let enabled = SENDER.get().is_some();
     let reason = if enabled {
         None
@@ -207,7 +207,7 @@ fn register_in(
         return;
     }
     let enabled = writer_enabled();
-    #[cfg(all(test, unix))]
+    #[cfg(all(feature = "test-hooks", unix))]
     let enabled = enabled || routed_test_sink::contains(&key(ledger_key));
     if !enabled {
         count(RegisterDisabled);
@@ -646,7 +646,7 @@ fn emit_batch(capture: &Capture, mut snapshots: Vec<(DisplayKind, Value)>) -> bo
     if snapshots.is_empty() {
         return false;
     }
-    #[cfg(all(test, unix))]
+    #[cfg(all(feature = "test-hooks", unix))]
     if routed_test_sink::publish(&capture.capture_key, &snapshots) {
         for _ in &snapshots {
             count(Emitted);

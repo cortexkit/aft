@@ -24,13 +24,13 @@ pub(super) fn publish(capture_key: &str, snapshots: &[Snapshot]) -> bool {
     true
 }
 
-pub(in crate::subc) struct RoutedTestSink {
+pub struct RoutedTestSink {
     capture_key: String,
     writes: mpsc::UnboundedReceiver<Snapshot>,
 }
 
 impl RoutedTestSink {
-    pub(in crate::subc) fn capture(
+    pub fn capture(
         ledger_key: &crate::db::call_ledger::Key,
         route: &crate::subc::RouteIdentity,
         call: &subc_protocol::tool_call::ToolCallRequest,
@@ -49,7 +49,7 @@ impl RoutedTestSink {
         }
     }
 
-    pub(in crate::subc) async fn next_summary(&mut self, expected: DisplayKind) -> Value {
+    pub async fn next_summary(&mut self, expected: DisplayKind) -> Value {
         tokio::time::timeout(Duration::from_secs(30), async {
             while let Some((kind, body)) = self.writes.recv().await {
                 if kind != DisplayKind::Detail {

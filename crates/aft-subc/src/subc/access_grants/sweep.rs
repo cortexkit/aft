@@ -8,12 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use subc_protocol::{scope::ScopeStamp, session::ModuleControlResponseToModule};
 
-const PER_TICK: usize = 4;
+pub const PER_TICK: usize = 4;
 const INTERVAL: Duration = Duration::from_secs(5);
-type Db = Arc<Mutex<TrackedConnection>>;
+pub type Db = Arc<Mutex<TrackedConnection>>;
 
 #[derive(Default)]
-pub(in crate::subc) struct Stats {
+pub struct Stats {
     pub ticks: u64,
     pub described: u64,
     pub ended: u64,
@@ -44,7 +44,7 @@ impl Stats {
     }
 }
 
-pub(in crate::subc) fn stamp(key: &store::ScopeKey) -> Result<ScopeStamp, serde_json::Error> {
+pub fn stamp(key: &store::ScopeKey) -> Result<ScopeStamp, serde_json::Error> {
     serde_json::from_value(serde_json::json!({
         "owner": serde_json::from_str::<serde_json::Value>(&key.owner)?,
         "ref": key.scope_ref, "scope_epoch": key.epoch,
@@ -52,8 +52,8 @@ pub(in crate::subc) fn stamp(key: &store::ScopeKey) -> Result<ScopeStamp, serde_
     }))
 }
 
-#[cfg(test)]
-async fn tick<F, Fut>(db: Db, cursor: &mut Option<store::ScopeKey>, describe: F) -> Stats
+#[cfg(feature = "test-hooks")]
+pub async fn tick<F, Fut>(db: Db, cursor: &mut Option<store::ScopeKey>, describe: F) -> Stats
 where
     F: Fn(ScopeStamp) -> Fut,
     Fut: std::future::Future<
@@ -63,8 +63,8 @@ where
     tick_unwatched(db, cursor, describe, |_| false).await
 }
 
-#[cfg(all(test, unix))]
-pub(in crate::subc) async fn tick_covered<F, Fut>(
+#[cfg(all(any(test, feature = "test-hooks"), unix))]
+pub async fn tick_covered<F, Fut>(
     db: Db,
     covered: &super::super::scope_watch::Coverage,
     describe: F,
@@ -82,8 +82,8 @@ where
 }
 
 /// One page of the saved-grant paging, as its own pass.
-#[cfg(test)]
-async fn tick_unwatched<F, Fut, C>(
+#[cfg(any(test, feature = "test-hooks"))]
+pub async fn tick_unwatched<F, Fut, C>(
     db: Db,
     cursor: &mut Option<store::ScopeKey>,
     describe: F,
@@ -112,7 +112,7 @@ where
 
 /// Which rows a page of the sweep reads.
 #[derive(Clone, Copy)]
-enum Paging {
+pub enum Paging {
     /// Scopes holding saved grants.
     Grants,
     /// Registered scopes that are not ended and hold no saved grant. Nothing
@@ -150,7 +150,7 @@ fn same_incarnation(seen: &mut Option<String>, reply: &ModuleControlResponseToMo
 /// Describe up to `limit` scopes from one page and end those the daemon
 /// confirms ended. `skip` names scopes another mechanism owns: they are
 /// neither described nor ended, and it is checked again after the describe.
-async fn tick_page<F, Fut, C>(
+pub async fn tick_page<F, Fut, C>(
     db: Db,
     paging: Paging,
     cursor: &mut Option<store::ScopeKey>,
@@ -293,18 +293,18 @@ where
 /// as protecting every scope, so it cannot end a scope whose watch would have
 /// settled its calls.
 #[derive(Clone)]
-pub(in crate::subc) struct Protected {
-    pub(in crate::subc) census: Arc<Mutex<Option<Arc<HashSet<Key>>>>>,
+pub struct Protected {
+    pub census: Arc<Mutex<Option<Arc<HashSet<Key>>>>>,
     /// The scope keys of the connection's live routes.
-    pub(in crate::subc) routed: Arc<dyn Fn() -> Arc<HashSet<Key>> + Send + Sync>,
+    pub routed: Arc<dyn Fn() -> Arc<HashSet<Key>> + Send + Sync>,
     /// How long the paging waits after it first sees a nonempty census before
     /// it describes anything. Production uses [`UNENDED_WARM_UP`]; the sweep's
     /// own tests use zero.
-    pub(in crate::subc) warm_up: Duration,
+    pub warm_up: Duration,
     /// When this sweep first saw a nonempty census. Measured with
     /// `std::time::Instant` (the monotonic clock) rather than tokio's clock,
     /// so a test runtime with paused time does not skip the warm-up.
-    pub(in crate::subc) census_seen: Arc<Mutex<Option<std::time::Instant>>>,
+    pub census_seen: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 /// How long the never-ended paging waits after the census is first read.
@@ -313,12 +313,12 @@ pub(in crate::subc) struct Protected {
 /// Test fixtures that run the scope worker for less than this never reach the
 /// paging, so its describes cannot interleave with the control frames they
 /// expect.
-pub(in crate::subc) const UNENDED_WARM_UP: Duration = Duration::from_secs(5 * 60);
+pub const UNENDED_WARM_UP: Duration = Duration::from_secs(5 * 60);
 
 impl Protected {
     /// The production guard: the census is unread and the warm-up has not
     /// started.
-    pub(in crate::subc) fn new(
+    pub fn new(
         census: Arc<Mutex<Option<Arc<HashSet<Key>>>>>,
         routed: Arc<dyn Fn() -> Arc<HashSet<Key>> + Send + Sync>,
     ) -> Self {
@@ -347,7 +347,7 @@ impl Protected {
         (now.saturating_duration_since(seen) >= self.warm_up).then_some(census)
     }
 
-    fn ready(&self) -> bool {
+    pub fn ready(&self) -> bool {
         self.census().is_some()
     }
 
@@ -362,7 +362,7 @@ impl Protected {
         census.iter().any(same) || (self.routed)().iter().any(same)
     }
 
-    fn skips_unended(&self, covered: &Coverage, stamp: &ScopeStamp) -> bool {
+    pub fn skips_unended(&self, covered: &Coverage, stamp: &ScopeStamp) -> bool {
         covered.contains_reference(stamp) || self.covers_reference(stamp)
     }
 }
@@ -507,7 +507,7 @@ const IDLE_PAGE_INTERVAL: Duration = Duration::from_secs(60);
 /// [`IDLE_PAGE_INTERVAL`] instead, until a scope is registered (the
 /// registration mark changes) or a cycle ends something again.
 #[derive(Default)]
-struct UnendedPace {
+pub struct UnendedPace {
     /// Whether a page of the current cycle ended a scope, or found one ended
     /// and deferred its end.
     ended_in_cycle: bool,
@@ -522,13 +522,13 @@ struct SlowPace {
 }
 
 impl UnendedPace {
-    fn is_slow(&self) -> bool {
+    pub fn is_slow(&self) -> bool {
         self.slow.is_some()
     }
 
     /// Whether to run a page now. `mark` is the current registration mark,
     /// or `None` if it could not be read.
-    fn due(&mut self, mark: Option<i64>, now: std::time::Instant) -> bool {
+    pub fn due(&mut self, mark: Option<i64>, now: std::time::Instant) -> bool {
         let Some(slow) = &self.slow else {
             return true;
         };
@@ -541,7 +541,7 @@ impl UnendedPace {
 
     /// Record a page that ended (or deferred) `ended` scopes. `wrapped` means
     /// the page found no more rows, so the cycle is complete.
-    fn after_page(
+    pub fn after_page(
         &mut self,
         ended: u64,
         wrapped: bool,
@@ -578,7 +578,7 @@ async fn registration_mark(db: &Db) -> Option<i64> {
     .flatten()
 }
 
-fn report(metrics: &DispatchPathMetrics, mut stats: Stats) {
+pub fn report(metrics: &DispatchPathMetrics, mut stats: Stats) {
     stats.last_pass_at_ms = crate::db::access_grant_rows::now_ms();
     metrics
         .scope_descriptions
@@ -586,6 +586,3 @@ fn report(metrics: &DispatchPathMetrics, mut stats: Stats) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .grant_sweep(stats);
 }
-
-#[cfg(test)]
-mod tests;

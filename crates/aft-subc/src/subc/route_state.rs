@@ -3,9 +3,9 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct RouteChannel {
-    pub(super) channel: u16,
-    pub(super) epoch: u32,
+pub struct RouteChannel {
+    pub channel: u16,
+    pub epoch: u32,
 }
 
 impl fmt::Display for RouteChannel {
@@ -15,31 +15,31 @@ impl fmt::Display for RouteChannel {
 }
 
 #[derive(Debug)]
-pub(super) struct RouteIdentityData {
-    pub(super) output_scope: OnceLock<Arc<crate::output_store::OutputScope>>,
-    pub(super) root: ProjectRootId,
+pub struct RouteIdentityData {
+    pub output_scope: OnceLock<Arc<crate::output_store::OutputScope>>,
+    pub root: ProjectRootId,
     /// Resolved scope workdir, or the daemon-filled root when no workdir is stamped.
     /// The daemon's project id is retained alongside it in `scope.project_id`;
     /// persisted state continues to use the root path, not that id.
-    pub(super) project_root: PathBuf,
-    pub(super) harness: String,
-    pub(super) session: String,
-    pub(super) role: tool_provider::RouteRole,
-    pub(super) trust: BindTrust,
-    pub(super) spawn_principal: AuthenticatedPrincipal,
-    pub(super) consumer_elicitation_capable: bool,
-    pub(super) held_reply: bool,
-    pub(super) held_update: bool,
-    pub(super) call_keepalive: bool,
+    pub project_root: PathBuf,
+    pub harness: String,
+    pub session: String,
+    pub role: tool_provider::RouteRole,
+    pub trust: BindTrust,
+    pub spawn_principal: AuthenticatedPrincipal,
+    pub consumer_elicitation_capable: bool,
+    pub held_reply: bool,
+    pub held_update: bool,
+    pub call_keepalive: bool,
     /// The consumer opted in to `tool.yield` when it opened the route (see
     /// `call_yield::consumer_reads_call_yield`).
-    pub(super) call_yield: bool,
-    pub(super) held_release: bool,
-    pub(super) tool_result_body: bool,
+    pub call_yield: bool,
+    pub held_release: bool,
+    pub tool_result_body: bool,
     /// `disabled_tools` resolved from the config files when this route bound.
     /// Every tool call on the route is checked against this snapshot, so a
     /// config edit applies to the next bind, not mid-session.
-    pub(super) disabled_tools: Arc<Vec<String>>,
+    pub disabled_tools: Arc<Vec<String>>,
     /// Work identity authenticated by the daemon when it binds this route.
     /// `owner` publishes work under a stable `ref`; `scope_epoch` distinguishes
     /// a new generation of that work from obsolete routes. Optional
@@ -49,18 +49,18 @@ pub(super) struct RouteIdentityData {
     /// this identity for delegated bot writes; lifetime controls confirm the
     /// run ended before terminating processes.
     /// Absent on routes opened without a scope or by a daemon predating scopes.
-    pub(super) scope: Option<subc_protocol::scope::ScopeStamp>,
-    pub(super) call_mode: subc_protocol::call_mode::CallMode,
+    pub scope: Option<subc_protocol::scope::ScopeStamp>,
+    pub call_mode: subc_protocol::call_mode::CallMode,
     /// Shared lifetime state for all routes carrying the same run scope.
-    pub(super) run_scope: OnceLock<Arc<run_scope::RunScope>>,
+    pub run_scope: OnceLock<Arc<run_scope::RunScope>>,
     /// Set by the route's first tool call, so the health counter of scoped
     /// routes that make tool calls counts each route once.
-    pub(super) made_tool_call: AtomicBool,
+    pub made_tool_call: AtomicBool,
     /// Present only on the identity a codemode tool call runs under: the owner
     /// route the call takes its access from, the head agent's for an agent run
     /// or the worker's own for a worker run (see `codemode`). Routes in the
     /// route table never carry it.
-    pub(super) run_owner: Option<Arc<codemode::RunOwner>>,
+    pub run_owner: Option<Arc<codemode::RunOwner>>,
 }
 
 impl Deref for RouteIdentity {
@@ -71,7 +71,7 @@ impl Deref for RouteIdentity {
     }
 }
 
-pub(super) fn route_key(channel: u16, epoch: u32) -> RouteChannel {
+pub fn route_key(channel: u16, epoch: u32) -> RouteChannel {
     RouteChannel { channel, epoch }
 }
 
