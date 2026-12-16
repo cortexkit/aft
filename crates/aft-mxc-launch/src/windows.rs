@@ -1,7 +1,8 @@
+use crate::startup_retry::{self, Attempt, Output};
 use mxc_sdk::v1::{self, dev, MxcProcess, SpawnStdio, WaitResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
@@ -18,6 +19,7 @@ struct Launch {
     request: Value,
     #[serde(default)]
     capture_pipes: bool,
+    bash_start_marker: Option<String>,
     memory_mib: Option<u64>,
     cancel: PathBuf,
     exit: PathBuf,
@@ -72,16 +74,40 @@ impl Launch {
         if self.protocol != PROTOCOL || self.request["containment"] != "processcontainer" {
             return Err(io::Error::other("invalid MXC launcher request").into());
         }
+        if self
+            .bash_start_marker
+            .as_ref()
+            .is_some_and(|marker| marker.is_empty() || !self.capture_pipes)
+        {
+            return Err(io::Error::other("invalid MXC Bash start marker").into());
+        }
         let _memory = self.memory_mib.map(memory::join).transpose()?;
+        let request = serde_json::to_string(&self.request)?;
+        let code = startup_retry::once(
+            self.bash_start_marker.is_some(),
+            || self.attempt(&request),
+            || !matches!(self.cancel.try_exists(), Ok(false)),
+            || {
+                task_child::debug(
+                    "MXC Git Bash exited with 0xC0000005 before starting; retrying once",
+                )
+            },
+        )?;
+        std::fs::write(&self.exit, code.to_string())?;
+        Ok(code)
+    }
+
+    fn attempt(&self, request: &str) -> Result<Attempt, Box<dyn std::error::Error>> {
         let mut options = dev::SpawnExtendedJsonOptions::default();
         options.stdio = if self.capture_pipes {
             SpawnStdio::Pipes
         } else {
             SpawnStdio::Inherit
         };
-        let mut process =
-            dev::spawn_with_extended_options_json(&serde_json::to_string(&self.request)?, options)?;
-        let output = self.capture_pipes.then(|| capture_output(&mut process));
+        let mut process = dev::spawn_with_extended_options_json(request, options)?;
+        let output = self
+            .capture_pipes
+            .then(|| capture_output(&mut process, self.bash_start_marker.clone()));
         let outcome = loop {
             if let Some(outcome) = process.try_wait_detailed()? {
                 let _ = process.wait_detailed()?;
@@ -97,45 +123,29 @@ impl Launch {
             WaitResult::Exited(code) => code,
             WaitResult::TimedOut => 124,
         };
-        if let Some((stdout, stderr)) = output {
+        let output = if let Some((stdout, stderr)) = output {
             let stdout = stdout.join();
             let stderr = stderr.join();
-            stdout.map_err(|_| io::Error::other("MXC stdout forwarding stopped"))??;
-            stderr.map_err(|_| io::Error::other("MXC stderr forwarding stopped"))??;
-        }
-        std::fs::write(&self.exit, code.to_string())?;
-        Ok(code)
+            Some((
+                stdout.map_err(|_| io::Error::other("MXC stdout forwarding stopped"))??,
+                stderr.map_err(|_| io::Error::other("MXC stderr forwarding stopped"))??,
+            ))
+        } else {
+            None
+        };
+        Ok(Attempt { code, output })
     }
 }
 
-type Forwarding = thread::JoinHandle<io::Result<()>>;
+type Forwarding = thread::JoinHandle<io::Result<Output>>;
 
-fn capture_output(process: &mut MxcProcess) -> (Forwarding, Forwarding) {
+fn capture_output(process: &mut MxcProcess, marker: Option<String>) -> (Forwarding, Forwarding) {
+    // Nothing from the caller is ever sent down this pipe, including on retry.
     drop(process.take_stdin());
     let stdout = process.take_stdout();
     let stderr = process.take_stderr();
     (
-        thread::spawn(move || copy_output(stdout, io::stdout())),
-        thread::spawn(move || copy_output(stderr, io::stderr())),
+        thread::spawn(move || startup_retry::copy_output(stdout, io::stdout(), marker.as_deref())),
+        thread::spawn(move || startup_retry::copy_output(stderr, io::stderr(), None)),
     )
-}
-
-fn copy_output(
-    source: Option<Box<dyn Read + Send>>,
-    mut destination: impl Write,
-) -> io::Result<()> {
-    if let Some(mut source) = source {
-        let mut buffer = [0; 8192];
-        loop {
-            let count = match source.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => count,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            };
-            destination.write_all(&buffer[..count])?;
-            destination.flush()?;
-        }
-    }
-    Ok(())
 }
