@@ -7,6 +7,8 @@
 
 use super::*;
 use crate::lsp::completed_rust_check::certifier::Notify;
+#[cfg(feature = "test-hooks")]
+use crate::lsp::completed_rust_check::trace;
 use crate::lsp::completed_rust_check::SavedCheck;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -66,8 +68,27 @@ impl LspManager {
             let validations = lsp
                 .clients
                 .iter()
-                .filter(|(key, _)| lsp.saved_rust_check_applies(key))
                 .filter_map(|(key, client)| {
+                    let applies = lsp.saved_rust_check_applies(key);
+                    #[cfg(feature = "test-hooks")]
+                    if key.kind == ServerKind::Rust {
+                        trace::record(
+                            &key.root,
+                            format_args!(
+                                "saved check candidate: eligible={applies}, live failure={}, live check current={}, generation={:?}, budget left={:?}",
+                                lsp.producer_failure(key).is_some(),
+                                lsp.rust_check_completed_current(key),
+                                client
+                                    .completed_rust_check
+                                    .as_ref()
+                                    .and_then(|check| check.saved_generation()),
+                                deadline.saturating_duration_since(Instant::now())
+                            ),
+                        );
+                    }
+                    if !applies {
+                        return None;
+                    }
                     let validation = client
                         .completed_rust_check
                         .as_ref()?
@@ -85,8 +106,17 @@ impl LspManager {
         let validated = validations
             .into_iter()
             .filter_map(|(key, instance, validation)| {
-                let record = validation.wait()?;
-                Some((key, instance, validation, record))
+                let record = validation.wait();
+                #[cfg(feature = "test-hooks")]
+                trace::record(
+                    &key.root,
+                    format_args!(
+                        "saved check caller: received={}, in budget={}",
+                        record.is_some(),
+                        Instant::now() < deadline,
+                    ),
+                );
+                Some((key, instance, validation, record?))
             })
             .collect::<Vec<_>>();
         // An inspect-owned check is locked while its Cargo run is in progress;
@@ -111,7 +141,13 @@ impl LspManager {
                         .as_ref()
                         .is_some_and(|cache| validation.still_saved_in(cache))
             });
-            if unchanged && lsp.saved_rust_check_applies(&key) {
+            let accepted = unchanged && lsp.saved_rust_check_applies(&key);
+            #[cfg(feature = "test-hooks")]
+            trace::record(
+                &key.root,
+                format_args!("saved check manager: unchanged={unchanged}, accepted={accepted}"),
+            );
+            if accepted {
                 saved.insert(key, record);
             }
         }

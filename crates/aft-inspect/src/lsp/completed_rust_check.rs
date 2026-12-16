@@ -732,8 +732,26 @@ impl Runtime {
             .get("RUSTC")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("rustc"));
-        let rustc_version = version(&rustc, &["-vV"], root, &self.env, deadline)?;
-        let analyzer_version = version(&self.binary, &["--version"], root, &self.env, deadline)?;
+        #[cfg(feature = "test-hooks")]
+        let version_verdict = |tool, available| {
+            trace::record(
+                root,
+                format_args!(
+                    "{tool} version probe: available={available}, budget left={:?}",
+                    deadline.saturating_duration_since(Instant::now())
+                ),
+            );
+        };
+        #[cfg(feature = "test-hooks")]
+        trace::record(root, format_args!("start toolchain version probes"));
+        let rustc_version = version(&rustc, &["-vV"], root, &self.env, deadline);
+        #[cfg(feature = "test-hooks")]
+        version_verdict("rustc", rustc_version.is_some());
+        let rustc_version = rustc_version?;
+        let analyzer_version = version(&self.binary, &["--version"], root, &self.env, deadline);
+        #[cfg(feature = "test-hooks")]
+        version_verdict("analyzer", analyzer_version.is_some());
+        let analyzer_version = analyzer_version?;
         Some(
             blake3::hash(
                 &serde_json::to_vec(&(
@@ -1704,17 +1722,49 @@ impl CompletedRustCheck {
             fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).ok()?;
         }
         let path = directory.join(format!("{key}.json"));
-        let saved = read_bounded(&path, Instant::now() + BUDGET)
-            .and_then(|bytes| serde_json::from_slice::<Envelope>(&bytes).ok())
+        #[cfg(feature = "test-hooks")]
+        trace::record(
+            &root,
+            format_args!("reading saved check: {}", path.display()),
+        );
+        let read_deadline = Instant::now() + BUDGET;
+        let bytes = read_bounded(&path, read_deadline);
+        #[cfg(feature = "test-hooks")]
+        trace::record(
+            &root,
+            format_args!(
+                "saved check read: bytes={:?}, budget left={:?}",
+                bytes.as_ref().map(Vec::len),
+                read_deadline.saturating_duration_since(Instant::now())
+            ),
+        );
+        let envelope = bytes.and_then(|bytes| serde_json::from_slice::<Envelope>(&bytes).ok());
+        #[cfg(feature = "test-hooks")]
+        trace::record(
+            &root,
+            format_args!("saved check parsed={}", envelope.is_some()),
+        );
+        let saved = envelope
             .filter(|envelope| {
-                envelope.record.schema == RECORD_SCHEMA
+                let accepted = envelope.record.schema == RECORD_SCHEMA
                     && envelope.record.root == root
                     && envelope.record.checkout == checkout
                     && serde_json::to_vec(&envelope.record)
                         .ok()
                         .is_some_and(|bytes| {
                             blake3::hash(&bytes).to_hex().as_str() == envelope.checksum
-                        })
+                        });
+                #[cfg(feature = "test-hooks")]
+                trace::record(
+                    &root,
+                    format_args!(
+                        "saved check identity: schema={}, root matches={}, checkout matches={}, accepted={accepted}",
+                        envelope.record.schema,
+                        envelope.record.root == root,
+                        envelope.record.checkout == checkout,
+                    ),
+                );
+                accepted
             })
             .map(|envelope| Arc::new(envelope.record));
         #[cfg(not(unix))]
@@ -2075,7 +2125,13 @@ impl CompletedRustCheck {
             // A probe still runs for this root. Share its verdict when it
             // checks the same record; never start a second filesystem walk,
             // and never reuse a verdict about another record.
-            return Arc::ptr_eq(&probe.saved, &saved).then(|| ValidationWait {
+            let same_record = Arc::ptr_eq(&probe.saved, &saved);
+            #[cfg(feature = "test-hooks")]
+            trace::record(
+                &self.root,
+                format_args!("saved check probe already active: same record={same_record}"),
+            );
+            return same_record.then(|| ValidationWait {
                 probe: Arc::clone(probe),
                 deadline,
             });
@@ -2097,16 +2153,42 @@ impl CompletedRustCheck {
                     // test unwinds before explicitly opening the gate.
                     let _ = release.recv();
                 }
-                let result = runtime
-                    .capture(&root, Some(&saved.fingerprint), deadline, None)
-                    .and_then(|current| accept_saved(&saved, current));
+                let current = runtime.capture(&root, Some(&saved.fingerprint), deadline, None);
+                #[cfg(feature = "test-hooks")]
+                trace::record(
+                    &root,
+                    format_args!(
+                        "saved check fingerprint: runtime matches={:?}, input digest matches={:?}",
+                        current
+                            .as_ref()
+                            .map(|current| current.runtime == saved.fingerprint.runtime),
+                        current
+                            .as_ref()
+                            .map(|current| current.digest == saved.fingerprint.digest),
+                    ),
+                );
+                let result = current.and_then(|current| accept_saved(&saved, current));
                 if persistence_enabled && result.is_some() && expired(deadline).is_some() {
                     mark_validated(&path);
                 }
+                #[cfg(feature = "test-hooks")]
+                trace::record(
+                    &root,
+                    format_args!(
+                        "saved check probe finished: accepted={}, in budget={}",
+                        result.is_some(),
+                        expired(deadline).is_some()
+                    ),
+                );
                 finished.finish(result);
             })
             .is_err()
         {
+            #[cfg(feature = "test-hooks")]
+            trace::record(
+                &self.root,
+                format_args!("saved check probe could not start"),
+            );
             *active = None;
             return None;
         }

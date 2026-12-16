@@ -6733,7 +6733,7 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
     let cold = scoped_diagnostics_inspect(&ctx, "saved-cold", "src");
     assert!(
         rust_readiness::has_saved_compiler_check(&cold["summary"]["diagnostics"]),
-        "{cold:#}"
+        "{cold:#}\nRust check timeline:\n{trace}"
     );
     // A clean saved check adds no rows; rust-analyzer may still be indexing.
     assert!(
@@ -6793,7 +6793,7 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
     let restored_elapsed = started.elapsed();
     assert!(
         rust_readiness::has_saved_compiler_check(&restored_errors["summary"]["diagnostics"]),
-        "{restored_errors:#}"
+        "{restored_errors:#}\nCold inspect took {restored_elapsed:?}\nRust check timeline:\n{trace}"
     );
     assert_eq!(
         restored_errors["details"]["diagnostics"]
@@ -6803,7 +6803,7 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
             .filter(|item| item["source"] == "rustc" && item["severity"] == "error")
             .count() as u64,
         expected_errors,
-        "{restored_errors:#}"
+        "{restored_errors:#}\nRust check timeline:\n{trace}"
     );
     assert!(restored_elapsed < std::time::Duration::from_secs(30)); // not the 45 s live check
 }

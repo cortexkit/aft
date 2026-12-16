@@ -432,12 +432,31 @@ fn collect_diagnostics_category(
         let deadline = sweep_deadline
             .unwrap_or_else(|| Instant::now() + crate::lsp::completed_rust_check::BUDGET)
             .min(Instant::now() + crate::lsp::completed_rust_check::BUDGET);
+        #[cfg(feature = "test-hooks")]
+        crate::lsp::completed_rust_check::trace::record(
+            &snapshot.project_root,
+            format_args!(
+                "diagnostics validating saved checks: budget left={:?}",
+                deadline.saturating_duration_since(Instant::now()),
+            ),
+        );
         let mut saved =
             crate::lsp::manager::LspManager::saved_rust_checks_unlocked(&manager, deadline);
         // An external check must not mark a producer as ready for an unscoped
         // inspect, even when the session still has approval for the folder.
         saved.retain(|key, _| {
-            accepts(key) && (scoped.is_some() || key.root.starts_with(&snapshot.project_root))
+            let allowed =
+                accepts(key) && (scoped.is_some() || key.root.starts_with(&snapshot.project_root));
+            #[cfg(feature = "test-hooks")]
+            if !allowed {
+                crate::lsp::completed_rust_check::trace::record(
+                    &snapshot.project_root,
+                    format_args!(
+                        "diagnostics rejected saved check outside the batch or checkout: {key:?}"
+                    ),
+                );
+            }
+            allowed
         });
         saved
     };
@@ -481,6 +500,16 @@ fn collect_diagnostics_category(
     // not need a second, potentially slow, fingerprint.
     let early_collection = warming_inputs.as_ref().map(|_| collect(None));
     let saved = validate_saved();
+    #[cfg(feature = "test-hooks")]
+    crate::lsp::completed_rust_check::trace::record(
+        &snapshot.project_root,
+        format_args!(
+            "diagnostics initial: saved={}, warming inputs={}, sweep budget left={:?}",
+            saved.len(),
+            warming_inputs.is_some(),
+            sweep_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()))
+        ),
+    );
     let warm_files = if scoped.is_none() {
         let files = manager.lock().diagnostic_working_files();
         files
@@ -680,11 +709,18 @@ fn collect_diagnostics_category(
 
     // Revalidate after per-file work. A successful early validation only skips
     // the cold wait; it cannot certify inputs which changed during that wait.
-    let saved = if reuse_saved && inputs_unchanged() {
-        saved
-    } else {
-        validate_saved()
-    };
+    let reused = reuse_saved && inputs_unchanged();
+    let saved = if reused { saved } else { validate_saved() };
+    #[cfg(feature = "test-hooks")]
+    crate::lsp::completed_rust_check::trace::record(
+        &snapshot.project_root,
+        format_args!(
+            "diagnostics final: saved={}, reused after sweep={reused}, eligible sweep files={:?}, sweep budget left={:?}",
+            saved.len(),
+            sweep.as_ref().map(|sweep| sweep.eligible_files.len()),
+            sweep_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()))
+        ),
+    );
     // A cargo check that completed during this request still needs this
     // re-verification, which is bounded by the same phase deadline the check
     // used. When it runs out of time the producer stays unknown, but its reason
@@ -699,8 +735,18 @@ fn collect_diagnostics_category(
             .as_ref()
             .is_some_and(|(_, producers, _)| !producers.contains(&key))
         {
+            #[cfg(feature = "test-hooks")]
+            crate::lsp::completed_rust_check::trace::record(
+                &snapshot.project_root,
+                format_args!("diagnostics rejected saved check outside scope: {key:?}"),
+            );
             continue;
         }
+        #[cfg(feature = "test-hooks")]
+        crate::lsp::completed_rust_check::trace::record(
+            &snapshot.project_root,
+            format_args!("diagnostics applying saved check: {key:?}"),
+        );
         let lsp = manager.lock();
         if scoped.is_none() && (!lsp.has_client(&key) || lsp.server_is_warming(&key)) {
             collection
