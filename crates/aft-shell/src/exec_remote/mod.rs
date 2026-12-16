@@ -16,6 +16,8 @@ mod stream;
 pub(crate) use client::LaunchTimings;
 #[cfg(unix)]
 pub(crate) use client::RunDiagnostics;
+#[doc(hidden)]
+pub use client::CAPABILITY;
 pub use client::{ExecRemoteClient, RemoteStream, StreamProgress};
 pub use reply::{decode_reply, grade_reply, Reply, ReplyVerdict};
 // Only the Unix remote-dispatch path filters environment names.

@@ -52,13 +52,22 @@ impl ReaderCache {
 
     fn invalidate(&mut self) {
         self.refresh();
+        if let Some(hooks) = super::hooks() {
+            (hooks.observe_catalog)(None);
+        }
         self.presence = CatalogPresence::default();
         self.module = None;
         self.notice_capable = false;
     }
 
-    fn update(&mut self, epoch: u64, modules: &mut [subc_client_rs::CatalogEntry]) {
+    fn update(
+        &mut self,
+        epoch: u64,
+        modules: &mut [subc_client_rs::CatalogEntry],
+    ) -> Option<Duration> {
         if self.epoch == epoch {
+            let refresh_after =
+                super::hooks().and_then(|hooks| (hooks.observe_catalog)(Some(modules)));
             self.presence.update(modules);
             self.module = Some(declared_display(modules));
             self.notice_capable = modules.iter().any(|entry| {
@@ -69,7 +78,9 @@ impl ReaderCache {
                     )
             });
             self.refreshing = false;
+            return refresh_after;
         }
+        None
     }
 
     fn confirmed_reader(&self) -> Result<&Option<String>, subc_protocol::ErrorBody> {
@@ -177,7 +188,9 @@ pub(super) async fn watch_reader(
                         if !connected.load(Ordering::Relaxed) {
                             break;
                         }
-                        READER.lock().update(epoch, &mut catalog.modules);
+                        let refresh_after = READER.lock().update(epoch, &mut catalog.modules);
+                        let refresh_at = tokio::time::Instant::now()
+                            + refresh_after.unwrap_or(Duration::from_secs(5 * 60));
                         delay = Duration::from_secs(1);
                         let changed = loop {
                             tokio::select! {
@@ -187,7 +200,7 @@ pub(super) async fn watch_reader(
                                     _ => break false,
                                 },
                                 _ = REFRESH_READER.notified() => break true,
-                                _ = tokio::time::sleep(Duration::from_secs(5 * 60)) => break true,
+                                _ = tokio::time::sleep_until(refresh_at) => break true,
                             }
                         };
                         if !changed {

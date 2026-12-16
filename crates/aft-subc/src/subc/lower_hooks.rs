@@ -55,6 +55,7 @@ pub(crate) fn register() {
             })
         },
         bus_snapshot: super::tool_views::bus_snapshot,
+        observe_catalog: super::remote_builds_presence::observe_catalog,
     });
     crate::commands::register_external_search();
 }
