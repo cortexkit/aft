@@ -1331,6 +1331,9 @@ mod tests {
         let storage = dir.path().join("storage");
         std::fs::create_dir_all(&root).unwrap();
         let old = recovery_context(&root, &storage);
+        old.update_config(|config| {
+            config.sandbox.profile.head = crate::config::SandboxMode::Credentials;
+        });
         let release = root.join("release");
         let command = format!(
             "{}; echo restart-released",
