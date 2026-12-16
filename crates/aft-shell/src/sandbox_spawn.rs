@@ -7593,8 +7593,11 @@ mod policy_tests {
         use std::os::unix::process::ExitStatusExt;
         use std::process::Stdio;
         use std::sync::{Arc, Barrier};
+        use std::time::{SystemTime, UNIX_EPOCH};
 
         const ITERATIONS: usize = 32;
+        // Use the system executable directly so no copied test fixture is involved in exec.
+        const SYSTEM_TRUE: &str = "/usr/bin/true";
         let fixture = tempfile::tempdir().unwrap();
         let project = fixture.path().join("project");
         let task_io = fixture
@@ -7636,6 +7639,13 @@ mod policy_tests {
         let detached = {
             let barrier = Arc::clone(&barrier);
             std::thread::spawn(move || {
+                let test_pid = std::process::id();
+                let unix_ms = || {
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis()
+                };
                 barrier.wait();
                 for iteration in 0..ITERATIONS {
                     let exit = tempfile::tempfile().unwrap();
@@ -7647,20 +7657,39 @@ mod policy_tests {
                         false,
                     )
                     .unwrap();
-                    let mut command = Command::new("/usr/bin/true");
+                    let mut command = Command::new(SYSTEM_TRUE);
                     apply_marker_fd_allowlist(&mut command, exit.as_raw_fd(), failure.as_raw_fd())
                         .unwrap();
-                    let status = command
+                    let mut child = command
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
-                        .status()
-                        .unwrap();
+                        .spawn()
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "marker child iteration {iteration}: {SYSTEM_TRUE} \
+                                 test_pid={test_pid} unix_ms={}: spawn failed: {error}",
+                                unix_ms(),
+                            )
+                        });
+                    let pid = child.id();
+                    let failure_context = || {
+                        format!(
+                            "marker child iteration {iteration}: {SYSTEM_TRUE} \
+                             pid={pid} test_pid={test_pid} unix_ms={}",
+                            unix_ms(),
+                        )
+                    };
+                    let status = child.wait().unwrap_or_else(|error| {
+                        panic!("{}: wait failed: {error}", failure_context())
+                    });
+                    if status.signal() == Some(libc::SIGKILL) {
+                        panic!("{}: killed by SIGKILL (cause unknown)", failure_context());
+                    }
                     assert!(
                         status.success(),
-                        "marker child iteration {iteration}: {status}; code={:?}, signal={:?}",
-                        status.code(),
-                        status.signal(),
+                        "{}: unexpected exit: {status}",
+                        failure_context()
                     );
                 }
             })
@@ -7680,7 +7709,7 @@ mod policy_tests {
                         .unwrap();
                     let mut child = pair
                         .slave
-                        .spawn_command(CommandBuilder::new("/usr/bin/true"))
+                        .spawn_command(CommandBuilder::new(SYSTEM_TRUE))
                         .unwrap();
                     child.wait().unwrap();
                 }
