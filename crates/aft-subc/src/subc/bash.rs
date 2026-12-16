@@ -20,7 +20,7 @@ pub(super) use retained_handoff::{
 use super::awaited_work::Promotion as AwaitedPromotion;
 use super::*;
 mod handoff;
-use self::handoff::build_detached_frame;
+use self::handoff::build_drain_detach_reply;
 #[cfg(all(test, unix))]
 mod step_order_tests;
 
@@ -1143,8 +1143,8 @@ pub async fn answer_held_bash_calls_from_module_loop(
                 )
                 .await?
             }
-            (drain::BashLoopAnswer::Drain, Some(_)) if target.server_completion => {
-                Some(build_detached_frame(&target, route.channel, route.epoch, corr)?.into())
+            (drain::BashLoopAnswer::Drain, Some(identity)) if target.server_completion => {
+                Some(build_drain_detach_reply(&target, identity, route, corr)?)
             }
             (drain::BashLoopAnswer::Drain, Some(identity)) => Some(background_handoff_frame(
                 &target,
@@ -1530,12 +1530,9 @@ use crate::commands::bash_orchestrate::{
     with_capture_warning, WaitLimitCaller, REMOTE_INPUT_CAPTURE_WARNING,
 };
 
-/// The message of the `detached` error that a call the server completes
-/// (a tool-provider v1 route) gets when AFT restarts while the call is held.
-/// The runner shows the agent only that error's code and message, not its
-/// structured detail, so the message itself must name the task, and for a
-/// build-server task its job, or the caller has no ID to pass to
-/// bash_watch, bash_status or bash_kill.
+/// Restart handoff text for a foreground call whose command keeps running.
+/// Name the task and any build-server job in the text, since not all callers
+/// receive structured fields.
 pub(crate) fn format_detached_call_message(
     task_id: &str,
     remote: Option<&crate::bash_background::registry::remote::RemoteProgress>,
@@ -6285,12 +6282,10 @@ mod grant_path_tests {
             flags: Flags::new(false, Priority::Interactive, false),
             format_context: Default::default(),
         };
-        let detached = build_detached_frame(&target, 1, 1, 1).unwrap();
+        let detached = handoff::build_detached_frame(&target, 1, 1, 1).unwrap();
         assert_eq!(detached.header.ty, FrameType::Error);
         let detached: Value = serde_json::from_slice(&detached.body).unwrap();
         assert_eq!(detached["code"], "detached");
-        // The runner shows only the code and message, so the message names
-        // the task the command became and how to reach it.
         assert_eq!(
             detached["message"],
             "call detached; command still running in the background as bash-00000000000000aa. A completion reminder will be delivered automatically; use bash_status({ taskId: \"bash-00000000000000aa\" }) to inspect output or bash_kill({ taskId: \"bash-00000000000000aa\" }) to terminate.\nDetached because AFT is restarting.\nThis task has no kill deadline."
