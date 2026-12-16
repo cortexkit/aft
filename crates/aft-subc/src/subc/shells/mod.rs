@@ -1,4 +1,5 @@
-//! Operator views of AFT's shell registry and the desktop's Stop operation.
+//! Operator views of AFT's shell registry and Stop from trusted local Desktop
+//! or a Callosum-attested phone or paired Desktop route.
 mod admission;
 mod capture;
 mod output;
