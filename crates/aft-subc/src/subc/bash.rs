@@ -10380,12 +10380,10 @@ mod grant_path_tests {
     }
 
     async fn deadline_queue_case(saturation: bool) {
+        let watchdog = Duration::from_secs(30);
         let (_dir, root) = super::super::test_support::test_root("bash-deadline");
         let ctx = super::super::test_support::test_ctx();
-        ctx.update_config(|config| {
-            config.foreground_wait_window_ms = 80;
-            config.project_root = Some(root.as_path().into());
-        });
+        ctx.update_config(|config| config.project_root = Some(root.as_path().into()));
         let executor = Arc::new(Executor::with_config(crate::executor::ExecutorConfig {
             pool_size: 1,
             read_cap: 1,
@@ -10415,43 +10413,72 @@ mod grant_path_tests {
                 "long-writer".into(),
                 Box::new(move |_| {
                     started_tx.send(()).unwrap();
-                    let _ = release_rx.recv_timeout(Duration::from_secs(30));
+                    let _ = release_rx.recv_timeout(watchdog);
                     Response::success("long-writer", json!({}))
                 }),
             );
-            started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            started_rx.recv_timeout(watchdog).unwrap();
             holders.push((release_tx, holder));
         }
-        let mut rx = deadline_test_call(
-            &executor,
-            &root,
-            running_bash_stub,
-            json!({"command":"printf ran > late-command", "timeout":60000}),
-        );
-        let done = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await;
+        let timing = BashTimingForTest::new(Instant::now());
+        let mut rx = with_bash_timing_for_test(Some(timing.clone()), || {
+            deadline_test_call(
+                &executor,
+                &root,
+                |req, ctx| {
+                    let path = ctx
+                        .config()
+                        .project_root
+                        .as_ref()
+                        .unwrap()
+                        .join("late-command");
+                    std::fs::write(path, b"dispatched").unwrap();
+                    Response::success(req.id, json!({}))
+                },
+                json!({"command":"printf ran"}),
+            )
+        });
+        // Expire startup only after the scheduler has queued Bash behind the
+        // holders, rather than racing the thread that submits the job.
+        tokio::time::timeout(watchdog, async {
+            while executor.queued_lane_for_test(&root, "deadline-call") != Some(Lane::Mutating) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("bash must queue behind the holders");
+        timing.startup.fire.notify_one();
+        let done = tokio::time::timeout(watchdog, rx.recv()).await;
         for (release_tx, holder) in holders {
             release_tx.send(()).unwrap();
             holder.await.unwrap();
         }
-        let response = done
+        let done = done
             .expect("bash must refuse before the transport deadline")
             .unwrap();
-        assert_eq!(
-            response.response_for_test().data["code"],
-            "bash_start_deadline"
-        );
-        let message = response.response_for_test().data["message"]
-            .as_str()
-            .unwrap();
+        let response = done.response_for_test();
+        assert!(!response.success, "{response:?}");
+        assert_eq!(response.data["code"], "bash_start_deadline");
+        let message = response.data["message"].as_str().unwrap();
         assert!(
-            message.contains(if saturation {
-                "workers saturated"
-            } else {
-                "root Mutating job long-writer"
-            }),
+            message.ends_with("slow startup step: executor admission; command was not started"),
             "{message}"
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Naming the root writer is best effort: the refusal must not wait
+        // for the scheduler lock just to include the writer's identity.
+        assert!(
+            if saturation {
+                message.contains("executor workers saturated")
+            } else {
+                message.contains("queued behind root Mutating job long-writer")
+                    || message.contains("queued for executor admission or scheduler lock")
+            },
+            "{message}"
+        );
+        assert!(tokio::time::timeout(watchdog, rx.recv())
+            .await
+            .expect("the refused startup job must settle once the holders leave")
+            .is_none());
         assert!(
             !root.as_path().join("late-command").exists(),
             "a refused bash must never start later"
