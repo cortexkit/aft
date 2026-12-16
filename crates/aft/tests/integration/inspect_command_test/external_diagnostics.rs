@@ -375,6 +375,11 @@ fn scoped_diagnostics_names_swift_in_ignored_sibling_package() {
         match response["inspect_terminal"].as_str() {
             Some("partial") => {
                 assert_eq!(response["complete"], false, "{response:#}");
+                // An unchecked file must read as unknown, never as zero errors.
+                assert!(
+                    response["summary"]["diagnostics"]["errors"].is_null(),
+                    "{response:#}"
+                );
                 assert!(
                     text.starts_with("PARTIAL: Swift wasn't checked for errors"),
                     "{text}"
