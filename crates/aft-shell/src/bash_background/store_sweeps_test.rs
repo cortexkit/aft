@@ -215,7 +215,11 @@ fn scheduled_gc_fleet_cost_measurement() {
     let registry = BgTaskRegistry::default();
     let tick = Instant::now();
     let mut minute = 0;
-    for (lap, name) in [(1, "cold"), (2, "warm")] {
+    for (lap, name) in [(1, "cold"), (2, "warm"), (3, "deep audit")] {
+        if lap == 3 {
+            // Move past the shallow interval without aging the fixtures.
+            minute += 60;
+        }
         let first = minute;
         let mut totals = [0; 5];
         let mut cpu_ns = 0;
@@ -255,6 +259,6 @@ fn scheduled_gc_fleet_cost_measurement() {
             assert!(minute - first < 300, "did not finish {name} lap");
         }
         let passes = minute - first;
-        eprintln!("fleet GC {name}: passes={passes}, cpu_us/pass={:.1}, wall_us/pass={:.1}, lap totals [dir entries, open attempts, stats, metadata opens, metadata reads]={totals:?}", cpu_ns as f64 / (1000. * passes as f64), wall_ns as f64 / (1000. * passes as f64));
+        eprintln!("fleet GC {name}: {passes} passes, {:.1} µs CPU per pass, {:.1} µs wall per pass, lap totals [dir entries, open attempts, stats, metadata opens, metadata reads]={totals:?}", cpu_ns as f64 / (1000. * passes as f64), wall_ns as f64 / (1000. * passes as f64));
     }
 }
