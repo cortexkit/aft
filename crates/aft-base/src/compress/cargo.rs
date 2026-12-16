@@ -1377,6 +1377,51 @@ error: could not compile `demo` (lib test) due to 1 previous error
     }
 
     #[test]
+    fn cargo_test_total_excludes_child_cargo_result_when_parent_finishes() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/example-123)\n",
+            "\nrunning 3 tests\n",
+            "     Running tests/child.rs (target/debug/deps/child-456)\n",
+            "\nrunning 1 test\n",
+            "\ntest result: ok. 1 passed; 0 failed; 0 ignored\n",
+            "\ntest result: ok. 2 passed; 0 failed; 1 ignored\n",
+            "   Doc-tests example\n",
+            "\nrunning 2 tests\n",
+            "\ntest result: ok. 2 passed; 0 failed; 0 ignored\n",
+        );
+
+        let result = compress_test(output, Some(0));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 4 passed, 0 failed, 1 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_keeps_child_cargo_result_when_parent_aborts() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/example-123)\n",
+            "\nrunning 3 tests\n",
+            "\nrunning 1 test\n",
+            "     Running tests/child.rs (target/debug/deps/child-456)\n",
+            "\ntest result: ok. 1 passed; 0 failed; 0 ignored\n",
+            "error: test failed, to rerun pass `--lib`\n",
+        );
+
+        let result = compress_test(output, Some(101));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 1 passed, 0 failed, 0 ignored across 1 binary (incomplete: 1 test binary was cut off before reporting a result)"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
     fn cargo_test_total_uses_outer_result_when_child_runs_the_same_number_of_tests() {
         let output = concat!(
             "running 1 test\n",
