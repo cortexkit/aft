@@ -1,7 +1,8 @@
 //! Coordinate local foreground shells with remote checkout capture.
 
-use super::{remote::RemoteTask, BgTask};
+use super::{remote::RemoteTask, BgTask, BgTaskStatus};
 use crate::bash_changed_files::Capture;
+use crate::exec_remote::{self, types::Ran, Verdict};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -17,10 +18,28 @@ pub(super) fn render_warning(
     metadata: &super::PersistedTask,
     note: Option<String>,
 ) -> Option<String> {
-    let Some(warning) = metadata.remote.as_ref().map(|remote| &remote.capture_notes) else {
+    let Some(remote) = metadata.remote.as_ref() else {
         return note;
     };
+    let warning = &remote.capture_notes;
     if !warning.active {
+        return note;
+    }
+    // No copied input was used by a command that never started. An unknown
+    // outcome, including expired history, does not prove that it never ran.
+    let never_ran = remote.pre_start_refusal.is_some()
+        || match &remote.terminal {
+            Some(record) => {
+                record.ran == Some(Ran::None)
+                    || matches!(exec_remote::grade(record), Verdict::RunLocally { .. })
+            }
+            None => {
+                metadata.status == BgTaskStatus::Failed
+                    && remote.explicit_runon
+                    && remote.job_id.is_none()
+            }
+        };
+    if never_ran {
         return note;
     }
     let commands = &warning.commands;
@@ -121,7 +140,7 @@ impl LocalCommand {
         };
         let mut activity = activity();
         for copy in activity.copying.values_mut() {
-            // Latch the start even if the command ends before acceptance arrives.
+            // Record the start even if the command ends before the window closes.
             if copy.includes(&command) {
                 copy.overlaps
                     .insert(task.task_id.clone(), command.overlap.clone());
@@ -249,9 +268,9 @@ impl Submission {
     }
 }
 
-// The runner copies after exec.run, and Accepted is the first evidence AFT
-// gets that it finished. Observe that whole interval rather than guessing at
-// the runner's actual start and end times.
+// The runner copies at the start of exec.run, before sending progress. Stop
+// observing at the first progress record, or at acceptance or termination if
+// the runner sends no progress.
 pub(crate) struct Copy {
     id: u64,
     task: Arc<BgTask>,

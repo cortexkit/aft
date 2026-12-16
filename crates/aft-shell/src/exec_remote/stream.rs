@@ -435,10 +435,14 @@ impl StreamConsumer {
             if !self.accepted && self.terminal.is_none() {
                 if let Some(job_id) = progress.job_id() {
                     self.check_job(job_id)?;
-                    if self.point.is_none() {
-                        sink.submission_job(job_id)?;
-                        self.submission_job_id = Some(job_id);
-                    }
+                }
+                // The runner emits progress only after copying the checkout.
+                // Close the window before publishing progress to the caller.
+                #[cfg(unix)]
+                drop(self.capture.take());
+                if let Some(job_id) = progress.job_id().filter(|_| self.point.is_none()) {
+                    sink.submission_job(job_id)?;
+                    self.submission_job_id = Some(job_id);
                 }
                 sink.admission_progress(&progress);
             }
