@@ -9,13 +9,24 @@ $accessViolation = [int32]-1073741819
 $perLaunchTimeoutMs = 20000
 $target = 'aarch64-pc-windows-msvc'
 $toolchain = "stable-$target"
-$armNames = @('direct', 'production_mxc', 'lowlevel_mxc')
+$armMarkers = [ordered]@{
+    direct = 'bash_builtin_printf'
+    production_mxc = 'bash_builtin_printf'
+    lowlevel_mxc = 'bash_builtin_printf'
+    lowlevel_cmd_mxc = 'cmd_builtin_echo'
+    lowlevel_native_mxc = 'native_main_stdout'
+    lowlevel_sh_mxc = 'bash_builtin_printf'
+    lowlevel_msys_echo_mxc = 'msys_echo_stdout'
+}
+$armNames = @($armMarkers.Keys)
+$earlyMarker = 'MXC_PROBE_STARTED'
 $artifactDir = Join-Path $env:RUNNER_TEMP 'mxc-git-bash-av-probe'
-$dumpDir = Join-Path $artifactDir 'dumps'
+$werDumpDir = Join-Path $artifactDir 'dumps\wer'
+$procDumpDir = Join-Path $artifactDir 'dumps\procdump'
 $stackdumpDir = Join-Path $artifactDir 'stackdumps'
 $werReportDir = Join-Path $artifactDir 'wer-reports'
 $logDir = Join-Path $artifactDir 'logs'
-$supportDir = Join-Path $artifactDir 'support'
+$supportDir = Join-Path $env:RUNNER_TEMP "mxc-git-bash-av-host-tools-$cell"
 $runRoot = Join-Path $env:RUNNER_TEMP "mxc-git-bash-av-run-cell-$cell"
 $workDir = Join-Path $runRoot 'cwd'
 # The production task child restores TEMP and TMP from TMPDIR only for a directory
@@ -23,13 +34,14 @@ $workDir = Join-Path $runRoot 'cwd'
 $tempDir = Join-Path $runRoot 'mxc-temp'
 $summary = Join-Path $artifactDir 'summary.txt'
 $launchLog = Join-Path $artifactDir 'launches.jsonl'
+$captureLog = Join-Path $artifactDir 'capture-launches.jsonl'
 $jobResult = Join-Path $artifactDir 'job-result.txt'
-$null = New-Item -ItemType Directory -Force $artifactDir, $dumpDir, $stackdumpDir, $werReportDir, $logDir, $supportDir, $workDir, $tempDir
+$null = New-Item -ItemType Directory -Force $werDumpDir, $procDumpDir, $stackdumpDir, $werReportDir, $logDir, $supportDir, $workDir, $tempDir
 $stats = @{}
 foreach ($arm in $armNames) {
     $stats[$arm] = [pscustomobject]@{
         Launches = 0; Crashes = 0; Failures = 0; Timeouts = 0; Nonzero = 0
-        MissingMarker = 0; TotalMs = 0.0; CrashTimings = @()
+        MissingMarker = 0; CrashesWithoutMarker = 0; TotalMs = 0.0; CrashTimings = @()
     }
 }
 
@@ -90,7 +102,7 @@ function Restore-RegistryState($state) {
     }
 }
 
-function Invoke-Sample([string]$arm, [int]$ordinal, [int]$sequence, [string]$payload) {
+function Invoke-Sample([string]$arm, [int]$ordinal, [int]$sequence, [string]$payload, [switch]$capturePass) {
     foreach ($path in @($cancelFile, $exitFile, $failureFile)) {
         Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
     }
@@ -112,7 +124,7 @@ function Invoke-Sample([string]$arm, [int]$ordinal, [int]$sequence, [string]$pay
             $psi.FileName = $aft
             foreach ($argument in @('sandbox-launch', '--mxc-stdin')) { $psi.ArgumentList.Add($argument) }
         }
-        'lowlevel_mxc' {
+        'lowlevel_*' {
             $psi.FileName = $launcher
             $psi.ArgumentList.Add('--launch')
         }
@@ -131,6 +143,7 @@ function Invoke-Sample([string]$arm, [int]$ordinal, [int]$sequence, [string]$pay
     $hostPid = $null
     $timedOut = $false
     $launchError = ''
+    $startedAt = [DateTimeOffset]::UtcNow
     $watch.Start()
     try {
         $null = $process.Start()
@@ -166,37 +179,50 @@ function Invoke-Sample([string]$arm, [int]$ordinal, [int]$sequence, [string]$pay
 
     $durationMs = [math]::Round($watch.Elapsed.TotalMilliseconds, 3)
     $crash = -not $timedOut -and $null -ne $exitCode -and $exitCode -eq $accessViolation
-    $marker = $stdout -match 'MXC_GIT_BASH 5\.'
+    $markerKind = $armMarkers[$arm]
+    $marker = if ($markerKind -eq 'bash_builtin_printf') {
+        $stdout -match '(?m)^MXC_GIT_BASH 5\.'
+    } else {
+        $stdout -match "(?m)^$earlyMarker\r?$"
+    }
+    $crashProgress = if (-not $crash) { $null } elseif ($marker) { 'marker_observed' } else { 'no_marker_observed' }
     $failed = $timedOut -or $crash -or $launchError -or $null -eq $exitCode -or $exitCode -ne 0 -or -not $marker
     $exitHex = if ($null -ne $exitCode) { '0x{0:x8}' -f ([uint32]([int64]$exitCode -band 0xffffffffL)) } else { 'not-available' }
     $record = [ordered]@{
-        cell = $cell; sequence = $sequence; arm = $arm; ordinal = $ordinal
+        cell = $cell; sequence = $sequence; arm = $arm; ordinal = $ordinal; image_path = $armImages[$arm]
+        started_utc = $startedAt.ToString('o'); completed_utc = [DateTimeOffset]::UtcNow.ToString('o')
         host_process_id = $hostPid; exit_code = $exitCode; exit_hex = $exitHex
         duration_ms = $durationMs; timed_out = $timedOut; access_violation = $crash
-        marker_found = [bool]$marker; failed = [bool]$failed; launch_error = $launchError
+        marker_kind = $markerKind; marker_found = [bool]$marker; crash_progress = $crashProgress
+        failed = [bool]$failed; launch_error = $launchError
         stdout = $stdout; stderr = $stderr; stackdumps = @()
     }
     $stackdumps = @(Get-ChildItem -LiteralPath $workDir -Filter '*.stackdump' -File -ErrorAction SilentlyContinue)
     foreach ($stackdump in $stackdumps) {
-        $name = '{0:d4}-{1}-{2}' -f $sequence, $arm, $stackdump.Name
+        $name = '{0}{1:d4}-{2}-{3}' -f $(if ($capturePass) { 'capture-' }), $sequence, $arm, $stackdump.Name
         Copy-Item -LiteralPath $stackdump.FullName -Destination (Join-Path $stackdumpDir $name) -Force
         Remove-Item -LiteralPath $stackdump.FullName -Force -ErrorAction SilentlyContinue
         $record.stackdumps += $name
     }
-    Add-Content -LiteralPath $launchLog -Value ($record | ConvertTo-Json -Compress -Depth 6) -Encoding utf8
+    $sampleLog = if ($capturePass) { $captureLog } else { $launchLog }
+    Add-Content -LiteralPath $sampleLog -Value ($record | ConvertTo-Json -Compress -Depth 6) -Encoding utf8
+    if ($capturePass) { return $record }
 
     $stats[$arm].Launches++
     $stats[$arm].TotalMs += $durationMs
     if ($crash) {
         $stats[$arm].Crashes++
-        $stats[$arm].CrashTimings += [pscustomobject]@{ Arm = $arm; Ordinal = $ordinal; Sequence = $sequence; DurationMs = $durationMs }
+        $stats[$arm].CrashTimings += [pscustomobject]@{
+            Arm = $arm; Ordinal = $ordinal; Sequence = $sequence; DurationMs = $durationMs; Progress = $crashProgress
+        }
+        if (-not $marker) { $stats[$arm].CrashesWithoutMarker++ }
     }
     if ($failed) { $stats[$arm].Failures++ }
     if ($timedOut) { $stats[$arm].Timeouts++ }
     if ($null -ne $exitCode -and $exitCode -ne 0) { $stats[$arm].Nonzero++ }
     if (-not $marker) { $stats[$arm].MissingMarker++ }
     if ($crash) {
-        Write-ProbeLog "ACCESS_VIOLATION cell=$cell arm=$arm ordinal=$ordinal sequence=$sequence duration_ms=$durationMs exit=$exitCode hex=$exitHex"
+        Write-ProbeLog "ACCESS_VIOLATION cell=$cell arm=$arm ordinal=$ordinal sequence=$sequence duration_ms=$durationMs exit=$exitCode hex=$exitHex progress=$crashProgress"
     }
 }
 
