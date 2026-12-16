@@ -685,6 +685,21 @@ pub fn handle_deferred_yieldable(
                     project_root,
                     yield_signal,
                 };
+                let completion_hold = if !observation_only && !stopping {
+                    watch
+                        .registry
+                        .hold_completion_for_watch(&watch.task_id, &watch.session)
+                } else {
+                    None
+                };
+                let reply = |snapshot: BgTaskSnapshot, waited: &Waited| {
+                    let terminal = snapshot.info.status.is_terminal();
+                    let mut response = watch.reply(&thread_id, snapshot, waited);
+                    if terminal {
+                        response.notices.terminal_watch = completion_hold.clone();
+                    }
+                    response
+                };
                 if !stopping && measure(&mut timing.status, || watch.observed_status(0)).is_none() {
                     let response = Response::error(
                         &thread_id,
@@ -726,9 +741,7 @@ pub fn handle_deferred_yieldable(
                         (Some(signal), Some(snapshot))
                             if snapshot.info.status != BgTaskStatus::FateUnknown =>
                         {
-                            let response = measure(&mut timing.format, || {
-                                watch.reply(&thread_id, snapshot, &waited)
-                            });
+                            let response = measure(&mut timing.format, || reply(snapshot, &waited));
                             if measure(&mut timing.settle, || {
                                 restart::offer_release(signal, &response)
                             }) {
@@ -750,9 +763,7 @@ pub fn handle_deferred_yieldable(
                         restart::watch_unknown(watch.yield_signal.as_ref().unwrap());
                         return;
                     }
-                    Some(snapshot) => measure(&mut timing.format, || {
-                        watch.reply(&thread_id, snapshot, &waited)
-                    }),
+                    Some(snapshot) => measure(&mut timing.format, || reply(snapshot, &waited)),
                     None => Response::error(
                         &thread_id,
                         "task_not_found",
@@ -1158,7 +1169,11 @@ impl WatchJob {
 
     /// The watch result, rendered the way the plugins render it for the same
     /// role, plus the task's own kill deadline.
-    fn reply(&self, id: &str, snapshot: BgTaskSnapshot, waited: &Waited) -> Response {
+    fn reply(&self, id: &str, mut snapshot: BgTaskSnapshot, waited: &Waited) -> Response {
+        if !self.observation_only {
+            self.registry
+                .apply_terminal_watch_preview(&self.session, &mut snapshot);
+        }
         let text = self.render(&snapshot, waited);
         let mut data = json!(snapshot);
         data["waited"] = json!({
@@ -2343,6 +2358,28 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_watch_uses_the_cargo_completion_preview() {
+        let response = watch_synthetic_cargo_failure(false).await;
+        let text = response.data["output"].as_str().unwrap();
+        assert!(text.matches("Compiling fixture-dependency").count() < 60);
+        assert!(text.contains("assertion `left == right` failed"), "{text}");
+        assert_eq!(response.data["output_truncated"], true);
+        assert!(text.contains(response.data["output_path"].as_str().unwrap()));
+        assert!(text.contains(response.data["stderr_path"].as_str().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn terminal_watch_keeps_the_cargo_compressor_result() {
+        let response = watch_synthetic_cargo_failure(true).await;
+        let text = response.data["output"].as_str().unwrap();
+        assert!(!text.contains("Compiling fixture-dependency"), "{text}");
+        assert!(text.contains("assertion `left == right` failed"), "{text}");
+        assert!(
+            text.contains("test result: FAILED. 0 passed; 1 failed"),
+            "{text}"
+        );
+    }
+
+    async fn watch_synthetic_cargo_failure(compressed: bool) -> Response {
         use crate::bash_background::persistence::{
             read_task_at, resolve_task_layout, session_tasks_dir,
         };
@@ -2357,7 +2394,7 @@ mod tests {
         });
         let mut metadata = read_task_at(&layout).unwrap();
         metadata.command = "cargo test".into();
-        metadata.compressed = false;
+        metadata.compressed = compressed;
         write_task_at(&layout, &metadata).unwrap();
         let verdict =
             "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
@@ -2366,14 +2403,19 @@ mod tests {
             + "    Finished `test` profile [unoptimized + debuginfo] target(s) in 4m 14s\nerror: test failed, to rerun pass `--lib`\n";
         std::fs::write(&layout.paths.stdout, stdout).unwrap();
         std::fs::write(&layout.paths.stderr, stderr).unwrap();
+        let filters = ctx.shared_filter_registry();
+        ctx.bash_background()
+            .set_compressor_with_exit_code(move |command, output, exit| {
+                crate::compress::compress_with_registry_exit_code(
+                    command,
+                    &output,
+                    exit,
+                    &filters.read().unwrap(),
+                )
+            });
         let response = watch_with_deadline(ctx, request(TASK, SESSION)).await;
         assert_eq!(response.data["waited"]["reason"], "exited", "{response:?}");
-        let text = response.data["output"].as_str().unwrap();
-        assert!(text.matches("Compiling fixture-dependency").count() < 60);
-        assert!(text.contains("assertion `left == right` failed"), "{text}");
-        assert_eq!(response.data["output_truncated"], true);
-        assert!(text.contains(response.data["output_path"].as_str().unwrap()));
-        assert!(text.contains(response.data["stderr_path"].as_str().unwrap()));
+        response
     }
 
     #[cfg(unix)]
