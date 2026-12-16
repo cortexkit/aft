@@ -147,6 +147,39 @@ fn sandbox_escape_unmanaged_task_path_still_requires_a_card() {
 }
 
 #[test]
+fn sandbox_escape_refuses_a_managed_gh_link_to_another_executable() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let (_dir, base, project, ctx, _reader) = drained_project();
+    enable_shim(&ctx, &base);
+    grant(&ctx, &project, &[], &["seq"]);
+    let req = request("seq 2");
+    with_backend(Some(ENFORCED), false, || {
+        assert_header(&output(&ctx, &req, &launch(&req, &ctx)));
+
+        let shims = base.join("storage/shims");
+        let other = shims.join("worker/other-shim");
+        fs::create_dir(other.parent().unwrap()).unwrap();
+        // Keep the link through ordinary shim maintenance: a self-report can
+        // show that the candidate responds, but not that it is AFT's own image.
+        fs::write(
+            &other,
+            b"#!/bin/sh\nprintf '%s\\n' '{\"shim_version\":\"fixture\",\"gh_routing_schema_floor\":1}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o700)).unwrap();
+        let gh = shims.join("gh");
+        fs::remove_file(&gh).unwrap();
+        symlink(&other, &gh).unwrap();
+
+        let response = launch(&req, &ctx);
+        assert_eq!(fs::read_link(gh).unwrap(), other);
+        let id = card(&response);
+        assert!(sandbox_escape::make_program_offer(&ctx, &id).is_none());
+    });
+}
+
+#[test]
 fn sandbox_escape_managed_paths_use_all_user_tier_profiles() {
     let (_dir, base, project, ctx, _reader) = drained_project();
     enable_shim(&ctx, &base);

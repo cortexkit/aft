@@ -133,11 +133,16 @@ impl ManagedPathEntry {
             return Err(unverified());
         }
         if meta.is_symlink() {
-            if let Some(launcher) = launcher {
-                if path.read_link()? == *launcher {
+            let target = path.read_link()?;
+            // The installer writes an absolute target verbatim. A different
+            // spelling or an intermediate symlink is not the installed target.
+            match launcher {
+                Some(launcher) if target.as_os_str() == launcher.as_os_str() => {
                     verify_task_launcher(launcher)?;
                     self.launcher = Some(launcher.clone());
                 }
+                None if target.as_os_str() == pinned_executable::path()?.as_os_str() => {}
+                _ => return Err(unverified()),
             }
         } else if !meta.is_file()
             || meta.nlink() != 1
