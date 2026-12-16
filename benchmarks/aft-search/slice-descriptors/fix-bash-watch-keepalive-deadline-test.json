@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["bash-watch-keepalive-deadline-test"],
+  "note": "Test-only: the bash_watch keepalive deadline test measures from its reply window, not from fixture setup. Search code is unchanged."
+}
