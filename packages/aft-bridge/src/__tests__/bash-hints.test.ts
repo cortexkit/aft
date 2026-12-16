@@ -37,7 +37,7 @@ describe("bash tool description", () => {
       write: true,
     });
     expect(text.split("\n\n")[1]).toBe(
-      "Commands run in the foreground and return inline. One that runs long moves to the background as a task that never wakes you. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile, then wait on it with bash_watch before you report; never poll bash_status in a loop. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).",
+      "Commands run in the foreground and return inline. One that runs long moves to the background as a task that never wakes you. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile, then wait on it with bash_watch before you report; never poll bash_status in a loop. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).",
     );
   });
 

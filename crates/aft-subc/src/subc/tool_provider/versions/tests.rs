@@ -138,7 +138,7 @@ fn bash_admission_maps_legacy_pins_to_their_old_major_and_refuses_them() {
 fn bash_admission_only_relaxes_the_advertised_description_requirement() {
     let served = head_tool("bash");
     for tool in [&served.catalog, served.with_runon.as_ref().unwrap()] {
-        assert_eq!(tool.version, Some(ToolVersion::new(3, 0, 0)));
+        assert_eq!(tool.version, Some(ToolVersion::new(3, 1, 0)));
         assert_eq!(
             tool.input_schema["required"],
             json!(["command", "description"])
