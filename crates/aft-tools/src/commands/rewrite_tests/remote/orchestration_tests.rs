@@ -2470,7 +2470,7 @@ async fn blocking_runon_queued_past_its_timeout_answers_with_task_job_and_queue_
     for expected in [
         task_id.as_str(),
         &id().to_string(),
-        "queued at position 11",
+        "queued on ck-motor (no output yet)",
         "It was not killed",
     ] {
         assert!(output.contains(expected), "missing {expected:?}: {output}");

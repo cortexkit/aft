@@ -78,12 +78,7 @@ pub(crate) fn remote_phase_note(metadata: &PersistedTask, now_ms: u64) -> Option
     }
     // The persisted task creation time includes submission as well as queueing.
     let queued_s = now_ms.saturating_sub(metadata.started_at) / 1000;
-    Some(match phase {
-        RemotePhase::Queued { position } => {
-            format!("queued on the runner ({queued_s} s, position {position})")
-        }
-        _ => format!("queued on the runner ({queued_s} s)"),
-    })
+    Some(format!("queued on the runner ({queued_s} s)"))
 }
 
 #[cfg(all(test, unix))]

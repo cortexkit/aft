@@ -819,7 +819,7 @@ async fn capped_promotion_reports_queued_remote_job() {
         reply.data["output"]
             .as_str()
             .unwrap()
-            .contains("Phase: queued at position 9"),
+            .contains("Phase: queued on ck-motor (no output yet)"),
         "{reply:?}"
     );
     assert_eq!(runner_cancels(&daemon), 0);
