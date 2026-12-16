@@ -1,4 +1,4 @@
-name: MXC Git Bash access violation probe v2
+name: MXC Git Bash access violation probe v3
 
 on:
   push:
@@ -14,9 +14,9 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: 8
+      max-parallel: 4
       matrix:
-        cell: [1, 2, 3, 4, 5, 6, 7, 8]
+        cell: [1, 2, 3, 4]
     defaults:
       run:
         shell: pwsh
@@ -24,43 +24,25 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.0.0
         with:
           persist-credentials: false
-      - name: Run the unchanged Windows MXC backend gate with WER full dumps
-        id: probe
+      - name: Sample interleaved direct and MXC Git Bash launches
         env:
           PROBE_CELL: ${{ matrix.cell }}
           RUSTFLAGS: '-A deprecated'
           MXC_TELEMETRY_COMPONENT_PATH: ''
           AFT_MXC_LAUNCHER_DEBUG: '1'
         run: ./scripts/mxc-git-bash-av-probe.ps1
-      - name: Record this job's one-line result
-        if: ${{ always() }}
-        env:
-          PROBE_CELL: ${{ matrix.cell }}
-          PROBE_OUTCOME: ${{ steps.probe.outcome }}
-        run: |
-          $artifactDir = Join-Path $env:RUNNER_TEMP 'mxc-git-bash-av-probe'
-          $null = New-Item -ItemType Directory -Force $artifactDir
-          $resultPath = Join-Path $artifactDir 'job-result.txt'
-          if (Test-Path -LiteralPath $resultPath) {
-              $line = Get-Content -LiteralPath $resultPath -TotalCount 1
-          } else {
-              $result = if ($env:PROBE_OUTCOME -eq 'success') { 'passed' } else { 'failed' }
-              $line = "cell=$env:PROBE_CELL fresh_vm=true result=$result gate_exit=not-completed failure_phase=not-completed failed_test=unknown previous_test=unknown failure_count=unknown git_bash_test_ordinal=unknown first_git_bash_test_on_vm=unknown module_exit=unknown extra_sample_failures=unknown dumps=unknown stackdumps=unknown launcher_debug=launcher-debug.log"
-              Set-Content -LiteralPath $resultPath -Value $line -Encoding utf8
-          }
-          Write-Host $line
-      - name: Upload the diagnostic summary, logs and dumps
+      - name: Upload samples, logs and raw crash dumps
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: mxc-git-bash-av-v2-${{ github.run_id }}-${{ github.run_attempt }}-cell-${{ matrix.cell }}
+          name: mxc-git-bash-av-v3-${{ github.run_id }}-${{ github.run_attempt }}-cell-${{ matrix.cell }}
           path: ${{ runner.temp }}/mxc-git-bash-av-probe
           if-no-files-found: warn
           # Full dumps contain process memory. Keep them only for this investigation.
           retention-days: 1
 
   summarize:
-    name: Eight-job summary
+    name: Four-VM comparison
     if: ${{ always() }}
     needs: probe
     runs-on: ubuntu-latest
@@ -70,21 +52,23 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          pattern: mxc-git-bash-av-v2-${{ github.run_id }}-${{ github.run_attempt }}-cell-*
+          pattern: mxc-git-bash-av-v3-${{ github.run_id }}-${{ github.run_attempt }}-cell-*
           path: probe-results
-      - name: Print one line per fresh-VM job
+      - name: Print counts and crash times per VM and arm
         shell: bash
         env:
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
-          for cell in 1 2 3 4 5 6 7 8; do
-            result="probe-results/mxc-git-bash-av-v2-${RUN_ID}-${RUN_ATTEMPT}-cell-${cell}/job-result.txt"
-            if [[ -f "$result" ]]; then
-              IFS= read -r line < "$result"
-            else
-              line="cell=${cell} fresh_vm=true result=unknown gate_exit=unknown failure_phase=unknown failed_test=unknown previous_test=unknown failure_count=unknown git_bash_test_ordinal=unknown first_git_bash_test_on_vm=unknown module_exit=unknown extra_sample_failures=unknown dumps=unknown stackdumps=unknown launcher_debug=artifact-missing"
-            fi
-            printf '%s\n' "$line"
-            printf '%s\n' "$line" >> "$GITHUB_STEP_SUMMARY"
-          done
+          {
+            echo '```text'
+            for cell in 1 2 3 4; do
+              result="probe-results/mxc-git-bash-av-v3-${RUN_ID}-${RUN_ATTEMPT}-cell-${cell}/job-result.txt"
+              if [[ -f "$result" ]]; then
+                cat "$result"
+              else
+                printf 'cell=%s result=unknown (summary artifact missing)\n' "$cell"
+              fi
+            done
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
