@@ -2339,6 +2339,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_watch_uses_the_cargo_completion_preview() {
+        use crate::bash_background::persistence::{
+            read_task_at, resolve_task_layout, session_tasks_dir,
+        };
+
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = context(project.path(), storage.path());
+        persist_failed_task(&ctx);
+        let storage = crate::bash_background::task_storage_dir(&ctx);
+        let layout = resolve_task_layout(&session_tasks_dir(&storage, SESSION), TASK).unwrap();
+        let mut metadata = read_task_at(&layout).unwrap();
+        metadata.command = "cargo test".into();
+        metadata.compressed = false;
+        metadata.completion_has_env_secrets = Some(false);
+        metadata.completion_has_non_ticket_env_secrets = Some(false);
+        write_task_at(&layout, &metadata).unwrap();
+        let verdict =
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
+        let stdout = format!("running 1 test\ntest fixture ... FAILED\n\nfailures:\n\n---- fixture stdout ----\nthread 'fixture' panicked at src/lib.rs:1:1:\nassertion `left == right` failed\nleft: 1\nright: 2\n\nfailures:\n    fixture\n\n{verdict}\n");
+        let stderr = "   Compiling fixture-dependency v0.1.0\n".repeat(340)
+            + "    Finished `test` profile [unoptimized + debuginfo] target(s) in 4m 14s\nerror: test failed, to rerun pass `--lib`\n";
+        std::fs::write(&layout.paths.stdout, stdout).unwrap();
+        std::fs::write(&layout.paths.stderr, stderr).unwrap();
+        let response = watch_with_deadline(ctx, request(TASK, SESSION)).await;
+        assert_eq!(response.data["waited"]["reason"], "exited", "{response:?}");
+        let text = response.data["output"].as_str().unwrap();
+        assert!(text.matches("Compiling fixture-dependency").count() < 60);
+        assert!(text.contains("assertion `left == right` failed"), "{text}");
+        assert_eq!(response.data["output_truncated"], true);
+        assert!(text.contains(response.data["output_path"].as_str().unwrap()));
+        assert!(text.contains(response.data["stderr_path"].as_str().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_watch_fences_completion_until_reply_finalization() {
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = context(project.path(), storage.path());
+        let spawn: RawRequest = serde_json::from_value(json!({
+            "id":"start-watch", "command":"bash", "session_id":SESSION,
+            "worker_session":true,
+            "params":{"command":"sleep 30", "background":true, "timeout":30_000},
+        }))
+        .unwrap();
+        let launched = crate::commands::bash::handle(&spawn, &ctx);
+        assert!(launched.success, "{launched:?}");
+        let task = launched.data["task_id"].as_str().unwrap();
+        let registry = ctx.bash_background();
+        let signal = Arc::new(YieldSignal::default());
+        let req = request(task, SESSION);
+        let budget = ReplyBudget::from_envelope(Instant::now(), &req.params);
+        let wake = crate::response_finalize::DeferredResponseWake::default();
+        let DispatchOutcome::Deferred(mut pending) = ({
+            let _wake = wake.install();
+            handle_deferred_yieldable(&req, ctx.clone(), budget, false, Some(signal.clone()), None)
+        }) else {
+            panic!("expected a deferred watch")
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !restart::reserve_watch_hold(&signal) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        restart::clear_watch_hold(&signal);
+        assert!(registry.kill(task, SESSION).is_ok());
+        tokio::time::timeout(Duration::from_secs(5), wake.notified())
+            .await
+            .unwrap();
+        let mut response = (pending.poll)(&ctx).unwrap();
+        assert_eq!(response.data["status"], "killed", "{response:?}");
+        assert!(
+            !registry.has_completions_for_session(Some(SESSION)),
+            "completion was published before the watch reply"
+        );
+        let mut text = response.data["output"].as_str().unwrap().to_owned();
+        crate::response_finalize::finalize_tool_response(
+            &mut response,
+            &mut text,
+            &ctx,
+            SESSION,
+            "bash_watch",
+            true,
+        );
+        assert!(response.data.get("bg_completions").is_none());
+    }
+
+    #[tokio::test]
     async fn worker_watch_recovery_does_not_adopt_another_session() {
         let project = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
