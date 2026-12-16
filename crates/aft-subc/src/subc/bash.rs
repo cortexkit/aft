@@ -3492,8 +3492,8 @@ fn submit_admitted_bash(
                             // fleet-reader mutexes, so omit it from the deadline reply.
                             // Recording repeated calls only updates in-memory state.
                             let mut result = bash_result_from_response(response, &deadline_target.format_context);
-                             if let Some(repeat) = repeat_for_deadline {
-                                 repeat.observe(&spawn_ctx, &mut result.response, &mut result.text);
+                            if let Some(repeat) = repeat_for_deadline {
+                                repeat.observe(&spawn_ctx, &mut result.response, &mut result.text);
                             }
                             let result = finalize_timed_promotion_reply(result, &deadline_target.registry, awaited_promotion.as_ref(), None, reply_budget).await;
                             #[cfg(test)]
