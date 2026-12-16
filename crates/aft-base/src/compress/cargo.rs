@@ -768,6 +768,39 @@ fn insert_cargo_test_total(output: &str, total: &str) -> String {
     lines.join("\n")
 }
 
+enum LibtestEvent {
+    Start(usize),
+    Result([Option<usize>; 4]),
+}
+
+impl LibtestEvent {
+    fn parse(line: &str) -> Option<Self> {
+        let line = line.trim_start();
+        if line.starts_with("test result:") {
+            let counts = ["passed", "failed", "ignored", "measured"].map(|label| {
+                line.split(';').find_map(|field| {
+                    let mut words = field.split_whitespace().rev();
+                    (words.next()? == label).then(|| words.next()?.parse::<usize>().ok())?
+                })
+            });
+            return Some(Self::Result(counts));
+        }
+        // Cargo's capitalized `Running ...` line is on stderr. It can arrive
+        // after the matching libtest verdict, so it cannot delimit a run.
+        let mut words = line.strip_prefix("running ")?.split_whitespace();
+        let count = words.next()?.parse().ok()?;
+        matches!(words.next(), Some("test" | "tests")).then_some(Self::Start(count))
+    }
+}
+
+fn libtest_result_count(counts: &[Option<usize>; 4]) -> Option<usize> {
+    let &[passed, failed, ignored, measured] = counts;
+    passed?
+        .checked_add(failed?)?
+        .checked_add(ignored?)?
+        .checked_add(measured.unwrap_or(0))
+}
+
 fn cargo_test_total_line(lines: &[&str]) -> Option<String> {
     let mut passed = 0usize;
     let mut failed = 0usize;
@@ -775,19 +808,39 @@ fn cargo_test_total_line(lines: &[&str]) -> Option<String> {
     let mut binaries = 0usize;
     let mut unparsed_binaries = 0usize;
 
-    for line in lines {
-        if !line.trim_start().starts_with("test result:") {
-            continue;
+    let mut starts = Vec::new();
+    let mut events = lines
+        .iter()
+        .filter_map(|line| LibtestEvent::parse(line))
+        .peekable();
+    while let Some(event) = events.next() {
+        let counts = match event {
+            LibtestEvent::Start(count) => {
+                starts.push(count);
+                continue;
+            }
+            LibtestEvent::Result(counts) => counts,
+        };
+        if let (Some(&outer), Some(reported)) = (starts.first(), libtest_result_count(&counts)) {
+            if let Some(inner) = starts
+                .iter()
+                .rposition(|&count| count == reported)
+                .filter(|&index| index > 0)
+            {
+                // A child can exit without a verdict. Prefer the outer run
+                // when both counts fit unless another outer verdict follows.
+                if reported != outer
+                    || matches!(events.peek(), Some(LibtestEvent::Result(next)) if libtest_result_count(next) == Some(outer))
+                {
+                    starts.truncate(inner);
+                    continue;
+                }
+            }
         }
+        starts.clear();
         binaries += 1;
-        let counts = ["passed", "failed", "ignored"].map(|label| {
-            line.split(';').find_map(|field| {
-                let mut words = field.split_whitespace().rev();
-                (words.next()? == label).then(|| words.next()?.parse::<usize>().ok())?
-            })
-        });
         match counts {
-            [Some(binary_passed), Some(binary_failed), Some(binary_ignored)] => {
+            [Some(binary_passed), Some(binary_failed), Some(binary_ignored), _] => {
                 passed = passed.saturating_add(binary_passed);
                 failed = failed.saturating_add(binary_failed);
                 ignored = ignored.saturating_add(binary_ignored);
@@ -810,26 +863,8 @@ fn cargo_test_total_line(lines: &[&str]) -> Option<String> {
     {
         incomplete.push("one or more test binaries failed to compile".to_string());
     }
-    let started_binaries = lines
-        .iter()
-        .filter(|line| {
-            let Some(rest) = line.trim_start().strip_prefix("running ") else {
-                return false;
-            };
-            let mut words = rest.split_whitespace();
-            words
-                .next()
-                .is_some_and(|count| count.parse::<usize>().is_ok())
-                && matches!(words.next(), Some("test" | "tests"))
-        })
-        .count();
-    let cut_off_binaries = started_binaries.saturating_sub(binaries);
-    if cut_off_binaries == 1 {
+    if !starts.is_empty() {
         incomplete.push("1 test binary was cut off before reporting a result".to_string());
-    } else if cut_off_binaries > 1 {
-        incomplete.push(format!(
-            "{cut_off_binaries} test binaries were cut off before reporting a result"
-        ));
     }
     if unparsed_binaries == 1 {
         incomplete.push("1 test result could not be parsed".to_string());
@@ -1263,6 +1298,38 @@ error: could not compile `demo` (lib test) due to 1 previous error
             "{}",
             result.text
         );
+    }
+
+    #[test]
+    fn cargo_test_total_uses_outer_result_when_child_runs_the_same_number_of_tests() {
+        let output = concat!(
+            "running 1 test\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+            "running 1 test\n",
+            "running 1 test\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+            "test result: ok. 0 passed; 0 failed; 1 ignored\n",
+        );
+
+        assert!(compress_test(output, Some(0)).text.lines().any(
+            |line| line == "cargo test total: 1 passed, 0 failed, 1 ignored across 2 binaries"
+        ));
+    }
+
+    #[test]
+    fn cargo_test_total_marks_outer_run_without_its_own_result_as_cut_off() {
+        let output = concat!(
+            "running 1 test\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+            "running 2 tests\n",
+            "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+            "running 20 tests\n",
+            "running 1 test\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+        );
+
+        assert!(compress_test(output, Some(101)).text.lines().any(|line| line
+            == "cargo test total: 3 passed, 0 failed, 0 ignored across 2 binaries (incomplete: 1 test binary was cut off before reporting a result)"));
     }
 
     #[test]

@@ -8,6 +8,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 const PREVIEW_BYTES: usize = RUNNING_OUTPUT_PREVIEW_BYTES;
+// Reserve the same delivery space as list bodies for page headers, task
+// status and reminders. Both streams share this budget in a single reply.
+const STATUS_PAGE_TEXT_BYTES: usize = crate::tool_output::LIST_BODY_BYTES;
 
 /// Guidance for the `bash` call paths (foreground wait, promotion) whose own
 /// task disappeared. Tools that take a task id from the agent use the shorter
@@ -285,6 +288,14 @@ pub fn handle_with_observation_only(
                 )
             } else {
                 let mode = snapshot.info.mode.clone();
+                let page_text_budget = if mode == BgMode::Pipes
+                    && output_offset.is_some()
+                    && stderr_offset.is_some()
+                {
+                    STATUS_PAGE_TEXT_BYTES / 2
+                } else {
+                    STATUS_PAGE_TEXT_BYTES
+                };
                 let mut data = json!(snapshot);
                 if let Some(warning) = snapshot.timeout_cleanup_warning() {
                     data["timeout_cleanup_warning"] = json!(warning);
@@ -317,15 +328,10 @@ pub fn handle_with_observation_only(
                         task_session,
                         artifact,
                         offset,
+                        page_text_budget,
                     ) {
-                        Ok(page) => {
-                            data["output_page_text"] =
-                                json!(ctx.bash_background().masked_status_page(
-                                    &task_id,
-                                    artifact,
-                                    offset.min(page.next_offset),
-                                    &page.bytes
-                                ));
+                        Ok((page, text)) => {
+                            data["output_page_text"] = json!(text);
                             if mode == BgMode::Pty
                                 && matches!(output_mode.as_deref(), Some("raw" | "both"))
                             {
@@ -354,15 +360,10 @@ pub fn handle_with_observation_only(
                             task_session,
                             crate::bash_background::persistence::TaskArtifact::Stderr,
                             offset,
+                            page_text_budget,
                         ) {
-                            Ok(page) => {
-                                data["stderr_page_text"] =
-                                    json!(ctx.bash_background().masked_status_page(
-                                        &task_id,
-                                        crate::bash_background::persistence::TaskArtifact::Stderr,
-                                        offset.min(page.next_offset),
-                                        &page.bytes
-                                    ));
+                            Ok((page, text)) => {
+                                data["stderr_page_text"] = json!(text);
                                 data["stderr_chunk_base64"] =
                                     json!(base64::engine::general_purpose::STANDARD
                                         .encode(page.bytes));
@@ -521,14 +522,48 @@ fn read_status_artifact_page(
     session: &str,
     artifact: crate::bash_background::persistence::TaskArtifact,
     offset: u64,
-) -> Result<crate::bash_background::registry::ArtifactPage, String> {
-    let Some(paths) = disk_paths else {
-        return ctx
-            .bash_background()
-            .read_artifact_page(task_id, session, artifact, offset);
+    text_budget: usize,
+) -> Result<(crate::bash_background::registry::ArtifactPage, String), String> {
+    let registry = ctx.bash_background();
+    let mut page = if let Some(paths) = disk_paths {
+        crate::bash_background::capture_cut::read_page_with(paths, artifact, offset, || {})
+            .map_err(|error| format!("artifact_refused: {error}"))?
+    } else {
+        registry.read_artifact_page(task_id, session, artifact, offset)?
     };
-    crate::bash_background::capture_cut::read_page_with(paths, artifact, offset, || {})
-        .map_err(|error| format!("artifact_refused: {error}"))
+    let start = page.next_offset - page.bytes.len() as u64;
+    let mut end = status_page_endpoint(&page.bytes, text_budget);
+    let text = loop {
+        let text = registry.masked_status_page(task_id, artifact, start, &page.bytes[..end]);
+        if text.len() <= text_budget {
+            break text;
+        }
+        // Lossy UTF-8 conversion and masking can expand the preview. Retry
+        // with fewer source bytes rather than cutting text past its cursor.
+        end = status_page_endpoint(&page.bytes, end / 2);
+    };
+    page.has_more |= end < page.bytes.len();
+    page.next_offset = start + end as u64;
+    page.bytes.truncate(end);
+    Ok((page, text))
+}
+
+fn status_page_endpoint(bytes: &[u8], limit: usize) -> usize {
+    let end = limit.min(bytes.len());
+    // The mask renderer widens ranges to a whole character. Leave that
+    // character for the next page rather than showing it on both pages.
+    for start in (end.saturating_sub(3)..end).rev() {
+        let width = bytes[start].leading_ones() as usize;
+        if (2..=4).contains(&width)
+            && end < start + width
+            && bytes
+                .get(start..start + width)
+                .is_some_and(|part| std::str::from_utf8(part).is_ok())
+        {
+            return start;
+        }
+    }
+    end
 }
 
 #[cfg(test)]
