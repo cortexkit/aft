@@ -768,6 +768,40 @@ class FleetMergeTests(PRFixture):
         self.assertIn("cannot prove 'review-findings' run 88 belongs to PR #7", result.stderr)
         self.assertEqual(self.merges(), [])
 
+    def test_findings_review_event_same_repo_merges(self):
+        head = self.git("rev-parse", "HEAD")
+        self.set_findings(findings_check_runs=[
+            {"id": 11, "suite": 74, "conclusion": "failure"},
+            {"id": 12, "suite": 75, "conclusion": "success"}],
+            findings_run_88_fields={
+                "event": "pull_request_review",
+                "pull_requests": [{"number": 7, "head": {"sha": head}}],
+                "head_sha": head,
+                "head_repository": {"full_name": "example/repo"},
+                "head_branch": self.state["branch"]})
+        result = self.merge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.merges()), 1)
+        self.assertFalse(any("/rerun" in " ".join(call["args"]) for call in self.calls()))
+
+    def test_findings_review_event_fork_provable_merges(self):
+        self.set_fork_findings("success", event="pull_request_review")
+        result = self.merge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.merges()), 1)
+        self.assertFalse(any("/rerun" in " ".join(call["args"]) for call in self.calls()))
+
+    def test_findings_review_event_fork_unproven_refuses_with_rerun_hint(self):
+        self.set_fork_findings("failure", event="pull_request_review",
+                               head_repository={"full_name": "other/repo"})
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pull_request_review run (id 88)", result.stderr)
+        self.assertIn("PR #7", result.stderr)
+        self.assertIn("pull_request_target run (id 87)", result.stderr)
+        self.assertEqual(self.merges(), [])
+        self.assertFalse(any("/rerun" in " ".join(call["args"]) for call in self.calls()))
+
     def test_duplicate_findings_checks_other_pr_newer_red_ignored(self):
         self.set_findings(findings_check_runs=[
             {"id": 11, "suite": 74, "conclusion": "success"},
