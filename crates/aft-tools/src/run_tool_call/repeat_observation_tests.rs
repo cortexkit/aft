@@ -62,8 +62,16 @@ fn assert_status_repeats(run_ids: [Option<&str>; 3], status_reply: Response, war
 
 const DISTINCT_RUNS: [Option<&str>; 3] = [Some("run-1"), Some("run-2"), Some("run-3")];
 
+fn completed_status() -> Response {
+    Response::success(
+        "status",
+        json!({"status": BgTaskStatus::Completed, "exit_code": 0}),
+    )
+}
+
 #[test]
 fn terminal_status_repeats_do_not_accumulate_across_codemode_runs() {
+    assert_status_repeats(DISTINCT_RUNS, completed_status(), false);
     assert_status_repeats(
         DISTINCT_RUNS,
         Response::success(
@@ -76,14 +84,7 @@ fn terminal_status_repeats_do_not_accumulate_across_codemode_runs() {
 
 #[test]
 fn terminal_status_repeats_still_warn_within_one_codemode_run() {
-    assert_status_repeats(
-        [Some("run-1"); 3],
-        Response::success(
-            "status",
-            json!({"status": BgTaskStatus::Completed, "exit_code": 0}),
-        ),
-        true,
-    );
+    assert_status_repeats([Some("run-1"); 3], completed_status(), true);
 }
 
 #[test]
@@ -100,14 +101,7 @@ fn in_flight_status_repeats_still_warn_across_codemode_runs() {
 
 #[test]
 fn terminal_status_repeats_still_warn_outside_codemode() {
-    assert_status_repeats(
-        [None; 3],
-        Response::success(
-            "status",
-            json!({"status": BgTaskStatus::Completed, "exit_code": 0}),
-        ),
-        true,
-    );
+    assert_status_repeats([None; 3], completed_status(), true);
 }
 
 #[test]
