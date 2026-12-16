@@ -37,7 +37,7 @@ fn cached_markdown(cache: &Path) -> (String, PathBuf) {
 fn arguments(tool: &str, url: &str) -> Value {
     match tool {
         "outline" => json!({"target": url}),
-        "zoom" => json!({"url": url, "symbol": "Cache deadline"}),
+        "zoom" => json!({"url": url, "symbols": "Cache deadline"}),
         _ => unreachable!(),
     }
 }
@@ -121,7 +121,10 @@ fn daemon_tool_call_hides_url_cache_paths_on_request_deadline() {
             let root = ProjectRootId::from_path(&session.root1).unwrap();
             let ctx = session.executor.actor_context(&root).expect("bound actor");
             ctx.update_config(|config| config.url_fetch_allow_private = true);
-            let (url, meta) = cached_markdown(&ctx.cache_dir());
+            let cache = ctx.cache_dir();
+            let (url, meta) = tokio::task::spawn_blocking(move || cached_markdown(&cache))
+                .await
+                .expect("cache setup finished");
 
             for (corr, tool) in [(91_417, "outline"), (91_418, "zoom")] {
                 let gate = stall_running_helper(&meta);
