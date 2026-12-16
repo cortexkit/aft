@@ -1,0 +1,163 @@
+use super::*;
+use crate::exec_remote::wire_fixture::daemon_with_capabilities;
+
+#[tokio::test]
+async fn runon_queued_draining_refusal_uses_fresh_admission() {
+    for keyed in [false, true] {
+        let caps = if keyed {
+            &["exec-remote/v1", "exec-remote-submission-key/v1"][..]
+        } else {
+            &["exec-remote/v1"][..]
+        };
+        let daemon = daemon_with_capabilities(
+            Script::QueuedThenDraining {
+                unkeyed_retry: false,
+            },
+            caps,
+            1,
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut clock = PausedDrainingClock::new(dir.path());
+        let registry = registry();
+        let task = start_runon_retry(&registry, dir.path(), daemon.connection.clone());
+        let first = clock.now();
+        clock.expect_sleep(first, first + 1000).await;
+        assert_eq!(exec_runs(&daemon).len(), 1);
+
+        clock.advance(5000);
+        let done = terminal(&registry, &task).await;
+        assert_eq!(done.exit_code, Some(0), "keyed={keyed}: {done:?}");
+        assert_no_retry_sleep(&mut clock);
+        let mut runs = exec_runs(&daemon);
+        assert_eq!(runs.len(), 2);
+        assert!(!daemon
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, body)| body["method"] == "exec.attach"));
+        let keys: Vec<_> = runs
+            .iter_mut()
+            .map(|run| run.as_object_mut().unwrap().remove("submission_key"))
+            .collect();
+        if keyed {
+            assert!(keys
+                .iter()
+                .all(|key| key.as_ref().is_some_and(|k| k.is_string())));
+            assert_ne!(keys[0], keys[1]);
+        } else {
+            assert_eq!(keys, [None, None]);
+        }
+        assert_eq!(runs[0], runs[1], "only the submission key may change");
+        let saved = read_task(&registry.task(&task).unwrap().paths.json).unwrap();
+        assert_eq!(
+            saved.remote.unwrap().job_id,
+            Some(Uuid::from_bytes([0x88; 16]))
+        );
+    }
+}
+
+#[tokio::test]
+async fn runon_draining_retry_does_not_reuse_its_original_key_when_capability_returns() {
+    let daemon = daemon_with_capabilities(
+        Script::QueuedThenDraining {
+            unkeyed_retry: true,
+        },
+        &["exec-remote/v1", "exec-remote-submission-key/v1"],
+        3,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut clock = PausedDrainingClock::new(root);
+    let first = clock.now();
+
+    // Stop each worker after its refusal is saved so the next executor route
+    // discovers capabilities again before sending its retry.
+    stopped_draining_roots().lock().unwrap().insert(root.into());
+    let original = registry();
+    let task = start_runon_retry(&original, root, daemon.connection.clone());
+    clock.expect_event(DrainingClockEvent::Stopped).await;
+    remote_worker_exited(&task).await;
+    drop(original);
+
+    let mut gate = HeldDrainingGate::arm(root, DrainingGate::BeforeResubmit);
+    let second = registry();
+    second.replay_session(root, "session").unwrap();
+    clock.expect_sleep(first, first + 1000).await;
+    clock.advance(5000);
+    gate.reached().await;
+    stopped_draining_roots().lock().unwrap().insert(root.into());
+    drop(gate);
+    clock.expect_event(DrainingClockEvent::Stopped).await;
+    remote_worker_exited(&task).await;
+    drop(second);
+
+    let third = registry();
+    third.replay_session(root, "session").unwrap();
+    clock.expect_sleep(first + 5000, first + 6000).await;
+    clock.advance(10_000);
+    daemon.wait_for_requests("exec.run", 3).await;
+    let runs = exec_runs(&daemon);
+    assert_eq!(runs[0]["submission_key"], format!("aft:{task}"));
+    assert!(runs[1].get("submission_key").is_none());
+    assert!(runs[2]["submission_key"].is_string());
+    assert_ne!(runs[0]["submission_key"], runs[2]["submission_key"]);
+    assert_eq!(terminal(&third, &task).await.exit_code, Some(0));
+    assert_no_retry_sleep(&mut clock);
+}
+
+#[tokio::test]
+async fn runon_queue_wait_has_a_floor_and_a_cap_independent_of_runtime() {
+    for (timeout_ms, runtime_s, queue_wait_s) in [
+        (None, 1800, None),
+        (Some(30_001), 31, Some(300)),
+        (Some(300_001), 301, Some(301)),
+        (Some(4_000_001), 4001, Some(3600)),
+    ] {
+        let daemon = daemon(Script::Plain, "exec-remote/v1").await;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = registry();
+        let mut launch = launch(daemon.connection.clone());
+        launch.explicit_runon = true;
+        let task = start_with_launch(
+            &registry,
+            dir.path(),
+            launch,
+            crate::bash_background::HardKill::from_timeout_ms(timeout_ms),
+        );
+        let done = terminal(&registry, &task).await;
+        assert_eq!(done.exit_code, Some(0), "{done:?}");
+        let runs = exec_runs(&daemon);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["timeout"], runtime_s);
+        assert_eq!(
+            runs[0].get("queue_wait_limit_s"),
+            queue_wait_s.map(serde_json::Value::from).as_ref(),
+            "timeout_ms={timeout_ms:?}"
+        );
+    }
+}
+
+#[test]
+fn draining_default_backoff_is_bounded() {
+    for (attempt, expected) in [
+        (1, 5000),
+        (2, 10000),
+        (3, 20000),
+        (4, 40000),
+        (5, 60000),
+        (100, 60000),
+    ] {
+        assert_eq!(draining_delay_ms(attempt, None, |_| 0), expected);
+        assert_eq!(
+            draining_delay_ms(attempt, None, |max| max),
+            expected + expected / 5
+        );
+    }
+    assert_eq!(draining_delay_ms(100, Some(17), |_| 0), 5000);
+    assert_eq!(draining_delay_ms(1, Some(0), |max| max), 6000);
+    assert_eq!(draining_delay_ms(1, Some(30_000), |max| max), 36_000);
+    assert_eq!(draining_delay_ms(1, Some(u64::MAX), |max| max), u64::MAX);
+}

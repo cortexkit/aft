@@ -137,19 +137,19 @@ async fn runon_capture_recovered_terminal_status_omits_in_flight_warning() {
 
 #[tokio::test]
 async fn runon_explicit_timeout_prevents_a_hinted_retry_at_the_queue_deadline() {
-    let daemon = daemon(retry_backoff_script(true, 30_000), "exec-remote/v1").await;
+    let daemon = daemon(retry_backoff_script(true, 300_000), "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let mut clock = PausedDrainingClock::new(dir.path());
     let registry = registry();
     let task = start_runon_retry(&registry, dir.path(), daemon.connection().clone());
     let first = clock.now();
-    clock.expect_sleep(first, first + 30_000).await;
+    clock.expect_sleep(first, first + 300_000).await;
     let runs = exec_runs(&daemon);
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0]["timeout"], 30);
-    assert_eq!(runs[0]["queue_wait_limit_s"], 30);
+    assert_eq!(runs[0]["queue_wait_limit_s"], 300);
 
-    clock.advance(29_999);
+    clock.advance(299_999);
     assert_eq!(exec_runs(&daemon).len(), 1, "must honour the runner's hint");
     clock.advance(1);
     let done = terminal(&registry, &task).await;
