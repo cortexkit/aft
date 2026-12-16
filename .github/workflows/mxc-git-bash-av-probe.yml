@@ -1,0 +1,32 @@
+name: MXC Git Bash access violation probe
+
+on:
+  push:
+    branches: [probe/mxc-git-bash-av]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-11-arm
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Sample the native MXC Git Bash fixture with WER full dumps
+        shell: pwsh
+        env:
+          RUSTFLAGS: '-A deprecated'
+          MXC_TELEMETRY_COMPONENT_PATH: ''
+        run: ./scripts/mxc-git-bash-av-probe.ps1
+      - name: Upload the diagnostic summary and dumps
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: mxc-git-bash-av-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mxc-git-bash-av-probe
+          if-no-files-found: warn
+          # Full dumps contain process memory. Keep them only for this investigation.
+          retention-days: 1
