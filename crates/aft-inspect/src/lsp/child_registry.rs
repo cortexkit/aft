@@ -186,8 +186,15 @@ impl LspChildRegistry {
         command: &mut Command,
         root: Option<&Path>,
     ) -> io::Result<Child> {
-        self.spawn_tracked_child(command, root, None, None)
-            .map(|(child, _)| child)
+        self.spawn_tracked_child(
+            command,
+            root,
+            None,
+            None,
+            #[cfg(windows)]
+            false,
+        )
+        .map(|(child, _)| child)
     }
 
     /// Spawn and register a child with reclaim-marker root plus server identity.
@@ -197,13 +204,19 @@ impl LspChildRegistry {
         root: Option<&Path>,
         server_root: Option<&Path>,
         kind: Option<&ServerKind>,
+        #[cfg(windows)] biome_launcher: bool,
     ) -> io::Result<(Child, TrackedProcess)> {
         let mut children = self
             .inner
             .lock()
             .map_err(|_| io::Error::other("LSP child registry mutex poisoned"))?;
         let child = command.spawn()?;
-        let process = TrackedProcess::from_spawned(&child, kind);
+        let process = TrackedProcess::from_spawned(
+            &child,
+            kind,
+            #[cfg(windows)]
+            biome_launcher,
+        );
         // The caller is about to wrap this child in an `LspClient`. Until it
         // calls `mark_client_live`, the child must not look like an orphan:
         // a maintenance sweep blocked on this lock during the fork would
@@ -611,18 +624,21 @@ impl LspChildRegistry {
             .count()
     }
 
-    /// Windows fallback: kill only Biome's proxy handle; for other servers,
-    /// use `taskkill /F /T` to kill the process tree.
+    /// On Windows, signal only Biome's owned child and don't count a launcher
+    /// as the proxy. Use `taskkill /F /T` only for other servers.
     #[cfg(not(unix))]
     pub fn kill_all(&self) -> usize {
         let mut killed = 0;
         for process in self.tracked_processes() {
             #[cfg(windows)]
-            if process.is_windows_proxy() {
+            if process.is_windows_biome() {
                 if self.update_process(&process, GroupSignal::Kill, |_| true)
                     == GroupOutcome::Signalled
                 {
                     killed += 1;
+                }
+                if let Some(error) = process.proxy_launcher_reap_error() {
+                    crate::slog_warn!("{error}");
                 }
                 continue;
             }

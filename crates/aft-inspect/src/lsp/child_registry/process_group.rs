@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use crate::lsp::registry::ServerKind;
+use crate::lsp::{registry::ServerKind, LspError};
 
 #[cfg(unix)]
 use aft_base::process::{is_running_in_group, ProcessIdentity, TERMINATE_GRACE};
@@ -32,7 +32,10 @@ enum WindowsTarget {
     #[default]
     Tree,
     // A missing handle must not let registry cleanup fall back to taskkill /T.
-    Proxy(Option<OwnedHandle>),
+    Biome {
+        handle: Option<OwnedHandle>,
+        launcher: bool,
+    },
 }
 
 #[cfg(unix)]
@@ -60,12 +63,19 @@ pub(in crate::lsp) enum GroupOutcome {
 }
 
 impl TrackedProcess {
-    pub(super) fn from_spawned(child: &Child, kind: Option<&ServerKind>) -> Self {
+    pub(super) fn from_spawned(
+        child: &Child,
+        kind: Option<&ServerKind>,
+        #[cfg(windows)] biome_launcher: bool,
+    ) -> Self {
         #[cfg(windows)]
         if kind == Some(&ServerKind::Biome) {
             return Self(Arc::new(Leader {
                 pid: child.id(),
-                windows_target: WindowsTarget::Proxy(child.as_handle().try_clone_to_owned().ok()),
+                windows_target: WindowsTarget::Biome {
+                    handle: child.as_handle().try_clone_to_owned().ok(),
+                    launcher: biome_launcher,
+                },
             }));
         }
         Self::new(child.id(), kind)
@@ -86,7 +96,10 @@ impl TrackedProcess {
             }),
             #[cfg(windows)]
             windows_target: if kind == Some(&ServerKind::Biome) {
-                WindowsTarget::Proxy(None)
+                WindowsTarget::Biome {
+                    handle: None,
+                    launcher: false,
+                }
             } else {
                 WindowsTarget::Tree
             },
@@ -102,8 +115,22 @@ impl TrackedProcess {
     }
 
     #[cfg(windows)]
-    pub(in crate::lsp) fn is_windows_proxy(&self) -> bool {
-        matches!(self.0.windows_target, WindowsTarget::Proxy(_))
+    pub(in crate::lsp) fn is_windows_biome(&self) -> bool {
+        matches!(self.0.windows_target, WindowsTarget::Biome { .. })
+    }
+
+    pub(in crate::lsp) fn proxy_launcher_reap_error(&self) -> Option<LspError> {
+        #[cfg(windows)]
+        if matches!(
+            self.0.windows_target,
+            WindowsTarget::Biome { launcher: true, .. }
+        ) {
+            return Some(LspError::ProxyNotReaped(format!(
+                "Biome proxy was not reaped: only the launcher pid={} could be tracked",
+                self.pid()
+            )));
+        }
+        None
     }
 
     pub(super) fn reap(&self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
@@ -197,9 +224,16 @@ impl TrackedProcess {
     #[cfg(not(unix))]
     pub(in crate::lsp) fn signal(&self, signal: GroupSignal) -> GroupOutcome {
         #[cfg(windows)]
-        if let WindowsTarget::Proxy(handle) = &self.0.windows_target {
+        if let WindowsTarget::Biome { handle, launcher } = &self.0.windows_target {
             return handle.as_ref().map_or(GroupOutcome::Unproven, |handle| {
-                signal_windows_proxy(handle, signal)
+                let result = signal_windows_proxy(handle, signal);
+                // The handle can stop a fallback launcher, but cannot prove
+                // that the native proxy stopped with it.
+                match (*launcher, result) {
+                    (true, GroupOutcome::Gone) => GroupOutcome::Unproven,
+                    (true, GroupOutcome::Signalled) => GroupOutcome::Retain,
+                    _ => result,
+                }
             });
         }
         let pid = self.pid();
