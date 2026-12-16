@@ -4159,9 +4159,6 @@ impl LedgerEdge {
                 // Each body is parsed at most once, and only when needed.
                 let mut parsed = None;
                 let hold = held_mark(&outgoing, &mut parsed);
-                if terminal && hold.is_none() && !outgoing.held_reply {
-                    metrics.step_order.terminal_reply(route, corr);
-                }
                 let call = match &hold {
                     Some(hold) => {
                         outgoing.held_reply = true;
@@ -4182,9 +4179,22 @@ impl LedgerEdge {
                         }
                         None
                     }
-                    None if terminal => edge.calls.lock().unwrap().remove(&(route, corr)),
+                    None if terminal => {
+                        let mut calls = edge.calls.lock().unwrap();
+                        if outgoing.bash_drain_detach
+                            && calls.get(&(route, corr)).is_some_and(|call| call.detached)
+                        {
+                            // The held reply already ended the request. Leave the call
+                            // available for its real terminal result or held release.
+                            continue;
+                        }
+                        calls.remove(&(route, corr))
+                    }
                     None => None,
                 };
+                if terminal && hold.is_none() && !outgoing.held_reply {
+                    metrics.step_order.terminal_reply(route, corr);
+                }
                 let Some(mut call) = call else {
                     // A route's Goodbye, and frames after it, may wait behind
                     // the route's terminals that are still settling.
@@ -4196,11 +4206,9 @@ impl LedgerEdge {
                     }
                     continue;
                 };
-                if outgoing.header.ty == FrameType::Error
-                    && proxy_body(&mut parsed, &outgoing.body)["code"] == "detached"
-                {
-                    // ERROR detached ends the waiting request, not the running
-                    // command. A terminal task write will record its real result.
+                if outgoing.bash_drain_detach {
+                    // The handoff ends the waiting request, not the command.
+                    // A terminal task write will record its real result.
                     // The job is a writer, so it waits for the root's reads: it
                     // runs off this loop, and the frame follows once it is done.
                     let ticket = order.reserve(route);
