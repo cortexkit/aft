@@ -614,9 +614,15 @@ if phase_enabled lib-shard; then
         -E 'kind(bin)' \
         --partition "$AFT_NEXTEST_PARTITION"
   else
-    run_phase "cargo nextest run from unit archive inventory -E 'kind(lib) | kind(bin)' --partition $AFT_NEXTEST_PARTITION --profile gate" \
+    unit_filter='kind(lib) | kind(bin)'
+    if [[ "${AFT_NEXTEST_INCLUDE_SUBC_SPLIT_TARGETS:-}" == "1" ]]; then
+      # Windows has no general integration shard, so keep running the suites
+      # that used to be part of the aft-subc library harness here.
+      unit_filter+=' | (package(=aft-subc) & kind(test) & (binary(=consent) | binary(=health_status)))'
+    fi
+    run_phase "cargo nextest run from unit archive inventory -E '$unit_filter' --partition $AFT_NEXTEST_PARTITION --profile gate" \
       gate_cargo nextest run "${lib_archive_args[@]}" --profile gate \
-        -E 'kind(lib) | kind(bin)' \
+        -E "$unit_filter" \
         --partition "$AFT_NEXTEST_PARTITION" \
         -- \
           --skip platform_verifier_tls_client_subprocess \

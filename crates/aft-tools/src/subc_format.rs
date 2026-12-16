@@ -447,12 +447,19 @@ pub(crate) fn format_response_unbounded(
         "delete" => format_delete(data),
         "move" => format_move(data, ctx),
         "safety" => format_safety(data, ctx),
-        "bash_status" => format_bash_status(
-            data,
-            ctx.bash_output_mode.as_deref(),
-            ctx.worker_session,
-            ctx.bash_watch_available.unwrap_or(ctx.worker_session),
-        ),
+        "bash_status" => {
+            let mut text = format_bash_status(
+                data,
+                ctx.bash_output_mode.as_deref(),
+                ctx.worker_session,
+                ctx.bash_watch_available.unwrap_or(ctx.worker_session),
+            );
+            if let Some(warning) = data["timeout_cleanup_warning"].as_str() {
+                text.push('\n');
+                text.push_str(warning);
+            }
+            text
+        }
         "bash_kill" => format_bash_kill(data),
         "bash_write" => format_bash_write(data),
         _ => unreachable!("core agent tools are exhaustive"),

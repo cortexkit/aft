@@ -4,6 +4,8 @@
   "crates/aft-github/fixtures/gh_shim/initial-manifest-v1.json": "crates/aft/tests/fixtures/gh_shim/initial-manifest-v1.json",
   "crates/aft-github/fixtures/gh_shim/plexus-bindings-contract/PROVENANCE.md": "crates/aft/tests/fixtures/gh_shim/plexus-bindings-contract/PROVENANCE.md",
   "crates/aft-github/fixtures/gh_shim/plexus-contract/replies-contract/comment-edit-pre-read-unknown.json": "crates/aft/tests/fixtures/gh_shim/plexus-contract/replies-contract/comment-edit-pre-read-unknown.json",
+  "crates/aft-github/fixtures/gh_shim/plexus-contract/replies-contract/pr-create-vendor-500-outcome-unknown.json": "crates/aft/tests/fixtures/gh_shim/plexus-contract/replies-contract/pr-create-vendor-500-outcome-unknown.json",
+  "crates/aft-github/fixtures/gh_shim/plexus-contract/replies-contract/pr-create-vendor-500-same-nonce-retry.json": "crates/aft/tests/fixtures/gh_shim/plexus-contract/replies-contract/pr-create-vendor-500-same-nonce-retry.json",
   "crates/aft-github/fixtures/gh_shim/plexus-contract/replies-contract/pr-dequeue-closed.json": "crates/aft/tests/fixtures/gh_shim/plexus-contract/replies-contract/pr-dequeue-closed.json",
   "crates/aft-github/fixtures/gh_shim/plexus-contract/replies-contract/pr-dequeue-graphql-errors.json": "crates/aft/tests/fixtures/gh_shim/plexus-contract/replies-contract/pr-dequeue-graphql-errors.json",
   "crates/aft-github/fixtures/gh_shim/plexus-contract/replies-contract/pr-dequeue-not-own.json": "crates/aft/tests/fixtures/gh_shim/plexus-contract/replies-contract/pr-dequeue-not-own.json",

@@ -8,7 +8,7 @@ pub(super) struct ToolCallCompletion {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RouteDetachPolicy {
+pub enum RouteDetachPolicy {
     RetainForReplay,
     CancelOnDetach,
     ReplyCustody,
@@ -19,33 +19,33 @@ pub(super) enum RouteDetachPolicy {
 /// can still answer it when the request ends somewhere other than its own
 /// response path (a client Cancel, or reclaiming the request's project root).
 #[derive(Clone, Copy, Debug)]
-pub(super) struct RequestFrameMeta {
-    pub(super) ver: u8,
-    pub(super) flags: Flags,
-    pub(super) deadline: Option<queued_call::Deadline>,
+pub struct RequestFrameMeta {
+    pub ver: u8,
+    pub flags: Flags,
+    pub deadline: Option<queued_call::Deadline>,
 }
 
 #[derive(Clone)]
-pub(super) struct ActiveToolCall {
-    pub(super) root_id: ProjectRootId,
-    pub(super) stop_key: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
-    pub(super) cancellation: JobCancellation,
-    pub(super) detach_policy: RouteDetachPolicy,
+pub struct ActiveToolCall {
+    pub root_id: ProjectRootId,
+    pub stop_key: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
+    pub cancellation: JobCancellation,
+    pub detach_policy: RouteDetachPolicy,
     /// Tool name and submission time, reported by the drain census.
-    pub(super) tool: String,
-    pub(super) started_at: Instant,
-    pub(super) request: RequestFrameMeta,
+    pub tool: String,
+    pub started_at: Instant,
+    pub request: RequestFrameMeta,
     /// Set once the call's own response task has claimed the right to answer
     /// it. The entry stays in the map until that response has been handed to
     /// the writer, so the drain census keeps counting the call until then;
     /// a Cancel that arrives in between leaves the answer to that task.
-    pub(super) answering: bool,
+    pub answering: bool,
 }
 
-pub(super) type ActiveToolCalls = Arc<StdMutex<HashMap<(RouteChannel, u64), ActiveToolCall>>>;
+pub type ActiveToolCalls = Arc<StdMutex<HashMap<(RouteChannel, u64), ActiveToolCall>>>;
 
 #[derive(Clone)]
-pub(super) struct PersistentCancelSignal {
+pub struct PersistentCancelSignal {
     pub(super) inner: Arc<PersistentCancelInner>,
 }
 
@@ -55,7 +55,7 @@ pub(super) struct PersistentCancelInner {
 }
 
 impl PersistentCancelSignal {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             inner: Arc::new(PersistentCancelInner {
                 cancelled: AtomicBool::new(false),
@@ -64,7 +64,7 @@ impl PersistentCancelSignal {
         }
     }
 
-    pub(super) fn cancel(&self) {
+    pub fn cancel(&self) {
         self.cancel_once();
     }
 
@@ -205,7 +205,7 @@ pub(super) fn finish_active_tool_call(
         .is_some()
 }
 
-pub(super) fn active_tool_call_is_registered(
+pub fn active_tool_call_is_registered(
     active: &ActiveToolCalls,
     route: RouteChannel,
     corr: u64,
@@ -347,7 +347,7 @@ pub(super) fn apply_route_work_disposition(
     cancelled.len()
 }
 
-pub(super) fn cancel_all_active_tool_calls(
+pub fn cancel_all_active_tool_calls(
     active: &ActiveToolCalls,
     executor: &Executor,
     reason: &str,

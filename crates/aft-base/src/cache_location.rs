@@ -785,6 +785,61 @@ pub fn pin_cache_child_directory_for_verified_read(path: &Path) -> io::Result<Pi
     pin_cache_child_directory_impl(path, true)
 }
 
+/// Open the directory for publishing verified grammar artifacts, returning
+/// whether the final `grammars` entry was a link. Cleanup must not use this opener.
+pub fn pin_grammar_directory_for_publication(root: &Path) -> io::Result<(PinnedDir, bool)> {
+    let name = std::ffi::OsStr::new("grammars");
+    let access = pin_cache_path(root)?;
+    let parent = match &access {
+        Some(access) => access.directory(true)?,
+        None => pin_or_create_grammar_parent(root)?,
+    };
+    let opened = match parent.repair_child(name) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match parent.repair_create_dir(name) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    parent.repair_child(name)
+                }
+                result => result,
+            }
+        }
+        result => result,
+    };
+    match opened {
+        Ok(directory) => {
+            if let Some(access) = access {
+                directory.repair_check_boundary(&access.root, &[])?;
+            }
+            Ok((directory, false))
+        }
+        Err(error) => {
+            let directory = parent.follow_directory_link_for_publication(name, error)?;
+            refuse_durable_cache_write(directory.path())?;
+            // The checked link target may be on a different volume by design.
+            Ok((directory, true))
+        }
+    }
+}
+
+fn pin_or_create_grammar_parent(path: &Path) -> io::Result<PinnedDir> {
+    for ancestor in path.ancestors() {
+        match PinnedDir::repair_open_path(ancestor) {
+            Ok(directory) if ancestor == path => return Ok(directory),
+            Ok(directory) => {
+                return directory.repair_descendant(
+                    path.strip_prefix(ancestor).map_err(io::Error::other)?,
+                    true,
+                );
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other(
+        "no existing parent for the grammar directory",
+    ))
+}
+
 fn pin_cache_child_directory_impl(path: &Path, follow_leaf: bool) -> io::Result<PinnedDir> {
     let (Some(parent_path), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::other("cache directory requires a child name"));

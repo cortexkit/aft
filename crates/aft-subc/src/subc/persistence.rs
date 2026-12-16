@@ -64,7 +64,7 @@ fn carrier_precheck_failed(identity: &RouteIdentity, body: &Value) -> bool {
                 .is_err())
 }
 
-pub(super) struct DatabaseWaits {
+pub struct DatabaseWaits {
     tasks: tokio::task::JoinSet<DecodedFrame>,
     pending: HashMap<(RouteChannel, u64), (tokio::task::AbortHandle, AdmissionWait)>,
     confinement_reads: Arc<tokio::sync::Semaphore>,
@@ -284,7 +284,7 @@ impl DatabaseWaits {
 
     /// Restore a revived worker's launch authority before any tool preflight,
     /// without blocking the shared reader while saved paths are checked on disk.
-    pub(super) fn restore_launch(
+    pub fn restore_launch(
         &mut self,
         mut decoded: DecodedFrame,
         routes: &HashMap<RouteChannel, RouteIdentity>,
@@ -583,7 +583,7 @@ impl DatabaseWaits {
     /// Past the waiter limit the frame comes back unchanged, and
     /// admission refuses it for want of a policy (see
     /// `remote_policy::admit_confined_on_frame_loop`).
-    pub(super) fn read_confinement(
+    pub fn read_confinement(
         &mut self,
         mut decoded: DecodedFrame,
         routes: &HashMap<RouteChannel, RouteIdentity>,
@@ -787,7 +787,7 @@ impl DatabaseWaits {
         Ok(())
     }
 
-    pub(super) async fn next(&mut self) -> DecodedFrame {
+    pub async fn next(&mut self) -> DecodedFrame {
         loop {
             match self.tasks.join_next_with_id().await {
                 Some(Ok((id, decoded))) => {

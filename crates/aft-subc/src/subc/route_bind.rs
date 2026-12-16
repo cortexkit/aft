@@ -23,7 +23,7 @@ const _: () = assert!(
 );
 
 #[derive(Debug)]
-pub(super) struct PendingBind {
+pub struct PendingBind {
     pub(super) ack_publication: Option<a0_egress::AckPublication>,
     pub(super) bind_root_id: ProjectRootId,
     pub(super) inserted_new_actor: bool,

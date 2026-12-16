@@ -4,15 +4,15 @@ use super::*;
 
 /// Host elicitation asks fail closed if the MCP facade does not answer promptly.
 const BASH_ELICITATION_TIMEOUT: Duration = Duration::from_secs(60);
-pub(super) const BASH_ELICITATION_CREATE_METHOD: &str = "elicitation/create";
+pub const BASH_ELICITATION_CREATE_METHOD: &str = "elicitation/create";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct ReverseCorrKey {
+pub struct ReverseCorrKey {
     pub(super) route: RouteChannel,
     pub(super) corr: u64,
 }
 
-pub(super) struct PendingBashAsk {
+pub struct PendingBashAsk {
     pub(super) custody_identity: Option<RouteIdentity>,
     pub(super) handles_progress: bool,
     pub(super) route: RouteChannel,

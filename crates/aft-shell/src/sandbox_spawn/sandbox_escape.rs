@@ -27,14 +27,14 @@ pub const APPROVAL_REQUIRED: &str = "Sandbox escape needs approval on an approvi
 
 pub const EXPIRES_IN_MS: u64 = 600_000;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Clone, Debug)]
 pub(super) struct EscapeCardApproval {
     worker_minted: bool,
     approved_escape_card: bool,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl EscapeCardApproval {
     pub(super) fn at_mint() -> Self {
         Self {
@@ -50,7 +50,6 @@ impl EscapeCardApproval {
     }
 }
 
-#[cfg(unix)]
 pub fn retain_host_escalation_for_escape(
     ctx: &dyn super::SandboxHost,
     grant_id: &str,
@@ -68,7 +67,7 @@ pub fn retain_host_escalation_for_escape(
 
 /// Allow the worker to spend its one-shot grant after the person answers
 /// "Run once" on the sandbox escape card.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn approve_worker_grant(ctx: &dyn super::SandboxHost, grant_id: &str) {
     let mut store = ctx.escalation_grants().inner_lock();
     if let Some(grant) = store.grants.get_mut(grant_id) {

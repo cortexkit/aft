@@ -53,10 +53,10 @@ impl CardFields {
         }
         aft_engine::sandbox_spawn::sandbox_escape::validate_fields(&self.command, &self.reason)
             .map_or(Ok(()), |refusal| Err(refusal.message))?;
-        if !self.cwd.starts_with('/') || self.cwd.contains('\0') {
+        if !Path::new(&self.cwd).is_absolute() || self.cwd.contains('\0') {
             return Err("cwd must be an absolute path without NUL");
         }
-        if !self.shell.starts_with('/') || self.shell.contains('\0') {
+        if !Path::new(&self.shell).is_absolute() || self.shell.contains('\0') {
             return Err("shell must be an absolute path without NUL");
         }
         if aft_engine::sandbox_spawn::sandbox_escape::escaped_level_name(self.escapes_level)
@@ -88,7 +88,7 @@ pub struct RequesterRecord {
 
 /// Phone responses use camelCase around the nested request, whose fields stay
 /// snake_case. The contract tests decode both shapes.
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PhoneRecord {
     pub kind: CardKind,
@@ -98,7 +98,7 @@ pub struct PhoneRecord {
     pub metadata: serde_json::Map<String, Value>,
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 pub enum AnswerRecord {
@@ -144,7 +144,7 @@ fn level(ctx: &AppContext, identity: &RouteIdentity, worker: bool) -> SandboxMod
 }
 
 pub(in crate::subc) fn offered(ctx: &AppContext, identity: &RouteIdentity) -> bool {
-    cfg!(any(target_os = "macos", target_os = "linux"))
+    cfg!(any(target_os = "macos", target_os = "linux", windows))
         && !crate::sandbox_spawn::principal_requires_strict(&identity.spawn_principal)
         && consent_stamp(identity).is_some()
         && level(ctx, identity, access_grants::alfonso_worker(identity)) != SandboxMode::Off
@@ -192,7 +192,7 @@ fn preflight(
     if remote_requested(arguments) {
         return refuse(aft_engine::sandbox_spawn::sandbox_escape::LOCAL_ONLY);
     }
-    if !cfg!(any(target_os = "macos", target_os = "linux")) {
+    if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
         return Some(unavailable(request_id));
     }
     let Some(reason) = reason.as_str() else {
@@ -210,7 +210,7 @@ fn preflight(
     (!sandbox_active()).then(|| unavailable(request_id))
 }
 
-pub(in crate::subc) fn dispatch_with_setting(
+pub fn dispatch_with_setting(
     dispatch: DispatchFn,
     mut request: RawRequest,
     ctx: &AppContext,
@@ -371,7 +371,7 @@ pub fn is_escape(permission: &Permission) -> bool {
     matches!(permission, Permission::SandboxEscape { .. })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn approve_worker_grant(call: &HeldCall, permission: &Permission) {
     if !access_grants::alfonso_worker(&call.identity) {
         return;
@@ -436,11 +436,7 @@ fn fields(call_key: &str, permission: &Permission) -> CardFields {
     }
 }
 
-pub(super) fn request_params(
-    call_key: &str,
-    permission: &Permission,
-    card_check: CardCheck,
-) -> Value {
+pub fn request_params(call_key: &str, permission: &Permission, card_check: CardCheck) -> Value {
     let request = CardRequest {
         kind: CardKind::SandboxEscape,
         require_presence: (card_check == CardCheck::TapAndCheck).then_some(true),
@@ -504,7 +500,7 @@ fn answered_by_person(record: &RequesterRecord) -> bool {
 
 /// Prepare a sandbox card in the same access_asks row machinery as a shell
 /// permission. The row's added variant remains readable as Shell by old builds.
-pub(super) fn prepare(
+pub fn prepare(
     conn: &rusqlite::Connection,
     identity: &RouteIdentity,
     tool: &str,
