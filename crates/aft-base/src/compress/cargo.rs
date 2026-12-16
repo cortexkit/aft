@@ -1218,14 +1218,18 @@ error: could not compile `demo` (lib test) due to 1 previous error
 
     #[test]
     fn cargo_test_sums_results_even_when_output_is_wrapped() {
-        let output = "runner: cargo test\nrunning 2 tests\ntest result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\nrunning 1 test\ntest result: FAILED. 1 passed; 1 failed; 2 ignored; 0 measured; 0 filtered out\n";
+        // libtest's `running N tests` counts every test it lists, ignored ones included.
+        let output = "runner: cargo test\nrunning 3 tests\ntest result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\nrunning 4 tests\ntest result: FAILED. 1 passed; 1 failed; 2 ignored; 0 measured; 0 filtered out\n";
 
         assert!(CargoCompressor.matches_output(output));
         let result = compress_test(output, Some(101));
 
         assert!(
-            result.text.lines().any(|line| line
-                == "cargo test total: 3 passed, 1 failed, 3 ignored across 2 binaries (incomplete: 2 test binaries were cut off before reporting a result)"),
+            result
+                .text
+                .lines()
+                .any(|line| line
+                    == "cargo test total: 3 passed, 1 failed, 3 ignored across 2 binaries"),
             "{}",
             result.text
         );
@@ -1233,7 +1237,7 @@ error: could not compile `demo` (lib test) due to 1 previous error
 
     #[test]
     fn cargo_test_total_marks_binaries_that_failed_to_compile() {
-        let output = "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\nrunning 2 tests\ntest result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\nerror: could not compile `broken` (bin test) due to 1 previous error\n";
+        let output = "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\nrunning 3 tests\ntest result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\nerror: could not compile `broken` (bin test) due to 1 previous error\n";
 
         let result = compress_test(output, Some(101));
 
@@ -1242,7 +1246,8 @@ error: could not compile `demo` (lib test) due to 1 previous error
             .contains("cargo test total: 3 passed, 0 failed, 1 ignored across 2 binaries"));
         assert!(result
             .text
-            .contains("incomplete: one or more test binaries failed to compile; 1 test binary was cut off before reporting a result"));
+            .contains("incomplete: one or more test binaries failed to compile"));
+        assert!(!result.text.contains("cut off"), "{}", result.text);
     }
 
     #[test]
