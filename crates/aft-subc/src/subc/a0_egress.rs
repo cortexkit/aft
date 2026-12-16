@@ -753,22 +753,41 @@ mod tests {
         edge.retain_shell_for_egress_test(root.clone(), route_key(5, 1), 1);
         let (proxy, proxy_task) =
             edge.proxy(actual.clone(), Arc::clone(&executor), Arc::clone(&metrics));
-        proxy
-            .send(
-                build_error_frame(
-                    PROTOCOL_VERSION,
-                    5,
-                    1,
-                    1,
-                    control_flags(),
-                    if settling { "done" } else { "detached" },
-                    "running",
-                )
-                .unwrap()
-                .into(),
+        let reply = if settling {
+            build_error_frame(
+                PROTOCOL_VERSION,
+                5,
+                1,
+                1,
+                control_flags(),
+                "done",
+                "running",
             )
-            .await
+            .unwrap()
+            .into()
+        } else {
+            let task = "bash-00000000000000aa";
+            let text = format!("call detached; command still running in the background as {task}.");
+            let mut reply = build_tool_response_frame(
+                PROTOCOL_VERSION,
+                route_key(5, 1),
+                1,
+                control_flags(),
+                &ToolCallResult {
+                    response: Response::success(
+                        "held-detach",
+                        json!({"task_id": task, "status": "running", "output": text, "mode": "pipes"}),
+                    ),
+                    text,
+                },
+                BindTrust::FirstParty,
+            )
             .unwrap();
+            // The proxy relies on the writer flag to hand settlement to the task.
+            reply.bash_drain_detach = true;
+            reply
+        };
+        proxy.send(reply).await.unwrap();
         let queued = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let queued = if settling {
@@ -823,6 +842,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(terminal.header.channel, 5);
+        assert_eq!(
+            terminal.header.ty,
+            if settling {
+                FrameType::Error
+            } else {
+                FrameType::Response
+            }
+        );
         if let Some(db) = db {
             assert_eq!(
                 crate::db::call_ledger::get(&db.lock().unwrap(), &key)
