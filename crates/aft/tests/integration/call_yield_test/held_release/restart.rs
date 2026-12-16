@@ -340,6 +340,92 @@ fn held_release_after_aft_restarts_is_the_live_handoff_reply() {
     });
 }
 
+#[test]
+fn bash_drain_handoff_keeps_one_completion_notice_after_restart() {
+    run(async {
+        let dirs = dirs();
+        let root = dirs.project.path();
+        let mut daemon = start_daemon(dirs.conn.path()).await;
+        let first = spawn_aft(&dirs);
+        let mut stream = accept(&mut daemon, &[]).await;
+        bind_head(
+            &mut stream,
+            root,
+            1,
+            NOTICE_SESSION,
+            broca(),
+            &YIELD_CONSUMER,
+        )
+        .await;
+        let mut inbox = Inbox::default();
+        wait_for_ledger(&mut stream, &mut inbox, 1, 900).await;
+        let release = root.join("drain-handoff.release");
+        let _release = crate::helpers::ReleaseOnDrop::new(release.clone());
+        let pid_path = root.join("drain-handoff.pid");
+        let key = unique("drain-handoff");
+        call(&mut stream, 1, 100, "bash", &key,
+            json!({"description":"Wait across a module drain", "command":held_command(&pid_path, &release), "wait":true, "timeout":60000}),
+        ).await;
+        let pid = read_pid(&pid_path).await;
+        send_module_draining(&mut stream).await;
+        let frame = inbox
+            .reply(
+                &mut stream,
+                1,
+                100,
+                Duration::from_secs(10),
+                "drain handoff",
+            )
+            .await;
+        let result = answer(&frame);
+        assert!(result.get("held").is_none(), "{result}");
+        assert_ne!(result["isError"], true, "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let task = text
+            .strip_prefix("call detached; command still running in the background as ")
+            .and_then(|tail| tail.split_once('.'))
+            .map(|(task, _)| task)
+            .filter(|task| task.starts_with("bash-"))
+            .expect(text);
+        assert!(
+            text.contains("Detached because AFT is restarting."),
+            "{text}"
+        );
+        stop_aft(&mut stream, first).await;
+        drop(stream);
+        assert!(alive(pid), "the shell should survive AFT's restart");
+
+        let second = spawn_aft(&dirs);
+        let mut stream = accept(&mut daemon, &[]).await;
+        bind_head(
+            &mut stream,
+            root,
+            2,
+            NOTICE_SESSION,
+            broca(),
+            &YIELD_CONSUMER,
+        )
+        .await;
+        let mut inbox = Inbox::default();
+        wait_for_ledger(&mut stream, &mut inbox, 2, 900).await;
+        std::fs::write(&release, "").unwrap();
+        let (session, notice) =
+            tokio::time::timeout(Duration::from_secs(20), daemon.notices.recv())
+                .await
+                .expect("shell completion must reach the runner")
+                .unwrap();
+        assert_eq!(session, NOTICE_SESSION);
+        assert!(notice.to_string().contains(task), "{notice}");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), daemon.notices.recv())
+                .await
+                .is_err(),
+            "the same shell completion must not send another notice"
+        );
+        stop_aft(&mut stream, second).await;
+    });
+}
+
 /// AFT holds a code-mode run's bash call itself when it drains. Such a hold
 /// passes the ledger's eligibility check, but its route is never a head
 /// agent's, so a release is refused and changes nothing.
