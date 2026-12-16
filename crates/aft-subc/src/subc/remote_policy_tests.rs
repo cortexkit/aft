@@ -2634,8 +2634,8 @@ async fn exec_remote_scope_drain_detaches_but_explicit_cancel_kills() {
     }
 }
 
-/// Answers one held server-completed call on `task` the way the module loop
-/// does once a drain's backstop is due, and returns the error body it sent.
+/// Returns the reply sent by the module loop when a drain can no longer wait
+/// for a foreground call to finish.
 #[cfg(unix)]
 async fn drained_detached_body(
     registry: &crate::bash_background::BgTaskRegistry,
@@ -2677,14 +2677,13 @@ async fn drained_detached_body(
         1
     );
     let frame = frames.recv().await.unwrap();
-    assert_eq!(frame.header.ty, FrameType::Error);
+    assert_eq!(frame.header.ty, FrameType::Response);
     serde_json::from_slice(&frame.body).unwrap()
 }
 
-/// A build-server call held when AFT restarts is answered `detached`. The
-/// runner shows the agent only that error's code and message, so the message
-/// names the task and its remote job: before the runner accepts the job, that
-/// its inputs are still being captured; after, the job ID and phase.
+/// The result on drain names the continuing build-server task: before the
+/// runner accepts the job, its inputs are still being captured; after, the
+/// result names the job ID and phase.
 #[cfg(unix)]
 #[tokio::test]
 async fn drained_remote_call_names_its_task_and_remote_job() {
@@ -2731,8 +2730,9 @@ async fn drained_remote_call_names_its_task_and_remote_job() {
     let capture_warning = crate::commands::bash_orchestrate::REMOTE_INPUT_CAPTURE_WARNING;
 
     let submitting = drained_detached_body(&registry, dir.path(), &task, 1).await;
-    assert_eq!(submitting["code"], "detached", "{submitting}");
-    let message = submitting["message"].as_str().unwrap();
+    assert_ne!(submitting["isError"], true, "{submitting}");
+    assert!(submitting.get("held").is_none(), "{submitting}");
+    let message = submitting["content"][0]["text"].as_str().unwrap();
     assert!(
         message.starts_with(&format!(
             "call detached; command still running in the background as {task}. "
@@ -2762,7 +2762,7 @@ async fn drained_remote_call_names_its_task_and_remote_job() {
     .await
     .expect("the runner's Accepted record assigns a job ID");
     let accepted = drained_detached_body(&registry, dir.path(), &task, 2).await;
-    let message = accepted["message"].as_str().unwrap();
+    let message = accepted["content"][0]["text"].as_str().unwrap();
     assert!(
         message.contains(&format!(
             "\nDetached because AFT is restarting. Remote job: {}. Phase: {}.",
