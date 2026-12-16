@@ -259,3 +259,39 @@ fn real_biome_last_initialized_proxy_drop_reaps_the_daemon() {
         "the last disconnect did not stop the daemon"
     );
 }
+
+#[test]
+#[ignore = "needs a native Biome executable in AFT_TEST_BIOME_BINARY"]
+fn real_biome_force_stopping_a_stuck_proxy_preserves_its_daemon() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let _lock = SUBREAPER_LOCK.lock();
+    let _subreaper = Subreaper::enable();
+    let mut f = BiomeFixture::new();
+    let (mut first, mut second) = (LspManager::new(), LspManager::new());
+    let mut a = f.start(&mut first);
+    let mut b = f.start(&mut second);
+    rage(&mut a);
+    assert!(rage(&mut b), "the two proxies did not share a daemon");
+
+    // SAFETY: this test owns the live, unreaped child. Suspending it prevents
+    // it from handling EOF and exercises signal escalation, not LSP shutdown.
+    assert_eq!(
+        unsafe { libc::kill(a.child_pid() as libc::pid_t, libc::SIGSTOP) },
+        0
+    );
+    a.shutdown().unwrap();
+    assert_eq!(a.child_exit_status().unwrap().signal(), Some(libc::SIGKILL));
+
+    let daemon = f.daemon.as_ref().unwrap();
+    assert!(
+        !daemon.exited(Duration::ZERO),
+        "the proxy kill hit the daemon"
+    );
+    rage(&mut b);
+    drop(b);
+    assert!(
+        daemon.exited(WAIT),
+        "the daemon did not exit on last disconnect"
+    );
+}

@@ -1,4 +1,6 @@
 use std::io;
+#[cfg(windows)]
+use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::process::{Child, ExitStatus};
 use std::sync::Arc;
 #[cfg(unix)]
@@ -20,6 +22,17 @@ struct Leader {
     kind: Option<ServerKind>,
     #[cfg(unix)]
     state: Mutex<LeaderState>,
+    #[cfg(windows)]
+    windows_target: WindowsTarget,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Default)]
+enum WindowsTarget {
+    #[default]
+    Tree,
+    // A missing handle must not let registry cleanup fall back to taskkill /T.
+    Proxy(Option<OwnedHandle>),
 }
 
 #[cfg(unix)]
@@ -47,8 +60,19 @@ pub(in crate::lsp) enum GroupOutcome {
 }
 
 impl TrackedProcess {
+    pub(super) fn from_spawned(child: &Child, kind: Option<&ServerKind>) -> Self {
+        #[cfg(windows)]
+        if kind == Some(&ServerKind::Biome) {
+            return Self(Arc::new(Leader {
+                pid: child.id(),
+                windows_target: WindowsTarget::Proxy(child.as_handle().try_clone_to_owned().ok()),
+            }));
+        }
+        Self::new(child.id(), kind)
+    }
+
     pub(in crate::lsp) fn new(pid: u32, kind: Option<&ServerKind>) -> Self {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _ = kind;
         Self(Arc::new(Leader {
             pid,
@@ -60,6 +84,12 @@ impl TrackedProcess {
                     .map(|start| ProcessIdentity::from_epoch(pid, start)),
                 ..LeaderState::default()
             }),
+            #[cfg(windows)]
+            windows_target: if kind == Some(&ServerKind::Biome) {
+                WindowsTarget::Proxy(None)
+            } else {
+                WindowsTarget::Tree
+            },
         }))
     }
 
@@ -69,6 +99,11 @@ impl TrackedProcess {
 
     pub(in crate::lsp) fn same_entry(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[cfg(windows)]
+    pub(in crate::lsp) fn is_windows_proxy(&self) -> bool {
+        matches!(self.0.windows_target, WindowsTarget::Proxy(_))
     }
 
     pub(super) fn reap(&self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
@@ -161,6 +196,12 @@ impl TrackedProcess {
 
     #[cfg(not(unix))]
     pub(in crate::lsp) fn signal(&self, signal: GroupSignal) -> GroupOutcome {
+        #[cfg(windows)]
+        if let WindowsTarget::Proxy(handle) = &self.0.windows_target {
+            return handle.as_ref().map_or(GroupOutcome::Unproven, |handle| {
+                signal_windows_proxy(handle, signal)
+            });
+        }
         let pid = self.pid();
         if pid == 0 {
             return GroupOutcome::Unproven;
@@ -206,6 +247,27 @@ impl TrackedProcess {
     pub(in crate::lsp) fn replace_start_time_for_test(&self) {
         let mut state = self.0.state.lock().unwrap();
         state.identity.as_mut().unwrap().started_at_ms ^= 1;
+    }
+}
+
+#[cfg(windows)]
+fn signal_windows_proxy(handle: &OwnedHandle, signal: GroupSignal) -> GroupOutcome {
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+
+    // SAFETY: the live owned handle refers to the original process object.
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
+        WAIT_OBJECT_0 => GroupOutcome::Gone,
+        WAIT_TIMEOUT if signal != GroupSignal::Observe => {
+            // SAFETY: the duplicated Child handle permits termination of this
+            // process, not its descendants (which may include a shared daemon).
+            if unsafe { TerminateProcess(handle.as_raw_handle(), 1) } != 0 {
+                GroupOutcome::Signalled
+            } else {
+                GroupOutcome::Retain
+            }
+        }
+        _ => GroupOutcome::Retain,
     }
 }
 
