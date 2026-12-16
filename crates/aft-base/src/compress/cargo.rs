@@ -768,26 +768,77 @@ fn insert_cargo_test_total(output: &str, total: &str) -> String {
     lines.join("\n")
 }
 
+enum LibtestEvent {
+    Start(usize),
+    Result([Option<usize>; 4]),
+}
+
+impl LibtestEvent {
+    fn parse(line: &str) -> Option<Self> {
+        let line = line.trim_start();
+        if line.starts_with("test result:") {
+            let counts = ["passed", "failed", "ignored", "measured"].map(|label| {
+                line.split(';').find_map(|field| {
+                    let mut words = field.split_whitespace().rev();
+                    (words.next()? == label).then(|| words.next()?.parse::<usize>().ok())?
+                })
+            });
+            return Some(Self::Result(counts));
+        }
+        let mut words = line.strip_prefix("running ")?.split_whitespace();
+        let count = words.next()?.parse().ok()?;
+        matches!(words.next(), Some("test" | "tests")).then_some(Self::Start(count))
+    }
+}
+
+fn libtest_result_count(counts: &[Option<usize>; 4]) -> Option<usize> {
+    let &[passed, failed, ignored, measured] = counts;
+    passed?
+        .checked_add(failed?)?
+        .checked_add(ignored?)?
+        .checked_add(measured.unwrap_or(0))
+}
+
 fn cargo_test_total_line(lines: &[&str]) -> Option<String> {
+    let mut open_starts = Vec::new();
+    let mut verdicts = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        match LibtestEvent::parse(line) {
+            Some(LibtestEvent::Start(count)) => open_starts.push((count, index)),
+            Some(LibtestEvent::Result(counts)) => {
+                let start = libtest_result_count(&counts).and_then(|reported| {
+                    let at = open_starts
+                        .iter()
+                        .rposition(|&(count, _)| count == reported)?;
+                    Some(open_starts.remove(at).1)
+                });
+                verdicts.push((index, start, counts));
+            }
+            None => {}
+        }
+    }
+    let cut_off_binaries = open_starts.len();
+
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut ignored = 0usize;
     let mut binaries = 0usize;
     let mut unparsed_binaries = 0usize;
 
-    for line in lines {
-        if !line.trim_start().starts_with("test result:") {
+    // Scan backwards so only runs with a later verdict can enclose this one.
+    // An unmatched start is not enough to prove that a verdict was nested.
+    let mut earliest_later_start = lines.len();
+    for (index, start, counts) in verdicts.into_iter().rev() {
+        let nested = earliest_later_start < index;
+        if let Some(start) = start {
+            earliest_later_start = earliest_later_start.min(start);
+        }
+        if nested {
             continue;
         }
         binaries += 1;
-        let counts = ["passed", "failed", "ignored"].map(|label| {
-            line.split(';').find_map(|field| {
-                let mut words = field.split_whitespace().rev();
-                (words.next()? == label).then(|| words.next()?.parse::<usize>().ok())?
-            })
-        });
         match counts {
-            [Some(binary_passed), Some(binary_failed), Some(binary_ignored)] => {
+            [Some(binary_passed), Some(binary_failed), Some(binary_ignored), _] => {
                 passed = passed.saturating_add(binary_passed);
                 failed = failed.saturating_add(binary_failed);
                 ignored = ignored.saturating_add(binary_ignored);
@@ -796,12 +847,13 @@ fn cargo_test_total_line(lines: &[&str]) -> Option<String> {
         }
     }
 
-    if binaries < 2 {
+    if binaries == 0 || binaries + cut_off_binaries < 2 {
         return None;
     }
 
+    let binary_label = if binaries == 1 { "binary" } else { "binaries" };
     let mut total = format!(
-        "cargo test total: {passed} passed, {failed} failed, {ignored} ignored across {binaries} binaries"
+        "cargo test total: {passed} passed, {failed} failed, {ignored} ignored across {binaries} {binary_label}"
     );
     let mut incomplete = Vec::new();
     if lines
@@ -810,20 +862,6 @@ fn cargo_test_total_line(lines: &[&str]) -> Option<String> {
     {
         incomplete.push("one or more test binaries failed to compile".to_string());
     }
-    let started_binaries = lines
-        .iter()
-        .filter(|line| {
-            let Some(rest) = line.trim_start().strip_prefix("running ") else {
-                return false;
-            };
-            let mut words = rest.split_whitespace();
-            words
-                .next()
-                .is_some_and(|count| count.parse::<usize>().is_ok())
-                && matches!(words.next(), Some("test" | "tests"))
-        })
-        .count();
-    let cut_off_binaries = started_binaries.saturating_sub(binaries);
     if cut_off_binaries == 1 {
         incomplete.push("1 test binary was cut off before reporting a result".to_string());
     } else if cut_off_binaries > 1 {
@@ -1180,19 +1218,26 @@ error: could not compile `demo` (lib test) due to 1 previous error
 
     #[test]
     fn cargo_test_sums_results_even_when_output_is_wrapped() {
-        let output = "runner: cargo test\nrunning 2 tests\ntest result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\nrunning 1 test\ntest result: FAILED. 1 passed; 1 failed; 2 ignored; 0 measured; 0 filtered out\n";
+        // libtest's `running N tests` counts every test it lists, ignored ones included.
+        let output = "runner: cargo test\nrunning 3 tests\ntest result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\nrunning 4 tests\ntest result: FAILED. 1 passed; 1 failed; 2 ignored; 0 measured; 0 filtered out\n";
 
         assert!(CargoCompressor.matches_output(output));
         let result = compress_test(output, Some(101));
 
-        assert!(result
-            .text
-            .contains("cargo test total: 3 passed, 1 failed, 3 ignored across 2 binaries"));
+        assert!(
+            result
+                .text
+                .lines()
+                .any(|line| line
+                    == "cargo test total: 3 passed, 1 failed, 3 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
     }
 
     #[test]
     fn cargo_test_total_marks_binaries_that_failed_to_compile() {
-        let output = "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\nrunning 2 tests\ntest result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\nerror: could not compile `broken` (bin test) due to 1 previous error\n";
+        let output = "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\nrunning 3 tests\ntest result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\nerror: could not compile `broken` (bin test) due to 1 previous error\n";
 
         let result = compress_test(output, Some(101));
 
@@ -1202,6 +1247,7 @@ error: could not compile `demo` (lib test) due to 1 previous error
         assert!(result
             .text
             .contains("incomplete: one or more test binaries failed to compile"));
+        assert!(!result.text.contains("cut off"), "{}", result.text);
     }
 
     #[test]
@@ -1216,6 +1262,247 @@ error: could not compile `demo` (lib test) due to 1 previous error
         assert!(result
             .text
             .contains("incomplete: 1 test binary was cut off before reporting a result"));
+    }
+
+    #[test]
+    fn cargo_test_total_keeps_finished_binaries_after_abort() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/example-123)\n",
+            "\nrunning 20 tests\n",
+            "     Running tests/foo.rs (target/debug/deps/foo-456)\n",
+            "\nrunning 3 tests\n",
+            "\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "error: 1 target failed:\n    `--lib`\n",
+        );
+
+        let result = compress_test(output, Some(101));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 3 passed, 0 failed, 0 ignored across 1 binary (incomplete: 1 test binary was cut off before reporting a result)"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_keeps_finished_binaries_around_abort() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/example-123)\n",
+            "\nrunning 2 tests\n",
+            "\ntest result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n",
+            "     Running tests/foo.rs (target/debug/deps/foo-456)\n",
+            "\nrunning 20 tests\n",
+            "   Doc-tests example\n",
+            "\nrunning 3 tests\n",
+            "\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "error: 1 target failed:\n    `--test foo`\n",
+        );
+
+        let result = compress_test(output, Some(101));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 4 passed, 0 failed, 1 ignored across 2 binaries (incomplete: 1 test binary was cut off before reporting a result)"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_marks_nested_test_without_a_result_as_cut_off() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/aft_shell-123)\n",
+            "\nrunning 354 tests\n",
+            "\nrunning 1 test\n",
+            "test launch::tests::parent_death_before_release_kills_the_suspended_target ... ok\n",
+            "\ntest result: ok. 339 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out\n",
+            "     Running tests/probe_release_isolation.rs (target/debug/deps/probe_release_isolation-456)\n",
+            "\nrunning 2 tests\n",
+            "\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+        );
+
+        let result = compress_test(output, Some(0));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 341 passed, 0 failed, 15 ignored across 2 binaries (incomplete: 1 test binary was cut off before reporting a result)"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_does_not_count_nested_test_result() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/aft_shell-123)\n",
+            "\nrunning 354 tests\n",
+            "\nrunning 1 test\n",
+            "test launch::tests::parent_death_before_release_kills_the_suspended_target ... ok\n",
+            "\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "\ntest result: ok. 339 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out\n",
+            "     Running tests/probe_release_isolation.rs (target/debug/deps/probe_release_isolation-456)\n",
+            "\nrunning 2 tests\n",
+            "\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+        );
+
+        let result = compress_test(output, Some(0));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 341 passed, 0 failed, 15 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_excludes_child_cargo_result_when_parent_finishes() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/example-123)\n",
+            "\nrunning 3 tests\n",
+            "     Running tests/child.rs (target/debug/deps/child-456)\n",
+            "\nrunning 1 test\n",
+            "\ntest result: ok. 1 passed; 0 failed; 0 ignored\n",
+            "\ntest result: ok. 2 passed; 0 failed; 1 ignored\n",
+            "   Doc-tests example\n",
+            "\nrunning 2 tests\n",
+            "\ntest result: ok. 2 passed; 0 failed; 0 ignored\n",
+        );
+
+        let result = compress_test(output, Some(0));
+
+        assert!(
+            result
+                .text
+                .lines()
+                .any(|line| line
+                    == "cargo test total: 4 passed, 0 failed, 1 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_keeps_child_cargo_result_when_parent_aborts() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/example-123)\n",
+            "\nrunning 3 tests\n",
+            "\nrunning 1 test\n",
+            "     Running tests/child.rs (target/debug/deps/child-456)\n",
+            "\ntest result: ok. 1 passed; 0 failed; 0 ignored\n",
+            "error: test failed, to rerun pass `--lib`\n",
+        );
+
+        let result = compress_test(output, Some(101));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 1 passed, 0 failed, 0 ignored across 1 binary (incomplete: 1 test binary was cut off before reporting a result)"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_uses_outer_result_when_child_runs_the_same_number_of_tests() {
+        let output = concat!(
+            "running 1 test\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+            "running 1 test\n",
+            "running 1 test\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+            "test result: ok. 0 passed; 0 failed; 1 ignored\n",
+        );
+
+        assert!(compress_test(output, Some(0)).text.lines().any(
+            |line| line == "cargo test total: 1 passed, 0 failed, 1 ignored across 2 binaries"
+        ));
+    }
+
+    #[test]
+    fn cargo_test_total_leaves_later_start_open_when_earlier_start_matches() {
+        let output = concat!(
+            "running 3 tests\n",
+            "running 2 tests\n",
+            "test result: ok. 3 passed; 0 failed; 0 ignored\n",
+            "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+            "running 1 test\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+        );
+
+        let result = compress_test(output, Some(0));
+
+        assert!(
+            result
+                .text
+                .lines()
+                .any(|line| line
+                    == "cargo test total: 3 passed, 0 failed, 0 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_marks_outer_run_without_its_own_result_as_cut_off() {
+        let output = concat!(
+            "running 1 test\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+            "running 2 tests\n",
+            "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+            "running 20 tests\n",
+            "running 1 test\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+        );
+
+        assert!(compress_test(output, Some(101)).text.lines().any(|line| line
+            == "cargo test total: 4 passed, 0 failed, 0 ignored across 3 binaries (incomplete: 1 test binary was cut off before reporting a result)"));
+    }
+
+    #[test]
+    fn cargo_test_total_ignores_cargo_runner_line_arriving_after_result() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/aft_shell-123)\n",
+            "\nrunning 354 tests\n",
+            "\ntest result: ok. 339 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out\n",
+            "\nrunning 2 tests\n",
+            "\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "     Running tests/probe_release_isolation.rs (target/debug/deps/probe_release_isolation-456)\n",
+        );
+
+        let result = compress_test(output, Some(0));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 341 passed, 0 failed, 15 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_ignores_launcher_between_its_start_and_result() {
+        let output = concat!(
+            "running 3 tests\n",
+            "     Running unittests src/lib.rs (target/debug/deps/example-123)\n",
+            "test result: ok. 3 passed; 0 failed; 0 ignored\n",
+            "     Running tests/foo.rs (target/debug/deps/foo-456)\n",
+            "running 2 tests\n",
+            "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+        );
+
+        let result = compress_test(output, Some(0));
+
+        assert!(
+            result
+                .text
+                .lines()
+                .any(|line| line
+                    == "cargo test total: 5 passed, 0 failed, 0 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
     }
 
     #[test]

@@ -2114,16 +2114,23 @@ fn format_glob_response(data: &Value) -> String {
     let envelope = data
         .get("files_list_envelope")
         .and_then(|v| serde_json::from_value::<crate::list_envelope::ListEnvelope>(v.clone()).ok());
+    let append_skips = |base: &str| {
+        if data.get("skipped_files_list_envelope").is_some() {
+            crate::bounded_io::append_skipped_files_text(base.to_string(), data)
+        } else {
+            append_ast_skipped_files(base.to_string(), data.get("skipped_files"))
+        }
+    };
     if let Some(env) = envelope {
         let trailer = render_envelope_trailer(&env).map(|trailer| format!("\n\n{trailer}"));
         let base = trailer
             .as_ref()
             .and_then(|trailer| base.strip_suffix(trailer))
             .unwrap_or(base);
-        let base = append_ast_skipped_files(base.to_string(), data.get("skipped_files"));
+        let base = append_skips(base);
         append_glob_envelope_trailer(&base, &env)
     } else {
-        append_ast_skipped_files(base.to_string(), data.get("skipped_files"))
+        append_skips(base)
     }
 }
 

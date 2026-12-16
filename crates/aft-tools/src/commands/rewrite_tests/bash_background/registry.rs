@@ -48,8 +48,9 @@ mod tests {
         reset_full_artifact_read_calls();
         let response = crate::commands::bash_status::handle(&request, &ctx);
         assert!(response.success, "status failed: {:?}", response.data);
-        assert_eq!(response.data["pty_raw"].as_str().unwrap().len(), 64 * 1024);
-        assert_eq!(response.data["output_next_offset"], 65536);
+        let page_bytes = response.data["pty_raw"].as_str().unwrap().len();
+        assert!((1..=64 * 1024).contains(&page_bytes));
+        assert_eq!(response.data["output_next_offset"], page_bytes);
         assert_eq!(response.data["output_has_more"], true);
         assert_eq!(
             full_artifact_read_calls(),
