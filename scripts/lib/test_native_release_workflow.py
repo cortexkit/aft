@@ -329,7 +329,7 @@ class OnnxSmokeCleanupTests(unittest.TestCase):
 
 class NativeReleaseWorkflowTests(unittest.TestCase):
     def test_macos_npm_signing_uses_shared_hardened_policy_after_strip(self):
-        jobs = self.workflow("release.yml")["jobs"]
+        jobs = self.workflow("_release-macos.yml")["jobs"]
         for job_name, binary in (
             ("build-darwin-arm64", "target/release/aft"),
             ("build-darwin-x64", "target/x86_64-apple-darwin/release/aft"),
@@ -344,7 +344,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 self.assertNotIn("codesign -f -s -", commands(jobs[job_name]))
 
     def test_arm64_release_composite_forwards_bundle_rust_version(self):
-        job = self.workflow("release.yml")["jobs"]["build-darwin-arm64"]
+        job = self.workflow("_release-macos.yml")["jobs"]["build-darwin-arm64"]
         wrapper = next(step for step in job["steps"] if step.get("uses") == "./.github/actions/release-darwin-arm64")
         self.assertEqual(job["outputs"]["rust_version"], f"${{{{ steps.{wrapper['id']}.outputs.rust_version }}}}")
         action = parser.parse_workflow(str(ROOT / wrapper["uses"] / "action.yml"))
@@ -374,10 +374,10 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
 
     def test_mac_and_windows_release_jobs_prepare_node_and_python_before_invoking_them(self):
         jobs = self.workflow("release.yml")["jobs"]
-        self_hosted = {name: job for name, job in jobs.items() if "self-hosted" in job.get("runs-on", [])}
-        self.assertEqual(set(self_hosted), {"build-darwin-arm64", "build-darwin-x64"})
+        self.assertFalse(any("self-hosted" in job.get("runs-on", []) for job in jobs.values()))
+        macos = self.workflow("_release-macos.yml")["jobs"]
         windows = {name: jobs[name] for name in ("build-win32-arm64", "build-win32-x64", "e2e-win32-x64")}
-        for name, job in (self_hosted | windows).items():
+        for name, job in (macos | windows).items():
             with self.subTest(job=name):
                 steps = release_steps(job)
                 for action, tool, version in (("actions/setup-node@v5", "node", "24"),
@@ -549,6 +549,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
 
     def test_every_publish_job_requires_shipped_e2e_on_release_sha(self):
         jobs = self.workflow("release.yml")["jobs"]
+        macos = self.workflow("_release-macos.yml")["jobs"]
         required = {f"e2e-{platform}" for platform in COVERED}
         for name in ("publish-crates", "publish-npm", "github-release"):
             with self.subTest(job=name):
@@ -557,16 +558,20 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(jobs[name]["if"], TAG_PUBLISH_GUARD)
         for platform, (target, harness, binary) in COVERED.items():
             with self.subTest(platform=platform):
-                build = jobs[f"build-{platform}"]
+                is_macos = platform == "darwin-arm64"
+                build = (macos if is_macos else jobs)[f"build-{platform}"]
                 self.assertGreater(int(build["timeout-minutes"]), 0)
                 self.assertIn("build --release", commands(build))
                 self.assertNotIn("select-native-release-artifact", commands(build))
                 self.assertIn("pack-binary", commands(build))
                 e2e = jobs[f"e2e-{platform}"]
-                self.assertEqual(e2e["needs"], f"build-{platform}")
-                if platform == "darwin-arm64":
-                    self.assertEqual(e2e["if"], "needs.build-darwin-arm64.outputs.hold_granted == 'true'")
+                if is_macos:
+                    self.assertEqual(e2e["needs"], "build-macos")
+                    self.assertEqual(e2e["if"], "needs.build-macos.outputs.darwin_arm64_hold_granted == 'true'")
+                    rust = next(step for step in e2e["steps"] if step.get("uses") == "dtolnay/rust-toolchain@stable")
+                    self.assertEqual(rust["with"]["toolchain"], "${{ needs.build-macos.outputs.rust_version }}")
                 else:
+                    self.assertEqual(e2e["needs"], f"build-{platform}")
                     self.assertNotIn("if", e2e)
                 self.assertNotIn("continue-on-error", e2e)
                 self.assertNotIn("cargo build", commands(e2e))
@@ -783,6 +788,8 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.workflow = parser.parse_workflow(str(ROOT / ".github/workflows/release.yml"))
         self.jobs = self.workflow["jobs"]
+        self.macos = parser.parse_workflow(str(ROOT / ".github/workflows/_release-macos.yml"))
+        self.runner_jobs = {name: job for name, job in self.jobs.items() if name != "build-macos"} | self.macos["jobs"]
         self.rehearsal = self.jobs["rehearse-publish"]
 
     def test_nightly_reuses_dispatch_builds_without_the_tag_ci_gate(self):
@@ -793,29 +800,41 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         self.assertEqual(
             self.rehearsal["if"],
             "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && "
-            "needs.build-darwin-arm64.outputs.hold_granted == 'true' && "
-            "needs.build-darwin-x64.outputs.hold_granted == 'true'",
+            "needs.build-macos.outputs.darwin_arm64_hold_granted == 'true' && "
+            "needs.build-macos.outputs.darwin_x64_hold_granted == 'true'",
         )
         required = {name for name in self.jobs if name.startswith(("build-", "e2e-"))}
         self.assertEqual(set(self.rehearsal["needs"]), required)
         self.assertNotIn("gate", self.rehearsal["needs"])
         windows_jobs = {"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"}
         self.assertTrue(windows_jobs <= required)
-        mac_mini_builds = {"build-darwin-arm64", "build-darwin-x64"}
-        self.assertTrue(mac_mini_builds <= required)
-        self.assertEqual(self.jobs["e2e-darwin-arm64"]["needs"], "build-darwin-arm64")
+        self.assertIn("build-macos", required)
         for name in required:
             with self.subTest(job=name):
                 job = self.jobs[name]
-                if name == "e2e-darwin-arm64":
-                    self.assertEqual(job["if"], "needs.build-darwin-arm64.outputs.hold_granted == 'true'")
-                elif name not in mac_mini_builds:
+                if name not in ("e2e-darwin-arm64", "build-macos"):
                     self.assertNotIn("if", job)
-                if name not in mac_mini_builds:
+                if name != "build-macos":
                     self.assertNotIn("mac-mini-window", job.get("needs", ()))
                 self.assertNotIn("continue-on-error", job)
         self.assertEqual(self.rehearsal["permissions"], {"contents": "read", "actions": "read"})
         self.assertNotIn("secrets.", json.dumps(self.rehearsal))
+
+    def test_reusable_macos_builds_keep_the_release_environment_and_permissions(self):
+        self.assertEqual(self.macos["env"], self.workflow["env"])
+        self.assertEqual(self.macos["env"]["AFT_BUILD_GIT_SHA"], "${{ github.sha }}")
+        self.assertEqual(self.macos["permissions"], self.workflow["permissions"])
+        self.assertEqual(self.jobs["build-macos"]["permissions"], self.workflow["permissions"] | {"actions": "read"})
+        self.assertEqual(self.macos["jobs"]["build-darwin-arm64"]["permissions"], {"contents": "read", "actions": "read"})
+        self.assertNotIn("permissions", self.macos["jobs"]["build-darwin-x64"])
+
+    def test_reusable_macos_builds_forward_the_toolchain_and_both_holds(self):
+        outputs = self.macos["on"]["workflow_call"]["outputs"]
+        self.assertEqual({name: output["value"] for name, output in outputs.items()}, {
+            "rust_version": "${{ jobs.build-darwin-arm64.outputs.rust_version }}",
+            "darwin_arm64_hold_granted": "${{ jobs.build-darwin-arm64.outputs.hold_granted }}",
+            "darwin_x64_hold_granted": "${{ jobs.build-darwin-x64.outputs.hold_granted }}",
+        })
 
     def test_scheduled_mac_hold_skips_after_0600_or_if_the_grant_has_not_arrived(self):
         spec = importlib.util.spec_from_file_location("ci_mac_hold", ROOT / "scripts/ci/macos-hold.py")
@@ -865,7 +884,7 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
 
     def test_schedule_and_dispatch_skip_every_external_publication_step(self):
         external_jobs = set()
-        for name, job in self.jobs.items():
+        for name, job in self.runner_jobs.items():
             for step in release_steps(job):
                 run = step.get("run", "")
                 publishes = any(
@@ -882,7 +901,7 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         self.assertEqual(external_jobs, {"publish-crates", "publish-npm", "github-release", "discord-announce"})
 
     def test_all_jobs_have_explicit_budgets_and_builds_have_measured_headroom(self):
-        for name, job in self.jobs.items():
+        for name, job in self.runner_jobs.items():
             with self.subTest(job=name):
                 self.assertGreater(int(job["timeout-minutes"]), 0)
                 self.assertLessEqual(int(job["timeout-minutes"]), 360)
@@ -894,13 +913,13 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         }
         for platform, minutes in peaks.items():
             with self.subTest(platform=platform):
-                job = self.jobs[f"build-{platform}"]
+                job = self.runner_jobs[f"build-{platform}"]
                 self.assertGreaterEqual(int(job["timeout-minutes"]), 2 * minutes)
 
     def test_scheduled_internal_transfers_have_short_retention(self):
         uploads = []
-        for job in self.jobs.values():
-            if "github.event_name == 'push'" in job.get("if", ""):
+        for name, job in self.runner_jobs.items():
+            if name not in self.macos["jobs"] and "github.event_name == 'push'" in job.get("if", ""):
                 continue
             uploads.extend(step for step in release_steps(job) if step.get("uses") == "actions/upload-artifact@v4")
         self.assertGreater(len(uploads), 0)
@@ -1045,14 +1064,18 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         self.assertEqual(job["if"], TAG_PUBLISH_GUARD)
         self.assertNotIn("needs", job)
         self.assertEqual(job["permissions"]["actions"], "write")
-        self.assertGreater(int(job["timeout-minutes"]), max(int(self.jobs[f"build-{platform}"]["timeout-minutes"]) for platform in PLATFORMS))
+        self.assertGreater(int(job["timeout-minutes"]), max(int(self.runner_jobs[f"build-{platform}"]["timeout-minutes"]) for platform in PLATFORMS))
         self.assertEqual(job["steps"][0]["env"]["GH_TOKEN"], "${{ github.token }}")
         script = inline_python(job, "Watch builds and cancel on failure")
         environment = {"GITHUB_REPOSITORY": "cortexkit/aft", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}
-        for conclusion in ("failure", "timed_out", "cancelled"):
-            with self.subTest(conclusion=conclusion):
+        for build_name, conclusion in (
+            ("Build macOS / Build macOS ARM64", "failure"),
+            ("Build macOS / Build macOS x64", "timed_out"),
+            ("Build Linux x64", "cancelled"),
+        ):
+            with self.subTest(build=build_name, conclusion=conclusion):
                 pages = [{"jobs": [
-                    {"name": "Build Linux x64", "status": "completed", "conclusion": conclusion},
+                    {"name": build_name, "status": "completed", "conclusion": conclusion},
                     {"name": "Build Windows ARM64", "status": "in_progress", "conclusion": None},
                 ]}]
                 with mock.patch.dict(os.environ, environment), \
@@ -1061,20 +1084,28 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
                      mock.patch("builtins.print"):
                     namespace = {}
                     exec(script, namespace)
-                self.assertEqual(namespace["build_names"], {job["name"] for name, job in self.jobs.items() if name.startswith("build-")})
+                self.assertEqual(namespace["build_names"], set(self.build_api_names()))
                 self.assertIn("repos/cortexkit/aft/actions/runs/123/attempts/2/jobs?per_page=100", api.call_args.args[0])
                 self.assertIn("--paginate", api.call_args.args[0])
                 cancel.assert_called_once_with(["gh", "run", "cancel", "123", "--repo", "cortexkit/aft"], check=True)
                 sleep.assert_not_called()
 
+    def build_api_names(self):
+        # The Actions jobs API prefixes a called job with the caller job name.
+        caller_name = self.jobs["build-macos"]["name"]
+        return [
+            f"{caller_name} / {job['name']}" if name in self.macos["jobs"] else job["name"]
+            for name, job in self.runner_jobs.items() if name.startswith("build-")
+        ]
+
     def test_tag_canceller_waits_for_all_builds_and_exits_on_success(self):
         script = inline_python(self.jobs["cancel-failed-tag-builds"], "Watch builds and cancel on failure")
         environment = {"GITHUB_REPOSITORY": "cortexkit/aft", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}
         complete = [
-            {"name": job["name"], "status": "completed", "conclusion": "success"}
-            for name, job in self.jobs.items() if name.startswith("build-")
+            {"name": name, "status": "completed", "conclusion": "success"}
+            for name in self.build_api_names()
         ]
-        pending = json.dumps([{"jobs": complete[:1]}])
+        pending = json.dumps([{"jobs": complete[:-1]}])
         done = json.dumps([{"jobs": complete[:3]}, {"jobs": complete[3:]}])
         with mock.patch.dict(os.environ, environment), \
              mock.patch("subprocess.check_output", side_effect=[pending, done]), \

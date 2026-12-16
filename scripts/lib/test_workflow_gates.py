@@ -380,12 +380,26 @@ class ReleaseMacMiniWindowTests(unittest.TestCase):
                     ))
                     self.assertIn("macOS E2E and the full packaging rehearsal", line)
 
-    def test_both_mac_mini_builds_need_the_window_result(self) -> None:
-        for name in ("build-darwin-arm64", "build-darwin-x64"):
+    def test_mac_mini_call_needs_the_window_result_and_uses_the_allowlisted_ref(self) -> None:
+        call = self.jobs["build-macos"]
+        self.assertEqual(call["needs"], "mac-mini-window")
+        self.assertEqual(call["if"], "needs.mac-mini-window.outputs.allowed == 'true'")
+        self.assertEqual(call["uses"], "cortexkit/aft/.github/workflows/_release-macos.yml@refs/heads/main")
+        self.assertNotIn("secrets", call)
+
+    def test_all_reusable_jobs_reject_other_repositories_and_non_release_events(self) -> None:
+        path = Path(__file__).resolve().parents[2] / ".github/workflows/_release-macos.yml"
+        workflow = workflow_gates.parse_workflow(str(path))
+        self.assertEqual(set(workflow["on"]), {"workflow_call"})
+        self.assertEqual(set(workflow["jobs"]), {"build-darwin-arm64", "build-darwin-x64"})
+        for name, job in workflow["jobs"].items():
             with self.subTest(job=name):
-                job = self.jobs[name]
-                self.assertEqual(job["needs"], "mac-mini-window")
-                self.assertEqual(job["if"], "needs.mac-mini-window.outputs.allowed == 'true'")
+                self.assertEqual(
+                    job["if"],
+                    "github.repository == 'cortexkit/aft' && "
+                    "((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || "
+                    "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')",
+                )
 
 
 class ReleaseWindowsRunnerTests(unittest.TestCase):
@@ -2303,13 +2317,15 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
 
     def test_release_builds_and_nightly_cost_gate_stay_on_the_mac_mini(self) -> None:
         release = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/release.yml"))
+        macos = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_release-macos.yml"))
         cost = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/cost-gate.yml"))
         for arch, name in (("arm64", "Build macOS ARM64"), ("x64", "Build macOS x64")):
-            job = release["jobs"][f"build-darwin-{arch}"]
+            job = macos["jobs"][f"build-darwin-{arch}"]
             self.assertEqual(job["name"], name)
             self.assertEqual(job["runs-on"], ["self-hosted", "mac-mini"], name)
         self.assertEqual(release["jobs"]["e2e-darwin-arm64"]["runs-on"], "macos-26")
         self.assertEqual(cost["jobs"]["cost-gate"]["runs-on"], ["self-hosted", "mac-mini"])
+        self.assertEqual(set(cost["on"]), {"schedule", "workflow_dispatch"})
         self.assertFalse(any("blacksmith" in str(job.get("runs-on", "")).lower() for job in release["jobs"].values()))
 
     def test_macos_libtest_timing_summaries_survive_success_and_failure(self) -> None:
@@ -2346,7 +2362,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         cleanup_margin_minutes = 5  # GitHub's cancellation grace period
         self.assertLessEqual(lease_minutes, 180)
 
-        jobs = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/release.yml"))["jobs"]
+        jobs = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_release-macos.yml"))["jobs"]
         held_jobs = {name: job for name, job in jobs.items() if job.get("runs-on") == ["self-hosted", "mac-mini"]}
         self.assertEqual(held_jobs.keys(), work_budgets.keys())
 
