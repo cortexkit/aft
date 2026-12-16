@@ -1417,6 +1417,8 @@ impl LspClient {
         #[cfg(windows)]
         let is_batch_file = crate::windows_command::is_batch_file(binary);
         #[cfg(windows)]
+        let biome_launcher = kind == ServerKind::Biome && is_batch_file;
+        #[cfg(windows)]
         let mut command = if is_batch_file {
             crate::windows_command::batch_command(binary, args.iter())?
         } else {
@@ -1520,8 +1522,7 @@ impl LspClient {
             &root,
             &kind,
             #[cfg(windows)]
-            kind == ServerKind::Biome
-                && is_batch_file,
+            biome_launcher,
         )
         .map_err(|err| {
             // A spawn error from the OS names neither the program nor the
