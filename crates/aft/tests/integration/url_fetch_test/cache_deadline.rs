@@ -1,9 +1,9 @@
 use super::{spawn_mock_server, write_response};
-use aft::bounded_io::{stall_running_helper, with_budget, Budget, IO_BUDGET};
 use aft::context::AppContext;
 use aft::path_identity::ProjectRootId;
 use aft::protocol::{RawRequest, Response};
 use aft::url_fetch::{fetch_url_to_cache, UrlFetchOptions};
+use aft_base::bounded_io::{stall_running_helper, with_budget, Budget, IO_BUDGET};
 use aft_subc::testing::PLAIN_RUN_IO_BUDGET_FOR_TEST;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -96,9 +96,12 @@ fn standalone_tool_call_hides_url_cache_paths_on_request_deadline() {
         let response = with_budget(Some(Budget::after(IO_BUDGET)), || {
             aft::commands::tool_call::handle_with_dispatch(&req, &ctx, &url_dispatch)
         });
-        gate.reached
-            .try_recv()
-            .expect("the cache sidecar I/O started");
+        gate.reached.try_recv().unwrap_or_else(|_| {
+            panic!(
+                "{tool} did not reach the cache sidecar: {:?}",
+                response.data
+            )
+        });
         drop(gate);
         assert!(!response.success, "{tool}: {:?}", response.data);
         assert_eq!(response.data["code"], "read_blocked");
@@ -129,11 +132,11 @@ fn daemon_tool_call_hides_url_cache_paths_on_request_deadline() {
                 send_tool_call(&mut stream, 1, corr, tool, arguments(tool, &url)).await;
                 let frame = read_tool_response(&mut stream, corr, tool).await;
                 PLAIN_RUN_IO_BUDGET_FOR_TEST.lock().unwrap().remove(&corr);
+                let body: Value = serde_json::from_slice(&frame.body).unwrap();
                 gate.reached
                     .try_recv()
-                    .expect("the cache sidecar I/O started");
+                    .unwrap_or_else(|_| panic!("{tool} did not reach the cache sidecar: {body}"));
                 drop(gate);
-                let body: Value = serde_json::from_slice(&frame.body).unwrap();
                 assert_eq!(body["isError"], true, "{tool}: {body}");
                 assert_eq!(body["structuredContent"]["code"], "read_blocked", "{body}");
                 assert_redacted_deadline(tool, &body, &body["content"][0]["text"], &meta);
