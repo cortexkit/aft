@@ -1,4 +1,4 @@
-name: MXC Git Bash access violation probe v3
+name: MXC Git Bash access violation probe v4
 
 on:
   push:
@@ -24,19 +24,22 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.0.0
         with:
           persist-credentials: false
-      - name: Sample direct, production MXC and low-level MXC Git Bash launches
+      - name: Sample seven launch arms, then a ProcDump capture pass
         env:
           PROBE_CELL: ${{ matrix.cell }}
           PROBE_ITERATIONS: '300'
+          PROBE_CAPTURE_LAUNCHES: '300'
+          PROBE_CAPTURE_MINUTES: '10'
+          PROBE_CAPTURE_ARM: 'auto'
           RUSTFLAGS: '-A deprecated'
           MXC_TELEMETRY_COMPONENT_PATH: ''
           AFT_MXC_LAUNCHER_DEBUG: '1'
         run: ./scripts/mxc-git-bash-av-probe.ps1
-      - name: Upload samples, logs and raw crash dumps
+      - name: Upload samples, logs, crash dumps and debugger transcripts
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: mxc-git-bash-av-v3-${{ github.run_id }}-${{ github.run_attempt }}-cell-${{ matrix.cell }}
+          name: mxc-git-bash-av-v4-${{ github.run_id }}-${{ github.run_attempt }}-cell-${{ matrix.cell }}
           path: ${{ runner.temp }}/mxc-git-bash-av-probe
           if-no-files-found: warn
           # Full dumps contain process memory. Keep them only for this investigation.
@@ -53,7 +56,7 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          pattern: mxc-git-bash-av-v3-${{ github.run_id }}-${{ github.run_attempt }}-cell-*
+          pattern: mxc-git-bash-av-v4-${{ github.run_id }}-${{ github.run_attempt }}-cell-*
           path: probe-results
       - name: Print counts and crash times per VM and arm
         shell: bash
@@ -64,7 +67,7 @@ jobs:
           {
             echo '```text'
             for cell in 1 2 3 4; do
-              result="probe-results/mxc-git-bash-av-v3-${RUN_ID}-${RUN_ATTEMPT}-cell-${cell}/job-result.txt"
+              result="probe-results/mxc-git-bash-av-v4-${RUN_ID}-${RUN_ATTEMPT}-cell-${cell}/job-result.txt"
               if [[ -f "$result" ]]; then
                 cat "$result"
               else
