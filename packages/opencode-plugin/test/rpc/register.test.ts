@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 
-import type { AftTransportPool } from "@cortexkit/aft-bridge";
+import type { AftProjectTransport, AftTransportPool } from "@cortexkit/aft-bridge";
 import { Effect } from "effect";
 import { AftRpc } from "../../src/rpc/contract.js";
 import {
@@ -15,7 +15,7 @@ import {
   type RpcStatusChange,
   registerStatusChangeSink,
 } from "../../src/shared/rpc-notifications.js";
-import type { AftStatusSnapshot } from "../../src/shared/status.js";
+import { type AftStatusSnapshot, coerceAftStatus } from "../../src/shared/status.js";
 import { formatAftStatusSegment } from "../../src/tui/v2-status.js";
 
 type RpcEvent = { name: string; payload: Record<string, unknown> };
@@ -166,10 +166,13 @@ describe("registerAftRpc", () => {
         registerAftRpc(coldHost.context, { directory: "/work/project" }, poolHarness(null)),
       ),
     );
-    expect(await coldHost.getStatus()({ sessionID: "ses_cold" })).toMatchObject({
+    const coldStatus = await coldHost.getStatus()({ sessionID: "ses_cold" });
+    expect(coldStatus).toMatchObject({
       success: true,
       cache_role: "not_initialized",
+      startup_state: "not_started",
     });
+    expect(formatAftStatusSegment(coerceAftStatus(coldStatus))).toBeNull();
     await cold.dispose();
 
     const bridge = new StatusBridge(statusSnapshot());
@@ -185,6 +188,142 @@ describe("registerAftRpc", () => {
     });
     expect(bridge.sends).toEqual([]);
     await warm.dispose();
+  });
+
+  test("emits Location-wide statusInvalidated when a lazy Subc-style transport activates via getBridge().toolCall/send or reconnects", async () => {
+    // Subc transports do not expose `subscribeStatus`, and OpenCode 2's
+    // LocationBridgeLease reaches them via `getBridge(root).toolCall()` /
+    // `getBridge(root).send()` where `getBridge()` returns synchronously before
+    // the connection opens. Verify both initial lazy activation (broadcast
+    // without sessionID so sibling sessions in the same Location refresh too)
+    // and re-activation after returning to `not_started` while reusing the
+    // same facade instance.
+    let connected = false;
+    const subcFacade: AftProjectTransport = {
+      async send(command) {
+        if (command !== "status") connected = true;
+        return {
+          ...statusSnapshot("ses_first"),
+          cache_role: "main",
+          status_bar: { errors: 1, warnings: 2, todos: 3 },
+        };
+      },
+      async toolCall() {
+        connected = true;
+        return { success: true, text: "ok" };
+      },
+      getCwd: () => "/work/project",
+      getCachedStatus: () => null,
+      cacheStatusSnapshot() {},
+    };
+    const pool = {
+      ...poolHarness(null),
+      getBridge: () => subcFacade,
+      // Mirrors RevivableTransportPool where getActiveBridgeForRoot calls
+      // this.getBridge(...) once connected — must not recurse infinitely.
+      getActiveBridgeForRoot(dir: string) {
+        if (dir !== "/work/project" || !connected) return null;
+        return this.getBridge(dir);
+      },
+    } as AftTransportPool;
+    const host = hostHarness();
+    const registered = await Effect.runPromise(
+      Effect.scoped(registerAftRpc(host.context, { directory: "/work/project" }, pool)),
+    );
+
+    const before = await host.getStatus()({ sessionID: "ses_first" });
+    expect(before).toMatchObject({ startup_state: "not_started" });
+    expect(formatAftStatusSegment(coerceAftStatus(before))).toBeNull();
+    expect(host.clients.tui).toEqual([]);
+
+    // First lazy tool call goes through getBridge().toolCall() (V2 lease path).
+    await pool.getBridge("/work/project").toolCall("ses_first", "aft_outline", {});
+    await settleEmits();
+
+    expect(host.clients.tui).toEqual([{ name: "statusInvalidated", payload: {} }]);
+
+    const after = await host.getStatus()({ sessionID: "ses_first" });
+    expect(formatAftStatusSegment(coerceAftStatus(after))).toBe("AFT E1 W2 | T3");
+
+    // A second call while still active must not spam duplicate invalidations.
+    await pool.getBridge("/work/project").toolCall("ses_first", "aft_outline", {});
+    await settleEmits();
+    expect(host.clients.tui).toHaveLength(1);
+
+    // If the connection drops back to `not_started` and later reconnects on
+    // the same facade via `.send()`, a fresh invalidation must fire.
+    connected = false;
+    expect(await host.getStatus()({ sessionID: "ses_second" })).toMatchObject({
+      startup_state: "not_started",
+    });
+    await pool.getBridge("/work/project").send("ping");
+    await settleEmits();
+    expect(host.clients.tui).toHaveLength(2);
+    expect(host.clients.tui[1]).toEqual({ name: "statusInvalidated", payload: {} });
+
+    // A concurrent getStatus() observing the cold->active transition while a
+    // tool call is still in flight must also emit the Location-wide broadcast
+    // so sibling sessions that previously saw `not_started` refresh.
+    connected = false;
+    expect(await host.getStatus()({ sessionID: "ses_a" })).toMatchObject({
+      startup_state: "not_started",
+    });
+    connected = true;
+    await host.getStatus()({ sessionID: "ses_b" });
+    await settleEmits();
+    expect(host.clients.tui).toHaveLength(3);
+    expect(host.clients.tui[2]).toEqual({ name: "statusInvalidated", payload: {} });
+
+    await registered.dispose();
+  });
+
+  test("does not resubscribe or emit after dispose when an in-flight toolCall settles late", async () => {
+    let subscriptions = 0;
+    let resolveCall!: () => void;
+    const bridge: AftProjectTransport & {
+      subscribeStatus(listener: (snapshot: Record<string, unknown>) => void): () => void;
+    } = {
+      async send() {
+        return statusSnapshot();
+      },
+      toolCall() {
+        return new Promise((resolve) => {
+          resolveCall = () => resolve({ success: true, text: "ok" });
+        });
+      },
+      getCwd: () => "/work/project",
+      getCachedStatus: () => null,
+      cacheStatusSnapshot() {},
+      subscribeStatus() {
+        subscriptions += 1;
+        return () => {
+          subscriptions -= 1;
+        };
+      },
+    };
+    let active: typeof bridge | null = null;
+    const pool = {
+      ...poolHarness(null),
+      getBridge: () => bridge,
+      getActiveBridgeForRoot: () => active,
+    } as AftTransportPool;
+    const host = hostHarness();
+    const registered = await Effect.runPromise(
+      Effect.scoped(registerAftRpc(host.context, { directory: "/work/project" }, pool)),
+    );
+
+    const inflight = pool.getBridge("/work/project").toolCall("ses_late", "aft_outline", {});
+    expect(subscriptions).toBe(1);
+
+    await registered.dispose();
+    expect(subscriptions).toBe(0);
+
+    active = bridge;
+    resolveCall();
+    await inflight;
+    await settleEmits();
+    expect(subscriptions).toBe(0);
+    expect(host.clients.tui).toEqual([]);
   });
 
   test("threads RPC cancellation into an uncached status request", async () => {

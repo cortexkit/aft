@@ -192,6 +192,14 @@ export interface AftStatusSnapshot {
    * fails with this text. `message` then carries its one-line form.
    */
   config_error?: string;
+  /**
+   * Explicit bridge startup phase supplied by the plugin when synthesizing a
+   * placeholder snapshot. Distinguishes a lazy, not-yet-started project
+   * (`"not_started"`) from a bridge that is actually spawning or initializing
+   * (`"starting"`), so UI surfaces like the OpenCode 2 footer do not have to
+   * guess from `cache_role === "not_initialized"` or message text.
+   */
+  startup_state?: "not_started" | "starting" | "started";
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -440,6 +448,11 @@ export function coerceAftStatus(response: Record<string, unknown>): AftStatusSna
     message: readString(response.message, ""),
     ...(typeof response.config_error === "string" && response.config_error.length > 0
       ? { config_error: response.config_error }
+      : {}),
+    ...(response.startup_state === "not_started" ||
+    response.startup_state === "starting" ||
+    response.startup_state === "started"
+      ? { startup_state: response.startup_state }
       : {}),
   };
 }

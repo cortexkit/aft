@@ -144,6 +144,7 @@ function placeholderStatus(): Record<string, unknown> {
     success: true,
     status: "not_initialized",
     cache_role: "not_initialized",
+    startup_state: "not_started",
     message: NOT_STARTED_STATUS_TEXT,
   };
 }
@@ -191,8 +192,10 @@ export function registerAftRpc(
   return Effect.gen(function* () {
     const root = locationRoot(location);
     const bridgeUnsubscribes = new Map<object, () => void>();
+    const wrappedBridges = new WeakMap<object, AftProjectTransport>();
     let disposed = false;
     let registration!: RpcRegistration;
+    let rootWasActive = pool.getActiveBridgeForRoot(root) !== null;
 
     const emit = async (
       name: keyof typeof AftRpc.events,
@@ -211,16 +214,71 @@ export function registerAftRpc(
     };
 
     const observeBridge = (bridge: AftProjectTransport | null): void => {
-      if (!bridge || !isStatusSubscribable(bridge) || bridgeUnsubscribes.has(bridge)) return;
+      if (disposed || !bridge || !isStatusSubscribable(bridge) || bridgeUnsubscribes.has(bridge)) {
+        return;
+      }
       bridgeUnsubscribes.set(bridge, bridge.subscribeStatus(publishStatus));
+    };
+
+    const syncRootActivation = (activeBridge?: AftProjectTransport | null): void => {
+      if (disposed) return;
+      const resolved =
+        activeBridge !== undefined ? activeBridge : pool.getActiveBridgeForRoot(root);
+      if (!resolved) {
+        rootWasActive = false;
+        return;
+      }
+      observeBridge(resolved);
+      if (rootWasActive) return;
+      rootWasActive = true;
+      // When a Location transitions lazily from `not_started` (no active
+      // bridge) to an active transport — including Subc transports that do not
+      // expose `subscribeStatus` and reconnects that reuse the same facade —
+      // broadcast a Location-wide invalidation so every mounted footer/sidebar
+      // refreshes out of its omitted/placeholder state without a remount.
+      void emit("statusInvalidated", {}).catch(() => {});
+    };
+
+    const wrapTransport = (bridge: AftProjectTransport): AftProjectTransport => {
+      const existing = wrappedBridges.get(bridge);
+      if (existing) return existing;
+      const wrapped = new Proxy(bridge, {
+        get(target, prop, receiver) {
+          if (prop === "toolCall") {
+            return async (...args: Parameters<AftProjectTransport["toolCall"]>) => {
+              try {
+                return await target.toolCall(...args);
+              } finally {
+                syncRootActivation();
+              }
+            };
+          }
+          if (prop === "send") {
+            return async (...args: Parameters<AftProjectTransport["send"]>) => {
+              try {
+                return await target.send(...args);
+              } finally {
+                syncRootActivation();
+              }
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      wrappedBridges.set(bridge, wrapped);
+      return wrapped;
     };
 
     const getStatus = (input: AftRpcSession): Effect.Effect<Record<string, unknown>, unknown> =>
       Effect.suspend(() => {
         const sessionID = input.sessionID || "rpc";
         const bridge = pool.getActiveBridgeForRoot(root);
-        if (!bridge) return Effect.succeed(placeholderStatus());
-        observeBridge(bridge);
+        if (!bridge) {
+          rootWasActive = false;
+          return Effect.succeed(placeholderStatus());
+        }
+        syncRootActivation(bridge);
 
         const cached = bridge.getCachedStatus();
         const cachedSessionID = cached ? sessionFromSnapshot(cached) : undefined;
@@ -328,18 +386,68 @@ export function registerAftRpc(
     });
 
     const ownGetBridge = Object.getOwnPropertyDescriptor(pool, "getBridge");
+    const ownGetBridgeCanonical = Object.getOwnPropertyDescriptor(
+      pool,
+      "getBridgeForCanonicalRoot",
+    );
+    const ownSendCanonical = Object.getOwnPropertyDescriptor(pool, "sendForCanonicalRoot");
     const ownToolCall = Object.getOwnPropertyDescriptor(pool, "toolCall");
+    const ownToolCallCanonical = Object.getOwnPropertyDescriptor(pool, "toolCallForCanonicalRoot");
     const getBridge = pool.getBridge;
+    const getBridgeForCanonicalRoot = pool.getBridgeForCanonicalRoot;
+    const sendForCanonicalRoot = pool.sendForCanonicalRoot;
     const toolCall = pool.toolCall;
+    const toolCallForCanonicalRoot = pool.toolCallForCanonicalRoot;
+    let inGetBridge = false;
+    const observeAndWrapBridge = (bridge: AftProjectTransport): AftProjectTransport => {
+      observeBridge(bridge);
+      // Avoid re-entering `getActiveBridgeForRoot` when a pool's own
+      // `getActiveBridgeForRoot` internally calls `this.getBridge(...)`
+      // (e.g. RevivableTransportPool facade lookup).
+      if (!inGetBridge) {
+        inGetBridge = true;
+        try {
+          syncRootActivation();
+        } finally {
+          inGetBridge = false;
+        }
+      }
+      return wrapTransport(bridge);
+    };
     Object.defineProperty(pool, "getBridge", {
       configurable: true,
       writable: true,
       value(projectRoot: string) {
         const bridge = getBridge.call(pool, projectRoot);
-        observeBridge(bridge);
-        return bridge;
+        return observeAndWrapBridge(bridge);
       },
     });
+    if (typeof getBridgeForCanonicalRoot === "function") {
+      Object.defineProperty(pool, "getBridgeForCanonicalRoot", {
+        configurable: true,
+        writable: true,
+        value(
+          projectRoot: Parameters<NonNullable<AftTransportPool["getBridgeForCanonicalRoot"]>>[0],
+        ) {
+          const bridge = getBridgeForCanonicalRoot.call(pool, projectRoot);
+          return observeAndWrapBridge(bridge);
+        },
+      });
+    }
+    if (typeof sendForCanonicalRoot === "function") {
+      Object.defineProperty(pool, "sendForCanonicalRoot", {
+        configurable: true,
+        writable: true,
+        async value(...args: Parameters<NonNullable<AftTransportPool["sendForCanonicalRoot"]>>) {
+          try {
+            return await sendForCanonicalRoot.apply(pool, args);
+          } finally {
+            observeBridge(pool.getActiveBridgeForRoot(args[0]));
+            syncRootActivation();
+          }
+        },
+      });
+    }
     Object.defineProperty(pool, "toolCall", {
       configurable: true,
       writable: true,
@@ -348,10 +456,32 @@ export function registerAftRpc(
           return await toolCall.apply(pool, args);
         } finally {
           observeBridge(pool.getActiveBridgeForRoot(args[0]));
+          syncRootActivation();
         }
       },
     });
+    if (typeof toolCallForCanonicalRoot === "function") {
+      Object.defineProperty(pool, "toolCallForCanonicalRoot", {
+        configurable: true,
+        writable: true,
+        async value(
+          ...args: Parameters<NonNullable<AftTransportPool["toolCallForCanonicalRoot"]>>
+        ) {
+          try {
+            return await toolCallForCanonicalRoot.apply(pool, args);
+          } finally {
+            observeBridge(pool.getActiveBridgeForRoot(args[0]));
+            syncRootActivation();
+          }
+        },
+      });
+    }
     observeBridge(pool.getActiveBridgeForRoot(root));
+    const unsubscribeEvictions = pool.subscribeBridgeEvictions?.(() => {
+      if (!pool.getActiveBridgeForRoot(root)) {
+        rootWasActive = false;
+      }
+    });
 
     const removeNotificationSink = registerNotificationSink({
       send(notification: RpcNotification) {
@@ -383,10 +513,20 @@ export function registerAftRpc(
         disposed = true;
         removeNotificationSink();
         removeStatusChangeSink();
+        unsubscribeEvictions?.();
         for (const unsubscribe of bridgeUnsubscribes.values()) unsubscribe();
         bridgeUnsubscribes.clear();
         restoreOwnProperty(pool, "getBridge", ownGetBridge);
+        if (typeof getBridgeForCanonicalRoot === "function") {
+          restoreOwnProperty(pool, "getBridgeForCanonicalRoot", ownGetBridgeCanonical);
+        }
+        if (typeof sendForCanonicalRoot === "function") {
+          restoreOwnProperty(pool, "sendForCanonicalRoot", ownSendCanonical);
+        }
         restoreOwnProperty(pool, "toolCall", ownToolCall);
+        if (typeof toolCallForCanonicalRoot === "function") {
+          restoreOwnProperty(pool, "toolCallForCanonicalRoot", ownToolCallCanonical);
+        }
         await Effect.runPromise(registration.dispose);
       },
     };
