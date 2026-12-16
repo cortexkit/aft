@@ -1,4 +1,4 @@
-FROM --platform=linux/amd64 rust:1-bookworm
+FROM --platform=linux/amd64 mirror.gcr.io/library/rust:1-bookworm
 ARG CARGO_PROFILE=release
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./

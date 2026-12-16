@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1.7
 ARG AFT_GIT_SHA
 ARG OPENCODE2_VERSION
 ARG OPENCODE1_VERSION
@@ -9,7 +8,7 @@ ARG OPENCODE1_VERSION
 # release build of a binary it has already produced.
 ARG AFT_BINARY_SOURCE=checkout-build
 
-FROM --platform=linux/amd64 rust:1-bookworm AS aft-checkout-build
+FROM --platform=linux/amd64 mirror.gcr.io/library/rust:1-bookworm AS aft-checkout-build
 ARG AFT_GIT_SHA
 ARG CARGO_PROFILE=release
 WORKDIR /build
@@ -35,14 +34,14 @@ RUN mkdir -p /out && cp "/build/target/$CARGO_PROFILE/aft" /out/aft.real && \
 # The caller stages the artifact directory (aft, aft.real, build-info.json)
 # into the context under this name. Its build-info.json is the producer's,
 # carrying source "same-sha-artifact"; nothing here writes or edits it.
-FROM --platform=linux/amd64 node:24-bookworm-slim AS aft-prebuilt
+FROM --platform=linux/amd64 mirror.gcr.io/library/node:24-bookworm-slim AS aft-prebuilt
 COPY .aft-opencode2-artifact/ /out/
 RUN test -f /out/aft && test -f /out/aft.real && test -f /out/build-info.json && \
     chmod +x /out/aft /out/aft.real
 
 FROM aft-${AFT_BINARY_SOURCE} AS aft-builder
 
-FROM --platform=linux/amd64 node:24-bookworm AS plugin-builder
+FROM --platform=linux/amd64 mirror.gcr.io/library/node:24-bookworm AS plugin-builder
 WORKDIR /src
 RUN curl -fsSL https://bun.sh/install | bash
 ENV PATH="/root/.bun/bin:$PATH"
@@ -61,7 +60,7 @@ RUN bun install --frozen-lockfile && \
     effect_dir="$(dirname "$effect_package_json")" && \
     cp -a "$effect_dir" /plugin/node_modules/effect
 
-FROM --platform=linux/amd64 node:24-bookworm-slim AS runtime
+FROM --platform=linux/amd64 mirror.gcr.io/library/node:24-bookworm-slim AS runtime
 ARG OPENCODE2_VERSION
 ARG OPENCODE1_VERSION
 # bun goes to /usr/local, not /root/.bun: tests/docker/run-opencode2-test.sh

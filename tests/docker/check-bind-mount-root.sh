@@ -10,15 +10,15 @@
 #
 # Usage: tests/docker/check-bind-mount-root.sh <path to a Linux aft binary>
 # Environment:
-#   AFT_BIND_CHECK_IMAGE    container image (default ubuntu:22.04, whose glibc
-#                           matches the CI build); it needs only sh and timeout
+#   AFT_BIND_CHECK_IMAGE    container image; default is mirror.gcr.io/library/ubuntu:22.04
+#                           whose glibc matches the CI build; needs sh and timeout
 #   AFT_BIND_CHECK_WORKDIR  folder in which to create this run's own temporary
 #                           folder (default: $RUNNER_TEMP, $TMPDIR or /tmp); only
 #                           that new folder is removed afterwards
 set -euo pipefail
 
 binary="${1:?usage: check-bind-mount-root.sh <path to a Linux aft binary>}"
-image="${AFT_BIND_CHECK_IMAGE:-ubuntu:22.04}"
+image="${AFT_BIND_CHECK_IMAGE:-mirror.gcr.io/library/ubuntu:22.04}"
 command -v docker >/dev/null 2>&1 || { echo "docker is required" >&2; exit 2; }
 command -v jq >/dev/null 2>&1 || { echo "jq is required" >&2; exit 2; }
 [[ -x "$binary" ]] || { echo "not an executable: $binary" >&2; exit 2; }
