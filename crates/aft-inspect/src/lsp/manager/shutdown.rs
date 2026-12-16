@@ -130,16 +130,15 @@ impl LspManager {
             let result_tx = result_tx.clone();
             std::thread::spawn(move || {
                 let result = client.shutdown();
-                // Do the drop before reporting completion so the registry cannot
-                // briefly report a reaped client as still live after this method
-                // has returned its shutdown summary. The drop also waits for the
-                // child, so a report means the process has been reaped.
+                // Finish client cleanup before publishing the shutdown result,
+                // which can also report that the proxy could not be reaped.
                 drop(client);
                 let _ = result_tx.send((Some(key), pid, result));
             });
         }
         for pid in registered_only {
             let result_tx = result_tx.clone();
+            let launcher_error = pending_processes[&pid].proxy_launcher_reap_error();
             std::thread::spawn(move || {
                 // Detached clients already have a reaping worker. Registry
                 // removal can precede its wait, so only process disappearance
@@ -147,7 +146,7 @@ impl LspManager {
                 while crate::process_identity::is_process_alive(pid) {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                let _ = result_tx.send((None, pid, Ok(())));
+                let _ = result_tx.send((None, pid, launcher_error.map_or(Ok(()), Err)));
             });
         }
         drop(result_tx);
@@ -171,8 +170,12 @@ impl LspManager {
                         Ok(()) => outcome.graceful += 1,
                         Err(err) => {
                             outcome.forced += 1;
+                            outcome.unreaped +=
+                                usize::from(matches!(err, LspError::ProxyNotReaped(_)));
                             if let Some(key) = key {
                                 Self::log_shutdown_error(&key, &err);
+                            } else if matches!(err, LspError::ProxyNotReaped(_)) {
+                                slog_warn!("{err}");
                             }
                         }
                     }
@@ -213,8 +216,13 @@ impl LspManager {
                 // An expired deadline still takes a report that is already queued,
                 // so a late wake-up counts every server reaped in the meantime.
                 match receive(&result_rx, deadline) {
-                    Ok((_, pid, _)) => {
-                        unreaped.remove(&pid);
+                    Ok((_, pid, result)) => {
+                        if unreaped.remove(&pid) {
+                            if let Err(LspError::ProxyNotReaped(message)) = result {
+                                outcome.unreaped += 1;
+                                slog_warn!("{message}");
+                            }
+                        }
                     }
                     Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
                 }
@@ -222,7 +230,7 @@ impl LspManager {
             // Waiting longer would break the ceiling. The dispatcher continues
             // sending kills, and the client workers continue reaping, without
             // holding up the caller. A pending kill is not a completed reap.
-            outcome.unreaped = unreaped.len();
+            outcome.unreaped += unreaped.len();
         }
 
         outcome.elapsed = started.elapsed();

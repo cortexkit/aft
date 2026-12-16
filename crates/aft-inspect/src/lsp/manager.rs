@@ -919,9 +919,9 @@ impl IntoIterator for DrainedLspEvents {
 pub struct LspShutdownAllOutcome {
     pub graceful: usize,
     pub forced: usize,
-    /// Servers assigned to forced termination whose reap was not observed
-    /// before the budget ran out. Kill dispatch and reaping continue off the
-    /// caller's path; if this process exits first, the system reaps them.
+    /// Servers whose reap could not be verified, either because the budget
+    /// ran out or because only a proxy launcher could be tracked. Pending
+    /// kill dispatch and reaping continue off the caller's path.
     pub unreaped: usize,
     pub elapsed: Duration,
 }
