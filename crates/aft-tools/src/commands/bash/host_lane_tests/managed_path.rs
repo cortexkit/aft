@@ -193,13 +193,22 @@ fn sandbox_escape_managed_paths_use_all_user_tier_profiles() {
         stage_configure_sources(sources);
         finish_configure(&ctx, true);
     };
-    let req = worker_request("seq 2", true);
+    let req = worker_request("/usr/bin/seq 2", true);
+    let launch = || {
+        handle_with_preflight(&req, &ctx, |_, _, env| {
+            // Standard checks all PATH links for write access. Keep unrelated
+            // system PATH entries out of this test of the AFT-managed entries.
+            let shims = aft_base::pinned_executable::shims_dir(&base.join("storage"));
+            env.insert("PATH".into(), shims.to_str().unwrap().into());
+            (None, None)
+        })
+    };
     with_backend(Some(ENFORCED), true, || {
         update("credentials", "standard");
-        let id = card(&launch(&req, &ctx));
+        let id = card(&launch());
         assert!(sandbox_escape::make_program_offer(&ctx, &id).is_none());
         update("standard", "standard");
-        let response = launch(&req, &ctx);
+        let response = launch();
         #[cfg(target_os = "macos")]
         assert_header(&output(&ctx, &req, &response));
         #[cfg(target_os = "linux")]
