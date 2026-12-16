@@ -1,6 +1,6 @@
 {
   "crates/aft-shell/src/bash_background/remote_tests.rs": {
-    "lines": 8976,
+    "lines": 8956,
     "reason": "Split remote execution tests by scenario pending; AFT crate split lane."
   },
   "crates/aft/tests/integration/subc_bridge_test.rs": {
