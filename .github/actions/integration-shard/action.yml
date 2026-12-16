@@ -110,6 +110,7 @@ runs:
         ./scripts/rust-test-gate.sh
       env:
         AFT_TEST_DIAG: "1"
+        AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS: "1"
         NEXTEST_TEST_THREADS: "4"
         AFT_GATE_PHASES: nextest
         AFT_NEXTEST_ARCHIVE_FILE: ${{ env.AFT_CI_ARCHIVE_DIR || runner.temp }}/windows-nextest.tar.zst

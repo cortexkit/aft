@@ -23,6 +23,30 @@ pub static PLAIN_RUN_IO_BUDGET_FOR_TEST: std::sync::LazyLock<
     std::sync::Mutex<HashMap<u64, Duration>>,
 > = std::sync::LazyLock::new(Default::default);
 
+#[cfg(feature = "test-hooks")]
+tokio::task_local! {
+    static TOOL_ACCESS_BUDGET_FOR_TEST: Duration;
+}
+
+/// Set the OS-access cap for tool calls submitted by this fixture future.
+/// Each executor job captures the cap in its budget before leaving the task.
+#[cfg(feature = "test-hooks")]
+pub async fn with_tool_access_budget_for_test<T>(
+    cap: Duration,
+    call: impl std::future::Future<Output = T>,
+) -> T {
+    TOOL_ACCESS_BUDGET_FOR_TEST.scope(cap, call).await
+}
+
+pub(super) fn tool_call_io_budget(window: Duration) -> crate::bounded_io::Budget {
+    let budget = crate::bounded_io::Budget::after(window);
+    #[cfg(feature = "test-hooks")]
+    if let Ok(cap) = TOOL_ACCESS_BUDGET_FOR_TEST.try_with(|cap| *cap) {
+        return budget.with_access_budget(cap);
+    }
+    budget
+}
+
 /// Everything one plain (non-deferred) tool-call run needs, kept so a call
 /// held for a consent answer can run again with the approved capabilities.
 #[derive(Clone)]
@@ -119,6 +143,8 @@ impl PlainToolRun {
             };
             let io_budget = if let Some(window) = approved_io_window {
                 let budget = crate::bounded_io::Budget::after(window).capped(reply_deadline);
+                #[cfg(feature = "test-hooks")]
+                let budget = budget.with_access_budget(io_budget.access_budget_for_test());
                 #[cfg(any(test, feature = "test-hooks"))]
                 standalone::note_rerun_budget_for_test(budget.deadline);
                 budget
@@ -1562,7 +1588,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             bind_trust,
             request_id: request_id.clone(),
             ledger_key: ledger_key.clone(),
-            io_budget: crate::bounded_io::Budget::after(plain_run_io_budget(frame.header.corr)),
+            io_budget: tool_call_io_budget(plain_run_io_budget(frame.header.corr)),
             approved_io_window: None,
             reply_deadline: reply_budget.deadline,
         });
@@ -1572,7 +1598,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         let io_budget = consent_run
             .as_ref()
             .map(|run| run.io_budget.clone())
-            .unwrap_or_else(|| crate::bounded_io::Budget::after(Duration::from_secs(25)));
+            .unwrap_or_else(|| tool_call_io_budget(Duration::from_secs(25)));
         phase_trace.mark_executor_submitted();
         // The vault scopes are read once per submitted call, outside the job,
         // from the same identity the job runs with. A launch inside the job
@@ -2008,7 +2034,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         bind_trust,
         request_id: request_id.clone(),
         ledger_key,
-        io_budget: crate::bounded_io::Budget::after(plain_run_io_budget(frame.header.corr)),
+        io_budget: tool_call_io_budget(plain_run_io_budget(frame.header.corr)),
         approved_io_window: None,
         reply_deadline: reply_budget.deadline,
     };

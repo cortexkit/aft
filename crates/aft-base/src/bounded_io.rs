@@ -240,6 +240,10 @@ impl Budget {
         self.access_budget = duration;
         self
     }
+    #[cfg(all(feature = "test-hooks", any(test, feature = "test-support")))]
+    pub fn access_budget_for_test(&self) -> Duration {
+        self.access_budget
+    }
     #[cfg(all(
         any(test, feature = "test-support"),
         any(target_os = "macos", target_os = "linux")

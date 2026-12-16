@@ -592,6 +592,15 @@ if phase_enabled lib; then
   fi
 fi
 
+unit_filter='kind(lib) | kind(bin)'
+integration_filter='kind(test) - binary(=watcher_integration)'
+if [[ "${AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS:-}" == "1" ]]; then
+  # On Windows, run the split aft-subc targets only in the unit shards.
+  subc_split='(package(=aft-subc) & kind(test) & (binary(=consent) | binary(=health_status)))'
+  unit_filter+=" | $subc_split"
+  integration_filter+=" - $subc_split"
+fi
+
 if phase_enabled lib-shard; then
   if [[ "$unit_runner" != "nextest" ]]; then
     gate_error "The lib-shard phase requires AFT_UNIT_TEST_RUNNER=nextest"
@@ -614,12 +623,6 @@ if phase_enabled lib-shard; then
         -E 'kind(bin)' \
         --partition "$AFT_NEXTEST_PARTITION"
   else
-    unit_filter='kind(lib) | kind(bin)'
-    if [[ "${AFT_NEXTEST_INCLUDE_SUBC_SPLIT_TARGETS:-}" == "1" ]]; then
-      # Windows has no general integration shard, so keep running the suites
-      # that used to be part of the aft-subc library harness here.
-      unit_filter+=' | (package(=aft-subc) & kind(test) & (binary(=consent) | binary(=health_status)))'
-    fi
     run_phase "cargo nextest run from unit archive inventory -E '$unit_filter' --partition $AFT_NEXTEST_PARTITION --profile gate" \
       gate_cargo nextest run "${lib_archive_args[@]}" --profile gate \
         -E "$unit_filter" \
@@ -652,7 +655,7 @@ if phase_enabled nextest; then
       extract_nextest_archive_for_prewarm
     run_phase "warm macOS extracted test binaries" \
       ./scripts/warm-macos-nextest-archive.sh
-    nextest_label="cargo nextest run from extracted archive metadata -E kind(test) - binary(=watcher_integration)"
+    nextest_label="cargo nextest run from extracted archive metadata"
     nextest_args+=(
       --cargo-metadata "$AFT_NEXTEST_EXTRACT_TO/target/nextest/cargo-metadata.json"
       --binaries-metadata "$AFT_NEXTEST_EXTRACT_TO/target/nextest/binaries-metadata.json"
@@ -660,13 +663,14 @@ if phase_enabled nextest; then
       --workspace-remap "$PWD"
     )
   elif [[ -n "${AFT_NEXTEST_ARCHIVE_FILE:-}" ]]; then
-    nextest_label="cargo nextest run --archive-file $AFT_NEXTEST_ARCHIVE_FILE -E kind(test) - binary(=watcher_integration)"
+    nextest_label="cargo nextest run --archive-file $AFT_NEXTEST_ARCHIVE_FILE"
     nextest_args+=(--archive-file "$AFT_NEXTEST_ARCHIVE_FILE" --workspace-remap "$PWD")
   else
-    nextest_label="cargo nextest run --features wasm-grammars,test-hooks --workspace -E kind(test) - binary(=watcher_integration)"
+    nextest_label="cargo nextest run --features wasm-grammars,test-hooks --workspace"
     nextest_args+=(--workspace --features wasm-grammars,test-hooks)
   fi
-  nextest_args+=(-E 'kind(test) - binary(=watcher_integration)')
+  nextest_label+=" -E $integration_filter"
+  nextest_args+=(-E "$integration_filter")
   if [[ -n "${AFT_NEXTEST_PARTITION:-}" ]]; then
     nextest_label+=" --partition $AFT_NEXTEST_PARTITION"
     nextest_args+=(--partition "$AFT_NEXTEST_PARTITION")
