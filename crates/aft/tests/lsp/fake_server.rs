@@ -797,6 +797,7 @@ pub(crate) fn main() -> io::Result<()> {
     let mut client_dynamic_pull = false;
     let mut client_disables_pull = false;
     let mut diagnostic_registered = false;
+    let mut pyright_restart_progress = false;
     let mut open_documents: std::collections::BTreeMap<String, (Value, Value)> =
         std::collections::BTreeMap::new();
     // AFT_FAKE_LSP_PYRIGHT_REOPEN_CRASH=1 models Pyright 1.1.414 after a
@@ -1058,6 +1059,8 @@ pub(crate) fn main() -> io::Result<()> {
                         .and_then(Value::as_str)
                         .and_then(|uri| url::Url::parse(uri).ok())
                         .and_then(|uri| uri.to_file_path().ok());
+                    pyright_restart_progress = std::env::var_os("AFT_FAKE_LSP_PYRIGHT_RESTART_PROGRESS").is_some()
+                        && workspace_root.as_ref().is_some_and(|root| root.join("pyrightconfig.json").is_file());
                     let workspace_pull =
                         std::env::var("AFT_FAKE_LSP_WORKSPACE").ok().as_deref() == Some("1");
                     let no_watched_files = std::env::var("AFT_FAKE_LSP_NO_WATCHED_FILES")
@@ -1103,12 +1106,15 @@ pub(crate) fn main() -> io::Result<()> {
                                 != Some("1");
                     }
 
-                    if pull_enabled {
+                    if pull_enabled || pyright_restart_progress {
                         capabilities["diagnosticProvider"] = json!({
                             "interFileDependencies": true,
                             "workspaceDiagnostics": workspace_pull,
                             "identifier": "fake-lsp"
                         });
+                    }
+                    if pyright_restart_progress {
+                        capabilities["executeCommandProvider"] = json!({"commands": ["pyright.restartserver"]});
                     }
 
                     write_response(
@@ -1165,6 +1171,13 @@ pub(crate) fn main() -> io::Result<()> {
                 }
                 "workspace/executeCommand" => {
                     let params = params.as_ref().unwrap();
+                    if pyright_restart_progress && params["command"] == "pyright.restartserver" {
+                        // Keep workspace analysis running without blocking document pulls.
+                        write_request(&mut writer, 20_000, "window/workDoneProgress/create", json!({"token": 17}))?;
+                        write_notification(&mut writer, &Notification::new("$/progress", Some(json!({"token": 17, "value": {"kind": "begin", "title": "Analyzing workspace"}}))))?;
+                        write_response(&mut writer, id, Value::Null)?;
+                        continue;
+                    }
                     if let Some(path) = std::env::var_os("AFT_FAKE_LSP_TYPESCRIPT_SYNC_LOG") {
                         let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
                         writeln!(log, "{params}")?;
