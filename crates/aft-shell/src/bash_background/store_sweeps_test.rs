@@ -205,6 +205,7 @@ fn scheduled_gc_fleet_cost_measurement() {
             false,
         );
         metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
+        metadata.completion_delivered = false;
         metadata.finished_at = Some(time.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64);
         let json = control.join("metadata.json");
         fs::write(&json, serde_json::to_vec(&metadata).unwrap()).unwrap();
