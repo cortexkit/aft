@@ -412,21 +412,14 @@ async fn bash_drain_preserves_the_bridge_detached_error() {
 
 #[tokio::test]
 async fn bash_drain_after_held_reply_preserves_the_one_late_result() {
+    crate::subc::lower_hooks::register();
     let (dir, root) = test_support::test_root("bash-drain-after-held");
     let ctx = ledger_ctx(&dir);
     let executor = Arc::new(crate::context::Executor::new());
     executor.register_actor(root.clone(), ctx.clone());
     let key = fixture_key("already-held");
     let route = route_key(42, 3);
-    let held = wire::build_held_frame(
-        PROTOCOL_VERSION,
-        route,
-        7,
-        control_flags(),
-        "running",
-        Some(json!({"task_id": DRAIN_TASK})),
-    )
-    .unwrap();
+    let held = consent::held_frame(PROTOCOL_VERSION, route, 7, control_flags()).unwrap();
     {
         let db = ctx.db().unwrap();
         let conn = db.lock().unwrap();
@@ -435,9 +428,13 @@ async fn bash_drain_after_held_reply_preserves_the_one_late_result() {
             scope_ref: "session".into(),
             scope_epoch: 1,
         };
-        ledger::admit(&conn, &key, "digest", Some(&scope), State::DispatchStarted).unwrap();
+        ledger::admit(&conn, &key, "digest", Some(&scope), State::Prepared).unwrap();
+        assert!(ledger::hold_permission(&conn, &key, &held.body, false).unwrap());
+        assert!(ledger::transition(&conn, &key, State::Prepared, State::Authorized).unwrap());
+        assert!(
+            ledger::transition(&conn, &key, State::Authorized, State::DispatchStarted).unwrap()
+        );
         ledger::link_task(&conn, &key, DRAIN_TASK).unwrap();
-        ledger::hold_running(&conn, &key, DRAIN_TASK, &held.body, false).unwrap();
     }
     let (edge, _) = LedgerEdge::new();
     edge.calls
@@ -447,40 +444,52 @@ async fn bash_drain_after_held_reply_preserves_the_one_late_result() {
     let metrics = Arc::new(DispatchPathMetrics::new());
     let (out, mut socket) = tokio::sync::mpsc::channel(8);
     let (writer, proxy) = edge.proxy(out, executor, metrics.clone());
-    send_reliable_writer_frame(
-        &writer,
-        &metrics,
-        WriterFrame::held(held, "running", true),
-        "test",
-    )
-    .await
-    .unwrap();
+    send_reliable_writer_frame(&writer, &metrics, held, "test")
+        .await
+        .unwrap();
     assert!(next_frame(&mut socket).await.held_reply);
 
     let mut identity = test_support::route_identity(&root, "session");
-    Arc::get_mut(&mut identity.0).unwrap().role = RouteRole::ToolProviderV1;
+    let bind = Arc::get_mut(&mut identity.0).unwrap();
+    bind.role = RouteRole::ToolProviderV1;
+    bind.held_reply = true;
     drain_bash(&ctx, &metrics, &writer, route, identity).await;
-    let finished = json!({"content":[{"type":"text","text":"command finished"}]});
-    send_reliable_writer_frame(
-        &writer,
-        &metrics,
-        response(42, 3, 7, finished.clone()),
-        "test",
-    )
-    .await
-    .unwrap();
-    wait_for_settled(&ctx, &key).await;
-    drop(writer);
-    proxy.await.unwrap();
-    assert!(
-        socket.recv().await.is_none(),
+    let goodbye = build_goodbye_frame(PROTOCOL_VERSION, 42, 3, 0).unwrap();
+    send_reliable_writer_frame(&writer, &metrics, goodbye, "test")
+        .await
+        .unwrap();
+    assert_eq!(
+        next_frame(&mut socket).await.header.ty,
+        FrameType::Goodbye,
         "the route already saw its final held reply"
     );
+    drop(writer);
+    proxy.await.unwrap();
+    assert!(socket.recv().await.is_none());
 
     let db = ctx.db().unwrap();
+    let conn = db.lock().unwrap();
+    let finished = recorded("command finished");
+    // The permission hold leaves settlement to the attached caller. Drain
+    // must switch settlement to the terminal task write without replying again.
+    let write = ledger::observe_task_with_tool_result_source(
+        &conn,
+        &key.carrier,
+        &key.call_key,
+        DRAIN_TASK,
+        Some(&finished),
+        "ok",
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        write.delivered_held_result,
+        "the already-held call must settle through its task"
+    );
     let page: Value = serde_json::from_slice(
         &ledger::late_results(
-            &db.lock().unwrap(),
+            &conn,
             &key.carrier,
             "restart",
             None,
@@ -495,7 +504,11 @@ async fn bash_drain_after_held_reply_preserves_the_one_late_result() {
     let entries = page["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 1, "{page}");
     assert_eq!(entries[0]["kind"], "result");
-    assert_eq!(entries[0]["result"], finished);
+    assert_eq!(
+        entries[0]["result"]["content"][0]["text"],
+        "command finished"
+    );
+    assert!(entries[0]["result"].get("held").is_none());
 }
 
 #[tokio::test]
