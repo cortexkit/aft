@@ -48,3 +48,23 @@ class MacOSFailureDiagnosticsTests(unittest.TestCase):
         self.assertEqual(list(related), [kill])
         self.assertNotIn(kill, recent)
         self.assertTrue(all(len(line) <= diagnostics.MAX_LINE_BYTES + 1 for line in recent))
+
+    def test_queries_around_recorded_failure_times(self):
+        path = Mock()
+        path.open.return_value = io.BytesIO(
+            b"  marker child iteration 15: /usr/bin/true pid=4242 test_pid=4200 unix_ms=1765925000000: killed by SIGKILL\n"
+            b"  marker child iteration 16: /usr/bin/true pid=4243 test_pid=4200 unix_ms=1765925060000: killed by SIGKILL\n"
+        )
+        pids, times = diagnostics.marker_failures(path)
+        self.assertEqual(times, [1765925000000, 1765925060000])
+        window, described = diagnostics.log_window(times)
+        self.assertEqual(window[0], "--start")
+        self.assertEqual(window[2], "--end")
+        start = diagnostics.datetime.strptime(window[1], "%Y-%m-%d %H:%M:%S").timestamp()
+        end = diagnostics.datetime.strptime(window[3], "%Y-%m-%d %H:%M:%S").timestamp()
+        self.assertEqual(start, 1765925000 - diagnostics.WINDOW_MARGIN_S)
+        self.assertEqual(end, 1765925060 + diagnostics.WINDOW_MARGIN_S)
+        self.assertIn("around the recorded failures", described)
+
+    def test_falls_back_to_recent_window_without_failure_times(self):
+        self.assertEqual(diagnostics.log_window([])[0], ["--last", "20m"])
