@@ -246,7 +246,8 @@ dependencies = [
  "similar",
  "streaming-iterator",
  "subc-client-rs",
- "subc-config",
+ "subc-config 0.1.24",
+ "subc-config 0.2.3",
  "subc-control",
  "subc-os",
  "subc-protocol",
@@ -693,7 +694,7 @@ dependencies = [
  "sha2 0.10.9",
  "similar",
  "subc-client-rs",
- "subc-config",
+ "subc-config 0.2.3",
  "subc-control",
  "subc-os",
  "subc-protocol",
@@ -6390,7 +6391,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "subc-config",
+ "subc-config 0.2.3",
  "subc-control",
  "subc-os",
  "subc-protocol",
@@ -6398,6 +6399,19 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "subc-config"
+version = "0.1.24"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b22a33cf9fc80df2132308aa09c2d3262a5eaae1b7f38b1102f4dde53fa5bb43"
+dependencies = [
+ "regex",
+ "ryu",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -6421,7 +6435,7 @@ checksum = "bda55ab9625a0dd706c1ca459c68bbe4f51688bfb0eb7d63539e98ff238b28bd"
 dependencies = [
  "serde",
  "serde_json",
- "subc-config",
+ "subc-config 0.2.3",
  "subc-protocol",
 ]
 
@@ -6449,7 +6463,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "subc-cgroup",
- "subc-config",
+ "subc-config 0.2.3",
  "subc-control",
  "subc-jobobject",
  "subc-jsonc",
@@ -6524,7 +6538,7 @@ dependencies = [
  "base64 0.22.1",
  "serde",
  "serde_json",
- "subc-config",
+ "subc-config 0.2.3",
 ]
 
 [[package]]

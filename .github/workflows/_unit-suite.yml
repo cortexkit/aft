@@ -418,6 +418,9 @@ jobs:
       - name: Rust CI policy regression tests
         run: python3 scripts/test-ci-rust-quality.py
 
+      - name: Check release core settings validator pin
+        run: python3 scripts/release-installer-assets.py check-settings-validator
+
       - name: Bun lint
         run: bun run lint
 

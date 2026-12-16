@@ -7,6 +7,13 @@ fn validated() -> Schema {
 }
 
 #[test]
+fn config_settings_declaration_matches_release_core() {
+    if let Err(refusal) = subc_config_release_floor::Schema::new(settings_declaration()) {
+        panic!("the subc-config validator in the minimum supported core refused AFT's settings declaration: {refusal:?}");
+    }
+}
+
+#[test]
 fn config_settings_daemon_accepts_legacy_user_config() {
     let schema = validated();
     let mut user = json!({

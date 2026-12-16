@@ -14,11 +14,28 @@ from zipfile import BadZipFile, ZipFile
 
 BINARIES = ("ck-aft",)
 TARGETS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "windows-arm64", "windows-x64")
-# The oldest public CortexKit core release whose daemon accepts this build.
-# AFT's settings declaration carries dependency marks (x-ck-requires,
-# x-ck-shown-when, x-ck-platforms) that only daemon 0.58 and later accept;
-# core 0.24.99 is the first public core release with that daemon.
+# Minimum CortexKit core version advertised in release-manifest.json.
 REQUIRES_CORE = "0.24.99"
+# Record the subc-config version from the core release's Cargo.lock. CI checks
+# this pair against the exact validator pin used by the declaration test.
+CORE_CONFIG_VALIDATORS = {"0.24.99": "0.1.24"}
+
+
+def check_settings_validator() -> None:
+    import tomllib
+
+    expected = CORE_CONFIG_VALIDATORS.get(REQUIRES_CORE)
+    if expected is None:
+        raise ValueError(f"missing subc-config version for requires_core {REQUIRES_CORE}")
+    path = Path(__file__).resolve().parents[1] / "crates/aft-engine/Cargo.toml"
+    manifest = tomllib.loads(path.read_text(encoding="utf-8"))
+    pin = manifest.get("dev-dependencies", {}).get("subc-config-release-floor")
+    if not isinstance(pin, dict) or pin.get("package") != "subc-config" or pin.get("version") != f"={expected}":
+        raise ValueError(
+            f"requires_core {REQUIRES_CORE} needs subc-config-release-floor "
+            f"pinned to subc-config ={expected}; got {pin!r}"
+        )
+    print(f"requires_core {REQUIRES_CORE} matches the subc-config {expected} validator pin")
 
 
 def check_archives(directory: Path) -> list[Path]:
@@ -105,10 +122,13 @@ def main() -> None:
     assembly.add_argument("tag")
     check = commands.add_parser("check-manifest")
     check.add_argument("manifest", type=Path)
+    commands.add_parser("check-settings-validator")
     args = parser.parse_args()
     try:
         if args.command == "assemble":
             assemble(args.directory, args.output, args.tag)
+        elif args.command == "check-settings-validator":
+            check_settings_validator()
         else:
             check_manifest(args.manifest)
             print(f"Validated {args.manifest}")
