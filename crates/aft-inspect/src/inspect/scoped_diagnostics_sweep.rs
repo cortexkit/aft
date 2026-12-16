@@ -27,6 +27,8 @@ use crate::lsp::registry::{servers_for_file, ServerKind};
 use crate::lsp::roots::{RootPathMode, ServerKey};
 use crate::lsp::tsconfig_membership::TsconfigMembershipCache;
 
+mod pyright;
+
 /// The maximum number of scoped files one inspect opens for analysis. Opening a document
 /// makes the server hold and analyze it, so a scope over a whole large tree
 /// is bounded; files past the cap are reported as not examined, with a
@@ -437,6 +439,13 @@ pub(crate) fn sweep_scoped_files_in_pass(
     // another program, say) have not reached the servers, which would
     // otherwise be read as if they had analyzed the files as they are now.
     ctx.forward_queued_watcher_changes();
+    let pyright_refresh = pyright::Refreshes::prepare(
+        &manager,
+        &selected,
+        project_root,
+        approved_folders,
+        deadline,
+    );
     // A check an earlier request expected and that never began is asked for
     // again now, so it can run while the files are opened.
     let mut push_reports = {
@@ -488,6 +497,9 @@ pub(crate) fn sweep_scoped_files_in_pass(
         let keys = keys
             .iter()
             .filter(|key| {
+                if pyright_refresh.failed(key) {
+                    return false;
+                }
                 if lsp
                     .resync_drifted_document(file, std::slice::from_ref(*key))
                     .is_ok()
@@ -961,6 +973,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
             }
         }
     }
+    pyright_refresh.finish(&manager, &selected, &mut sweep);
     for ((file, key), result) in &mut sweep.requested_reports {
         if result.is_err() {
             if let Some((_, reason)) = sweep

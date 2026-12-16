@@ -164,6 +164,16 @@ fn scoped_python_detects_outside_write_to_unopened_ignored_import() {
         "notes/shared/dance.py",
         "def step() -> int: return 1\n",
     );
+    for package in 0..30 {
+        for module in 0..100 {
+            let folder = if package % 2 == 0 { "design" } else { "shared" };
+            write_file(
+                &root,
+                &format!("notes/{folder}/pkg{package}/module{module}.py"),
+                "value: int = 1\n",
+            );
+        }
+    }
     let scope = "notes/design/show.py";
     write_file(
         &root,
@@ -173,10 +183,42 @@ fn scoped_python_detects_outside_write_to_unopened_ignored_import() {
     let ctx = real_pyright_context(&root, binary);
 
     assert_scoped_python_errors(&ctx, "before-import-edit", scope, 1);
+    let key = ServerKey {
+        kind: ServerKind::Python,
+        root: crate::helpers::canonicalize_like_product(&root.join("notes/design")),
+    };
+    let epoch = || {
+        ctx.lsp()
+            .pyright_refresh_epoch_for_test(&key)
+            .expect("Pyright restart command")
+    };
+    let original = epoch();
+    let started = Instant::now();
+    assert_scoped_python_errors(&ctx, "unchanged-import", scope, 1);
+    eprintln!(
+        "warm Pyright inspect (3002 Python files, unchanged): {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        epoch(),
+        original,
+        "unchanged inputs must not restart analysis"
+    );
+
     // Neither AFT nor the inspector opened this file; the project watcher is
     // disabled in the fixture. The second inspect uses the same context.
     fs::write(dependency, "def step() -> str: return 'left'\n").unwrap();
+    let started = Instant::now();
     assert_scoped_python_errors(&ctx, "after-import-edit", scope, 0);
+    eprintln!(
+        "warm Pyright inspect (3002 Python files, edited import): {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        epoch(),
+        (original.0, original.1 + 1),
+        "refresh analysis without replacing the process"
+    );
 }
 
 #[test]
