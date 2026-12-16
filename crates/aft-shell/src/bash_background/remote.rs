@@ -2776,7 +2776,7 @@ impl BgTaskRegistry {
                     weight_hint: requested_vcpus,
                     memory_mib: launch.requested_memory_mib,
                     queue_wait_limit_s: matches!(hard_kill, super::super::HardKill::After(_))
-                        .then_some(timeout_seconds),
+                        .then_some(admission::queue_wait_limit_s(timeout_seconds)),
                     network: launch.requested_network.then_some(Network::Outbound),
                     return_paths: launch.return_paths,
                     ..Default::default()
@@ -2867,10 +2867,10 @@ impl BgTaskRegistry {
                 None => save_retry_request(task, &request)?,
             };
             Some(KeyedSubmission {
-                key: if previous.submission.is_some() {
-                    new_submission_key(&task.task_id)?
-                } else {
+                key: if previous.submission.is_none() && previous.terminal.is_none() {
                     format!("aft:{}", task.task_id)
+                } else {
+                    new_submission_key(&task.task_id)?
                 },
                 created_at_ms: unix_millis(),
                 request_digest: digest,
