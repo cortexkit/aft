@@ -1,12 +1,42 @@
 //! Wire reply for a shell that is still running after its held call ends.
 
 use super::*;
+use crate::bash_background::registry::BashDrainReplyState;
 
-/// The `detached` error for a held call the server completes, answered by the
-/// module loop while AFT restarts. The task ID also goes in the message: the
-/// runner shows the agent only the code and message, so a task ID carried
-/// only in `detail` left the caller unable to watch, read or stop the
-/// command that keeps running.
+/// A tool-provider call ends successfully when AFT takes over delivery of
+/// the running command's completion. Bridge clients still read `detached`.
+pub(super) fn build_drain_detach_reply(
+    target: &drain::BashDetachTarget,
+    identity: &RouteIdentity,
+    route: RouteChannel,
+    corr: u64,
+) -> Result<WriterFrame, SubcError> {
+    let mut reply = if identity.role == tool_provider::RouteRole::ToolProviderV1 {
+        let cached = target.reply_cache.snapshot();
+        let text = detached_call_message(target, &cached);
+        let result = ToolCallResult {
+            response: Response::success(
+                &target.request_id,
+                json!({"task_id": target.task_id, "status": "running", "output": text, "mode": cached.mode}),
+            ),
+            text,
+        };
+        build_tool_response_frame(
+            target.ver,
+            route,
+            corr,
+            target.flags,
+            &result,
+            identity.reply_policy(),
+        )?
+    } else {
+        build_detached_frame(target, route.channel, route.epoch, corr)?.into()
+    };
+    reply.bash_drain_detach = true;
+    Ok(reply)
+}
+
+/// The legacy bridge's transport reply to a restart handoff.
 pub(super) fn build_detached_frame(
     target: &drain::BashDetachTarget,
     channel: u16,
@@ -21,19 +51,20 @@ pub(super) fn build_detached_frame(
         epoch,
         corr,
         serde_json::to_vec(
-            &ErrorBody::new("detached", detached_call_message(target)).with_detail(
-                json!({"task_id": target.task_id, "late_results": target.late_results}),
-            ),
+            &ErrorBody::new(
+                "detached",
+                detached_call_message(target, &target.reply_cache.snapshot()),
+            )
+            .with_detail(json!({"task_id": target.task_id, "late_results": target.late_results})),
         )
         .map_err(SubcError::Json)?,
     )
     .map_err(SubcError::FrameBuild)
 }
 
-/// The text of a `detached` error, formatted only from values the task
+/// The text of a restart handoff, formatted only from values the task
 /// published with its metadata: the module loop must not read task state.
-fn detached_call_message(target: &drain::BashDetachTarget) -> String {
-    let cached = target.reply_cache.snapshot();
+fn detached_call_message(target: &drain::BashDetachTarget, cached: &BashDrainReplyState) -> String {
     format!(
         "{}{}",
         format_detached_call_message(
