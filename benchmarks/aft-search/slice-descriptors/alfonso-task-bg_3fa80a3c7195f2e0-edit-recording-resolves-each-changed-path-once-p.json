@@ -2,6 +2,6 @@
   "slice_class": "non_ranking",
   "targeted_mechanism": "none",
   "kind": "readiness",
-  "fixtures": ["crates/aft-base/src/write_intent.rs", "crates/aft-index/src/data_layer/runtime.rs"],
+  "fixtures": ["harness-goldens"],
   "note": "Edit recording shares canonical parent lookups across listeners without changing checkout membership rules. No changed path matches the ranking fence."
 }
