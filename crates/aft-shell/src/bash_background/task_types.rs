@@ -140,6 +140,8 @@ pub enum TaskRuntime {
 #[derive(Default)]
 pub(super) struct TerminalNotification {
     pub(super) routed: bool,
+    pub(super) inline_watchers: usize,
+    pub(super) deferred_notice: Option<(bool, CompletionTokenPolicy)>,
     /// The normal publisher claimed the push and has not left its callback.
     pub(super) sending_normal_push: bool,
     /// A late watch owns terminal delivery even after its scan clears the
