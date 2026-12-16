@@ -365,8 +365,10 @@ pub(crate) fn sweep_scoped_files_in_pass(
             .filter(|key| {
                 producers.contains(key)
                     && (!covered_by_saved_check(key, file) || rust_ready.contains(key))
-                    && (!matches!(key.kind, ServerKind::TypeScript(_))
-                        || !tsconfig_membership.should_skip_diagnostics(file))
+                    && (!matches!(
+                        key.kind,
+                        ServerKind::TypeScript(_) | ServerKind::TypeScriptNative(_)
+                    ) || !tsconfig_membership.should_skip_diagnostics(file, &key.root))
             })
             .collect::<Vec<_>>();
         (!keys.is_empty()).then(|| (file.clone(), keys))
