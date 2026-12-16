@@ -23,6 +23,8 @@ pub(in crate::subc) struct BashTimingForTest {
     pub(super) inline_settle: BashTestDeadline,
     pub(in crate::subc) reply: BashTestDeadline,
     pub(super) reply_uses_clock: bool,
+    #[cfg(test)]
+    pub(in crate::subc) deadline_detached: tokio::sync::Notify,
     #[cfg(any(test, unix))]
     pub(super) committed: tokio::sync::Notify,
     #[cfg(any(test, unix))]
@@ -73,6 +75,8 @@ impl BashTimingForTest {
             inline_settle: BashTestDeadline::default(),
             reply: BashTestDeadline::default(),
             reply_uses_clock: false,
+            #[cfg(test)]
+            deadline_detached: tokio::sync::Notify::new(),
             #[cfg(any(test, unix))]
             committed: tokio::sync::Notify::new(),
             #[cfg(any(test, unix))]

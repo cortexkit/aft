@@ -246,6 +246,55 @@ fn promotion_after_routed_foreground_exit_queues_one_completion() {
 }
 
 #[test]
+fn promotion_completion_survives_in_flight_foreground_exit() {
+    let storage = tempfile::tempdir().unwrap();
+    let (registry, _db, frames) = registry_with_db_and_frames(storage.path());
+    let task = lifecycle_running_fixture(&registry, &storage);
+    let foreground = {
+        let mut state = task.lock_state().unwrap();
+        state
+            .metadata
+            .mark_terminal(BgTaskStatus::Completed, Some(0), None);
+        assert!(state.metadata.completion_delivered);
+        state.metadata.clone()
+    };
+
+    let (reached_tx, reached_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+    TERMINAL_PUBLICATION_GATES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap()
+        .insert(
+            task.task_id.clone(),
+            KillSignalGate {
+                reached: reached_tx,
+                release: release_rx,
+            },
+        );
+    let promoting = registry.clone();
+    let id = task.task_id.clone();
+    let worker = std::thread::spawn(move || promoting.promote(&id, "session"));
+    reached_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+
+    // The promotion has updated delivery state, but the exit publisher can
+    // still arrive with the foreground snapshot it took before the update.
+    registry.enqueue_completion_from_parts(
+        &foreground,
+        None,
+        Some(&task.paths),
+        true,
+        None,
+        CompletionTokenPolicy::Count,
+    );
+    release_tx.send(()).unwrap();
+    worker.join().unwrap().unwrap();
+
+    assert_eq!(registry.drain_completions().len(), 1);
+    assert_eq!(completed_frame_count(&frames), 1);
+}
+
+#[test]
 fn promotion_while_running_delivers_exactly_one_completion() {
     let storage = tempfile::tempdir().unwrap();
     let (registry, _db, frames) = registry_with_db_and_frames(storage.path());

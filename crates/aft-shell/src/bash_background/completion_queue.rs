@@ -268,7 +268,19 @@ impl BgTaskRegistry {
             let Ok(mut notice) = task.terminal_notification.lock() else {
                 return;
             };
-            if notice.routed || self.awaited_opening(task) {
+            if notice.routed {
+                return;
+            }
+            let Ok(current) = task.lock_state() else {
+                return;
+            };
+            // A foreground exit snapshot suppresses its notice. If promotion
+            // has since made a notice due, leave routing to the promoted snapshot.
+            if (!metadata.notify_on_completion
+                && metadata.completion_delivered
+                && current.metadata.notify_on_completion)
+                || self.awaited_opening(&current.metadata)
+            {
                 return;
             }
             if notice.inline_watchers > 0 {
