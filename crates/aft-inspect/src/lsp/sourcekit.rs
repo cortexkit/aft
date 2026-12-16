@@ -1,6 +1,9 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+
+use aft_base::cache_location::pin_cache_child_directory;
 
 use super::registry::{ServerDef, ServerKind};
 use crate::config::Config;
@@ -108,25 +111,131 @@ pub(super) fn remove_sourcekit_scratch_for_deleted_root(
         if tracked_scratch.path != scratch || !scratch.starts_with(&inspect) {
             continue;
         }
-        // Do not remove a symlinked path here: it may lead outside the inspect cache.
-        let mut skip = false;
-        for directory in [&inspect, &scope, &scratch] {
-            match fs::symlink_metadata(directory) {
-                Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => {
-                    skip = true;
-                    break;
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    skip = true;
-                    break;
-                }
-                Err(error) => return Err(error),
-            }
+        // Keep the scope pinned through deletion so a replacement ancestor
+        // cannot redirect the cleanup.
+        let mut warnings = Vec::new();
+        let mut removed = 0;
+        let result = (|| {
+            let parent = pin_cache_child_directory(&scope)?;
+            let name = OsStr::new(SCRATCH_DIR);
+            let expected = parent.repair_child(name)?.directory_identity()?;
+            parent.repair_remove_child_with_warnings(
+                name,
+                expected,
+                &[],
+                &mut removed,
+                &mut warnings,
+            )
+        })();
+        for warning in warnings {
+            log::warn!("SourceKit scratch cleanup: {warning}");
         }
-        if !skip {
-            fs::remove_dir_all(scratch)?;
+        if let Err(error) = result {
+            if error.kind() != io::ErrorKind::NotFound {
+                log::warn!(
+                    "SourceKit scratch cleanup for {}: {error}",
+                    scratch.display()
+                );
+            }
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    struct ScratchFixture {
+        temp: tempfile::TempDir,
+        cache_root: PathBuf,
+        tracked: [(PathBuf, ScratchPath); 1],
+    }
+
+    impl ScratchFixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let cache_parent = root.join("cache-volume");
+            fs::create_dir(&cache_parent).unwrap();
+            let mut config = Config {
+                storage_dir: Some(root.join("storage")),
+                cache_dir: Some(cache_parent),
+                ..Config::default()
+            };
+            let warning = crate::root_cache::prepare_cache_root_for_test(&mut config);
+            assert!(warning.is_none(), "cache root not enrolled: {warning:?}");
+            let cache_root = crate::root_cache::cache_root(&config);
+            let workspace = root.join("workspace");
+            fs::create_dir(&workspace).unwrap();
+            let scratch = scratch_path(&cache_root, &workspace);
+            fs::remove_dir(&workspace).unwrap();
+            Self {
+                temp,
+                cache_root,
+                tracked: [(workspace, scratch)],
+            }
+        }
+
+        fn scratch(&self) -> &Path {
+            &self.tracked[0].1.path
+        }
+
+        fn clean(&self) {
+            remove_sourcekit_scratch_for_deleted_root(
+                &self.cache_root,
+                &self.tracked[0].0,
+                &self.tracked,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn sourcekit_cleanup_leaves_symlinked_index_alone() {
+        let fixture = ScratchFixture::new();
+        let target = fixture.temp.path().join("external-index");
+        fs::create_dir(&target).unwrap();
+        let marker = target.join("index.mdb");
+        fs::write(&marker, "keep").unwrap();
+        fs::create_dir_all(fixture.scratch().parent().unwrap()).unwrap();
+        symlink(&target, fixture.scratch()).unwrap();
+
+        fixture.clean();
+
+        assert_eq!(fs::read_link(fixture.scratch()).unwrap(), target);
+        assert_eq!(fs::read_to_string(marker).unwrap(), "keep");
+    }
+
+    #[test]
+    fn sourcekit_cleanup_leaves_symlinked_cache_root_alone() {
+        let fixture = ScratchFixture::new();
+        let target = fixture.temp.path().join("external-cache");
+        let scratch_relative = fixture.scratch().strip_prefix(&fixture.cache_root).unwrap();
+        let external_index = target.join(scratch_relative);
+        fs::create_dir_all(&external_index).unwrap();
+        let marker = external_index.join("index.mdb");
+        fs::write(&marker, "keep").unwrap();
+        fs::rename(&fixture.cache_root, fixture.temp.path().join("old-cache")).unwrap();
+        symlink(&target, &fixture.cache_root).unwrap();
+
+        fixture.clean();
+
+        assert_eq!(fs::read_link(&fixture.cache_root).unwrap(), target);
+        assert_eq!(fs::read_to_string(marker).unwrap(), "keep");
+    }
+
+    #[test]
+    fn sourcekit_cleanup_removes_regular_index() {
+        let fixture = ScratchFixture::new();
+        let build = fixture.scratch().join("build");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("index.mdb"), "discard").unwrap();
+
+        fixture.clean();
+
+        assert!(!fixture.scratch().exists());
+        assert!(fixture.scratch().parent().unwrap().is_dir());
+    }
 }
