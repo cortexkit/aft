@@ -532,7 +532,11 @@ impl BgTaskRegistry {
         let memo = super::super::gc_memo::GcMemo::new(root_key.clone());
         let walk = if let Some(mode) = validation {
             gc_batches(&root, root_key, |session| {
-                memo.inspect_listing(session, mode)
+                if scheduled_at.is_some() {
+                    memo.inspect_listing(session, mode)
+                } else {
+                    Listing::Read(None)
+                }
             })
         } else {
             GcWalk::default()

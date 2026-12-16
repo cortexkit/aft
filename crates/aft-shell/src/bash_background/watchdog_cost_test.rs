@@ -1009,10 +1009,11 @@ fn scheduled_gc_skips_quiet_listings_but_revisits_due_and_unconfirmed_tasks() {
     fs::write(&unconfirmed.exit, b"0\n").unwrap();
     let (metadata, foreign) = &mut history[139];
     metadata.completion_delivered = true;
-    crate::file_identity::replace_keeping_times(
-        &foreign.json,
-        &serde_json::to_vec(metadata).unwrap(),
-    );
+    let mut replacement = serde_json::to_vec(metadata).unwrap();
+    let original_len = fs::metadata(&foreign.json).unwrap().len() as usize;
+    assert!(replacement.len() <= original_len);
+    replacement.resize(original_len, b' ');
+    crate::file_identity::replace_keeping_times(&foreign.json, &replacement);
     let foreign = foreign.clone();
     work_counts::reset();
     assert_eq!(run(10), 0);
@@ -1055,13 +1056,13 @@ fn scheduled_gc_skips_quiet_listings_but_revisits_due_and_unconfirmed_tasks() {
 
 #[test]
 fn persisted_gc_retires_stale_delivered_pipe_launches_but_not_ambiguous_starts() {
-    let storage = tempfile::tempdir().unwrap();
-    let registry = BgTaskRegistry::default();
     for (name, delivered, retain_owner) in [
         ("aborted", true, false),
         ("owned", true, true),
         ("undelivered", false, false),
     ] {
+        let storage = tempfile::tempdir().unwrap();
+        let registry = BgTaskRegistry::default();
         let (_, paths) = fixture(storage.path(), name, delivered, 2);
         rewrite_fixture(&paths, |task| {
             task.status = BgTaskStatus::Starting;
@@ -1070,7 +1071,8 @@ fn persisted_gc_retires_stale_delivered_pipe_launches_but_not_ambiguous_starts()
         let _owner = retain_owner.then(|| DbWriteOrder::for_task(name, &paths.task_id));
         assert_eq!(
             registry.maybe_gc_persisted(storage.path()),
-            Ok(usize::from(name == "aborted"))
+            Ok(usize::from(name == "aborted")),
+            "{name} launch"
         );
         assert_eq!(paths.json.exists(), name != "aborted");
     }
