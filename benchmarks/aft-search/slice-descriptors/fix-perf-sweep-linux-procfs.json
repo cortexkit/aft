@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["perf-sweep-linux-process-metrics"],
+  "note": "Perf sweep reads Linux process stats directly from procfs; search ranking and routing are unchanged."
+}
