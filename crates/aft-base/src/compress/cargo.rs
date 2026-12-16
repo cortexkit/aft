@@ -1254,6 +1254,51 @@ error: could not compile `demo` (lib test) due to 1 previous error
     }
 
     #[test]
+    fn cargo_test_total_keeps_finished_binaries_after_abort() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/example-123)\n",
+            "\nrunning 20 tests\n",
+            "     Running tests/foo.rs (target/debug/deps/foo-456)\n",
+            "\nrunning 3 tests\n",
+            "\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "error: 1 target failed:\n    `--lib`\n",
+        );
+
+        let result = compress_test(output, Some(101));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 3 passed, 0 failed, 0 ignored across 1 binary (incomplete: 1 test binary was cut off before reporting a result)"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_keeps_finished_binaries_around_abort() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/example-123)\n",
+            "\nrunning 2 tests\n",
+            "\ntest result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n",
+            "     Running tests/foo.rs (target/debug/deps/foo-456)\n",
+            "\nrunning 20 tests\n",
+            "   Doc-tests example\n",
+            "\nrunning 3 tests\n",
+            "\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "error: 1 target failed:\n    `--test foo`\n",
+        );
+
+        let result = compress_test(output, Some(101));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 4 passed, 0 failed, 1 ignored across 2 binaries (incomplete: 1 test binary was cut off before reporting a result)"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
     fn cargo_test_total_ignores_nested_test_that_exits_before_its_result() {
         let output = concat!(
             "     Running unittests src/lib.rs (target/debug/deps/aft_shell-123)\n",
