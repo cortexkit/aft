@@ -1418,6 +1418,22 @@ impl LspClient {
             // can be distinguished from an ordinary source diagnostic.
             command.env("VSCODE_NLS_CONFIG", r#"{"locale":"en"}"#);
         }
+        // The VS Code Pyright extension invokes its restart command directly.
+        // Pyright handles it even when its initialize command list is empty.
+        let is_pyright_launcher = kind == ServerKind::Python
+            && binary
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    [
+                        "pyright-langserver",
+                        "pyright-langserver.cmd",
+                        "pyright-langserver.exe",
+                        "pyright-langserver.bat",
+                    ]
+                    .iter()
+                    .any(|launcher| launcher.eq_ignore_ascii_case(name))
+                });
         #[cfg(not(windows))]
         let mut command = command.build();
         #[cfg(not(windows))]
@@ -1721,7 +1737,7 @@ impl LspClient {
             diagnostic_input_generation: 0,
             next_id: AtomicI64::new(1),
             diagnostic_caps: None,
-            supports_pyright_restart: false,
+            supports_pyright_restart: is_pyright_launcher,
             pyright_scoped_inputs: None,
             diagnostic_registrations,
             allow_diagnostic_registration,
@@ -1921,7 +1937,7 @@ impl LspClient {
             .cloned()
             .unwrap_or_else(|| serde_json::to_value(&result.capabilities).unwrap_or(Value::Null));
         self.diagnostic_caps = Some(parse_diagnostic_capabilities(&caps_value));
-        self.supports_pyright_restart = result
+        self.supports_pyright_restart |= result
             .capabilities
             .execute_command_provider
             .as_ref()

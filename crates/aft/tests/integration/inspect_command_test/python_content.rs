@@ -206,7 +206,7 @@ fn scoped_python_detects_outside_write_to_unopened_ignored_import() {
     );
 
     // Neither AFT nor the inspector opened this file; the project watcher is
-    // disabled in the fixture. The second inspect uses the same context.
+    // disabled in the fixture. Inspect again in the same context.
     fs::write(dependency, "def step() -> str: return 'left'\n").unwrap();
     let started = Instant::now();
     assert_scoped_python_errors(&ctx, "after-import-edit", scope, 0);
