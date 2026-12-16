@@ -622,6 +622,7 @@ async function initializePluginForDirectory(input: Parameters<Plugin>[0]) {
         return {
           success: true,
           status: "not_initialized",
+          startup_state: "not_started",
           verified_directory: verifiedDir,
           message: NOT_STARTED_STATUS_TEXT,
         };
@@ -635,6 +636,7 @@ async function initializePluginForDirectory(input: Parameters<Plugin>[0]) {
       return {
         success: true,
         status: "not_initialized",
+        startup_state: "not_started",
         ...(verifiedDir ? { verified_directory: verifiedDir } : {}),
         message: NOT_STARTED_STATUS_TEXT,
       };
