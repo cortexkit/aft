@@ -1,4 +1,5 @@
 use super::*;
+use aft_engine::test_bridge::bash_remote::ReplyBudgetTestExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const SESSION: &str = "quiet-watch";
@@ -15,6 +16,10 @@ struct QuietWatch {
 
 impl QuietWatch {
     fn start(reply_window: Duration) -> Self {
+        Self::start_with_budget(|now| ReplyBudget::with_deadline(now, now + reply_window))
+    }
+
+    fn start_with_budget(budget: impl FnOnce(Instant) -> ReplyBudget) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let ctx = Arc::new(crate::test_context(
             Box::new(crate::parser::TreeSitterProvider::new()),
@@ -48,14 +53,10 @@ impl QuietWatch {
             "worker_session":true, "params":{"task_id":task}
         }))
         .unwrap();
-        let now = Instant::now();
+        let budget = budget(Instant::now());
         let outcome = {
             let _installed = crate::executor::install_job_cancellation(token.clone());
-            handle_deferred_with_budget(
-                &request,
-                ctx.clone(),
-                crate::commands::blocking_wait::ReplyBudget::with_deadline(now, now + reply_window),
-            )
+            handle_deferred_with_budget(&request, ctx.clone(), budget)
         };
         let DispatchOutcome::Deferred(pending) = outcome else {
             panic!("watch should wait")
@@ -127,15 +128,23 @@ fn bash_watch_keepalive_stalled_state_read_goes_silent() {
 
 #[test]
 fn bash_watch_keepalive_does_not_extend_reply_deadline() {
-    let started = Instant::now();
-    let mut h = QuietWatch::start(Duration::from_secs(2));
-    for at in [30_000, 60_000, 90_000] {
-        h.tick(at);
+    static REPLY_MS: AtomicU64 = AtomicU64::new(0);
+    let mut h = QuietWatch::start_with_budget(|now| {
+        ReplyBudget::with_deadline(now, now + Duration::from_secs(2)).with_manual_clock(&REPLY_MS)
+    });
+    // Progress and reply time are independent. Wait for each keepalive before
+    // advancing the reply clock, so all three are sent before the cutoff.
+    for (reply_ms, progress_ms) in [(500, 30_000), (1000, 60_000), (1999, 90_000)] {
+        REPLY_MS.store(reply_ms, Ordering::SeqCst);
+        h.tick(progress_ms);
     }
+    REPLY_MS.store(2000, Ordering::SeqCst);
+    h.token.wake_waiters();
     let response = h.result();
     assert_eq!(response.data["status"], "running", "{response:?}");
     assert_eq!(response.data["waited"]["reason"], "timeout", "{response:?}");
-    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(response.data["waited"]["limit_ms"], 2000, "{response:?}");
+    assert_eq!(response.data["waited"]["elapsed_ms"], 2000, "{response:?}");
 }
 
 #[test]
