@@ -1055,6 +1055,67 @@ fn scheduled_gc_skips_quiet_listings_but_revisits_due_and_unconfirmed_tasks() {
 }
 
 #[test]
+fn watchdog_cost_persisted_gc_restarts_unfinished_shallow_lap_when_deep_audit_is_due() {
+    use super::super::gc_cursor::GC_ENTRY_BUDGET;
+
+    let storage = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    let history: Vec<_> = (0..=GC_ENTRY_BUDGET)
+        .map(|index| fixture(storage.path(), &format!("quiet-{index}"), false, 2))
+        .collect();
+    let tick = Instant::now();
+    let wall = SystemTime::now();
+    let run = |minute: u64| {
+        work_counts::reset();
+        let deleted = registry
+            .scheduled_gc_persisted(
+                storage.path(),
+                tick + Duration::from_secs(minute * 60),
+                || wall,
+            )
+            .unwrap();
+        assert!(work_counts::get().gc_entries <= GC_ENTRY_BUDGET);
+        deleted
+    };
+    let cold_finish = (0..10)
+        .find(|&minute| {
+            assert_eq!(run(minute), 0);
+            gc_health(storage.path()).laps_completed == 1
+        })
+        .expect("initial deep audit did not finish");
+
+    let deep_due = cold_finish + 60;
+    assert_eq!(run(deep_due - 1), 0);
+    assert_eq!(work_counts::get().gc_entries, GC_ENTRY_BUDGET);
+    let shallow = gc_health(storage.path());
+    assert_eq!(
+        shallow.last_pass_tasks, 0,
+        "quiet listings were not skipped"
+    );
+    assert_eq!(shallow.laps_completed, 1, "shallow lap already finished");
+
+    // The shallow slice skipped the first budget of session listings. Change
+    // every session so the test doesn't depend on directory iteration order.
+    for (mut metadata, paths) in history.iter().cloned() {
+        metadata.completion_delivered = true;
+        let mut replacement = serde_json::to_vec(&metadata).unwrap();
+        replacement.resize(fs::metadata(&paths.json).unwrap().len() as usize, b' ');
+        crate::file_identity::replace_keeping_times(&paths.json, &replacement);
+    }
+
+    (deep_due..deep_due + 10)
+        .find(|&minute| {
+            run(minute);
+            gc_health(storage.path()).laps_completed == 2
+        })
+        .expect("deep audit did not finish after interrupting the shallow lap");
+    assert!(
+        history.iter().all(|(_, paths)| !paths.json.exists()),
+        "the first lap to finish after the deadline missed quiet sessions"
+    );
+}
+
+#[test]
 fn persisted_gc_retires_stale_delivered_pipe_launches_but_not_ambiguous_starts() {
     for (name, delivered, retain_owner) in [
         ("aborted", true, false),
