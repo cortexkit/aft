@@ -227,6 +227,55 @@ impl BgTaskRegistry {
         Some(self.snapshot_with_terminal_cache(&task, preview_bytes))
     }
 
+    /// Prefer the bounded completion preview for an owning terminal watch.
+    pub fn apply_terminal_watch_preview(&self, session_id: &str, snapshot: &mut BgTaskSnapshot) {
+        if !snapshot.info.status.is_terminal() || snapshot.info.mode != BgMode::Pipes {
+            return;
+        }
+        let Some(task) = self.task_for_session(&snapshot.info.task_id, session_id) else {
+            return;
+        };
+        let Ok(state) = task.lock_state() else {
+            return;
+        };
+        let metadata = state.metadata.clone();
+        drop(state);
+        let has_placeholders = metadata
+            .completion_has_secret_placeholders
+            .unwrap_or_else(|| {
+                !crate::bash_background::secrets::labels(&metadata.command).is_empty()
+            });
+        if metadata.completion_has_env_secrets.is_none()
+            && metadata.completion_has_non_ticket_env_secrets.is_none()
+            && metadata.completion_ticket_digest.is_none()
+            && !has_placeholders
+            && task
+                .completion_secrets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none()
+        {
+            // Without a recorded environment, the notice withholds the capture.
+            // Keep the preview this session is already authorized to read via status.
+            return;
+        }
+        let mut preview = self.saved_completion_preview(&metadata).unwrap_or_else(|| {
+            let cache = self.ensure_terminal_output_cache(&task);
+            self.completion_output(&metadata, cache.as_ref(), Some(&task.paths))
+        });
+        if snapshot.info.status == BgTaskStatus::Failed {
+            self.deduplicate_remote_refusal(
+                &metadata,
+                &mut preview.output_preview,
+                &mut snapshot.info.status_reason,
+                true,
+            );
+        }
+        snapshot.output_preview = preview.output_preview;
+        snapshot.output_truncated = preview.output_truncated;
+        snapshot.bash_output_list_envelope = preview.bash_output_list_envelope;
+    }
+
     /// Read existing task facts and output without adopting, polling, renewing,
     /// acknowledging, or populating output caches. If the task is not already
     /// registered, read its session's persisted bundle without starting recovery
