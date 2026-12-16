@@ -294,6 +294,10 @@ fn scoped_diagnostics_explains_external_python_workspace() {
 
 #[test]
 fn scoped_diagnostics_names_swift_in_ignored_sibling_package() {
+    if aft::lsp::registry::resolve_lsp_binary("sourcekit-lsp", None, &[]).is_none() {
+        eprintln!("SKIP scoped_diagnostics_names_swift_in_ignored_sibling_package: SourceKit-LSP is unavailable");
+        return;
+    }
     let (_temp, root) = fixture_project();
     write_file(&root, "README.md", "# Session project\n");
     let sibling = root.with_file_name("sibling-checkout");
@@ -306,11 +310,12 @@ fn scoped_diagnostics_names_swift_in_ignored_sibling_package() {
          let package = Package(name: \"WatchReplay\", targets: [\n\
          .testTarget(name: \"WatchReplayTests\", path: \"Tests\")])\n",
     );
-    write_file(
+    let swift = write_file(
         &package,
         "Tests/Mutex.swift",
         "import XCTest\nfinal class MutexTests: XCTestCase { func testMutex() {} }\n",
     );
+    let swift = diagnostic_path(&crate::helpers::canonicalize_like_product(&swift));
     for args in [
         &["init", "--quiet"][..],
         &[
@@ -360,7 +365,7 @@ fn scoped_diagnostics_names_swift_in_ignored_sibling_package() {
             })
             .to_string(),
         );
-        println!("{id}: {response:#}");
+        println!("{id}: {}", response["text"].as_str().unwrap_or_default());
         response
     });
     for response in replies {
@@ -373,6 +378,17 @@ fn scoped_diagnostics_names_swift_in_ignored_sibling_package() {
                 assert!(
                     text.starts_with("PARTIAL: Swift wasn't checked for errors"),
                     "{text}"
+                );
+                assert!(
+                    response["gaps"].as_array().unwrap().iter().any(|gap| {
+                        gap["kind"] == "uncovered_file"
+                            && gap["file"] == swift
+                            && gap["cause"]["producer"] == "sourcekit-lsp"
+                            && gap["cause"]["reason"]
+                                .as_str()
+                                .is_some_and(|reason| !reason.is_empty())
+                    }),
+                    "{response:#}"
                 );
             }
             Some("fresh") => {
