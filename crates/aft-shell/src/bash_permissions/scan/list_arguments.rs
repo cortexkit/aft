@@ -262,6 +262,10 @@ mod tests {
         .2
     }
 
+    mod saved_option_regressions {
+        include!("list_arguments/saved_option_regressions.rs");
+    }
+
     #[test]
     fn list_arguments_flag_visible_indirect_names_without_opening_them() {
         let project = tempfile::tempdir().unwrap();
