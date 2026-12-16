@@ -15,6 +15,10 @@ use std::{
 /// system tree (including nested system folders). macOS per-user temporary
 /// trees remain eligible. Unknown home/volume identity stays file-only.
 pub fn directory_scope(grant: &AccessGrant) -> AccessGrant {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(answer) = TEST_PROBE_ANSWER.get() {
+        return directory_scope_with_probe(grant, |_, _| answer);
+    }
     directory_scope_with(grant, directory_is_root_alias)
 }
 
@@ -92,6 +96,28 @@ test_support_visibility! {
 pub(crate) const DIRECTORY_SCOPE_MEMO_TTL: Duration = Duration::from_secs(60);
 }
 pub(crate) type DirectoryScopeAnswer = Result<bool, &'static str>;
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static TEST_PROBE_ANSWER: std::cell::Cell<Option<DirectoryScopeAnswer>> = const { std::cell::Cell::new(None) };
+}
+
+/// Supply an answer for fresh directory probes on this thread. The normal
+/// memo still applies, so tests should use a directory unique to the fixture.
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_directory_scope_probe_answer<T>(
+    answer: Result<bool, &'static str>,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<DirectoryScopeAnswer>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_PROBE_ANSWER.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_PROBE_ANSWER.replace(Some(answer)));
+    run()
+}
 
 #[rustfmt::skip]
 test_support_visibility! {
