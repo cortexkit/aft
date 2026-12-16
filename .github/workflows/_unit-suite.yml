@@ -248,7 +248,8 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
-    timeout-minutes: 25
+    # Three bounded archive attempts can take 30 minutes including backoff.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -329,10 +330,9 @@ jobs:
     needs: unit-linux-nextest-archive
     # Spawned ck-subc release binaries need glibc 2.39 (Ubuntu 24.04).
     runs-on: ubuntu-24.04
-    # Setup and the archive download alone took 9 to 15 minutes on a slow
-    # hosted runner (main, 4 Dec), and the checkout resume tests run for minutes
-    # each, so 20 minutes cut two healthy shards off mid-run.
-    timeout-minutes: 30
+    # Allow up to 30 minutes to recover the archive and still leave time for
+    # the libtest partition, including the slow checkout resume tests.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       max-parallel: 3
@@ -431,6 +431,7 @@ jobs:
         run: |
           bash scripts/test-ci-sccache-start.sh
           python3 -m unittest discover -s scripts/lib -p test_workflow_gates.py -v
+          python3 -m unittest scripts.lib.test_ci_download_artifact -v
           python3 -m unittest discover -s scripts/lib -p test_ci_rustc_cache.py -v
           python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_macos_integration_archive.py -v
@@ -672,7 +673,8 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    # Allow up to 30 minutes to recover the archive before running the shard.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/integration-shard
@@ -685,7 +687,7 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/integration-shard
@@ -698,7 +700,7 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/integration-shard
@@ -2338,7 +2340,8 @@ jobs:
     if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
-    timeout-minutes: 25
+    # Allow up to 15 minutes to recover the archive before running the shard.
+    timeout-minutes: 30
     env:
       CARGO_BUILD_JOBS: "2"
     steps:
@@ -2370,7 +2373,7 @@ jobs:
     if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       CARGO_BUILD_JOBS: "2"
     steps:
@@ -2402,7 +2405,7 @@ jobs:
     if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       CARGO_BUILD_JOBS: "2"
     steps:

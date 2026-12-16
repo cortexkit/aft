@@ -215,6 +215,7 @@ jobs:
           python3 scripts/test-ci-rust-quality.py
           bash scripts/test-ci-sccache-start.sh
           python3 -m unittest discover -s scripts/lib -p test_workflow_gates.py -v
+          python3 -m unittest scripts.lib.test_ci_download_artifact -v
           python3 -m unittest discover -s scripts/telemetry -p test_mac_cost_gate.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_rustc_cache.py -v
           python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
@@ -245,6 +246,9 @@ jobs:
   unit:
     name: Unit
     uses: ./.github/workflows/_unit-suite.yml
+    permissions:
+      contents: read
+      actions: read
     with:
       storm_profile_probe: ${{ github.event_name == 'workflow_dispatch' && inputs.storm_profile_probe == true }}
       soak_lane: ${{ inputs.soak_lane || '' }}
@@ -256,6 +260,7 @@ jobs:
     uses: ./.github/workflows/_unit-suite.yml
     permissions:
       contents: read
+      actions: read
     with:
       windows_arm64_only: true
       soak_lane: ${{ inputs.soak_lane || '' }}
