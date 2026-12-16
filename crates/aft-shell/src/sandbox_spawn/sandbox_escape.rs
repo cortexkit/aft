@@ -172,6 +172,8 @@ pub(super) struct EscapeCardApproval {
     pub(super) programs: Option<std::collections::BTreeSet<PathBuf>>,
     #[cfg(unix)]
     pub(super) offer: Option<std::sync::Arc<ProgramOffer>>,
+    #[cfg(unix)]
+    pub(super) retained_image: bool,
 }
 
 #[cfg(any(unix, windows))]
@@ -184,6 +186,8 @@ impl EscapeCardApproval {
             programs: None,
             #[cfg(unix)]
             offer: None,
+            #[cfg(unix)]
+            retained_image: false,
         }
     }
 

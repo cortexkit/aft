@@ -78,9 +78,9 @@ fn sandbox_escape_saves_and_uses_programs_with_enforced_managed_shims() {
                 &crate::bash_background::task_storage_dir(&ctx),
                 req.session(),
             );
-            // The card holds its image unlaunched; a completed command's
-            // image may already have been reclaimed by the watchdog.
-            assert!(fs::read_dir(session).unwrap().any(|entry| {
+            // The temporary image used for analysis is never left in a payload
+            // waiting on an approval card.
+            assert!(!fs::read_dir(session).unwrap().any(|entry| {
                 entry
                     .unwrap()
                     .path()
@@ -99,6 +99,10 @@ fn sandbox_escape_saves_and_uses_programs_with_enforced_managed_shims() {
                 programs,
                 [Path::new("/usr/bin/seq").canonicalize().unwrap()]
             );
+            let mut once = req.clone();
+            once.params["params"]["permissions_granted"] = json!([id]);
+            sandbox_escape::approve_worker_grant(&ctx, &id);
+            assert_eq!(output(&ctx, &once, &launch(&once, &ctx)).trim(), "1\n2");
             grant_paths(&ctx, &project, &programs);
             let response = launch(&req, &ctx);
             assert_header(&output(&ctx, &req, &response));

@@ -87,6 +87,7 @@ pub(in crate::sandbox_spawn) fn mint_host_escalation_grant_at(
 pub struct EscapePayload {
     task: Option<ResolvedTask>,
     environment: ChildEnvironment,
+    retained_image: bool,
 }
 
 impl EscapePayload {
@@ -98,15 +99,20 @@ impl EscapePayload {
         let task = persistence::allocate_task_layout(storage_dir, session_id)
             .map_err(|error| format!("failed to allocate escalation payload bundle: {error}"))?;
         let environment = task_payload_environment(&task, base);
-        let payload = Self {
+        Ok(Self {
             task: Some(task),
             environment,
-        };
+            retained_image: false,
+        })
+    }
+
+    pub fn retain_image_for_analysis(&mut self) -> Result<(), String> {
         // PATH analysis must see the actual retained shim. An absent shim
         // could make it resolve a program that the task image later shadows.
-        crate::pinned_executable::with_task_image(payload.task_io(), || ())
+        crate::pinned_executable::with_task_image(self.task_io(), || ())
             .map_err(|error| format!("failed to retain task startup image: {error}"))?;
-        Ok(payload)
+        self.retained_image = true;
+        Ok(())
     }
 
     pub fn environment(&self) -> &ChildEnvironment {
@@ -157,6 +163,9 @@ impl EscapePayload {
         analysis: Option<Analysis>,
         now: Instant,
     ) -> Result<String, String> {
+        if self.retained_image {
+            return Err("a new escape card must not hold an analysis image".into());
+        }
         let mut approval = EscapeCardApproval::at_mint();
         let pin_prefix = analysis.map_or_else(String::new, |analysis| {
             approval.programs = Some(analysis.programs);
@@ -182,6 +191,7 @@ impl EscapePayload {
     ) -> Result<String, String> {
         let mut approval = EscapeCardApproval::at_mint();
         approval.approved_escape_card = true;
+        approval.retained_image = self.retained_image;
         let pin_prefix = crate::bash_background::escape_output::launch_prefix(analysis.pin_prefix);
         self.mint(
             ctx,
@@ -274,6 +284,7 @@ fn check_escalation_grant(
         String,
         Option<Arc<crate::shell_env_provider::PreflightLayout>>,
         Arc<str>,
+        bool,
     ),
     EscalationRefusal,
 > {
@@ -312,6 +323,7 @@ fn check_escalation_grant(
         grant.task_id.clone(),
         preflight,
         grant.pin_prefix.clone(),
+        grant.escape_card.retained_image,
     ))
 }
 
@@ -321,7 +333,7 @@ pub(in crate::sandbox_spawn) fn consume_host_escalation_grant_at(
     attempt: &HostEscalationAttempt,
     now: Instant,
 ) -> Result<PreparedTask, EscalationRefusal> {
-    let (digest, session_dir, task_id, preflight, pin_prefix) = {
+    let (digest, session_dir, task_id, preflight, pin_prefix, retained_image) = {
         let mut store = ctx.escalation_grants().inner_lock();
         let checked = check_escalation_grant(&mut store, principal, attempt, now);
         let unclaimable = store.take_unclaimable_payloads(now);
@@ -348,13 +360,19 @@ pub(in crate::sandbox_spawn) fn consume_host_escalation_grant_at(
         Some(digest),
         true,
     )
-    .map(|prepared| {
+    .and_then(|prepared| {
+        // A one-time card can wait minutes for a decision. Create its image only
+        // after approval and payload verification, not while the card is pending.
+        if !retained_image {
+            crate::pinned_executable::with_task_image(&prepared.0.paths.io_dir, || ())
+                .map_err(|error| format!("failed to retain task startup image: {error}"))?;
+        }
         *prepared
             .0
             .provider_preflight
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = preflight;
-        prepared
+        Ok(prepared)
     })
     .map_err(|_| EscalationRefusal::DigestMismatch)
 }

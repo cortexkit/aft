@@ -30,6 +30,12 @@ pub(super) struct Prepared {
     backend: Option<ManagedPathBackend>,
 }
 
+impl Prepared {
+    fn needs_analysis_image(&self) -> bool {
+        !self.managed_path.is_empty() && self.backend.is_some()
+    }
+}
+
 fn managed_path_backend() -> Option<ManagedPathBackend> {
     #[cfg(test)]
     if let Some(backend) = TEST_BACKEND.with(std::cell::Cell::get) {
@@ -150,12 +156,15 @@ impl Escape<'_> {
         let Some(db) = self.ctx.db() else {
             return Ok(None);
         };
-        let payload = EscapePayload::prepare(
+        let mut payload = EscapePayload::prepare(
             self.task_storage,
             self.session,
             &prepared.snapshot.environment,
         )
         .map_err(escalation_error)?;
+        if prepared.needs_analysis_image() && payload.retain_image_for_analysis().is_err() {
+            return Ok(None);
+        }
         let Some(known_roots) = bound_roots(self.ctx) else {
             return Ok(None);
         };
@@ -320,17 +329,30 @@ impl Escape<'_> {
     }
 
     fn mint_card(&self, prepared: &Prepared) -> Result<String, String> {
-        let payload = EscapePayload::prepare(
-            self.task_storage,
-            self.session,
-            &prepared.snapshot.environment,
-        )?;
+        let new_payload = || {
+            EscapePayload::prepare(
+                self.task_storage,
+                self.session,
+                &prepared.snapshot.environment,
+            )
+        };
+        let mut payload = new_payload()?;
+        let temporary_image = prepared.needs_analysis_image();
         let analysis = (|| {
+            if temporary_image {
+                payload.retain_image_for_analysis().ok()?;
+            }
             let known_roots = bound_roots(self.ctx)?;
             let db = self.ctx.db()?;
             let conn = db.lock().ok()?;
             self.analyze(&conn, &payload, prepared, &known_roots)
         })();
+        if temporary_image {
+            // A launch already covered by saved approvals keeps its analyzed
+            // image. A payload waiting on a one-time card must not hold one.
+            drop(payload);
+            payload = new_payload()?;
+        }
         payload.mint_card(
             self.ctx,
             self.principal,

@@ -417,7 +417,7 @@ impl BgTaskRegistry {
             (spawn_plan.with_prepared_task(prepared), task)
         };
         let layout_cleanup = UncommittedLayout::new(&task_layout);
-        // A verified host escape retained its image before binding the payload.
+        // A verified host escape already retained its image during grant handling.
         if !spawn_plan.is_native_launcher()
             && !matches!(spawn_plan.policy(), SpawnPlan::Host { .. })
         {
