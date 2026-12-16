@@ -259,10 +259,18 @@ impl BgTaskRegistry {
             // Keep the preview this session is already authorized to read via status.
             return;
         }
-        let preview = self.saved_completion_preview(&metadata).unwrap_or_else(|| {
+        let mut preview = self.saved_completion_preview(&metadata).unwrap_or_else(|| {
             let cache = self.ensure_terminal_output_cache(&task);
             self.completion_output(&metadata, cache.as_ref(), Some(&task.paths))
         });
+        if snapshot.info.status == BgTaskStatus::Failed {
+            self.deduplicate_remote_refusal(
+                &metadata,
+                &mut preview.output_preview,
+                &mut snapshot.info.status_reason,
+                true,
+            );
+        }
         snapshot.output_preview = preview.output_preview;
         snapshot.output_truncated = preview.output_truncated;
         snapshot.bash_output_list_envelope = preview.bash_output_list_envelope;
