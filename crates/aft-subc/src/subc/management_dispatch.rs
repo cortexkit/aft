@@ -9,7 +9,8 @@ pub(super) enum ManagementAdmission {
     FlowOnly,
     /// Cingulate's route: the `permissions/v1` operations and nothing else.
     PermissionsOnly,
-    /// Phone and simulator operator routes have read-only shell authority only.
+    /// Callosum-attested operator routes serve shells/v1 only. Phones and
+    /// paired Desktop can stop tasks; simulators can only observe them.
     ShellsOnly,
     /// The catalog's display module may request display reads;
     /// each read still checks the caller against the catalog's single module

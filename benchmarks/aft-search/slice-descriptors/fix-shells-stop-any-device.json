@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Admits shell stops on Callosum-attested phone and paired Desktop routes. Search routing, candidates, and ranking are unchanged."
+}
