@@ -341,7 +341,7 @@ try {
         Pop-Location
     }
     $bash = Join-Path $gitDir 'bin\bash.exe'
-    $bashCommand = 'printf ''MXC_GIT_BASH %s\n' "$BASH_VERSION"'
+    $bashCommand = 'printf ''MXC_GIT_BASH %s\n'' "$BASH_VERSION"'
     & (Join-Path $gitDir 'cmd\git.exe') --version
     if ($LASTEXITCODE -ne 0) { throw "Portable git --version exited $LASTEXITCODE" }
 
