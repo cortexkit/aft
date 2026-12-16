@@ -443,6 +443,7 @@ jobs:
           python3 --version
           python3 -m unittest discover -s scripts/lib -p test_merge_queue_workflow.py -v
           python3 -m unittest discover -s scripts/lib -p test_landing_policy.py -v
+          python3 -m unittest discover -s scripts/lib -p test_docker_ci_images.py -v
           bash scripts/land-pr.test.sh
           bash scripts/release-ci-gate.test.sh
 
