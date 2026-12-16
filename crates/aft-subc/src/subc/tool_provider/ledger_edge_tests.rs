@@ -320,6 +320,7 @@ async fn bash_drain_detaches_ledger_before_reply_and_goodbye() {
     assert_eq!(result["structuredContent"]["task_id"], DRAIN_TASK);
     assert_eq!(result["structuredContent"]["status"], "running");
     assert_eq!(result["structuredContent"]["output"], message);
+    assert_eq!(result["structuredContent"]["mode"], "pipes");
     let row = row(&ctx, &key).unwrap();
     assert_eq!(row.state, State::DispatchStarted);
     let db = ctx.db().unwrap();
