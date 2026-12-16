@@ -2462,6 +2462,7 @@ fn diagnostics_unknown_causes(diagnostics: &Value) -> Option<Vec<InspectIncomple
                 Some(
                     "cargo_check_disabled_for_worker"
                         | crate::inspect::diagnostics_category::UNSUPPORTED_DIAGNOSTICS_REASON_CODE
+                        | crate::inspect::diagnostics_category::EXCLUDED_BY_TSCONFIG_REASON_CODE
                         | OUTSIDE_PROJECT_REASON_CODE
                 )
             );
