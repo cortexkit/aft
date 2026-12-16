@@ -740,31 +740,41 @@ async fn drain_detaches_keyed_and_keyless_calls_and_retains_only_real_exit() {
         .bind(1, 1, "broca", Some(stamp("broca", 1)), false)
         .await;
     daemon.bind(2, 1, "direct", None, false).await;
-    let keyed = daemon
-        .start(1, 1, gated_shell(&root, Some("drained")))
-        .await;
+    let mut keyed_call = gated_shell(&root, Some("drained"));
+    let gate = keyed_call["arguments"]["command"].as_str().unwrap();
+    keyed_call["arguments"]["command"] = json!(format!("{gate}; printf 'command finished'"));
+    let keyed = daemon.start(1, 1, keyed_call).await;
     let plain = daemon.start(2, 1, gated_shell(&root, None)).await;
-    running_task(&mut daemon, 1, keyed).await;
-    running_task(&mut daemon, 2, plain).await;
+    let (_, keyed_task) = running_task(&mut daemon, 1, keyed).await;
+    let (_, plain_task) = running_task(&mut daemon, 2, plain).await;
+    let tasks = [
+        keyed_task["task_id"].as_str().unwrap(),
+        plain_task["task_id"].as_str().unwrap(),
+    ];
     daemon.drain().await;
-    let mut tasks = vec![];
-    for (channel, corr, late) in [(1, keyed, true), (2, plain, false)] {
+    for ((channel, corr), task) in [(1, keyed), (2, plain)].into_iter().zip(tasks) {
         let reply = daemon.reply(channel, corr).await;
-        assert_eq!(reply.header.ty, FrameType::Error, "{}", body(&reply));
         let response = body(&reply);
-        assert_eq!(response["code"], "detached", "{response}");
-        // The runner shows only the code and message, so the message itself
-        // names the task that keeps running across the restart.
-        let task = response["detail"]["task_id"].as_str().unwrap();
-        let message = response["message"].as_str().unwrap();
+        assert_eq!(reply.header.ty, FrameType::Response, "{response}");
+        assert_eq!(response["isError"], false, "{response}");
+        assert!(response.get("held").is_none(), "{response}");
+        assert_eq!(response["content"][0]["type"], "text", "{response}");
+        let message = response["content"][0]["text"].as_str().unwrap();
         assert!(
             message.starts_with(&format!(
                 "call detached; command still running in the background as {task}. "
-            )) && message.contains(&format!("bash_status({{ taskId: \"{task}\" }})")),
+            )) && message.contains(&format!("bash_status({{ taskId: \"{task}\" }})"))
+                && message.contains("\nDetached because AFT is restarting."),
             "{response}"
         );
-        assert_eq!(response["detail"]["late_results"], late);
-        tasks.push(response["detail"]["task_id"].as_str().unwrap().to_owned());
+        // A direct route keeps the structured launch result; Broca gets text only.
+        if channel == 2 {
+            let launch = &response["structuredContent"];
+            assert_eq!(launch["task_id"], task, "{response}");
+            assert_eq!(launch["status"], "running", "{response}");
+            assert_eq!(launch["output"], message, "{response}");
+            assert_eq!(launch["mode"], "pipes", "{response}");
+        }
     }
     for (index, task) in tasks.iter().enumerate() {
         let records = task_metadata(&root);
@@ -833,7 +843,9 @@ async fn drain_detaches_keyed_and_keyless_calls_and_retains_only_real_exit() {
     assert_eq!(page["entries"][0]["call_key"], "drained");
     assert_eq!(page["entries"][0]["kind"], "result");
     assert!(
-        !page.to_string().contains("\"code\":\"detached\""),
+        page["entries"][0]["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("command finished")),
         "{page}"
     );
     daemon
