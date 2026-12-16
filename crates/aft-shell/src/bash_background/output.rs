@@ -407,7 +407,9 @@ fn cap_test_verdict(
     }
     let mut required = vec![false; lines.len()];
     let mut empty = vec![false; lines.len()];
+    let mut leading_failure_end = None;
     if let Some(verdict) = verdict {
+        leading_failure_end = verdict.leading_failure_end;
         for index in verdict.required {
             required[index] = true;
         }
@@ -468,6 +470,7 @@ fn cap_test_verdict(
     );
     let mut context = PiecedText::default();
     let mut essentials = Vec::new();
+    let mut leading_count = 0;
     let mut context_lines = 0;
     let mut counted_empty = false;
     for (index, line) in lines.iter().enumerate() {
@@ -478,6 +481,9 @@ fn cap_test_verdict(
             }
             if required[index] {
                 essentials.push((Some(line_range.start), *line));
+                if leading_failure_end.is_some_and(|end| index <= end) {
+                    leading_count += 1;
+                }
             } else {
                 essentials.push((None, empty_summary.as_str()));
                 counted_empty = true;
@@ -490,16 +496,19 @@ fn cap_test_verdict(
             context.copy(input, line_range);
         }
     }
-    let essentials = cap_required_lines(
-        input,
-        &essentials,
-        if completion_preview {
-            usize::MAX
-        } else {
-            essentials_budget
-        },
-    );
-    let available = threshold.saturating_sub(essentials.text.len() + marker.len() + 2);
+    let budget = if completion_preview {
+        usize::MAX
+    } else {
+        essentials_budget
+    };
+    // The Cargo compressor can put a failure before successful test output.
+    // Reserve that prefix before budgeting the other verdicts and context.
+    let (leading, essentials) = essentials.split_at(leading_count);
+    let leading = cap_required_lines(input, leading, budget);
+    let leading_bytes = leading.text.len() + usize::from(!leading.text.is_empty());
+    let essentials = cap_required_lines(input, essentials, budget.saturating_sub(leading_bytes));
+    let available =
+        threshold.saturating_sub(leading_bytes + essentials.text.len() + marker.len() + 2);
     // Keep the familiar head plus up to twenty final context lines, bounded by
     // the compressor tail window. Mandatory verdict lines do not spend that
     // window, and the actual last command line is already in essentials.
@@ -562,7 +571,14 @@ fn cap_test_verdict(
         capped.insert("\n");
     }
     capped.append(essentials);
-    Some(capped)
+    if leading.text.is_empty() {
+        Some(capped)
+    } else {
+        let mut output = leading;
+        output.insert("\n");
+        output.append(capped);
+        Some(output)
+    }
 }
 
 // The test verdict already protects each selected panic location. Preserve
@@ -1383,6 +1399,47 @@ mod tests {
                 preview.text.lines().any(|visible| visible == line),
                 "lost the complete {region} region warning"
             );
+        }
+    }
+
+    #[test]
+    fn cargo_show_output_failure_leads_capped_bash_previews() {
+        use crate::compress::{compress_with_registry_exit_code, toml_filter::FilterRegistry};
+
+        let input = include_str!("../../../aft-base/tests/fixtures/cargo_test_show_output.txt")
+            .replace("{SUCCESS_OUTPUT}", &"family inventory row\n".repeat(1200))
+            .replace(
+                "{EVENTS}",
+                &"LogEvent { outcome: interrupted }, ".repeat(60),
+            );
+        let compressed = compress_with_registry_exit_code(
+            "cargo test --no-fail-fast -- --show-output",
+            &input,
+            Some(101),
+            &FilterRegistry::default(),
+        );
+
+        for preview in [
+            cap_final_output_preserving(&compressed.text, None, &[], true),
+            cap_completion_output(&compressed.text, false),
+        ] {
+            assert!(preview.truncated);
+            assert!(preview.text.starts_with("---- store_actor::"));
+            assert!(preview.text.contains("startup_shapes.rs:83:9:"));
+            assert!(preview
+                .text
+                .contains("expected one warm-pass summary, got ["));
+            assert!(preview.text.contains("\nfailures:\n    store_actor::"));
+            let first_verdict = preview
+                .text
+                .lines()
+                .find(|line| line.starts_with("test result:"));
+            assert!(first_verdict
+                .unwrap()
+                .starts_with("test result: FAILED. 1448 passed; 1 failed;"));
+            assert!(preview
+                .text
+                .ends_with("lib/bin executed=1814 ignored=13 excluded=0 binaries=3"));
         }
     }
 
