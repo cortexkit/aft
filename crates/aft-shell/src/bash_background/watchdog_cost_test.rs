@@ -990,7 +990,7 @@ fn scheduled_gc_skips_quiet_listings_but_revisits_due_and_unconfirmed_tasks() {
     });
     let tick = Instant::now();
     let wall = SystemTime::now();
-    let run = |minute| {
+    let run = |minute: u64| {
         registry
             .scheduled_gc_persisted(
                 storage.path(),
