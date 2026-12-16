@@ -265,6 +265,8 @@ try {
     }
     if ($werService -and $werService.StartType -eq 'Disabled') { Set-Service WerSvc -StartupType Manual }
     [MxcStackdumpCollector]::Start([IO.Path]::GetTempPath(), $stackdumpDir)
+    # The test binary runs outside cargo, so give it the variable cargo would set.
+    $env:CARGO_MANIFEST_DIR = (Resolve-Path 'crates/aft').Path
     Push-Location (Join-Path $PWD 'crates/aft')
     try {
         while ($runs -lt $maxRuns -and $failures -lt $maxFailures) {
