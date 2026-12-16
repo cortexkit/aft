@@ -522,8 +522,14 @@ fn health_section_sizes(label: &str, metrics: &serde_json::Map<String, Value>) {
 
 #[test]
 fn health_building_fleet_keeps_process_sections() {
-    for count in [52, 100] {
-        let mut metrics = recovered_overflow_health_fleet();
+    // Keep room for examples independent of live process telemetry. On Linux
+    // another test can warm the shared allocator cache and add jemalloc stats.
+    for (count, budget, expected_examples) in [
+        (52, HEALTH_METRICS_BUDGET_BYTES, 3),
+        (100, HEALTH_METRICS_BUDGET_BYTES, 3),
+        // The tighter budget fits the process sections and group counts, but no paths.
+        (52, 2700, 0),
+    ] {
         let roots = (0..count)
             .map(|index| {
                 json!({
@@ -536,12 +542,33 @@ fn health_building_fleet_keeps_process_sections() {
                 })
             })
             .collect::<Vec<_>>();
-        metrics.insert("roots".into(), json!(roots));
-        metrics.insert("root_count".into(), json!(count));
-        metrics.insert("actor_count".into(), json!(count));
-        metrics.insert("healthy_roots".into(), json!(0));
-        metrics.insert("warming_roots".into(), json!(count));
-        metrics.insert("root_details_omitted".into(), json!(0));
+        let memory_roots = (0..5)
+            .map(|index| {
+                (
+                    format!("/workspace/{}/{}/project-{index:03}", "a".repeat(64), "b".repeat(64)),
+                    json!({"attributed_bytes": 9_999_999, "status": "ready", "memory_measured_age_ms": 1234}),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        let mut metrics = json!({
+            "roots": roots, "root_count": count, "actor_count": count,
+            "healthy_roots": 0, "warming_roots": count, "root_details_omitted": 0,
+            "memory": {"rss_bytes": 187_654_321, "roots": memory_roots, "roots_total": 5,
+                "jemalloc": {"accounting_source": "jemalloc", "allocated": 42_345_678,
+                    "active": 45_678_901, "resident": 65_432_100, "retained": 84_321_000}},
+            "lsp": {"applicability_totals": {"hits": 2000, "misses": 20},
+                "applicability_by_root": {"/workspace/lsp-a": {"hits": 1000, "misses": 10},
+                    "/workspace/lsp-b": {"hits": 1000, "misses": 10}},
+                "applicability_roots_total": 2, "applicability_roots_omitted": 0},
+            "sqlite": {"open_connections": 12, "open_by_store": {"callgraph": 4}},
+            "runtime": {"live_actor_roots": count, "open_routes": 42},
+            "bus": {"connected": true, "published": 1234},
+            "runner_notices": {"completions_awaiting_retry": 2, "pending_unresolved": 1},
+            "large_reads": seventeen_active_large_read_sites(),
+        })
+        .as_object()
+        .unwrap()
+        .clone();
         let process = [
             "memory",
             "lsp",
@@ -551,10 +578,14 @@ fn health_building_fleet_keeps_process_sections() {
             "runner_notices",
         ]
         .map(|key| (key, metrics[key].clone()));
-        health_section_sizes(&format!("{count}-building before"), &metrics);
-        budget_health_metrics(&mut metrics);
-        health_section_sizes(&format!("{count}-building after"), &metrics);
-        assert!(serde_json::to_vec(&metrics).unwrap().len() <= HEALTH_METRICS_BUDGET_BYTES);
+        let before = serde_json::to_vec(&metrics).unwrap().len();
+        assert!(before > budget);
+        budget_health_metrics_with_limits(&mut metrics, budget, HEALTH_REPLY_HARD_LIMIT_BYTES);
+        let after = serde_json::to_vec(&metrics).unwrap().len();
+        assert!(
+            after <= budget,
+            "{count} roots: {after} bytes exceeds {budget}"
+        );
         for (key, original) in process {
             assert_ne!(metrics[key]["omitted"], true, "{key}");
             if key == "lsp" {
@@ -572,11 +603,16 @@ fn health_building_fleet_keeps_process_sections() {
         let group = &metrics["root_groups"][0];
         assert_eq!(group["count"], count);
         assert_eq!(group["callgraph_store"]["status"], "building");
-        let examples = group["examples"].as_array().unwrap().len();
-        assert!((1..=count.min(3)).contains(&examples));
+        let examples = group
+            .get("examples")
+            .map_or(0, |paths| paths.as_array().unwrap().len());
+        assert_eq!(
+            examples, expected_examples,
+            "{count} roots, {budget} bytes: {group}"
+        );
         assert_eq!(group["examples_omitted"], count - examples);
         let once = metrics.clone();
-        budget_health_metrics(&mut metrics);
+        budget_health_metrics_with_limits(&mut metrics, budget, HEALTH_REPLY_HARD_LIMIT_BYTES);
         assert_eq!(metrics, once);
     }
 }
