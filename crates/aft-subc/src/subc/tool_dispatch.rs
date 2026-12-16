@@ -157,6 +157,10 @@ impl PlainToolRun {
             let _task_identity =
                 crate::bash_background::task_identity_scope(Some(identity_for_run.task_identity()));
             let observation_only = carrier_read_only::restricted(&identity_for_run);
+            let run_id = identity_for_run
+                .run_owner
+                .as_ref()
+                .map(|owner| owner.run_id.as_str());
             phase_trace.mark_job_admitted();
             log_ctx::with_session(Some(identity_for_run.session.clone()), || {
                 // Both the tool's run and the reply's finishing use the trace.
@@ -219,6 +223,7 @@ impl PlainToolRun {
                                         &dispatch,
                                         Some(&finalizer),
                                         trace.as_mut(),
+                                        run_id,
                                     )
                                 },
                             )
@@ -295,12 +300,8 @@ impl PlainToolRun {
                 // not to whichever harness configured this shared root last.
                 let harness = identity_for_run.harness.clone();
                 // A codemode program's edits are tagged with its run.
-                let run_id = identity_for_run
-                    .run_owner
-                    .as_ref()
-                    .map(|owner| owner.run_id.clone());
                 crate::backup::with_request_harness(&harness, || {
-                    crate::backup::with_request_run(run_id.as_deref(), || {
+                    crate::backup::with_request_run(run_id, || {
                         call_policy::with_tool_call_policy(
                             ctx,
                             &identity_for_run,
