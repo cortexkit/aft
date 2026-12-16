@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import time
+from time import monotonic, sleep
 from urllib.parse import urlencode
 
 
@@ -24,7 +24,7 @@ class DownloadError(Exception):
 
 
 def run_phase(deadline, label, command, **kwargs):
-    remaining = deadline - time.monotonic()
+    remaining = deadline - monotonic()
     try:
         if remaining <= 0:
             raise subprocess.TimeoutExpired(command, remaining)
@@ -62,7 +62,7 @@ def verify_zstd(deadline, archive):
 
 
 def download_attempt(repo_api, run_id, token, name, dest, zstd_name, seconds):
-    deadline = time.monotonic() + seconds
+    deadline = monotonic() + seconds
     query = urlencode({"name": name})
     listing = curl(deadline, "Artifact lookup", f"{repo_api}/actions/runs/{run_id}/artifacts?{query}", token=token)
     ids = [artifact["id"] for artifact in json.loads(listing)["artifacts"]
@@ -100,7 +100,7 @@ def retry_download(repo_api, run_id, token, name, dest, zstd_name, seconds):
     for attempt, pause in enumerate((0, *RETRY_PAUSES), 1):
         if pause:
             print(f"Waiting {pause} s before the next artifact attempt", flush=True)
-            time.sleep(pause)
+            sleep(pause)
         print(f"Downloading {name!r} (attempt {attempt} of 3, deadline {seconds} s)", flush=True)
         try:
             download_attempt(repo_api, run_id, token, name, dest, zstd_name, seconds)

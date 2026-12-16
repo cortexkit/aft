@@ -115,7 +115,7 @@ class ArtifactDownloadTests(unittest.TestCase):
 
     def test_429_then_success_retries_without_forwarding_api_token_to_blob(self):
         self.lookup_failures = 1
-        with patch.object(download.time, "sleep") as sleep:
+        with patch.object(download, "sleep") as sleep:
             self.assertEqual(download.retry_download(*self.args, "", 5), 0)
         sleep.assert_called_once_with(60)
         self.assertEqual([auth for _, auth in self.requests], ["Bearer test-token"] * 3 + [None])
@@ -124,7 +124,7 @@ class ArtifactDownloadTests(unittest.TestCase):
 
     def test_corrupt_zip_fails_closed_after_three_attempts(self):
         self.zip_body = b"not a zip file"
-        with patch.object(download.time, "sleep") as sleep:
+        with patch.object(download, "sleep") as sleep:
             self.assertEqual(download.retry_download(*self.args, "", 5), 1)
         self.assertEqual([call.args for call in sleep.call_args_list], [(60,), (120,)])
         self.assertEqual(sum(path == "/blob" for path, _ in self.requests), 3)

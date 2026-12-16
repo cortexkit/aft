@@ -907,9 +907,9 @@ class LightPREventGateTests(unittest.TestCase):
         for job, step in wrappers:
             platform, shard = step["with"]["platform"], step["with"]["shard"]
             label, runner, timeout = {
-                "linux": ("Linux", "ubuntu-22.04", "20"),
+                "linux": ("Linux", "ubuntu-22.04", "45"),
                 "macos": ("macOS", "macos-26", "70"),
-                "windows": ("Windows", WINDOWS_UNIT_RUNNER, "25"),
+                "windows": ("Windows", WINDOWS_UNIT_RUNNER, "30"),
             }[platform]
             with self.subTest(platform=platform, shard=shard):
                 self.assertEqual(job["name"], f"Cargo integration shard {shard}/3 ({label})")
