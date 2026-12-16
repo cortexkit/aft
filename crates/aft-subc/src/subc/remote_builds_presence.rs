@@ -41,6 +41,7 @@ impl Presence {
             return None;
         };
         let mut listed = BTreeSet::new();
+        let mut missing_declarations = false;
         for entry in modules {
             let id = &entry.module_id;
             match capability_claim(entry, crate::exec_remote::CAPABILITY) {
@@ -56,7 +57,7 @@ impl Presence {
                 None if matches!(self, Self::Listed { providers, .. } if providers.contains(id)) => {
                     listed.insert(id.clone());
                 }
-                None => {}
+                None => missing_declarations = true,
             }
         }
         if !listed.is_empty() {
@@ -72,6 +73,11 @@ impl Presence {
             if !remaining.is_zero() {
                 return Some(remaining);
             }
+        } else if missing_declarations {
+            // Without a known provider ID, an entry missing declarations could
+            // be a restarting Remote Builds module.
+            *self = Self::Unknown;
+            return None;
         }
         *self = Self::Absent;
         None

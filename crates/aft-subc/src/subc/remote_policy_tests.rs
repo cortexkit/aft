@@ -1594,6 +1594,16 @@ mod catalog_runon_log_tests {
         catalog_entry("alternate-runner", state, &["exec-remote/v1"])
     }
 
+    fn restarting_without_declarations() -> CatalogEntry {
+        serde_json::from_value(json!({
+            "module_id": "alternate-runner",
+            "state": "restarting",
+            "roles": [],
+            "control_ops": []
+        }))
+        .unwrap()
+    }
+
     fn fetch_with_presence(case: &Case, presence: &Presence) -> (Value, Vec<String>) {
         with_test_presence(presence, || {
             crate::logging::capture_log_lines(|| {
@@ -1646,17 +1656,30 @@ mod catalog_runon_log_tests {
     }
 
     #[test]
+    fn omitted_claims_are_unknown_without_a_known_provider() {
+        let case = Case::enabled();
+        let mut presence = Presence::default();
+        let now = Instant::now();
+        let incomplete = [
+            catalog_entry("other-module", "running", &[]),
+            restarting_without_declarations(),
+        ];
+        assert_eq!(presence.observe(Some(&incomplete), now), None);
+        assert!(offers_runon(&fetch_with_presence(&case, &presence).0));
+
+        assert_eq!(presence.observe(Some(&incomplete[..1]), now), None);
+        assert!(!offers_runon(&fetch_with_presence(&case, &presence).0));
+
+        assert_eq!(presence.observe(Some(&incomplete), now), None);
+        assert!(offers_runon(&fetch_with_presence(&case, &presence).0));
+    }
+
+    #[test]
     fn listed_id_survives_omitted_claims_but_not_explicit_withdrawal() {
         let case = Case::enabled();
         let mut presence = Presence::default();
         let now = Instant::now();
-        let undeclared = [serde_json::from_value(json!({
-            "module_id": "alternate-runner",
-            "state": "restarting",
-            "roles": [],
-            "control_ops": []
-        }))
-        .unwrap()];
+        let undeclared = [restarting_without_declarations()];
         assert_eq!(
             presence.observe(Some(&[listed_provider("running")]), now),
             None
