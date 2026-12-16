@@ -88,7 +88,7 @@ pub struct RequesterRecord {
 
 /// Phone responses use camelCase around the nested request, whose fields stay
 /// snake_case. The contract tests decode both shapes.
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PhoneRecord {
     pub kind: CardKind,
@@ -98,7 +98,7 @@ pub struct PhoneRecord {
     pub metadata: serde_json::Map<String, Value>,
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 pub enum AnswerRecord {
@@ -210,7 +210,7 @@ fn preflight(
     (!sandbox_active()).then(|| unavailable(request_id))
 }
 
-pub(in crate::subc) fn dispatch_with_setting(
+pub fn dispatch_with_setting(
     dispatch: DispatchFn,
     mut request: RawRequest,
     ctx: &AppContext,
@@ -436,11 +436,7 @@ fn fields(call_key: &str, permission: &Permission) -> CardFields {
     }
 }
 
-pub(super) fn request_params(
-    call_key: &str,
-    permission: &Permission,
-    card_check: CardCheck,
-) -> Value {
+pub fn request_params(call_key: &str, permission: &Permission, card_check: CardCheck) -> Value {
     let request = CardRequest {
         kind: CardKind::SandboxEscape,
         require_presence: (card_check == CardCheck::TapAndCheck).then_some(true),
@@ -504,7 +500,7 @@ fn answered_by_person(record: &RequesterRecord) -> bool {
 
 /// Prepare a sandbox card in the same access_asks row machinery as a shell
 /// permission. The row's added variant remains readable as Shell by old builds.
-pub(super) fn prepare(
+pub fn prepare(
     conn: &rusqlite::Connection,
     identity: &RouteIdentity,
     tool: &str,

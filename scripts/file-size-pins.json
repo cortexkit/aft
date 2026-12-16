@@ -35,10 +35,6 @@
     "lines": 7731,
     "reason": "Split GitHub shim policy and commands pending; AFT crate split lane."
   },
-  "crates/aft-subc/src/subc/consent_tests.rs": {
-    "lines": 8168,
-    "reason": "Split consent tests by policy scenario pending; AFT crate split lane."
-  },
   "crates/aft/tests/integration/inspect_command_test.rs": {
     "lines": 7244,
     "reason": "Split inspect integration tests by diagnostic area pending; AFT crate split lane."

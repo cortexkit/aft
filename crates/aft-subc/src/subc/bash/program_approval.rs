@@ -1,53 +1,53 @@
 use super::*;
 use crate::subc::{access_grants, consent, secret_consent, stop_session};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Default)]
-pub(in crate::subc) struct DenialHandoffGate {
-    pub(in crate::subc) ready: Notify,
-    pub(in crate::subc) release: Notify,
-    pub(in crate::subc) done: Notify,
-    pub(in crate::subc) terminal: StdMutex<Option<bool>>,
+pub struct DenialHandoffGate {
+    pub ready: Notify,
+    pub release: Notify,
+    pub done: Notify,
+    pub terminal: StdMutex<Option<bool>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 tokio::task_local! {
-    pub(in crate::subc) static TEST_DENIAL_HANDOFF: Arc<DenialHandoffGate>;
+    pub static TEST_DENIAL_HANDOFF: Arc<DenialHandoffGate>;
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(any(test, feature = "test-hooks"), unix))]
 tokio::task_local! {
     static TEST_BASH_TIMING: Arc<BashTimingForTest>;
 }
 
-#[cfg(all(test, unix))]
-pub(in crate::subc) struct ProgramReplyWindowForTest(Arc<BashTimingForTest>);
+#[cfg(all(feature = "test-hooks", unix))]
+pub struct ProgramReplyWindowForTest(Arc<BashTimingForTest>);
 
-#[cfg(all(test, unix))]
+#[cfg(all(feature = "test-hooks", unix))]
 impl ProgramReplyWindowForTest {
-    pub(in crate::subc) fn new() -> Self {
+    pub fn new() -> Self {
         Self(BashTimingForTest::new(Instant::now()))
     }
 
-    pub(in crate::subc) async fn scope<F: std::future::Future>(&self, call: F) -> F::Output {
+    pub async fn scope<F: std::future::Future>(&self, call: F) -> F::Output {
         TEST_BASH_TIMING.scope(self.0.clone(), call).await
     }
 
-    pub(in crate::subc) async fn armed(&self) {
+    pub async fn armed(&self) {
         self.0.reply.armed.notified().await;
     }
 
-    pub(in crate::subc) fn expire(&self) {
+    pub fn expire(&self) {
         self.0.reply.fire.notify_one();
     }
 
-    pub(in crate::subc) async fn expire_startup_after_registration(&self) -> String {
+    pub async fn expire_startup_after_registration(&self) -> String {
         self.0.committed.notified().await;
         self.0.startup.fire.notify_one();
         self.0.task_id.lock().unwrap().take().unwrap()
     }
 
-    pub(in crate::subc) fn hold_startup_response(response: &Response) {
+    pub fn hold_startup_response(response: &Response) {
         if let Some(task) = response.data["task_id"]
             .as_str()
             .filter(|_| response.success)
@@ -60,7 +60,7 @@ impl ProgramReplyWindowForTest {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(feature = "test-hooks", unix))]
 impl Drop for ProgramReplyWindowForTest {
     fn drop(&mut self) {
         BashTimingForTest::release(&self.0.result);
@@ -127,9 +127,9 @@ pub(super) fn submit(
     remote_source: crate::subc::remote_policy::RemoteSource,
     reply_budget: crate::blocking_wait::ReplyBudget,
 ) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     let handoff = TEST_DENIAL_HANDOFF.try_with(Clone::clone).ok();
-    #[cfg(all(test, unix))]
+    #[cfg(all(any(test, feature = "test-hooks"), unix))]
     let timing = TEST_BASH_TIMING.try_with(Clone::clone).ok();
     let executor = executor.clone();
     let completion_tx = completion_tx.clone();
@@ -221,9 +221,9 @@ pub(super) fn submit(
                         approved_budget,
                     )
                 };
-                #[cfg(all(test, unix))]
+                #[cfg(all(any(test, feature = "test-hooks"), unix))]
                 with_bash_timing_for_test(timing.clone(), submit);
-                #[cfg(not(all(test, unix)))]
+                #[cfg(not(all(any(test, feature = "test-hooks"), unix)))]
                 submit();
                 rx
             });
@@ -393,7 +393,7 @@ pub(super) fn submit(
         if result.is_none() && handed_off.load(Ordering::SeqCst) {
             return;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(gate) = &handoff {
             gate.ready.notify_one();
             gate.release.notified().await;
@@ -406,7 +406,7 @@ pub(super) fn submit(
                 .as_ref()
                 .is_some_and(|result| handoff.matches_reply(&result.response))
         });
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(gate) = &handoff {
             *gate.terminal.lock().unwrap() = Some(result.is_some());
             gate.done.notify_one();

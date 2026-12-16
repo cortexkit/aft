@@ -6,7 +6,7 @@ use subc_transport::read_frame;
 /// control failure.
 const FIRST_VIEW_RETRY_MIN: Duration = Duration::from_secs(1);
 const FIRST_VIEW_RETRY_MAX: Duration = Duration::from_secs(30);
-pub(in crate::subc) const PROJECT_SETTINGS_CAPABILITY: &str = "config.settings.projects/v1";
+pub const PROJECT_SETTINGS_CAPABILITY: &str = "config.settings.projects/v1";
 
 pub(super) enum FirstViewError {
     Waiting(&'static str),
