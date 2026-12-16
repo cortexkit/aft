@@ -1195,7 +1195,10 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         // Path checks refuse grant-dependent access; shells disclose
                         // the missing grants and use only currently effective authority.
                         let decoded = if !ledger_waited && !management_routes.contains_key(&route) {
-                            match ledger_edge.defer_after_step(decoded, routes_for_call, &executor, &writer_tx, &dispatch_path_metrics, step_resume) {
+                            match ledger_edge.defer_after_step(decoded, routes_for_call, &executor, &writer_tx, &dispatch_path_metrics, tool_provider::LedgerPrerequisites {
+                                step_resume,
+                                database_waits: Some(&mut database_waits),
+                            }) {
                                 Ok(()) => continue,
                                 Err(decoded) => decoded,
                             }

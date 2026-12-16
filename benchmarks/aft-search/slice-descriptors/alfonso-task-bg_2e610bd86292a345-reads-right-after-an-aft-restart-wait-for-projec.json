@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "readiness",
+  "fixtures": ["harness-goldens"],
+  "note": "Bounded project database readiness wait before durable tool-call admission; no retrieval or ranking change."
+}
