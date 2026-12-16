@@ -1371,6 +1371,7 @@ pub struct BashDrainReplyState {
     pub(crate) runner_completion_offers: usize,
     pub execution_note: Option<String>,
     pub deadline: Option<(HardKillDeadline, u64)>,
+    pub mode: BgMode,
     pub inputs_captured: Option<bool>,
     /// A remote task's job ID and phase, so a reply formatted on the module
     /// loop can name the build-server job without reading task state.
@@ -1413,6 +1414,7 @@ impl BashDrainReplyCache {
             .runner_completion_offers
             .max(metadata.runner_completion_offers);
         published.deadline = deadline;
+        published.mode = metadata.mode.clone();
         published.inputs_captured = inputs_captured;
         published.remote = metadata.remote.as_ref().map(remote::RemoteProgress::of);
         published.uncaptured_terminal_facts = terminal_facts;
