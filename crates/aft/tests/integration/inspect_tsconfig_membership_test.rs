@@ -369,9 +369,8 @@ fn inspect_diagnostics_detail_surfaces_without_sections_param() {
 
 /// Self-suppression: when there are no diagnostics, the always-on path must NOT
 /// inject an empty `details.diagnostics` — the clean payload stays detail-free
-/// so a green inspect costs no extra tokens. Uses a tsconfig-EXCLUDED file
-/// (the server never pulls it → zero diagnostics) to reach the no-items state
-/// without a fake-server knob.
+/// so a green inspect costs no extra tokens. Scope to a directory whose only
+/// source file is excluded by tsconfig, so the walk has no candidates.
 #[test]
 fn inspect_diagnostics_zero_items_has_no_details_without_sections() {
     let (_temp_dir, root) = fixture_project();
@@ -391,8 +390,7 @@ fn inspect_diagnostics_zero_items_has_no_details_without_sections() {
     let ctx = configured_context(&root);
     configure_fake_typescript_lsp(&ctx);
 
-    // Excluded file, NO `sections` — zero diagnostics, so the always-on path
-    // must not inject an empty diagnostics detail array.
+    // Warm a report for the excluded file to ensure it does not add a finding.
     let file = root.join("packages/pkg/src/foo.test.ts");
     warm_scope_lsp(
         &ctx,
@@ -404,12 +402,13 @@ fn inspect_diagnostics_zero_items_has_no_details_without_sections() {
         json!({
             "id": "inspect-diagnostics-zero-no-sections",
             "command": "inspect",
-            "scope": "packages/pkg/src/foo.test.ts",
+            "scope": "packages/pkg/src",
             "topK": 20,
         }),
     );
 
     assert_eq!(response["success"], true, "inspect failed: {response:#}");
+    assert_eq!(response["complete"], true, "{response:#}");
     assert_eq!(response["summary"]["diagnostics"]["errors"], 0);
     assert!(
         response["details"].get("diagnostics").is_none(),
