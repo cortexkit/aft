@@ -113,6 +113,43 @@ pub struct BgTask {
 }
 
 impl BgTask {
+    #[cfg(unix)]
+    pub(super) fn set_completion_secrets(
+        &self,
+        metadata: &mut PersistedTask,
+        secrets: crate::sandbox_spawn::CompletionSecrets,
+    ) {
+        metadata.completion_has_env_secrets = Some(!secrets.values.is_empty());
+        metadata.completion_has_non_ticket_env_secrets = Some(secrets.has_non_ticket_secrets);
+        metadata.completion_ticket_digest = secrets.ticket_digest;
+        *self
+            .completion_secrets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(secrets.values);
+    }
+
+    #[cfg(unix)]
+    pub(super) fn set_remote_completion_environment(
+        &self,
+        metadata: &mut PersistedTask,
+        environment: &std::collections::BTreeMap<String, String>,
+    ) {
+        let values = crate::log_redact::SecretValues::from_environment(
+            environment
+                .iter()
+                .map(|(key, value)| (key.as_ref(), value.as_ref())),
+        );
+        // The remote request filter removes the GitHub credential in AFT_GH_SHIM_TICKET.
+        self.set_completion_secrets(
+            metadata,
+            crate::sandbox_spawn::CompletionSecrets {
+                has_non_ticket_secrets: !values.is_empty(),
+                ticket_digest: None,
+                values,
+            },
+        );
+    }
+
     pub(super) fn has_live_windows_job(&self) -> bool {
         #[cfg(windows)]
         if let Some(job) = &self.windows_job {
@@ -140,6 +177,8 @@ pub enum TaskRuntime {
 #[derive(Default)]
 pub(super) struct TerminalNotification {
     pub(super) routed: bool,
+    pub(super) inline_watchers: usize,
+    pub(super) deferred_notice: Option<(bool, CompletionTokenPolicy)>,
     /// The normal publisher claimed the push and has not left its callback.
     pub(super) sending_normal_push: bool,
     /// A late watch owns terminal delivery even after its scan clears the

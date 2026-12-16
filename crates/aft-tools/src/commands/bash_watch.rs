@@ -685,6 +685,21 @@ pub fn handle_deferred_yieldable(
                     project_root,
                     yield_signal,
                 };
+                let completion_hold = if !observation_only && !stopping {
+                    watch
+                        .registry
+                        .hold_completion_for_watch(&watch.task_id, &watch.session)
+                } else {
+                    None
+                };
+                let reply = |snapshot: BgTaskSnapshot, waited: &Waited| {
+                    let terminal = snapshot.info.status.is_terminal();
+                    let mut response = watch.reply(&thread_id, snapshot, waited);
+                    if terminal {
+                        response.notices.terminal_watch = completion_hold.clone();
+                    }
+                    response
+                };
                 if !stopping && measure(&mut timing.status, || watch.observed_status(0)).is_none() {
                     let response = Response::error(
                         &thread_id,
@@ -726,9 +741,7 @@ pub fn handle_deferred_yieldable(
                         (Some(signal), Some(snapshot))
                             if snapshot.info.status != BgTaskStatus::FateUnknown =>
                         {
-                            let response = measure(&mut timing.format, || {
-                                watch.reply(&thread_id, snapshot, &waited)
-                            });
+                            let response = measure(&mut timing.format, || reply(snapshot, &waited));
                             if measure(&mut timing.settle, || {
                                 restart::offer_release(signal, &response)
                             }) {
@@ -750,9 +763,7 @@ pub fn handle_deferred_yieldable(
                         restart::watch_unknown(watch.yield_signal.as_ref().unwrap());
                         return;
                     }
-                    Some(snapshot) => measure(&mut timing.format, || {
-                        watch.reply(&thread_id, snapshot, &waited)
-                    }),
+                    Some(snapshot) => measure(&mut timing.format, || reply(snapshot, &waited)),
                     None => Response::error(
                         &thread_id,
                         "task_not_found",
@@ -1158,7 +1169,11 @@ impl WatchJob {
 
     /// The watch result, rendered the way the plugins render it for the same
     /// role, plus the task's own kill deadline.
-    fn reply(&self, id: &str, snapshot: BgTaskSnapshot, waited: &Waited) -> Response {
+    fn reply(&self, id: &str, mut snapshot: BgTaskSnapshot, waited: &Waited) -> Response {
+        if !self.observation_only {
+            self.registry
+                .apply_terminal_watch_preview(&self.session, &mut snapshot);
+        }
         let text = self.render(&snapshot, waited);
         let mut data = json!(snapshot);
         data["waited"] = json!({
@@ -2274,6 +2289,9 @@ mod tests {
                 false,
             );
             metadata.mark_terminal(BgTaskStatus::Failed, Some(1), None);
+            metadata.completion_has_secret_placeholders = Some(false);
+            metadata.completion_has_env_secrets = Some(false);
+            metadata.completion_has_non_ticket_env_secrets = Some(false);
             write_task_at(&resolved, &metadata).unwrap();
             std::fs::write(&resolved.paths.stdout, "durable worker output\n").unwrap();
             std::fs::write(&resolved.paths.stderr, "").unwrap();
@@ -2336,6 +2354,126 @@ mod tests {
             .unwrap()
             .contains("durable worker output"));
         assert_eq!(response.data["waited"]["reason"], "exited");
+    }
+
+    #[tokio::test]
+    async fn terminal_watch_uses_the_cargo_completion_preview() {
+        let response = watch_synthetic_cargo_failure(false).await;
+        let text = response.data["output"].as_str().unwrap();
+        assert!(text.matches("Compiling fixture-dependency").count() < 60);
+        assert!(text.contains("assertion `left == right` failed"), "{text}");
+        assert_eq!(response.data["output_truncated"], true);
+        assert!(text.contains(response.data["output_path"].as_str().unwrap()));
+        assert!(text.contains(response.data["stderr_path"].as_str().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn terminal_watch_keeps_the_cargo_compressor_result() {
+        let response = watch_synthetic_cargo_failure(true).await;
+        let text = response.data["output"].as_str().unwrap();
+        assert!(!text.contains("Compiling fixture-dependency"), "{text}");
+        assert!(text.contains("assertion `left == right` failed"), "{text}");
+        assert!(
+            text.contains("test result: FAILED. 0 passed; 1 failed"),
+            "{text}"
+        );
+    }
+
+    async fn watch_synthetic_cargo_failure(enable_compressor: bool) -> Response {
+        use crate::bash_background::persistence::{
+            read_task_at, resolve_task_layout, session_tasks_dir,
+        };
+
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = context(project.path(), storage.path());
+        persist_failed_task(&ctx);
+        let layout = with_authenticated_principal(principal(project.path()), || {
+            let storage = crate::bash_background::task_storage_dir(&ctx);
+            resolve_task_layout(&session_tasks_dir(&storage, SESSION), TASK).unwrap()
+        });
+        let mut metadata = read_task_at(&layout).unwrap();
+        metadata.command = "cargo test".into();
+        metadata.compressed = true;
+        write_task_at(&layout, &metadata).unwrap();
+        let verdict =
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
+        let stdout = format!("running 1 test\ntest fixture ... FAILED\n\nfailures:\n\n---- fixture stdout ----\nthread 'fixture' panicked at src/lib.rs:1:1:\nassertion `left == right` failed\nleft: 1\nright: 2\n\nfailures:\n    fixture\n\n{verdict}\n");
+        let stderr = "   Compiling fixture-dependency v0.1.0\n".repeat(340)
+            + "    Finished `test` profile [unoptimized + debuginfo] target(s) in 4m 14s\nerror: test failed, to rerun pass `--lib`\n";
+        std::fs::write(&layout.paths.stdout, stdout).unwrap();
+        std::fs::write(&layout.paths.stderr, stderr).unwrap();
+        if enable_compressor {
+            let filters = ctx.shared_filter_registry();
+            ctx.bash_background()
+                .set_compressor_with_exit_code(move |command, output, exit| {
+                    crate::compress::compress_with_registry_exit_code(
+                        command,
+                        &output,
+                        exit,
+                        &filters.read().unwrap(),
+                    )
+                });
+        }
+        let response = watch_with_deadline(ctx, request(TASK, SESSION)).await;
+        assert_eq!(response.data["waited"]["reason"], "exited", "{response:?}");
+        response
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_watch_fences_completion_until_reply_finalization() {
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = context(project.path(), storage.path());
+        let spawn: RawRequest = serde_json::from_value(json!({
+            "id":"start-watch", "command":"bash", "session_id":SESSION,
+            "worker_session":true,
+            "params":{"command":"sleep 30", "background":true, "timeout":30_000},
+        }))
+        .unwrap();
+        let launched = crate::commands::bash::handle(&spawn, &ctx);
+        assert!(launched.success, "{launched:?}");
+        let task = launched.data["task_id"].as_str().unwrap();
+        let registry = ctx.bash_background();
+        let signal = Arc::new(YieldSignal::default());
+        let req = request(task, SESSION);
+        let budget = ReplyBudget::from_envelope(Instant::now(), &req.params);
+        let wake = crate::response_finalize::DeferredResponseWake::default();
+        let DispatchOutcome::Deferred(mut pending) = ({
+            let _wake = wake.install();
+            handle_deferred_yieldable(&req, ctx.clone(), budget, false, Some(signal.clone()), None)
+        }) else {
+            panic!("expected a deferred watch")
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !restart::reserve_watch_hold(&signal) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        restart::clear_watch_hold(&signal);
+        assert!(registry.kill(task, SESSION).is_ok());
+        tokio::time::timeout(Duration::from_secs(5), wake.notified())
+            .await
+            .unwrap();
+        let mut response = (pending.poll)(&ctx).unwrap();
+        assert_eq!(response.data["status"], "killed", "{response:?}");
+        assert!(
+            !registry.has_completions_for_session(Some(SESSION)),
+            "completion was published before the watch reply"
+        );
+        let mut text = response.data["output"].as_str().unwrap().to_owned();
+        crate::response_finalize::finalize_tool_response(
+            &mut response,
+            &mut text,
+            &ctx,
+            SESSION,
+            "bash_watch",
+            true,
+        );
+        assert!(response.data.get("bg_completions").is_none());
     }
 
     #[tokio::test]
