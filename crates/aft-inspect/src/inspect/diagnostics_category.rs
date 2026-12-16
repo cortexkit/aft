@@ -3357,6 +3357,58 @@ mod payload_count_tests {
     }
 
     #[test]
+    fn warm_jsconfig_exclusion_suppresses_only_typescript_reports() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(temp.path());
+        std::fs::write(root.join("jsconfig.json"), r#"{"include":["src"]}"#).unwrap();
+        let file = root.join("other.mjs");
+        std::fs::write(&file, "debugger;\n").unwrap();
+        let ctx = crate::inspect::test_support::DiagnosticsFixture::default();
+        for (kind, message) in [
+            (ServerKind::TypeScript(None), "TypeScript finding"),
+            (
+                ServerKind::TypeScriptNative(Arc::from("7")),
+                "native TypeScript finding",
+            ),
+            (ServerKind::Biome, "Biome finding"),
+        ] {
+            let key = ServerKey {
+                kind,
+                root: root.clone(),
+            };
+            let mut diagnostic = collection().diagnostics.remove(0).diagnostic;
+            diagnostic.file = file.clone();
+            diagnostic.message = message.into();
+            ctx.lsp()
+                .diagnostics_store_mut_for_test()
+                .publish(key, file.clone(), vec![diagnostic]);
+        }
+        ctx.lsp().certify_diagnostic_content_for_test(&file);
+        let snapshot = InspectSnapshot::new(
+            root.clone(),
+            root.join(".aft"),
+            Arc::default(),
+            Default::default(),
+        );
+        let payload = super::collect_warm_working_set(&ctx, &snapshot, &[], None, None, None, &[])
+            .into_payload(&snapshot);
+        assert_eq!(payload["errors"], 1, "{payload:#}");
+        assert_eq!(
+            payload["items"][0]["message"], "Biome finding",
+            "{payload:#}"
+        );
+        assert_eq!(payload["by_producer"]["biome"]["errors"], 1, "{payload:#}");
+        assert!(
+            payload["by_producer"]["typescript"].is_null(),
+            "{payload:#}"
+        );
+        assert!(
+            payload["by_producer"]["typescript-native"].is_null(),
+            "{payload:#}"
+        );
+    }
+
+    #[test]
     fn scoped_request_reports_share_authority_for_typescript_and_python() {
         let (_temp, ctx, snapshot, included, excluded, mut sweep) =
             typescript_sync_exclusion_fixture();
