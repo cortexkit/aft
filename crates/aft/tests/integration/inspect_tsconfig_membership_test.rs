@@ -161,7 +161,7 @@ fn open_with_lsp(ctx: &AppContext, file: &Path, content: &str) {
 }
 
 #[test]
-fn inspect_diagnostics_scoped_skips_tsconfig_excluded_test_file() {
+fn inspect_diagnostics_scoped_names_explicit_tsconfig_exclusion() {
     let (_temp_dir, root) = fixture_project();
     write_file(
         &root,
@@ -186,11 +186,111 @@ fn inspect_diagnostics_scoped_skips_tsconfig_excluded_test_file() {
     let response = inspect_diagnostics_scope(&ctx, "packages/pkg/src/foo.test.ts");
 
     assert_eq!(response["success"], true, "inspect failed: {response:#}");
-    assert_eq!(response["summary"]["diagnostics"]["errors"], 0);
+    assert_eq!(response["complete"], false, "{response:#}");
+    assert_tsconfig_exclusion(&response, "packages/pkg/src/foo.test.ts");
     assert!(
-        diagnostics_details(&response).is_empty(),
-        "excluded test diagnostics must not surface: {response:#}"
+        response["details"]["diagnostics"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{response:#}"
     );
+
+    let directory = inspect(
+        &ctx,
+        json!({
+            "id": "inspect-diagnostics-tsconfig-directory",
+            "command": "inspect",
+            "sections": ["diagnostics"],
+            "scope": "packages/pkg/src",
+        }),
+    );
+    assert_eq!(directory["complete"], true, "{directory:#}");
+    assert_eq!(
+        directory["summary"]["diagnostics"]["errors"], 0,
+        "{directory:#}"
+    );
+}
+
+fn assert_tsconfig_exclusion(response: &Value, excluded: &str) {
+    let gaps = response["summary"]["diagnostics"]["gaps"]
+        .as_array()
+        .unwrap();
+    assert_eq!(gaps.len(), 1, "{response:#}");
+    assert_eq!(gaps[0]["file"], excluded, "{response:#}");
+    assert_eq!(gaps[0]["cause"]["producer"], "typescript", "{response:#}");
+    assert_eq!(
+        gaps[0]["cause"]["reason_code"], "excluded_by_tsconfig",
+        "{response:#}"
+    );
+    let text = response["text"].as_str().unwrap();
+    assert_eq!(
+        text.lines().next(),
+        Some("PARTIAL: Files weren't checked for errors (their tsconfig excludes them)."),
+        "{text}"
+    );
+    assert!(
+        text.contains("- TypeScript errors: 1 file; their tsconfig excludes them."),
+        "{text}"
+    );
+    assert!(!text.contains("Retry"), "{text}");
+}
+
+const EXCLUDED_JS: &str = "lint/scripts/excluded.mjs";
+
+fn jsconfig_exclusion_with_biome(root: &Path) -> PathBuf {
+    write_file(root, "jsconfig.json", r#"{"include":["src/**/*.mjs"]}"#);
+    write_file(root, "lint/biome.json", "{}\n");
+    write_file(root, EXCLUDED_JS, "debugger;\n")
+}
+
+#[test]
+fn inspect_diagnostics_keeps_biome_finding_for_jsconfig_excluded_file() {
+    let (_temp, root) = fixture_project();
+    jsconfig_exclusion_with_biome(&root);
+    let ctx = configured_context(&root);
+    {
+        let mut lsp = ctx.lsp();
+        lsp.override_binary(ServerKind::Biome, fake_server_path());
+        lsp.override_binary(
+            ServerKind::TypeScript(None),
+            root.join("missing-typescript"),
+        );
+        lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
+    }
+    for (id, scope) in [
+        ("jsconfig-file", EXCLUDED_JS),
+        ("jsconfig-directory", "lint/scripts"),
+    ] {
+        // Check the source directory without making its Biome config a candidate.
+        let response = crate::helpers::inspect_retrying_cold_deadline(|| {
+            serde_json::to_value(aft::commands::inspect::handle_inspect_tool_call(
+                &request(
+                    json!({"id":id,"command":"inspect","scope":scope,"sections":"diagnostics"}),
+                ),
+                &ctx,
+            ))
+            .unwrap()
+        });
+        assert_eq!(response["success"], true, "{response:#}");
+        assert_eq!(response["complete"], false, "{response:#}");
+        assert_tsconfig_exclusion(&response, EXCLUDED_JS);
+        let diagnostics = &response["summary"]["diagnostics"];
+        assert_eq!(
+            diagnostics["by_producer"]["biome"]["errors"], 1,
+            "{response:#}"
+        );
+        assert!(
+            diagnostics["by_producer"]["typescript"].is_null(),
+            "{response:#}"
+        );
+        let details = diagnostics_details(&response);
+        assert_eq!(details.len(), 1, "{response:#}");
+        assert_eq!(details[0]["file"], EXCLUDED_JS, "{response:#}");
+        assert_eq!(
+            details[0]["message"], "test pull diagnostic",
+            "{response:#}"
+        );
+    }
 }
 
 #[test]
@@ -269,9 +369,8 @@ fn inspect_diagnostics_detail_surfaces_without_sections_param() {
 
 /// Self-suppression: when there are no diagnostics, the always-on path must NOT
 /// inject an empty `details.diagnostics` — the clean payload stays detail-free
-/// so a green inspect costs no extra tokens. Uses a tsconfig-EXCLUDED file
-/// (the server never pulls it → zero diagnostics) to reach the no-items state
-/// without a fake-server knob.
+/// so a green inspect costs no extra tokens. Scope to a directory whose only
+/// source file is excluded by tsconfig, so the walk has no candidates.
 #[test]
 fn inspect_diagnostics_zero_items_has_no_details_without_sections() {
     let (_temp_dir, root) = fixture_project();
@@ -291,8 +390,7 @@ fn inspect_diagnostics_zero_items_has_no_details_without_sections() {
     let ctx = configured_context(&root);
     configure_fake_typescript_lsp(&ctx);
 
-    // Excluded file, NO `sections` — zero diagnostics, so the always-on path
-    // must not inject an empty diagnostics detail array.
+    // Warm a report for the excluded file to ensure it does not add a finding.
     let file = root.join("packages/pkg/src/foo.test.ts");
     warm_scope_lsp(
         &ctx,
@@ -304,12 +402,13 @@ fn inspect_diagnostics_zero_items_has_no_details_without_sections() {
         json!({
             "id": "inspect-diagnostics-zero-no-sections",
             "command": "inspect",
-            "scope": "packages/pkg/src/foo.test.ts",
+            "scope": "packages/pkg/src",
             "topK": 20,
         }),
     );
 
     assert_eq!(response["success"], true, "inspect failed: {response:#}");
+    assert_eq!(response["complete"], true, "{response:#}");
     assert_eq!(response["summary"]["diagnostics"]["errors"], 0);
     assert!(
         response["details"].get("diagnostics").is_none(),
@@ -564,4 +663,24 @@ fn status_bar_counts_invalidate_on_tsconfig_clear() {
         0,
         "membership filter must survive cache invalidation (re-resolved from disk)"
     );
+}
+
+#[test]
+fn status_bar_counts_biome_but_not_typescript_for_jsconfig_excluded_files() {
+    let (_temp, root) = fixture_project();
+    let linted = jsconfig_exclusion_with_biome(&root);
+    let typescript_only = write_file(&root, "other.mjs", "export {};\n");
+    let ctx = configured_context(&root);
+    configure_fake_typescript_lsp(&ctx);
+    ctx.lsp()
+        .override_binary(ServerKind::Biome, fake_server_path());
+
+    open_with_lsp(&ctx, &linted, "debugger;\n");
+    open_with_lsp(&ctx, &typescript_only, "export {};\n");
+    ctx.update_status_bar_todos(Some(0));
+
+    // Both files receive TypeScript reports, but only the linted file receives
+    // Biome's error and warning. The excluded TypeScript reports don't count.
+    let counts = ctx.status_bar_count_values();
+    assert_eq!((counts.errors, counts.warnings), (Some(1), Some(1)));
 }
