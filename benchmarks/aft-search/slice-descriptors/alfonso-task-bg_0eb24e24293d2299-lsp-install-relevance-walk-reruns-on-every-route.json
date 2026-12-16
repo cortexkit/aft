@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "readiness",
+  "fixtures": ["harness-goldens"],
+  "note": "Reuses recent LSP installer relevance discovery across route binds. Does not change search routing, scoring, or result order."
+}
