@@ -28,6 +28,7 @@ pub(crate) const INTERACTIVE_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const HANDSHAKE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const PROXY_DISCONNECT_GRACE: Duration = Duration::from_millis(500);
 const STDERR_TAIL_LINES: usize = 64;
 const STDERR_LINE_BYTES: usize = 4 * 1024;
 /// How long an exit report waits for the stderr reader to hit end-of-file,
@@ -3141,8 +3142,7 @@ impl LspClient {
 
     fn shutdown_with_request_timeout(&mut self, request_timeout: Duration) -> Result<(), LspError> {
         if self.teardown == TeardownMode::DisconnectOnly {
-            self.disconnect_proxy();
-            return Ok(());
+            return self.disconnect_proxy();
         }
         let result = self.shutdown_child(request_timeout);
         if self.try_wait_child().ok().flatten().is_some() {
@@ -3262,20 +3262,43 @@ impl LspClient {
         stop_tracked_child(&self.child_registry, &self.child_process, &mut self.child);
     }
 
-    fn disconnect_proxy(&mut self) {
+    fn disconnect_proxy(&mut self) -> Result<(), LspError> {
         if self.state == ServerState::Exited {
-            return;
+            return Ok(());
         }
         let was_ready = self.state == ServerState::Ready;
-        self.stop_child();
+        // Biome forwards stdin EOF to its daemon socket. The stdout reader
+        // holds a writer clone until EOF itself, so dropping the client alone
+        // cannot send stdin EOF while the daemon still holds stdout open.
+        self.writer.close_stdin();
+        let exited = self.wait_for_exit(PROXY_DISCONNECT_GRACE).is_some() || {
+            // On Unix the verified group includes npm's proxy launcher and
+            // its native proxy, but not Biome's daemon, which uses setsid.
+            #[cfg(unix)]
+            self.child_registry.signal_client(&self.child_process, true);
+            // Do not use taskkill /T: the Windows daemon can be a descendant.
+            // The owned handle names the original child even if its PID is reused.
+            #[cfg(not(unix))]
+            let _ = self.child.kill();
+            self.wait_for_exit(PROXY_DISCONNECT_GRACE).is_some()
+        };
         self.state = ServerState::Exited;
+        if !exited {
+            return Err(LspError::Timeout(format!(
+                "{} proxy pid={} was not reaped after closing stdin and attempting force termination",
+                self.kind.id_str(),
+                self.child_pid
+            )));
+        }
         if was_ready {
             crate::slog_info!(
-                "lsp disconnect-only teardown server={} root={}: finished ready proxy teardown without waiting for the shared daemon",
+                "lsp disconnect-only teardown server={} root={} pid={}: reaped ready proxy without waiting for the shared daemon",
                 self.kind.id_str(),
-                self.root.display()
+                self.root.display(),
+                self.child_pid,
             );
         }
+        Ok(())
     }
 
     /// Which part of its life this server is in, for exit reports.
@@ -3623,7 +3646,13 @@ impl Drop for LspClient {
             return;
         }
         if self.teardown == TeardownMode::DisconnectOnly {
-            self.disconnect_proxy();
+            if let Err(err) = self.disconnect_proxy() {
+                crate::slog_warn!(
+                    "lsp disconnect-only teardown server={} root={}: {err}",
+                    self.kind.id_str(),
+                    self.root.display(),
+                );
+            }
         } else {
             self.stop_child();
         }
@@ -3730,7 +3759,15 @@ fn stop_tracked_child(
     }
     #[cfg(not(unix))]
     {
-        let _ = registry;
+        // A Biome transport failure can also land here before normal proxy
+        // teardown. Even then, do not follow the process tree to the daemon.
+        #[cfg(windows)]
+        if process.is_windows_proxy() {
+            if child.kill().is_ok() {
+                let _ = child.wait();
+            }
+            return;
+        }
         aft_base::process::terminate_process(child);
         let _ = child.wait();
     }

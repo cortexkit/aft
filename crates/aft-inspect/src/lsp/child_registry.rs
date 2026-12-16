@@ -203,7 +203,7 @@ impl LspChildRegistry {
             .lock()
             .map_err(|_| io::Error::other("LSP child registry mutex poisoned"))?;
         let child = command.spawn()?;
-        let process = TrackedProcess::new(child.id(), kind);
+        let process = TrackedProcess::from_spawned(&child, kind);
         // The caller is about to wrap this child in an `LspClient`. Until it
         // calls `mark_client_live`, the child must not look like an orphan:
         // a maintenance sweep blocked on this lock during the fork would
@@ -611,15 +611,22 @@ impl LspChildRegistry {
             .count()
     }
 
-    /// Windows fallback: best-effort kill via `taskkill /F /T`. The `/T`
-    /// flag kills the entire process tree (Windows analogue of process
-    /// groups). Not technically async-signal-safe but Windows doesn't
-    /// deliver signals the same way.
+    /// Windows fallback: kill only Biome's proxy handle; for other servers,
+    /// use `taskkill /F /T` to kill the process tree.
     #[cfg(not(unix))]
     pub fn kill_all(&self) -> usize {
-        let pids = self.pids();
         let mut killed = 0;
-        for pid in pids {
+        for process in self.tracked_processes() {
+            #[cfg(windows)]
+            if process.is_windows_proxy() {
+                if self.update_process(&process, GroupSignal::Kill, |_| true)
+                    == GroupOutcome::Signalled
+                {
+                    killed += 1;
+                }
+                continue;
+            }
+            let pid = process.pid();
             if std::process::Command::new("taskkill")
                 .args(["/F", "/T", "/PID", &pid.to_string()])
                 .status()
