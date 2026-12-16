@@ -413,7 +413,10 @@ fn vault_key_reaches_parent_folder_query_on_live_reload() {
         trigram: false,
         callgraph: false,
     };
-    assert!(crate::parent_search::prepare(&root, planes));
+    assert!(
+        crate::parent_search::prepare_for_test(&root, planes),
+        "parent fixture must contain a discoverable checkout"
+    );
     assert!(crate::parent_search::activate(
         &ctx,
         &root,
