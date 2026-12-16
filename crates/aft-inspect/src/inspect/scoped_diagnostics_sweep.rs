@@ -23,7 +23,7 @@ use crate::lsp::manager::checker_crash_restart::{
     start_replacement_unlocked, RESTARTED_WHILE_PULLING_REASON,
 };
 use crate::lsp::manager::{PullFileOutcome, START_IN_PROGRESS_REASON};
-use crate::lsp::registry::{servers_for_file, ServerKind};
+use crate::lsp::registry::{servers_for_file, ServerDef, ServerKind};
 use crate::lsp::roots::{RootPathMode, ServerKey};
 use crate::lsp::tsconfig_membership::TsconfigMembershipCache;
 
@@ -69,18 +69,28 @@ pub(crate) fn producer_keys_for_file(
     servers_for_file(file, config)
         .into_iter()
         .filter_map(|def| {
-            let root = def.workspace_root_with_approved_folders(
-                file,
-                config.project_root.as_deref().or(Some(project_root)),
-                approved_folders,
-                RootPathMode::Resolve,
-            )?;
-            Some(ServerKey {
-                kind: def.kind.clone(),
-                root,
-            })
+            producer_key_for_server(file, config, project_root, approved_folders, def)
         })
         .collect()
+}
+
+pub(super) fn producer_key_for_server(
+    file: &Path,
+    config: &Config,
+    project_root: &Path,
+    approved_folders: &[PathBuf],
+    def: ServerDef,
+) -> Option<ServerKey> {
+    let root = def.workspace_root_with_approved_folders(
+        file,
+        config.project_root.as_deref().or(Some(project_root)),
+        approved_folders,
+        RootPathMode::Resolve,
+    )?;
+    Some(ServerKey {
+        kind: def.kind,
+        root,
+    })
 }
 
 /// What the sweep did, so uncovered scoped files can be given the right
@@ -381,8 +391,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
             .filter(|key| {
                 producers.contains(key)
                     && (!covered_by_saved_check(key, file) || rust_ready.contains(key))
-                    && (!matches!(key.kind, ServerKind::TypeScript(_))
-                        || !tsconfig_membership.should_skip_diagnostics(file))
+                    && !tsconfig_membership.excludes_producer(file, key)
             })
             .collect::<Vec<_>>();
         (!keys.is_empty()).then(|| (file.clone(), keys))
