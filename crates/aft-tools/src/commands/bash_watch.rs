@@ -2379,7 +2379,7 @@ mod tests {
         );
     }
 
-    async fn watch_synthetic_cargo_failure(compressed: bool) -> Response {
+    async fn watch_synthetic_cargo_failure(enable_compressor: bool) -> Response {
         use crate::bash_background::persistence::{
             read_task_at, resolve_task_layout, session_tasks_dir,
         };
@@ -2394,7 +2394,7 @@ mod tests {
         });
         let mut metadata = read_task_at(&layout).unwrap();
         metadata.command = "cargo test".into();
-        metadata.compressed = compressed;
+        metadata.compressed = true;
         write_task_at(&layout, &metadata).unwrap();
         let verdict =
             "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
@@ -2403,16 +2403,18 @@ mod tests {
             + "    Finished `test` profile [unoptimized + debuginfo] target(s) in 4m 14s\nerror: test failed, to rerun pass `--lib`\n";
         std::fs::write(&layout.paths.stdout, stdout).unwrap();
         std::fs::write(&layout.paths.stderr, stderr).unwrap();
-        let filters = ctx.shared_filter_registry();
-        ctx.bash_background()
-            .set_compressor_with_exit_code(move |command, output, exit| {
-                crate::compress::compress_with_registry_exit_code(
-                    command,
-                    &output,
-                    exit,
-                    &filters.read().unwrap(),
-                )
-            });
+        if enable_compressor {
+            let filters = ctx.shared_filter_registry();
+            ctx.bash_background()
+                .set_compressor_with_exit_code(move |command, output, exit| {
+                    crate::compress::compress_with_registry_exit_code(
+                        command,
+                        &output,
+                        exit,
+                        &filters.read().unwrap(),
+                    )
+                });
+        }
         let response = watch_with_deadline(ctx, request(TASK, SESSION)).await;
         assert_eq!(response.data["waited"]["reason"], "exited", "{response:?}");
         response
