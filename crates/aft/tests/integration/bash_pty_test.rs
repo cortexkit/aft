@@ -1054,6 +1054,16 @@ fn pty_waiter_writes_killed_marker_on_kill_via_killer_kill() {
 )]
 #[test]
 fn pty_kill_with_clones_outstanding_still_terminates() {
+    check_pty_kill_with_clones("cat", false);
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_kill_with_clones_outstanding_still_terminates_after_cat_reads() {
+    check_pty_kill_with_clones("stty -echo && printf 'cat-ready\\n' && exec cat", true);
+}
+
+fn check_pty_kill_with_clones(command: &str, wait_for_cat: bool) {
     let project = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
     let registry = registry();
@@ -1061,17 +1071,56 @@ fn pty_kill_with_clones_outstanding_still_terminates() {
         &registry,
         storage.path(),
         project.path(),
-        "cat",
+        command,
         Duration::from_secs(30),
     );
 
-    registry
-        .write_pty(&task_id, SESSION, b"keep-clones-busy\n")
-        .unwrap();
-    registry.kill(&task_id, SESSION).unwrap();
+    let paths = || spawned_paths(storage.path(), &task_id);
+    if wait_for_cat {
+        read_pty_until(&paths().pty, "cat-ready", Duration::from_secs(5));
+    }
+    let write = registry.write_pty(&task_id, SESSION, b"keep-clones-busy\n");
+    if wait_for_cat && write.is_ok() {
+        // The shell disabled terminal echo before printing readiness, so only
+        // cat reading the line can put this string in the capture.
+        read_pty_until(&paths().pty, "keep-clones-busy", Duration::from_secs(5));
+    }
+    let kill = registry.kill(&task_id, SESSION);
     let started = Instant::now();
-    wait_for_status(&registry, &task_id, BgTaskStatus::Killed);
-    assert!(started.elapsed() < Duration::from_secs(2));
+    let last = loop {
+        let last = registry.status(&task_id, SESSION, None, None, 2048);
+        if write.is_ok()
+            && kill.is_ok()
+            && last
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.info.status == BgTaskStatus::Killed)
+            && started.elapsed() < Duration::from_secs(2)
+        {
+            return;
+        }
+        if write.is_err()
+            || kill.is_err()
+            || last
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.info.status.is_terminal())
+            || started.elapsed() >= Duration::from_secs(2)
+        {
+            break last;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let paths = paths();
+    let birth = fs::read(&paths.json)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<PersistedTask>(&bytes).ok())
+        .map(|task| (task.pgid, task.child_start_time_ms));
+    let marker = fs::read_to_string(paths.exit);
+    let transcript = fs::read_to_string(paths.pty);
+    panic!(
+        "expected Killed within 2s of kill reply; write={write:?}; kill={kill:?}; \
+         last={last:?}; persisted (pgid, start_ms)={birth:?}; \
+         exit marker={marker:?}; transcript={transcript:?}"
+    );
 }
 
 #[test]
