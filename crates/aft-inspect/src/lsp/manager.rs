@@ -6367,15 +6367,13 @@ impl LspManager {
         }
         let mut initialization_options =
             initialization_options_for_spawn(def, source_file, root, config)?;
-        if let Some(scratch) = super::sourcekit::computed_scratch_for_spawn(
+        super::sourcekit::track_computed_scratch(
             def,
             root,
             config,
             initialization_options.as_ref(),
-        ) {
-            let workspace_root = crate::path_identity::canonicalize_normalized(root);
-            self.sourcekit_scratch_paths.insert(workspace_root, scratch);
-        }
+            &mut self.sourcekit_scratch_paths,
+        );
         let has_binary_override = self.binary_overrides.contains_key(&def.kind)
             || (matches!(def.kind, ServerKind::TypeScript(_))
                 && self
@@ -6448,13 +6446,8 @@ impl LspManager {
             }
         }
 
-        // Merge the server-defined env with our test-injected env.
-        // `extra_env` is empty in production; tests use it to drive fake
-        // server variants (AFT_FAKE_LSP_PULL=1, etc.).
         let mut env = def.env.clone();
-        for (key, value) in &self.extra_env {
-            env.insert(key.clone(), value.clone());
-        }
+        env.extend(self.extra_env.clone());
 
         // A server may use a nested language workspace, but the reclaim marker
         // belongs to the configured session project. Only register that broader
@@ -6483,6 +6476,8 @@ impl LspManager {
             binary_name: def.binary.clone(),
             root: root.to_path_buf(),
             args: def.spawn_args_for_binary(&binary),
+            select_sourcekit_toolchain: !has_binary_override
+                && super::sourcekit::uses_apple_launcher(def, config, &binary),
             binary,
             env,
             event_tx: self.event_tx.clone(),
@@ -7257,6 +7252,7 @@ struct PreparedSpawn {
     binary_name: String,
     root: PathBuf,
     binary: PathBuf,
+    select_sourcekit_toolchain: bool,
     args: Vec<String>,
     env: HashMap<String, String>,
     event_tx: EventIngress,
@@ -7388,6 +7384,9 @@ impl PreparedSpawn {
                 .map(Some),
             (false, _) => Ok(None),
         };
+        if self.select_sourcekit_toolchain {
+            super::sourcekit::select_toolchain(&self.root, &mut self.binary, &mut self.env);
+        }
         let mut client = match permit.and_then(|permit| {
             LspClient::spawn_with_worker_permit(
                 self.kind.clone(),

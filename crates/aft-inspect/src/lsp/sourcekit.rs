@@ -1,12 +1,136 @@
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use super::registry::{ServerDef, ServerKind};
 use crate::config::Config;
 use crate::lsp::LspError;
 
 const SCRATCH_DIR: &str = "sourcekit-lsp";
+const APPLE_LAUNCHER: &str = "/usr/bin/sourcekit-lsp";
+const COMMAND_LINE_TOOLS: &str = "/Library/Developer/CommandLineTools";
+const XCODE_DEVELOPER_DIR: &str = "/Applications/Xcode.app/Contents/Developer";
+
+pub(super) fn uses_apple_launcher(def: &ServerDef, config: &Config, binary: &Path) -> bool {
+    cfg!(target_os = "macos")
+        && def.kind == ServerKind::SourceKit
+        && !config
+            .lsp_servers
+            .iter()
+            .any(|server| server.id == def.kind.id_str() && !server.binary.is_empty())
+        && (binary == Path::new(APPLE_LAUNCHER)
+            || fs::canonicalize(binary).is_ok_and(|path| path == Path::new(APPLE_LAUNCHER)))
+}
+
+pub(super) fn select_toolchain(
+    root: &Path,
+    binary: &mut PathBuf,
+    env: &mut HashMap<String, String>,
+) {
+    if !root.join("Package.swift").is_file() {
+        return;
+    }
+    let command = |program| {
+        let mut command = Command::new(program);
+        command
+            .envs(&*env)
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    };
+    // Unlike xcrun, xcode-select -p cannot open the install dialog when the
+    // developer tools are missing. Don't probe xcrun without a developer directory.
+    let Some(selected) = probe_path(command("/usr/bin/xcode-select").arg("-p"))
+        .filter(|path| path.join("usr/bin").is_dir())
+    else {
+        return;
+    };
+    let effective_env = |key| {
+        env.get(key)
+            .map(std::ffi::OsString::from)
+            .or_else(|| std::env::var_os(key))
+    };
+    let Some(choice) = resolve_apple_toolchain(
+        &selected,
+        effective_env("DEVELOPER_DIR").as_deref(),
+        effective_env("TOOLCHAINS").as_deref(),
+        || Path::new(XCODE_DEVELOPER_DIR).join("usr/bin").is_dir(),
+        |developer_dir| {
+            let mut probe = command("/usr/bin/xcrun");
+            if let Some(dir) = developer_dir {
+                probe.env("DEVELOPER_DIR", dir);
+            }
+            probe_path(probe.args(["--find", "sourcekit-lsp"])).filter(|path| path.is_file())
+        },
+    ) else {
+        return;
+    };
+    if let Some(dir) = choice.developer_dir {
+        // Keep SwiftPM's subprocesses on the same developer directory as the
+        // language server, without changing the environment of other servers.
+        env.insert("DEVELOPER_DIR".into(), dir.into());
+    }
+    crate::slog_info!(
+        "SourceKit-LSP in {} selected {} ({})",
+        root.display(),
+        choice.binary.display(),
+        choice.reason
+    );
+    *binary = choice.binary;
+}
+
+fn probe_path(command: &mut Command) -> Option<PathBuf> {
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = PathBuf::from(
+        std::str::from_utf8(&output.stdout)
+            .ok()?
+            .trim_end_matches(['\r', '\n']),
+    );
+    path.is_absolute().then_some(path)
+}
+
+struct AppleToolchain {
+    binary: PathBuf,
+    developer_dir: Option<&'static str>,
+    reason: &'static str,
+}
+
+fn resolve_apple_toolchain(
+    selected: &Path,
+    developer_dir: Option<&OsStr>,
+    toolchains: Option<&OsStr>,
+    xcode_installed: impl FnOnce() -> bool,
+    mut find: impl FnMut(Option<&'static str>) -> Option<PathBuf>,
+) -> Option<AppleToolchain> {
+    let explicit = developer_dir.is_some() || toolchains.is_some();
+    // Standalone Command Line Tools may lack the Testing module used by
+    // SwiftPM tests even when the full Xcode installation can build them.
+    if !explicit && selected == Path::new(COMMAND_LINE_TOOLS) && xcode_installed() {
+        if let Some(binary) = find(Some(XCODE_DEVELOPER_DIR)) {
+            return Some(AppleToolchain {
+                binary,
+                developer_dir: Some(XCODE_DEVELOPER_DIR),
+                reason: "full Xcode preferred to selected Command Line Tools for SwiftPM",
+            });
+        }
+    }
+    find(None).map(|binary| AppleToolchain {
+        binary,
+        developer_dir: None,
+        reason: if explicit {
+            "DEVELOPER_DIR or TOOLCHAINS override"
+        } else {
+            "xcode-select developer directory"
+        },
+    })
+}
 
 /// An AFT-owned path and the scope key computed while its workspace existed.
 /// Retaining the key avoids deriving a different Windows path identity after
@@ -45,22 +169,28 @@ pub(super) fn for_spawn(
     Ok(Some(options))
 }
 
-/// Return the scratch path only when the manager computed it for this spawn.
+/// Track the scratch path only when AFT computed it for this spawn.
 /// A user override names storage that AFT must never reclaim.
-pub(super) fn computed_scratch_for_spawn(
+pub(super) fn track_computed_scratch(
     def: &ServerDef,
     workspace_root: &Path,
     config: &Config,
     options: Option<&serde_json::Value>,
-) -> Option<ScratchPath> {
+    tracked: &mut HashMap<PathBuf, ScratchPath>,
+) {
     if def.kind != ServerKind::SourceKit || has_configured_scratch(def) {
-        return None;
+        return;
     }
     let scratch = scratch_path(&crate::root_cache::cache_root(config), workspace_root);
-    let configured = options?
-        .pointer("/swiftPM/scratchPath")
-        .and_then(serde_json::Value::as_str)?;
-    (configured == scratch.path.to_string_lossy().as_ref()).then_some(scratch)
+    let configured = options
+        .and_then(|options| options.pointer("/swiftPM/scratchPath"))
+        .and_then(serde_json::Value::as_str);
+    if configured == Some(scratch.path.to_string_lossy().as_ref()) {
+        tracked.insert(
+            crate::path_identity::canonicalize_normalized(workspace_root),
+            scratch,
+        );
+    }
 }
 
 fn has_configured_scratch(def: &ServerDef) -> bool {
@@ -129,4 +259,95 @@ pub(super) fn remove_sourcekit_scratch_for_deleted_root(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_xcode_when_standalone_clt_is_selected() {
+        let xcode_binary = PathBuf::from(
+            "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/sourcekit-lsp",
+        );
+        let choice = resolve_apple_toolchain(
+            Path::new(COMMAND_LINE_TOOLS),
+            None,
+            None,
+            || true,
+            |dir| {
+                assert_eq!(dir, Some("/Applications/Xcode.app/Contents/Developer"));
+                Some(xcode_binary.clone())
+            },
+        )
+        .unwrap();
+        assert_eq!(choice.binary, xcode_binary);
+        assert_eq!(choice.developer_dir, Some(XCODE_DEVELOPER_DIR));
+    }
+
+    #[test]
+    fn does_not_override_explicit_developer_dir_or_toolchains() {
+        for (developer_dir, toolchains) in [
+            (Some(OsStr::new(COMMAND_LINE_TOOLS)), None),
+            (None, Some(OsStr::new("org.swift.toolchain"))),
+        ] {
+            let explicit_binary = PathBuf::from("explicit/usr/bin/sourcekit-lsp");
+            let choice = resolve_apple_toolchain(
+                Path::new(COMMAND_LINE_TOOLS),
+                developer_dir,
+                toolchains,
+                || panic!("explicit toolchain selection must not probe Xcode"),
+                |dir| {
+                    assert_eq!(dir, None);
+                    Some(explicit_binary.clone())
+                },
+            )
+            .unwrap();
+            assert_eq!(choice.binary, explicit_binary);
+            assert_eq!(choice.developer_dir, None);
+        }
+    }
+
+    #[test]
+    fn keeps_another_selected_xcode_or_clt_without_xcode() {
+        for (selected, xcode_installed) in [
+            ("/Applications/Xcode-beta.app/Contents/Developer", true),
+            (COMMAND_LINE_TOOLS, false),
+        ] {
+            let selected_binary = Path::new(selected).join("usr/bin/sourcekit-lsp");
+            let choice = resolve_apple_toolchain(
+                Path::new(selected),
+                None,
+                None,
+                || xcode_installed,
+                |dir| {
+                    assert_eq!(dir, None);
+                    Some(selected_binary.clone())
+                },
+            )
+            .unwrap();
+            assert_eq!(choice.binary, selected_binary);
+            assert_eq!(choice.developer_dir, None);
+        }
+    }
+
+    #[test]
+    fn retries_clt_when_xcode_has_no_sourcekit() {
+        let clt_binary = Path::new(COMMAND_LINE_TOOLS).join("usr/bin/sourcekit-lsp");
+        let mut probes = Vec::new();
+        let choice = resolve_apple_toolchain(
+            Path::new(COMMAND_LINE_TOOLS),
+            None,
+            None,
+            || true,
+            |dir| {
+                probes.push(dir);
+                dir.is_none().then(|| clt_binary.clone())
+            },
+        )
+        .unwrap();
+        assert_eq!(probes, [Some(XCODE_DEVELOPER_DIR), None]);
+        assert_eq!(choice.binary, clt_binary);
+        assert_eq!(choice.developer_dir, None);
+    }
 }
