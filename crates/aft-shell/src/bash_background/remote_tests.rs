@@ -3,6 +3,8 @@ use super::seams::*;
 use super::*;
 use crate::bash_background::persistence::{read_task, write_task};
 use crate::exec_remote::wire_fixture::{daemon, id, Script};
+#[path = "remote_tests/admission.rs"]
+mod admission;
 #[path = "bookkeeping_probe.rs"]
 mod bookkeeping_probe;
 mod placement_cancel;
@@ -5695,28 +5697,6 @@ async fn runon_draining_restart_preserves_remaining_budget_and_request() {
         retry.request_digest,
         saved.remote.unwrap().retry.unwrap().request_digest
     );
-}
-
-#[test]
-fn draining_default_backoff_is_bounded() {
-    for (attempt, expected) in [
-        (1, 5000),
-        (2, 10000),
-        (3, 20000),
-        (4, 40000),
-        (5, 60000),
-        (100, 60000),
-    ] {
-        assert_eq!(draining_delay_ms(attempt, None, |_| 0), expected);
-        assert_eq!(
-            draining_delay_ms(attempt, None, |max| max),
-            expected + expected / 5
-        );
-    }
-    assert_eq!(draining_delay_ms(100, Some(17), |_| 0), 5000);
-    assert_eq!(draining_delay_ms(1, Some(0), |max| max), 6000);
-    assert_eq!(draining_delay_ms(1, Some(30_000), |max| max), 36_000);
-    assert_eq!(draining_delay_ms(1, Some(u64::MAX), |max| max), u64::MAX);
 }
 
 #[tokio::test]
