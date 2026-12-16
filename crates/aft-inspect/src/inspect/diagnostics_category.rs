@@ -58,6 +58,8 @@ const NO_DIAGNOSTICS_PRODUCER_REASON: &str = "no LSP producer is registered for 
 #[doc(hidden)]
 pub const UNSUPPORTED_DIAGNOSTICS_REASON_CODE: &str = "language_unsupported";
 #[doc(hidden)]
+pub const EXCLUDED_BY_TSCONFIG_REASON_CODE: &str = "excluded_by_tsconfig";
+#[doc(hidden)]
 pub const OUTSIDE_PROJECT_REASON_CODE: &str = "outside_project_folders";
 #[doc(hidden)]
 pub const OUTSIDE_PROJECT_REASON: &str = "outside this session's project folder";
@@ -1780,7 +1782,11 @@ impl DiagnosticsCollection {
                 coverage,
                 ScopedFileCoverage::NoProducer | ScopedFileCoverage::ExcludedByTsconfig
             ) {
-                CoverageCause::unattributed(reason)
+                CoverageCause {
+                    reason_code: (coverage == ScopedFileCoverage::ExcludedByTsconfig)
+                        .then_some(EXCLUDED_BY_TSCONFIG_REASON_CODE),
+                    ..CoverageCause::unattributed(reason)
+                }
             } else {
                 sweep
                     .and_then(|sweep| sweep_cause(sweep, file))
