@@ -286,6 +286,9 @@ pub fn handle_with_observation_only(
             } else {
                 let mode = snapshot.info.mode.clone();
                 let mut data = json!(snapshot);
+                if let Some(warning) = snapshot.timeout_cleanup_warning() {
+                    data["timeout_cleanup_warning"] = json!(warning);
+                }
                 if let Some(reason) = &store_unavailable {
                     data["store_unavailable"] = json!(reason);
                     data["output_preview"] = json!(format!(
@@ -979,6 +982,61 @@ mod tests {
             response.data["status_reason"],
             "failed to spawn background bash command: No such file or directory"
         );
+    }
+
+    #[test]
+    fn bash_status_renders_timeout_cleanup_warning_from_persisted_task() {
+        const WARNING: &str = "The command timed out. AFT could not confirm that all child processes stopped; some may still be running.";
+        let fixture = RestoreFixture::new(Harness::Pi);
+        let project = fixture.root.path().join("project");
+        for (task_id, survivors, expected_warning) in [
+            ("bash-0000000000000006", 1, Some(WARNING)),
+            ("bash-0000000000000007", 0, None),
+        ] {
+            let layout = create_task_layout(&fixture.task_storage(), SESSION, task_id).unwrap();
+            let mut metadata = PersistedTask::starting(
+                task_id.into(),
+                SESSION.into(),
+                "printf output".into(),
+                project.clone(),
+                Some(project.clone()),
+                Some(30_000),
+                true,
+                false,
+            );
+            metadata.harness = Some(Harness::Pi.storage_segment());
+            metadata.mark_terminal(BgTaskStatus::TimedOut, Some(124), None);
+            let mut metadata = serde_json::to_value(metadata).unwrap();
+            metadata["timeout_cleanup"] = serde_json::json!({
+                "incomplete": false,
+                "observed_survivors": survivors,
+            });
+            write_task_at(&layout, &serde_json::from_value(metadata).unwrap()).unwrap();
+            fs::write(&layout.paths.stdout, "output").unwrap();
+
+            let response = fixture.status(task_id, SESSION);
+            assert!(response.success, "{:?}", response.data);
+            assert_eq!(response.data["status"], "timed_out");
+            assert_eq!(response.data["exit_code"], 124);
+            assert_eq!(
+                response
+                    .data
+                    .get("timeout_cleanup_warning")
+                    .map(|v| v.as_str().unwrap()),
+                expected_warning,
+            );
+            let preview = response.data["output_preview"].as_str().unwrap();
+            assert!(
+                preview.contains("output") && !preview.contains(WARNING),
+                "{preview}"
+            );
+            let text = crate::subc_format::format_response("bash_status", &response, false);
+            assert_eq!(
+                text.lines().filter(|line| *line == WARNING).count(),
+                usize::from(expected_warning.is_some()),
+                "{text}"
+            );
+        }
     }
 
     #[test]

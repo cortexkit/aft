@@ -283,7 +283,12 @@ fn secret_bash_sandbox_escape_refuses_before_scope_or_execution() {
     let mut req = request("echo '{{ck-secret:test}}' > must-not-run");
     req.params["params"]["escape_sandbox"] = json!("Check the fixture.");
     let reply = with_vault(vault.clone(), || crate::commands::bash::handle(&req, &ctx));
-    let (expected_code, expected_message) = if cfg!(any(target_os = "macos", target_os = "linux")) {
+    let (expected_code, expected_message) = if cfg!(windows) {
+        (
+            "secrets_sandbox_required",
+            "Vault secrets in commands aren't supported in the Windows sandbox yet. The command didn't run.",
+        )
+    } else if cfg!(any(target_os = "macos", target_os = "linux")) {
         (
             "secrets_sandbox_required",
             "This command needs the strict sandbox because it uses a vault key, but a host-escalation request would bypass the strict sandbox. No command was started.",
@@ -708,17 +713,11 @@ fn secret_bash_nonqualifying_plans_precede_scope_and_rewrite() {
             })
         });
         assert_eq!(code(&reply), Some("secrets_sandbox_required"));
-        // Windows has no strict sandbox at all, so the platform reason comes
-        // before any plan is considered.
-        let reason = if cfg!(windows) {
-            "this platform has no strict native sandbox (Windows is unsupported)"
-        } else {
-            "the resolved plan has no strict native launcher"
-        };
-        assert_eq!(
-            reply.data["message"],
-            format!("This command needs the strict sandbox because it uses a vault key, but {reason}. No command was started.")
-        );
+        #[cfg(windows)]
+        let message = "Vault secrets in commands aren't supported in the Windows sandbox yet. The command didn't run.";
+        #[cfg(not(windows))]
+        let message = "This command needs the strict sandbox because it uses a vault key, but the resolved plan has no strict native launcher. No command was started.";
+        assert_eq!(reply.data["message"], message);
         assert!(!root.path().join("must-not-be-rewritten").exists());
     }
     assert_eq!(vault.resolves.load(Ordering::SeqCst), 0);
@@ -747,7 +746,7 @@ fn secret_bash_windows_refuses_all_profiles_without_a_job() {
             crate::commands::bash::handle(&request("echo '{{ck-secret:test}}'"), &ctx)
         });
         assert_eq!(code(&reply), Some("secrets_sandbox_required"));
-        assert_eq!(reply.data["message"], "This command needs the strict sandbox because it uses a vault key, but this platform has no strict native sandbox (Windows is unsupported). No command was started.");
+        assert_eq!(reply.data["message"], "Vault secrets in commands aren't supported in the Windows sandbox yet. The command didn't run.");
         assert_eq!(vault.resolves.load(Ordering::SeqCst), 0);
     }
 }

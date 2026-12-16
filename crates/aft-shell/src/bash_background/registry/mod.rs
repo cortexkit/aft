@@ -646,6 +646,8 @@ pub struct BgTaskSnapshot {
     #[serde(flatten)]
     pub info: BgTaskInfo,
     pub exit_code: Option<i64>,
+    #[serde(skip)]
+    pub timeout_cleanup: Option<super::process::TimeoutCleanup>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_marker_unavailable: Option<String>,
     pub child_pid: Option<u32>,
@@ -721,6 +723,20 @@ pub struct BgTaskSnapshot {
     /// or running with the runner's stop deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_phase_note: Option<String>,
+}
+
+impl BgTaskSnapshot {
+    pub fn timeout_cleanup_warning(&self) -> Option<&'static str> {
+        timeout_cleanup_warning(&self.info.status, self.timeout_cleanup)
+    }
+}
+
+fn timeout_cleanup_warning(
+    status: &BgTaskStatus,
+    cleanup: Option<super::process::TimeoutCleanup>,
+) -> Option<&'static str> {
+    (*status == BgTaskStatus::TimedOut && cleanup.is_some_and(|cleanup| cleanup.is_unconfirmed()))
+        .then_some("The command timed out. AFT could not confirm that all child processes stopped; some may still be running.")
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -1236,6 +1252,8 @@ pub(crate) struct RegistryInner {
     watchdog_started: AtomicBool,
     pub(crate) shutdown: AtomicBool,
     detached: AtomicBool,
+    #[cfg(unix)]
+    remote_detached: tokio_util::sync::CancellationToken,
     pub(crate) long_running_reminder_enabled: AtomicBool,
     pub(crate) long_running_reminder_interval_ms: AtomicU64,
     /// The worker wait limit (`bash.worker_wait_max_ms`) last seen, in ms.
@@ -1883,6 +1901,10 @@ mod watch_scan;
 
 #[path = "../verified_kill.rs"]
 mod verified_kill;
+#[cfg(windows)]
+pub(super) use launch::UncommittedLayout as ProviderTaskCleanup;
+#[cfg(windows)]
+pub(crate) use verified_kill::mxc_stop_confirmed;
 #[cfg(all(test, windows))]
 #[path = "../windows_job_tests.rs"]
 mod windows_job_tests;
@@ -2083,6 +2105,8 @@ impl BgTaskRegistry {
                 watchdog_started: AtomicBool::new(false),
                 shutdown: AtomicBool::new(false),
                 detached: AtomicBool::new(false),
+                #[cfg(unix)]
+                remote_detached: tokio_util::sync::CancellationToken::new(),
                 long_running_reminder_enabled: AtomicBool::new(true),
                 long_running_reminder_interval_ms: AtomicU64::new(600_000),
                 worker_wait_window_ms: AtomicU64::new(
@@ -2199,6 +2223,8 @@ impl BgTaskRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         self.prune_session_harnesses();
+        #[cfg(unix)]
+        self.inner.remote_detached.cancel();
     }
 
     pub fn shutdown(&self) {

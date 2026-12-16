@@ -215,6 +215,7 @@ impl Escape<'_> {
                     Some(&names),
                     true,
                     false,
+                    false,
                 )
             },
             self.root,

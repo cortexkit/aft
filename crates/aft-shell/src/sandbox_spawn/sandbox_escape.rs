@@ -44,6 +44,7 @@ pub fn is_registered_worktree_of(root: &Path, worktree: &Path) -> bool {
         .is_ok_and(|trees| trees.iter().any(|tree| tree == worktree))
 }
 
+#[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AlwaysPrograms {
@@ -57,12 +58,14 @@ pub struct AlwaysPrograms {
     pub worktrees: Option<Vec<String>>,
 }
 
+#[cfg(unix)]
 fn present_worktrees<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<Vec<String>>, D::Error> {
     Vec::<String>::deserialize(d).map(Some)
 }
 
+#[cfg(unix)]
 impl AlwaysPrograms {
     pub fn path_is_representable(path: &str) -> bool {
         path.starts_with('/') && path.len() <= 1024 && !path.contains('\0')
@@ -82,7 +85,6 @@ impl AlwaysPrograms {
             })
     }
 
-    #[cfg(unix)]
     fn for_project(root: &Path, programs: &std::collections::BTreeSet<PathBuf>) -> Option<Self> {
         let project_root = root
             .to_str()
@@ -161,22 +163,26 @@ impl ProgramOffer {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Clone, Debug)]
 pub(super) struct EscapeCardApproval {
     worker_minted: bool,
     approved_escape_card: bool,
+    #[cfg(unix)]
     pub(super) programs: Option<std::collections::BTreeSet<PathBuf>>,
+    #[cfg(unix)]
     pub(super) offer: Option<std::sync::Arc<ProgramOffer>>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl EscapeCardApproval {
     pub(super) fn at_mint() -> Self {
         Self {
             worker_minted: super::worker_jail_active(),
             approved_escape_card: false,
+            #[cfg(unix)]
             programs: None,
+            #[cfg(unix)]
             offer: None,
         }
     }
@@ -184,7 +190,11 @@ impl EscapeCardApproval {
     pub(super) fn approval_missing(&self) -> bool {
         // A worker's grant keeps its approval requirement even if the spender
         // is not jailed. A jailed spender also cannot use an ordinary grant.
-        (self.offer.is_some() || self.worker_minted || super::worker_jail_active())
+        #[cfg(unix)]
+        let offered_programs = self.offer.is_some();
+        #[cfg(windows)]
+        let offered_programs = false;
+        (offered_programs || self.worker_minted || super::worker_jail_active())
             && !self.approved_escape_card
     }
 }
@@ -245,7 +255,7 @@ pub fn refuse_host_escape(ctx: &dyn super::SandboxHost, grant_id: &str) {
     super::delete_unclaimable_payloads(payloads);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn retain_host_escalation_for_escape(
     ctx: &dyn super::SandboxHost,
     grant_id: &str,
@@ -263,7 +273,7 @@ pub fn retain_host_escalation_for_escape(
 
 /// Allow the worker to spend its one-shot grant after the person answers
 /// "Run once" on the sandbox escape card.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn approve_worker_grant(ctx: &dyn super::SandboxHost, grant_id: &str) {
     let mut store = ctx.escalation_grants().inner_lock();
     if let Some(grant) = store.grants.get_mut(grant_id) {

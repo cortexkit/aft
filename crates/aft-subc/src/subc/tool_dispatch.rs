@@ -1294,6 +1294,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             let plan = match bash::prepare_bash_elicitation_plan(
                 &arguments,
                 identity.project_root.as_path(),
+                true,
             ) {
                 Ok(plan) => plan,
                 Err(error) => {

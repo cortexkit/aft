@@ -1,7 +1,9 @@
 use super::super::sandbox_escape as escape;
 use super::*;
 #[cfg(unix)]
-use crate::config::{SandboxEscape, SandboxMode};
+use crate::config::SandboxEscape;
+#[cfg(any(unix, windows))]
+use crate::config::SandboxMode;
 #[cfg(unix)]
 use crate::db::sandbox_escape_records as records;
 #[cfg(unix)]
@@ -9,13 +11,23 @@ use aft_engine::sandbox_spawn::sandbox_escape::EscapePlan;
 #[cfg(unix)]
 use std::sync::atomic::AtomicU64;
 
+#[cfg(unix)]
 #[path = "sandbox_escape_tests/always.rs"]
 mod always;
 
 impl FakeState {
-    pub(super) fn new_escape_id(&mut self) -> String {
-        self.next_id += 1;
-        format!("el_{}", self.next_id)
+    pub(super) fn file_sandbox_request(&mut self, key: String, params: &Value) -> Value {
+        let id = match self.asks.get(&key) {
+            Some(id) => id.clone(),
+            None => {
+                self.next_id += 1;
+                let id = format!("el_{}", self.next_id);
+                self.asks.insert(key, id.clone());
+                id
+            }
+        };
+        self.sandbox_requests.insert(id.clone(), params.clone());
+        json!({"elicitation_id": id})
     }
 
     pub(super) fn sandbox_record(&self, id: &str, state: &str, choice: Option<&str>) -> Value {
@@ -36,7 +48,7 @@ impl FakeState {
 #[cfg(unix)]
 static CORR: AtomicU64 = AtomicU64::new(20_000);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn head(f: &Fixture) -> RouteIdentity {
     let root = f.ctx.config().project_root.clone().unwrap();
     let mut stamp = stamp("escape-head", "head", None);
@@ -46,7 +58,7 @@ fn head(f: &Fixture) -> RouteIdentity {
     identity
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn escape_worker(f: &Fixture) -> RouteIdentity {
     let root = f.ctx.config().project_root.clone().unwrap();
     let mut stamp = stamp("escape-worker", "worker", Some("escape-head"));
@@ -226,7 +238,7 @@ async fn worker_escape(scan: bool) {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn sandbox_escape_catalog_uses_the_stamped_sessions_own_level() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -1061,6 +1073,81 @@ async fn head_bash_reply(
 }
 
 #[cfg(unix)]
+async fn unreadable_outside_escape(
+    outside_project: crate::config::OutsideProject,
+    protected: bool,
+) -> super::super::bash::BashDeferredCompletion {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let outside = f.dir.path().join("outside.txt");
+    std::fs::write(&outside, "fixture").unwrap();
+    f.ctx.update_config(|config| {
+        config.sandbox.profile.head = SandboxMode::Credentials;
+        config.file_access.outside_project = outside_project;
+        if protected {
+            config.sandbox.read_deny.push(outside.clone());
+        }
+    });
+    let reply = head_bash_reply(
+        &f,
+        &broca_head(&f),
+        "unreadable-outside-escape",
+        json!({
+            "command": format!("sed -n 'e :' f; cat '{}'", outside.display()),
+            "escape_sandbox": "Check permissions before a host launch.",
+        }),
+    )
+    .await;
+    assert!(f.fake.calls("consent.request").is_empty());
+    reply
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_unreadable_outside_ask_keeps_command_summary() {
+    let reply = unreadable_outside_escape(crate::config::OutsideProject::Ask, false).await;
+    let response = reply.response_for_test();
+    assert_eq!(
+        response.data["code"],
+        crate::protocol::ERROR_PERMISSION_REQUIRED
+    );
+    assert_eq!(
+        response.data["asks"],
+        json!([{"kind": "bash", "patterns": ["*"], "always": [], "unreadable": true}]),
+    );
+    let message = reply.text_for_test().unwrap();
+    assert!(
+        message.starts_with("Permission required to run sed -n 'e :' f; cat "),
+        "{message}"
+    );
+    assert!(
+        message
+            .ends_with(". This session cannot approve shell permissions. The command was not run."),
+        "{message}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_unreadable_outside_refuse_keeps_path_denial() {
+    let reply = unreadable_outside_escape(crate::config::OutsideProject::Refuse, false).await;
+    let response = reply.response_for_test();
+    assert_eq!(response.data["code"], "path_outside_root", "{response:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_unreadable_protected_path_is_refused_before_any_card() {
+    let reply = unreadable_outside_escape(crate::config::OutsideProject::Ask, true).await;
+    let response = reply.response_for_test();
+    assert_eq!(
+        response.data["code"],
+        crate::protocol::ERROR_PERMISSION_REQUIRED
+    );
+    assert_eq!(response.data["asks"][0]["unreadable"], true);
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_broca_checks_recursive_operands_before_the_card() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -1069,15 +1156,15 @@ async fn sandbox_escape_broca_checks_recursive_operands_before_the_card() {
     let root = &identity.project_root;
     let private = root.join("private");
     let public = root.join("public");
-    let ordinary = root.join("ordinary");
-    for folder in [&private, &public, &ordinary] {
+    let assets = root.join("assets");
+    for folder in [&private, &public, &assets] {
         std::fs::create_dir(folder).unwrap();
     }
     let denied = private.join("denied.txt");
     let visible = private.join("x");
     std::fs::File::create(&denied).unwrap();
     std::fs::File::create(&visible).unwrap();
-    std::fs::File::create(ordinary.join("x")).unwrap();
+    std::fs::File::create(assets.join("x")).unwrap();
     f.ctx.update_config(|cfg| {
         cfg.sandbox.profile.head = SandboxMode::Credentials;
         cfg.sandbox.read_deny = vec![denied];
@@ -1102,11 +1189,25 @@ async fn sandbox_escape_broca_checks_recursive_operands_before_the_card() {
     );
     assert!(f.fake.calls("consent.request").is_empty());
 
+    let refused = head_bash_reply(
+        &f,
+        &identity,
+        "recursive-denied-root-destination",
+        arguments("cp -r private .".to_owned()),
+    )
+    .await;
+    assert_eq!(
+        refused.response_for_test().data["code"],
+        "path_access_denied"
+    );
+    assert!(f.fake.calls("consent.request").is_empty());
+
     for (index, (id, command)) in [
         (
             "recursive-public",
-            format!("cp -r '{}' '{}'", ordinary.display(), public.display()),
+            format!("cp -r '{}' '{}'", assets.display(), public.display()),
         ),
+        ("recursive-root-destination", "cp -r assets .".to_owned()),
         (
             "single-file",
             format!("cp '{}' '{}'", visible.display(), public.display()),
@@ -1126,6 +1227,258 @@ async fn sandbox_escape_broca_checks_recursive_operands_before_the_card() {
         decline_escape(&f, index, completed).await;
     }
     assert!(public.read_dir().unwrap().next().is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_broca_checks_links_even_with_a_proven_copy_landing() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let identity = broca_head(&f);
+    let root = &identity.project_root;
+    let assets = root.join("assets");
+    let denied_folder = root.join("private");
+    let linked_folder = root.join("linked-folder");
+    for folder in [&assets, &denied_folder, &linked_folder] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    std::fs::write(assets.join("logo.txt"), "asset").unwrap();
+    let denied_file = linked_folder.join("denied.txt");
+    std::fs::write(&denied_file, "fixture denied by policy").unwrap();
+    f.ctx.update_config(|cfg| {
+        cfg.sandbox.profile.head = SandboxMode::Credentials;
+        cfg.sandbox.read_deny = vec![denied_folder.clone(), denied_file];
+    });
+    assert!(!f.ctx.config().bash_permissions);
+
+    let arguments = |command: &str| json!({"command": command, "escape_sandbox": "Check the sandbox escape policy."});
+    let link = assets.join("link");
+    for (id, command, target) in [
+        // Plain cp preserves the link; the copied-link check sees its target.
+        ("copy-preserved-link", "cp -r assets .", &denied_folder),
+        // With -L the copy reads the protected descendant of the target.
+        ("copy-followed-link", "cp -RL assets .", &linked_folder),
+    ] {
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        let refused = head_bash_reply(&f, &identity, id, arguments(command)).await;
+        let response = refused.response_for_test();
+        assert_eq!(
+            response.data["code"], "path_access_denied",
+            "{id}: {response:?}"
+        );
+        assert!(f.fake.calls("consent.request").is_empty());
+        std::fs::remove_file(&link).unwrap();
+    }
+
+    // Neither protected path is in the landing tree once the link is gone.
+    let arguments = arguments("cp -r assets .");
+    let completed = {
+        let _route = crate::access_policy::ask_route_guard(Some(
+            access_grants::ask_route_for_call(&identity, "bash", &arguments),
+        ));
+        submit_scoped_bash(&f, &identity, "copy-unrelated-deny", arguments).0
+    };
+    decline_escape(&f, 0, completed).await;
+}
+
+/// A classic head with no shell-permission responder drops the scanner's
+/// plain per-command ask before it files the sandbox escape card, so the
+/// read-deny check of the trees a recursive command reads is the only check
+/// left. A quoted recursive flag, and links that a recursive copy or reader
+/// follows into a read-denied folder, are refused before any card. A
+/// recursive read the scanner can't place keeps an ask, which also stops
+/// the call before a card. zip's option grammar decides whether it reads
+/// names from elsewhere: `-@` and `-x @list` keep an ask, an `@` in an
+/// option value or a file after `--` doesn't.
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the_card() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let identity = broca_head(&f);
+    let root = &identity.project_root;
+    let private = root.join("private");
+    let assets = root.join("assets");
+    let public = root.join("public");
+    for folder in [&private, &assets, &public] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    let denied = private.join("denied.txt");
+    std::fs::write(&denied, "fixture denied by policy").unwrap();
+    std::fs::write(assets.join("logo.txt"), "asset").unwrap();
+    std::os::unix::fs::symlink(&private, assets.join("link")).unwrap();
+    f.ctx.update_config(|cfg| {
+        cfg.sandbox.profile.head = SandboxMode::Credentials;
+        cfg.sandbox.read_deny = vec![denied];
+    });
+    assert!(!f.ctx.config().bash_permissions);
+
+    let arguments = |command: String| json!({"command": command, "escape_sandbox": "Check the sandbox escape policy."});
+    let (private, assets, public) = (
+        private.display().to_string(),
+        assets.display().to_string(),
+        public.display().to_string(),
+    );
+    let archive = format!("{public}/assets.tar");
+    for (id, command) in [
+        ("quoted-grep", format!("grep '-r' pattern '{private}'")),
+        ("quoted-ls", format!("ls \"-R\" '{private}'")),
+        ("scp-link", format!("scp -r '{assets}' '{public}'")),
+        ("grep-link", format!("grep -R pattern '{assets}'")),
+        ("cp-link", format!("cp -RL '{assets}' '{public}'")),
+        ("tar-link", format!("tar -hcf '{archive}' '{assets}'")),
+        ("find-link", format!("find -L '{assets}' -name denied.txt")),
+        (
+            "zip-pattern-walk",
+            format!("zip -R '{public}/out.zip' '*.txt'"),
+        ),
+    ] {
+        let refused = head_bash_reply(&f, &identity, id, arguments(command)).await;
+        let response = refused.response_for_test();
+        assert_eq!(
+            response.data["code"], "path_access_denied",
+            "{id}: {response:?}"
+        );
+    }
+    for (id, command) in [
+        (
+            "expanded-flag",
+            format!("grep \"$FLAG\" pattern '{private}'"),
+        ),
+        (
+            "unknown-option",
+            format!("grep --frobnicate -r pattern '{private}'"),
+        ),
+        ("files-from", format!("tar -T list -cf '{archive}'")),
+        // zip reads the names to archive from standard input, or its
+        // exclude patterns from a file.
+        ("zip-names-stdin", format!("zip -r -@ '{public}/out.zip'")),
+        (
+            "zip-pattern-file",
+            format!("zip -r '{public}/out.zip' '{public}' -x @list"),
+        ),
+    ] {
+        let asked = head_bash_reply(&f, &identity, id, arguments(command)).await;
+        let response = asked.response_for_test();
+        assert_eq!(
+            response.data["code"],
+            crate::protocol::ERROR_PERMISSION_REQUIRED,
+            "{id}: {response:?}"
+        );
+    }
+    assert!(f.fake.calls("consent.request").is_empty());
+
+    // A recursive read that doesn't follow the link still reaches the card.
+    let arguments = arguments(format!("grep -r pattern '{assets}'"));
+    let completed = {
+        let _route = crate::access_policy::ask_route_guard(Some(
+            access_grants::ask_route_for_call(&identity, "bash", &arguments),
+        ));
+        submit_scoped_bash(&f, &identity, "unfollowed-link", arguments).0
+    };
+    decline_escape(&f, 0, completed).await;
+
+    // Neither `R` nor `@` in zip's output filename is a flag. A file named
+    // like an option after `--` doesn't enable an option either.
+    for (index, (id, command)) in [
+        (
+            "zip-output-value",
+            format!("zip -O'{public}/Release@2.zip' '{public}/existing.zip' '{assets}/logo.txt'"),
+        ),
+        (
+            "zip-after-dashes",
+            format!("zip '{public}/out.zip' -- --names-stdin"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let arguments =
+            json!({"command": command, "escape_sandbox": "Check the sandbox escape policy."});
+        let completed = {
+            let _route = crate::access_policy::ask_route_guard(Some(
+                access_grants::ask_route_for_call(&identity, "bash", &arguments),
+            ));
+            submit_scoped_bash(&f, &identity, id, arguments).0
+        };
+        decline_escape(&f, index + 1, completed).await;
+    }
+    assert!(Path::new(&public).read_dir().unwrap().next().is_none());
+}
+
+/// On a classic head with no shell-permission responder, an option value
+/// decides whether a command walks a read-denied folder: a value `tar
+/// --exclude` takes from the next word is never read as `--no-recursion`,
+/// and a `grep -d` value the scanner can't read may be `recurse`. The first
+/// is refused and the second keeps an ask, both before any card.
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_broca_reads_option_values_before_the_card() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let identity = broca_head(&f);
+    let root = &identity.project_root;
+    let private = root.join("private");
+    let assets = root.join("assets");
+    let public = root.join("public");
+    for folder in [&private, &assets, &public] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    let denied = private.join("denied.txt");
+    std::fs::write(&denied, "fixture denied by policy").unwrap();
+    std::os::unix::fs::symlink(&private, assets.join("link")).unwrap();
+    f.ctx.update_config(|cfg| {
+        cfg.sandbox.profile.head = SandboxMode::Credentials;
+        cfg.sandbox.read_deny = vec![denied];
+    });
+    assert!(!f.ctx.config().bash_permissions);
+
+    let arguments = |command: String| json!({"command": command, "escape_sandbox": "Check the sandbox escape policy."});
+    let (private, assets, public) = (
+        private.display().to_string(),
+        assets.display().to_string(),
+        public.display().to_string(),
+    );
+    let archive = format!("{public}/private.tar");
+    for (id, command) in [
+        (
+            "tar-exclude-value",
+            format!("tar -cf '{archive}' --exclude --no-recursion '{private}'"),
+        ),
+        ("bsd-grep-link", format!("grep -rS pattern '{assets}'")),
+        ("cp-hard-links", format!("cp -rl '{assets}' '{public}'")),
+    ] {
+        let refused = head_bash_reply(&f, &identity, id, arguments(command)).await;
+        let response = refused.response_for_test();
+        assert_eq!(
+            response.data["code"], "path_access_denied",
+            "{id}: {response:?}"
+        );
+    }
+    for (id, command) in [
+        (
+            "grep-directories-value",
+            format!("grep -d \"${{MODE:-recurse}}\" pattern '{private}'"),
+        ),
+        (
+            "tar-either-reading",
+            format!("tar -c -L --no-recursion -f '{archive}' '{private}'"),
+        ),
+        (
+            "tar-exclude-from-value",
+            format!("tar -c -X --no-recursion -f '{archive}' '{private}'"),
+        ),
+    ] {
+        let asked = head_bash_reply(&f, &identity, id, arguments(command)).await;
+        let response = asked.response_for_test();
+        assert_eq!(
+            response.data["code"],
+            crate::protocol::ERROR_PERMISSION_REQUIRED,
+            "{id}: {response:?}"
+        );
+    }
+    assert!(f.fake.calls("consent.request").is_empty());
+    assert!(Path::new(&public).read_dir().unwrap().next().is_none());
 }
 
 /// Every head's sandbox escape keeps the shell scanner, whether or not its
@@ -2080,6 +2433,21 @@ where
 fn sandbox_escape_release_vectors_roundtrip_through_request_and_answer_types() {
     let cases: Value =
         serde_json::from_str(include_str!("fixtures/sandbox-escape-v1/cases.json")).unwrap();
+    let validate = |fields: escape::CardFields| {
+        // Keep the shared wire vectors unchanged. The path validator needs
+        // native absolute paths, but relative paths must stay relative.
+        #[cfg(windows)]
+        let fields = {
+            let mut fields = fields;
+            for path in [&mut fields.cwd, &mut fields.shell] {
+                if path.starts_with('/') {
+                    *path = format!("C:{}", path.replace('/', "\\"));
+                }
+            }
+            fields
+        };
+        fields.validate()
+    };
     let valid = [
         "file-worker",
         "replay",
@@ -2103,12 +2471,12 @@ fn sandbox_escape_release_vectors_roundtrip_through_request_and_answer_types() {
             let decoded = serde_json::from_value::<escape::CardRequest>(params.clone());
             if valid.contains(&name.as_str()) {
                 let decoded = decoded.unwrap();
-                decoded.sandbox_escape.validate().unwrap();
+                validate(decoded.sandbox_escape).unwrap();
                 assert_roundtrip::<escape::CardRequest>(params);
             } else if invalid.contains(&name.as_str()) {
                 let invalid_request = match decoded {
                     Err(_) => true,
-                    Ok(request) => request.sandbox_escape.validate().is_err(),
+                    Ok(request) => validate(request.sandbox_escape).is_err(),
                 };
                 assert!(invalid_request, "{name} must be invalid");
             } else {
@@ -2364,36 +2732,52 @@ async fn sandbox_escape_run_once_reads_a_blocked_path_at_off() {
 }
 
 #[cfg(windows)]
+#[test]
+fn sandbox_escape_windows_card_accepts_absolute_windows_paths() {
+    let mut fields = escape::CardFields {
+        call_key: "windows-escape".into(),
+        command: "pwd".into(),
+        cwd: r"C:\project".into(),
+        shell: r"C:\Program Files\PowerShell\7\pwsh.exe".into(),
+        escapes_level: crate::config::SandboxMode::Strict,
+        background: false,
+        reason: "Windows request".into(),
+        expires_in_ms: 10_000,
+    };
+    assert_eq!(fields.validate(), Ok(()));
+    fields.shell = r"C:pwsh.exe".into();
+    assert_eq!(
+        fields.validate(),
+        Err("shell must be an absolute path without NUL")
+    );
+}
+
+#[cfg(windows)]
 #[tokio::test]
-async fn sandbox_escape_windows_is_refused_before_filing() {
+async fn sandbox_escape_windows_mxc_is_offered_for_an_active_profile() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
+    let head = head(&f);
     f.ctx
         .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Strict);
-    let catalog = super::super::remote_policy::catalog(json!({}), &f.head, &f.ctx).unwrap();
+    let catalog = super::super::remote_policy::catalog(json!({}), &head, &f.ctx).unwrap();
     let bash = catalog["tools"]
         .as_array()
         .unwrap()
         .iter()
         .find(|tool| tool["name"] == "bash")
         .unwrap();
-    assert!(bash["input_schema"]["properties"]
-        .get("escape_sandbox")
-        .is_none());
+    assert_eq!(
+        bash["input_schema"]["properties"]["escape_sandbox"]["type"],
+        "string"
+    );
+    assert!(bash["input_schema"]["properties"].get("sandbox").is_none());
     let response = escape::preflight_response(
         &f.executor,
-        &f.head,
+        &head,
         "windows-escape",
         &json!({"command":"pwd", "escape_sandbox":"Windows request"}),
-    )
-    .unwrap();
-    assert_eq!(
-        response.data["code"],
-        aft_engine::sandbox_spawn::sandbox_escape::UNAVAILABLE_CODE
     );
-    assert_eq!(
-        response.data["message"],
-        aft_engine::sandbox_spawn::sandbox_escape::UNAVAILABLE
-    );
+    assert!(response.is_none(), "{response:?}");
     assert!(f.fake.calls("consent.request").is_empty());
 }

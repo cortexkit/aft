@@ -1503,7 +1503,7 @@ fn assert_approved_scoped_shell_result(frame: &Frame, marker: &Path) {
         assert_eq!(result["isError"], true, "{result}");
         assert_eq!(
             result["content"][0]["text"],
-            "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."
+            "The Windows sandbox launcher (aft-mxc-launch.exe) is missing next to aft.exe. Sandboxing is off. Install AFT from a release package to use it."
         );
         assert!(!marker.exists(), "a refused command must not run");
     } else {

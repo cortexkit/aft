@@ -633,6 +633,7 @@ struct FakeState {
     withdrawn: std::collections::HashSet<String>,
     /// Pending sandbox approval requests, keyed by their elicitation ID.
     sandbox_requests: HashMap<String, Value>,
+    #[cfg(unix)]
     sandbox_escape_always: bool,
     report_refusal: Option<String>,
     macos: bool,
@@ -820,17 +821,9 @@ impl FakeCingulate {
             "consent.request" => {
                 let key = match FakeAccessRequest::decode(params)? {
                     FakeAccessRequest::SandboxEscape { sandbox_escape } => {
-                        let key = sandbox_escape.call_key;
-                        let id = match state.asks.get(&key) {
-                            Some(id) => id.clone(),
-                            None => {
-                                let id = state.new_escape_id();
-                                state.asks.insert(key, id.clone());
-                                id
-                            }
-                        };
-                        state.sandbox_requests.insert(id.clone(), params.clone());
-                        return Ok(Some(json!({"elicitation_id":id})));
+                        return Ok(Some(
+                            state.file_sandbox_request(sandbox_escape.call_key, params),
+                        ));
                     }
                     FakeAccessRequest::ToolPermission { call_key, .. } => call_key,
                     FakeAccessRequest::MacosPermission {
@@ -941,6 +934,7 @@ struct SharedFake(Arc<FakeCingulate>);
 const ANSWER_APPLICATION_DELAY: Duration = Duration::ZERO;
 
 impl ConsentTransport for SharedFake {
+    #[cfg(unix)]
     fn sandbox_escape_always(&self) -> Pin<Box<dyn Future<Output = bool> + Send>> {
         let advertised = self.0.state.lock().unwrap().sandbox_escape_always;
         Box::pin(async move { advertised })

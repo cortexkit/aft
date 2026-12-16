@@ -101,6 +101,9 @@ pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
             rendered.push(' ');
             rendered.push_str(reason);
         }
+        if let Some(warning) = snapshot.timeout_cleanup_warning() {
+            push_line(&mut rendered, warning);
+        }
     }
     if let Some(exit) = snapshot.exit_code.filter(|exit| *exit != 0) {
         rendered.push_str(&format!("\n[exit code: {exit}]"));
@@ -1246,10 +1249,14 @@ pub fn foreground_result_response(request_id: &str, snapshot: BgTaskSnapshot) ->
                 crate::sandbox_spawn::SANDBOX_UNAVAILABLE_EXIT_CODE,
             ))
     {
+        #[cfg(windows)]
+        let message = crate::sandbox_spawn::windows_mxc::START_FAILED;
+        #[cfg(not(windows))]
+        let message = "The command did not run because sandbox setup failed. Ask the person to repair sandboxing or authorize a safe alternative.";
         return Response::error_with_data(
             request_id,
             "sandbox_unavailable",
-            "The command did not run because sandbox setup failed. Ask the person to repair sandboxing or authorize a safe alternative.",
+            message,
             json!({
                 "task_id": snapshot.info.task_id,
                 "exit_code": snapshot.exit_code,
@@ -1675,6 +1682,7 @@ mod tests {
                 status_reason: None,
             },
             exit_code,
+            timeout_cleanup: None,
             child_pid: None,
             workdir: "/tmp".to_string(),
             output_preview: output_preview.to_string(),
@@ -1777,11 +1785,11 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("sandbox_unavailable")
         );
-        assert!(response
-            .data
-            .get("message")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|message| message == "The command did not run because sandbox setup failed. Ask the person to repair sandboxing or authorize a safe alternative."));
+        #[cfg(windows)]
+        let expected = "AFT couldn't start the Windows sandbox, so the command didn't run.";
+        #[cfg(not(windows))]
+        let expected = "The command did not run because sandbox setup failed. Ask the person to repair sandboxing or authorize a safe alternative.";
+        assert_eq!(response.data["message"].as_str(), Some(expected));
     }
 
     #[test]

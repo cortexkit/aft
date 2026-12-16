@@ -560,7 +560,7 @@ pub struct InspectManager {
     oxc_facts_cache: Mutex<OxcFactsCache>,
     soft_deadline: Duration,
     #[cfg(any(test, feature = "test-support"))]
-    metrics_wait_for_test: Arc<Mutex<Option<Arc<MetricsWaitControlForTest>>>>,
+    scanner_wait_for_test: Arc<Mutex<Option<Arc<ScannerWaitControlForTest>>>>,
     next_job_id: AtomicU64,
     heavy_root_work_allowed: Arc<AtomicBool>,
     semantic_cold_seed_active: Arc<AtomicBool>,
@@ -601,27 +601,27 @@ pub struct InspectManager {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-struct MetricsWaitControlForTest {
-    non_expiring: bool,
+struct ScannerWaitControlForTest {
+    category: InspectCategory,
     worker_held: AtomicBool,
     release_tx: Sender<()>,
     release_rx: Receiver<()>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub struct MetricsWaitForTest(Arc<MetricsWaitControlForTest>);
+pub struct ScannerWaitForTest(Arc<ScannerWaitControlForTest>);
 
 #[cfg(any(test, feature = "test-support"))]
-impl MetricsWaitForTest {
+impl ScannerWaitForTest {
     pub fn worker_was_held(&self) -> bool {
         self.0.worker_held.load(Ordering::SeqCst)
     }
 }
 
 #[cfg(any(test, feature = "test-support"))]
-impl Drop for MetricsWaitForTest {
+impl Drop for ScannerWaitForTest {
     fn drop(&mut self) {
-        // A failed assertion must not leave the metrics worker parked forever.
+        // A failed assertion must not leave the scanner worker parked forever.
         let _ = self.0.release_tx.try_send(());
     }
 }
@@ -675,9 +675,9 @@ impl InspectManager {
         let root_work_cancellation = Arc::new(Mutex::new(crate::executor::JobCancellation::new()));
         let worker_cancellation = Arc::clone(&root_work_cancellation);
         #[cfg(any(test, feature = "test-support"))]
-        let metrics_wait_for_test = Arc::new(Mutex::new(None::<Arc<MetricsWaitControlForTest>>));
+        let scanner_wait_for_test = Arc::new(Mutex::new(None::<Arc<ScannerWaitControlForTest>>));
         #[cfg(any(test, feature = "test-support"))]
-        let metrics_worker_control = metrics_wait_for_test.clone();
+        let scanner_worker_control = scanner_wait_for_test.clone();
         let caches = Arc::new(Mutex::new(HashMap::new()));
         let cache_writer_waits = Arc::new(Mutex::new(HashMap::new()));
         let cache_open_gates = Arc::new(Mutex::new(HashMap::new()));
@@ -696,9 +696,9 @@ impl InspectManager {
                 .get(&job.category)
                 .map(|progress| progress.enter());
             #[cfg(any(test, feature = "test-support"))]
-            if job.category == InspectCategory::Metrics {
-                let control = metrics_worker_control.lock().unwrap().clone();
-                if let Some(control) = control {
+            {
+                let control = scanner_worker_control.lock().unwrap().clone();
+                if let Some(control) = control.filter(|control| control.category == job.category) {
                     if !control.worker_held.swap(true, Ordering::SeqCst) {
                         let _ = control.release_rx.recv();
                     }
@@ -749,7 +749,7 @@ impl InspectManager {
             oxc_facts_cache: Mutex::new(OxcFactsCache::new()),
             soft_deadline,
             #[cfg(any(test, feature = "test-support"))]
-            metrics_wait_for_test,
+            scanner_wait_for_test,
             next_job_id: AtomicU64::new(1),
             heavy_root_work_allowed,
             semantic_cold_seed_active,
@@ -775,24 +775,27 @@ impl InspectManager {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn non_expiring_metrics_wait_for_test(&self) -> MetricsWaitForTest {
+    pub(crate) fn non_expiring_scanner_wait_for_test(
+        &self,
+        category: InspectCategory,
+    ) -> ScannerWaitForTest {
         let (release_tx, release_rx) = bounded(1);
-        let control = Arc::new(MetricsWaitControlForTest {
-            non_expiring: true,
+        let control = Arc::new(ScannerWaitControlForTest {
+            category,
             worker_held: AtomicBool::new(false),
             release_tx,
             release_rx,
         });
         let previous = self
-            .metrics_wait_for_test
+            .scanner_wait_for_test
             .lock()
             .unwrap()
             .replace(control.clone());
         assert!(
             previous.is_none(),
-            "metrics wait control already installed for manager"
+            "scanner wait control already installed for manager"
         );
-        MetricsWaitForTest(control)
+        ScannerWaitForTest(control)
     }
 
     fn heavy_root_work_allowed(&self) -> bool {
@@ -2593,19 +2596,13 @@ impl InspectManager {
     ) -> JobOutcome {
         let timeout = after(deadline.saturating_duration_since(Instant::now()));
         #[cfg(any(test, feature = "test-support"))]
-        let timeout = match self.metrics_wait_for_test.lock().unwrap().clone() {
-            Some(control) if key.category == InspectCategory::Metrics => {
-                if control.non_expiring {
-                    // Install a clock that cannot expire before releasing the
-                    // real metrics worker; scheduling latency is not freshness.
-                    let timeout = crossbeam_channel::never();
-                    let _ = control.release_tx.try_send(());
-                    timeout
-                } else {
-                    // The expired-clock control keeps metrics pending, forcing
-                    // the old deadline/result ordering without a wall sleep.
-                    after(Duration::ZERO)
-                }
+        let timeout = match self.scanner_wait_for_test.lock().unwrap().clone() {
+            Some(control) if key.category == control.category => {
+                // Install the non-expiring clock before letting the real scan run.
+                // Its result, not elapsed time, decides when the test can render.
+                let timeout = crossbeam_channel::never();
+                let _ = control.release_tx.try_send(());
+                timeout
             }
             _ => timeout,
         };

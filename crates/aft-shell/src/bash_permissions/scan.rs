@@ -37,6 +37,7 @@ mod operands;
 #[cfg(unix)]
 pub use list_arguments::capture_list_argument_targets;
 pub(super) mod recursive_operands;
+mod unreadable_paths;
 use operands::{copy_path, copy_tar_reader, file_operands, symbolic_link_path};
 
 pub(super) const FILE_COMMANDS: &[&str] = &[
@@ -126,6 +127,7 @@ pub fn scan_with_cwd_for_session(
         None,
         crate::agent_child_env::bash_launch_locale_is_safe(None),
         false,
+        false,
     )
 }
 
@@ -135,6 +137,9 @@ pub fn scan_with_cwd_for_session(
 /// `may_use_cdpath` is true when the launched shell may get a `CDPATH` this
 /// process doesn't have (the request's environment or a shell environment
 /// provider).
+/// `use_mxc_shell` selects the shell used by the local Windows sandbox. An
+/// approved escape also pins that shell to run the command outside the sandbox.
+#[allow(clippy::too_many_arguments)]
 pub fn scan_with_cwd_for_session_and_launch_env(
     command: &str,
     ctx: &dyn PermissionScanHost,
@@ -143,26 +148,29 @@ pub fn scan_with_cwd_for_session_and_launch_env(
     launch_names: Option<&HashSet<String>>,
     safe_locale: bool,
     may_use_cdpath: bool,
+    use_mxc_shell: bool,
 ) -> Vec<PermissionAsk> {
     let Some(project_root) = ctx.config().project_root.clone() else {
         return Vec::new();
     };
-    let syntax = launch_shell_syntax();
-    if !safe_locale && matches!(syntax, Some(LaunchSyntax::Posix(_))) {
-        return vec![parse_failed_ask(true)];
-    }
-    let registry = ctx.bash_background();
-    let owned_artifact = |path: &Path| registry.is_session_owned_artifact_path(session_id, path);
-    scan_in_launch_shell(
-        command,
-        &project_root,
-        cwd,
-        Some(&owned_artifact),
-        syntax,
-        ExecutableNames::HOST,
-        launch_names,
-        may_use_cdpath || inherited_cdpath(launch_names),
-    )
+    with_launch_shell(use_mxc_shell, |syntax| {
+        if !safe_locale && matches!(syntax, Some(LaunchSyntax::Posix(_))) {
+            return vec![parse_failed_ask(true)];
+        }
+        let registry = ctx.bash_background();
+        let owned_artifact =
+            |path: &Path| registry.is_session_owned_artifact_path(session_id, path);
+        scan_in_launch_shell(
+            command,
+            &project_root,
+            cwd,
+            Some(&owned_artifact),
+            syntax,
+            ExecutableNames::HOST,
+            launch_names,
+            may_use_cdpath || inherited_cdpath(launch_names),
+        )
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -174,18 +182,54 @@ pub(super) enum LaunchSyntax {
     },
 }
 
-/// The grammar of the shell that runs a bash tool command, if supported.
-fn launch_shell_syntax() -> Option<LaunchSyntax> {
+/// Select the grammar, and keep path resolution in the same interpreter for
+/// the duration of the scan.
+fn with_launch_shell<T>(use_mxc_shell: bool, scan: impl FnOnce(Option<LaunchSyntax>) -> T) -> T {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(shell) = crate::windows_shell::mxc::test_host::preferred_shell() {
+        return with_windows_launch_shell(use_mxc_shell, Some(shell), scan);
+    }
     #[cfg(windows)]
     {
-        windows_launch_syntax(&crate::windows_shell::bash_tool_candidates(
-            crate::bash_background::BashShell::Bash,
-        ))
+        let preferred = if use_mxc_shell {
+            None
+        } else {
+            crate::windows_shell::bash_tool_candidates(crate::bash_background::BashShell::Bash)
+                .into_iter()
+                .next()
+        };
+        with_windows_launch_shell(use_mxc_shell, preferred, scan)
     }
     #[cfg(not(windows))]
     {
-        Some(LaunchSyntax::Posix(default_shell_syntax()))
+        let _ = use_mxc_shell;
+        scan(Some(LaunchSyntax::Posix(default_shell_syntax())))
     }
+}
+
+#[cfg(any(windows, test, feature = "test-support"))]
+fn with_windows_launch_shell<T>(
+    use_mxc_shell: bool,
+    preferred: Option<crate::windows_shell::WindowsShell>,
+    scan: impl FnOnce(Option<LaunchSyntax>) -> T,
+) -> T {
+    let shell = if use_mxc_shell {
+        crate::windows_shell::mxc::shell_for_launch(crate::bash_background::BashShell::Bash).ok()
+    } else {
+        preferred
+    };
+    let syntax = windows_launch_syntax(shell.as_slice());
+    #[cfg(windows)]
+    if use_mxc_shell {
+        return super::msys_path::with_launch_shell(shell.as_ref(), || scan(syntax));
+    }
+    scan(syntax)
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn mock_windows_old_git_with_pwsh() -> impl Drop {
+    crate::windows_shell::mxc::test_host::with_old_git_and_pwsh()
 }
 
 /// The grammar of the preferred Windows shell. The command can only launch
@@ -283,6 +327,32 @@ pub fn scan_with_project_root(
         None,
         super::executable_case::FOLD_EXECUTABLE_CASE,
     )
+}
+
+/// Scan before obtaining approval for a local sandboxed command. On Windows,
+/// read it in the grammar of the Windows sandbox's selected shell.
+pub fn scan_with_project_root_for_sandbox(
+    command: &str,
+    project_root: &Path,
+    cwd: &Path,
+) -> Vec<PermissionAsk> {
+    with_launch_shell(true, |syntax| {
+        if matches!(syntax, Some(LaunchSyntax::Posix(_)))
+            && !crate::agent_child_env::bash_launch_locale_is_safe(None)
+        {
+            return vec![parse_failed_ask(true)];
+        }
+        scan_in_launch_shell(
+            command,
+            project_root,
+            cwd,
+            None,
+            syntax,
+            ExecutableNames::HOST,
+            None,
+            inherited_cdpath(None),
+        )
+    })
 }
 
 fn default_shell_syntax() -> ShellSyntax {
@@ -419,6 +489,7 @@ fn scan_with_cdpath(
                     names,
                     launch_names,
                     cdpath,
+                    true,
                 )
             },
             || vec![parse_failed_ask(true)],
@@ -452,6 +523,7 @@ fn scan_at_depth(
     names: ExecutableNames,
     launch_names: Option<&HashSet<String>>,
     cdpath: bool,
+    trust_directory_vars: bool,
 ) -> Vec<PermissionAsk> {
     if depth > super::indirect::MAX_DEPTH {
         return vec![parse_failed_ask(true)];
@@ -462,12 +534,8 @@ fn scan_at_depth(
     // `super::heredoc::opener`). Words, redirect targets and readability come
     // from `source`; command patterns keep the text as written, because the
     // owning statement spans the same bytes in both.
-    let (tree, repaired) = match parse_tree(command) {
-        Some(tree) => (tree, None),
-        None => match super::heredoc::opener::repair(command) {
-            Some((tree, copy)) => (tree, Some(copy)),
-            None => return vec![parse_failed_ask(true)],
-        },
+    let Some((tree, repaired)) = permission_tree(command) else {
+        return vec![parse_failed_ask(true)];
     };
     let source = repaired.as_deref().unwrap_or(command);
 
@@ -475,6 +543,9 @@ fn scan_at_depth(
     let Some((command_nodes, heredoc_args)) = super::heredoc_args::permission_commands(root) else {
         return vec![parse_failed_ask(true)];
     };
+    if !super::readability::trusted_boundaries(root, source, syntax) {
+        return vec![parse_failed_ask(true)];
+    }
     let Some(readable) = super::readability::check(
         root,
         source,
@@ -484,7 +555,25 @@ fn scan_at_depth(
         launch_names,
         local_project.is_some(),
     ) else {
-        return vec![parse_failed_ask(true)];
+        let mut ask = parse_failed_ask(true);
+        if let Some(project_root) = local_project {
+            ask.targets = unreadable_paths::Recovery {
+                project_root,
+                read_exemption,
+                names,
+            }
+            .known_targets(
+                root,
+                source,
+                &command_nodes,
+                &heredoc_args,
+                syntax,
+                input_tail,
+                depth,
+                trust_directory_vars,
+            );
+        }
+        return vec![ask];
     };
     // Input redirects of a line that writes through `/dev/stdin` and its kin
     // may be written (see `descriptor_aliases`).
@@ -499,6 +588,8 @@ fn scan_at_depth(
     // Unknown parts require exact approval; they must not hide targets that
     // outside-project policy or a command deny rule can still check.
     let mut unreadable = false;
+    let mut unreadable_targets = Vec::new();
+    let nested_directory_vars = std::cell::OnceCell::new();
     let mut copy_budget_exhausted = false;
     // An outside working folder is a read only when every command in the
     // line just reads; see `working_directory::operation`.
@@ -971,7 +1062,9 @@ fn scan_at_depth(
             }
             if (FILE_COMMANDS.contains(&head) || link_maker) && !unreadable_code_file {
                 for cwd in tracked.bases() {
-                    for (word, operation, kind) in file_operands(head, &parts, &words, cwd) {
+                    for (word, operation, kind) in
+                        file_operands(head, &parts, &words, cwd, &settled)
+                    {
                         let exemption = if head == "cat" { read_exemption } else { None };
                         let mut report = |path: &Path| {
                             push_scoped_external_path(
@@ -1008,17 +1101,22 @@ fn scan_at_depth(
                 if capturing_omitted_targets() {
                     let extra = recovered.map_or(&[][..], Vec::as_slice);
                     let readers =
-                        super::working_directory::recursive_read_paths(node, source, extra, head);
+                        super::working_directory::recursive_reads(node, source, extra, head);
                     for cwd in tracked.bases() {
-                        recursive_operands::collect(head, &words, cwd);
-                        if let Some(paths) = &readers {
-                            let paths = if paths.is_empty() { &["."][..] } else { paths };
-                            for path in paths {
-                                recursive_operands::report(
-                                    path_arg_target(path, cwd),
-                                    AccessOperation::Read,
-                                );
+                        match recursive_operands::collect(
+                            head,
+                            &words,
+                            &readers,
+                            cwd,
+                            &settled,
+                            &mut copy_budget,
+                        ) {
+                            Ok(()) => {}
+                            Err(super::copied_links::Unknown::Folder) => unknown_cwd = true,
+                            Err(super::copied_links::Unknown::Budget) => {
+                                copy_budget_exhausted = true
                             }
+                            Err(super::copied_links::Unknown::Tree) => unreadable = true,
                         }
                     }
                 }
@@ -1342,6 +1440,13 @@ fn scan_at_depth(
                     // A launcher can change the environment or source startup files.
                     None,
                     cdpath,
+                    *nested_directory_vars.get_or_init(|| {
+                        trust_directory_vars
+                            && unreadable_paths::directory_vars_unchanged(
+                                super::heredoc::preorder(root),
+                                source,
+                            )
+                    }),
                 )
             });
             for ask in nested {
@@ -1349,6 +1454,7 @@ fn scan_at_depth(
                     copy_budget_exhausted = true;
                 } else if ask.unreadable {
                     unreadable = true;
+                    unreadable_targets.extend(ask.targets);
                 } else {
                     push_ask(&mut asks, &mut seen, ask);
                 }
@@ -1423,6 +1529,7 @@ fn scan_at_depth(
     if unreadable || copy_budget_exhausted {
         let mut ask = parse_failed_ask(true);
         ask.copy_budget_only = !unreadable;
+        ask.targets = unreadable_targets;
         asks.push(ask);
     }
     asks
@@ -1440,6 +1547,14 @@ pub(super) fn parse_failed_ask(unreadable: bool) -> PermissionAsk {
         unreadable,
         copy_budget_only: false,
         targets: Vec::new(),
+    }
+}
+
+fn permission_tree(command: &str) -> Option<(Tree, Option<String>)> {
+    if let Some(tree) = parse_tree(command) {
+        Some((tree, None))
+    } else {
+        super::heredoc::opener::repair(command).map(|(tree, repaired)| (tree, Some(repaired)))
     }
 }
 
@@ -1786,16 +1901,7 @@ fn walk_shell_commands_with_effects(
         } else {
             literal_word(raw)
         };
-        let Some(word) = word else {
-            return false;
-        };
-        let negative_index = word.strip_prefix('-').is_some_and(|index| {
-            !index.is_empty() && index.chars().all(|character| character.is_ascii_digit())
-        });
-        word != "-"
-            && !word.starts_with('+')
-            && !negative_index
-            && (options_ended || !word.starts_with('-'))
+        word.is_some_and(|word| pushd_directory_word(&word, options_ended))
     }
     /// Return the physical-mode change and whether the arguments are only known options.
     fn set_options(parts: &[Part]) -> (SetModeChange, bool) {
@@ -2889,13 +2995,22 @@ fn collect_redirection_targets_from_node(
     cwd: Option<&Path>,
     on_target: &mut impl FnMut(RedirectTarget),
 ) {
+    collect_redirect_targets_with(source, node, &|text| path_arg_target(text, cwd), on_target);
+}
+
+fn collect_redirect_targets_with(
+    source: &str,
+    node: Node<'_>,
+    resolve: &impl Fn(&str) -> PathArgTarget,
+    on_target: &mut impl FnMut(RedirectTarget),
+) {
     if node.kind() == "heredoc_redirect" {
         // A file redirect after the opener belongs to this command. Pipeline
         // stages and right-hand `&&`/`||` statements have their own commands.
         let mut cursor = node.walk();
         for redirect in node.children_by_field_name("redirect", &mut cursor) {
             if redirect.kind() == "file_redirect" {
-                collect_redirection_targets_from_node(source, redirect, cwd, on_target);
+                collect_redirect_targets_with(source, redirect, resolve, on_target);
             }
         }
     }
@@ -2941,7 +3056,7 @@ fn collect_redirection_targets_from_node(
             ) || (number_is_path && child.kind() == "number")
             {
                 let text = node_text(source, child);
-                match path_arg_target(text, cwd) {
+                match resolve(text) {
                     PathArgTarget::Path(path) => on_target(RedirectTarget::Path {
                         path,
                         input_only,
@@ -2972,7 +3087,7 @@ fn collect_redirection_targets_from_node(
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_redirection_targets_from_node(source, child, cwd, on_target);
+        collect_redirect_targets_with(source, child, resolve, on_target);
     }
 }
 
@@ -2981,6 +3096,16 @@ fn is_dynamic_node(node: Node<'_>) -> bool {
         node.kind(),
         "expansion" | "command_substitution" | "simple_expansion"
     )
+}
+
+fn pushd_directory_word(word: &str, options_ended: bool) -> bool {
+    let negative_index = word
+        .strip_prefix('-')
+        .is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()));
+    word != "-"
+        && !word.starts_with('+')
+        && !negative_index
+        && (options_ended || !word.starts_with('-'))
 }
 
 /// Follow directory changes, marking an unknowable destination as unknown
@@ -2997,11 +3122,6 @@ fn track_cwd_change(
     scan_cwd: &mut Option<PathBuf>,
     directory_stack: &mut super::tracked_cwd::DirStack,
 ) {
-    let args = parts.iter().skip(1).map(|part| part.text.as_str());
-    let options_only = args
-        .clone()
-        .map(unquote)
-        .all(|arg| arg.starts_with('-') && arg != "-");
     let target = |cwd: &Option<PathBuf>| {
         let cwd = cwd.as_deref();
         path_args(parts)
@@ -3051,8 +3171,15 @@ fn track_cwd_change(
             }
         }
         "pushd" => {
-            let rotates = options_only
-                || args.clone().any(|arg| unquote(arg).starts_with(['+', '-']))
+            let mut args = parts
+                .iter()
+                .skip(1)
+                .map(|part| part.text.as_str())
+                .peekable();
+            let options_ended = args
+                .next_if(|raw| crate::bash_parse::decode_literal_word(raw).as_deref() == Some("--"))
+                .is_some();
+            let rotates = args.any(|arg| !pushd_directory_word(&unquote(arg), options_ended))
                 || path_args(parts).count() != 1;
             let next = if rotates {
                 None
@@ -4027,25 +4154,13 @@ fn push_scoped_external_path(
     kind: GrantKind,
     read_exemption: Option<ReadExemption<'_>>,
 ) {
-    let omitted = within(path, project_root) || super::is_system_temp_path(path);
-    if omitted || kind == GrantKind::Subtree {
+    if capturing_omitted_targets()
+        && (kind == GrantKind::Subtree || omitted_from_external_asks(project_root, path))
+    {
         record_omitted_target(path, operation, kind);
     }
-    if omitted {
+    let Some(grant) = external_target(project_root, path, operation, read_exemption) else {
         return;
-    }
-    if operation == AccessOperation::Read && read_exemption.is_some_and(|is_exempt| is_exempt(path))
-    {
-        return;
-    }
-    let grant = AccessGrant {
-        path: path.to_path_buf(),
-        kind: if path.is_dir() {
-            GrantKind::Subtree
-        } else {
-            GrantKind::File
-        },
-        operation,
     };
     let scope = crate::access_policy::directory_scope(&grant);
     let pattern = match scope.kind {
@@ -4065,6 +4180,34 @@ fn push_scoped_external_path(
             targets: vec![grant],
         },
     );
+}
+
+fn external_target(
+    project_root: &Path,
+    path: &Path,
+    operation: AccessOperation,
+    read_exemption: Option<ReadExemption<'_>>,
+) -> Option<AccessGrant> {
+    if omitted_from_external_asks(project_root, path) {
+        return None;
+    }
+    if operation == AccessOperation::Read && read_exemption.is_some_and(|is_exempt| is_exempt(path))
+    {
+        return None;
+    }
+    Some(AccessGrant {
+        path: path.to_path_buf(),
+        kind: if path.is_dir() {
+            GrantKind::Subtree
+        } else {
+            GrantKind::File
+        },
+        operation,
+    })
+}
+
+fn omitted_from_external_asks(project_root: &Path, path: &Path) -> bool {
+    within(path, project_root) || super::is_system_temp_path(path)
 }
 
 /// Whether `path` lies in `root`. A `cd` keeps the logical spelling bash
@@ -4145,6 +4288,23 @@ mod tests {
 
     impl super::PermissionScanHost for ScannerFixture {}
     use super::*;
+
+    #[test]
+    fn mxc_permission_scan_matches_launch_with_old_git_and_pwsh() {
+        use crate::{bash_background::BashShell, windows_shell::mxc};
+
+        let _host = mxc::test_host::with_old_git_and_pwsh();
+        let launch = mxc::shell_for_launch(BashShell::Bash).unwrap();
+        assert_eq!(launch.binary(), "pwsh.exe");
+        assert_eq!(
+            with_launch_shell(true, |syntax| syntax),
+            windows_launch_syntax(&[launch])
+        );
+        assert_eq!(
+            with_launch_shell(false, |syntax| syntax),
+            Some(LaunchSyntax::Posix(ShellSyntax::Bash))
+        );
+    }
 
     fn directory_paths(command: &str, cwd: &Path) -> Vec<PathBuf> {
         top_level_directory_targets(command, cwd, &|_| false)

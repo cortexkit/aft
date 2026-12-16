@@ -276,10 +276,15 @@ pub(super) fn submit(
                 ),
                 String::new(),
             ))
-        } else if let Some(pending) = consent::sandbox_escape::resume_live_escape(&held).await {
-            Some(pending)
         } else {
-            launch(initial_route, Vec::new()).await
+            #[cfg(unix)]
+            let pending = consent::sandbox_escape::resume_live_escape(&held).await;
+            #[cfg(not(unix))]
+            let pending = None;
+            match pending {
+                Some(pending) => Some(pending),
+                None => launch(initial_route, Vec::new()).await,
+            }
         };
         let Some(first) = first else {
             if approval.stop_owns_terminal() && !handed_off.load(Ordering::SeqCst) {

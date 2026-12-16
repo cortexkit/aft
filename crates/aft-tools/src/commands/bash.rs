@@ -144,11 +144,14 @@ fn handle_with_preflight(
     let _runon_timings =
         remote_requested.then(|| crate::bash_background::RunonTimingScope::start(launch_started));
     let principal = crate::sandbox_spawn::current_authenticated_principal();
-    let host_requested = params.escape_sandbox.is_some()
-        || params
-            .permissions_granted
-            .iter()
-            .any(|grant| grant.starts_with("esc_"));
+    #[cfg(any(unix, windows))]
+    let host_grant_id = params
+        .permissions_granted
+        .iter()
+        .find(|grant| grant.starts_with("esc_"));
+    let host_requested = params.escape_sandbox.is_some();
+    #[cfg(unix)]
+    let host_requested = host_requested || host_grant_id.is_some();
     if let Some(reason) = params.escape_sandbox.as_deref() {
         if let Some(refusal) =
             aft_engine::sandbox_spawn::sandbox_escape::validate_fields(&params.command, reason)
@@ -171,7 +174,7 @@ fn handle_with_preflight(
                 aft_engine::sandbox_spawn::sandbox_escape::NO_CARD,
             );
         }
-        if !cfg!(any(target_os = "macos", target_os = "linux"))
+        if !cfg!(any(target_os = "macos", target_os = "linux", windows))
             || crate::sandbox_spawn::effective_sandbox_mode(ctx, &principal)
                 == crate::config::SandboxMode::Off
         {
@@ -365,7 +368,37 @@ fn handle_with_preflight(
         }
         launch.configured_env_names = configured_env_names;
     }
-    let shell_path = match crate::bash_background::resolve_shell_path(params.pty, params.shell) {
+    #[cfg(windows)]
+    let (resolved_shell, pinned_shell) =
+        if host_requested && crate::sandbox_spawn::sandbox_required(ctx) {
+            use crate::sandbox_spawn::windows_host;
+            if params.pty {
+                return Response::error(
+                    &req.id,
+                    "sandbox_unavailable",
+                    crate::sandbox_spawn::windows_mxc::INTERACTIVE_UNSUPPORTED,
+                );
+            }
+            match host_grant_id {
+                Some(id) => (
+                    Ok(windows_host::pinned_shell(ctx, id, params.shell).unwrap_or_default()),
+                    None,
+                ),
+                None => match windows_host::resolve_shell(params.shell) {
+                    Some(shell) => (Ok(shell.path.clone()), Some(shell)),
+                    None if params.shell.is_powershell() => (Err(String::new()), None),
+                    None => return sandbox_escape_unavailable(&req.id),
+                },
+            }
+        } else {
+            (
+                crate::bash_background::resolve_shell_path(params.pty, params.shell),
+                None,
+            )
+        };
+    #[cfg(not(windows))]
+    let resolved_shell = crate::bash_background::resolve_shell_path(params.pty, params.shell);
+    let shell_path = match resolved_shell {
         Ok(path) => path,
         // The only refusal here is a missing PowerShell. Rebuild its message so
         // it names the command tool by the name this request's host gave it.
@@ -469,6 +502,10 @@ fn handle_with_preflight(
     crate::bash_background::enter_runon_phase("permission_preflight");
     let requires_strict = crate::sandbox_spawn::principal_requires_strict(&principal);
     let local_trusted_shell = !remote_requested && remote.is_none() && !requires_strict;
+    let use_mxc_shell = cfg!(windows)
+        && !remote_requested
+        && remote.is_none()
+        && crate::sandbox_spawn::native_sandbox_enforced(ctx, &principal);
     if host_requested && requires_strict {
         return Response::error(
             &req.id,
@@ -485,14 +522,8 @@ fn handle_with_preflight(
         crate::agent_child_env::inject_worker_test_threads(&bound_root, &mut params.env);
     }
 
-    #[cfg(unix)]
     let mut spawn_workdir = requested_workdir.clone();
-    #[cfg(not(unix))]
-    let spawn_workdir = requested_workdir.clone();
-    #[cfg(unix)]
     let mut host_escalation: Option<crate::sandbox_spawn::HostEscalationAttempt> = None;
-    #[cfg(not(unix))]
-    let host_escalation: Option<crate::sandbox_spawn::HostEscalationAttempt> = None;
     #[cfg(unix)]
     let mut host_provider_failure: Option<String> = None;
     #[cfg(not(unix))]
@@ -501,7 +532,7 @@ fn handle_with_preflight(
     let mut list_scanner_checked = false;
     #[cfg(not(unix))]
     let list_scanner_checked = false;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if host_requested && crate::sandbox_spawn::sandbox_required(ctx) {
         let configured_root = ctx
             .config()
@@ -528,22 +559,37 @@ fn handle_with_preflight(
                 );
             }
         };
+        #[cfg(unix)]
         let shell_spelling = &shell_path;
+        #[cfg(unix)]
         let shell_path =
             std::fs::canonicalize(shell_spelling).unwrap_or_else(|_| shell_spelling.clone());
+        #[cfg(windows)]
+        let (cwd, shell_path) = (
+            aft_engine::windows_path::normalize_windows_path(&cwd),
+            shell_path.clone(),
+        );
+        #[cfg(windows)]
+        let environment = {
+            let child_storage =
+                crate::bash_background::storage_dir(ctx.config().storage_dir.as_deref());
+            match crate::sandbox_spawn::windows_host::prepare_environment(
+                ctx,
+                &params.env,
+                &child_storage,
+            ) {
+                Ok(environment) => environment,
+                Err(error) => {
+                    return Response::error(&req.id, "child_environment_unavailable", error)
+                }
+            }
+        };
         let no_responder = crate::bash_permissions::no_shell_permission_responder();
-        let escape_grant = params
-            .permissions_granted
-            .iter()
-            .find(|grant| grant.starts_with("esc_"));
-        if params.escape_sandbox.is_some() && (no_responder || escape_grant.is_none()) {
-            // Host questions come before escape approval, and before the
-            // project's program list: a list launch shows no card, so every
-            // refusal and every safety ask below applies to it too. A call
-            // without a host responder still needs a safety scan before
-            // approval and launch. Its plain host-pattern asks are dropped
-            // because the person approves the programs, either on the card or
-            // earlier with "Always allow these programs for this project".
+        if params.escape_sandbox.is_some() && (no_responder || host_grant_id.is_none()) {
+            // Host questions come before escape approval, including approval
+            // from the project's program list on Unix. Without a host responder,
+            // keep safety asks but leave ordinary host-pattern approval to the
+            // escape card or, on Unix, the saved program list.
             let scan = || {
                 scanner_permission_asks(
                     &params,
@@ -555,6 +601,7 @@ fn handle_with_preflight(
                     None,
                     crate::agent_child_env::bash_launch_locale_is_safe(None),
                     may_use_cdpath,
+                    use_mxc_shell,
                 )
             };
             let mut asks = if no_responder {
@@ -584,9 +631,11 @@ fn handle_with_preflight(
                 );
             }
         }
+        #[cfg(unix)]
         let child_storage =
             crate::bash_background::storage_dir(ctx.config().storage_dir.as_deref());
-        if let Some(grant_id) = escape_grant {
+        #[cfg(unix)]
+        if let Some(grant_id) = host_grant_id {
             let environment = if let Some(snapshot) = crate::sandbox_spawn::frozen_provider_approval(
                 ctx,
                 grant_id,
@@ -671,6 +720,60 @@ fn handle_with_preflight(
                 Err(response) => return response,
             }
         }
+        #[cfg(windows)]
+        if let Some(grant_id) = host_grant_id {
+            host_escalation = Some(crate::sandbox_spawn::HostEscalationAttempt {
+                grant_id: grant_id.clone(),
+                command: execution_command.as_bytes().to_vec(),
+                root,
+                cwd: cwd.clone(),
+                shell_path,
+                environment,
+            });
+            spawn_workdir = cwd;
+        } else {
+            let Some(shell) = pinned_shell else {
+                return sandbox_escape_unavailable(&req.id);
+            };
+            let grant_id = match crate::sandbox_spawn::windows_host::mint(
+                ctx,
+                &principal,
+                &crate::sandbox_spawn::HostEscalationAttempt {
+                    grant_id: String::new(),
+                    command: execution_command.as_bytes().to_vec(),
+                    root,
+                    cwd: cwd.clone(),
+                    shell_path: shell_path.clone(),
+                    environment,
+                },
+                shell,
+            ) {
+                Ok(grant_id) => grant_id,
+                Err(error) => return Response::error(&req.id, "sandbox_escalation_denied", error),
+            };
+            use aft_engine::sandbox_spawn::sandbox_escape;
+            if sandbox_escape::retain_host_escalation_for_escape(ctx, &grant_id).is_err() {
+                return sandbox_escape_unavailable(&req.id);
+            }
+            let plan = sandbox_escape::EscapePlan {
+                grant_id,
+                command: params.command.clone(),
+                cwd,
+                shell: shell_path,
+                escapes_level: crate::sandbox_spawn::effective_sandbox_mode(ctx, &principal),
+                background: params.background || params.pty,
+                reason: params
+                    .escape_sandbox
+                    .clone()
+                    .expect("Windows escape reason"),
+            };
+            return Response::error_with_data(
+                &req.id,
+                sandbox_escape::REQUIRED_CODE,
+                sandbox_escape::APPROVAL_REQUIRED,
+                json!({"sandbox_escape": plan}),
+            );
+        }
     }
     if host_requested && host_escalation.is_none() {
         return sandbox_escape_unavailable(&req.id);
@@ -708,6 +811,7 @@ fn handle_with_preflight(
             launch_names.as_ref(),
             safe_locale,
             may_use_cdpath,
+            use_mxc_shell,
         )
     };
     if let Err(response) =
@@ -998,13 +1102,12 @@ fn external_approval_covers(granted: &str, target: &crate::access_policy::Access
         .covers_kind(AccessOperation::Read, target_path, target.kind)
 }
 
-/// The shell scanner's asks for one command. The POSIX scanner runs when the
+/// The shell scanner's asks for one command. The scanner runs when the
 /// caller requested it, when bash permissions are configured, or when
 /// `force_scan` is set.
 ///
-/// The bash scanner parses POSIX grammar and must not treat PowerShell
-/// syntax as understood. PowerShell therefore takes an explicit, per-command
-/// approval path instead of a potentially unsafe rewrite or auto-allow.
+/// The explicit PowerShell tool keeps its exact-command approval path. The
+/// default shell tool scans using the grammar of the shell that will run it.
 fn scanner_permission_asks(
     params: &BashParams,
     ctx: &AppContext,
@@ -1015,10 +1118,8 @@ fn scanner_permission_asks(
     launch_names: Option<&std::collections::HashSet<String>>,
     safe_locale: bool,
     may_use_cdpath: bool,
+    use_mxc_shell: bool,
 ) -> Vec<crate::bash_permissions::PermissionAsk> {
-    // The bash scanner parses POSIX grammar and must not treat PowerShell
-    // syntax as understood. PowerShell therefore takes an explicit, per-command
-    // approval path instead of a potentially unsafe rewrite or auto-allow.
     if params.shell.is_powershell() {
         conservative_powershell_permission_asks(&params.command)
     } else if force_scan || params.permissions_requested || ctx.config().bash_permissions {
@@ -1030,6 +1131,7 @@ fn scanner_permission_asks(
             launch_names,
             safe_locale,
             may_use_cdpath,
+            use_mxc_shell,
         )
     } else {
         Vec::new()
@@ -1037,9 +1139,9 @@ fn scanner_permission_asks(
 }
 
 /// The asks that survive an escape on a route with nobody to answer shell
-/// questions. The server turns the scanner on for every head's escape, so it
-/// emits a plain Bash pattern ask for any command, there only for host
-/// allow/ask/deny rules. The person's escape card approves the exact command,
+/// questions. The server scans every escape requested by a top-level agent to
+/// apply host allow/ask/deny rules. The scanner emits a plain Bash pattern ask
+/// for any command, but the person's escape card approves the exact command,
 /// so drop those plain patterns unless `bash_permissions` is configured. Keep
 /// every other kind of ask, and Bash asks that carry a reason, cannot be read,
 /// have no reusable pattern, or name a target path.
@@ -1608,6 +1710,7 @@ mod tests {
     fn bash_permissions_roundtrip_readonly_corpus_in_worktree() {
         use crate::access_policy::{AccessOperation, GrantKind};
         use crate::bash_permissions::{scan::scan_with_project_root, PermissionKind};
+        use crate::config::{OutsideProject, SandboxMode};
 
         let scratch = std::env::current_dir()
             .unwrap()
@@ -1662,12 +1765,41 @@ mod tests {
             );
             (copy, command)
         };
-        assert_unreadable_bash_scan(&corpus_command("W").1, &project);
+        let unreadable = assert_unreadable_bash_scan(&corpus_command("W").1, &project);
         let (copy, command) = corpus_command("w");
         let first = scan_with_project_root(&command, &project, &project);
         let canonical_source = std::fs::canonicalize(&source).unwrap();
         assert!(!canonical_source.starts_with(std::fs::canonicalize(&project).unwrap()));
         let source_pattern = format!("{}/*", canonical_source.display());
+        let [target] = unreadable[0].targets.as_slice() else {
+            panic!("expected only the literal copy source: {unreadable:?}");
+        };
+        assert_eq!(target.path, canonical_source);
+        assert_eq!(target.operation, AccessOperation::Read);
+        assert!(!permissions_granted_cover(
+            &unreadable,
+            std::slice::from_ref(&source_pattern)
+        ));
+
+        let ctx = spawn_test_context(&project, &fixture.path().join("storage"));
+        ctx.update_config(|config| config.sandbox.profile.head = SandboxMode::Off);
+        for setting in [
+            OutsideProject::Refuse,
+            OutsideProject::Ask,
+            OutsideProject::Allow,
+        ] {
+            ctx.update_config(|config| config.file_access.outside_project = setting);
+            let mut asks = unreadable.clone();
+            match ctx.filter_bash_outside_asks("readonly-corpus", &mut asks, true) {
+                Err(error) if setting == OutsideProject::Refuse => {
+                    assert_eq!(error.data["code"], "path_outside_root");
+                }
+                Ok(()) if setting != OutsideProject::Refuse => {
+                    assert_generic_unreadable_wire_ask(&asks, "readonly-corpus");
+                }
+                result => panic!("unexpected result under {setting:?}: {result:?}"),
+            }
+        }
         assert!(
             first
                 .iter()
@@ -1738,17 +1870,26 @@ mod tests {
         }
     }
 
-    fn assert_unreadable_bash_scan(command: &str, project: &Path) {
-        use crate::bash_permissions::{scan::scan_with_project_root, PermissionKind};
+    fn assert_unreadable_bash_scan(
+        command: &str,
+        project: &Path,
+    ) -> Vec<crate::bash_permissions::PermissionAsk> {
+        let asks = crate::bash_permissions::scan::scan_with_project_root(command, project, project);
+        assert_generic_unreadable_wire_ask(&asks, command);
+        asks
+    }
 
-        let asks = scan_with_project_root(command, project, project);
-        let [ask] = asks.as_slice() else {
-            panic!("expected a single unreadable Bash ask: {command}; asks={asks:?}");
-        };
-        assert_eq!(ask.kind, PermissionKind::Bash);
-        assert!(ask.unreadable, "{command}; asks={asks:?}");
-        assert_eq!(ask.patterns, ["*"]);
-        assert!(ask.always.is_empty() && ask.targets.is_empty());
+    fn assert_generic_unreadable_wire_ask(
+        asks: &[crate::bash_permissions::PermissionAsk],
+        context: &str,
+    ) {
+        let response =
+            crate::bash_permissions::permission_required(context, context, asks.to_vec());
+        assert_eq!(
+            response.data["asks"],
+            json!([{"kind": "bash", "patterns": ["*"], "always": [], "unreadable": true}]),
+            "{context}; asks={asks:?}"
+        );
     }
 
     fn assert_bash_permission_roundtrip(
@@ -3757,7 +3898,7 @@ mod tests {
     fn unsupported_platform_refuses_before_rewrite_or_spawn() {
         use crate::sandbox_spawn::{
             clear_sandbox_spawn_test_seam, install_sandbox_spawn_test_seam,
-            sandbox_spawn_test_observations,
+            sandbox_spawn_test_observations, windows_mxc,
         };
 
         let project = tempfile::tempdir().unwrap();
@@ -3776,7 +3917,10 @@ mod tests {
             false,
         );
 
-        let response = handle(&request, &ctx);
+        let response =
+            windows_mxc::with_test_support(windows_mxc::Support::LauncherMissing, || {
+                handle(&request, &ctx)
+            });
         let observations = sandbox_spawn_test_observations(project.path());
         clear_sandbox_spawn_test_seam(project.path());
 
@@ -3784,7 +3928,7 @@ mod tests {
         assert_eq!(response.data["code"], "sandbox_unavailable");
         assert_eq!(
             response.data["message"],
-            "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."
+            "The Windows sandbox launcher (aft-mxc-launch.exe) is missing next to aft.exe. Sandboxing is off. Install AFT from a release package to use it."
         );
         assert!(observations.is_empty(), "no child spawn may be resolved");
     }

@@ -111,6 +111,10 @@ def verify_binary(data: dict, executable: Path, dsym: Path | None = None) -> Non
         raise ValueError("native release binary checksum mismatch")
     if dsym is not None and digest(dsym) != data.get("dsym_sha256"):
         raise ValueError("native release dSYM checksum mismatch")
+    if data["target"].endswith("windows-msvc"):
+        launcher = executable.with_name("aft-mxc-launch.exe")
+        if digest(launcher) != data["mxc_launcher_sha256"]:
+            raise ValueError("native release MXC launcher checksum mismatch")
 
 
 def unpack_published(archive: Path, target: str, executable: Path, dsym: Path | None) -> None:
@@ -134,6 +138,8 @@ def unpack_published(archive: Path, target: str, executable: Path, dsym: Path | 
         verify_binary(data, source, debug)
         executable.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, executable)
+        if target.endswith("windows-msvc"):
+            shutil.copy2(source.with_name("aft-mxc-launch.exe"), executable.with_name("aft-mxc-launch.exe"))
         if dsym is not None:
             assert debug is not None
             dsym.parent.mkdir(parents=True, exist_ok=True)
@@ -181,6 +187,9 @@ def main() -> None:
             data["input_clocks"] = input_clocks()
         else:
             data["binary_sha256"] = digest(executable)
+            if data["target"].endswith("windows-msvc"):
+                launcher = directory / "aft-mxc-launch.exe"
+                data["mxc_launcher_sha256"] = digest(launcher)
             if args.dsym:
                 data["dsym_sha256"] = digest(args.dsym)
         manifest_path.write_text(json.dumps(data, indent=2) + "\n")
@@ -191,6 +200,8 @@ def main() -> None:
                 bundle.add(directory, arcname=directory.relative_to(ROOT).as_posix())
             else:
                 bundle.add(executable, arcname=executable.relative_to(ROOT).as_posix())
+                if "mxc_launcher_sha256" in data:
+                    bundle.add(launcher, arcname=launcher.relative_to(ROOT).as_posix())
                 if args.dsym:
                     bundle.add(args.dsym, arcname="native-release-dsym.zip")
         if os.environ.get("GITHUB_OUTPUT"):

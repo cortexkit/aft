@@ -67,6 +67,8 @@ struct InspectRequestDeadline {
     work_at: Instant,
     #[cfg(test)]
     content_read_limit: Option<usize>,
+    #[cfg(test)]
+    checkpoint_worker: bool,
 }
 
 impl InspectRequestDeadline {
@@ -96,6 +98,8 @@ impl InspectRequestDeadline {
             work_at,
             #[cfg(test)]
             content_read_limit: None,
+            #[cfg(test)]
+            checkpoint_worker: false,
         }
     }
 
@@ -116,6 +120,10 @@ impl InspectRequestDeadline {
     }
 
     fn phase_deadline(self, phase_limit: Duration) -> Instant {
+        #[cfg(test)]
+        if self.checkpoint_worker {
+            return self.work_at;
+        }
         let now = Instant::now();
         now + (self.work_at.saturating_duration_since(now) / 2).min(phase_limit)
     }
@@ -148,9 +156,16 @@ static DEFERRED_INSPECT_ROOTS: LazyLock<(Mutex<BTreeSet<PathBuf>>, Condvar)> =
 #[cfg(any(test, feature = "test-support"))]
 struct DeferredInspectBodyGate {
     request_id: Option<String>,
-    started: mpsc::SyncSender<()>,
+    arrival: DeferredInspectGateArrival,
     release: mpsc::Receiver<()>,
     short_circuit_to_stat: bool,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+enum DeferredInspectGateArrival {
+    Started(mpsc::SyncSender<()>),
+    #[cfg(test)]
+    Checkpoint(tokio::sync::oneshot::Sender<()>),
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -184,16 +199,30 @@ fn install_deferred_inspect_body_gate(
     short_circuit_to_stat: bool,
 ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
     let (started_tx, started_rx) = mpsc::sync_channel(1);
+    let release_tx = arm_deferred_inspect_gate(
+        request_id,
+        short_circuit_to_stat,
+        DeferredInspectGateArrival::Started(started_tx),
+    );
+    (started_rx, release_tx)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn arm_deferred_inspect_gate(
+    request_id: Option<String>,
+    short_circuit_to_stat: bool,
+    arrival: DeferredInspectGateArrival,
+) -> mpsc::SyncSender<()> {
     let (release_tx, release_rx) = mpsc::sync_channel(1);
     *DEFERRED_INSPECT_BODY_GATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(DeferredInspectBodyGate {
         request_id,
-        started: started_tx,
+        arrival,
         release: release_rx,
         short_circuit_to_stat,
     });
-    (started_rx, release_tx)
+    release_tx
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -239,7 +268,18 @@ fn wait_at_deferred_inspect_body_gate_for_test(
     let Some(gate) = gate else {
         return false;
     };
-    let _ = gate.started.send(());
+    match gate.arrival {
+        DeferredInspectGateArrival::Started(started) => {
+            let _ = started.send(());
+        }
+        #[cfg(test)]
+        DeferredInspectGateArrival::Checkpoint(reached) => {
+            let _ = reached.send(());
+            // Hold the worker while the test advances the reply clock and checks the timeout response.
+            let _ = gate.release.recv();
+            return gate.short_circuit_to_stat;
+        }
+    }
     let hang_deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if inspect_cancellation_requested()
@@ -309,13 +349,12 @@ fn wait_inspect_test_delay(
 }
 
 mod census;
-use census::{
-    capture_inspect_root_stats_from, verify_final_root_stats, DeferredInspectRootPermit,
-    InspectRootStatSnapshot,
-};
 #[cfg(test)]
 use census::{
     capture_inspect_root_stats_until, capture_inspect_root_stats_while, INSPECT_STAT_CALLS,
+};
+use census::{
+    verify_final_root_stats, DeferredInspectRootPermit, InspectRootStatSnapshot, InspectStatScope,
 };
 
 mod entry;
@@ -513,6 +552,7 @@ fn handle_inspect_tool_call_with_deadline(
             req,
             ctx,
             &snapshot,
+            &scope,
             applicability,
             reports_diagnostics,
             !req.worker_session(),
@@ -520,9 +560,11 @@ fn handle_inspect_tool_call_with_deadline(
             deadline,
             None,
         ),
-        Err(_) if inspect_cancellation_requested() => {
-            build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted)
-        }
+        Err(_) if inspect_cancellation_requested() => build_inspect_terminal(
+            &req.id,
+            &phase_log,
+            InspectTerminal::Interrupted("cancelled while resolving diagnostics applicability"),
+        ),
         Err(error) => build_inspect_terminal(
             &req.id,
             &phase_log,
@@ -564,7 +606,9 @@ fn handle_inspect_payload(
     rust_checks: Vec<InspectRustCheck>,
     retained_diagnostics: Option<JobOutcome>,
 ) -> Response {
-    let _inventory = observed_stats.map(|stats| stats.1.install());
+    let _inventory = observed_stats
+        .and_then(|stats| stats.1.as_ref())
+        .map(|inventory| inventory.install());
     let top_k = match parse_top_k(&req.params) {
         Ok(top_k) => top_k,
         Err(message) => return invalid_request(&req.id, message),
@@ -617,53 +661,55 @@ fn handle_inspect_payload(
     // File accounting describes the selected corpus, not a scanner's progress.
     // Blocking requests already captured this inventory for stat verification.
     let scoped_inventory = scope_roots.map(|roots| {
-        let (in_root_count, in_root_complete) = scoped_in_root_file_count(
+        let (mut files, in_root_complete) = scoped_in_root_files(
             &snapshot.project_root,
             roots,
             &scope,
             scope_walk_deadline,
             observed_stats,
         );
-        let project_root = crate::path_identity::canonicalize_normalized(&snapshot.project_root);
-        // External directory roots contribute only files with a registered
-        // diagnostics producer; explicit file roots remain counted even when
-        // no producer can analyze that file.
-        let external_count = scope_candidates
-            .iter()
-            .flat_map(|candidates| &candidates.files)
-            .filter(|file| !file.starts_with(&project_root))
-            .count();
-        let unwalked_file_roots = scope_candidates
-            .as_ref()
-            .filter(|_| sections.requests_scoped_diagnostics())
-            .map_or(0, |candidates| {
-                unwalked_file_root_count(
-                    &snapshot.project_root,
-                    &project_root,
-                    roots,
-                    &candidates.files,
-                    &snapshot.config,
-                )
-            });
+        // Count diagnostics candidates against the same census used for the
+        // scope line, not a second walk that may find files the census missed.
+        // Explicit external files count even if no language server handles them.
+        if let Some(candidates) = &scope_candidates {
+            for file in &candidates.files {
+                if !files.contains(file)
+                    && (!file.starts_with(&snapshot.project_root)
+                        || (sections.requests_scoped_diagnostics()
+                            && !crate::lsp::registry::servers_for_file(file, &snapshot.config)
+                                .is_empty()))
+                {
+                    files.insert(file.clone());
+                }
+            }
+        }
         let complete = in_root_complete
             && scope_candidates
                 .as_ref()
                 .is_none_or(|candidates| candidates.walk_complete);
-        (
-            roots,
-            (in_root_count + external_count + unwalked_file_roots) as u64,
-            complete.into(),
-        )
+        (roots, files.len() as u64, complete.into())
     });
     if let (Some(timeout), Some(inventory), Some(candidates)) =
         (timeout_payload, scoped_inventory, &scope_candidates)
     {
         timeout.publish_inventory(req, ctx, &snapshot, inventory, &candidates.files);
+        #[cfg(test)]
+        if let Some(deadline) = request_deadline {
+            wait_at_deferred_inspect_body_gate_for_test(
+                deadline,
+                &format!("{}:inventory", req.id),
+                true,
+            );
+        }
     }
     let diagnostics_requested = !scope_was_provided || sections.requests_scoped_diagnostics();
 
     if inspect_cancellation_requested() {
-        return inspect_interrupted_response(&req.id);
+        return inspect_interrupted_response(
+            &req.id,
+            phase_log,
+            "cancelled while collecting the scope inventory",
+        );
     }
 
     let manager = ctx.inspect_manager();
@@ -709,7 +755,11 @@ fn handle_inspect_payload(
                 continue;
             }
             if inspect_cancellation_requested() {
-                return inspect_interrupted_response(&req.id);
+                return inspect_interrupted_response(
+                    &req.id,
+                    phase_log,
+                    "cancelled while scheduling initial category scans",
+                );
             }
             let outcome = manager.submit_category_with_callgraph(
                 snapshot.clone(),
@@ -818,7 +868,11 @@ fn handle_inspect_payload(
             continue;
         }
         if inspect_cancellation_requested() {
-            return inspect_interrupted_response(&req.id);
+            return inspect_interrupted_response(
+                &req.id,
+                phase_log,
+                "cancelled while collecting category results",
+            );
         }
         let outcome = if *category == InspectCategory::Diagnostics && !diagnostics_requested {
             JobOutcome::Fresh {
@@ -868,7 +922,13 @@ fn handle_inspect_payload(
                         finish_tier2_phases(&outcome, callgraph_phase, tier2_phase);
                         outcome
                     }
-                    None => return inspect_interrupted_response(&req.id),
+                    None => {
+                        return inspect_interrupted_response(
+                            &req.id,
+                            phase_log,
+                            "cancelled while waiting for a Tier-2 result",
+                        )
+                    }
                 }
             } else {
                 // A read-only daemon may serve a cached aggregate only when the
@@ -1058,82 +1118,42 @@ fn attach_project_language_coverage(
     }
 }
 
-fn scoped_in_root_file_count(
+fn scoped_in_root_files(
     project_root: &Path,
     scope_roots: &[PathBuf],
     scope: &JobScope,
     deadline: Option<Instant>,
     observed_stats: Option<&InspectRootStatSnapshot>,
-) -> (usize, bool) {
-    observed_stats.map_or_else(
-        || {
-            let budget = ScopeWalkBudget::new(deadline);
-            let walk_budget = budget.clone();
-            let count = crate::callgraph::walk_project_files_in_scope_while(
-                project_root,
-                if crate::data_layer::read_fence::active() {
-                    crate::project_walk::IgnoreFileAccess::Fenced
-                } else {
-                    crate::project_walk::IgnoreFileAccess::Allowed
-                },
-                scope_roots,
-                move || walk_budget.keep_walking(),
-            )
-            .count();
-            (count, budget.complete())
-        },
-        |stats| {
-            let count = stats
-                .0
-                .iter()
-                .filter(|(file, _, _)| scope.contains(file))
-                .count();
-            (count, true)
-        },
-    )
-}
-
-/// Count the scope's explicit file roots that a language server checks for
-/// this diagnostics request but the ignore-aware project walk does not reach,
-/// such as a git-ignored Python file named directly. Without these the scope
-/// line could say "0 files" while diagnostics report checking the file. A
-/// file no language server handles stays uncounted, as the walk leaves it.
-/// Roots outside the project are counted by the caller.
-fn unwalked_file_root_count(
-    project_root: &Path,
-    canonical_project_root: &Path,
-    scope_roots: &[PathBuf],
-    candidates: &[PathBuf],
-    config: &Config,
-) -> usize {
-    let access = if crate::data_layer::read_fence::active() {
-        crate::project_walk::IgnoreFileAccess::Fenced
-    } else {
-        crate::project_walk::IgnoreFileAccess::Allowed
-    };
-    scope_roots
-        .iter()
-        .filter(|root| root.is_file())
-        .map(|root| (crate::path_identity::canonicalize_normalized(root), root))
-        .filter(|(canonical, _)| {
-            canonical.starts_with(canonical_project_root)
-                && candidates.contains(canonical)
-                && !crate::lsp::registry::servers_for_file(canonical, config).is_empty()
-        })
-        .collect::<BTreeMap<_, _>>()
-        .into_values()
-        .filter(|root| {
-            // The walk prunes to this one path, so it reads only its parents.
-            crate::callgraph::walk_project_files_in_scope_while(
-                project_root,
-                access,
-                std::slice::from_ref(*root),
-                || true,
-            )
-            .next()
-            .is_none()
-        })
-        .count()
+) -> (BTreeSet<PathBuf>, bool) {
+    observed_stats
+        .filter(|stats| stats.1.is_some())
+        .map_or_else(
+            || {
+                let budget = ScopeWalkBudget::new(deadline);
+                let walk_budget = budget.clone();
+                let files = crate::callgraph::walk_project_files_in_scope_while(
+                    project_root,
+                    if crate::data_layer::read_fence::active() {
+                        crate::project_walk::IgnoreFileAccess::Fenced
+                    } else {
+                        crate::project_walk::IgnoreFileAccess::Allowed
+                    },
+                    scope_roots,
+                    move || walk_budget.keep_walking(),
+                )
+                .collect();
+                (files, budget.complete())
+            },
+            |stats| {
+                let files = stats
+                    .0
+                    .iter()
+                    .filter(|(file, _, _)| scope.contains(file))
+                    .map(|(file, _, _)| file.clone())
+                    .collect();
+                (files, true)
+            },
+        )
 }
 
 fn scoped_runtime_notes(
@@ -1332,6 +1352,9 @@ pub(crate) fn handle_inspect_deferred_with_clock(
     std::thread::Builder::new()
         .name("aft-inspect-request".into())
         .spawn(move || {
+            #[cfg(test)]
+            let (deadline, io_budget) =
+                deferred_terminal_tests::checkpoint_worker_budget(&request.id, deadline, io_budget);
             let _io = crate::bounded_io::enter(io_budget);
             let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));
             let _grant_scope = crate::access_policy::scope_guard(grant_scope);
@@ -1362,7 +1385,9 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                 Ok(applicability) => applicability,
                 Err(error) => {
                     let terminal = if inspect_cancellation_requested() {
-                        InspectTerminal::Interrupted
+                        InspectTerminal::Interrupted(
+                            "cancelled while resolving diagnostics applicability",
+                        )
                     } else {
                         InspectTerminal::PhaseFailed {
                             failed_phase: None,
@@ -1383,6 +1408,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                     &request,
                     &ctx,
                     &snapshot,
+                    &scope,
                     applicability,
                     reports_diagnostics,
                     rust_analyzer_session == Some(RustAnalyzerSession::Head),
@@ -1390,9 +1416,11 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                     deadline,
                     Some(&worker_timeout_payload),
                 ),
-                None if inspect_cancellation_requested() => {
-                    build_inspect_terminal(&request.id, &phase_log, InspectTerminal::Interrupted)
-                }
+                None if inspect_cancellation_requested() => build_inspect_terminal(
+                    &request.id,
+                    &phase_log,
+                    InspectTerminal::Interrupted("cancelled while waiting for the inspect permit"),
+                ),
                 None => build_inspect_terminal(
                     &request.id,
                     &phase_log,
@@ -1428,7 +1456,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                     }
                     _ if timeout_cancellation.cancel_requested_before_commit() => {
                         settled = true;
-                        Some(build_inspect_terminal(&timeout_id, &timeout_log, InspectTerminal::Interrupted))
+                        Some(build_inspect_terminal(&timeout_id, &timeout_log, InspectTerminal::Interrupted("cancelled while the reply was pending")))
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) if now() < deadline.work_at() => None,
                     _ => {
@@ -1631,6 +1659,7 @@ fn run_blocking_inspect_body(
     req: &RawRequest,
     ctx: &AppContext,
     snapshot: &InspectSnapshot,
+    scope: &ParsedScope,
     applicability: ApplicableServerSnapshot,
     reports_diagnostics: bool,
     head_session: bool,
@@ -1640,8 +1669,10 @@ fn run_blocking_inspect_body(
 ) -> Response {
     let sections = parse_sections(req.params.get("sections"))
         .expect("inspect sections were validated during preflight");
+    let interrupted =
+        |reason| build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted(reason));
     if inspect_cancellation_requested() {
-        return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
+        return interrupted("cancelled before the inspect body started");
     }
     if !deadline.has_work_budget() {
         return build_inspect_terminal(
@@ -1653,19 +1684,31 @@ fn run_blocking_inspect_body(
     let applicability_wait_ran_out =
         reports_diagnostics && wait_for_project_applicability_walk(ctx, deadline);
     if inspect_cancellation_requested() {
-        return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
+        return interrupted("cancelled while waiting for the project applicability walk");
     }
-    let project_root = &snapshot.project_root;
-    catch_up_index_store_with_disk(ctx, project_root, deadline);
-    if inspect_cancellation_requested() {
-        return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
-    }
-    let initial_stats = match capture_inspect_root_stats_from(
-        project_root,
-        Some(deadline),
-        ctx.data_checkout(),
-        true,
-    ) {
+    let (stat_scope, checkout) = if !scope.roots.is_empty() && sections.diagnostics_only() {
+        (
+            InspectStatScope::Diagnostics {
+                snapshot,
+                scope: &scope.job,
+                include_tests: include_inspect_tests(req),
+            },
+            None,
+        )
+    } else {
+        catch_up_index_store_with_disk(ctx, &snapshot.project_root, deadline);
+        if inspect_cancellation_requested() {
+            return interrupted("cancelled while waiting for the index store to catch up");
+        }
+        (
+            InspectStatScope::Project(&snapshot.project_root),
+            ctx.data_checkout(),
+        )
+    };
+    let initial_stats = match stat_scope.capture(deadline, checkout, true) {
+        _ if inspect_cancellation_requested() => {
+            return interrupted("cancelled during the initial file census");
+        }
         Ok(snapshot) => snapshot,
         Err(detail) if detail.contains("inspect_request_timeout") => {
             return build_inspect_terminal(
@@ -1690,7 +1733,7 @@ fn run_blocking_inspect_body(
         wait_at_deferred_inspect_body_gate_for_test(deadline, &req.id, false);
     delay_inspect_body_from_env_for_test(deadline);
     if inspect_cancellation_requested() {
-        return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
+        return interrupted("cancelled after the initial file census");
     }
     if !deadline.has_work_budget() {
         return build_inspect_terminal(
@@ -1701,7 +1744,7 @@ fn run_blocking_inspect_body(
     }
     if short_circuit_to_stat {
         let terminal =
-            match verify_final_root_stats(project_root, &initial_stats, &phase_log, deadline) {
+            match verify_final_root_stats(&stat_scope, &initial_stats, &phase_log, deadline) {
                 Ok(()) => InspectTerminal::Fresh(serde_json::json!({}), sections),
                 Err(terminal) => terminal,
             };
@@ -1717,6 +1760,7 @@ fn run_blocking_inspect_body(
         req,
         ctx,
         snapshot,
+        scope,
         &applicability,
         head_session && reports_diagnostics,
         &phase_log,
@@ -1752,8 +1796,11 @@ fn run_blocking_inspect_body(
         rust_checks,
         retained_diagnostics,
     );
+    if response.data["inspect_terminal"] == "interrupted" {
+        return response;
+    }
     if inspect_cancellation_requested() {
-        return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
+        return interrupted("cancelled after collecting the inspect payload");
     }
     if !response.success && inspect_failure_reason(&response) == "inspect_request_timeout" {
         return build_inspect_terminal(
@@ -1773,7 +1820,7 @@ fn run_blocking_inspect_body(
     }
     match verify_response_stats(
         &mut response,
-        project_root,
+        &stat_scope,
         &initial_stats,
         &phase_log,
         deadline,
@@ -1789,7 +1836,7 @@ fn run_blocking_inspect_body(
         Err(terminal) => return build_inspect_terminal(&req.id, &phase_log, terminal),
     }
     if inspect_cancellation_requested() {
-        return build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted);
+        return interrupted("cancelled during final stat verification");
     }
     if response.success {
         build_inspect_terminal(
@@ -1820,13 +1867,12 @@ fn run_blocking_inspect_body(
 /// response includes a freshness gap.
 fn verify_response_stats(
     response: &mut Response,
-    project_root: &Path,
+    stat_scope: &InspectStatScope<'_>,
     initial_stats: &InspectRootStatSnapshot,
     phase_log: &InspectPhaseLog,
     deadline: InspectRequestDeadline,
 ) -> Result<bool, InspectTerminal> {
-    if let Err(terminal) = verify_final_root_stats(project_root, initial_stats, phase_log, deadline)
-    {
+    if let Err(terminal) = verify_final_root_stats(stat_scope, initial_stats, phase_log, deadline) {
         if response.success
             && matches!(
                 &terminal,
@@ -2080,7 +2126,7 @@ fn applicability_failure_detail(error: ApplicabilityResolutionError) -> String {
 #[allow(dead_code)]
 enum InspectTerminal {
     Fresh(Value, Sections),
-    Interrupted,
+    Interrupted(&'static str),
     PhaseFailed {
         failed_phase: Option<InspectPhaseEntry>,
         failure_reason: &'static str,
@@ -2523,12 +2569,15 @@ fn build_inspect_terminal(
             );
             Response::success(request_id, Value::Object(payload.clone()))
         }
-        InspectTerminal::Interrupted => Response {
-            id: request_id.to_string(),
-            success: false,
-            data: serde_json::json!({"inspect_terminal": "interrupted", "completed_phases": phases}),
-            notices: Default::default(),
-        },
+        InspectTerminal::Interrupted(reason) => {
+            log_inspect_interrupted(request_id, reason);
+            Response {
+                id: request_id.to_string(),
+                success: false,
+                data: serde_json::json!({"inspect_terminal": "interrupted", "completed_phases": phases}),
+                notices: Default::default(),
+            }
+        }
         InspectTerminal::PhaseFailed {
             failed_phase,
             failure_reason,
@@ -2608,6 +2657,10 @@ impl Sections {
 
     fn includes(&self, category: InspectCategory) -> bool {
         self.detail_categories.contains(&category)
+    }
+
+    fn diagnostics_only(&self) -> bool {
+        self.detail_categories.len() == 1 && self.includes(InspectCategory::Diagnostics)
     }
 
     /// Whether a scoped request should collect diagnostics. Checking a file's
@@ -2775,7 +2828,19 @@ fn inspect_cancellation_requested() -> bool {
         .is_some_and(|token| token.cancel_requested_before_commit())
 }
 
-fn inspect_interrupted_response(request_id: &str) -> Response {
+fn log_inspect_interrupted(request_id: &str, reason: &str) {
+    crate::slog_warn!("inspect interrupted: request_id={request_id:?} reason={reason}");
+}
+
+fn inspect_interrupted_response(
+    request_id: &str,
+    phase_log: Option<&InspectPhaseLog>,
+    reason: &'static str,
+) -> Response {
+    if let Some(log) = phase_log {
+        return build_inspect_terminal(request_id, log, InspectTerminal::Interrupted(reason));
+    }
+    log_inspect_interrupted(request_id, reason);
     Response::error(
         request_id,
         "inspect_interrupted",
@@ -5789,7 +5854,7 @@ mod fresh_payload_tests {
             .extract_symbols(&source)
             .expect("cache the fixture's TypeScript symbols");
         let manager = ctx.inspect_manager();
-        let metrics_wait = manager.non_expiring_metrics_wait_for_test();
+        let metrics_wait = manager.non_expiring_scanner_wait_for_test(InspectCategory::Metrics);
         for params in [serde_json::json!({}), serde_json::json!({"scope":source})] {
             let req = RawRequest {
                 id: "off".to_string(),
@@ -7215,8 +7280,14 @@ mod inspect_freshness_progress_tests {
                 None,
             );
             assert!(response.success, "{}", response.data);
-            let verified = verify_response_stats(&mut response, &root, &initial, &phases, deadline)
-                .unwrap_or_else(|_| panic!("verification must preserve the collected payload"));
+            let verified = verify_response_stats(
+                &mut response,
+                &InspectStatScope::Project(&root),
+                &initial,
+                &phases,
+                deadline,
+            )
+            .unwrap_or_else(|_| panic!("verification must preserve the collected payload"));
             let response = build_inspect_terminal(
                 &request.id,
                 &phases,
@@ -7256,9 +7327,42 @@ mod deferred_terminal_tests {
     use aft_engine::test_bridge::search_misc::inspect::{
         InspectBuilderState, InspectCacheTest as _, InspectManagerTest as _,
     };
+
+    pub(super) fn checkpoint_worker_budget(
+        request_id: &str,
+        deadline: InspectRequestDeadline,
+        io_budget: Option<crate::bounded_io::Budget>,
+    ) -> (InspectRequestDeadline, Option<crate::bounded_io::Budget>) {
+        let is_checkpoint_worker = DEFERRED_INSPECT_BODY_GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|gate| {
+                matches!(gate.arrival, DeferredInspectGateArrival::Checkpoint(_))
+                    && gate.request_id.as_deref().is_some_and(|id| {
+                        id == request_id || id.strip_suffix(":inventory") == Some(request_id)
+                    })
+            });
+        if !is_checkpoint_worker {
+            return (deadline, io_budget);
+        }
+
+        // The checkpoint and cancellation end the worker's wait. Use a far-future
+        // sentinel where the worker's census and I/O helpers require an Instant.
+        const CHECKPOINT_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+        let io_budget =
+            crate::bounded_io::Budget::after(CHECKPOINT_WAIT).with_access_budget(CHECKPOINT_WAIT);
+        let deadline = InspectRequestDeadline {
+            terminal_at: io_budget.deadline,
+            work_at: io_budget.deadline,
+            checkpoint_worker: true,
+            ..deadline
+        };
+        (deadline, Some(io_budget))
+    }
+
     mod mixed_scope_deadline_tests {
         use super::*;
-        use crate::lsp::registry::ServerKind;
 
         const FILES: [&str; 3] = ["document/first.rs", "document/second.rs", "reader/tests.rs"];
 
@@ -7279,6 +7383,9 @@ mod deferred_terminal_tests {
                 config,
             ));
             ctx.set_harness(crate::harness::Harness::Opencode);
+            // Keep diagnostics eligible, but don't start real servers to test
+            // the reply sent before any diagnostic results are available.
+            ctx.lsp().close_start_admission();
             // A direct inspect can reach the same checkpoint without sharing
             // the deferred request's timeout payload. Give each fixture its own gate ID.
             let fixture_id = root.path().file_name().unwrap().to_string_lossy();
@@ -7305,18 +7412,21 @@ mod deferred_terminal_tests {
             (checkout, file)
         }
 
-        fn cutoff(ctx: Arc<AppContext>, req: &RawRequest, wait_at_diagnostics: bool) -> Value {
+        fn cutoff(ctx: Arc<AppContext>, req: &RawRequest, after_inventory: bool) -> Value {
             let _serial = deferred_inspect_test_lock();
-            let gate_id = if wait_at_diagnostics {
-                format!("{}:diagnostics", req.id)
+            let gate_id = if after_inventory {
+                format!("{}:inventory", req.id)
             } else {
                 req.id.clone()
             };
-            let (entered, _release) =
-                install_deferred_inspect_body_gate_for_request_for_test(&gate_id);
-            // The real worker stays within budget while the injected reply clock
-            // crosses the cutoff at a known point in the request.
-            let start = Instant::now() + Duration::from_secs(60);
+            let (reached, entered) = tokio::sync::oneshot::channel();
+            let release = arm_deferred_inspect_gate(
+                Some(gate_id.clone()),
+                false,
+                DeferredInspectGateArrival::Checkpoint(reached),
+            );
+            // Advance the reply clock to the cutoff only after the worker reaches the checkpoint.
+            let start = Instant::now();
             let clock = Arc::new(Mutex::new(start));
             let now = Arc::clone(&clock);
             let wake = crate::response_finalize::DeferredResponseWake::default();
@@ -7331,24 +7441,30 @@ mod deferred_terminal_tests {
             ) else {
                 panic!("inspect must defer");
             };
-            // Positive waits: a loaded Windows runner can take several
-            // seconds to schedule the worker, so allow it generously.
-            entered
-                .recv_timeout(Duration::from_secs(30))
-                .expect("worker reached gate");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                tokio::select! {
+                    result = entered => result.expect("checkpoint sender dropped without signaling"),
+                    () = wake.notified() => panic!(
+                        "worker finished before checkpoint {gate_id} for scope {}: {:?}",
+                        req.params["scope"], (pending.poll)(&ctx),
+                    ),
+                }
+            });
             assert!((pending.poll)(&ctx).is_none());
             *clock.lock().unwrap() = start + Duration::from_millis(250);
             let response = (pending.poll)(&ctx).expect("reply cutoff must return a payload");
             assert!(response.success, "{response:?}");
             assert!((pending.poll)(&ctx).is_none(), "only one terminal reply");
-            let join_deadline = Instant::now() + Duration::from_secs(30);
-            while wake.generation() == 0 {
-                assert!(
-                    Instant::now() < join_deadline,
-                    "inspect ignored cancellation"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            assert!(pending
+                .cancellation
+                .as_ref()
+                .unwrap()
+                .cancel_requested_before_commit());
+            drop(release);
+            runtime.block_on(wake.notified());
             response.data
         }
 
@@ -7451,12 +7567,6 @@ mod deferred_terminal_tests {
             let typescript = checkout.path().join("src/side.ts");
             std::fs::write(&typescript, "export const side = 1;\n").unwrap();
             std::fs::write(checkout.path().join("tsconfig.json"), "{}").unwrap();
-            // Keep TypeScript eligible for diagnostics without letting an
-            // installed server's handshake delay the post-inventory gate.
-            ctx.lsp().override_binary(
-                ServerKind::TypeScript(None),
-                checkout.path().join("missing-typescript-language-server"),
-            );
             req.params["scope"] = serde_json::json!(typescript);
             for after_inventory in [false, true] {
                 let data = cutoff(Arc::clone(&ctx), &req, after_inventory);
@@ -8007,10 +8117,13 @@ mod deferred_terminal_tests {
             };
             let started = Instant::now();
             let cpu = walk_profile::cpu_ms();
+            let snapshot = build_snapshot(&ctx).unwrap();
+            let parsed_scope = parse_scope(&req, &ctx, &snapshot.project_root).unwrap();
             let response = run_blocking_inspect_body(
                 &req,
                 &ctx,
-                &build_snapshot(&ctx).unwrap(),
+                &snapshot,
+                &parsed_scope,
                 ApplicableServerSnapshot::default(),
                 false,
                 false,
@@ -8450,8 +8563,9 @@ mod deferred_terminal_tests {
         std::fs::write(root.join("main.ts"), "export const main = 1;").unwrap();
         let roots = vec![root.clone()];
         let scope = JobScope::from_roots(root.clone(), roots.clone());
-        let (count, complete) =
-            scoped_in_root_file_count(&root, &roots, &scope, Some(Instant::now()), None);
+        let (files, complete) =
+            scoped_in_root_files(&root, &roots, &scope, Some(Instant::now()), None);
+        let count = files.len();
         assert_eq!((count, complete), (0, false));
         let snapshot = fresh_payload_tests::snapshot();
         let ctx = crate::test_context(
@@ -8495,20 +8609,17 @@ mod deferred_terminal_tests {
         let root = std::fs::canonicalize(temp.path()).expect("canonical root");
         let scope_root = root.join("src");
         std::fs::create_dir_all(&scope_root).expect("create source directory");
-        let files = (0..FILE_COUNT)
-            .map(|index| {
-                let file = scope_root.join(format!("file-{index}.ts"));
-                std::fs::write(&file, "export const value = 1;\n").expect("write source file");
-                file
-            })
-            .collect::<Vec<_>>();
+        for index in 0..FILE_COUNT {
+            let file = scope_root.join(format!("file-{index}.ts"));
+            std::fs::write(&file, "export const value = 1;\n").expect("write source file");
+        }
         let scope_roots = vec![scope_root];
         let scope = JobScope::from_roots(root.clone(), scope_roots.clone());
 
         crate::path_identity::CANONICALIZE_CALLS.with(|calls| {
             *calls.borrow_mut() = Some(Vec::new());
         });
-        let count = scoped_in_root_file_count(&root, &scope_roots, &scope, None, None);
+        let (files, complete) = scoped_in_root_files(&root, &scope_roots, &scope, None, None);
         let canonicalized = crate::path_identity::CANONICALIZE_CALLS.with(|calls| {
             calls
                 .borrow_mut()
@@ -8516,7 +8627,7 @@ mod deferred_terminal_tests {
                 .expect("canonicalization capture was armed")
         });
 
-        assert_eq!(count, (FILE_COUNT, true));
+        assert_eq!((files.len(), complete), (FILE_COUNT, true));
         assert!(
             canonicalized.len() < FILE_COUNT,
             "canonicalized {} paths for {FILE_COUNT} in-root files: {canonicalized:?}",
@@ -8564,6 +8675,74 @@ mod deferred_terminal_tests {
                 "detached inspect ignored shutdown cancellation"
             );
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn scoped_diagnostics_swift_ignores_mid_call_edits_outside_scope() {
+        use aft_engine::context::external_checkouts::ProjectFolderReaders;
+
+        let _serial = deferred_inspect_test_lock();
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("project");
+        let sibling = parent.path().join("sibling");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let unrelated = root.join("README.md");
+        let swift = sibling.join("HostedTests.swift");
+        let script = root.join(".cortexkit/scripts/check.sh");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&swift, "func example() {}\n").unwrap();
+        std::fs::write(&script, "#!/bin/bash\nexit 0\n").unwrap();
+        let ctx = deferred_test_context(&root);
+        let root = crate::path_identity::canonicalize_normalized(&root);
+        let sibling = crate::path_identity::canonicalize_normalized(&sibling);
+        ctx.set_canonical_cache_root(root.clone());
+        let mut folders = ProjectFolderReaders::default();
+        folders.record_approved(&root, "approved", &sibling);
+        ctx.app().publish_project_folder_readers(folders);
+        assert_eq!(ctx.approved_project_folders("approved"), vec![sibling]);
+        for (session, scope, label, file_to_edit) in [
+            ("not-approved", &swift, "Swift", &unrelated),
+            ("approved", &swift, "Swift", &unrelated),
+            ("not-approved", &script, "Bash", &unrelated),
+            ("approved", &swift, "Swift", &swift),
+            ("not-approved", &script, "Bash", &script),
+        ] {
+            std::fs::write(&unrelated, "# Before\n").unwrap();
+            let mut request = inspect_request("inspect-diagnostics-unrelated-edit");
+            request.session_id = Some(session.into());
+            request.params = serde_json::json!({"scope": scope, "sections": "diagnostics"});
+            let (entered, release) =
+                install_deferred_inspect_body_gate_for_request_for_test(&request.id);
+            let DispatchOutcome::Deferred(mut pending) =
+                handle_inspect_deferred(&request, Arc::clone(&ctx))
+            else {
+                panic!("inspect must defer");
+            };
+            entered
+                .recv_timeout(Duration::from_secs(30))
+                .expect("inspect captured its initial files");
+            std::fs::write(
+                file_to_edit,
+                "// The file changed during this inspect request\n",
+            )
+            .unwrap();
+            release.send(()).unwrap();
+            let response = wait_for_pending_terminal(&mut pending, &ctx);
+            if file_to_edit == scope {
+                assert_eq!(
+                    response.data["inspect_terminal"], "interrupted",
+                    "{response:?}"
+                );
+                continue;
+            }
+            assert_eq!(response.data["inspect_terminal"], "partial", "{response:?}");
+            let text = response.data["text"].as_str().unwrap();
+            assert!(
+                text.starts_with(&format!("PARTIAL: {label} wasn't checked for errors")),
+                "{text}"
+            );
         }
     }
 
@@ -8684,10 +8863,18 @@ mod deferred_terminal_tests {
             fresh.data["wait_stamp"]["phases"][0]["id"],
             "stat_verification"
         );
-        let interrupted = build_inspect_terminal(
-            "inspect-terminal-shapes",
-            &log,
-            InspectTerminal::Interrupted,
+        let (interrupted, log_lines) = crate::logging::capture_log_lines(|| {
+            build_inspect_terminal(
+                "inspect-terminal-shapes",
+                &log,
+                InspectTerminal::Interrupted("cancelled in test"),
+            )
+        });
+        assert_eq!(log_lines.len(), 1, "{log_lines:?}");
+        assert!(
+            log_lines[0]
+                .contains("request_id=\"inspect-terminal-shapes\" reason=cancelled in test"),
+            "{log_lines:?}"
         );
         assert_eq!(
             interrupted.data["completed_phases"][0]["category"],

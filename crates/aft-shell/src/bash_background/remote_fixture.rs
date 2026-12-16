@@ -21,6 +21,10 @@ impl PausedReattachClock {
             ticks,
             resets,
             waits,
+            #[cfg(test)]
+            pauses: Default::default(),
+            #[cfg(test)]
+            worker_exits: tokio::sync::watch::channel(0).0,
         });
         assert!(reattach_clocks()
             .lock()
@@ -28,6 +32,19 @@ impl PausedReattachClock {
             .insert(root.clone(), clock.clone())
             .is_none());
         Self { root, clock }
+    }
+
+    #[cfg(test)]
+    pub(super) fn control_pauses(&self) -> tokio::sync::watch::Receiver<Duration> {
+        self.clock
+            .pauses
+            .get_or_init(|| tokio::sync::watch::channel(Duration::ZERO).0)
+            .subscribe()
+    }
+
+    #[cfg(test)]
+    pub(super) fn worker_exits(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.clock.worker_exits.subscribe()
     }
 
     #[cfg(test)]

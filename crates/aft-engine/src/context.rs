@@ -2489,7 +2489,7 @@ pub struct AppContext {
     compression_aggregates: Arc<crate::db::compression_events::CompressionAggregateCache>,
     bash_background: BgTaskRegistry,
     output_files: Arc<crate::output_store::OutputFiles>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     escalation_grants: Arc<aft_shell::sandbox_spawn::EscalationGrantState>,
     /// TOML output filters shared by command handlers and the Bash watchdog.
     filter_registry: crate::compress::SharedFilterRegistry,
@@ -2941,7 +2941,7 @@ impl AppContext {
             compression_aggregates,
             bash_background,
             output_files: crate::output_store::OutputFiles::shared(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             escalation_grants: Arc::default(),
             filter_registry: Default::default(),
             filter_registry_released: std::sync::atomic::AtomicBool::new(false),
@@ -4649,7 +4649,7 @@ impl AppContext {
         &self.bash_background
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn escalation_grants(&self) -> &Arc<aft_shell::sandbox_spawn::EscalationGrantState> {
         &self.escalation_grants
     }
@@ -7604,7 +7604,7 @@ impl AppContext {
         self.bash_background.detach();
         self.bash_background.clear_db_pool();
         self.backup.lock().clear_db_pool();
-        self.lsp_manager.lock().shutdown_all();
+        self.shutdown_deleted_root_lsp();
     }
 
     /// Make a running rust-analyzer reload its workspace when its Cargo

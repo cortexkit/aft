@@ -259,6 +259,74 @@ class NarliHoldScriptTests(unittest.TestCase):
         self.assert_grant_timeout(*self.run_script("acquire"))
 
 
+class OnnxSmokeCleanupTests(unittest.TestCase):
+    def run_smoke(self, *, ready, cleanup_race):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            models = work / "models"
+            (models / "models--Qdrant--all-MiniLM-L6-v2-onnx").mkdir(parents=True)
+            ort = work / "libonnxruntime.dylib"
+            ort.touch()
+            binary = work / "aft"
+            message = "aft warmup: semantic_index ready" if ready else "fixture: warmup emitted no ready marker"
+            binary.write_text(f"#!/bin/sh\nprintf '%s\\n' '{message}'\n")
+            script = textwrap.dedent(r"""
+                source "$1"
+                rm_calls=0
+                rm() {
+                  rm_calls=$((rm_calls + 1))
+                  echo "cleanup attempt $rm_calls" >&2
+                  if [ "$CLEANUP_RACE" = 1 ] && [ "$rm_calls" = 1 ]; then
+                    mkdir -p "$2/home/.npm"
+                    touch "$2/home/.npm/version-debug.log"
+                    return 1
+                  fi
+                  command rm "$@"
+                }
+                sleep() { :; }
+                lsof() {
+                  [ "$1 $2 $3" = '+c 0 +D' ] && [ -f "$4/home/.npm/version-debug.log" ] || return 1
+                  echo 'COMMAND PID'
+                  echo 'npm 12345'
+                  return 1
+                }
+                ck_aft_smoke_onnx "$2" release-e2e
+            """)
+            result = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", script, "smoke-test",
+                 str(ROOT / "scripts/lib/ck-aft-signature.sh"), str(binary)],
+                env={**os.environ, "CK_SMOKE_ORT_DYLIB": str(ort), "CK_SMOKE_MODEL_CACHE": str(models),
+                     "TMPDIR": temp, "CLEANUP_RACE": str(int(cleanup_race))},
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(list(work.glob("ck-aft-smoke.*")), [], result.stderr)
+            return result
+
+    def test_successful_onnx_smoke_cleans_up_once(self):
+        result = self.run_smoke(ready=True, cleanup_race=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("cleanup attempt 1", result.stderr)
+        self.assertNotIn("cleanup attempt 2", result.stderr)
+        self.assertIn("built a semantic index", result.stdout)
+
+    def test_onnx_smoke_names_holder_and_fails_even_when_retry_succeeds(self):
+        result = self.run_smoke(ready=True, cleanup_race=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("version-debug.log", result.stderr)
+        self.assertIn("npm 12345", result.stderr)
+        self.assertIn("cleanup attempt 2", result.stderr)
+        self.assertIn("workspace removed on retry", result.stderr)
+        self.assertNotIn("could not load", result.stderr)
+        self.assertIn("aft warmup: semantic_index ready", result.stderr)
+
+    def test_onnx_smoke_checks_ready_marker_even_after_cleanup_failure(self):
+        result = self.run_smoke(ready=False, cleanup_race=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("cleanup attempt 2", result.stderr)
+        self.assertIn("ONNX Runtime smoke failed: the signed binary could not load", result.stderr)
+        self.assertIn("warmup emitted no ready marker", result.stderr)
+
+
 class NativeReleaseWorkflowTests(unittest.TestCase):
     def test_macos_npm_signing_uses_shared_hardened_policy_after_strip(self):
         jobs = self.workflow("release.yml")["jobs"]
@@ -546,8 +614,42 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                     self.assertNotIn("if", verification)
                     self.assertNotIn("continue-on-error", verification)
                     expected_destination = f"packages/npm/{platform}/bin/aft" if publish == "publish-npm" else f"release-assets/aft-{platform}"
+                    if publish == "github-release" and platform == "win32-x64":
+                        expected_destination = "artifacts/win32-x64/aft.exe"
                     self.assertIn(expected_destination, verification["run"])
                     self.assertNotIn("cargo build", commands(job))
+
+    @unittest.skipUnless(shutil.which("npm") and os.name != "nt", "requires release host npm")
+    def test_windows_npm_gate_requires_both_executables_in_each_pack(self):
+        jobs = self.workflow("release.yml")["jobs"]
+        validate = "node scripts/validate-packages.mjs --check-windows-packs"
+        for job in ("rehearse-publish", "publish-npm"):
+            self.assertIn(validate, commands(jobs[job]))
+
+        scratch = ROOT / "target/scratch"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="windows-npm-pack-", dir=scratch) as temp:
+            root = Path(temp)
+            manifests = [ROOT / "packages/npm" / platform / "package.json" for platform in PLATFORMS]
+            manifests.extend(ROOT / "packages" / package / "package.json" for package in (
+                "aft-bridge", "aft-cli", "opencode-plugin", "pi-plugin",
+            ))
+            for source in [ROOT / "scripts/validate-packages.mjs", *manifests]:
+                destination = root / source.relative_to(ROOT)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, destination)
+            for platform in ("win32-x64", "win32-arm64"):
+                bin_dir = root / "packages/npm" / platform / "bin"
+                bin_dir.mkdir()
+                (bin_dir / "aft.exe").write_bytes(b"fixture binary")
+                (bin_dir / "aft-mxc-launch.exe").write_bytes(b"fixture launcher")
+
+            result = subprocess.run(validate.split(), cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            (root / "packages/npm/win32-arm64/bin/aft-mxc-launch.exe").unlink()
+            result = subprocess.run(validate.split(), cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result)
+            self.assertIn("[@cortexkit/aft-win32-arm64] npm pack is missing nonempty bin/aft-mxc-launch.exe", result.stderr)
 
     def test_every_path_dependency_of_a_published_crate_is_published_first(self):
         # crates.io refuses a crate whose dependencies it can't resolve, and it
@@ -843,10 +945,10 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         run = commands(self.rehearsal)
         self.assertIn("bun run --cwd packages/aft-bridge build", run)
         self.assertIn("bun run --filter '*' build", run)
-        self.assertIn("node scripts/validate-packages.mjs", run)
+        self.assertIn("node scripts/validate-packages.mjs --check-windows-packs", run)
         self.assertIn("--candidate --require-platform-artifacts", run)
         pack = next(step["run"] for step in self.rehearsal["steps"] if step.get("name") == "Rehearse every npm package")
-        expected = [f"./packages/npm/{platform}" for platform in PLATFORMS]
+        expected = [f"./packages/npm/{platform}" for platform in PLATFORMS if not platform.startswith("win32-")]
         expected += [f"./packages/{package}" for package in ("aft-bridge", "opencode-plugin", "pi-plugin", "aft-cli")]
         # Execute the actual loops with a shell function instead of calling npm.
         result = subprocess.run(["bash", "-e", "-c", 'npm() { printf "%s %s %s\\n" "$1" "$2" "$3"; };\n' + pack], capture_output=True, text=True)
@@ -979,6 +1081,36 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
              mock.patch("subprocess.run") as cancel, mock.patch("time.sleep") as sleep:
             exec(script, {})
         sleep.assert_called_once_with(30)
+        cancel.assert_not_called()
+
+    def test_tag_canceller_retries_failed_reads_and_still_cancels_after_one(self):
+        script = inline_python(self.jobs["cancel-failed-tag-builds"], "Watch builds and cancel on failure")
+        environment = {"GITHUB_REPOSITORY": "cortexkit/aft", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}
+        api_error = subprocess.CalledProcessError(1, ["gh", "api"])
+        failed = json.dumps([{"jobs": [{"name": "Build Linux x64", "status": "completed", "conclusion": "failure"}]}])
+        with mock.patch.dict(os.environ, environment), \
+             mock.patch("subprocess.check_output", side_effect=[api_error, "not json", failed]), \
+             mock.patch("subprocess.run") as cancel, mock.patch("time.sleep") as sleep, \
+             mock.patch("builtins.print"):
+            exec(script, {})
+        self.assertEqual(sleep.call_count, 2)
+        cancel.assert_called_once_with(["gh", "run", "cancel", "123", "--repo", "cortexkit/aft"], check=True)
+
+    def test_tag_canceller_fails_after_ten_consecutive_misses_and_a_success_resets_the_count(self):
+        script = inline_python(self.jobs["cancel-failed-tag-builds"], "Watch builds and cancel on failure")
+        environment = {"GITHUB_REPOSITORY": "cortexkit/aft", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}
+        api_error = subprocess.CalledProcessError(1, ["gh", "api"])
+        pending = json.dumps([{"jobs": [{"name": "Build Linux x64", "status": "in_progress", "conclusion": None}]}])
+        # Nine misses, one good poll, then ten more misses: only the last run of
+        # ten in a row fails the job.
+        reads = [api_error] * 9 + [pending] + [api_error] * 10
+        with mock.patch.dict(os.environ, environment), \
+             mock.patch("subprocess.check_output", side_effect=reads) as api, \
+             mock.patch("subprocess.run") as cancel, mock.patch("time.sleep"), \
+             mock.patch("builtins.print"):
+            with self.assertRaises(subprocess.CalledProcessError):
+                exec(script, {})
+        self.assertEqual(api.call_count, 20)
         cancel.assert_not_called()
 
 

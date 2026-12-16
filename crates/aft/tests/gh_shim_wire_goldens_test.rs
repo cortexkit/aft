@@ -2259,6 +2259,16 @@ fn reply_contract_row(vector: &Value) -> V22Row {
         .or(request["verb"].as_str())
         .unwrap();
     let argv: Vec<String> = match action {
+        "pr create" => vec![
+            "pr".into(),
+            "create".into(),
+            "--base".into(),
+            text(&request["body"]["base"]),
+            "--head".into(),
+            text(&request["body"]["head"]),
+            "--title".into(),
+            text(&request["body"]["title"]),
+        ],
         "pr enqueue" => vec![
             "pr".into(),
             "merge".into(),
@@ -2378,7 +2388,7 @@ fn transcript_outcome(run: &V22Run) -> Value {
 #[test]
 fn every_plexus_reply_vector_round_trips_through_the_real_shim() {
     let vectors = plexus_contract_judge::load_reply_vectors();
-    assert_eq!(vectors.len(), 27);
+    assert_eq!(vectors.len(), 29);
     for vector in vectors {
         let queue = matches!(
             vector["request"]["action"].as_str(),
@@ -2414,7 +2424,7 @@ fn every_plexus_reply_vector_round_trips_through_the_real_shim() {
         assert_eq!(
             run.request_nonces.len(),
             if retry { 2 } else { 1 },
-            "{}",
+            "{}: relay request count",
             row.name
         );
         assert!(
@@ -2461,6 +2471,10 @@ fn every_plexus_reply_vector_round_trips_through_the_real_shim() {
             // shim manifest requires own-comment targeting and stamps it explicitly.
             expected["author_scope"] = json!("own");
         }
+        if expected["action"] == "pr create" && expected["body"].get("draft").is_none() {
+            // Plexus accepts an omitted draft flag; the shim sends false by default.
+            expected["body"]["draft"] = json!(false);
+        }
         for request in [&mut routed, &mut expected] {
             request
                 .as_object_mut()
@@ -2478,6 +2492,18 @@ fn every_plexus_reply_vector_round_trips_through_the_real_shim() {
                 assert_eq!(row.name, "resolve-thread-own", "unhandled completed vector");
                 assert_eq!(run.stdout, "id: \"PRRT_kwDOAbc123\"\nresolved: true\n");
             }
+        } else if result["status"] == "outcome_unknown" {
+            assert_eq!(run.exit_code, Some(87), "{}: {}", row.name, run.stderr);
+            assert!(run.stdout.is_empty(), "{}", row.name);
+            assert!(
+                run.stderr.starts_with("gh-shim: gh_shim_outcome_unknown: ")
+                    && run
+                        .stderr
+                        .contains("the bot write may have executed; check before retrying"),
+                "{}: {}",
+                row.name,
+                run.stderr
+            );
         } else {
             assert_eq!(run.exit_code, Some(86), "{}: {}", row.name, run.stderr);
             assert!(run.stdout.is_empty(), "{}", row.name);

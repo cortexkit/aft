@@ -173,15 +173,7 @@ impl EscapePayload {
             &self.environment,
         )?;
         let mut store = ctx.escalation_grants().inner_lock();
-        let grant_id = loop {
-            let mut random = [0_u8; 16];
-            getrandom::fill(&mut random)
-                .map_err(|error| format!("failed to mint sandbox escalation grant: {error}"))?;
-            let candidate = format!("esc_{}", hex_bytes(&random));
-            if !store.grants.contains_key(&candidate) {
-                break candidate;
-            }
-        };
+        let grant_id = store.mint_id()?;
         let unclaimable = store.take_unclaimable_payloads(now);
         let grant = EscalationGrant {
             principal: principal.clone(),

@@ -14,6 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
 
+pub(crate) mod gradle_home;
+pub(crate) use gradle_home::launcher_environment;
 mod launch_names;
 #[cfg(test)]
 pub(crate) use launch_names::bounded_bash_names;
@@ -656,7 +658,7 @@ pub fn maintain(config: &Config, storage_root: &Path) -> Result<(), String> {
     maintain_with_probe(config, storage_root, probe_gh_shim_binary)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn managed_sandbox_paths(
     config: &Config,
     storage_root: &Path,

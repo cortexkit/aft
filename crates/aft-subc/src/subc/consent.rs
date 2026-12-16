@@ -266,6 +266,7 @@ pub(super) trait ConsentTransport: Send + Sync {
         Box::pin(async { false })
     }
 
+    #[cfg(unix)]
     fn sandbox_escape_always(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
         Box::pin(async { false })
     }
@@ -795,6 +796,7 @@ impl ConsentTransport for SharedSubcConsent {
         Box::pin(Arc::clone(&self.0).send_with_receipt(call, Some(receipt)))
     }
 
+    #[cfg(unix)]
     fn sandbox_escape_always(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
         let transport = Arc::clone(&self.0);
         Box::pin(async move {
@@ -872,9 +874,12 @@ fn requested_permission(call: &HeldCall, response: &Response) -> Option<Permissi
     {
         return None;
     }
-    let plan =
-        super::bash::prepare_bash_elicitation_plan(&call.arguments, &call.identity.project_root)
-            .ok()?;
+    let plan = super::bash::prepare_bash_elicitation_plan(
+        &call.arguments,
+        &call.identity.project_root,
+        worker_escape || matches!(call.identity.trust, BindTrust::Untrusted),
+    )
+    .ok()?;
     let asks = response.data.get("asks")?.as_array()?;
     let mut permissions = Vec::new();
     for ask in asks {
@@ -1728,7 +1733,7 @@ where
                     }
                     return Some((unavailable_answer(call, &approved, &error), None));
                 }
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 sandbox_escape::approve_worker_grant(call, &approved);
                 let once = once
                     .into_iter()
@@ -1883,6 +1888,7 @@ enum Prep {
     /// Another dispatch of the same call is running with this call's approvals.
     Busy,
     /// The process that owned the offered escape token is gone.
+    #[cfg(unix)]
     LostEscape,
 }
 
@@ -2762,6 +2768,7 @@ async fn hold(
         ),
         None => None,
     };
+    #[cfg(unix)]
     let advertised_always = if sandbox_escape::is_escape(&asked) {
         if let Some(transport) = sandbox_escape::card_transport() {
             tokio::time::timeout(UNARY_TIMEOUT, transport.sandbox_escape_always())
@@ -2794,7 +2801,10 @@ async fn hold(
                 &asked,
                 own_holder.as_deref(),
                 ctx.config_unpinned().approvals.card_check,
+                #[cfg(unix)]
                 Some((ctx, advertised_always)),
+                #[cfg(not(unix))]
+                None,
             )
             .map_err(|error| error.to_string())
         }
@@ -2815,6 +2825,7 @@ async fn hold(
     .await;
     let prep = match prepared {
         Ok(Prep::Ask(prep)) => prep,
+        #[cfg(unix)]
         Ok(Prep::LostEscape) => {
             return Hold::Answer(sandbox_escape::unavailable_answer(call));
         }
@@ -3549,6 +3560,7 @@ static REATTACHED: LazyLock<StdMutex<HashSet<(String, String, u64)>>> =
     LazyLock::new(|| StdMutex::new(HashSet::new()));
 
 fn open_prepared(record: asks::AskRecord) -> Option<(Prepared, Option<String>)> {
+    #[cfg(unix)]
     if record
         .request
         .as_ref()
