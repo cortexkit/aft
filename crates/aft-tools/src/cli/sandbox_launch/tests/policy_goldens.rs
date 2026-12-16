@@ -122,20 +122,5 @@ fn seatbelt_policy_golden() {
             output.push_str(&rendered.replace(&prefix, "^/fixture/task-temp"));
         }
     }
-    check_golden("seatbelt.golden", &output);
-}
-
-fn check_golden(name: &str, output: &str) {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src/cli/sandbox_launch/tests/golden")
-        .join(name);
-    if std::env::var_os("AFT_CAPTURE_SANDBOX_BASELINE").is_some() {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, output).unwrap();
-        return;
-    }
-    let expected = std::fs::read_to_string(&path).unwrap_or_else(|error| {
-        panic!("cannot read {}: {error}", path.display());
-    });
-    assert_eq!(output, expected, "{}", path.display());
+    assert_eq!(output, include_str!("golden/seatbelt.golden"));
 }

@@ -1,4 +1,4 @@
-use super::{check_golden, Case, CASES, NO_LAUNCHER};
+use super::{Case, CASES, NO_LAUNCHER};
 use crate::cli::sandbox_launch::{bubblewrap, landlock_backend};
 use aft::config::SandboxMode;
 use aft::sandbox_profile::{LinuxMountPolicy, SandboxProfile, WorkerGhFence};
@@ -34,7 +34,10 @@ fn fixture(case: Case, root: &Path, fallback: bool) -> SandboxProfile {
         if case.mode == SandboxMode::Strict {
             mounts.fallback_write_deny.push(credential);
             mounts.task_executable_alias = Some(root.join("task-temp/aft"));
-            profile.data_policy.read_allow.push(profile.temp_dir.clone());
+            profile
+                .data_policy
+                .read_allow
+                .push(profile.temp_dir.clone());
             profile.read_allow = vec![
                 executable(root),
                 root.join("store/public"),
@@ -115,7 +118,7 @@ fn bubblewrap_policy_golden() {
             ));
         }
     }
-    check_golden("bubblewrap.golden", &output);
+    assert_eq!(output, include_str!("golden/bubblewrap.golden"));
 }
 
 #[test]
@@ -164,7 +167,7 @@ fn landlock_policy_golden() {
             }
         }
     }
-    check_golden("landlock.golden", &output);
+    assert_eq!(output, include_str!("golden/landlock.golden"));
 }
 
 const LANDLOCK_CHILD: &str = concat!(module_path!(), "::landlock_capture_child");
