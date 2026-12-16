@@ -5,7 +5,10 @@ fn assert_words(root: &Path, commands: &[&str], expected: bool) {
         .iter()
         .filter(|command| unresolved_words(command, root) != expected)
         .collect();
-    assert!(mismatches.is_empty(), "expected unresolved={expected}: {mismatches:?}");
+    assert!(
+        mismatches.is_empty(),
+        "expected unresolved={expected}: {mismatches:?}"
+    );
 }
 
 #[test]
@@ -28,7 +31,11 @@ fn list_arguments_parse_forwarded_options_as_target_arguments() {
     );
     assert_words(
         &root,
-        &["clang -Wl,-Lbuild/lib", "gcc -Wp,-Isrc/include", "gcc -Wa,-I,src/include"],
+        &[
+            "clang -Wl,-Lbuild/lib",
+            "gcc -Wp,-Isrc/include",
+            "gcc -Wa,-I,src/include",
+        ],
         false,
     );
 }
@@ -115,7 +122,11 @@ fn list_arguments_card_visible_driver_configs_and_input_lists() {
         ],
         true,
     );
-    assert_words(&root, &["clang -c main.c", "clang -target aarch64-linux-gnu"], false);
+    assert_words(
+        &root,
+        &["clang -c main.c", "clang -target aarch64-linux-gnu"],
+        false,
+    );
 }
 
 #[test]
@@ -145,7 +156,10 @@ fn list_arguments_read_uutils_cp_progress_as_a_flag() {
     std::fs::create_dir(root.join("fixtures")).unwrap();
     assert_words(
         &root,
-        &["uu-cp -gRL fixtures dest", "uu-cp --progress -RL fixtures dest"],
+        &[
+            "uu-cp -gRL fixtures dest",
+            "uu-cp --progress -RL fixtures dest",
+        ],
         true,
     );
     assert_words(&root, &["uu-cp -gR fixtures dest"], false);
@@ -170,7 +184,11 @@ fn list_arguments_prefer_exact_options_and_scope_abbreviations_to_the_program() 
     );
     assert_words(
         &root,
-        &["tar --files-f=names -cf archive.tar", "git add --pathspec-from=names", "sort --files0=names"],
+        &[
+            "tar --files-f=names -cf archive.tar",
+            "git add --pathspec-from=names",
+            "sort --files0=names",
+        ],
         true,
     );
 }
@@ -190,5 +208,9 @@ fn list_arguments_preserve_macho_loader_tokens_as_linker_values() {
         ],
         false,
     );
-    assert_words(&root, &["gcc @rpath/names", "gcc -Wl,@loader_path/names"], true);
+    assert_words(
+        &root,
+        &["gcc @rpath/names", "gcc -Wl,@loader_path/names"],
+        true,
+    );
 }

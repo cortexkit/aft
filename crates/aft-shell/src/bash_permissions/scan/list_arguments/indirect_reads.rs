@@ -3,7 +3,7 @@ use crate::bash_permissions::copy_options;
 
 const LIST_FILE_OPTIONS: &[&str] = &["files0-from", "files-from", "pathspec-from-file"];
 pub(super) const TAR_SHORT_VALUES: &str = "bCfFHIKLNQTXg";
-pub(super) const BSD_TAR_SHORT_VALUES: &str = "bCfFHIKNQTXg";
+pub(super) const BSD_TAR_SHORT_VALUES: &str = "bCfIsTWX";
 
 pub(super) fn program_family(program: &str) -> &str {
     match program {
@@ -13,6 +13,8 @@ pub(super) fn program_family(program: &str) -> &str {
         "gfind" => "find",
         "ggrep" => "grep",
         "gtar" | "bsdtar" => "tar",
+        "gsort" => "sort",
+        "gwc" => "wc",
         "gxargs" => "xargs",
         _ => program,
     }
@@ -26,7 +28,7 @@ pub(super) fn short_values(program: &str) -> Option<&'static str> {
         "zip" => "bintxO",
         "cpio" => "CEFHIO",
         "cp" => "St",
-        "sort" | "gsort" => "kSoTt",
+        "sort" => "kSoTt",
         _ => return None,
     })
 }
@@ -104,7 +106,9 @@ fn unresolved_args(
                     || args.has_short('R')
                     || args.has_short('a')
                     || args.has_long(&["recursive", "archive"]))
-                && args.has_long(&["dereference", "dereference-command-line"])
+                && (args.has_short('H')
+                    || args.has_short('L')
+                    || args.has_long(&["dereference", "dereference-command-line"]))
                 && reads_tree(&args.operands, false);
             let bsd = gnu
                 .is_none()
@@ -192,6 +196,7 @@ fn find_flags(word: &str) -> bool {
 
 #[derive(Default)]
 struct Args<'a> {
+    program: &'a str,
     short: Vec<char>,
     long: Vec<&'a str>,
     operands: Vec<&'a str>,
@@ -200,10 +205,13 @@ struct Args<'a> {
 }
 
 impl<'a> Args<'a> {
-    fn read(program: &str, words: &'a [Option<String>], short_values: &str) -> Self {
+    fn read(program: &'a str, words: &'a [Option<String>], short_values: &str) -> Self {
         // Skip values rather than mistaking a pattern or archive name for
         // option letters. Short options can share a word up to its first value.
-        let mut args = Self::default();
+        let mut args = Self {
+            program,
+            ..Self::default()
+        };
         let mut words = words.iter().flatten().map(String::as_str).peekable();
         if program == "tar" {
             if let Some(letters) = words.next_if(|word| !word.starts_with('-')) {
@@ -263,9 +271,14 @@ impl<'a> Args<'a> {
     }
 
     fn has_long(&self, names: &[&str]) -> bool {
-        // GNU tools can accept abbreviated options; do not rely on an
-        // abbreviation being ambiguous in the version that will run.
-        self.long.iter().any(|name| long_prefix(names, name))
+        self.long.iter().any(|name| {
+            names.contains(name)
+                || (!name.is_empty()
+                    && !exact_option(self.program, name)
+                    && names.iter().any(|listed| {
+                        supports_prefix(self.program, listed) && listed.starts_with(name)
+                    }))
+        })
     }
 
     fn search_paths(&self) -> &[&'a str] {
@@ -279,8 +292,21 @@ impl<'a> Args<'a> {
     }
 }
 
-fn long_prefix(names: &[&str], name: &str) -> bool {
-    !name.is_empty() && names.iter().any(|listed| listed.starts_with(name))
+fn supports_prefix(program: &str, option: &str) -> bool {
+    // The full names are checked for every program. Abbreviations only
+    // apply where the program accepts them and actually has the option.
+    match option {
+        "files0-from" => matches!(program, "sort" | "wc" | "du"),
+        "files-from" => matches!(program, "tar" | "file"),
+        "pathspec-from-file" => program == "git",
+        _ => matches!(program, "cp" | "cpio" | "du" | "grep" | "tar" | "zip"),
+    }
+}
+
+fn exact_option(program: &str, name: &str) -> bool {
+    takes_long_value(program, name)
+        || crate::bash_permissions::working_directory::known_reader_long_option(program, name)
+        || (program == "cp" && copy_options::known_cp_long_option(name))
 }
 
 fn takes_long_value(program: &str, name: &str) -> bool {

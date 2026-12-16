@@ -4,6 +4,10 @@ mod build_sample {
     include!("arguments/build_sample.rs");
 }
 
+mod option_routes {
+    include!("arguments/option_routes.rs");
+}
+
 fn fixture_programs(base: &Path, project: &Path, ctx: &AppContext, names: &[&str]) -> Vec<PathBuf> {
     // The test observes the launch decision, not a program reading a file.
     let paths = names

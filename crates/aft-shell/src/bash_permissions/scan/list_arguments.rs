@@ -73,72 +73,128 @@ enum Candidate {
 
 impl Capture {
     fn collect(&mut self, program: &str, args: &[String], cwd: Option<&Path>) {
-        use Candidate::*;
-
         let words: Vec<_> = args.iter().map(|arg| decode_literal_word(arg)).collect();
         // Bash can compute arguments at runtime; even today's glob matches
         // need not be the same when the program launches.
         self.unknown |= words.iter().any(Option::is_none);
         self.unknown |= indirect_reads::unresolved(program, &words, cwd);
         let driver = option_values::Driver::for_program(program);
-        let mut options = true;
-        for word in words.iter().flatten().map(String::as_str) {
-            if options && word == "--" {
-                options = false;
+        let mut direct = ArgumentStream::default();
+        let mut forwarded = option_values::Forwarded::default();
+        let mut words = words.iter().flatten().map(String::as_str);
+        while let Some(word) = words.next() {
+            if direct.options() && forwarded.collect(word, &mut words) {
+                self.protected_option(word, cwd);
+                direct.previous = "";
                 continue;
             }
-            if word.is_empty() || (options && word == "-") {
-                continue;
+            self.word(word, cwd, &mut direct, driver, Some(program));
+        }
+        for (target, words) in forwarded.streams() {
+            let mut stream = ArgumentStream::default();
+            for word in words {
+                self.word(word, cwd, &mut stream, Some(target), None);
             }
-            let is_flag = options && word.starts_with('-');
-            // A flag or number does not create an outside-project ask by
-            // itself, but it can still be the literal name of a denied file.
-            let candidate = if is_flag || (options && numeric(word)) {
-                ProtectedOnly
-            } else {
-                Plain
-            };
-            self.path(word, cwd, candidate);
-            if let Some(value) = word.strip_prefix('@') {
-                self.path(
-                    value,
-                    cwd,
-                    ResponseFile {
-                        may_be_missing: driver.is_some(),
-                    },
-                );
+        }
+    }
+
+    fn word<'a>(
+        &mut self,
+        word: &'a str,
+        cwd: Option<&Path>,
+        stream: &mut ArgumentStream<'a>,
+        driver: Option<option_values::Driver>,
+        program: Option<&str>,
+    ) {
+        use Candidate::*;
+
+        let previous = std::mem::replace(&mut stream.previous, word);
+        let options = stream.options();
+        if options && word == "--" {
+            stream.end_of_options = true;
+            return;
+        }
+        if word.is_empty() || (options && word == "-") {
+            return;
+        }
+        let loader_option = |option| {
+            driver.is_some_and(|driver| driver.loader_option(option))
+                || (program == Some("install_name_tool")
+                    && matches!(
+                        option,
+                        "-id" | "-rpath" | "-add_rpath" | "-delete_rpath" | "-change"
+                    ))
+        };
+        // Loader tokens have a meaning only as values of loader path options.
+        if options && loader_option(previous) && option_values::loader_token(word) {
+            return;
+        }
+        let is_flag = options && word.starts_with('-');
+        let forwarded = program.is_none();
+        if is_flag {
+            self.protected_option(word, cwd);
+        } else {
+            self.path(
+                word,
+                cwd,
+                if options && numeric(word) {
+                    ProtectedOnly
+                } else if forwarded {
+                    // This operand is embedded in the driver's options, not
+                    // a separate path seen by the ordinary shell scan.
+                    AttachedValue
+                } else {
+                    Plain
+                },
+            );
+            self.response_file(word, cwd, driver.is_some());
+        }
+        if !is_flag && word.starts_with('-') {
+            return;
+        }
+        let named = word.split_once('=').filter(|(key, _)| option_key(key));
+        if let Some((key, value)) = named {
+            if options && loader_option(key) && option_values::loader_token(value) {
+                return;
             }
-            if options || !word.starts_with('-') {
-                if let Some((_, value)) = word.split_once('=').filter(|(key, _)| option_key(key)) {
-                    // This includes assignment-style operands such as `if=FILE`.
-                    self.path(value, cwd, Plain);
-                    if let Some(value) = value.strip_prefix('@') {
-                        self.path(
-                            value,
-                            cwd,
-                            ResponseFile {
-                                may_be_missing: driver.is_some(),
-                            },
-                        );
-                    }
-                }
-                if let Some(short) = word.strip_prefix('-').filter(|s| !s.starts_with('-')) {
-                    // Keep the wider protected-file check: an unrecognized
-                    // option can still contain the literal name of a denied file.
-                    for (at, _) in short.char_indices().skip(1) {
-                        self.path(&short[at..], cwd, ProtectedOnly);
-                    }
-                    option_values::attached(program, short, |value| {
-                        self.path(value, cwd, AttachedValue);
-                    });
-                }
-                if let Some(driver) = driver.as_ref() {
-                    self.unknown |= driver.uses_config(word);
-                    driver.forwarded_response_files(word, |value, may_be_missing| {
-                        self.path(value, cwd, ResponseFile { may_be_missing });
-                    });
+            // Assignment-style operands such as if=FILE are ordinary
+            // paths. Driver option values are checked at the option boundary.
+            if !is_flag || driver.is_none() {
+                self.path(value, cwd, Plain);
+            }
+            self.response_file(value, cwd, driver.is_some());
+        }
+        if !is_flag {
+            return;
+        }
+        if let Some(driver) = driver {
+            self.unknown |= driver.indirect_input(word);
+            if let Some(value) = option_values::driver_value(word) {
+                self.path(value, cwd, AttachedValue);
+                if named.is_none() {
+                    self.response_file(value, cwd, true);
                 }
             }
+        } else if let Some(short) = word.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+            option_values::attached(program.unwrap_or_default(), short, |value| {
+                self.path(value, cwd, AttachedValue);
+            });
+        }
+    }
+
+    fn protected_option(&mut self, word: &str, cwd: Option<&Path>) {
+        self.path(word, cwd, Candidate::ProtectedOnly);
+        if let Some(short) = word.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+            // An unrecognized option can still contain the literal name of a denied file.
+            for (at, _) in short.char_indices().skip(1) {
+                self.path(&short[at..], cwd, Candidate::ProtectedOnly);
+            }
+        }
+    }
+
+    fn response_file(&mut self, word: &str, cwd: Option<&Path>, may_be_missing: bool) {
+        if let Some(value) = word.strip_prefix('@') {
+            self.path(value, cwd, Candidate::ResponseFile { may_be_missing });
         }
     }
 
@@ -178,8 +234,7 @@ impl Capture {
         match candidate {
             Candidate::AttachedValue => {
                 // A tool can expand a home prefix that Bash left inside an option.
-                self.unknown |=
-                    text == "~" || text.starts_with("~/") || !super::within(&path, &self.project);
+                self.unknown |= home_path(text) || !super::within(&path, &self.project);
             }
             Candidate::ProtectedOnly => {}
             Candidate::Plain | Candidate::ResponseFile { .. } => {
@@ -195,6 +250,26 @@ impl Capture {
             }
         }
     }
+}
+
+#[derive(Default)]
+struct ArgumentStream<'a> {
+    end_of_options: bool,
+    previous: &'a str,
+}
+
+impl ArgumentStream<'_> {
+    fn options(&self) -> bool {
+        !self.end_of_options
+    }
+}
+
+fn home_path(text: &str) -> bool {
+    text.strip_prefix('~').is_some_and(|rest| {
+        let user = rest.split('/').next().unwrap_or_default();
+        user.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    })
 }
 
 fn resolve(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {

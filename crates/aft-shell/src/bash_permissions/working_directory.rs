@@ -11,6 +11,19 @@ use crate::access_policy::AccessOperation;
 use crate::bash_parse::{decode_literal_prefix, decode_literal_word};
 use reader_options::Options;
 
+#[cfg(unix)]
+pub(super) fn known_reader_long_option(program: &str, name: &str) -> bool {
+    reader_options::for_program(program).is_some_and(|options| {
+        [
+            options.long_flags,
+            options.long_valued,
+            options.long_optional,
+        ]
+        .into_iter()
+        .any(|names| names.contains(&name))
+    })
+}
+
 /// The access a line needs to each outside folder it works in: its starting
 /// folder and every `cd`, `pushd` or `popd` destination.
 ///

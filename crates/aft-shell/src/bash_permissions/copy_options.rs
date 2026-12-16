@@ -413,6 +413,11 @@ impl Reading {
 /// does nothing. `None` when the scan doesn't know the program's options,
 /// or GNU's reading has an option the scan doesn't know or one that lacks
 /// its value: where the command writes is then unknown.
+#[cfg(unix)]
+pub(super) fn known_cp_long_option(name: &str) -> bool {
+    CP.long.iter().any(|(option, _)| *option == name)
+}
+
 pub(super) fn readings(program: &str, words: &[Option<String>]) -> Option<Vec<Reading>> {
     let spec = spec(program)?;
     let mut readings: Vec<Reading> = Vec::new();
