@@ -405,6 +405,18 @@ pub(crate) enum Validation {
     Shallow,
 }
 
+pub(crate) struct ValidationSlice {
+    pub mode: Validation,
+    pub restart: bool,
+}
+
+impl ValidationSlice {
+    pub(crate) const EXPLICIT: Self = Self {
+        mode: Validation::Deep,
+        restart: false,
+    };
+}
+
 impl GcMemo {
     pub(crate) fn new(root: PathBuf) -> Self {
         Self { root }
@@ -420,28 +432,38 @@ impl GcMemo {
     /// Scheduled requests may arrive from many roots or replays. Validation
     /// advances at most once a minute, and a small store starts no more than
     /// one full lap per ten minutes. Deadline work is independent of this gate.
-    pub(crate) fn validation_due(&self, now: Instant) -> Option<Validation> {
+    pub(crate) fn validation_due(&self, now: Instant) -> Option<ValidationSlice> {
         with_root(&self.root, |state| {
             if state.validation_after.is_some_and(|after| now < after) {
                 return None;
             }
             state.validation_after = Some(now + Duration::from_secs(60));
-            Some(
-                state
-                    .validation_lap
-                    .get_or_insert_with(|| {
-                        let deep = state.deep_audit_after.is_none_or(|after| now >= after);
-                        (
-                            now,
-                            if deep {
-                                Validation::Deep
-                            } else {
-                                Validation::Shallow
-                            },
-                        )
-                    })
-                    .1,
-            )
+            let deep = state.deep_audit_after.is_none_or(|after| now >= after);
+            let restart = deep && matches!(state.validation_lap, Some((_, Validation::Shallow)));
+            if restart {
+                // A deep audit must also visit sessions the shallow cursor has
+                // passed. Discard its partial listing evidence without pruning
+                // memoized tasks based on an incomplete walk.
+                state.validation_lap = None;
+                state.lap = state.lap.saturating_add(1);
+                state.read_sessions.clear();
+                state.skipped_sessions.clear();
+                state.quiet_candidates.clear();
+                state.unreadable_sessions.clear();
+                state.root_directory_unreadable = false;
+            }
+            let mode = state
+                .validation_lap
+                .get_or_insert((
+                    now,
+                    if deep {
+                        Validation::Deep
+                    } else {
+                        Validation::Shallow
+                    },
+                ))
+                .1;
+            Some(ValidationSlice { mode, restart })
         })
     }
 
@@ -1166,18 +1188,19 @@ mod tests {
         let storage = tempfile::tempdir().unwrap();
         let memo = GcMemo::new(storage.path().to_path_buf());
         let now = Instant::now();
-        assert_eq!(memo.validation_due(now), Some(Validation::Deep));
-        assert_eq!(memo.validation_due(now + Duration::from_secs(59)), None);
+        let mode_due = |at| memo.validation_due(at).map(|slice| slice.mode);
+        assert_eq!(mode_due(now), Some(Validation::Deep));
+        assert_eq!(mode_due(now + Duration::from_secs(59)), None);
         let last = now + Duration::from_secs(60);
-        assert_eq!(memo.validation_due(last), Some(Validation::Deep));
+        assert_eq!(mode_due(last), Some(Validation::Deep));
         memo.finish_pass(PassReport {
             walk_finished: true,
             scheduled_at: Some(last),
             ..PassReport::default()
         });
-        assert_eq!(memo.validation_due(now + Duration::from_secs(599)), None);
+        assert_eq!(mode_due(now + Duration::from_secs(599)), None);
         assert_eq!(
-            memo.validation_due(now + Duration::from_secs(600)),
+            mode_due(now + Duration::from_secs(600)),
             Some(Validation::Shallow)
         );
         memo.finish_pass(PassReport {
@@ -1186,7 +1209,7 @@ mod tests {
             ..PassReport::default()
         });
         assert_eq!(
-            memo.validation_due(last + Duration::from_secs(3600)),
+            mode_due(last + Duration::from_secs(3600)),
             Some(Validation::Deep)
         );
     }

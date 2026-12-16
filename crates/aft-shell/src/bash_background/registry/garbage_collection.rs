@@ -1,6 +1,6 @@
 //! Scheduled persisted sweeps, finished task deletion, and task scratch cleanup.
 
-use super::super::{gc_cursor::Listing, gc_memo::Validation};
+use super::super::{gc_cursor::Listing, gc_memo::ValidationSlice};
 use super::*;
 
 /// A finished persisted-task sweep covers later requests for the same storage
@@ -45,7 +45,7 @@ fn modified_within(path: &Path, grace: Duration) -> bool {
 fn gc_quarantine(registry: &BgTaskRegistry, storage_dir: &Path) {
     let root = storage_dir.join("bash-tasks-quarantine");
     let key = canonicalized_path(&root);
-    let walk = gc_batches(&root, key, |_| Listing::Read(None));
+    let walk = gc_batches(&root, key, false, |_| Listing::Read(None));
     if let Some(error) = &walk.error {
         crate::slog_warn!(
             "incomplete background task quarantine walk {} ({} unreadable sessions, {} directory read errors): {error}",
@@ -136,14 +136,22 @@ struct GcWalk {
 }
 
 /// The next budgeted slice of the walk over `root`, resuming where the
-/// previous pass over the same canonical root (`key`) stopped.
-fn gc_batches(root: &Path, key: PathBuf, inspect_listing: impl FnMut(&Path) -> Listing) -> GcWalk {
+/// previous pass over the same canonical root (`key`) stopped unless restarting.
+fn gc_batches(
+    root: &Path,
+    key: PathBuf,
+    restart: bool,
+    inspect_listing: impl FnMut(&Path) -> Listing,
+) -> GcWalk {
     static CURSORS: std::sync::OnceLock<Mutex<HashMap<PathBuf, super::super::gc_cursor::Cursor>>> =
         std::sync::OnceLock::new();
     let mut cursors = CURSORS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if restart {
+        cursors.remove(&key);
+    }
     if !cursors.contains_key(&key) {
         match super::super::gc_cursor::Cursor::new(root) {
             Ok(cursor) => {
@@ -436,7 +444,12 @@ impl BgTaskRegistry {
     /// Run one explicit bounded validation slice and any due deadline work.
     /// Recurring/replay requests additionally rate-limit validation slices.
     pub fn maybe_gc_persisted(&self, storage_dir: &Path) -> Result<usize, String> {
-        self.gc_persisted(storage_dir, SystemTime::now, Some(Validation::Deep), None)
+        self.gc_persisted(
+            storage_dir,
+            SystemTime::now,
+            Some(ValidationSlice::EXPLICIT),
+            None,
+        )
     }
 
     pub(super) fn scheduled_gc_persisted(
@@ -460,7 +473,7 @@ impl BgTaskRegistry {
         self.gc_persisted(
             storage_dir,
             clock,
-            validate.then_some(Validation::Deep),
+            validate.then_some(ValidationSlice::EXPLICIT),
             None,
         )
     }
@@ -469,7 +482,7 @@ impl BgTaskRegistry {
         &self,
         storage_dir: &Path,
         mut clock: impl FnMut() -> SystemTime,
-        validation: Option<Validation>,
+        validation: Option<ValidationSlice>,
         scheduled_at: Option<Instant>,
     ) -> Result<usize, String> {
         let now = clock();
@@ -530,10 +543,10 @@ impl BgTaskRegistry {
         );
         let root_key = canonicalized_path(&root);
         let memo = super::super::gc_memo::GcMemo::new(root_key.clone());
-        let walk = if let Some(mode) = validation {
-            gc_batches(&root, root_key, |session| {
+        let walk = if let Some(slice) = &validation {
+            gc_batches(&root, root_key, slice.restart, |session| {
                 if scheduled_at.is_some() {
-                    memo.inspect_listing(session, mode)
+                    memo.inspect_listing(session, slice.mode)
                 } else {
                     Listing::Read(None)
                 }
