@@ -530,6 +530,7 @@ pub(super) fn run_pass(
 ) {
     let _marker_reads = MarkerReadPass::begin(pass_cause);
     registry.flush_deferred_watch_acks();
+    registry.flush_released_watch_notices();
     // With no task to poll and no watch to check there is nothing to do, and
     // the published sizes say so without taking the database, watch or task
     // index locks.

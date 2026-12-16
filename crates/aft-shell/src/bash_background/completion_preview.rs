@@ -126,8 +126,28 @@ impl BgCompletion {
         registry: &BgTaskRegistry,
         metadata: &PersistedTask,
     ) -> Self {
+        if self.status == BgTaskStatus::Failed {
+            registry.deduplicate_remote_refusal(
+                metadata,
+                &mut self.output_preview,
+                &mut self.status_reason,
+                false,
+            );
+        }
+        self
+    }
+}
+
+impl BgTaskRegistry {
+    pub(super) fn deduplicate_remote_refusal(
+        &self,
+        metadata: &PersistedTask,
+        output_preview: &mut String,
+        status_reason: &mut Option<String>,
+        preview_only: bool,
+    ) {
         let Some(remote) = metadata.remote.as_ref() else {
-            return self;
+            return;
         };
         let refused_terminal = remote.terminal.as_ref().filter(|record| {
             matches!(
@@ -137,23 +157,19 @@ impl BgCompletion {
         });
         let pre_dispatch =
             remote.explicit_runon && remote.job_id.is_none() && remote.terminal.is_none();
-        if self.status != BgTaskStatus::Failed || !(pre_dispatch || refused_terminal.is_some()) {
-            return self;
+        if !(pre_dispatch || refused_terminal.is_some()) {
+            return;
         }
-        let Some(reason) = self
-            .status_reason
-            .as_deref()
-            .filter(|reason| !reason.is_empty())
-        else {
-            return self;
+        let Some(reason) = status_reason.as_deref().filter(|reason| !reason.is_empty()) else {
+            return;
         };
 
-        // Match against the masked preview before publishing a refusal. Keep a
-        // runner-proven refusal in the status reason alone; keep a pre-dispatch
-        // refusal in the first preview copy alone so preview-only readers see it.
+        // Match the masked text. Watches display only the preview, while a
+        // notice can display a runner-proven refusal separately as its reason.
+        let keep_in_preview = preview_only || pre_dispatch;
         let mut masked_reason = reason.to_owned();
-        registry.mask_completion_text(&metadata.task_id, &mut masked_reason);
-        let text = &self.output_preview;
+        self.mask_completion_text(&metadata.task_id, &mut masked_reason);
+        let text = &*output_preview;
         let mut copies =
             text.match_indices(masked_reason.as_str())
                 .filter_map(|(start, matched)| {
@@ -166,18 +182,24 @@ impl BgCompletion {
         let Some(first) = copies.next() else {
             // After restart the live secret values may not be available. The
             // comparison is safe, but publishing the reason must fail closed.
-            self.status_reason = Some(registry.mask_notice_text(metadata, reason));
-            return self;
+            if !preview_only {
+                *status_reason = Some(self.mask_notice_text(metadata, reason));
+            }
+            return;
         };
         let mut preview = String::new();
         let mut offset = 0;
-        for (start, end) in (!pre_dispatch).then_some(first).into_iter().chain(copies) {
+        for (start, end) in (!keep_in_preview)
+            .then_some(first)
+            .into_iter()
+            .chain(copies)
+        {
             preview.push_str(&text[offset..start]);
             offset = end;
         }
         if offset != 0 {
             preview.push_str(&text[offset..]);
-            self.output_preview = preview;
+            *output_preview = preview;
         }
         if let Some(record) = refused_terminal {
             let job_id = remote.job_id.unwrap_or(record.job_id);
@@ -185,18 +207,18 @@ impl BgCompletion {
             // already names this job. Older saved previews can have both.
             if reason.contains(&job_id.to_string()) {
                 let mut heading = remote_refusal_heading(Some(job_id));
-                registry.mask_completion_text(&metadata.task_id, &mut heading);
+                self.mask_completion_text(&metadata.task_id, &mut heading);
                 if heading != masked_reason {
-                    self.output_preview = self
-                        .output_preview
+                    *output_preview = output_preview
                         .split_inclusive('\n')
                         .filter(|line| line.strip_suffix('\n').unwrap_or(line) != heading)
                         .collect();
                 }
             }
         }
-        self.status_reason = (!pre_dispatch).then_some(masked_reason);
-        self
+        if !preview_only {
+            *status_reason = (!keep_in_preview).then_some(masked_reason);
+        }
     }
 }
 
@@ -414,6 +436,49 @@ pub(super) const WATCH_PREVIEW_SOURCE_BYTES: usize =
     2 * (WATCH_PREVIEW_LINE_CAP_BYTES + WATCH_CROSS_LINE_HALO_BYTES);
 
 impl BgTaskRegistry {
+    /// Project the cached terminal render for a completion notice or watch reply.
+    pub(super) fn completion_output(
+        &self,
+        metadata: &PersistedTask,
+        render: Option<&TerminalOutputCache>,
+        paths: Option<&TaskPaths>,
+    ) -> crate::bash_background::persistence::PersistedCompletionPreview {
+        let (mut output_preview, output_truncated, blob_lines) = render
+            .map(|cache| self.completion_preview_for_notice(metadata, cache, paths))
+            .unwrap_or_else(|| (String::new(), false, None));
+        if let Some(note) = completion_note(metadata) {
+            output_preview = format!("{note}\n{output_preview}");
+        }
+        append_remote_report(&mut output_preview, metadata);
+        let note = render.and_then(|cache| cache.read_only_note.as_deref());
+        push_read_only_note(&mut output_preview, note);
+        if matches!(
+            metadata.status,
+            BgTaskStatus::Failed | BgTaskStatus::FateUnknown
+        ) {
+            if let Some(reason) = metadata
+                .status_reason
+                .as_deref()
+                .filter(|reason| *reason != STOPPED_BY_PERSON_REASON)
+            {
+                output_preview = if output_preview.is_empty() {
+                    reason.to_string()
+                } else {
+                    format!("{reason}\n{output_preview}")
+                };
+            }
+        }
+        self.append_db_hint(&metadata.task_id, &mut output_preview);
+        let bash_output_list_envelope = render
+            .and_then(|cache| append_bash_output_envelope(cache, &mut output_preview, blob_lines));
+        self.mask_completion_text(&metadata.task_id, &mut output_preview);
+        crate::bash_background::persistence::PersistedCompletionPreview {
+            output_preview,
+            output_truncated,
+            bash_output_list_envelope,
+        }
+    }
+
     pub(super) fn saved_completion_preview(
         &self,
         metadata: &PersistedTask,
