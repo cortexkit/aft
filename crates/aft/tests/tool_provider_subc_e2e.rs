@@ -758,7 +758,7 @@ async fn request(
 #[tokio::test]
 #[ignore = "opt-in real-daemon index test; needs test-scope-owner"]
 async fn hosted_meaning_serves_daemon_head_routes() {
-    for harness in ["runner", "opencode2", "claude-code"] {
+    for harness in ["runner", "opencode2", "claude-code", "antigravity"] {
         hosted_meaning::check_route(harness, false).await;
     }
 }

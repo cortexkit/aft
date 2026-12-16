@@ -69,7 +69,8 @@ pub(super) fn harness_forces_untrusted(harness: &str) -> bool {
 /// module, which hosts OpenCode for Alfonso: `opencode` for OpenCode 1 and
 /// `opencode2` for sessions on its OpenCode 2 server (a runner session; see
 /// `Harness::from_str`). It also hosts headless Claude Code sessions as
-/// `claude-code`, whose tools reach AFT over the same scoped routes as its
+/// `claude-code` and headless Antigravity sessions as `antigravity`, whose
+/// tools reach AFT over the same scoped routes as its
 /// OpenCode 2 sessions, with consent answered by core, so they are runner
 /// sessions too. Pi sessions bind with harness `pi`, on routes core opens
 /// under each session's scope, and a call that needs the user's permission
@@ -82,6 +83,7 @@ const HARNESS_SCOPED_FIRST_PARTY_MODULES: &[(&str, &str)] = &[
     ("thalamus-harness", "opencode"),
     ("thalamus-harness", "opencode2"),
     ("thalamus-harness", "claude-code"),
+    ("thalamus-harness", "antigravity"),
     ("thalamus-harness", "pi"),
     ("thalamus-pi", "pi"),
 ];
