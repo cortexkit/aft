@@ -17,6 +17,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+#[cfg(unix)]
+mod cache_deadline;
+
 struct MockServer {
     addr: SocketAddr,
     _join: thread::JoinHandle<()>,
