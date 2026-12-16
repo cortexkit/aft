@@ -4080,6 +4080,46 @@ impl LedgerEdge {
                 if terminal {
                     edge.received.lock().unwrap().remove(&(route, corr));
                 }
+                if outgoing.bash_drain_detach {
+                    let call = {
+                        let mut calls = edge.calls.lock().unwrap();
+                        let correlation = (route, corr);
+                        match calls.get(&correlation) {
+                            Some(call) if call.detached => {
+                                Some((call.root.clone(), call.key.clone(), true))
+                            }
+                            _ => calls
+                                .remove(&correlation)
+                                .map(|call| (call.root, call.key, false)),
+                        }
+                    };
+                    if let Some((root, key, already_detached)) = call {
+                        if !already_detached {
+                            metrics.step_order.terminal_reply(route, corr);
+                        }
+                        // The shell still owns the durable result. For a call
+                        // that already got a held reply, its task write must
+                        // still settle the ledger, but no frame goes out again.
+                        let ticket = order.reserve(route);
+                        let rx = executor.submit_async(
+                            root,
+                            Lane::Mutating,
+                            "ledger-detach".into(),
+                            Box::new(move |ctx| {
+                                detach_shell_row(ctx, &key);
+                                Response::success("ledger-detach", json!({}))
+                            }),
+                        );
+                        let (actual, order) = (actual.clone(), order.clone());
+                        tokio::spawn(async move {
+                            let _ = await_executor_response(rx, "ledger-detach".into()).await;
+                            order
+                                .complete(ticket, (!already_detached).then_some(outgoing), &actual)
+                                .await;
+                        });
+                        continue;
+                    }
+                }
                 // Each body is parsed at most once, and only when needed.
                 let mut parsed = None;
                 let hold = held_mark(&outgoing, &mut parsed);
@@ -4120,30 +4160,6 @@ impl LedgerEdge {
                     }
                     continue;
                 };
-                if outgoing.header.ty == FrameType::Error
-                    && proxy_body(&mut parsed, &outgoing.body)["code"] == "detached"
-                {
-                    // ERROR detached ends the waiting request, not the running
-                    // command. A terminal task write will record its real result.
-                    // The job is a writer, so it waits for the root's reads: it
-                    // runs off this loop, and the frame follows once it is done.
-                    let ticket = order.reserve(route);
-                    let rx = executor.submit_async(
-                        call.root,
-                        Lane::Mutating,
-                        "ledger-detach".into(),
-                        Box::new(move |ctx| {
-                            detach_shell_row(ctx, &call.key);
-                            Response::success("ledger-detach", json!({}))
-                        }),
-                    );
-                    let (actual, order) = (actual.clone(), order.clone());
-                    tokio::spawn(async move {
-                        let _ = await_executor_response(rx, "ledger-detach".into()).await;
-                        order.complete(ticket, Some(outgoing), &actual).await;
-                    });
-                    continue;
-                }
                 let display_result = proxy_body(&mut parsed, &outgoing.body);
                 publish_call_display(
                     outgoing.bash_display_handoff.take(),
