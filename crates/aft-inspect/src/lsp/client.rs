@@ -371,10 +371,18 @@ fn spawn_lsp_child(
     reclaim_root: Option<&Path>,
     root: &Path,
     kind: &ServerKind,
+    #[cfg(windows)] biome_launcher: bool,
 ) -> io::Result<(Child, super::child_registry::TrackedProcess)> {
     #[cfg(not(target_os = "linux"))]
     {
-        registry.spawn_tracked_child(&mut command, reclaim_root, Some(root), Some(kind))
+        registry.spawn_tracked_child(
+            &mut command,
+            reclaim_root,
+            Some(root),
+            Some(kind),
+            #[cfg(windows)]
+            biome_launcher,
+        )
     }
     #[cfg(target_os = "linux")]
     {
@@ -1388,6 +1396,25 @@ impl LspClient {
         };
         let worker_policy = rust_analyzer_permit.is_some();
         #[cfg(windows)]
+        let native_proxy =
+            if kind == ServerKind::Biome && crate::windows_command::is_batch_file(binary) {
+                let binary_override = env
+                    .iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case("BIOME_BINARY"))
+                    .last()
+                    .map(|(_, value)| value.into())
+                    .or_else(|| std::env::var_os("BIOME_BINARY"));
+                super::biome_windows::resolve_native_proxy(
+                    binary,
+                    std::env::consts::ARCH,
+                    binary_override.as_deref().map(Path::new),
+                )
+            } else {
+                None
+            };
+        #[cfg(windows)]
+        let binary = native_proxy.as_deref().unwrap_or(binary);
+        #[cfg(windows)]
         let is_batch_file = crate::windows_command::is_batch_file(binary);
         #[cfg(windows)]
         let mut command = if is_batch_file {
@@ -1486,20 +1513,27 @@ impl LspClient {
                 .join(" "),
             COMMAND_DISPLAY_BYTES,
         );
-        let (mut child, child_process) =
-            spawn_lsp_child(command, &child_registry, reclaim_root, &root, &kind).map_err(
-                |err| {
-                    // A spawn error from the OS names neither the program nor the
-                    // directory; both are what a reader needs to fix it.
-                    io::Error::new(
-                        err.kind(),
-                        format!(
-                            "failed to start `{command_display}` in {}: {err}",
-                            root.display()
-                        ),
-                    )
-                },
-            )?;
+        let (mut child, child_process) = spawn_lsp_child(
+            command,
+            &child_registry,
+            reclaim_root,
+            &root,
+            &kind,
+            #[cfg(windows)]
+            kind == ServerKind::Biome
+                && is_batch_file,
+        )
+        .map_err(|err| {
+            // A spawn error from the OS names neither the program nor the
+            // directory; both are what a reader needs to fix it.
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to start `{command_display}` in {}: {err}",
+                    root.display()
+                ),
+            )
+        })?;
         let child_pid = child.id();
 
         let (stdout, stdin, stderr) =
@@ -3298,8 +3332,9 @@ impl LspClient {
     }
 
     fn disconnect_proxy(&mut self) -> Result<(), LspError> {
+        let launcher_error = self.child_process.proxy_launcher_reap_error();
         if self.state == ServerState::Exited {
-            return Ok(());
+            return launcher_error.map_or(Ok(()), Err);
         }
         let was_ready = self.state == ServerState::Ready;
         if was_ready {
@@ -3323,8 +3358,11 @@ impl LspClient {
             self.wait_for_exit(PROXY_DISCONNECT_GRACE).is_some()
         };
         self.state = ServerState::Exited;
+        if let Some(error) = launcher_error {
+            return Err(error);
+        }
         if !exited {
-            return Err(LspError::Timeout(format!(
+            return Err(LspError::ProxyNotReaped(format!(
                 "{} proxy pid={} was not reaped after closing stdin and attempting force termination",
                 self.kind.id_str(),
                 self.child_pid
@@ -3686,12 +3724,14 @@ impl Drop for LspClient {
             return;
         }
         if self.teardown == TeardownMode::DisconnectOnly {
-            if let Err(err) = self.disconnect_proxy() {
-                crate::slog_warn!(
-                    "lsp disconnect-only teardown server={} root={}: {err}",
-                    self.kind.id_str(),
-                    self.root.display(),
-                );
+            if self.state != ServerState::Exited {
+                if let Err(err) = self.disconnect_proxy() {
+                    crate::slog_warn!(
+                        "lsp disconnect-only teardown server={} root={}: {err}",
+                        self.kind.id_str(),
+                        self.root.display(),
+                    );
+                }
             }
         } else {
             self.stop_child();
@@ -3754,8 +3794,8 @@ fn stderr_tail_to_string(tail: &VecDeque<String>) -> String {
         .join("\n")
 }
 
-/// Force-terminate an LSP child and its entire process group on Unix.
-/// On Windows, `taskkill /F /T` kills the process tree.
+/// Stop the child and its Unix process group or Windows process tree.
+/// For Biome on Windows, stop only the owned child to spare the shared daemon.
 ///
 /// Necessary because some LSP servers ship as npm-installed Node shims that
 /// spawn the real binary as a child. Killing only the wrapper PID leaves the
@@ -3802,7 +3842,7 @@ fn stop_tracked_child(
         // A Biome transport failure can also land here before normal proxy
         // teardown. Even then, do not follow the process tree to the daemon.
         #[cfg(windows)]
-        if process.is_windows_proxy() {
+        if process.is_windows_biome() {
             if child.kill().is_ok() {
                 let _ = child.wait();
             }

@@ -1,5 +1,7 @@
 mod analysis_progress;
 mod applicability_cache;
+#[cfg(any(windows, test))]
+mod biome_windows;
 pub mod child_registry;
 pub mod client;
 #[doc(hidden)]
@@ -46,6 +48,7 @@ pub enum LspError {
     ServerDisconnected(String),
     TypeScriptSdkUnavailable(String),
     Timeout(String),
+    ProxyNotReaped(String),
     ServerError { code: i32, message: String },
     NotFound(String),
     ProjectClosed,
@@ -60,6 +63,7 @@ impl std::fmt::Display for LspError {
             | Self::ServerDisconnected(message)
             | Self::TypeScriptSdkUnavailable(message) => write!(f, "server not ready: {message}"),
             Self::Timeout(message) => write!(f, "timeout: {message}"),
+            Self::ProxyNotReaped(message) => f.write_str(message),
             Self::ServerError { code, message } => {
                 write!(f, "server error {code}: {message}")
             }
