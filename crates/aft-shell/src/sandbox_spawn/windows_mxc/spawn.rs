@@ -331,9 +331,16 @@ pub fn quote(arg: &str) -> String {
 #[cfg(test)]
 #[test]
 fn windows_mxc_git_bash_marks_before_sourcing_the_script() {
-    let git =
-        which::which("git.exe").expect("Git for Windows is required for the Bash wrapper test");
-    let bash = git.parent().unwrap().parent().unwrap().join("bin/bash.exe");
+    let bash = std::env::var_os("AFT_TEST_GIT_BASH")
+        .map(PathBuf::from)
+        .or_else(|| {
+            // A Git wrapper earlier on PATH may not live next to Git Bash.
+            which::which_all("git.exe").ok()?.find_map(|git| {
+                let bash = git.parent()?.parent()?.join("bin/bash.exe");
+                bash.is_file().then_some(bash)
+            })
+        })
+        .expect("Git Bash is required; set AFT_TEST_GIT_BASH if Git is not on PATH");
     let temp = tempfile::tempdir().unwrap();
     let script = crate::windows_path::normalize_windows_path(&temp.path().join("user script.sh"));
     std::fs::write(&script, b"printf '<%s|%s|%s>' \"$0\" \"$#\" \"$1\"\n").unwrap();
