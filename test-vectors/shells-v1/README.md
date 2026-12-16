@@ -26,8 +26,11 @@ fields are corpus notation, not an additional wire envelope.
   agent is not an error.
 - `stop.json`: one-shot `shells.stop` replies for a confirmed stop, an already
   finished task, a pending remote stop, an unconfirmed stop, and a missing
-  task. Only the trusted desktop can stop a task. On a person's stop, the
-  ended row includes `stopped_by: "person"` without replacing `end_reason`.
+  task. A person can stop the task identified by `task_id` on this computer
+  from trusted local Desktop or from a phone or paired Desktop that Callosum
+  attests. Simulator, untrusted, project-free tool, and agent-scoped routes
+  cannot stop tasks. On a person's stop, the ended row includes
+  `stopped_by: "person"` without replacing `end_reason`.
 - `running-watch.json`: a live foreground row in the initial resync, then an
   upsert for the same row with increased `output_bytes.stdout` and a later
   `last_output_at_ms`. Match the row to the opened call by `session` and `call_id`.
