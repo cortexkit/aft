@@ -18,6 +18,8 @@ pub struct PendingNotices {
     pub route: Option<Arc<dyn NoticeSink>>,
     pub items: Vec<Notice>,
     pub cancelled_calls: Option<Arc<dyn NoticeAcknowledgment>>,
+    /// Keeps a task's completion notice pending until its watch reply is finalized or dropped.
+    pub terminal_watch: Option<Arc<dyn std::fmt::Debug + Send + Sync>>,
     /// The graph describes another checkout, not the session's watched root.
     pub side_copy_callgraph: bool,
 }
