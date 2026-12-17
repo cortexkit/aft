@@ -14,6 +14,9 @@ pub(crate) use aft_engine::test_bridge::search_misc::cleanup_expired;
 
 /// Maximum size in bytes of rendered tool text before saving the full output separately.
 pub const TEXT_LIMIT: usize = 50 * 1024;
+/// Maximum number of lines of rendered tool text. A line ends at `\n` (so
+/// `\r\n` is one ending), and a final line without one still counts.
+pub const LINE_LIMIT: usize = 2000;
 /// Existing list producers reserve 10 KiB for their envelope, disclosures,
 /// reminders and status bar rather than spending the final transport budget.
 pub(crate) const LIST_BODY_BYTES: usize = TEXT_LIMIT - 10 * 1024;
@@ -41,6 +44,49 @@ const CUT_TRAILER: &str = "[output cut at 50 KB of <total> KB; full result saved
 // keep it byte-identical, and get the owner's approval before changing it.
 const SAVE_FAILED_TRAILER: &str =
     "[output cut at 50 KB of <total> KB; the full result could not be saved: <reason>]";
+// The trailers for a cut made by the line limit rather than the byte limit.
+// This wording is proposed and awaits the project owner's approval.
+const LINE_CUT_TRAILER: &str = "[output cut at 2,000 lines of <total> lines; full result saved to <path>; read it with read and a line range]";
+const LINE_SAVE_FAILED_TRAILER: &str =
+    "[output cut at 2,000 lines of <total> lines; the full result could not be saved: <reason>]";
+
+/// Number of lines in `text` as [`LINE_LIMIT`] counts them.
+pub(crate) fn line_count(text: &str) -> usize {
+    newline_count(text) + usize::from(!text.is_empty() && !text.ends_with('\n'))
+}
+
+/// Whether rendered `text` is over either limit, so [`cap_with_scope`] would
+/// change it.
+pub fn exceeds_limits(text: &str) -> bool {
+    text.len() > TEXT_LIMIT || line_count(text) > LINE_LIMIT
+}
+
+/// A quick check on a serialized reply before parsing it: false only when no
+/// text in it can be over either limit. JSON escapes each line ending in a
+/// string as `\n`, and joining its text parts adds at most one line each.
+pub fn json_text_may_exceed_limits(body: &[u8]) -> bool {
+    body.len() > TEXT_LIMIT
+        || memchr::memmem::find_iter(body, b"\\n").count()
+            + memchr::memmem::find_iter(body, b"\"text\"").count()
+            > LINE_LIMIT
+}
+
+fn newline_count(text: &str) -> usize {
+    memchr::memchr_iter(b'\n', text.as_bytes()).count()
+}
+
+/// `1234567` as `1,234,567`, matching the trailer's spelled-out line limit.
+fn grouped(number: usize) -> String {
+    let digits = number.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
 /// Called after reminders and the status bar, so the host never cuts off recovery text.
 pub fn cap(ctx: &AppContext, session: &str, tool: &str, response: &Response, text: &mut String) {
     cap_with_scope(&OutputScope::new(ctx, session, None), tool, response, text);
@@ -57,7 +103,11 @@ pub fn cap_with_scope(scope: &OutputScope, tool: &str, response: &Response, text
                 text.push_str(&envelope);
             }
         }
-        return;
+        // Moving the envelope leaves an empty line where it was, so check
+        // both limits on the moved text.
+        if text.len() <= TEXT_LIMIT && line_count(text) <= LINE_LIMIT {
+            return;
+        }
     }
     if cap_read(response, text).is_some() {
         return;
@@ -75,17 +125,32 @@ pub fn cap_with_scope(scope: &OutputScope, tool: &str, response: &Response, text
         });
     let path = existing
         .map(Ok)
-        .unwrap_or_else(|| scope.files.save(scope, text));
-    let trailer = match path {
-        Ok(path) => CUT_TRAILER
-            .replace("<total>", &format!("{:.1}", total as f64 / 1024.0))
-            .replace("<path>", &path.display().to_string()),
-        Err(error) => {
+        .unwrap_or_else(|| scope.files.save(scope, text))
+        .map_err(|error| {
             log::error!(
                 "could not save {tool} result for {}: {error}",
                 scope.session
             );
-            save_failed_trailer(total, &error.to_string())
+            error.to_string()
+        });
+    let trailer_for = |limit: CutLimit| {
+        let (saved, failed, total) = match limit {
+            CutLimit::Bytes => (
+                CUT_TRAILER,
+                SAVE_FAILED_TRAILER,
+                format!("{:.1}", total as f64 / 1024.0),
+            ),
+            CutLimit::Lines => (
+                LINE_CUT_TRAILER,
+                LINE_SAVE_FAILED_TRAILER,
+                grouped(line_count(text)),
+            ),
+        };
+        match &path {
+            Ok(path) => saved
+                .replace("<total>", &total)
+                .replace("<path>", &path.display().to_string()),
+            Err(error) => save_failed_trailer(failed, &total, error),
         }
     };
     // A list's pagination contract remains visible even if its rows exceed
@@ -117,6 +182,18 @@ pub fn cap_with_scope(scope: &OutputScope, tool: &str, response: &Response, text
     } else {
         envelope.len() + 1
     };
+    // Name the limit that cut first. Text within the byte limit was cut by
+    // lines; text over both was cut by whichever limit keeps less of it.
+    let byte_trailer = trailer_for(CutLimit::Bytes);
+    let limit = if total <= TEXT_LIMIT {
+        CutLimit::Lines
+    } else {
+        cut_end(text, &byte_trailer, &envelope).1
+    };
+    let trailer = match limit {
+        CutLimit::Bytes => byte_trailer,
+        CutLimit::Lines => trailer_for(CutLimit::Lines),
+    };
     if trailer.len() + envelope_bytes + 1 > TEXT_LIMIT {
         // Pathological batches can contain more trailers than fit in a reply.
         // They remain intact in the saved result rather than hiding recovery.
@@ -133,8 +210,11 @@ fn cap_read(response: &Response, text: &mut String) -> Option<()> {
         .chain(response.data.get("details"))
         .find(|data| {
             data.get("read_output_tail")
-                .is_some_and(serde_json::Value::is_u64)
+                .is_some_and(|tail| tail.is_u64() || tail.is_null())
                 || data["read_output_frozen"] == true
+                || data
+                    .get("hashline_tag")
+                    .is_some_and(serde_json::Value::is_string)
         })?;
     let content = data.get("content")?.as_str()?;
     let start = text.find(content)?;
@@ -142,32 +222,76 @@ fn cap_read(response: &Response, text: &mut String) -> Option<()> {
     let paging = crate::subc_format::format_read_footer(false, data);
     let has_paging = !paging.is_empty() && text[after_content..].starts_with(&paging);
     let after_paging = after_content + if has_paging { paging.len() } else { 0 };
-    if data["read_output_frozen"] == true {
-        // Hashline publishes exactly the rendered rows. Keep that rendering
-        // intact, spending its reserved headroom on the most recent notices.
+    if data["read_output_frozen"] == true || data.get("hashline_tag").is_some() {
+        // Hashline publishes exactly the rendered rows, and has already
+        // recorded them as seen. Keep that rendering intact, spending its
+        // reserved headroom on the most recent notices. The last line of the
+        // reply may lack a line ending, so leave one line for it.
         let allowance = TEXT_LIMIT.checked_sub(after_paging)?;
-        let suffix = notice_suffix(&text[after_paging..], allowance).to_owned();
+        let newline_allowance =
+            (LINE_LIMIT - 1).checked_sub(newline_count(&text[..after_paging]))?;
+        let suffix = notice_suffix(&text[after_paging..], allowance, newline_allowance).to_owned();
         text.replace_range(after_paging.., &suffix);
         return Some(());
     }
-    let body_end = usize::try_from(data["read_output_tail"].as_u64()?).ok()?;
+    let body_end = match data
+        .get("read_output_tail")
+        .and_then(serde_json::Value::as_u64)
+    {
+        Some(tail) => usize::try_from(tail).ok()?,
+        None => content.len(),
+    };
     let body = content.get(..body_end)?;
     let native_tail = content.get(body_end..)?;
-    let mut appended = &text[after_paging..];
-    let fixed_bytes = start + native_tail.len() + if has_paging { paging.len() } else { 0 };
-    let remaining = TEXT_LIMIT.checked_sub(fixed_bytes)?;
-    let first_line_bytes = body.find('\n').map_or(0, |newline| newline + 1);
-    let notice_budget = remaining.saturating_sub(first_line_bytes);
-    if appended.len() > notice_budget {
+    let notices = &text[after_paging..];
+    // Choose the kept source lines and the notice suffix so that the reply,
+    // with `footer` after the native tail, fits both limits. Returns the
+    // length of the kept notice suffix and the end of the kept source lines.
+    let fit = |footer: &str| -> Option<(usize, usize)> {
+        let remaining = TEXT_LIMIT.checked_sub(start + native_tail.len() + footer.len())?;
+        // Leave one line for a last line without a line ending.
+        let remaining_newlines = (LINE_LIMIT - 1).checked_sub(
+            newline_count(&text[..start]) + newline_count(native_tail) + newline_count(footer),
+        )?;
+        let first_line_bytes = body.find('\n').map_or(0, |newline| newline + 1);
         // If notices alone exceed the budget, retain their whole-line suffix
         // (including the status bar) after the read recovery text.
-        appended = notice_suffix(appended, notice_budget);
+        let appended = notice_suffix(
+            notices,
+            remaining.saturating_sub(first_line_bytes),
+            remaining_newlines.saturating_sub(usize::from(first_line_bytes > 0)),
+        );
+        let allowance = remaining - appended.len();
+        let byte_end = body.as_bytes()[..allowance.min(body.len())]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |newline| newline + 1);
+        let line_allowance = remaining_newlines - newline_count(appended);
+        let line_end = match line_allowance.checked_sub(1) {
+            Some(back) => memchr::memchr_iter(b'\n', body.as_bytes())
+                .nth(back)
+                .map_or(body.len(), |newline| newline + 1),
+            None => 0,
+        };
+        Some((appended.len(), byte_end.min(line_end)))
+    };
+    let (mut appended, mut end) = fit(if has_paging { &paging } else { "" })?;
+    // A read cut here must still say where to continue. A truncated read's
+    // paging footer or its native size notice already does; otherwise add the
+    // paging footer, sized for the largest line numbers it can name.
+    let has_recovery = (has_paging && data["truncated"] == true)
+        || native_tail.contains("... (output truncated at ")
+        || data
+            .get("scan_gap")
+            .is_some_and(serde_json::Value::is_string);
+    let mut add_footer = false;
+    if end < body.len() && !has_recovery {
+        let lines_read = usize::try_from(data.get("lines_read")?.as_u64()?).ok()?;
+        let reserve = read_cut_footer(data, lines_read.saturating_sub(1))?;
+        (appended, end) = fit(&reserve)?;
+        add_footer = true;
     }
-    let allowance = remaining - appended.len();
-    let end = body.as_bytes()[..allowance.min(body.len())]
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |newline| newline + 1);
+    let appended = &notices[notices.len() - appended..];
     let kept = body[..end].lines().count();
     let mut visible_data = data.clone();
     visible_data["lines_read"] = kept.into();
@@ -184,7 +308,17 @@ fn cap_read(response: &Response, text: &mut String) -> Option<()> {
             1,
         );
     }
-    if has_paging {
+    if end < body.len() {
+        // The clipped-line notice no longer covers every line in the range.
+        tail = tail.replacen(
+            &format!("\nAll lines in range shown ({}); l", data["lines_read"]),
+            "\nL",
+            1,
+        );
+    }
+    if add_footer {
+        tail.push_str(&read_cut_footer(data, kept)?);
+    } else if has_paging {
         tail.push_str(&crate::subc_format::format_read_footer(
             false,
             &visible_data,
@@ -195,26 +329,98 @@ fn cap_read(response: &Response, text: &mut String) -> Option<()> {
     Some(())
 }
 
-fn notice_suffix(text: &str, budget: usize) -> &str {
-    if text.len() <= budget {
-        return text;
+/// The continuation line for a read cut here to its first `kept` lines, in the
+/// read's own wording: its paging footer when the file's length is known, and
+/// otherwise the note a ranged read ends with when its budget stops it.
+fn read_cut_footer(data: &serde_json::Value, kept: usize) -> Option<String> {
+    match data.get("total_lines").and_then(serde_json::Value::as_u64) {
+        Some(_) => {
+            let mut visible = data.clone();
+            visible["truncated"] = true.into();
+            visible["lines_read"] = kept.into();
+            let first = data.get("start_line")?.as_u64()?;
+            visible["end_line"] = (first + kept.saturating_sub(1) as u64).into();
+            Some(crate::subc_format::format_read_footer(false, &visible))
+        }
+        None => {
+            let examined = data.get("lines_read")?.as_u64()?;
+            let scanned = data.get("scan_bytes_examined")?.as_u64()?;
+            let note = crate::commands::read::scan_budget_note(
+                kept,
+                usize::try_from(examined).ok()?,
+                usize::try_from(scanned).ok()?,
+            );
+            Some(format!("\n{}", note.trim_end_matches('\n')))
+        }
     }
-    let excess = text.len() - budget;
-    let skip = text.as_bytes()[excess..]
-        .iter()
-        .position(|byte| *byte == b'\n')
-        .map_or(text.len(), |newline| excess + newline);
+}
+
+/// The whole-line end of `text` that fits `budget` bytes and holds at most
+/// `newline_budget` line endings. It starts at a line ending, so it continues
+/// the line before it.
+fn notice_suffix(text: &str, budget: usize, newline_budget: usize) -> &str {
+    let mut skip = 0;
+    if text.len() > budget {
+        let excess = text.len() - budget;
+        skip = text.as_bytes()[excess..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(text.len(), |newline| excess + newline);
+    }
+    if newline_count(text) > newline_budget {
+        let line_skip = match newline_budget.checked_sub(1) {
+            Some(back) => memchr::memrchr_iter(b'\n', text.as_bytes())
+                .nth(back)
+                .unwrap_or(0),
+            None => text.len(),
+        };
+        skip = skip.max(line_skip);
+    }
     &text[skip..]
 }
 
-fn save_failed_trailer(total: usize, reason: &str) -> String {
+fn save_failed_trailer(template: &str, total: &str, reason: &str) -> String {
     // An error may contain an oversized path. Reserve almost all of the budget
     // for useful tool text, and keep the recovery notice on one line.
     let reason = reason.replace(['\r', '\n'], " ");
     let end = reason.floor_char_boundary(reason.len().min(1024));
-    SAVE_FAILED_TRAILER
-        .replace("<total>", &format!("{:.1}", total as f64 / 1024.0))
+    template
+        .replace("<total>", total)
         .replace("<reason>", &reason[..end])
+}
+
+/// The limit that decided where a cut result ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CutLimit {
+    Bytes,
+    Lines,
+}
+
+/// Where the kept start of `text` ends so that it, the trailer and the
+/// envelope line fit both limits, and which limit set that end.
+fn cut_end(text: &str, trailer: &str, envelope: &str) -> (usize, CutLimit) {
+    let envelope_bytes = if envelope.is_empty() {
+        0
+    } else {
+        envelope.len() + 1
+    };
+    let mut end = TEXT_LIMIT
+        .saturating_sub(trailer.len() + envelope_bytes + 1)
+        .min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if let Some(newline) = text[..end].rfind('\n') {
+        if newline >= end * 3 / 4 {
+            end = newline;
+        }
+    }
+    // The trailer and the envelope take one line each after the kept lines.
+    let kept_lines = LINE_LIMIT - 1 - usize::from(!envelope.is_empty());
+    match memchr::memchr_iter(b'\n', text.as_bytes()).nth(kept_lines - 1) {
+        Some(newline) if newline < end => (newline, CutLimit::Lines),
+        _ => (end, CutLimit::Bytes),
+    }
 }
 
 #[cfg(test)]
@@ -228,20 +434,7 @@ fn render_cut_with_data(
     envelope: &str,
     data: &serde_json::Value,
 ) {
-    let envelope_bytes = if envelope.is_empty() {
-        0
-    } else {
-        envelope.len() + 1
-    };
-    let mut end = TEXT_LIMIT.saturating_sub(trailer.len() + envelope_bytes + 1);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    if let Some(newline) = text[..end].rfind('\n') {
-        if newline >= end * 3 / 4 {
-            end = newline;
-        }
-    }
+    let end = cut_end(text, trailer, envelope).0;
     let corrected = envelope_parts(envelope)
         .map(|(shown, tail)| {
             let start = text.rfind(envelope).expect("rendered envelope");
@@ -621,8 +814,18 @@ mod tests {
             results_dir.display()
         );
         assert!(text.len() <= 51_200, "{tool}: {}", text.len());
-        let trailer = format!("[output cut at 50 KB of {:.1} KB; full result saved to {}; read it with read and a line range]", original.len() as f64 / 1024.0, path.display());
-        assert!(text.ends_with(&trailer), "{tool}: incorrect trailer");
+        assert!(
+            line_count(&text) <= 2_000,
+            "{tool}: {} lines",
+            line_count(&text)
+        );
+        // Fixtures of many short rows reach the line limit first.
+        let byte_trailer = format!("[output cut at 50 KB of {:.1} KB; full result saved to {}; read it with read and a line range]", original.len() as f64 / 1024.0, path.display());
+        let line_trailer = format!("[output cut at 2,000 lines of {} lines; full result saved to {}; read it with read and a line range]", grouped(line_count(&original)), path.display());
+        assert!(
+            text.ends_with(&byte_trailer) || text.ends_with(&line_trailer),
+            "{tool}: incorrect trailer"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
         assert_eq!(response.data, data, "structured content must remain uncut");
         #[cfg(unix)]
@@ -774,10 +977,12 @@ mod tests {
                 assert!(text.len() >= TEXT_LIMIT - 6);
             }
         }
+        // Rows long enough that the byte limit, not the line limit, cuts.
+        let row = "row".repeat(15);
         let envelope = "shown 20000 of 30000 rows (cap) · narrow: symbols";
-        let mut text = format!("{}\n{envelope}", "row\n".repeat(20000));
+        let mut text = format!("{}\n{envelope}", format!("{row}\n").repeat(20000));
         cap(&ctx, "owner", "zoom", &response, &mut text);
-        let rows = text.lines().filter(|line| *line == "row").count();
+        let rows = text.lines().filter(|line| *line == row).count();
         assert!(rows > 0 && rows < 20000);
         assert_eq!(
             text.lines().last().unwrap(),
@@ -1487,11 +1692,17 @@ mod tests {
 
     #[test]
     fn tool_output_cap_save_failure_bounds_oversized_reason_without_losing_body() {
-        let trailer = save_failed_trailer(70_000, &format!("{}\nreason", "界".repeat(30_000)));
-        let mut text = "body\n".repeat(20_000);
+        let trailer = save_failed_trailer(
+            SAVE_FAILED_TRAILER,
+            "68.4",
+            &format!("{}\nreason", "界".repeat(30_000)),
+        );
+        // Rows long enough that the byte limit, not the line limit, cuts.
+        let row = format!("{}\n", "b".repeat(39));
+        let mut text = row.repeat(20_000);
         render_cut(&mut text, &trailer, "");
         assert!(text.len() <= 51_200);
-        assert!(text.starts_with(&"body\n".repeat(7500)));
+        assert!(text.starts_with(&row.repeat(900)));
         assert_eq!(text.lines().last().unwrap(), trailer);
     }
 
@@ -1692,4 +1903,7 @@ mod tests {
             original
         );
     }
+
+    // Tests of the line limit.
+    mod line_limit;
 }

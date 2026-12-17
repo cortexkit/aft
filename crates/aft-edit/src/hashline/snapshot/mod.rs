@@ -26,6 +26,8 @@ pub use crate::hashline::scan::{
 pub const MAX_FILE_READ_BYTES: u64 = 64 * 1024 * 1024;
 /// The existing read response's line-numbered body budget.
 pub const MAX_RENDER_BYTES: usize = 50 * 1024;
+/// The tool-result line limit that a read response must fit with its notices.
+pub const MAX_RENDER_LINES: usize = 2_000;
 /// The existing read response's display-only line length limit.
 pub const MAX_RENDER_LINE_LENGTH: usize = 2_000;
 /// Maximum number of canonical paths resident in one session.
@@ -993,6 +995,12 @@ pub struct RenderOptions {
     /// Rendering stops at the first omitted row so plain text can use the same
     /// contiguous selection without making a second, narrower choice.
     pub max_raw_text_json_bytes: Option<usize>,
+    pub max_output_lines: usize,
+    /// Lines kept free for the read footer and finalization notices. When
+    /// nonzero, the header, rows and elision notice fit inside
+    /// `max_output_lines` minus these lines; when zero, rows are not limited
+    /// by count.
+    pub reserved_lines: usize,
 }
 
 impl Default for RenderOptions {
@@ -1002,6 +1010,8 @@ impl Default for RenderOptions {
             max_line_length: MAX_RENDER_LINE_LENGTH,
             reserved_bytes: 0,
             max_raw_text_json_bytes: None,
+            max_output_lines: MAX_RENDER_LINES,
+            reserved_lines: 0,
         }
     }
 }
@@ -1014,6 +1024,9 @@ pub fn render_tagged_snapshot_with_options(
     let requested_path = requested_path.into();
     let mut text = format!("[{requested_path}#{}]\n", snapshot.tag.to_ascii_uppercase());
     let body_limit = read_body_limit(options, text.len(), snapshot.total_lines);
+    // One line for the `[path#TAG]` header.
+    let row_limit = read_row_limit(options, 1);
+    let mut line_cut_at = None;
     let mut body_bytes = 0usize;
     let mut rendered_lines = BTreeSet::new();
     let mut display_truncated_lines = BTreeSet::new();
@@ -1024,6 +1037,13 @@ pub fn render_tagged_snapshot_with_options(
     let mut raw_text_truncated = false;
 
     for (&line_number, record) in &snapshot.records {
+        if rendered_lines.len() >= row_limit {
+            // Every later row is elided too, so the range runs to the end.
+            first_elided.get_or_insert(line_number);
+            line_cut_at = Some(line_number);
+            last_elided = last_selected_line;
+            break;
+        }
         let after_raw_text = if let Some(limit) = options.max_raw_text_json_bytes {
             let ending: &[u8] = match record.terminator() {
                 TerminatorKind::Lf => b"\n",
@@ -1070,7 +1090,7 @@ pub fn render_tagged_snapshot_with_options(
 
     let elided_range = first_elided.map(|start| {
         let end = last_elided.unwrap_or(start);
-        let notice = elision_notice(options.max_output_bytes, start, end);
+        let notice = elision_notice_for(options, line_cut_at == Some(start), start, end);
         text.push_str(&notice);
         LineRange::new(start, end)
     });
@@ -1104,11 +1124,20 @@ fn render_tagless_snapshot_with_options(
     let requested_path = requested_path.into();
     let mut text = String::new();
     let body_limit = read_body_limit(options, 0, snapshot.total_lines);
+    let row_limit = read_row_limit(options, 0);
+    let mut line_cut_at = None;
     let mut body_bytes = 0usize;
     let mut rendered_lines = BTreeSet::new();
     let mut first_elided = None;
     let mut last_elided = None;
     for (&line_number, record) in &snapshot.records {
+        if rendered_lines.len() >= row_limit {
+            // Every later row is elided too, so the range runs to the end.
+            first_elided.get_or_insert(line_number);
+            line_cut_at = Some(line_number);
+            last_elided = snapshot.records.keys().next_back().copied();
+            break;
+        }
         let line = format!(
             "{line_number}: {}\n",
             String::from_utf8_lossy(&record.content)
@@ -1124,7 +1153,12 @@ fn render_tagless_snapshot_with_options(
     }
     let elided_range = first_elided.map(|start| {
         let end = last_elided.unwrap_or(start);
-        text.push_str(&elision_notice(options.max_output_bytes, start, end));
+        text.push_str(&elision_notice_for(
+            options,
+            line_cut_at == Some(start),
+            start,
+            end,
+        ));
         LineRange::new(start, end)
     });
     TaglessRendering {
@@ -1150,17 +1184,63 @@ fn elision_notice(limit: usize, start: usize, end: usize) -> String {
     )
 }
 
+// The notice for rows elided by the line limit rather than the byte limit.
+// Agents see it; this wording is proposed and awaits the project owner's
+// approval.
+const LINE_ELISION_NOTICE: &str = "... (output cut at <limit> lines, use start_line/end_line to read sections; lines <start>-<end> are not addressable)\n";
+
+fn line_elision_notice(limit: usize, start: usize, end: usize) -> String {
+    let digits = limit.to_string();
+    let mut grouped = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    LINE_ELISION_NOTICE
+        .replace("<limit>", &grouped)
+        .replace("<start>", &start.to_string())
+        .replace("<end>", &end.to_string())
+}
+
+fn elision_notice_for(options: RenderOptions, by_lines: bool, start: usize, end: usize) -> String {
+    if by_lines {
+        line_elision_notice(options.max_output_lines, start, end)
+    } else {
+        elision_notice(options.max_output_bytes, start, end)
+    }
+}
+
+/// How many rows fit beside `header_lines`, the elision notice and the
+/// reserved lines; unlimited when no lines are reserved.
+fn read_row_limit(options: RenderOptions, header_lines: usize) -> usize {
+    if options.reserved_lines == 0 {
+        return usize::MAX;
+    }
+    options
+        .max_output_lines
+        .saturating_sub(options.reserved_lines + header_lines + 1)
+}
+
 fn read_body_limit(options: RenderOptions, header_bytes: usize, total_lines: usize) -> usize {
     if options.reserved_bytes == 0 {
         return options.max_output_bytes;
     }
+    // Either elision notice may end the rendering once rows are limited by
+    // count as well as by size.
+    let notice_bytes = elision_notice(options.max_output_bytes, total_lines, total_lines)
+        .len()
+        .max(if options.reserved_lines == 0 {
+            0
+        } else {
+            line_elision_notice(options.max_output_lines, total_lines, total_lines).len()
+        });
     // Decide elision before publishing seen-line evidence. Finalization may
     // shorten notices, but must never remove already-published hashline rows.
-    options.max_output_bytes.saturating_sub(
-        options.reserved_bytes
-            + header_bytes
-            + elision_notice(options.max_output_bytes, total_lines, total_lines).len(),
-    )
+    options
+        .max_output_bytes
+        .saturating_sub(options.reserved_bytes + header_bytes + notice_bytes)
 }
 
 /// Clip a line for display without splitting a UTF-8 character.
@@ -1981,6 +2061,8 @@ mod tests {
                 max_line_length: MAX_RENDER_LINE_LENGTH,
                 reserved_bytes: 0,
                 max_raw_text_json_bytes: None,
+                max_output_lines: MAX_RENDER_LINES,
+                reserved_lines: 0,
             },
         )
         .unwrap();

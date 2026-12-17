@@ -321,7 +321,7 @@ impl WriterFrame {
     ) -> Self {
         if let Some(scope) = &policy.output_scope {
             if let Ok(mut result) = retained_tool_result(&frame.body) {
-                if result.text.len() > crate::tool_output::TEXT_LIMIT {
+                if crate::tool_output::exceeds_limits(&result.text) {
                     crate::tool_output::cap_with_scope(
                         scope,
                         "retained tool",
@@ -523,7 +523,7 @@ impl WriterFrame {
             .as_ref()
             .and_then(|policy| policy.output_scope.as_ref())
         {
-            if body.len() > crate::tool_output::TEXT_LIMIT {
+            if crate::tool_output::json_text_may_exceed_limits(&body) {
                 let mut envelope: Value = serde_json::from_slice(&body).map_err(SubcError::Json)?;
                 let mut text = envelope["content"]
                     .as_array()
@@ -535,7 +535,7 @@ impl WriterFrame {
                             .join("\n")
                     })
                     .unwrap_or_default();
-                if text.len() > crate::tool_output::TEXT_LIMIT {
+                if crate::tool_output::exceeds_limits(&text) {
                     let response = Response::success(
                         "retained-tool-text",
                         envelope["structuredContent"].clone(),
@@ -1622,7 +1622,7 @@ pub(super) fn build_tool_response_frame_with_limit(
     let policy = policy.into();
     let cancelled_calls = result.response.notices.cancelled_calls.clone();
     let mut capped;
-    let result = if result.text.len() > crate::tool_output::TEXT_LIMIT {
+    let result = if aft_tools::tool_output::exceeds_limits(&result.text) {
         if let Some(scope) = &policy.output_scope {
             capped = ToolCallResult {
                 text: result.text.clone(),
