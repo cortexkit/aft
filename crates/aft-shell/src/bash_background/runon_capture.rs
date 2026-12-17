@@ -1,7 +1,8 @@
 //! Coordinate local foreground shells with remote checkout capture.
 
-use super::{remote::RemoteTask, BgTask, BgTaskStatus};
+use super::{remote::RemoteTask, BashShell, BgTask, BgTaskStatus};
 use crate::bash_changed_files::Capture;
+use crate::bash_permissions::writes::complete_write_paths;
 use crate::exec_remote::{self, types::Ran, Verdict};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -88,6 +89,7 @@ struct Command {
 struct Overlap {
     short_line: String,
     changes: Option<Arc<Capture>>,
+    write_paths: Option<Arc<[PathBuf]>>,
 }
 
 struct CopyWindow {
@@ -121,22 +123,29 @@ fn activity() -> MutexGuard<'static, Activity> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub(super) fn track_local(task: &BgTask, workdir: &Path, command: &str) {
+pub(super) fn track_local(task: &BgTask, workdir: &Path, command: &str, shell: BashShell) {
     task.local_capture_command
-        .get_or_init(|| LocalCommand::start(task, workdir, command));
+        .get_or_init(|| LocalCommand::start(task, workdir, command, shell));
 }
 
 pub(super) struct LocalCommand(String);
 
 impl LocalCommand {
-    pub(super) fn start(task: &BgTask, workdir: &Path, command: &str) -> Self {
+    pub(super) fn start(task: &BgTask, workdir: &Path, command: &str, shell: BashShell) -> Self {
+        let workdir = super::canonicalized_path(workdir);
+        let write_paths = if shell == BashShell::Bash {
+            complete_write_paths(command, &workdir).map(Arc::from)
+        } else {
+            None
+        };
         let command = Command {
             harness: task.db_harness.clone(),
             session: task.session_id.clone(),
-            workdir: super::canonicalized_path(workdir),
+            workdir,
             overlap: Overlap {
                 short_line: short_command(command),
                 changes: task.changed_files.clone(),
+                write_paths,
             },
         };
         let mut activity = activity();
@@ -288,14 +297,19 @@ impl Drop for Copy {
         let window = activity().copying.remove(&self.id);
         if let Some(window) = window {
             // Don't wait for commands or their watcher flush on the remote
-            // stream. Only a completed, gap-free report can clear an overlap.
+            // stream. Clear an overlap when the command has no write targets in
+            // the checkout or a completed, gap-free report shows no changes.
             let overlaps: Overlaps = window
                 .overlaps
                 .into_iter()
                 .filter(|(_, overlap)| {
-                    !overlap.changes.as_ref().is_some_and(|changes| {
-                        changes.finished_without_worktree_changes(&window.checkout)
-                    })
+                    let outside_checkout = overlap.write_paths.as_ref().is_some_and(|paths| {
+                        paths.iter().all(|path| !path.starts_with(&window.checkout))
+                    });
+                    !outside_checkout
+                        && !overlap.changes.as_ref().is_some_and(|changes| {
+                            changes.finished_without_worktree_changes(&window.checkout)
+                        })
                 })
                 .map(|(id, overlap)| (id, overlap.short_line))
                 .collect();

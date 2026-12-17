@@ -834,7 +834,7 @@ impl BgTaskRegistry {
             } else if let TaskRuntime::Piped(Some(child)) = &mut state.runtime {
                 if let Some(mut release) = child.stdin.take() {
                     if !task.holds_background_slot.load(Ordering::Acquire) {
-                        runon_capture::track_local(&task, &workdir, command);
+                        runon_capture::track_local(&task, &workdir, command, shell);
                     }
                     if let Err(error) = release.write_all(b"run\n") {
                         crate::slog_warn!(
