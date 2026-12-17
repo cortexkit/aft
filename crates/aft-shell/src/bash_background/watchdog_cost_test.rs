@@ -973,6 +973,172 @@ fn watchdog_cost_persisted_gc_deadlines_bypass_paced_validation() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn scheduled_gc_skips_quiet_listings_but_revisits_due_and_unconfirmed_tasks() {
+    let storage = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    let mut history = Vec::new();
+    for _ in 0..140 {
+        history.push(fixture(storage.path(), "quiet", false, 2));
+    }
+    let (_, local) = fixture(storage.path(), "local writer", false, 2);
+    let (_, unconfirmed) = fixture(storage.path(), "unconfirmed", false, 2);
+    rewrite_fixture(&unconfirmed, |task| {
+        task.status = BgTaskStatus::Running;
+        task.finished_at = None;
+    });
+    let tick = Instant::now();
+    let wall = SystemTime::now();
+    let run = |minute: u64| {
+        registry
+            .scheduled_gc_persisted(
+                storage.path(),
+                tick + Duration::from_secs(minute * 60),
+                || wall,
+            )
+            .unwrap()
+    };
+    assert_eq!(run(0), 0);
+    assert_eq!(run(1), 0);
+    assert_eq!(gc_health(storage.path()).laps_completed, 1);
+
+    // Neither change updates a session listing. The observed marker belongs
+    // to an unconfirmed task; unlike the time-based history it must be read
+    // on the next ordinary validation slice, not at the next deep audit.
+    fs::write(&unconfirmed.exit, b"0\n").unwrap();
+    let (metadata, foreign) = &mut history[139];
+    metadata.completion_delivered = true;
+    let mut replacement = serde_json::to_vec(metadata).unwrap();
+    let original_len = fs::metadata(&foreign.json).unwrap().len() as usize;
+    assert!(replacement.len() <= original_len);
+    replacement.resize(original_len, b' ');
+    crate::file_identity::replace_keeping_times(&foreign.json, &replacement);
+    let foreign = foreign.clone();
+    work_counts::reset();
+    assert_eq!(run(10), 0);
+    let counts = work_counts::get();
+    assert!(
+        counts.gc_entries < 10,
+        "quiet task entries were read: {counts:?}"
+    );
+    assert!(
+        counts.stats < 40,
+        "quiet tasks were individually checked: {counts:?}"
+    );
+    assert_eq!(gc_health(storage.path()).remembered_tasks, 141);
+    assert!(
+        foreign.json.exists(),
+        "foreign change was validated during a shallow lap"
+    );
+    assert!(read_task_at(
+        &resolve_task_layout(&unconfirmed.session_dir, &unconfirmed.task_id).unwrap()
+    )
+    .unwrap()
+    .is_terminal());
+
+    // Local writes to an indexed task don't need a new validation slice.
+    rewrite_fixture(&local, |task| task.completion_delivered = true);
+    work_counts::reset();
+    assert_eq!(
+        run(11),
+        1,
+        "small-store validation is paced but writer deadlines are not"
+    );
+    assert!(!local.json.exists());
+    assert_eq!(work_counts::get().gc_entries, 0);
+
+    // A deep audit must detect nested foreign changes even when neither the
+    // session folder nor the replacement file's timestamps reveal them.
+    assert_eq!(run(61) + run(62), 1);
+    assert!(!foreign.json.exists());
+}
+
+#[test]
+fn watchdog_cost_persisted_gc_restarts_unfinished_shallow_lap_when_deep_audit_is_due() {
+    use super::super::gc_cursor::GC_ENTRY_BUDGET;
+
+    let storage = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    let history: Vec<_> = (0..=GC_ENTRY_BUDGET)
+        .map(|index| fixture(storage.path(), &format!("quiet-{index}"), false, 2))
+        .collect();
+    let tick = Instant::now();
+    let wall = SystemTime::now();
+    let run = |minute: u64| {
+        work_counts::reset();
+        let deleted = registry
+            .scheduled_gc_persisted(
+                storage.path(),
+                tick + Duration::from_secs(minute * 60),
+                || wall,
+            )
+            .unwrap();
+        assert!(work_counts::get().gc_entries <= GC_ENTRY_BUDGET);
+        deleted
+    };
+    let cold_finish = (0..10)
+        .find(|&minute| {
+            assert_eq!(run(minute), 0);
+            gc_health(storage.path()).laps_completed == 1
+        })
+        .expect("initial deep audit did not finish");
+
+    let deep_due = cold_finish + 60;
+    assert_eq!(run(deep_due - 1), 0);
+    assert_eq!(work_counts::get().gc_entries, GC_ENTRY_BUDGET);
+    let shallow = gc_health(storage.path());
+    assert_eq!(
+        shallow.last_pass_tasks, 0,
+        "quiet listings were not skipped"
+    );
+    assert_eq!(shallow.laps_completed, 1, "shallow lap already finished");
+
+    // The shallow slice skipped the first budget of session listings. Change
+    // every session so the test doesn't depend on directory iteration order.
+    for (mut metadata, paths) in history.iter().cloned() {
+        metadata.completion_delivered = true;
+        let mut replacement = serde_json::to_vec(&metadata).unwrap();
+        replacement.resize(fs::metadata(&paths.json).unwrap().len() as usize, b' ');
+        crate::file_identity::replace_keeping_times(&paths.json, &replacement);
+    }
+
+    (deep_due..deep_due + 10)
+        .find(|&minute| {
+            run(minute);
+            gc_health(storage.path()).laps_completed == 2
+        })
+        .expect("deep audit did not finish after interrupting the shallow lap");
+    assert!(
+        history.iter().all(|(_, paths)| !paths.json.exists()),
+        "the first lap to finish after the deadline missed quiet sessions"
+    );
+}
+
+#[test]
+fn persisted_gc_retires_stale_delivered_pipe_launches_but_not_ambiguous_starts() {
+    for (name, delivered, retain_owner) in [
+        ("aborted", true, false),
+        ("owned", true, true),
+        ("undelivered", false, false),
+    ] {
+        let storage = tempfile::tempdir().unwrap();
+        let registry = BgTaskRegistry::default();
+        let (_, paths) = fixture(storage.path(), name, delivered, 2);
+        rewrite_fixture(&paths, |task| {
+            task.status = BgTaskStatus::Starting;
+            task.finished_at = None;
+        });
+        let _owner = retain_owner.then(|| DbWriteOrder::for_task(name, &paths.task_id));
+        assert_eq!(
+            registry.maybe_gc_persisted(storage.path()),
+            Ok(usize::from(name == "aborted")),
+            "{name} launch"
+        );
+        assert_eq!(paths.json.exists(), name != "aborted");
+    }
+}
+
 #[test]
 fn watchdog_cost_persisted_gc_many_roots_share_one_store_sweep() {
     let storage = tempfile::tempdir().unwrap();
