@@ -493,8 +493,14 @@ fn inspect_engine_small_root_interleaves_with_large_scan() {
             "small root did not start while the large scan was running (pool_size={pool_size})"
         );
     }
-    assert!(matches!(large_result, JobOutcome::Fresh { .. }));
-    assert!(matches!(small_result, JobOutcome::Fresh { .. }));
+    assert!(
+        matches!(large_result, JobOutcome::Fresh { .. }),
+        "large scan outcome: {large_result:?}"
+    );
+    assert!(
+        matches!(small_result, JobOutcome::Fresh { .. }),
+        "small scan outcome: {small_result:?}"
+    );
 }
 
 #[test]
