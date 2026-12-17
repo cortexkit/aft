@@ -28,7 +28,7 @@ fn hold_elsewhere() -> (mpsc::Sender<()>, std::thread::JoinHandle<()>) {
 }
 
 #[test]
-fn memory_other_threads_allocate_meanwhile_does_not_count_against_a_refresh() {
+fn allocations_on_other_threads_meanwhile_do_not_count_against_a_refresh() {
     let guard = RefreshMemory::new(CEILING);
     let _metered = guard.enter();
     let (release, holder) = hold_elsewhere();
@@ -55,18 +55,53 @@ fn a_refresh_counts_what_it_and_its_pool_tasks_allocate() {
     drop(own);
     drop(metered);
 
+    // The refresh's resolver work runs on a rayon pool, entered and carried
+    // into each task the way the refresh does it.
+    use rayon::prelude::*;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
     let guard = RefreshMemory::new(CEILING);
     let _metered = guard.enter();
-    let carry = crate::alloc_trace::carry();
-    let task = std::thread::spawn(move || {
-        let _task = carry.enter();
-        let bytes = vec![1u8; HELD];
-        std::hint::black_box(&bytes);
-        // Handed back to the refresh, as a task's result is.
-        bytes
+    let handed_back = crate::alloc_trace::install(&pool, || {
+        let carry = crate::alloc_trace::carry();
+        (0..8)
+            .into_par_iter()
+            .map(|_| {
+                let _task = carry.enter();
+                let bytes = vec![1u8; HELD / 8];
+                std::hint::black_box(&bytes);
+                // Kept and handed back to the refresh, as a task's result is.
+                bytes
+            })
+            .collect::<Vec<_>>()
     });
-    let handed_back = task.join().unwrap();
     let hit = ceiling_hit(&guard);
     drop(handed_back);
-    assert!(hit, "a pool task's allocation for the refresh went unseen");
+    assert!(
+        hit,
+        "the pool tasks' allocations for the refresh went unseen"
+    );
+}
+
+#[test]
+fn a_refresh_counts_net_bytes_so_freeing_cached_data_is_not_charged() {
+    // Data cached before the refresh started, which the refresh replaces.
+    let cached = vec![1u8; HELD];
+    std::hint::black_box(&cached);
+    let guard = RefreshMemory::new(CEILING);
+    let _metered = guard.enter();
+    drop(cached);
+    let replacement = vec![1u8; HELD / 2];
+    std::hint::black_box(&replacement);
+    let scratch = vec![1u8; HELD];
+    std::hint::black_box(&scratch);
+    drop(scratch);
+    assert!(
+        !ceiling_hit(&guard),
+        "a refresh that replaced cached data with less was charged: growth={:?}",
+        guard.peak_growth()
+    );
+    assert_eq!(guard.peak_growth(), Some(0));
 }
