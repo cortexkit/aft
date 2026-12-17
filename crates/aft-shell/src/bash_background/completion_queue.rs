@@ -1206,7 +1206,14 @@ mod tests {
             )),
             "running jobs get reminders with the remote timing split"
         );
+        // Opting out of completion notices sets the delivery bit at launch.
+        // That bit alone does not mean a running command has finished.
+        let delivery_bit = std::mem::replace(
+            &mut task.lock_state().unwrap().metadata.completion_delivered,
+            true,
+        );
         assert!(!registry.reminder_task_is_terminal("session", &id));
+        task.lock_state().unwrap().metadata.completion_delivered = delivery_bit;
         frames.lock().unwrap().clear();
 
         make_due();

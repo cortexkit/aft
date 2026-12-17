@@ -581,11 +581,14 @@ impl BgTaskRegistry {
     /// Check reminder freshness without polling the process or reading its output.
     pub fn reminder_task_is_terminal(&self, session_id: &str, task_id: &str) -> bool {
         if let Some(task) = self.task_for_session(task_id, session_id) {
+            // Tasks that opted out of completion notices start with the metadata
+            // delivery bit set, even while the command is still running.
             return task.terminal_published.load(Ordering::Acquire)
-                || task.drain_reply.snapshot().completion_delivered
-                || task.lock_state().is_ok_and(|state| {
-                    state.metadata.is_terminal() || state.metadata.completion_delivered
-                });
+                || task
+                    .db_write_order
+                    .recovered_reply_delivered
+                    .load(Ordering::Acquire)
+                || task.is_terminal();
         }
         self.task_identity_allows_current(session_id, task_id)
             && self.persisted_task_is_terminal(session_id, task_id) == Some(true)

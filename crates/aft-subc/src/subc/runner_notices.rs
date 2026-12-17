@@ -170,7 +170,7 @@ pub(super) fn warning(
                     &request.send_id,
                     attempt,
                     false,
-                     runtime.block_on(send(&path, &address, &request, false)),
+                    runtime.block_on(send(&path, &address, &request, false)),
                     &mut retry_logged,
                 );
                 attempt += 1;
