@@ -161,6 +161,7 @@ fn ckdesk_git_show_blob_preserves_existing_capture_recovery_fallbacks() {
     let access = ArtifactRecoveryAccess {
         task_id: task.task_id.clone(),
         readable: false,
+        hint_names: BashHintNames::CATALOG,
     };
     let cache = git_blob::render(
         &state.buffer,

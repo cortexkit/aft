@@ -76,6 +76,7 @@ fn detached_call_message(target: &drain::BashDetachTarget, cached: &BashDrainRep
                 .format_context
                 .bash_watch_available
                 .unwrap_or(target.worker_session),
+            target.format_context.bash_hint_names,
         ),
         crate::commands::bash_orchestrate::kill_deadline_note_from_parts(
             cached.execution_note.as_deref(),
