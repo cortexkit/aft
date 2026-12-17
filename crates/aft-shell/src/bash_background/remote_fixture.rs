@@ -100,13 +100,16 @@ pub fn remote_workers(task: &str) -> (usize, usize) {
 /// Wait until the task's remote worker reaches its last step, so a test can
 /// assert what the worker did not do afterwards without sleeping.
 pub async fn remote_worker_exited(task: &str) {
-    wait_for("the remote worker must stop", || {
-        exited_remote_workers()
-            .lock()
-            .unwrap()
-            .contains(task)
-            .then_some(())
-    })
+    remote_workers_exited(task, 1).await;
+}
+
+/// A replay keeps the task id, so an earlier worker's exit cannot stand in for
+/// the exit of the worker that just acknowledged a stop.
+pub async fn remote_workers_exited(task: &str, count: usize) {
+    wait_for(
+        &format!("remote worker exit {count} must be recorded for {task}"),
+        || (remote_workers(task).1 >= count).then_some(()),
+    )
     .await
 }
 
