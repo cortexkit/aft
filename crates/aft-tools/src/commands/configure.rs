@@ -602,8 +602,7 @@ where
 
     let root_path = root_path.to_path_buf();
     let watcher_counters = crate::context::watcher_counters_for_root(&root_path);
-    let app = ctx.app();
-    let db = app.db();
+    let db = ctx.database_for_background_observation();
     watcher_filter::load_watcher_observations(&root_path, &watcher_counters, db.as_ref());
     let check_config_on_attach = ctx.config_live().project_config_attach_check();
     let filter_config = WatcherFilterConfig::new(root_path.clone(), ctx.git_common_dir())
@@ -4125,16 +4124,15 @@ thread_local! {
     static WARM_SEARCH_RELOAD_LIMITER_FOR_TEST: std::cell::RefCell<Option<Arc<crate::cold_build_limiter::ColdBuildLimiter>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Open the root's database under the newest open epoch (the configure that
-/// committed last). Used by the per-call retry after a busy open; the deferred
-/// open after a bind goes through `crate::database_open`.
+/// Retry a busy open under the claiming configure's epoch. The deferred open
+/// after a bind goes through `crate::database_open`.
 pub(crate) fn configure_database_runtime_with_mode(
     ctx: &AppContext,
     canonical_cache_root: &Path,
     storage_root: &Path,
     mode: crate::db::OpenMode,
+    epoch: u64,
 ) {
-    let epoch = ctx.database_open_epoch();
     let _ = open_database_runtime(ctx, canonical_cache_root, storage_root, mode, epoch);
 }
 
@@ -4158,12 +4156,6 @@ pub(crate) fn open_database_runtime(
         canonical_cache_root,
         ConfigureMaintenanceStage::DatabaseRuntime,
     );
-    ctx.backup()
-        .lock()
-        .set_db_project_key(crate::path_identity::project_scope_key(
-            canonical_cache_root,
-        ));
-
     let db_path = storage_root.join("aft.db");
     // Hold deferred migration in conformance tests until the caller releases it.
     // The marker proves the bind replied while persistence was still opening.
@@ -4241,16 +4233,26 @@ pub(crate) fn open_database_runtime(
     }
     let reused_handle = schema.as_ref().is_ok_and(|(_, reused)| *reused);
     let open_started = Instant::now();
-    let opened = schema.and_then(|_| ctx.app().open_db_with_mode(&db_path, mode));
+    // Keep the test socket until publication finishes; EOF acknowledges completion.
+    #[cfg(feature = "test-hooks")]
+    let _retry_gate = crate::db::contention_probe::wait_for_retry_before_app_open(mode);
+    let opened = schema.and_then(|_| ctx.open_db_for_configure_epoch(&db_path, mode, epoch));
     let open = open_started.elapsed();
     let (published, outcome) = match opened {
-        Ok(shared) => (
+        Ok(None) => (false, DatabaseOpenOutcome::Superseded),
+        Ok(Some(shared)) => (
             ctx.publish_database_open(epoch, |slot| {
                 slot.ready_for = Some((
                     canonical_cache_root.to_path_buf(),
                     storage_root.to_path_buf(),
                 ));
-                ctx.backup().lock().set_db_pool(shared.clone());
+                {
+                    let backup = ctx.backup().lock();
+                    backup.set_db_project_key(crate::path_identity::project_scope_key(
+                        canonical_cache_root,
+                    ));
+                    backup.set_db_pool(shared.clone());
+                }
                 ctx.bash_background().set_db_pool(shared);
                 ctx.finish_database_runtime(Ok(()));
             }),
