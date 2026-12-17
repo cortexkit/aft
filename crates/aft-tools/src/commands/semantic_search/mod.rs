@@ -7701,27 +7701,26 @@ fn search_degraded_grep_file(
             }
         }
         pattern_compile::CompiledPattern::Regex { compiled, .. } => {
-            pattern_compile::for_each_line_match(compiled, content.as_bytes(), |offset, end| {
-                if search_cancellation_requested() {
-                    return false;
-                }
-                let match_text =
-                    String::from_utf8_lossy(&content.as_bytes()[offset..end]).into_owned();
-                let (counted, should_continue) = record_degraded_grep_match(
-                    file,
-                    content,
-                    &line_starts,
-                    &mut seen_lines,
-                    offset,
-                    match_text,
-                    max_results,
-                    total_matches,
-                    truncated,
-                    matches,
-                );
-                matched_this_file |= counted;
-                should_continue
-            });
+            compiled.for_each_line_match(
+                content.as_bytes(),
+                search_cancellation_requested,
+                |offset, end| {
+                    let (counted, should_continue) = record_degraded_grep_match(
+                        file,
+                        content,
+                        &line_starts,
+                        &mut seen_lines,
+                        offset,
+                        String::from_utf8_lossy(&content.as_bytes()[offset..end]).into_owned(),
+                        max_results,
+                        total_matches,
+                        truncated,
+                        matches,
+                    );
+                    matched_this_file |= counted;
+                    should_continue
+                },
+            );
         }
     }
 

@@ -33,6 +33,7 @@ getrandom = { version = "0.3", features = ["std"] }
 crc32fast = { version = "1", optional = true }
 ignore = "0.4"
 regex = "1"
+regex-automata = "0.4"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 sha2 = { version = "0.10", features = ["compress"] }
 blake3 = "1"
