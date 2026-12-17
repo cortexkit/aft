@@ -1,0 +1,9 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "note": "The patch touches ranking-fenced verification code to bound grep matching to physical lines and check the scan deadline between lines. It does not change query routing, score calculation, or result order; ranked benchmark rows must remain identical."
+}
