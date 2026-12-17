@@ -1286,6 +1286,8 @@ pub(crate) struct RegistryInner {
     /// Project replay retains its iterator between bounded maintenance passes
     /// rather than restarting at the first session after every bind.
     project_replay_scan: Mutex<Option<ProjectReplayScanCursor>>,
+    #[cfg(test)]
+    project_replay_examined: AtomicUsize,
     project_replay_batch_claimed: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
     project_replay_scan_budget_for_test: Mutex<Option<(usize, Duration)>>,
@@ -2126,6 +2128,8 @@ impl BgTaskRegistry {
                 persisted_gc_thread: Mutex::new(None),
                 session_recovery: Mutex::new(HashMap::new()),
                 project_replay_scan: Mutex::new(None),
+                #[cfg(test)]
+                project_replay_examined: AtomicUsize::new(0),
                 project_replay_batch_claimed: AtomicBool::new(false),
                 #[cfg(any(test, feature = "test-support"))]
                 project_replay_scan_budget_for_test: Mutex::new(None),

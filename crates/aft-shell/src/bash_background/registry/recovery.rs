@@ -1828,6 +1828,10 @@ impl BgTaskRegistry {
         if cursor.current.is_none() && cursor.sessions.is_empty() && cursor.failures.is_empty() {
             scan_slot.take();
         }
+        #[cfg(test)]
+        self.inner
+            .project_replay_examined
+            .fetch_add(examined, Ordering::Relaxed);
         ProjectReplayDiskBatch {
             tasks,
             examined,
