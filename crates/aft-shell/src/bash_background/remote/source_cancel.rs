@@ -122,6 +122,30 @@ pub(super) fn terminal_status_reason(
     }
 }
 
+fn observed_execution(remote: &RemoteTask) -> bool {
+    remote.started.is_some()
+        || remote.output_received
+        || remote.stdout_len != 0
+        || remote.stderr_len != 0
+        || remote.unknown_len != 0
+        || remote
+            .gap_recovery
+            .as_ref()
+            .is_some_and(exec::GapRecovery::observed_execution)
+}
+
+fn proves_no_start(record: &TerminalRecord) -> bool {
+    // Unknown or expired history does not prove a command never ran. A kill
+    // reason or a sequence cursor would contradict a pre-dispatch result.
+    record.ran == Some(Ran::None)
+        && record.killed.is_none()
+        && record.last_seq.is_none()
+        && matches!(
+            record.outcome,
+            Outcome::Cancelled | Outcome::RefusedBeforeStart { .. }
+        )
+}
+
 impl BgTaskRegistry {
     pub(in crate::bash_background::registry) fn record_owner_pause_remote(
         &self,
@@ -162,6 +186,36 @@ impl BgTaskRegistry {
         }
     }
 
+    pub(super) fn finish_unacknowledged_platform_terminal(
+        &self,
+        task: &Arc<BgTask>,
+    ) -> Result<(), String> {
+        // A queued job can be cancelled before it ever sends Accepted, which
+        // is the only record that can acknowledge the platform. Trust only
+        // a terminal cancellation that proves the command never started.
+        let proof = {
+            let state = task.state.lock().map_err(|_| "task lock poisoned")?;
+            state.metadata.remote.as_ref().and_then(|remote| {
+                let record = remote.terminal.as_ref()?;
+                (!remote.accepted
+                    && remote.cancel_requested
+                    && remote.last_seq.is_none()
+                    && !observed_execution(remote)
+                    && matches!(record.outcome, Outcome::Cancelled)
+                    && proves_no_start(record))
+                .then(|| record.clone())
+            })
+        };
+        let Some(record) = proof else {
+            return Err(
+                "remote outcome unknown: Windows platform was not acknowledged; result not trusted"
+                    .into(),
+            );
+        };
+        self.remote_terminal_with_note(task, RemoteFinish::NeverStarted(record), None, None);
+        Ok(())
+    }
+
     pub(super) async fn cancel_unacknowledged_platform(
         &self,
         task: &Arc<BgTask>,
@@ -177,16 +231,7 @@ impl BgTaskRegistry {
                 gap_recovery: None,
                 last_output_seq: remote.last_output_seq(),
             };
-            let observed = remote.started.is_some()
-                || remote.output_received
-                || remote.stdout_len != 0
-                || remote.stderr_len != 0
-                || remote.unknown_len != 0
-                || remote
-                    .gap_recovery
-                    .as_ref()
-                    .is_some_and(exec::GapRecovery::observed_execution);
-            Some((point, observed))
+            Some((point, observed_execution(remote)))
         });
         if let Some((point, observed)) = resume {
             let observed = Cell::new(observed);
@@ -283,22 +328,8 @@ impl BgTaskRegistry {
             let runner_ended = proof
                 .as_ref()
                 .is_some_and(terminal_proof::has_terminal_proof);
-            // Only a refusal or a pre-dispatch cancellation supports no start.
-            // Unknown or expired history says nothing about whether a process
-            // ran. A kill describes a process that existed, and a sequence
-            // cursor means the runner emitted records. See
-            // cortexkit-exec-remote-types 0.2.24, src/types.rs:589–590, 615–617,
-            // 1173–1174, 1225–1232.
-            if let Some(record) = proof.filter(|record| {
-                !observed.get()
-                    && record.ran == Some(Ran::None)
-                    && record.killed.is_none()
-                    && record.last_seq.is_none()
-                    && matches!(
-                        record.outcome,
-                        Outcome::Cancelled | Outcome::RefusedBeforeStart { .. }
-                    )
-            }) {
+            if let Some(record) = proof.filter(|record| !observed.get() && proves_no_start(record))
+            {
                 self.remote_terminal_with_note(
                     task,
                     RemoteFinish::NeverStarted(record),
