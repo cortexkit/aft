@@ -24,7 +24,11 @@ pub mod call_ledger;
 pub mod catalog_edit_modes;
 pub mod codemode_owners;
 pub mod compression_events;
-#[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
+#[cfg(any(
+    debug_assertions,
+    feature = "test-timing-hooks",
+    feature = "test-hooks"
+))]
 pub mod contention_probe;
 pub mod deferred_checkpoint;
 pub mod display_records;

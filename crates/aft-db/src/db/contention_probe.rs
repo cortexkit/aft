@@ -22,6 +22,7 @@ fn publish(directory: &Path, name: &str, evidence: &Value) {
 
 /// Signal the fixture once a reopen has taken the App slot and wait for its
 /// release before opening SQLite. The fixture keeps its real SQLite lock held.
+#[cfg(feature = "test-hooks")]
 pub(super) fn wait_for_single_attempt_release() {
     use std::io::Read;
     use std::net::{SocketAddr, TcpStream};

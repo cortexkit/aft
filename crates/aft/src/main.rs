@@ -1377,8 +1377,9 @@ fn drain_non_configure_runtime_events(registry: &RuntimeRegistry) {
     aft::runtime_drain::shutdown_idle_lsp(runtime);
     aft::logging::perf_tick::<AppContext>(None);
     aft::runtime_drain::spawn_standalone_log_maintenance();
-    aft::db::write_ledger::maybe_spawn_fold(runtime.db());
-    aft::bash_background::persistence::retention::maybe_spawn_retention(runtime.db(), || {
+    let maintenance_db = runtime.database_for_background_observation();
+    aft::db::write_ledger::maybe_spawn_fold(maintenance_db.clone());
+    aft::bash_background::persistence::retention::maybe_spawn_retention(maintenance_db, || {
         Some(signal_bg_registries(registry))
     });
 }

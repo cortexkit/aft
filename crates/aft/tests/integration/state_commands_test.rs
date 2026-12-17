@@ -1030,9 +1030,12 @@ async fn park_standalone_database_retry() -> ParkedRetryFixture {
 fn next_retry_response(aft: &mut AftProcess, id: &str) -> Value {
     let deadline = std::time::Instant::now() + RETRY_HANG_GUARD;
     loop {
-        let response = aft
-            .try_read_next_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-            .unwrap_or_else(|| panic!("standalone request {id} did not answer"));
+        let response = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .and_then(|remaining| aft.try_read_next_timeout(remaining))
+            .unwrap_or_else(|| {
+                panic!("standalone request {id} did not answer (pid {})", aft.pid())
+            });
         if response["id"].is_string() {
             assert_eq!(response["id"], id, "{response}");
             return response;
@@ -1110,10 +1113,10 @@ async fn standalone_database_retry_cannot_replay_after_reconfigure() {
     );
     let configured = next_retry_response(&mut fixture.aft, "reconfigure");
     assert_eq!(configured["success"], true, "{configured}");
+    fixture.gate.write_u8(1).await.unwrap();
     let stale = next_retry_response(&mut fixture.aft, "retry-held");
     assert_eq!(stale["code"], "database_initializing", "{stale}");
     assert_eq!(stale["retryable"], true, "{stale}");
-    fixture.gate.write_u8(1).await.unwrap();
     let state = get_host_state(&mut fixture.aft, "retry");
     assert_eq!(state["success"], true, "{state}");
     assert!(state["value"].is_null(), "{state}");

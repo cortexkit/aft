@@ -1,10 +1,25 @@
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::AppContext;
 
 impl AppContext {
+    /// Optional maintenance on stdin must not wait for the App slot while a
+    /// reopen owns it. This does not open a second connection or fall back to
+    /// a different store. Attached runtimes keep their usual handle lookup.
+    pub fn database_for_background_observation(
+        &self,
+    ) -> Option<Arc<Mutex<crate::db::TrackedConnection>>> {
+        if self.transport_defers_database_retry.load(Ordering::Acquire) {
+            let slot = self.app.db.try_lock()?;
+            slot.as_ref().map(|(_, db)| Arc::clone(db))
+        } else {
+            self.db()
+        }
+    }
+
     pub fn claim_database_runtime_retry(&self, command: &str) -> bool {
         if !crate::persistence_gate::requires_database(command) {
             return false;
