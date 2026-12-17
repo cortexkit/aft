@@ -3672,6 +3672,10 @@ fn fallback_search_file_streamed(
     // Counted once every byte this file needed was read.
     crate::large_read::record(crate::large_read::Site::GrepFallback, size, read);
     match scan {
+        Ok(crate::large_read::ScanEnd::Finished) if deadline.passed() => {
+            engine_capped.store(true, Ordering::Relaxed);
+            return Vec::new();
+        }
         Ok(crate::large_read::ScanEnd::Finished | crate::large_read::ScanEnd::Stopped) => {}
         Ok(crate::large_read::ScanEnd::Interrupted(reason)) => {
             if reason == crate::large_read::Interrupted::Deadline {
