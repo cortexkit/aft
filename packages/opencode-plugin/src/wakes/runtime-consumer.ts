@@ -18,6 +18,7 @@ import { Effect } from "effect";
 
 import { interruptBashWaitsForChatMessage } from "../bash-wait-detach.js";
 import {
+  bgReminderFreshness,
   consumeBgCompletion,
   formatLongRunningReminder,
   formatPatternMatchReminder,
@@ -70,7 +71,7 @@ interface WakeRoute {
   ): Promise<void>;
   patternMatch?(match: PatternMatchEntry, bridge: AftProjectTransport): Promise<boolean>;
   /** Record a status-only long-running reminder in its session. */
-  longRunning(reminder: BashLongRunningPayload): Promise<void>;
+  longRunning(reminder: BashLongRunningPayload, bridge: AftProjectTransport): Promise<void>;
   /** Optional for route registrations created before pattern-match delivery was added. */
   standalonePatternMatch?(match: PatternMatchEntry, bridge: AftProjectTransport): Promise<void>;
   drainPatterns?(sessionID: string, root?: string): Promise<void>;
@@ -244,10 +245,10 @@ async function routeCompletion(
 
 async function routeLongRunning(
   reminder: BashLongRunningPayload,
-  _bridge: AftProjectTransport,
+  bridge: AftProjectTransport,
 ): Promise<void> {
   const route = wakeRouteState().routes.get(reminder.session_id);
-  if (route) return route.longRunning(reminder);
+  if (route) return route.longRunning(reminder, bridge);
 
   // A long-running reminder only says a task is still running; holding it for
   // later delivery could report a task that has finished since, so it is not held.
@@ -727,6 +728,9 @@ export function createV2RuntimeConsumer(
   };
   const route: WakeRoute = {
     standalonePatternMatch: async (match, bridge) => {
+      if (match.reason === "task_exit" || match.batch?.terminal_summary) {
+        bgReminderFreshness(match.session_id).rememberTerminal(match.task_id);
+      }
       if (!match.batch) return deliverStandalonePatternMatch(match, bridge);
       const watch = watchKey(match);
       const active = eachLineWork.get(watch);
@@ -805,6 +809,7 @@ export function createV2RuntimeConsumer(
       return attempt;
     },
     completion: async (completion, bridge, acknowledge = true) => {
+      bgReminderFreshness(completion.session_id).rememberTerminal(completion.task_id);
       if (
         !v2SessionDeleted(context, completion.session_id) &&
         (await resolveIsSubagent(context, completion.session_id))
@@ -902,6 +907,9 @@ export function createV2RuntimeConsumer(
       return true;
     },
     patternMatch: async (match, bridge) => {
+      if (match.reason === "task_exit" || match.batch?.terminal_summary) {
+        bgReminderFreshness(match.session_id).rememberTerminal(match.task_id);
+      }
       // A deleted session has no one to tell. Report the match handled so the
       // drain acknowledges it instead of queueing it for the session again.
       if (v2SessionDeleted(context, match.session_id)) return true;
@@ -953,6 +961,7 @@ export function createV2RuntimeConsumer(
         await route.completion(completion, bridge);
         return;
       }
+      bgReminderFreshness(completion.session_id).rememberTerminal(completion.task_id);
       const key = JSON.stringify([completion.session_id, completion.task_id]);
       // As in `completion`: a deleted session gets no wake and no per-session
       // state, but the completion is still acknowledged so the bridge does not
@@ -1071,8 +1080,15 @@ export function createV2RuntimeConsumer(
       completing.set(key, attempt);
       return attempt;
     },
-    longRunning: (reminder) =>
-      Effect.runPromise(
+    longRunning: async (reminder, bridge) => {
+      const current = await bgReminderFreshness(reminder.session_id).retainCurrent(
+        [reminder],
+        reminder.session_id,
+        () => bridge,
+      );
+      if (current.length === 0 || wakeRouteState().routes.get(reminder.session_id) !== route)
+        return;
+      await Effect.runPromise(
         delivery.status({
           sessionID: reminder.session_id,
           text: formatLongRunningReminder([reminder]),
@@ -1083,7 +1099,8 @@ export function createV2RuntimeConsumer(
             task_id: reminder.task_id,
           },
         }),
-      ),
+      );
+    },
   };
 
   const registerSession = (sessionID: string | undefined, bridge?: AftProjectTransport): void => {
