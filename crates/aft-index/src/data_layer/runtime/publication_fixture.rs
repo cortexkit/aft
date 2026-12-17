@@ -77,11 +77,12 @@ impl PublicationFixture {
     }
 
     pub fn record_change(&self, intent: &WriteIntent, phase: WritePhase) {
-        self.handle
+        let listener = self
+            .handle
             ._listener
             .as_ref()
-            .expect("fixture has an edit listener")
-            .record_change(intent, phase);
+            .expect("fixture has an edit listener");
+        crate::write_intent::tests::notify_listener(listener, intent, phase);
     }
 
     pub fn pending(&self) -> bool {
