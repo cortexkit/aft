@@ -13949,8 +13949,10 @@ public class Greeter {
         let (checked_tx, checked_rx) = std::sync::mpsc::channel();
         let checking_root = root.path().to_path_buf();
         let checking = thread::spawn(move || {
-            let first = check_remote_backend_for_root(&checking_root, url, held_refusing_probe);
-            let second = check_remote_backend_for_root(&checking_root, url, held_refusing_probe);
+            let first =
+                check_remote_backend_for_root(&checking_root, url, None, held_refusing_probe);
+            let second =
+                check_remote_backend_for_root(&checking_root, url, None, held_refusing_probe);
             checked_tx.send((first, second)).unwrap();
         });
         entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
@@ -13978,7 +13980,7 @@ public class Greeter {
         );
 
         let deadline = Instant::now() + Duration::from_secs(15);
-        while check_remote_backend_for_root(root.path(), url, held_refusing_probe)
+        while check_remote_backend_for_root(root.path(), url, None, held_refusing_probe)
             != RemoteBackendCheck::Settled
         {
             assert!(Instant::now() < deadline, "probe result never arrived");
@@ -13999,7 +14001,12 @@ public class Greeter {
 
         // With the build's own evidence present no probe is started at all.
         assert_eq!(
-            check_remote_backend_for_root(root.path(), "http://127.0.0.1:1/v1", unexpected_probe),
+            check_remote_backend_for_root(
+                root.path(),
+                "http://127.0.0.1:1/v1",
+                None,
+                unexpected_probe
+            ),
             RemoteBackendCheck::Settled
         );
         // Probe registration happens before spawning. Absence here proves that
