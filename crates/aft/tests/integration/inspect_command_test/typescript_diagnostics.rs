@@ -144,6 +144,7 @@ fn scoped_typescript_inspect_sees_external_declaration_creation() {
         configure_managed_typescript(&mut aft, &modules, &root);
 
         let before = inspect_managed_typescript(&mut aft, "src/a.ts");
+        assert_managed_typescript(&before);
         assert_eq!(before["complete"], true, "{before:#}");
         assert_eq!(before["summary"]["diagnostics"]["errors"], 1, "{before:#}");
         assert!(
@@ -165,9 +166,10 @@ fn scoped_typescript_inspect_sees_external_declaration_creation() {
         loop {
             let after = inspect_managed_typescript(&mut aft, "src/a.ts");
             if after["complete"] == true {
-                if after["summary"]["diagnostics"]["errors"] != 0 {
+                let diagnostics = &after["summary"]["diagnostics"];
+                if diagnostics["errors"] != 0 || diagnostics["coverage"]["authoritative"] != 1 {
                     failures.push(format!(
-                        "{declarations} declaration(s): FRESH with stale diagnostics: {after:#}"
+                        "{declarations} declaration(s): FRESH without an authoritative clean report: {after:#}"
                     ));
                 }
                 break;
@@ -191,7 +193,7 @@ fn write_catalog(root: &Path) {
 }
 
 #[cfg(unix)]
-fn assert_module_coverage(response: &Value, errors: usize) {
+fn assert_managed_typescript(response: &Value) {
     assert!(
         response["lsp_runtime_notes"]
             .as_array()
@@ -201,6 +203,11 @@ fn assert_module_coverage(response: &Value, errors: usize) {
             .any(|note| note.contains("AFT cache fallback")),
         "expected the managed TypeScript SDK: {response:#}"
     );
+}
+
+#[cfg(unix)]
+fn assert_module_coverage(response: &Value, errors: usize) {
+    assert_managed_typescript(response);
     assert_eq!(response["complete"], true, "{response:#}");
     assert_eq!(
         response["summary"]["diagnostics"]["coverage"]["authoritative"],
