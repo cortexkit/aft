@@ -71,3 +71,34 @@ fn runon_write_return_paths_exempt_only_the_resolved_requested_file() {
     request.return_paths = vec!["golden.rs".into()];
     assert!(runon_write_refusal("echo new > ../other.rs", &request).is_some());
 }
+
+#[test]
+fn runon_write_guard_allows_glob_copy_into_new_return_directory() {
+    let (_dir, mut request) = runon_cd_snapshot_fixture();
+    request.return_paths = [
+        "return-v2/commands.json",
+        "return-v2/permissions.json",
+        "return-v2/tools.json",
+        "return-v2/tool-families.json",
+        "return-v2/tool-schemas.json",
+        "return-v2/SHA256SUMS",
+    ]
+    .map(String::from)
+    .to_vec();
+
+    let command =
+        r#"mkdir return-v2; cp "$d/tool-catalog-v2/"*.json "$d/tool-catalog-v2/SHA256SUMS" return-v2/"#;
+    assert_eq!(runon_write_refusal(command, &request), None, "{command}");
+}
+
+#[test]
+fn runon_write_guard_refuses_copy_into_sibling_of_return_directory() {
+    let (_dir, mut request) = runon_cd_snapshot_fixture();
+    request.return_paths = vec!["return-v2/tools.json".into()];
+    let sibling = Path::new(&request.workspace_key).join("other-dir");
+    let expected = RUNON_EDITS_CHECKOUT_MESSAGE.replace("<path>", &sibling.display().to_string());
+    assert_eq!(
+        runon_write_refusal("cp x other-dir/", &request),
+        Some(expected)
+    );
+}
