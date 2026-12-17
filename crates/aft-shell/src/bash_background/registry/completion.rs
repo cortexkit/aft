@@ -626,7 +626,18 @@ impl BgTaskRegistry {
             .runner_reminders
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(work(&mut reminders))
+        // Submission IDs live only in memory, so after a restart start from
+        // every reminder the record says was sent, keyed by its send ID.
+        // Retracting one the runner no longer holds is answered harmlessly.
+        let reminders = reminders.get_or_insert_with(|| {
+            task.lock_state()
+                .map(|state| state.metadata.runner_reminder_sends.clone())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|send_id| (send_id, None))
+                .collect()
+        });
+        Some(work(reminders))
     }
 
     /// Records that the call waiting on this still-running task was cancelled
@@ -1148,6 +1159,7 @@ impl BgTaskRegistry {
         task_id: &str,
         dedupe: bool,
         reminder_elapsed_ms: u64,
+        send_id: &str,
     ) -> std::io::Result<super::super::persistence::RunnerNoticePolicy> {
         let task = self
             .task_for_session(task_id, session)
@@ -1170,6 +1182,8 @@ impl BgTaskRegistry {
             if Some(reminder_elapsed_ms) > metadata.runner_reminder_elapsed_ms {
                 policy.dedupe = dedupe;
                 metadata.runner_reminder_elapsed_ms = Some(reminder_elapsed_ms);
+                // Recorded before the send, so a restart cannot lose a staged reminder.
+                metadata.runner_reminder_sends.push(send_id.to_owned());
             }
         })?;
         Ok(state

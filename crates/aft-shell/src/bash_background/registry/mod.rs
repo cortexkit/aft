@@ -1499,7 +1499,8 @@ pub(crate) struct DbWriteOrder {
     recovered_delivery: Mutex<Option<RecoveredDelivery>>,
     recovered_reply_delivered: AtomicBool,
     /// Runner reminder sends that may still be staged, keyed by send ID.
-    runner_reminders: Mutex<HashMap<String, Option<String>>>,
+    /// `None` until this process first loads the IDs the task record lists.
+    runner_reminders: Mutex<Option<HashMap<String, Option<String>>>>,
     captured: AtomicU64,
     /// The newest captured row not yet written.
     pending: Mutex<Option<PendingDbWrite>>,

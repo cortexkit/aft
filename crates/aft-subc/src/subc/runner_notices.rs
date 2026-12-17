@@ -2294,7 +2294,7 @@ fn offer(
                         });
                         let policy = match reminder_policy.or(saved) {
                             Some(policy) => policy,
-                            None => match registry.freeze_runner_reminder_policy(&owner.session, &task_id, dedupe(), elapsed) {
+                            None => match registry.freeze_runner_reminder_policy(&owner.session, &task_id, dedupe(), elapsed, &id) {
                                 Ok(policy) => policy,
                                 Err(error) => return retry(FailureClass::Persistence, error),
                             },

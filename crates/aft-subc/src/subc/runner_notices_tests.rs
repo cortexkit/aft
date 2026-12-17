@@ -4011,6 +4011,51 @@ fn runner_notices_retract_only_unresolved_reminder_sends_before_completion() {
 }
 
 #[test]
+fn runner_notices_retract_reminder_staged_before_restart() {
+    let mut task = Completion::running("bash-00000000000e0031");
+    let capture = test_endpoint::capture(&task.task, false);
+    capture.retract(true);
+    let scheduler = Scheduler::default();
+    // Accepted but still staged: only the in-memory map knew it was pending.
+    capture.reply(SendReply::new("pending"));
+    assert!(offer(
+        &scheduler,
+        task.registry.clone(),
+        task.reminder(600_000),
+        PathBuf::new(),
+        false,
+        || 0,
+    ));
+    assert!(matches!(step(&scheduler, Instant::now()), Next::Done));
+    assert_eq!(
+        capture.receiver.try_recv().unwrap().request["method"],
+        "session.send"
+    );
+
+    task.kill();
+    task.restart();
+    task.offer(&scheduler, Arc::new(AtomicU64::new(task.finished)));
+    assert!(matches!(step(&scheduler, Instant::now()), Next::Done));
+    let calls: Vec<_> = capture
+        .receiver
+        .try_iter()
+        .map(|call| call.request)
+        .collect();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0]["method"], "session.retract");
+    assert_eq!(
+        calls[0]["params"]["submission_id"],
+        format!("aft:bash-reminder:{}:600000", task.task)
+    );
+    assert_eq!(calls[1]["method"], "session.send");
+    assert_eq!(
+        calls[1]["params"]["send_id"],
+        format!("aft:bash:{}", task.task)
+    );
+    assert!(task.delivered());
+}
+
+#[test]
 fn runner_notices_drop_queued_reminders_after_killed_completion() {
     let mut task = Completion::running("bash-00000000000e0011");
     let capture = test_endpoint::capture(&task.task, false);

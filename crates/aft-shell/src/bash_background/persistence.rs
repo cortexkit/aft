@@ -601,6 +601,11 @@ pub struct PersistedTask {
     /// send_id. Replay must reuse it rather than measure elapsed time again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_reminder_elapsed_ms: Option<u64>,
+    /// Send IDs of every reminder this task may have handed to the runner.
+    /// The runner can stage a reminder without delivering it; after a restart
+    /// these IDs are what the completion retracts before it is sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runner_reminder_sends: Vec<String>,
     /// Freeze the exact runner send before its first attempt. A restart must
     /// reuse the same text and delivery list even if task observations change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -767,6 +772,7 @@ impl PersistedTask {
             runner_completion_offers: 0,
             runner_notice_policy: None,
             runner_reminder_elapsed_ms: None,
+            runner_reminder_sends: Vec::new(),
             runner_completion_notice: None,
             runner_completion_delivery: None,
             folder_grants: super::registry::folder_grants::for_spawn(),
@@ -985,6 +991,7 @@ impl From<BashTaskRow> for PersistedTask {
             runner_completion_delivery: None,
             runner_notice_policy: None,
             runner_reminder_elapsed_ms: None,
+            runner_reminder_sends: Vec::new(),
             folder_grants: None,
         }
     }
