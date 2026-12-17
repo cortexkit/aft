@@ -1,9 +1,0 @@
-{
-  "slice_class": "engine_unwired",
-  "targeted_mechanism": "none",
-  "kind": "harness",
-  "fixtures": [
-    "crates/aft/tests/integration/tool_call_parity_test.rs"
-  ],
-  "note": "Semantic search formats tool references using the caller's catalog names. Search plans, ranked paths, scores, and result order do not change."
-}
