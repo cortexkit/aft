@@ -941,11 +941,18 @@ impl BgTaskRegistry {
             Err(_) => return crate::memory::MemoryEstimate::busy(),
         };
 
-        crate::memory::MemoryEstimate::estimated(bytes)
+        let (replay_memo_entries, replay_memo_bytes) =
+            match self.inner.project_replay_memo.try_lock() {
+                Ok(memo) => memo.memory(),
+                Err(_) => return crate::memory::MemoryEstimate::busy(),
+            };
+        crate::memory::MemoryEstimate::estimated(bytes.saturating_add(replay_memo_bytes))
             .count("tasks", tasks.len())
             .count("sessions", sessions.len())
             .count("terminal_output_caches", terminal_output_caches)
             .count("completion_caches", completion_count)
+            .count("replay_memo_directories", replay_memo_entries)
+            .count_u64("replay_memo_bytes", replay_memo_bytes)
             .count_u64("output_ring_bytes", 0)
     }
 
