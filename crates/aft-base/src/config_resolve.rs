@@ -976,6 +976,10 @@ pub struct RawSandbox {
         description = "Choose whether a sandboxed main agent needs your approval to run a command outside its sandbox. This setting does not apply to workers. Default: `ask`."
     )]
     pub escape: Option<crate::config::SandboxEscape>,
+    #[schemars(
+        description = "Choose who first sees a worker's request to run one command outside its sandbox. With `head`, the worker's Fonso sees it first and can run the command itself, decline, or pass the request to you; it can never approve it. `head` applies only while the Fonso's sandbox level is looser than the worker's. A project may choose `person` but not `head`. Default: `person`."
+    )]
+    pub worker_escape_route: Option<crate::config::SandboxWorkerEscapeRoute>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
@@ -1299,6 +1303,16 @@ fn resolve_parsed_config<'a>(
                     .sandbox
                     .get_or_insert_with(RawSandbox::default)
                     .escape = Some(escape);
+            }
+            if let Some(route) = raw
+                .sandbox
+                .as_ref()
+                .and_then(|sandbox| sandbox.worker_escape_route)
+            {
+                merged
+                    .sandbox
+                    .get_or_insert_with(RawSandbox::default)
+                    .worker_escape_route = Some(route);
             }
             merge_trusted_config(&mut merged, raw);
             lsp_user_max_servers = merged
@@ -2294,6 +2308,23 @@ fn apply_harness_override(
                 );
             }
             if override_config
+                .sandbox
+                .as_mut()
+                .and_then(|sandbox| sandbox.worker_escape_route.take())
+                .is_some()
+            {
+                push_drop(
+                    dropped,
+                    "sandbox.worker_escape_route",
+                    &tier.tier,
+                    if trusted {
+                        TOP_LEVEL_ONLY_REASON
+                    } else {
+                        USER_ONLY_REASON
+                    },
+                );
+            }
+            if override_config
                 .approvals
                 .take()
                 .is_some_and(|approvals| approvals.card_check.is_some())
@@ -2651,10 +2682,16 @@ fn merge_project_sandbox(
             profile.head = Some(head);
         }
     }
+    // A project may route its workers' escapes to the person; `head` is
+    // user-only and was already reported as dropped.
+    if project.worker_escape_route == Some(crate::config::SandboxWorkerEscapeRoute::Person) {
+        sandbox.worker_escape_route = project.worker_escape_route;
+    }
     (sandbox.profile.is_some()
         || sandbox.write_allow.is_some()
         || sandbox.read_deny.is_some()
-        || sandbox.escape.is_some())
+        || sandbox.escape.is_some()
+        || sandbox.worker_escape_route.is_some())
     .then_some(sandbox)
 }
 
@@ -3451,6 +3488,14 @@ fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<Droppe
         if sandbox.escape.is_some() {
             push_drop(dropped, "sandbox.escape", tier, USER_ONLY_REASON);
         }
+        if sandbox.worker_escape_route == Some(crate::config::SandboxWorkerEscapeRoute::Head) {
+            push_drop(
+                dropped,
+                "sandbox.worker_escape_route",
+                tier,
+                "a project may choose `person` but not `head`",
+            );
+        }
     }
     if raw.bash.as_ref().is_some_and(
         |bash| matches!(bash, features if features.changed_files.is_some_and(|mode| mode != crate::config::BashChangedFiles::Off)),
@@ -4089,6 +4134,7 @@ fn resolve_sandbox_config(raw: Option<&RawSandbox>) -> SandboxConfig {
         write_allow: raw.write_allow.clone().unwrap_or_default(),
         read_deny: raw.read_deny.clone().unwrap_or_default(),
         escape: raw.escape.unwrap_or_default(),
+        worker_escape_route: raw.worker_escape_route.unwrap_or_default(),
     }
 }
 
@@ -7606,6 +7652,47 @@ mod tests {
         );
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         assert_eq!(result.config.sandbox.escape, SandboxEscape::Allow);
+    }
+
+    #[test]
+    fn sandbox_worker_escape_route_head_is_user_only_and_projects_may_choose_person() {
+        use crate::config::SandboxWorkerEscapeRoute as Route;
+
+        let resolve = |user: &str, project: Option<&str>| {
+            let mut tiers = vec![tier("user", user)];
+            tiers.extend(project.map(|project| tier("project", project)));
+            let result = resolve_config_for_harness(&tiers, Some(&Harness::Opencode));
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            let drops: Vec<_> = result
+                .dropped
+                .iter()
+                .filter(|drop| drop.key == "sandbox.worker_escape_route")
+                .map(|drop| drop.tier.clone())
+                .collect();
+            (result.config.sandbox.worker_escape_route, drops)
+        };
+        assert_eq!(resolve("{}", None), (Route::Person, vec![]));
+        let head = r#"{"sandbox":{"worker_escape_route":"head"}}"#;
+        let person = r#"{"sandbox":{"worker_escape_route":"person"}}"#;
+        assert_eq!(resolve(head, None), (Route::Head, vec![]));
+        // A project can never choose the head, whatever the user picked.
+        assert_eq!(
+            resolve("{}", Some(head)),
+            (Route::Person, vec!["project".into()])
+        );
+        assert_eq!(
+            resolve(head, Some(head)),
+            (Route::Head, vec!["project".into()])
+        );
+        // A project can send its workers' escapes straight to the person.
+        assert_eq!(resolve(head, Some(person)), (Route::Person, vec![]));
+        // Per-harness copies are not read; the user sets it once at the top level.
+        let user_override =
+            r#"{"harnesses":{"opencode":{"sandbox":{"worker_escape_route":"head"}}}}"#;
+        assert_eq!(
+            resolve(user_override, None),
+            (Route::Person, vec!["user".into()])
+        );
     }
 
     #[test]

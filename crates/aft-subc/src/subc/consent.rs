@@ -2875,6 +2875,11 @@ pub async fn hold(
         waiting.remember(call, &prep);
     }
     sandbox_escape::track(call, &prep);
+    // A worker's escape may go to its head before the person's card.
+    if let Some(answered) = sandbox_escape::head_route::ask(call, &prep, deadline, route_hold).await
+    {
+        return answered;
+    }
     let transport = if sandbox_escape::is_escape(&prep.grant) {
         sandbox_escape::card_transport()
     } else {

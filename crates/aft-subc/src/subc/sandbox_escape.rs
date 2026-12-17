@@ -29,6 +29,9 @@ pub(super) const ALWAYS_CAPABILITY: &str = "sandbox-escape-always/v1";
 #[path = "sandbox_escape/program_offer.rs"]
 mod program_offer;
 
+#[path = "sandbox_escape/head_route.rs"]
+pub(in crate::subc) mod head_route;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CardKind {
@@ -1136,6 +1139,11 @@ pub async fn complete(call: &HeldCall, result: Option<&(Response, Option<String>
         let Some(row) = records::get(conn, &call_key)? else {
             return Ok(None);
         };
+        if head_route::is_head_decision(&row.decision) {
+            // The head answered without the command running here; its
+            // decision is final and there is no card to report to.
+            return Ok(None);
+        }
         let approved = row.decision == RUN_ONCE;
         let response_code = response.as_ref().and_then(|response| {
             (!response.success)

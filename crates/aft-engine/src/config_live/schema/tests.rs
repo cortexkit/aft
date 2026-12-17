@@ -843,6 +843,44 @@ fn sandbox_escape_declaration_is_advanced_live_and_user_only() {
 }
 
 #[test]
+fn sandbox_worker_escape_route_declaration_names_both_choices() {
+    let schema = validated();
+    let fields = &schema.normalized()["properties"];
+    let setting = &fields["sandbox"]["properties"]["worker_escape_route"];
+    assert_eq!(setting["title"], "Worker escape requests");
+    assert_eq!(
+        setting["oneOf"],
+        json!([
+            {"const": "person", "title": "Ask you"},
+            {"const": "head", "title": "Ask the worker's Fonso"},
+        ])
+    );
+    assert_eq!(setting["default"], "person");
+    assert_eq!(setting["x-ck-level"], "advanced");
+    assert_eq!(setting["x-ck-apply"], "live");
+    assert_eq!(
+        setting["x-ck-layers"],
+        json!(["user", "workspace", "project"])
+    );
+    assert_eq!(setting["x-ck-bound"], "raise_only");
+    assert_eq!(setting["x-ck-ordering"], json!(["head", "person"]));
+    assert!(
+        fields["harnesses"]["patternProperties"][MAP_KEY]["properties"]["sandbox"]["properties"]
+            .get("worker_escape_route")
+            .is_none()
+    );
+    let context = ValidationContext::default();
+    for route in ["person", "head"] {
+        let value = json!({"sandbox": {"worker_escape_route": route}});
+        assert!(schema.validate_layer(Layer::User, &value, &context).is_ok());
+    }
+    let person = json!({"sandbox": {"worker_escape_route": "person"}});
+    assert!(schema
+        .validate_layer(Layer::Project, &person, &context)
+        .is_ok());
+}
+
+#[test]
 fn card_check_declaration_is_advanced_live_and_user_only() {
     let schema = validated();
     let section = &schema.normalized()["properties"]["approvals"];

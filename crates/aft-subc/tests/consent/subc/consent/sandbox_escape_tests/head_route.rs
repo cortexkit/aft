@@ -1,0 +1,466 @@
+//! A worker's escape request can go to its head before the person's card.
+
+use super::*;
+use aft_base::config::SandboxWorkerEscapeRoute as Route;
+use aft_subc::testing::consent::sandbox_escape::head_route::{
+    self, HeadReply, HeadRoute, HeadWire,
+};
+use aft_subc::testing::PersistentCancelSignal;
+use std::collections::VecDeque;
+
+#[derive(Default)]
+struct HeadState {
+    calls: Vec<(HeadRoute, Value)>,
+    replies: VecDeque<Option<Value>>,
+}
+
+/// Prefrontal's worker escape operations. A request or wait with no scripted
+/// reply stays pending for its whole budget, as a head that has not answered.
+#[derive(Clone, Default)]
+struct FakeHead(Arc<StdMutex<HeadState>>);
+
+impl FakeHead {
+    fn methods(&self) -> Vec<String> {
+        self.calls()
+            .into_iter()
+            .map(|(_, body)| body["method"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn calls(&self) -> Vec<(HeadRoute, Value)> {
+        self.0.lock().unwrap().calls.clone()
+    }
+}
+
+impl HeadWire for FakeHead {
+    fn call(&self, route: HeadRoute, body: Value, timeout: Duration) -> HeadReply {
+        let mut state = self.0.lock().unwrap();
+        let cancel = body["method"] == "worker.escape_cancel";
+        state.calls.push((route, body));
+        if cancel {
+            return Box::pin(async { Some(json!({"cancelled": true})) });
+        }
+        match state.replies.pop_front() {
+            Some(reply) => Box::pin(async move { reply }),
+            None => Box::pin(async move {
+                tokio::time::sleep(timeout).await;
+                Some(json!({"state": "pending"}))
+            }),
+        }
+    }
+}
+
+fn list_capability(listed: bool) {
+    let provides = if listed {
+        vec![head_route::CAPABILITY]
+    } else {
+        vec![]
+    };
+    let entry: subc_client_rs::CatalogEntry = serde_json::from_value(json!({
+        "module_id": "prefrontal", "roles": [], "control_ops": [],
+        "capabilities": {"provides": provides, "requires": [], "must_never_reach": []}
+    }))
+    .unwrap();
+    head_route::observe_catalog(Some(&[entry]));
+}
+
+struct WireGuard;
+
+impl Drop for WireGuard {
+    fn drop(&mut self) {
+        head_route::install_test_wire(None);
+        list_capability(false);
+    }
+}
+
+struct Case {
+    route: Route,
+    head: SandboxMode,
+    listed: bool,
+    replies: Vec<Option<Value>>,
+}
+
+impl Default for Case {
+    fn default() -> Self {
+        Self {
+            route: Route::Head,
+            // Today's defaults: heads at credentials, this worker at strict.
+            head: SandboxMode::Credentials,
+            listed: true,
+            replies: Vec::new(),
+        }
+    }
+}
+
+type Running = tokio::task::JoinHandle<Option<(Response, Option<String>)>>;
+
+struct Started {
+    f: Fixture,
+    fake: FakeHead,
+    worker: RouteIdentity,
+    arguments: Value,
+    _guard: WireGuard,
+}
+
+fn start(case: Case) -> Started {
+    let f = fixture(FakeCingulate::up());
+    head(&f);
+    let worker = escape_worker(&f);
+    f.ctx.update_config(|config| {
+        config.sandbox.worker_escape_route = case.route;
+        config.sandbox.profile.head = case.head;
+        config.sandbox.profile_explicit.head = true;
+    });
+    let fake = FakeHead::default();
+    fake.0.lock().unwrap().replies = case.replies.into();
+    head_route::install_test_wire(Some(Arc::new(fake.clone())));
+    list_capability(case.listed);
+    let root = f.ctx.config().project_root.clone().unwrap();
+    let (_, arguments) = request_plan("head-escape", "printf head", &root);
+    Started {
+        f,
+        fake,
+        worker,
+        arguments,
+        _guard: WireGuard,
+    }
+}
+
+impl Started {
+    fn run_with(
+        &self,
+        connection_cancel: Option<PersistentCancelSignal>,
+    ) -> (Running, RouteChannel) {
+        let root = self.f.ctx.config().project_root.clone().unwrap();
+        let (first, _) = request_plan("head-escape", "printf head", &root);
+        let mut call = held_call(&self.f, &self.worker, self.arguments.clone());
+        if let Some(signal) = connection_cancel {
+            call.connection_cancel = signal;
+        }
+        let route = call.route;
+        let running = tokio::spawn(run_with_consent(
+            call,
+            (first, String::new()),
+            |_route, _grants| -> std::future::Ready<Option<(Response, String)>> {
+                panic!("AFT must never run a worker's escape on the head's word")
+            },
+        ));
+        (running, route)
+    }
+
+    fn run(&self) -> Running {
+        self.run_with(None).0
+    }
+
+    fn record(&self, call_key: &str) -> records::Record {
+        let db = self.f.ctx.db().unwrap();
+        let conn = db.lock().unwrap();
+        records::get(&conn, call_key).unwrap().unwrap()
+    }
+
+    async fn wait_for_method(&self, method: &str, count: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.fake.methods().iter().filter(|m| *m == method).count() < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the head operation was called");
+    }
+
+    /// The person's card is filed unchanged; decline it to end the call.
+    async fn decline_card(&self, running: Running) -> Value {
+        let card = wait_for_request(&self.f.fake).await;
+        assert_eq!(card["kind"], "sandbox_escape");
+        assert_eq!(card["sandbox_escape"]["command"], "printf head");
+        self.f.fake.answer(
+            card["sandbox_escape"]["call_key"].as_str().unwrap(),
+            answer(&card, "answered", Some("decline")),
+        );
+        let (response, _) = settle(running).await.expect("the declined card replies");
+        assert_eq!(
+            response.data["code"],
+            aft_engine::sandbox_spawn::sandbox_escape::DECLINED_CODE
+        );
+        assert_eq!(
+            response.data["message"],
+            aft_engine::sandbox_spawn::sandbox_escape::DECLINED
+        );
+        card
+    }
+}
+
+async fn settle(running: Running) -> Option<(Response, Option<String>)> {
+    tokio::time::timeout(Duration::from_secs(30), running)
+        .await
+        .expect("the escape call settled")
+        .unwrap()
+}
+
+fn pending(id: &str) -> Option<Value> {
+    Some(json!({"request_id": id, "state": "pending"}))
+}
+
+#[tokio::test]
+async fn head_route_ran_returns_the_heads_reply_and_files_no_card() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case {
+        replies: vec![Some(json!({"decision": "ran", "output": "head saw: ok"}))],
+        ..Case::default()
+    });
+    let (response, text) = settle(s.run()).await.unwrap();
+    assert!(response.success, "{response:?}");
+    let text = text.unwrap();
+    assert!(
+        text.starts_with("Your Fonso ran this command outside the sandbox."),
+        "{text}"
+    );
+    assert!(text.ends_with("\n\nhead saw: ok"), "{text}");
+    assert!(s.f.fake.calls("consent.request").is_empty());
+
+    let calls = s.fake.calls();
+    assert_eq!(calls.len(), 1);
+    let (route, body) = &calls[0];
+    assert_eq!(route.scope, selector(s.worker.scope.as_ref().unwrap()));
+    assert_eq!(route.session, s.worker.session);
+    assert_eq!(body["method"], "worker.escape_request");
+    let params = &body["params"];
+    assert_eq!(params["command"], "printf head");
+    assert_eq!(params["reason"], "Read this file with the person's login.");
+    assert_eq!(params["shell"], "bash");
+    assert_eq!(
+        params["folder"],
+        json!(s.f.ctx.config().project_root.clone().unwrap())
+    );
+    let row = s.record(params["request_key"].as_str().unwrap());
+    assert_eq!(row.decision, "head_ran");
+    assert_eq!(row.exit_status, None);
+    assert_eq!(row.elicitation_id, None);
+}
+
+#[tokio::test]
+async fn head_route_declined_reports_the_note_and_runs_nothing() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case {
+        replies: vec![Some(
+            json!({"decision": "declined", "note": "Use the fixture copy instead."}),
+        )],
+        ..Case::default()
+    });
+    let (response, text) = settle(s.run()).await.unwrap();
+    assert!(!response.success);
+    assert_eq!(
+        response.data["code"],
+        aft_engine::sandbox_spawn::sandbox_escape::DECLINED_CODE
+    );
+    let text = text.unwrap();
+    assert_eq!(
+        text,
+        "Your Fonso declined to run this command outside the sandbox. The command did not run. The Fonso's note: Use the fixture copy instead."
+    );
+    assert_eq!(response.data["message"], text);
+    assert!(s.f.fake.calls("consent.request").is_empty());
+    let key = s.fake.calls()[0].1["params"]["request_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(s.record(&key).decision, "head_declined");
+}
+
+#[tokio::test]
+async fn head_route_forward_files_todays_card_with_the_same_key() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case {
+        replies: vec![Some(json!({"decision": "forward"}))],
+        ..Case::default()
+    });
+    let card = s.decline_card(s.run()).await;
+    let key = &s.fake.calls()[0].1["params"]["request_key"];
+    assert_eq!(&card["sandbox_escape"]["call_key"], key);
+    assert_eq!(s.fake.methods(), ["worker.escape_request"]);
+    assert_eq!(s.record(key.as_str().unwrap()).decision, "decline");
+}
+
+#[tokio::test]
+async fn head_route_pending_then_ran_waits_with_the_request_id() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case {
+        replies: vec![
+            pending("wer_1"),
+            Some(json!({"state": "pending"})),
+            Some(json!({"decision": "ran", "output": "done"})),
+        ],
+        ..Case::default()
+    });
+    let (response, text) = settle(s.run()).await.unwrap();
+    assert!(response.success, "{response:?}");
+    assert!(text.unwrap().ends_with("\n\ndone"));
+    assert_eq!(
+        s.fake.methods(),
+        [
+            "worker.escape_request",
+            "worker.escape_wait",
+            "worker.escape_wait"
+        ]
+    );
+    for (_, wait) in &s.fake.calls()[1..] {
+        assert_eq!(wait["params"]["request_id"], "wer_1");
+        let budget = wait["params"]["budget_ms"].as_u64().unwrap();
+        assert!((1..=100_000).contains(&budget), "{budget}");
+    }
+    assert!(s.f.fake.calls("consent.request").is_empty());
+}
+
+#[tokio::test]
+async fn head_route_cancels_the_request_when_the_call_ends() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case {
+        replies: vec![pending("wer_2")],
+        ..Case::default()
+    });
+    let (running, route) = s.run_with(None);
+    s.wait_for_method("worker.escape_wait", 1).await;
+    aft_subc::testing::consent::note_route_closed(route);
+    assert!(settle(running).await.is_none());
+    assert_eq!(
+        s.fake.methods(),
+        [
+            "worker.escape_request",
+            "worker.escape_wait",
+            "worker.escape_cancel"
+        ]
+    );
+    assert_eq!(
+        s.fake.calls()[2].1,
+        json!({"method": "worker.escape_cancel", "params": {"request_id": "wer_2"}})
+    );
+    assert!(s.f.fake.calls("consent.request").is_empty());
+}
+
+#[tokio::test]
+async fn head_route_survives_a_restart_by_its_request_key() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case {
+        replies: vec![pending("wer_3")],
+        ..Case::default()
+    });
+    // A lost connection keeps the request open at Prefrontal.
+    let signal = PersistentCancelSignal::new();
+    let (running, _) = s.run_with(Some(signal.clone()));
+    s.wait_for_method("worker.escape_wait", 1).await;
+    signal.cancel();
+    assert!(settle(running).await.is_none());
+    assert!(!s
+        .fake
+        .methods()
+        .contains(&"worker.escape_cancel".to_owned()));
+
+    // The retried call asks again with the same key and gets the head's answer.
+    s.fake.0.lock().unwrap().replies =
+        vec![Some(json!({"decision": "ran", "output": "after restart"}))].into();
+    let (response, _) = settle(s.run()).await.unwrap();
+    assert!(response.success, "{response:?}");
+    let requests: Vec<_> = s
+        .fake
+        .calls()
+        .into_iter()
+        .filter(|(_, body)| body["method"] == "worker.escape_request")
+        .map(|(_, body)| body["params"]["request_key"].clone())
+        .collect();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    assert!(s.f.fake.calls("consent.request").is_empty());
+}
+
+#[tokio::test]
+async fn head_route_refusal_or_lost_wait_falls_back_to_the_card() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    // A refused or unknown operation.
+    let s = start(Case {
+        replies: vec![None],
+        ..Case::default()
+    });
+    s.decline_card(s.run()).await;
+    assert_eq!(s.fake.methods(), ["worker.escape_request"]);
+    drop(s);
+
+    // A wait that fails takes the request back before the person is asked.
+    let s = start(Case {
+        replies: vec![pending("wer_4"), None],
+        ..Case::default()
+    });
+    s.decline_card(s.run()).await;
+    assert_eq!(
+        s.fake.methods(),
+        [
+            "worker.escape_request",
+            "worker.escape_wait",
+            "worker.escape_cancel"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn head_route_is_skipped_unless_chosen_looser_and_listed() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let ran = || Some(json!({"decision": "ran", "output": "should not be asked"}));
+    for case in [
+        // The setting chooses the person.
+        Case {
+            route: Route::Person,
+            replies: vec![ran()],
+            ..Case::default()
+        },
+        // The head runs at the worker's own level.
+        Case {
+            head: SandboxMode::Strict,
+            replies: vec![ran()],
+            ..Case::default()
+        },
+        // Prefrontal does not list the capability.
+        Case {
+            listed: false,
+            replies: vec![ran()],
+            ..Case::default()
+        },
+    ] {
+        let s = start(case);
+        s.decline_card(s.run()).await;
+        assert!(s.fake.calls().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn head_route_project_tier_head_is_dropped_and_files_the_card() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case {
+        route: Route::Person,
+        replies: vec![Some(
+            json!({"decision": "ran", "output": "should not be asked"}),
+        )],
+        ..Case::default()
+    });
+    let resolved = crate::config_resolve::resolve_config_for_harness(
+        &[crate::config_resolve::ConfigTier {
+            tier: "project".into(),
+            source: s
+                .worker
+                .project_root
+                .join("aft.jsonc")
+                .display()
+                .to_string(),
+            doc: r#"{"sandbox":{"worker_escape_route":"head","profile":{"head":"credentials"}}}"#
+                .into(),
+        }],
+        Some(&crate::harness::Harness::Opencode),
+    );
+    assert!(resolved
+        .dropped
+        .iter()
+        .any(|drop| drop.key == "sandbox.worker_escape_route"));
+    assert_eq!(resolved.config.sandbox.worker_escape_route, Route::Person);
+    s.f.ctx
+        .update_config(|config| config.sandbox = resolved.config.sandbox);
+    s.decline_card(s.run()).await;
+    assert!(s.fake.calls().is_empty());
+}

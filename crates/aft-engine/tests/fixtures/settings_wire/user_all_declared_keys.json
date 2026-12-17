@@ -35,7 +35,8 @@
   "pi": {"tool_presentation": "top_level", "external_access_ask": true},
   "sandbox": {
     "profile": {"worker": "standard", "head": "credentials"},
-    "write_allow": ["/mock/write"], "read_deny": ["/mock/private"], "escape": "ask"
+    "write_allow": ["/mock/write"], "read_deny": ["/mock/private"], "escape": "ask",
+    "worker_escape_route": "head"
   },
   "approvals": {"card_check": "tap_and_check"},
   "bash": {

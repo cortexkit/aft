@@ -501,6 +501,16 @@
           ],
           "default": "ask",
           "title": "Sandbox escape"
+        },
+        "worker_escape_route": {
+          "description": "Choose who first sees a worker's request to run one command outside its sandbox. With `head`, the worker's Fonso sees it first and can run the command itself, decline, or pass the request to you; it can never approve it. `head` applies only while the Fonso's sandbox level is looser than the worker's. A project may choose `person` but not `head`. Default: `person`.",
+          "type": "string",
+          "enum": [
+            "person",
+            "head"
+          ],
+          "default": "person",
+          "title": "Worker escape requests"
         }
       },
       "title": "Command sandbox"

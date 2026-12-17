@@ -1161,6 +1161,7 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     live!("sandbox.write_allow", sandbox.write_allow);
     live!("sandbox.read_deny", sandbox.read_deny);
     live!("sandbox.escape", sandbox.escape);
+    live!("sandbox.worker_escape_route", sandbox.worker_escape_route);
     live!("approvals.card_check", approvals.card_check);
     // Bash runtime.
     live!("bash.enabled", bash.enabled);
@@ -1353,6 +1354,7 @@ fn classification_is_exhaustive(config: &Config) {
         write_allow: _,
         read_deny: _,
         escape: _,
+        worker_escape_route: _,
     } = sandbox;
     let crate::config::ApprovalsConfig { card_check: _ } = approvals;
     let crate::config::SemanticBackendConfig {

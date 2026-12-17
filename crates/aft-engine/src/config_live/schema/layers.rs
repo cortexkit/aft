@@ -84,6 +84,8 @@ pub(super) fn set(node: &mut Map<String, Value>, path: &str) {
             ("raise_only", Some(json!([false, true])))
         }
         "inspect.diagnostics_timeout_ms" => ("raise_only", None),
+        // `person` is the stricter choice: a project may move to it, never away.
+        "sandbox.worker_escape_route" => ("raise_only", Some(json!(["head", "person"]))),
         path if path.starts_with("inspect.categories.") => {
             ("lower_only", Some(json!([false, true])))
         }

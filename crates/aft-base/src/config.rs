@@ -714,6 +714,21 @@ pub enum SandboxEscape {
     Ask,
 }
 
+// Who first sees a worker's request to run one command outside its sandbox.
+// `Person` files the approval card at once. `Head` asks the worker's head
+// first; the head can run the command itself, decline, or pass the request on
+// to the person, but it can never approve the escape. A plain comment, not a
+// doc comment, so the editor schema keeps the field's own description.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxWorkerEscapeRoute {
+    #[default]
+    Person,
+    Head,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct SandboxConfig {
@@ -728,6 +743,8 @@ pub struct SandboxConfig {
     /// Extra paths that native backends should deny reading.
     pub read_deny: Vec<PathBuf>,
     pub escape: SandboxEscape,
+    /// User tier only: a project may choose `person` but never `head`.
+    pub worker_escape_route: SandboxWorkerEscapeRoute,
 }
 
 #[derive(
