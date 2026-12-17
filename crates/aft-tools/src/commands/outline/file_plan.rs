@@ -59,7 +59,9 @@ pub(super) fn plan(
                     replacement: 0..0,
                 });
             }
-            if table.byte_len() <= max_bytes {
+            // Each row is one line; the line budget leaves room for the
+            // table's header and trailer as the byte budget does.
+            if table.byte_len() <= max_bytes && table.rows <= crate::tool_output::LIST_BODY_LINES {
                 arena[position].replacement = start..arena.len();
                 for index in start..arena.len() {
                     queue_rollup(arena[index].row, index, nodes, &mut pending);
