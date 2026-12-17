@@ -5,8 +5,9 @@
 //! request to Prefrontal before filing the person's card. The head can run the
 //! command itself and send back what it saw, decline, or forward the request.
 //! The head can never approve an escape: AFT does not run the worker's command
-//! for it. A forward, a refusal, an unknown reply, a missing capability or an
-//! unreachable Prefrontal all lead to the ordinary card, filed unchanged.
+//! for it. A forward or an unavailable first request leads to the ordinary
+//! card. Once the head may own the request, only a confirmed handoff lets AFT
+//! file that card.
 //!
 //! The request key is the escape's call key, which survives an AFT restart in
 //! the saved ask row, so a retried call finds the same request at Prefrontal.
@@ -24,14 +25,18 @@ const ORCHESTRATOR: &str = "prefrontal";
 const REQUEST: &str = "worker.escape_request";
 const WAIT: &str = "worker.escape_wait";
 const CANCEL: &str = "worker.escape_cancel";
+// Stored in the ask row, never sent to either recipient.
+const HEAD_OWNER: &str = "aft_worker_escape_head_owned";
 /// Prefrontal holds one wait for at most this long.
 const WAIT_SLICE: Duration = Duration::from_secs(100);
 
 pub(in crate::subc) const HEAD_RAN: &str = "head_ran";
 pub(in crate::subc) const HEAD_DECLINED: &str = "head_declined";
+pub(in crate::subc) const HEAD_PENDING: &str = "sandbox_escape_head_pending";
 
 const RAN_LINE: &str = "Your Fonso ran this command in its own shell. Below is your Fonso's reply, not the command's own output:";
 const DECLINED_LINE: &str = "Your Fonso declined to run this command. The command did not run.";
+const STILL_WITH_HEAD: &str = "Your Fonso still has this request and may still run the command. Ask again later to get its answer.";
 
 /// The worker session's scoped route to Prefrontal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,8 +74,7 @@ pub fn install_test_wire(wire: Option<Arc<dyn HeadWire>>) {
 
 /// Follow the catalog: Prefrontal serves the worker escape requests only while
 /// its entry lists the capability. A lost watch or an entry restarting without
-/// its declarations keeps the last answer; a call that then fails still falls
-/// back to the card.
+/// its declarations keeps the last answer. This gates new requests only.
 pub fn observe_catalog(modules: Option<&[CatalogEntry]>) {
     let Some(modules) = modules else {
         return;
@@ -172,64 +176,95 @@ pub enum Answer {
     Forward,
 }
 
-/// Read a request or wait reply. A wait's pending reply names no request id;
-/// `waiting` supplies the one being waited on.
-pub fn decode(reply: &Value, waiting: Option<&str>) -> Answer {
-    let text = |key: &str| reply.get(key).and_then(Value::as_str);
-    match text("decision") {
-        Some("ran") => Answer::Ran(text("output").unwrap_or_default().to_owned()),
-        Some("declined") => Answer::Declined(
-            text("note")
+fn final_answer(reply: &Value) -> Option<Answer> {
+    let fields = reply.as_object()?;
+    let text = |key: &str| fields.get(key).and_then(Value::as_str);
+    match text("decision")? {
+        "ran" if fields.len() == 2 => Some(Answer::Ran(text("output")?.to_owned())),
+        "declined"
+            if fields
+                .keys()
+                .all(|key| matches!(key.as_str(), "decision" | "note")) =>
+        {
+            let note = fields
+                .get("note")
+                .map_or(Some(None), |note| note.as_str().map(Some))?
                 .map(str::trim)
                 .filter(|note| !note.is_empty())
-                .map(str::to_owned),
-        ),
-        Some(_) => Answer::Forward,
-        None if text("state") == Some("pending") => text("request_id")
-            .or(waiting)
-            .filter(|id| !id.is_empty())
-            .map_or(Answer::Forward, |id| Answer::Pending(id.to_owned())),
-        None => Answer::Forward,
+                .map(str::to_owned);
+            Some(Answer::Declined(note))
+        }
+        "forward" if fields.len() == 1 => Some(Answer::Forward),
+        _ => None,
     }
+}
+
+/// Distinguish an explicit forward from a reply that says nothing about who
+/// owns the request. A wait's pending reply uses the existing request id.
+pub fn decode(reply: &Value, waiting: Option<&str>) -> Option<Answer> {
+    if reply.get("decision").is_some() {
+        return final_answer(reply);
+    }
+    if reply["state"] != "pending" {
+        return None;
+    }
+    let id = waiting.or_else(|| reply["request_id"].as_str())?;
+    (!id.is_empty()).then(|| Answer::Pending(id.to_owned()))
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::subc) enum RequestOrigin {
+    New,
+    Retry,
+}
+
+pub(in crate::subc) fn owns(request: &Value) -> bool {
+    request.get(HEAD_OWNER).is_some()
+}
+
+pub(super) fn mark_owned(request: &mut Value) {
+    request[HEAD_OWNER] = json!(true);
 }
 
 /// The head is asked only when the user chose it and the head's level for this
 /// project is looser than the worker's (off < credentials < standard < strict).
-fn eligible(call: &HeldCall, prep: &Prepared) -> Option<(Arc<dyn HeadWire>, Value)> {
+pub(super) fn eligible(identity: &RouteIdentity, ctx: &AppContext, grant: &Permission) -> bool {
+    let Permission::SandboxEscape { escapes_level, .. } = grant else {
+        return false;
+    };
+    if !access_grants::alfonso_worker(identity) || !LISTED.load(Ordering::SeqCst) {
+        return false;
+    }
+    let settings = ctx.config_unpinned();
+    let head = crate::sandbox_spawn::effective_profile_mode(&settings.sandbox, false);
+    settings.sandbox.worker_escape_route == SandboxWorkerEscapeRoute::Head
+        && serde_json::from_value::<SandboxMode>(json!(escapes_level))
+            .is_ok_and(|worker| head < worker)
+}
+
+fn request_params(call: &HeldCall, prep: &Prepared) -> Value {
     let Permission::SandboxEscape {
         command,
         cwd,
         shell,
-        escapes_level,
         reason,
         ..
     } = &prep.grant
     else {
-        return None;
+        unreachable!("only a sandbox escape has a head request");
     };
-    if !access_grants::alfonso_worker(&call.identity) || !LISTED.load(Ordering::SeqCst) {
-        return None;
-    }
-    let ctx = call.executor.actor_context(&call.identity.root)?;
-    let settings = ctx.config_unpinned();
-    let worker: SandboxMode = serde_json::from_value(json!(escapes_level)).ok()?;
-    let head = crate::sandbox_spawn::effective_profile_mode(&settings.sandbox, false);
-    if settings.sandbox.worker_escape_route != SandboxWorkerEscapeRoute::Head || head >= worker {
-        return None;
-    }
     let powershell = call.tool == "powershell"
         || shell
             .file_stem()
             .and_then(|stem| stem.to_str())
             .is_some_and(|stem| matches!(stem, "pwsh" | "powershell"));
-    let params = json!({
+    json!({
         "request_key": prep.call_key,
         "command": command,
         "folder": cwd.to_string_lossy(),
         "reason": reason,
         "shell": if powershell { "powershell" } else { "bash" },
-    });
-    Some((wire()?, params))
+    })
 }
 
 /// Ask the head first. `None` means file the person's card as usual.
@@ -239,19 +274,31 @@ pub(in crate::subc) async fn ask(
     deadline: Instant,
     route_hold: &RouteHold,
 ) -> Option<Hold> {
-    let (wire, params) = eligible(call, prep)?;
+    let origin = prep.head_request?;
+    let Some(wire) = wire() else {
+        return match origin {
+            RequestOrigin::New => forward(call, prep).await,
+            RequestOrigin::Retry => Some(still_pending(call)),
+        };
+    };
     let route = HeadRoute {
         scope: prep.selector.clone(),
         session: call.identity.session.clone(),
     };
-    let mut answer = wire
-        .call(route.clone(), envelope(REQUEST, params), UNARY_TIMEOUT)
+    let request = envelope(REQUEST, request_params(call, prep));
+    let first = wire
+        .call(route.clone(), request, UNARY_TIMEOUT)
         .await
-        .map_or(Answer::Forward, |reply| decode(&reply, None));
+        .and_then(|reply| decode(&reply, None));
+    let mut answer = match (first, origin) {
+        (Some(answer), _) => answer,
+        (None, RequestOrigin::New) => return forward(call, prep).await,
+        (None, RequestOrigin::Retry) => return Some(still_pending(call)),
+    };
     loop {
         let id = match answer {
             Answer::Pending(id) => id,
-            Answer::Forward => return None,
+            Answer::Forward => return forward(call, prep).await,
             Answer::Ran(output) => {
                 let text = format!("{RAN_LINE}\n\n{output}");
                 let response = Response::success(
@@ -275,7 +322,7 @@ pub(in crate::subc) async fn ask(
         };
         if let Some((cancels, hold)) = stop(call, route_hold, deadline) {
             if cancels {
-                cancel(&*wire, &route, &id).await;
+                cancel_stopped_call(call, prep, &*wire, &route, &id).await;
             }
             return Some(hold);
         }
@@ -300,23 +347,45 @@ pub(in crate::subc) async fn ask(
                 _ = tokio::time::sleep(SIGNAL_POLL) => {
                     if let Some((cancels, hold)) = stop(call, route_hold, deadline) {
                         if cancels {
-                            cancel(&*wire, &route, &id).await;
+                            cancel_stopped_call(call, prep, &*wire, &route, &id).await;
                         }
                         return Some(hold);
                     }
                 }
             }
         };
-        answer = match reply {
-            Some(reply) => decode(&reply, Some(&id)),
-            None => {
-                // The head may still hold the request; take it back before
-                // the person is asked, so the command can't run twice.
-                cancel(&*wire, &route, &id).await;
-                Answer::Forward
-            }
+        answer = match reply.and_then(|reply| decode(&reply, Some(&id))) {
+            Some(answer) => answer,
+            // Until the head has answered or cancellation is confirmed,
+            // filing a card could let the worker and head run the same command.
+            None => match cancel(&*wire, &route, &id).await {
+                Cancel::Cancelled => Answer::Forward,
+                Cancel::Answered(answer) => answer,
+                Cancel::Unconfirmed => return Some(still_pending(call)),
+            },
         };
     }
+}
+
+async fn forward(call: &HeldCall, prep: &Prepared) -> Option<Hold> {
+    let key = prep.key.clone();
+    let call_key = prep.call_key.clone();
+    let request = stored_request(&prep.request);
+    match with_db(call, move |conn, _| {
+        asks::replace_request(conn, &key, &call_key, &request)
+    })
+    .await
+    {
+        Ok(true) => None,
+        _ => Some(Hold::Answer(unavailable_answer(call))),
+    }
+}
+
+fn still_pending(call: &HeldCall) -> Hold {
+    Hold::Shared((
+        Response::error(&call.request_id, HEAD_PENDING, STILL_WITH_HEAD),
+        Some(STILL_WITH_HEAD.into()),
+    ))
 }
 
 /// Whether to stop waiting, whether to take the request back from the head,
@@ -337,14 +406,48 @@ fn stop(call: &HeldCall, route_hold: &RouteHold, deadline: Instant) -> Option<(b
     (Instant::now() >= deadline).then(|| (true, Hold::Answer(expired_answer(call))))
 }
 
-async fn cancel(wire: &dyn HeadWire, route: &HeadRoute, id: &str) {
+enum Cancel {
+    Cancelled,
+    Answered(Answer),
+    Unconfirmed,
+}
+
+fn decode_cancel(mut reply: Value) -> Cancel {
+    let Some(fields) = reply.as_object_mut() else {
+        return Cancel::Unconfirmed;
+    };
+    match fields.remove("cancelled") {
+        Some(Value::Bool(true)) if fields.is_empty() => Cancel::Cancelled,
+        Some(Value::Bool(false)) => {
+            final_answer(&reply).map_or(Cancel::Unconfirmed, Cancel::Answered)
+        }
+        _ => Cancel::Unconfirmed,
+    }
+}
+
+async fn cancel(wire: &dyn HeadWire, route: &HeadRoute, id: &str) -> Cancel {
     let body = envelope(CANCEL, json!({"request_id": id}));
-    if wire
+    let result = wire
         .call(route.clone(), body, UNARY_TIMEOUT)
         .await
-        .is_none()
-    {
+        .map_or(Cancel::Unconfirmed, decode_cancel);
+    if matches!(result, Cancel::Unconfirmed) {
         log::warn!("worker sandbox escape cancel was not accepted: request={id}");
+    }
+    result
+}
+
+async fn cancel_stopped_call(
+    call: &HeldCall,
+    prep: &Prepared,
+    wire: &dyn HeadWire,
+    route: &HeadRoute,
+    id: &str,
+) {
+    // A stopped call cannot file a card or deliver the head's reply. If it
+    // may still have a head reply, keep its key for a retry.
+    if matches!(cancel(wire, route, id).await, Cancel::Cancelled) {
+        discard(call, prep).await;
     }
 }
 
@@ -379,35 +482,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn replies_decode_to_the_heads_answer_and_anything_else_forwards() {
+    fn replies_decode_without_treating_unknown_replies_as_explicit_forwards() {
         assert_eq!(
             decode(&json!({"request_id": "wer_1", "state": "pending"}), None),
-            Answer::Pending("wer_1".into())
+            Some(Answer::Pending("wer_1".into()))
         );
         assert_eq!(
             decode(&json!({"state": "pending"}), Some("wer_1")),
-            Answer::Pending("wer_1".into())
+            Some(Answer::Pending("wer_1".into()))
         );
         assert_eq!(
             decode(&json!({"decision": "ran", "output": "seen"}), Some("wer_1")),
-            Answer::Ran("seen".into())
+            Some(Answer::Ran("seen".into()))
         );
         assert_eq!(
             decode(&json!({"decision": "declined", "note": "  "}), None),
-            Answer::Declined(None)
+            Some(Answer::Declined(None))
         );
         assert_eq!(
             decode(&json!({"decision": "declined", "note": "not now"}), None),
-            Answer::Declined(Some("not now".into()))
+            Some(Answer::Declined(Some("not now".into())))
+        );
+        assert_eq!(
+            decode(&json!({"decision": "forward"}), None),
+            Some(Answer::Forward)
         );
         for reply in [
-            json!({"decision": "forward"}),
             json!({"decision": "approved"}),
+            json!({"decision": "ran"}),
+            json!({"decision": "declined", "note": 42}),
             json!({"state": "pending"}),
             json!({"code": "unknown_operation"}),
             json!(null),
         ] {
-            assert_eq!(decode(&reply, None), Answer::Forward, "{reply}");
+            assert_eq!(decode(&reply, None), None, "{reply}");
         }
     }
 

@@ -298,6 +298,37 @@ async fn head_route_forward_files_todays_card_with_the_same_key() {
 }
 
 #[tokio::test]
+async fn head_route_retried_person_card_does_not_go_back_to_the_head() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case {
+        replies: vec![
+            Some(json!({"decision": "forward"})),
+            Some(json!({"decision": "ran", "output": "should not be asked"})),
+        ],
+        ..Case::default()
+    });
+    let signal = PersistentCancelSignal::new();
+    let (running, _) = s.run_with(Some(signal.clone()));
+    let first = wait_for_request(&s.f.fake).await;
+    signal.cancel();
+    assert!(settle(running).await.is_none());
+
+    let running = s.run();
+    let retry = wait_for_request_at(&s.f.fake, 1).await;
+    assert_eq!(retry, first);
+    assert_eq!(s.fake.methods(), ["worker.escape_request"]);
+    s.f.fake.answer(
+        retry["sandbox_escape"]["call_key"].as_str().unwrap(),
+        answer(&retry, "answered", Some("decline")),
+    );
+    let (response, _) = settle(running).await.unwrap();
+    assert_eq!(
+        response.data["message"],
+        aft_engine::sandbox_spawn::sandbox_escape::DECLINED
+    );
+}
+
+#[tokio::test]
 async fn head_route_pending_then_ran_waits_with_the_request_id() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let s = start(Case {
@@ -444,6 +475,12 @@ async fn head_route_unconfirmed_cancel_keeps_the_request_for_retry() {
         (None, None),
         (None, Some(json!({"cancelled": false}))),
         (Some(json!({"code": "unknown_operation"})), Some(json!({}))),
+        (None, Some(json!({"cancelled": false, "decision": "ran"}))),
+        (None, Some(json!({"cancelled": "true"}))),
+        (
+            None,
+            Some(json!({"cancelled": true, "decision": "ran", "output": "conflicting"})),
+        ),
     ] {
         let s = start(Case {
             replies: vec![pending("wer_5"), wait],
@@ -483,6 +520,54 @@ async fn head_route_unconfirmed_cancel_keeps_the_request_for_retry() {
         assert_eq!(calls[4].1["params"]["request_id"], "wer_5");
         assert!(s.f.fake.calls("consent.request").is_empty());
     }
+}
+
+#[tokio::test]
+async fn head_route_uses_an_answer_that_arrived_before_cancel() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    for (reply, success, decision, suffix) in [
+        (
+            json!({"cancelled": false, "decision": "ran", "output": "finished before cancellation"}),
+            true,
+            "head_ran",
+            "\n\nfinished before cancellation",
+        ),
+        (
+            json!({"cancelled": false, "decision": "declined", "note": "Not here."}),
+            false,
+            "head_declined",
+            "Your Fonso's note: Not here.",
+        ),
+    ] {
+        let s = start(Case {
+            replies: vec![pending("wer_6"), None],
+            ..Case::default()
+        });
+        s.fake.0.lock().unwrap().cancels.push_back(Some(reply));
+        let (response, text) = settle(s.run()).await.unwrap();
+        assert_eq!(response.success, success);
+        assert!(text.unwrap().ends_with(suffix));
+        let calls = s.fake.calls();
+        assert_eq!(calls[2].1["method"], "worker.escape_cancel");
+        let key = calls[0].1["params"]["request_key"].as_str().unwrap();
+        assert_eq!(s.record(key).decision, decision);
+        assert!(s.f.fake.calls("consent.request").is_empty());
+    }
+
+    let s = start(Case {
+        replies: vec![pending("wer_7"), None],
+        ..Case::default()
+    });
+    s.fake.0.lock().unwrap().cancels.push_back(Some(json!({
+        "cancelled": false, "decision": "forward"
+    })));
+    let card = s.decline_card(s.run()).await;
+    let calls = s.fake.calls();
+    assert_eq!(calls[2].1["method"], "worker.escape_cancel");
+    assert_eq!(
+        card["sandbox_escape"]["call_key"],
+        calls[0].1["params"]["request_key"]
+    );
 }
 
 #[tokio::test]

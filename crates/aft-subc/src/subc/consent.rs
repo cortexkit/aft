@@ -1905,6 +1905,7 @@ pub struct Prepared {
     pub request: Value,
     pub selector: ScopeSelector,
     pub grant: Permission,
+    pub(crate) head_request: Option<sandbox_escape::head_route::RequestOrigin>,
 }
 
 pub enum Prep {
@@ -2102,6 +2103,7 @@ fn prepare_locked(
                 request,
                 selector,
                 grant: pending,
+                head_request: None,
             }));
         }
         if record.holder_is_live() && record.holder.as_deref() != own_holder {
@@ -2161,6 +2163,7 @@ fn prepare_locked(
         request,
         selector,
         grant: Permission::File(grant.clone()),
+        head_request: None,
     }))
 }
 
@@ -2198,6 +2201,7 @@ fn prepare_shell(
                 request,
                 selector,
                 grant,
+                head_request: None,
             }));
         }
         if record.holder_is_live() && record.holder.as_deref() != own_holder {
@@ -2239,6 +2243,7 @@ fn prepare_shell(
         request,
         selector,
         grant: permission.clone(),
+        head_request: None,
     }))
 }
 
@@ -2806,6 +2811,8 @@ pub async fn hold(
     } else {
         false
     };
+    #[cfg(not(unix))]
+    let advertised_always = false;
     let prepared = with_db_handle(call, move |db, ctx| match &asked {
         Permission::File(grant) => prepare(
             db,
@@ -2827,10 +2834,7 @@ pub async fn hold(
                 &asked,
                 own_holder.as_deref(),
                 ctx.config_unpinned().approvals.card_check,
-                #[cfg(unix)]
                 Some((ctx, advertised_always)),
-                #[cfg(not(unix))]
-                None,
             )
             .map_err(|error| error.to_string())
         }
@@ -3594,12 +3598,14 @@ pub static REATTACHED: LazyLock<StdMutex<HashSet<(String, String, u64)>>> =
     LazyLock::new(|| StdMutex::new(HashSet::new()));
 
 pub fn open_prepared(record: asks::AskRecord) -> Option<(Prepared, Option<String>)> {
+    let request = record.request?;
+    // Reattaching a scope does not restore the tool call that can receive the
+    // head's reply. Leave the ask for that call's retry instead of filing a card.
+    if sandbox_escape::head_route::owns(&request) {
+        return None;
+    }
     #[cfg(unix)]
-    if record
-        .request
-        .as_ref()
-        .is_some_and(sandbox_escape::recovery_is_live_only)
-    {
+    if sandbox_escape::recovery_is_live_only(&request) {
         return None;
     }
     Some((
@@ -3607,9 +3613,10 @@ pub fn open_prepared(record: asks::AskRecord) -> Option<(Prepared, Option<String
             key: record.key,
             call_key: record.call_key?,
             reused_file_card: false,
-            request: record.request?,
+            request,
             selector: serde_json::from_value(record.selector).ok()?,
             grant: record.pending?,
+            head_request: None,
         },
         record.elicitation_id,
     ))
