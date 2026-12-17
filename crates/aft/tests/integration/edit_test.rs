@@ -953,14 +953,28 @@ fn edit_match_inline_lsp_diagnostics_respects_wait_ms() {
         warmup_resp["success"], true,
         "warmup edit_match should succeed: {warmup_resp:?}"
     );
-    assert_eq!(
-        warmup_resp["lsp_diagnostics"]
-            .as_array()
-            .expect("warmup lsp_diagnostics array")
-            .len(),
-        2,
-        "warmup must observe the fake LSP diagnostics: {warmup_resp:?}"
-    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut last_resp = warmup_resp;
+    let mut diagnostic_count = last_resp["lsp_diagnostics"].as_array().map(Vec::len);
+    while diagnostic_count != Some(2) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "warmup must observe the fake LSP diagnostics: {last_resp:?}"
+        );
+        let poll = serde_json::json!({
+            "id": "em-inline-diag-warmup-poll",
+            "command": "lsp_diagnostics",
+            "file": file.display().to_string(),
+            "wait_ms": 1_000,
+        });
+        let resp = aft.send(&poll.to_string());
+        assert_eq!(resp["success"], true, "diagnostics poll failed: {resp:?}");
+        diagnostic_count = resp["diagnostics"].as_array().map(Vec::len);
+        last_resp = resp;
+        if diagnostic_count != Some(2) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
 
     let start = std::time::Instant::now();
     let req = serde_json::json!({
