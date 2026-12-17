@@ -394,11 +394,7 @@ Base URL of the backend API endpoint. Required for openai_compatible. Default fo
 
 ## semantic.api_key
 
-Name the CortexKit vault credential for the embedding provider using a `{vault:<credential id>}` reference. User config only; requires the CortexKit stack. Do not paste the key itself.
-
-## semantic.api_key_env
-
-Environment variable name containing the API key (e.g. 'OPENAI_API_KEY'). Standalone mode only. Project-scoped configs cannot set this field — only user-scoped configs can.
+Name the CortexKit vault credential for the embedding provider using a `{vault:<credential id>}` reference. In standalone mode, use an `{env:NAME}` reference instead. User config only. Do not paste the key itself.
 
 ## semantic.timeout_ms
 
@@ -442,11 +438,7 @@ Base URL of the remote rerank endpoint; AFT appends /rerank. Prefix with tei+ fo
 
 ## search.rerank.api_key
 
-Name the CortexKit vault credential for the remote reranking server using a `{vault:<credential id>}` reference. User config only; requires the CortexKit stack. Do not paste the key itself.
-
-## search.rerank.api_key_env
-
-Environment variable holding the remote rerank endpoint's API key. Standalone mode only. User config only.
+Name the CortexKit vault credential for the remote reranking server using a `{vault:<credential id>}` reference. In standalone mode, use an `{env:NAME}` reference instead. User config only. Do not paste the key itself.
 
 ## search.rerank.top_n
 

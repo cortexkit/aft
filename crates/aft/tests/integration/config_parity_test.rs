@@ -302,7 +302,16 @@ fn config_resolver_matches_typescript_golden_fixtures() {
         cases.len()
     );
 
+    let _env = crate::helpers::process_env_lock();
+    const KEY: &str = "AFT_CONFIG_PARITY_PROVIDER_KEY";
+    let previous = std::env::var_os(KEY);
+    std::env::set_var(KEY, "fixture-provider-key");
     let failures: Vec<String> = cases.iter().filter_map(|dir| assert_case(dir)).collect();
+    if let Some(previous) = previous {
+        std::env::set_var(KEY, previous);
+    } else {
+        std::env::remove_var(KEY);
+    }
     assert!(
         failures.is_empty(),
         "{} parity mismatch(es):\n\n{}",

@@ -114,9 +114,41 @@ pub(super) fn send_authenticated_embedding(
     }
 }
 
+pub(super) fn probe_error(error: String, private_url: bool) -> String {
+    if private_url {
+        "embedding backend unreachable (connection refused or connect failure)".into()
+    } else {
+        error
+    }
+}
+
+fn normalized_config_url(raw: &str, config: &SemanticBackendConfig) -> Result<String, String> {
+    normalize_base_url(raw).map_err(|error| {
+        if config.base_url_template.is_some() {
+            "invalid base_url".into()
+        } else {
+            error
+        }
+    })
+}
+
+/// Normalize a user-trusted base URL: validate scheme and strip its trailing slash.
+pub(super) fn normalize_base_url(raw: &str) -> Result<String, String> {
+    let parsed = Url::parse(raw).map_err(|error| format!("invalid base_url: {error}"))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!(
+            "unsupported URL scheme '{}' — only http:// and https:// are allowed",
+            scheme
+        ));
+    }
+    Ok(parsed.to_string().trim_end_matches('/').to_string())
+}
+
 impl SemanticEmbeddingModel {
     #[doc(hidden)]
-    pub fn uses_vault_key(&self, reference: Option<&aft_base::config::VaultApiKey>) -> bool {
+    pub fn uses_vault_key(&self, reference: Option<&aft_base::config::ApiKeyReference>) -> bool {
+        let reference = reference.and_then(aft_base::config::ApiKeyReference::vault);
         match (&self.engine, reference) {
             (
                 SemanticEmbeddingEngine::OpenAiCompatible {
@@ -176,7 +208,6 @@ impl SemanticEmbeddingModel {
             config.max_batch_size
         };
 
-        let api_key_env = normalize_api_key(config.api_key_env.clone());
         let model = config.model.clone();
 
         let query_embedding_cache = Arc::new(Mutex::new(QueryEmbeddingCache::default()));
@@ -201,7 +232,7 @@ impl SemanticEmbeddingModel {
                 let raw = config.base_url.as_ref().ok_or_else(|| {
                     "base_url is required for openai_compatible backend".to_string()
                 })?;
-                let base_url = normalize_base_url(raw)?;
+                let base_url = normalized_config_url(raw, config)?;
                 let usage = url::Url::parse(&base_url).ok().and_then(|url| {
                     Provider::from_endpoint(
                         &url,
@@ -209,17 +240,25 @@ impl SemanticEmbeddingModel {
                         config
                             .api_key
                             .as_ref()
+                            .and_then(aft_base::config::ApiKeyReference::vault)
                             .map(aft_base::config::VaultApiKey::credential_id),
                         WorkClass::Embedding,
                     )
                 });
 
-                let api_key = if let Some(reference) = &config.api_key {
-                    Some(OpenAiApiKey::Vault(reference.held()?))
-                } else if let Some(var_name) = api_key_env {
-                    let key = zeroize::Zeroizing::new(env::var(&var_name).map_err(|_| {
-                        format!("missing api_key_env '{var_name}' for openai_compatible backend")
-                    })?);
+                let reference = config.api_key.as_ref();
+                let api_key = if let Some(vault) =
+                    reference.and_then(aft_base::config::ApiKeyReference::vault)
+                {
+                    Some(OpenAiApiKey::Vault(vault.held()?))
+                } else if let Some(var_name) =
+                    reference.and_then(aft_base::config::ApiKeyReference::environment_variable)
+                {
+                    let key = zeroize::Zeroizing::new(
+                        aft_base::environment::non_empty_var(var_name).ok_or_else(|| format!(
+                            "Environment variable {var_name} is not set or is empty; ignoring semantic.api_key."
+                        ))?,
+                    );
                     let header = sensitive_bearer(key.as_bytes())
                         .map_err(|_| "openai compatible API key cannot be sent as a header")?;
                     Some(OpenAiApiKey::Standalone(header))
@@ -240,7 +279,7 @@ impl SemanticEmbeddingModel {
                     .base_url
                     .as_ref()
                     .ok_or_else(|| "base_url is required for ollama backend".to_string())?;
-                let base_url = normalize_base_url(raw)?;
+                let base_url = normalized_config_url(raw, config)?;
 
                 SemanticEmbeddingEngine::Ollama {
                     client: crate::platform_tls::blocking_client()?,
@@ -504,13 +543,20 @@ mod tests {
             model: "test-model".into(),
             base_url: Some(format!("http://{address}/v1")),
             api_key: Some(serde_json::from_str(r#""{vault:apikey:example}""#).unwrap()),
-            api_key_env: Some("AFT_SEMANTIC_TEST_UNSET_ENV_63CA0F".into()),
             ..SemanticBackendConfig::default()
         };
         config.attach_provider_vault(Some(&vault));
         let next_event = || events.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(next_event(), VaultCall::Read);
-        let held = config.semantic.api_key.as_ref().unwrap().held().unwrap();
+        let held = config
+            .semantic
+            .api_key
+            .as_ref()
+            .unwrap()
+            .vault()
+            .unwrap()
+            .held()
+            .unwrap();
         let read_deadline = Instant::now() + Duration::from_secs(15);
         while held.upgrade().unwrap().current().is_none() {
             assert!(
@@ -534,6 +580,32 @@ mod tests {
         let error = model.embed_query_cached("next query", budget).unwrap_err();
         assert!(error.contains("no usable embedding API key"), "{error}");
         assert!(events.try_recv().is_err(), "another request read the vault");
+    }
+
+    #[test]
+    fn config_provider_env_builds_a_sensitive_embedding_bearer() {
+        use aft_base::config_resolve::{resolve_config, ConfigTier};
+
+        let _lock = aft_base::test_env::process_env_lock();
+        std::env::set_var("AFT_EMBEDDING_CONFIG_TEST_KEY", "embedding-fixture-key");
+        let resolved = resolve_config(&[ConfigTier {
+            tier: "user".into(),
+            source: "user.jsonc".into(),
+            doc: r#"{"semantic":{"backend":"openai_compatible","base_url":"http://localhost:1/v1","api_key":"{env:AFT_EMBEDDING_CONFIG_TEST_KEY}"}}"#.into(),
+        }]);
+        let model = SemanticEmbeddingModel::from_config_for_query(&resolved.config.semantic);
+        std::env::remove_var("AFT_EMBEDDING_CONFIG_TEST_KEY");
+        assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
+        let model = model.unwrap();
+        let SemanticEmbeddingEngine::OpenAiCompatible {
+            api_key: Some(OpenAiApiKey::Standalone(header)),
+            ..
+        } = model.engine
+        else {
+            panic!("expected a standalone embedding bearer")
+        };
+        assert!(header.is_sensitive());
+        assert_eq!(header.as_bytes(), b"Bearer embedding-fixture-key");
     }
 
     #[test]

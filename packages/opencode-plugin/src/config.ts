@@ -180,8 +180,7 @@ const SemanticConfigSchema = z.object({
   model: z.string().trim().min(1).optional(),
   /** Base URL of the backend API endpoint. */
   base_url: z.string().trim().min(1).optional(),
-  /** Environment variable that contains the API key used by external backends. */
-  api_key_env: z.string().trim().min(1).optional(),
+  api_key: z.string().optional(),
   /**
    * Background embedding request floor in milliseconds. HTTP batch deadlines
    * scale above it from the successful per-item latency EMA.
@@ -224,8 +223,7 @@ const RerankConfigSchema = z.object({
   model: z.string().trim().min(1).optional(),
   /** Base URL of the "remote" endpoint (AFT appends /rerank; tei+ for TEI). User config only. */
   endpoint: z.string().trim().min(1).optional(),
-  /** Environment variable holding the "remote" endpoint's API key. User config only. */
-  api_key_env: z.string().trim().min(1).optional(),
+  api_key: z.string().optional(),
   /** How many leading results are reranked (default 20, at most 200). User config only. */
   top_n: z.number().int().positive().optional(),
   /** Reranking budget per search in milliseconds (default 1500). User config only. */
@@ -2327,7 +2325,7 @@ function projectRerankStrippedKeys(rerank: RerankConfig | undefined): string[] {
   const stripped: string[] = [];
   if (rerank.backend !== undefined && rerank.backend !== "off")
     stripped.push("search.rerank.backend");
-  for (const key of ["model", "endpoint", "api_key_env", "top_n", "timeout_ms"] as const) {
+  for (const key of ["model", "endpoint", "api_key", "top_n", "timeout_ms"] as const) {
     if (rerank[key] !== undefined) stripped.push(`search.rerank.${key}`);
   }
   return stripped;
@@ -2588,10 +2586,10 @@ export function loadAftConfig(projectDirectory: string): AftConfig {
     if (
       projectConfig.semantic?.backend !== undefined ||
       projectConfig.semantic?.base_url !== undefined ||
-      projectConfig.semantic?.api_key_env !== undefined
+      projectConfig.semantic?.api_key !== undefined
     ) {
       warn(
-        "Ignoring semantic.backend/base_url/api_key_env from project config (security: use user config for external backends)",
+        "Ignoring semantic.backend/base_url/api_key from project config (security: use user config for external backends)",
       );
     }
     const strippedLspKeys = getProjectLspStrippedKeys(projectConfig.lsp);

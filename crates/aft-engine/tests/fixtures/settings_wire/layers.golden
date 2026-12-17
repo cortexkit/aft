@@ -139,7 +139,6 @@
 /search: all
 /search/rerank: all
 /search/rerank/api_key: user
-/search/rerank/api_key_env: user
 /search/rerank/backend: all
 /search/rerank/endpoint: user
 /search/rerank/model: user
@@ -147,7 +146,6 @@
 /search/rerank/top_n: user
 /semantic: all
 /semantic/api_key: user
-/semantic/api_key_env: user
 /semantic/backend: user
 /semantic/base_url: user
 /semantic/max_batch_size: all

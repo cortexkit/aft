@@ -667,7 +667,8 @@ mod tests {
     // The user file remains trusted; the project file is untrusted and its
     // privileged fields are dropped after that harness selection.
 
-    const PRIVILEGED_DOC: &str = r#"{ "semantic": { "api_key_env": "SECRET_KEY" } }"#;
+    const PRIVILEGED_DOC: &str =
+        r#"{ "semantic": { "base_url": "https://user.example.test/v1" } }"#;
 
     #[test]
     fn user_file_privileged_field_is_trusted_project_file_is_dropped() {
@@ -681,7 +682,7 @@ mod tests {
         std::fs::create_dir_all(&project_cfg_dir).unwrap();
         std::fs::write(
             project_cfg_dir.join("aft.jsonc"),
-            r#"{ "semantic": { "api_key_env": "PROJECT_INJECTED" } }"#,
+            r#"{ "semantic": { "base_url": "{env:PROJECT_INJECTED}" } }"#,
         )
         .unwrap();
 
@@ -691,13 +692,13 @@ mod tests {
 
         // The user FILE's privileged value is honored.
         assert_eq!(
-            base.semantic.api_key_env.as_deref(),
-            Some("SECRET_KEY"),
+            base.semantic.base_url.as_deref(),
+            Some("https://user.example.test/v1"),
             "user-file privileged field must be trusted"
         );
         // The project FILE's attempt to override it is dropped.
         assert!(
-            dropped.iter().any(|d| d.key == "semantic.api_key_env"),
+            dropped.iter().any(|d| d.key == "semantic.base_url"),
             "project-file privileged field must be dropped by the resolver"
         );
     }

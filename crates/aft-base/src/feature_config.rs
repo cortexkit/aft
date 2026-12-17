@@ -288,7 +288,7 @@ fn removed_opencode_key_errors(map: &Map<String, Value>) -> Vec<String> {
 /// more recently (`bridge.hang_threshold`) are not
 /// listed: they are still translated, with a notice. Mirrors the TypeScript
 /// `REFUSED_RETIRED_PATHS`.
-pub const REFUSED_RETIRED_PATHS: [&str; 24] = [
+pub const REFUSED_RETIRED_PATHS: [&str; 26] = [
     "sandbox.enabled",
     "tool_surface",
     "hoist_builtin_tools",
@@ -312,6 +312,8 @@ pub const REFUSED_RETIRED_PATHS: [&str; 24] = [
     "views.callgraph_copies",
     "views.enabled",
     "worktree.ram_overlay",
+    "semantic.api_key_env",
+    "search.rerank.api_key_env",
     RETIRED_OUTSIDE_PROJECT.0,
 ];
 
@@ -475,13 +477,18 @@ fn nested_bool(map: &Map<String, Value>, container: &str, leaf: &str) -> Option<
 }
 
 fn has_path(map: &Map<String, Value>, path: &str) -> bool {
-    match path.split_once('.') {
-        Some((container, leaf)) => map
-            .get(container)
-            .and_then(Value::as_object)
-            .is_some_and(|inner| inner.contains_key(leaf)),
-        None => map.contains_key(path),
+    let mut block = map;
+    let mut parts = path.split('.').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            return block.contains_key(part);
+        }
+        let Some(child) = block.get(part).and_then(Value::as_object) else {
+            return false;
+        };
+        block = child;
     }
+    false
 }
 
 /// Whether a false retained runtime gate (backup/inspect/bash) is supplied.

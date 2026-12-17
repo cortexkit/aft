@@ -301,8 +301,15 @@ fn build_remote(inputs: &BuildInputs) -> Result<Option<SelectedBackend>, String>
     let backend = super::remote::RemoteReranker::new(
         endpoint,
         model.clone(),
-        config.api_key_env.clone(),
-        config.api_key.as_ref(),
+        config
+            .api_key
+            .as_ref()
+            .and_then(aft_base::config::ApiKeyReference::environment_variable)
+            .map(str::to_owned),
+        config
+            .api_key
+            .as_ref()
+            .and_then(aft_base::config::ApiKeyReference::vault),
         None,
     )
     .map_err(|error| error.skip_reason())?;

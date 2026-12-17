@@ -312,6 +312,8 @@ export const REFUSED_RETIRED_PATHS = [
   "views.callgraph_copies",
   "views.enabled",
   "worktree.ram_overlay",
+  "semantic.api_key_env",
+  "search.rerank.api_key_env",
   RETIRED_OUTSIDE_PROJECT[0],
 ] as const;
 
@@ -438,7 +440,7 @@ function hasPath(map: JsonRecord, path: string): boolean {
   const dot = path.indexOf(".");
   if (dot < 0) return Object.hasOwn(map, path);
   const container = map[path.slice(0, dot)];
-  return isRecord(container) && Object.hasOwn(container, path.slice(dot + 1));
+  return isRecord(container) && hasPath(container, path.slice(dot + 1));
 }
 
 function falseRuntimeGates(map: JsonRecord): string[] {
