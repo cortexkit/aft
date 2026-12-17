@@ -6223,6 +6223,63 @@ def local():
         }
     }
 
+    struct SameLineProvider(Vec<Symbol>);
+
+    impl LanguageProvider for SameLineProvider {
+        fn resolve_symbol(
+            &self,
+            file: &Path,
+            name: &str,
+        ) -> Result<Vec<SymbolMatch>, crate::error::AftError> {
+            Ok(self
+                .0
+                .iter()
+                .filter(|symbol| {
+                    symbol.name == name || qualified_symbol_name_with_separator(symbol, ".") == name
+                })
+                .cloned()
+                .map(|symbol| SymbolMatch {
+                    file: file.display().to_string(),
+                    symbol,
+                })
+                .collect())
+        }
+
+        fn list_symbols(&self, _file: &Path) -> Result<Vec<Symbol>, crate::error::AftError> {
+            Ok(self.0.clone())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn same_line_ctx(parents: &[Option<&str>]) -> AppContext {
+        let symbols = parents
+            .iter()
+            .enumerate()
+            .map(|(index, parent)| Symbol {
+                name: "held".into(),
+                kind: if parent.is_some() {
+                    SymbolKind::Method
+                } else {
+                    SymbolKind::Function
+                },
+                range: Range {
+                    start_line: 0,
+                    start_col: index as u32 * 10,
+                    end_line: 0,
+                    end_col: index as u32 * 10 + 9,
+                },
+                signature: Some("fn held()".into()),
+                scope_chain: parent.iter().map(|name| (*name).to_string()).collect(),
+                exported: false,
+                parent: parent.map(str::to_string),
+            })
+            .collect();
+        crate::test_context(Box::new(SameLineProvider(symbols)), Config::default())
+    }
+
     #[test]
     fn zoom_same_line_duplicate_names_are_not_offered_as_selectors() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -6232,7 +6289,7 @@ def local():
             "fn held() { let first = 1; } fn held() { let second = 2; }\n",
         )
         .unwrap();
-        let ctx = make_ctx();
+        let ctx = same_line_ctx(&[None, None]);
         for query in ["held", "held#L1"] {
             let ambiguous = zoom_fixture(&ctx, &path, query);
             assert_eq!(ambiguous["kind"], "ambiguous_symbol", "{ambiguous}");
@@ -6256,7 +6313,7 @@ def local():
         let temp_dir = tempfile::tempdir().unwrap();
         let path = temp_dir.path().join("owners.rs");
         std::fs::write(&path, "struct Views; impl Views { fn held(&self) {} fn held(&self) {} } fn held() { let module_marker = 1; }\n").unwrap();
-        let ctx = make_ctx();
+        let ctx = same_line_ctx(&[Some("Views"), Some("Views"), None]);
         let ambiguous = zoom_fixture(&ctx, &path, "held");
         assert_eq!(ambiguous["kind"], "ambiguous_symbol", "{ambiguous}");
         let candidates = ambiguous["candidates"].as_array().unwrap();
