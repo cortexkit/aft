@@ -665,7 +665,7 @@ async fn running_hold_restart_unknown_and_withdraw_are_honest() {
 
 /// Starts a held head-route shell call with `extra` merged into its
 /// arguments, drains the module while the command still runs, and returns the
-/// running task's ID with the `detached` error body the call received.
+/// running task's ID with the call's result body.
 async fn drained_head_shell(f: &Fixture, extra: Value, corr: u64) -> (String, Value) {
     f.ctx
         .update_config(|config| config.sandbox.profile.head = aft_base::config::SandboxMode::Off);
@@ -709,16 +709,18 @@ async fn drained_head_shell(f: &Fixture, extra: Value, corr: u64) -> (String, Va
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(reply.header.ty, FrameType::Error);
+    assert_eq!(reply.header.ty, FrameType::Response);
     (task, serde_json::from_slice(&reply.body).unwrap())
 }
 
-/// The runner shows the agent a refusal's code and message, not its detail,
-/// so a `detached` message must itself name the task the command became.
-fn assert_detached_names_task(body: &Value, task: &str) {
-    assert_eq!(body["code"], "detached", "{body}");
-    assert_eq!(body["detail"]["task_id"], task, "{body}");
-    let message = body["message"].as_str().unwrap();
+fn assert_drain_result_names_task(body: &Value, task: &str) {
+    assert_eq!(body["isError"], false, "{body}");
+    assert!(body.get("held").is_none(), "{body}");
+    let message = body["content"][0]["text"].as_str().unwrap();
+    assert_eq!(body["structuredContent"]["task_id"], task, "{body}");
+    assert_eq!(body["structuredContent"]["status"], "running", "{body}");
+    assert_eq!(body["structuredContent"]["output"], message, "{body}");
+    assert_eq!(body["structuredContent"]["mode"], "pipes", "{body}");
     assert!(
         message.starts_with(&format!(
             "call detached; command still running in the background as {task}. "
@@ -737,23 +739,23 @@ fn assert_detached_names_task(body: &Value, task: &str) {
 }
 
 #[tokio::test]
-async fn head_route_keeps_detached_even_when_it_declares_held_replies() {
+async fn head_route_returns_a_running_result_even_when_it_declares_held_replies() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     f.ctx.bash_background().set_db_pool(f.ctx.db().unwrap());
     let (task, body) = drained_head_shell(&f, json!({}), 9120).await;
-    assert_detached_names_task(&body, &task);
+    assert_drain_result_names_task(&body, &task);
 }
 
-/// A `wait: true` call held when AFT restarts is answered `detached`; the
-/// answer names the task so the caller can keep waiting on it.
+/// A `wait: true` call held when AFT restarts returns a running result that
+/// names the task so the caller can keep waiting on it.
 #[tokio::test]
 async fn drained_wait_call_names_its_task() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     f.ctx.bash_background().set_db_pool(f.ctx.db().unwrap());
     let (task, body) = drained_head_shell(&f, json!({"wait": true}), 9121).await;
-    assert_detached_names_task(&body, &task);
+    assert_drain_result_names_task(&body, &task);
 }
 
 /// A server-completed route holds a `background: true` launch rather than
@@ -766,7 +768,7 @@ async fn drained_background_launch_names_its_task() {
     f.ctx
         .update_config(|config| config.experimental_bash_background = true);
     let (task, body) = drained_head_shell(&f, json!({"background": true}), 9122).await;
-    assert_detached_names_task(&body, &task);
+    assert_drain_result_names_task(&body, &task);
 }
 
 #[tokio::test]

@@ -229,6 +229,7 @@ jobs:
           python3 -m unittest discover -s scripts/lib -p test_pr_search_descriptor.py -v
           python3 -m unittest discover -s scripts/lib -p test_landing_policy.py -v
           python3 -m unittest discover -s scripts/lib -p test_macos_failure_diagnostics.py -v
+          python3 -m unittest discover -s scripts/lib -p test_docker_ci_images.py -v
           bash scripts/train-push.test.sh
           bash scripts/land-pr.test.sh
           bash scripts/release-ci-gate.test.sh

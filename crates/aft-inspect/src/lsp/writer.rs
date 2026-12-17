@@ -6,10 +6,12 @@
 use std::io::{self, BufWriter};
 use std::process::ChildStdin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(all(test, unix))]
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, Sender};
+use crossbeam_channel::{bounded, select_biased, Sender};
 
 use super::{initialize_cancellation::InitializeCancellation, transport, LspError};
 
@@ -24,51 +26,71 @@ struct WriteJob {
 #[derive(Clone)]
 pub(crate) struct LspWriter {
     tx: Sender<WriteJob>,
+    close: Sender<()>,
     received: Arc<AtomicU64>,
     order: Arc<AtomicU64>,
     silent_at: Arc<AtomicU64>,
     #[cfg(all(test, unix))]
-    raw: Arc<Mutex<BufWriter<ChildStdin>>>,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl LspWriter {
     pub(crate) fn spawn(stdin: ChildStdin) -> io::Result<Self> {
         let (tx, rx) = bounded::<WriteJob>(1);
-        let raw = Arc::new(Mutex::new(BufWriter::new(stdin)));
-        let worker_raw = Arc::clone(&raw);
+        let (close, close_rx) = bounded(1);
+        #[cfg(all(test, unix))]
+        let write_lock = Arc::new(Mutex::new(()));
+        #[cfg(all(test, unix))]
+        let worker_lock = Arc::clone(&write_lock);
         let order = Arc::new(AtomicU64::new(0));
         let worker_order = Arc::clone(&order);
         std::thread::Builder::new()
             .name("aft-lsp-stdin".into())
             .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    let result = worker_raw
-                        .lock()
-                        .map_err(|_| LspError::Io(io::Error::other("writer lock poisoned")))
-                        .and_then(|mut writer| {
-                            // Check at dispatch, not at enqueue: a frame waiting in
-                            // the writer queue must not start after cancellation.
-                            if job.startup.as_ref().is_some_and(|s| s.deadline().is_some()) {
-                                return Err(LspError::ProjectClosed);
-                            }
-                            // Order actual FIFO dispatch, not time spent waiting
-                            // in the writer queue. Only successful sends expose
-                            // this fence to the synchronized document store.
-                            let sent_order = worker_order.fetch_add(1, Ordering::SeqCst) + 1;
-                            transport::write_message(&mut *writer, &job.payload)?;
-                            Ok(sent_order)
-                        });
+                let mut writer = BufWriter::new(stdin);
+                loop {
+                    let job = select_biased! {
+                        recv(close_rx) -> _ => break,
+                        recv(rx) -> job => match job {
+                            Ok(job) => job,
+                            Err(_) => break,
+                        },
+                    };
+                    let result = (|| {
+                        #[cfg(all(test, unix))]
+                        let _guard = worker_lock
+                            .lock()
+                            .map_err(|_| LspError::Io(io::Error::other("writer lock poisoned")))?;
+                        // Check at dispatch, not at enqueue: a frame waiting in
+                        // the writer queue must not start after cancellation.
+                        if job.startup.as_ref().is_some_and(|s| s.deadline().is_some()) {
+                            return Err(LspError::ProjectClosed);
+                        }
+                        // Order actual FIFO dispatch, not time spent waiting
+                        // in the writer queue. Only successful sends expose
+                        // this fence to the synchronized document store.
+                        let sent_order = worker_order.fetch_add(1, Ordering::SeqCst) + 1;
+                        transport::write_message(&mut writer, &job.payload)?;
+                        Ok(sent_order)
+                    })();
                     let _ = job.done.try_send(result);
                 }
             })?;
         Ok(Self {
             tx,
+            close,
             received: Arc::new(AtomicU64::new(1)),
             order,
             silent_at: Arc::new(AtomicU64::new(0)),
             #[cfg(all(test, unix))]
-            raw,
+            write_lock,
         })
+    }
+
+    /// Ask the worker to drop stdin even if reader or request clones still exist.
+    /// Do not wait: the worker may be stuck writing to a non-reading child.
+    pub(super) fn close_stdin(&self) {
+        let _ = self.close.try_send(());
     }
 
     pub(crate) fn received_count(&self) -> u64 {
@@ -200,9 +222,9 @@ impl LspWriter {
 
     #[cfg(all(test, unix))]
     pub(crate) fn poison_for_test(&self) {
-        let raw = Arc::clone(&self.raw);
+        let write_lock = Arc::clone(&self.write_lock);
         let _ = std::thread::spawn(move || {
-            let _guard = raw.lock().expect("writer lock");
+            let _guard = write_lock.lock().expect("writer lock");
             panic!("poison lsp writer for test");
         })
         .join();

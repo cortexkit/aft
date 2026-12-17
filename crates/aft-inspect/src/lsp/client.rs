@@ -28,6 +28,8 @@ pub(crate) const INTERACTIVE_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const HANDSHAKE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const BIOME_STARTUP_DRAIN_GRACE: Duration = Duration::from_millis(500);
+const PROXY_DISCONNECT_GRACE: Duration = Duration::from_millis(500);
 const STDERR_TAIL_LINES: usize = 64;
 const STDERR_LINE_BYTES: usize = 4 * 1024;
 /// How long an exit report waits for the stderr reader to hit end-of-file,
@@ -369,10 +371,18 @@ fn spawn_lsp_child(
     reclaim_root: Option<&Path>,
     root: &Path,
     kind: &ServerKind,
+    #[cfg(windows)] biome_launcher: bool,
 ) -> io::Result<(Child, super::child_registry::TrackedProcess)> {
     #[cfg(not(target_os = "linux"))]
     {
-        registry.spawn_tracked_child(&mut command, reclaim_root, Some(root), Some(kind))
+        registry.spawn_tracked_child(
+            &mut command,
+            reclaim_root,
+            Some(root),
+            Some(kind),
+            #[cfg(windows)]
+            biome_launcher,
+        )
     }
     #[cfg(target_os = "linux")]
     {
@@ -1188,6 +1198,7 @@ pub struct LspClient {
     /// `child.id()` later because Drop ordering with the Child can race.
     child_pid: u32,
     writer: LspWriter,
+    biome_startup_registration_sent: Option<Arc<AtomicBool>>,
 
     /// Pending request responses, keyed by request ID.
     pending: Arc<Mutex<PendingMap>>,
@@ -1385,7 +1396,28 @@ impl LspClient {
         };
         let worker_policy = rust_analyzer_permit.is_some();
         #[cfg(windows)]
+        let native_proxy =
+            if kind == ServerKind::Biome && crate::windows_command::is_batch_file(binary) {
+                let binary_override = env
+                    .iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case("BIOME_BINARY"))
+                    .last()
+                    .map(|(_, value)| value.into())
+                    .or_else(|| std::env::var_os("BIOME_BINARY"));
+                super::biome_windows::resolve_native_proxy(
+                    binary,
+                    std::env::consts::ARCH,
+                    binary_override.as_deref().map(Path::new),
+                )
+            } else {
+                None
+            };
+        #[cfg(windows)]
+        let binary = native_proxy.as_deref().unwrap_or(binary);
+        #[cfg(windows)]
         let is_batch_file = crate::windows_command::is_batch_file(binary);
+        #[cfg(windows)]
+        let biome_launcher = kind == ServerKind::Biome && is_batch_file;
         #[cfg(windows)]
         let mut command = if is_batch_file {
             crate::windows_command::batch_command(binary, args.iter())?
@@ -1483,20 +1515,26 @@ impl LspClient {
                 .join(" "),
             COMMAND_DISPLAY_BYTES,
         );
-        let (mut child, child_process) =
-            spawn_lsp_child(command, &child_registry, reclaim_root, &root, &kind).map_err(
-                |err| {
-                    // A spawn error from the OS names neither the program nor the
-                    // directory; both are what a reader needs to fix it.
-                    io::Error::new(
-                        err.kind(),
-                        format!(
-                            "failed to start `{command_display}` in {}: {err}",
-                            root.display()
-                        ),
-                    )
-                },
-            )?;
+        let (mut child, child_process) = spawn_lsp_child(
+            command,
+            &child_registry,
+            reclaim_root,
+            &root,
+            &kind,
+            #[cfg(windows)]
+            biome_launcher,
+        )
+        .map_err(|err| {
+            // A spawn error from the OS names neither the program nor the
+            // directory; both are what a reader needs to fix it.
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to start `{command_display}` in {}: {err}",
+                    root.display()
+                ),
+            )
+        })?;
         let child_pid = child.id();
 
         let (stdout, stdin, stderr) =
@@ -1534,6 +1572,9 @@ impl LspClient {
         let reader_allow_diagnostic_registration = Arc::clone(&allow_diagnostic_registration);
         let reader_pending = Arc::clone(&pending);
         let reader_writer = writer.clone();
+        let biome_startup_registration_sent =
+            (kind == ServerKind::Biome).then(|| Arc::new(AtomicBool::new(false)));
+        let reader_biome_registration = biome_startup_registration_sent.clone();
         let reader_watched_file_registrations = Arc::clone(&watched_file_registrations);
         let reader_kind = kind.clone();
         let reader_root = root.clone();
@@ -1665,9 +1706,23 @@ impl LspClient {
                             params.as_ref(),
                         );
                         if let Ok(payload) = serde_json::to_string(&response) {
+                            let biome_startup_registration =
+                                reader_biome_registration.as_deref().filter(|sent| {
+                                    method == "client/registerCapability"
+                                        && !sent.load(Ordering::Acquire)
+                                });
+                            let answered = if let Some(sent) = biome_startup_registration {
+                                // Biome waits for this final startup reply. A
+                                // queued write does not prove it preceded EOF.
+                                let written = reader_writer.send_ordered(payload).is_ok();
+                                sent.store(written, Ordering::Release);
+                                written
+                            } else {
+                                reader_writer.enqueue_bounded(payload)
+                            };
                             // The FIFO writer must queue registration acknowledgement
                             // before any caller can queue a diagnostic pull.
-                            if reader_writer.enqueue_bounded(payload)
+                            if answered
                                 && reader_allow_diagnostic_registration.load(Ordering::SeqCst)
                                 && method == "client/registerCapability"
                             {
@@ -1731,6 +1786,7 @@ impl LspClient {
             watched_epoch: 0,
             child_pid,
             writer,
+            biome_startup_registration_sent,
             pending,
             reopen_barriers,
             last_used_at: Instant::now(),
@@ -3141,8 +3197,7 @@ impl LspClient {
 
     fn shutdown_with_request_timeout(&mut self, request_timeout: Duration) -> Result<(), LspError> {
         if self.teardown == TeardownMode::DisconnectOnly {
-            self.disconnect_proxy();
-            return Ok(());
+            return self.disconnect_proxy();
         }
         let result = self.shutdown_child(request_timeout);
         if self.try_wait_child().ok().flatten().is_some() {
@@ -3262,20 +3317,67 @@ impl LspClient {
         stop_tracked_child(&self.child_registry, &self.child_process, &mut self.child);
     }
 
-    fn disconnect_proxy(&mut self) {
+    pub(super) fn wait_for_biome_startup_registration(&self, timeout: Duration) -> bool {
+        let Some(sent) = &self.biome_startup_registration_sent else {
+            return false;
+        };
+        let deadline = Instant::now() + timeout;
+        while !sent.load(Ordering::Acquire) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
+        true
+    }
+
+    fn disconnect_proxy(&mut self) -> Result<(), LspError> {
+        let launcher_error = self.child_process.proxy_launcher_reap_error();
         if self.state == ServerState::Exited {
-            return;
+            return launcher_error.map_or(Ok(()), Err);
         }
         let was_ready = self.state == ServerState::Ready;
-        self.stop_child();
+        if was_ready {
+            // If Biome is still waiting for a startup reply when the socket
+            // closes, its connection handler may never drop the session.
+            self.wait_for_biome_startup_registration(BIOME_STARTUP_DRAIN_GRACE);
+        }
+        // Biome forwards stdin EOF to its daemon socket. The stdout reader
+        // holds a writer clone until EOF itself, so dropping the client alone
+        // cannot send stdin EOF while the daemon still holds stdout open.
+        self.writer.close_stdin();
+        let exited = self.wait_for_exit(PROXY_DISCONNECT_GRACE).is_some() || {
+            // On Unix the verified group includes npm's proxy launcher and
+            // its native proxy, but not Biome's daemon, which uses setsid.
+            #[cfg(unix)]
+            self.child_registry.signal_client(&self.child_process, true);
+            // Do not use taskkill /T: the Windows daemon can be a descendant.
+            // The owned handle names the original child even if its PID is reused.
+            #[cfg(not(unix))]
+            let _ = self.child.kill();
+            self.wait_for_exit(PROXY_DISCONNECT_GRACE).is_some()
+        };
         self.state = ServerState::Exited;
+        if let Some(error) = launcher_error {
+            return Err(error);
+        }
+        if !exited {
+            return Err(LspError::ProxyNotReaped(format!(
+                "{} proxy pid={} was not reaped after closing stdin and attempting force termination",
+                self.kind.id_str(),
+                self.child_pid
+            )));
+        }
         if was_ready {
             crate::slog_info!(
-                "lsp disconnect-only teardown server={} root={}: finished ready proxy teardown without waiting for the shared daemon",
+                "lsp disconnect-only teardown server={} root={} pid={}: reaped ready proxy without waiting for the shared daemon",
                 self.kind.id_str(),
-                self.root.display()
+                self.root.display(),
+                self.child_pid,
             );
         }
+        Ok(())
     }
 
     /// Which part of its life this server is in, for exit reports.
@@ -3623,7 +3725,15 @@ impl Drop for LspClient {
             return;
         }
         if self.teardown == TeardownMode::DisconnectOnly {
-            self.disconnect_proxy();
+            if self.state != ServerState::Exited {
+                if let Err(err) = self.disconnect_proxy() {
+                    crate::slog_warn!(
+                        "lsp disconnect-only teardown server={} root={}: {err}",
+                        self.kind.id_str(),
+                        self.root.display(),
+                    );
+                }
+            }
         } else {
             self.stop_child();
         }
@@ -3685,8 +3795,8 @@ fn stderr_tail_to_string(tail: &VecDeque<String>) -> String {
         .join("\n")
 }
 
-/// Force-terminate an LSP child and its entire process group on Unix.
-/// On Windows, `taskkill /F /T` kills the process tree.
+/// Stop the child and its Unix process group or Windows process tree.
+/// For Biome on Windows, stop only the owned child to spare the shared daemon.
 ///
 /// Necessary because some LSP servers ship as npm-installed Node shims that
 /// spawn the real binary as a child. Killing only the wrapper PID leaves the
@@ -3730,7 +3840,15 @@ fn stop_tracked_child(
     }
     #[cfg(not(unix))]
     {
-        let _ = registry;
+        // A Biome transport failure can also land here before normal proxy
+        // teardown. Even then, do not follow the process tree to the daemon.
+        #[cfg(windows)]
+        if process.is_windows_biome() {
+            if child.kill().is_ok() {
+                let _ = child.wait();
+            }
+            return;
+        }
         aft_base::process::terminate_process(child);
         let _ = child.wait();
     }

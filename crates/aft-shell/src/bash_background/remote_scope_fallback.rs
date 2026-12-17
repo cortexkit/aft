@@ -57,6 +57,10 @@ impl BgTaskRegistry {
         }
         // Commit the switch to local before spawning. A crash before the PID
         // write must report an uncertain local start, never submit it again.
+        task.set_completion_secrets(
+            &mut state.metadata,
+            crate::sandbox_spawn::completion_secrets(&local.plan, &local.env),
+        );
         state.metadata.remote = None;
         state.metadata.local_fallback_started = true;
         state.metadata.started_at = unix_millis();

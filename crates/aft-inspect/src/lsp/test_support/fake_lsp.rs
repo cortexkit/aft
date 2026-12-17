@@ -25,7 +25,20 @@ const SOURCES: &[&str] = &[
 pub fn fake_server_binary() -> PathBuf {
     static BINARY: OnceLock<PathBuf> = OnceLock::new();
     BINARY
-        .get_or_init(|| build_in(&binary_cache::root()))
+        .get_or_init(|| {
+            // Archived CI shards share a prebuilt fixture rather than building
+            // it under the helper cache lock inside a timed test process.
+            if let Some(path) = std::env::var_os("AFT_TEST_FAKE_LSP_BINARY") {
+                let path = PathBuf::from(path);
+                assert!(
+                    path.is_absolute() && path.is_file(),
+                    "AFT_TEST_FAKE_LSP_BINARY must name an absolute file: {}",
+                    path.display()
+                );
+                return path;
+            }
+            build_in(&binary_cache::root())
+        })
         .clone()
 }
 
@@ -120,4 +133,37 @@ pub(crate) fn build_in(root: &Path) -> PathBuf {
         Ok(())
     })
     .expect("build shared fake LSP helper")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archived_helper_does_not_enter_the_local_build_cache() {
+        let executable = std::env::current_exe().unwrap();
+        let missing_rustc = tempfile::tempdir().unwrap();
+        let output = Command::new(&executable)
+            .args([
+                "--exact",
+                "lsp::test_support::fake_lsp::tests::resolve_archived_helper_in_child",
+                "--ignored",
+            ])
+            .env("AFT_TEST_FAKE_LSP_BINARY", &executable)
+            .env("RUSTC", missing_rustc.path().join("missing-rustc"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{stderr}"
+        );
+    }
+
+    #[test]
+    #[ignore = "subprocess entry point for the archived helper test"]
+    fn resolve_archived_helper_in_child() {
+        assert_eq!(fake_server_binary(), std::env::current_exe().unwrap());
+    }
 }

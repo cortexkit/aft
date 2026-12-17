@@ -538,6 +538,16 @@ pub fn finish_response(mut response: Response) -> Response {
     response
 }
 
+/// Redact the recorded failure without clearing it or changing its code.
+pub fn redact_failure_message(redact: impl FnOnce(&mut String)) {
+    if let Some(budget) = current() {
+        let mut failure = budget.failure.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(failure) = failure.as_mut() {
+            redact(&mut failure.message);
+        }
+    }
+}
+
 fn finish_response_without_skips(mut response: Response) -> Response {
     if matches!(
         response.data["code"].as_str(),

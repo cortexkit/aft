@@ -305,6 +305,8 @@ pub mod health_status {
     pub use super::super::route_test_fixtures::{route_identity, route_identity_with_harness};
 
     pub mod perf_sweep {
+        #[cfg(target_os = "linux")]
+        pub use super::super::super::perf_sweep::parse_proc_snapshot;
         pub use super::super::super::perf_sweep::{
             acquire, arguments, collect, iso_seconds, parse_log, summarize_profile, Args,
             LOG_BYTES, LOG_LINES, PROFILE_BYTES,

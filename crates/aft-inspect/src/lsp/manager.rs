@@ -919,9 +919,9 @@ impl IntoIterator for DrainedLspEvents {
 pub struct LspShutdownAllOutcome {
     pub graceful: usize,
     pub forced: usize,
-    /// Servers assigned to forced termination whose reap was not observed
-    /// before the budget ran out. Kill dispatch and reaping continue off the
-    /// caller's path; if this process exits first, the system reaps them.
+    /// Servers whose reap could not be verified, either because the budget
+    /// ran out or because only a proxy launcher could be tracked. Pending
+    /// kill dispatch and reaping continue off the caller's path.
     pub unreaped: usize,
     pub elapsed: Duration,
 }
@@ -3952,10 +3952,10 @@ impl LspManager {
         self.diagnostics.filtered_error_warning_counts(keep)
     }
 
-    /// Status-bar counts and readiness for the same set of files.
+    /// Status-bar counts and readiness for the selected producer/file reports.
     pub fn filtered_error_warning_counts_with_readiness(
         &self,
-        keep: impl FnMut(&std::path::Path) -> bool,
+        keep: impl FnMut(&ServerKey, &std::path::Path) -> bool,
     ) -> ((usize, usize), super::diagnostics::CountReadiness) {
         self.diagnostics
             .filtered_error_warning_counts_with_readiness(keep)

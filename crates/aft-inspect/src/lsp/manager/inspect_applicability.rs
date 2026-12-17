@@ -1,4 +1,5 @@
 use super::*;
+use crate::lsp::tsconfig_membership::TsconfigMembershipCache;
 
 /// A file can select several producers. Cache the associations along with the
 /// discovery result so overlapping roots and duplicate watcher events count once.
@@ -62,6 +63,38 @@ pub fn walk_inspect_area(
         include_tests,
         approved_folders,
     )?;
+    if scope_roots.is_some()
+        && walk
+            .candidates
+            .iter()
+            .any(|entry| entry.key.kind.is_typescript())
+    {
+        // A scoped file excluded by its config must not start TypeScript (and
+        // report a startup failure) just because another producer can check it.
+        let mut membership = TsconfigMembershipCache::new();
+        let mut examples = HashMap::new();
+        for (file, keys) in Arc::make_mut(&mut walk.inspect_files.0) {
+            if Instant::now() >= deadline {
+                return Err(ApplicabilityResolutionError::RequestDeadline {
+                    root: project_root.to_path_buf(),
+                });
+            }
+            keys.retain(|key| !membership.excludes_producer(file, key));
+            for key in keys.iter().filter(|key| key.kind.is_typescript()) {
+                examples.entry(key.clone()).or_insert(file);
+            }
+        }
+        walk.candidates.retain_mut(|candidate| {
+            if !candidate.key.kind.is_typescript() {
+                return true;
+            }
+            let Some(file) = examples.get(&candidate.key) else {
+                return false;
+            };
+            candidate.source_file.clone_from(file);
+            true
+        });
+    }
     if !include_tests {
         let project_root = crate::path_identity::canonicalize_normalized(project_root);
         let is_test_tree = |path: &Path| {
