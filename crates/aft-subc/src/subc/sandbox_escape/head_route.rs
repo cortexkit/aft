@@ -27,6 +27,7 @@ const WAIT: &str = "worker.escape_wait";
 const CANCEL: &str = "worker.escape_cancel";
 // Stored in the ask row, never sent to either recipient.
 const HEAD_OWNER: &str = "aft_worker_escape_head_owned";
+const HEAD_CANCEL_CAUSE: &str = "aft_worker_escape_head_cancel_cause";
 const REQUEST_RETRY_DELAYS: [Duration; 2] =
     [Duration::from_millis(250), Duration::from_millis(500)];
 /// Prefrontal holds one wait for at most this long.
@@ -191,7 +192,7 @@ enum Answer {
     Ran(String),
     Declined(Option<String>),
     Forward,
-    Withdrawn,
+    Tombstoned,
 }
 
 fn final_answer(reply: &Value) -> Option<Answer> {
@@ -236,13 +237,13 @@ fn decode(reply: &Value, waiting: Option<&RequestId>) -> Option<Answer> {
 #[derive(Clone, Copy)]
 pub(in crate::subc) enum RequestOrigin {
     New,
-    Retry,
+    Retry { cancelled_on_timeout: bool },
 }
 
 fn decode_request(reply: Result<Value, WireFailure>) -> Option<Answer> {
     match reply {
         Ok(body) => decode(&body, None),
-        Err(WireFailure::Refused(code)) if code == "request_withdrawn" => Some(Answer::Withdrawn),
+        Err(WireFailure::Refused(code)) if code == "request_withdrawn" => Some(Answer::Tombstoned),
         // A module error with an explicit code means no head accepted the request.
         Err(WireFailure::Refused(code)) if !code.trim().is_empty() => Some(Answer::Forward),
         Err(_) => None,
@@ -259,6 +260,12 @@ pub(in crate::subc) fn owns(request: &Value) -> bool {
 
 pub(super) fn mark_owned(request: &mut Value) {
     request[HEAD_OWNER] = json!(true);
+}
+
+pub(super) fn retry_origin(request: &Value) -> Option<RequestOrigin> {
+    owns(request).then(|| RequestOrigin::Retry {
+        cancelled_on_timeout: request[HEAD_CANCEL_CAUSE] == CancelCause::Expired.as_str(),
+    })
 }
 
 /// The head is asked only when the user chose it and the head's level for this
@@ -324,15 +331,13 @@ async fn request_head(
         } else {
             stopping
         };
-        if let Some((cancels, hold)) = stopping {
+        if let Some((cause, hold)) = stopping {
             if !sent && matches!(prep.head_request, Some(RequestOrigin::New)) {
                 discard(call, prep).await;
-            } else if cancels {
+            } else if let Some(cause) = cause {
                 // The head may own the request even though we have no id.
+                remember_cancel_cause(call, prep, cause).await;
                 match cancel(wire, route, CancelTarget::Key(&prep.call_key)).await {
-                    Cancel::Cancelled if !matches!(hold, Hold::Abandoned) => {
-                        return Ok(Answer::Withdrawn);
-                    }
                     Cancel::Cancelled | Cancel::Answered(Answer::Forward) => {
                         // A forward cannot file a card once the call has stopped.
                         discard(call, prep).await;
@@ -368,7 +373,7 @@ pub(in crate::subc) async fn ask(
     let Some(wire) = wire() else {
         return match origin {
             RequestOrigin::New => forward(call, prep).await,
-            RequestOrigin::Retry => Some(still_pending(call)),
+            RequestOrigin::Retry { .. } => Some(still_pending(call)),
         };
     };
     let route = HeadRoute {
@@ -383,9 +388,15 @@ pub(in crate::subc) async fn ask(
         let id = match answer {
             Answer::Pending(id) => id,
             Answer::Forward => return forward(call, prep).await,
-            Answer::Withdrawn => {
+            Answer::Tombstoned => {
                 discard(call, prep).await;
-                return Some(Hold::Answer(refused_answer(call, "access_withdrawn")));
+                let response = match origin {
+                    RequestOrigin::Retry {
+                        cancelled_on_timeout: true,
+                    } => expired_answer(call),
+                    _ => refused_answer(call, "access_withdrawn"),
+                };
+                return Some(Hold::Answer(response));
             }
             Answer::Ran(output) => {
                 let text = format!("{RAN_LINE}\n\n{output}");
@@ -408,8 +419,8 @@ pub(in crate::subc) async fn ask(
                 return Some(settle(call, prep, HEAD_DECLINED, response, text).await);
             }
         };
-        if let Some((cancels, hold)) = stop(call, route_hold, deadline) {
-            if cancels {
+        if let Some((cause, hold)) = stop(call, route_hold, deadline) {
+            if cause.is_some() {
                 cancel_stopped_call(call, prep, &*wire, &route, &id).await;
             }
             return Some(hold);
@@ -433,8 +444,8 @@ pub(in crate::subc) async fn ask(
             tokio::select! {
                 reply = &mut waiting => break reply,
                 _ = tokio::time::sleep(SIGNAL_POLL) => {
-                    if let Some((cancels, hold)) = stop(call, route_hold, deadline) {
-                        if cancels {
+                    if let Some((cause, hold)) = stop(call, route_hold, deadline) {
+                        if cause.is_some() {
                             cancel_stopped_call(call, prep, &*wire, &route, &id).await;
                         }
                         return Some(hold);
@@ -476,22 +487,73 @@ fn still_pending(call: &HeldCall) -> Hold {
     ))
 }
 
-/// Whether to stop waiting, whether to take the request back from the head,
-/// and how the call ends. A dropped connection or a module restart keeps the
-/// request: the retried call finds it again by its request key.
-fn stop(call: &HeldCall, route_hold: &RouteHold, deadline: Instant) -> Option<(bool, Hold)> {
+#[derive(Clone, Copy)]
+enum CancelCause {
+    Expired,
+    Withdrawn,
+}
+
+impl CancelCause {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Expired => "expired",
+            Self::Withdrawn => "withdrawn",
+        }
+    }
+}
+
+/// A stopped call keeps its reply even if the head confirms cancellation.
+/// Dropping the connection stops waiting without cancelling the request.
+fn stop(
+    call: &HeldCall,
+    route_hold: &RouteHold,
+    deadline: Instant,
+) -> Option<(Option<CancelCause>, Hold)> {
     match stop_signal(call, route_hold) {
-        Some(Stop::Detach) => return Some((false, Hold::Abandoned)),
-        Some(Stop::Withdraw) => return Some((true, Hold::Abandoned)),
+        Some(Stop::Detach) => return Some((None, Hold::Abandoned)),
+        Some(Stop::Withdraw) => return Some((Some(CancelCause::Withdrawn), Hold::Abandoned)),
         Some(Stop::RunEnded) => {
-            return Some((true, Hold::Answer(refused_answer(call, "access_withdrawn"))));
+            return Some((
+                Some(CancelCause::Withdrawn),
+                Hold::Answer(refused_answer(call, "access_withdrawn")),
+            ));
         }
         None => {}
     }
     if run_permission_budget(call).is_some_and(|budget| budget.remaining().is_zero()) {
-        return Some((true, Hold::Answer(refused_answer(call, ACCESS_TIMEOUT))));
+        return Some((
+            Some(CancelCause::Expired),
+            Hold::Answer(refused_answer(call, ACCESS_TIMEOUT)),
+        ));
     }
-    (Instant::now() >= deadline).then(|| (true, Hold::Answer(expired_answer(call))))
+    (Instant::now() >= deadline).then(|| {
+        (
+            Some(CancelCause::Expired),
+            Hold::Answer(expired_answer(call)),
+        )
+    })
+}
+
+/// A cancel reply can be lost too. Keep the first cause with the ask because
+/// the head's refusal on retry does not distinguish an expiry from a withdrawal.
+async fn remember_cancel_cause(call: &HeldCall, prep: &Prepared, cause: CancelCause) {
+    let key = prep.key.clone();
+    let call_key = prep.call_key.clone();
+    if let Err(error) = with_db(call, move |conn, _| {
+        if let Some(mut request) = asks::get(conn, &key)?
+            .filter(|row| row.call_key.as_deref() == Some(call_key.as_str()))
+            .and_then(|row| row.request)
+            .filter(|request| owns(request) && request.get(HEAD_CANCEL_CAUSE).is_none())
+        {
+            request[HEAD_CANCEL_CAUSE] = json!(cause.as_str());
+            asks::replace_request(conn, &key, &call_key, &request)?;
+        }
+        Ok(())
+    })
+    .await
+    {
+        log::warn!("sandbox escape head cancellation cause was not saved: {error}");
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

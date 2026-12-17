@@ -543,6 +543,38 @@ async fn head_route_retry_settles_a_tombstoned_key_as_withdrawn() {
 }
 
 #[tokio::test]
+async fn head_route_retry_preserves_the_expiry_that_tombstoned_the_key() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case::default());
+    s.fake.0.lock().unwrap().cancels.push_back(None);
+    let (key, response) = expire_lost_admission(&s).await;
+    assert_expired(&s, &key, &response);
+    assert_eq!(saved_asks(&s).len(), 1);
+
+    // A detached retry can change the history row without changing why the
+    // head cancelled the original request.
+    let (lose_reply, gate) = tokio::sync::oneshot::channel();
+    s.fake.0.lock().unwrap().lose_admission_reply = Some(gate);
+    let signal = PersistentCancelSignal::new();
+    let (running, _) = s.run_with(Some(signal.clone()));
+    s.wait_for_method("worker.escape_request", 2).await;
+    signal.cancel();
+    lose_reply.send(()).unwrap();
+    assert!(settle(running).await.is_none());
+    assert_eq!(s.record(&key).decision, "requested");
+
+    s.fake.0.lock().unwrap().admission_refusal = Some("request_withdrawn".into());
+    let (response, _) = settle(s.run()).await.unwrap();
+    assert_expired(&s, &key, &response);
+    let calls = s.fake.calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0], calls[2]);
+    assert_eq!(calls[0], calls[3]);
+    assert!(s.f.fake.calls("consent.request").is_empty());
+    assert!(saved_asks(&s).is_empty());
+}
+
+#[tokio::test]
 async fn head_route_exhausted_admission_recovery_keeps_the_request_for_later() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let s = start(Case {

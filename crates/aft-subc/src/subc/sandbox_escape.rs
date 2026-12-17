@@ -701,7 +701,7 @@ pub fn prepare(
         // A pending head request takes precedence over current routing and
         // card settings. No card has been displayed for it yet.
         if let (Some(call_key), Some(grant)) = (&record.call_key, &record.pending) {
-            if record.request.as_ref().is_some_and(head_route::owns) {
+            if let Some(origin) = record.request.as_ref().and_then(head_route::retry_origin) {
                 let request = request_params(call_key, grant, card_check);
                 let grant =
                     refreshed_grant(conn, &key, call_key, &request, grant.clone(), permission)?;
@@ -713,7 +713,7 @@ pub fn prepare(
                     request,
                     selector,
                     grant,
-                    head_request: Some(head_route::RequestOrigin::Retry),
+                    head_request: Some(origin),
                 }));
             }
         }
