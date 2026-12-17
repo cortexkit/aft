@@ -148,13 +148,76 @@ fn long_conflict_line_does_not_hide_the_next_file() {
     let reply = call_conflicts(&mut aft, json!({}));
     let text = response_text(&reply);
     assert!(text.contains(&format!("   2: {prefix}... (truncated)\n")));
-    let numbered_rust: String = rust_conflict
-        .lines()
-        .enumerate()
-        .map(|(i, line)| format!("{:>4}: {line}\n", i + 1))
-        .collect();
-    assert!(text.contains(&format!("[1 conflict] ──\n{}", numbered_rust.trim_end())));
+    assert!(text.contains(
+        "src/test.rs [1 conflict] ──\n── Lines 1-189 (ours: 92 lines, theirs: 94 lines) ──"
+    ));
+    assert!(text.contains("… 86 lines of ours left out; read lines 5-90 of this file to see them."));
+    assert!(
+        text.contains("… 88 lines of theirs left out; read lines 98-185 of this file to see them.")
+    );
+    assert!(text.contains(" 189: >>>>>>> theirs"));
     assert!(!text.contains("[output cut"));
+    assert!(!text.contains(" · narrow: "));
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn large_conflict_keeps_all_three_spans_and_points_to_omitted_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let file = "retired.txt";
+    create_merge_conflict(repo, file);
+    let mut content = String::from("<<<<<<< HEAD\n");
+    for i in 1..=1000 {
+        use std::fmt::Write as _;
+        writeln!(content, "old line {i:04} {}", "x".repeat(60)).unwrap();
+    }
+    content.push_str(concat!(
+        "=======\nreplacement\n>>>>>>> theirs\n",
+        "<<<<<<< HEAD\nsmall ours\n=======\nsmall theirs\n>>>>>>> theirs\n",
+        "<<<<<<< HEAD\n||||||| base\nsmall base\n=======\nother theirs\n>>>>>>> theirs\n",
+    ));
+    write_file(repo, file, &content);
+
+    let (aft, reply) = configure_and_conflicts(repo);
+    assert_eq!(reply["conflict_count"], 3);
+    assert_eq!(
+        reply["files"],
+        json!([{
+            "file": file,
+            "unmerged": true,
+            "regions": [
+                {"start_line": 1, "end_line": 1004, "ours_lines": 1000, "theirs_lines": 1},
+                {"start_line": 1005, "end_line": 1009, "ours_lines": 1, "theirs_lines": 1},
+                {"start_line": 1010, "end_line": 1015, "ours_lines": 0, "theirs_lines": 1, "base_lines": 1},
+            ],
+        }])
+    );
+    let text = response_text(&reply);
+    assert!(text.contains("── Lines 1-1004 (ours: 1000 lines, theirs: 1 line) ──"));
+    assert!(
+        text.contains("… 994 lines of ours left out; read lines 5-998 of this file to see them.")
+    );
+    for shown in [
+        "old line 0001",
+        "old line 0003",
+        "old line 0998",
+        "old line 1000",
+        "1003: replacement",
+    ] {
+        assert!(text.contains(shown), "missing {shown}");
+    }
+    for hidden in ["old line 0004", "old line 0997"] {
+        assert!(!text.contains(hidden), "unexpected {hidden}");
+    }
+    assert!(text.contains(concat!(
+        "── Lines 1005-1009 (ours: 1 line, theirs: 1 line) ──\n",
+        "1005: <<<<<<< HEAD\n1006: small ours\n1007: =======\n1008: small theirs\n1009: >>>>>>> theirs\n\n",
+        "── Lines 1010-1015 (ours: 0 lines, theirs: 1 line, base: 1 line) ──\n",
+        "1010: <<<<<<< HEAD\n1011: ||||||| base\n1012: small base\n",
+        "1013: =======\n1014: other theirs\n1015: >>>>>>> theirs",
+    )));
+    assert!(reply.get("lines_list_envelope").is_none());
     assert!(!text.contains(" · narrow: "));
     assert!(aft.shutdown().success());
 }
@@ -189,7 +252,9 @@ fn over_budget_conflicts_keep_each_file_and_allow_narrowing() {
         let (_, section) = text
             .split_once(&format!("── file-{i:02}.txt [2 marker regions] ──\n"))
             .expect("each file must be shown");
-        let section = section.split("\n── ").next().unwrap();
+        let section = section.split("\n\n── file-").next().unwrap();
+        assert!(section.contains("── Lines 1-83 (ours: 40 lines, theirs: 40 lines) ──"));
+        assert!(section.contains("── Lines 84-90 (ours: 1 line, theirs: 1 line, base: 1 line) ──"));
         for line in [
             "   1: <<<<<<< HEAD".to_string(),
             format!("   2: ours {i}"),
@@ -405,14 +470,20 @@ fn repository_root_marker_only_reply_matches_expected_bytes() {
                 "No merge conflicts found.\nChecked repo root: {}\n\n",
                 "Possible leftover conflict markers: 2 files, 2 regions\n\n",
                 "── packages/scope1/outside.txt [1 marker region] ──\n",
+                "── Lines 1-5 (ours: 1 line, theirs: 1 line) ──\n",
                 "   1: <<<<<<< HEAD\n   2: ours\n   3: =======\n   4: theirs\n   5: >>>>>>> branch\n\n",
                 "── packages/scope[1]/inside.txt [1 marker region] ──\n",
+                "── Lines 1-5 (ours: 1 line, theirs: 1 line) ──\n",
                 "   1: <<<<<<< HEAD\n   2: ours\n   3: =======\n   4: theirs\n   5: >>>>>>> branch"
             ), root),
             "file_count": 0,
             "conflict_count": 0,
             "unmerged_count": 0,
             "checked_root": root,
+            "files": [
+                {"file": OUTSIDE, "unmerged": false, "regions": [{"start_line": 1, "end_line": 5, "ours_lines": 1, "theirs_lines": 1}]},
+                {"file": INSIDE, "unmerged": false, "regions": [{"start_line": 1, "end_line": 5, "ours_lines": 1, "theirs_lines": 1}]},
+            ],
         }),
     );
     assert_eq!(
