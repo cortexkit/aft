@@ -577,7 +577,6 @@ const GIT_READERS: &[&str] = &[
     "log",
     "show",
     "diff",
-    "rev-parse",
     "ls-files",
     "ls-tree",
     "ls-remote",
@@ -596,7 +595,6 @@ const GIT_READERS: &[&str] = &[
     "diff-tree",
     "diff-files",
     "diff-index",
-    "merge-base",
     "count-objects",
     "check-ignore",
     "check-attr",
@@ -609,6 +607,11 @@ const GIT_READERS: &[&str] = &[
     "verify-commit",
     "verify-tag",
 ];
+
+// These inspect revisions without selecting a diff or refreshing the index.
+pub(super) fn git_revision_reader(subcommand: &str) -> bool {
+    matches!(subcommand, "merge-base" | "rev-parse")
+}
 
 /// Git's global options that take the next word as a value that is not a
 /// folder.
@@ -748,7 +751,7 @@ fn git(words: &[&str]) -> Vec<FolderWord> {
 /// that can also write (`branch --list`, `tag -l`, `remote -v`,
 /// `stash list`, `worktree list`, `config --get`).
 fn git_reads(subcommand: &str, rest: &[&str]) -> bool {
-    if GIT_READERS.contains(&subcommand) {
+    if git_revision_reader(subcommand) || GIT_READERS.contains(&subcommand) {
         return true;
     }
     match subcommand {
