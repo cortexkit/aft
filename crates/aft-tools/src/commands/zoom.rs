@@ -2335,8 +2335,17 @@ fn resolve_zoom_symbol(
     }
 
     let downloaded = crate::data_layer::grammar::downloaded_language(path);
-    let lookup_exact =
-        |name: &str| resolve_code_zoom_name(provider, path, name, lang, downloaded, anchor_line);
+    // Swift argument labels can identify a method even when a same-line
+    // top-level function is an exact match for the unqualified base name.
+    let defer_exact = lang == Some(LangId::Swift) && name.contains('(');
+    let lookup_exact = |name: &str| {
+        let matches = resolve_code_zoom_name(provider, path, name, lang, downloaded, anchor_line)?;
+        Ok::<_, crate::error::AftError>(if defer_exact {
+            matches
+        } else {
+            prefer_exact_qualified_name(matches, name, lang, anchor_line)
+        })
+    };
     let lookup = |name: &str| {
         let mut matches = lookup_exact(name)?;
         // Only the owner path takes part; generic and parameter text keep
@@ -2408,12 +2417,22 @@ fn resolve_zoom_symbol(
                 .cloned()
                 .collect();
             if !literal.is_empty() {
-                return Ok(literal);
+                return Ok(prefer_exact_qualified_name(
+                    literal,
+                    base,
+                    lang,
+                    anchor_line,
+                ));
             }
         }
         if let Some(arguments) = swift::parse_selector(base, text) {
             if arguments.is_empty_prefix() {
-                return Ok(matches);
+                return Ok(prefer_exact_qualified_name(
+                    matches,
+                    base,
+                    lang,
+                    anchor_line,
+                ));
             }
             let root = swift_zoom_tree(analysis, file, path, source)?.root_node();
             let declarations = matches.iter().filter_map(|candidate| {
@@ -2425,10 +2444,20 @@ fn resolve_zoom_symbol(
                 .map(|(candidate, _)| candidate.clone())
                 .collect();
             if !selected.is_empty() {
-                return Ok(selected);
+                return Ok(prefer_exact_qualified_name(
+                    selected,
+                    base,
+                    lang,
+                    anchor_line,
+                ));
             }
             if arguments.allows_base_fallback() {
-                return Ok(matches);
+                return Ok(prefer_exact_qualified_name(
+                    matches,
+                    base,
+                    lang,
+                    anchor_line,
+                ));
             }
             // A wrong label can still identify one in-file declaration by its
             // name. Don't choose between overloads or return a same-named property.
@@ -2441,7 +2470,12 @@ fn resolve_zoom_symbol(
             }
             return Ok(selected);
         }
-        return Ok(matches);
+        return Ok(prefer_exact_qualified_name(
+            matches,
+            base,
+            lang,
+            anchor_line,
+        ));
     }
 
     if base == name || base == without_generics {
@@ -2488,16 +2522,25 @@ fn resolve_code_zoom_name(
         add_outline_owner_matches(provider, path, name, lang, &mut matches)?;
     }
     retain_zoom_line(&mut matches, anchor_line);
+    Ok(matches)
+}
+
+fn prefer_exact_qualified_name(
+    mut matches: Vec<SymbolMatch>,
+    name: &str,
+    lang: Option<LangId>,
+    anchor_line: Option<u32>,
+) -> Vec<SymbolMatch> {
     if anchor_line.is_some() && matches.len() > 1 {
         let mut exact = matches.iter().enumerate().filter(|(_, candidate)| {
             ambiguity_qualified_name(&candidate.symbol, lang, ".") == name
                 || ambiguity_qualified_name(&candidate.symbol, lang, "::") == name
         });
         if let (Some((index, _)), None) = (exact.next(), exact.next()) {
-            return Ok(vec![matches.swap_remove(index)]);
+            return vec![matches.swap_remove(index)];
         }
     }
-    Ok(matches)
+    matches
 }
 
 fn retain_zoom_line(matches: &mut Vec<SymbolMatch>, anchor_line: Option<u32>) {
@@ -3851,6 +3894,18 @@ mod tests {
                 "{selector}: {result}"
             );
         }
+
+        let same_labels =
+            "struct Views { func held(using x: Int) {} }; func held(using x: Int) {}\n";
+        let same_labels_path = dir.path().join("same_labels.swift");
+        std::fs::write(&same_labels_path, same_labels).unwrap();
+        let result = zoom_fixture(&ctx, &same_labels_path, "held(using:)#L1");
+        assert_eq!(result["success"], true, "{result}");
+        assert_eq!(
+            result["range"]["start_col"],
+            same_labels.rfind("func held(using").unwrap() + 1,
+            "{result}"
+        );
     }
 
     #[test]
