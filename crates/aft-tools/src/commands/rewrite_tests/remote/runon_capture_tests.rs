@@ -372,15 +372,17 @@ async fn runon_capture_names_only_the_writer_in_a_mixed_overlap() {
 #[tokio::test]
 async fn runon_capture_warns_for_a_write_through_an_outside_hard_link() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    let outside_dir = tempfile::tempdir().unwrap();
-    let outside = outside_dir.path().canonicalize().unwrap().join("outside");
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("checkout");
+    fs::create_dir(&root).unwrap();
     fs::write(root.join("tracked.txt"), "fixture\n").unwrap();
     // The outside name is the checkout's tracked.txt under a second name, so
-    // writing it edits the checkout even though the target is outside.
-    fs::hard_link(root.join("tracked.txt"), &outside).unwrap();
-    let writer = format!("printf 'edited during copy\\n' > '{}'", outside.display());
-    let done = run_overlaps_in(&root, &[(&writer, None, true)]).await;
+    // writing it edits the checkout even though the target is outside. The
+    // command names it relative to the checkout so it stays short enough to
+    // be saved and shown in full.
+    fs::hard_link(root.join("tracked.txt"), base.join("outside")).unwrap();
+    let writer = "printf 'edited during copy\\n' > ../outside";
+    let done = run_overlaps_in(&root, &[(writer, None, true)]).await;
     assert_eq!(
         fs::read_to_string(root.join("tracked.txt")).unwrap(),
         "edited during copy\n"
