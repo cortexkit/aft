@@ -102,7 +102,7 @@ fn may_write_in_cwd(node: Node<'_>, source: &str) -> bool {
 
 /// A program name with no quoting, escaping, expansion or folder: `./cat`
 /// or `bin/ls` runs a file from the folder itself.
-fn plain_program(raw: &str) -> bool {
+pub(super) fn plain_program(raw: &str) -> bool {
     raw == "["
         || (!raw.is_empty()
             && raw.bytes().all(|byte| {
