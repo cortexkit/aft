@@ -428,6 +428,10 @@ fn semantic_paths(
     })
 }
 
+pub(super) fn has_semantic_paths(view: &CheckoutView) -> bool {
+    semantic_paths(view.current_state()).next().is_some()
+}
+
 fn meaning_gap<'a>(
     state: &'a CheckoutState,
     callgraph: bool,
@@ -683,6 +687,22 @@ impl Members {
         Ok(subset)
     }
 
+    fn empty(view: &CheckoutView, generation: Generation) -> Self {
+        Self {
+            memory_epoch: view.memory_epoch_counter(),
+            view: view.text_generation(),
+            parse_gaps: view.parse_gaps_identity(),
+            generation,
+            files: Vec::new(),
+            members: Vec::new(),
+            file_of: Vec::new(),
+            chunk_of: Vec::new(),
+            set: None,
+            subset: Mutex::new(None),
+            coverage: Coverage::default(),
+        }
+    }
+
     fn build(view: &CheckoutView, loaded: &Loaded, max_files: usize) -> Result<Self, DataError> {
         #[cfg(any(test, feature = "test-support"))]
         STATUS_MEMBER_BUILDS.with(|count| count.set(count.get() + 1));
@@ -692,22 +712,8 @@ impl Members {
             view.root()
                 .join(native_path(path).expect("surveyed paths have a native form"))
         };
-        let mut members = Self {
-            memory_epoch: view.memory_epoch_counter(),
-            view: view.text_generation(),
-            parse_gaps: view.parse_gaps_identity(),
-            generation: loaded.generation,
-            files: Vec::new(),
-            members: Vec::new(),
-            file_of: Vec::new(),
-            chunk_of: Vec::new(),
-            set: None,
-            subset: Mutex::new(None),
-            coverage: Coverage {
-                files: surveyed.len(),
-                ..Coverage::default()
-            },
-        };
+        let mut members = Self::empty(view, loaded.generation);
+        members.coverage.files = surveyed.len();
         for file in &surveyed {
             let coverage = &mut members.coverage;
             if let Some(reason) = &file.gap {
@@ -831,6 +837,17 @@ impl std::fmt::Debug for MeaningSnapshot {
 }
 
 impl MeaningSnapshot {
+    /// With no semantic paths, there are no vectors to read and no model to identify.
+    pub(super) fn empty(view: &CheckoutView) -> Self {
+        Self {
+            loaded: Arc::new(Loaded::empty()),
+            members: Arc::new(Members::empty(view, Generation::EMPTY)),
+            root: view.root().to_path_buf(),
+            dimensions: 0,
+            synapse_default_pin: None,
+        }
+    }
+
     pub(super) fn synapse_default_pin(&self) -> Option<&crate::synapse_embed::SynapseIdentity> {
         self.synapse_default_pin.as_deref()
     }
