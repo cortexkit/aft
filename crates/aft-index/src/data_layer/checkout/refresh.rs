@@ -85,6 +85,9 @@ impl Checkout {
             crate::alloc_trace::Label::CALLGRAPH_REFRESH,
             Some(&self.root),
         );
+        // The ceiling counts what this refresh allocates, here and in the
+        // pool tasks it starts, not what the rest of the daemon does meanwhile.
+        let _metered = guard.enter();
         checkpoint()?;
         let result = self.refresh_inner(building, guard, || {
             self.family_records().unwrap_or_default()
