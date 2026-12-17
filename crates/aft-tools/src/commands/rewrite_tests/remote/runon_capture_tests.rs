@@ -334,63 +334,112 @@ async fn runon_capture_ignores_background_promoted_other_checkout_and_other_sess
 #[tokio::test]
 async fn runon_capture_warns_if_overlapping_command_edits_a_copied_file() {
     let command = "printf 'edited during copy\\n' > tracked.txt";
-    let done = run_with_overlap(command, Some("tracked.txt")).await;
+    let done = run_with_overlaps(&[(command, Some("tracked.txt"), true)]).await;
     assert_warning(&done, Some("Copied while another command in this checkout was still running (`printf 'edited during copy\\n' > tracked.txt`); its changes may be missing from the job."));
 }
 
 #[tokio::test]
 async fn runon_capture_does_not_warn_for_read_only_overlap_that_refreshes_the_index() {
-    let done = run_with_overlap("git status --porcelain", Some(".git/index")).await;
+    let done = run_with_overlaps(&[("git status --porcelain", Some(".git/index"), false)]).await;
     assert_warning(&done, None);
 }
 
 #[tokio::test]
-async fn runon_capture_warns_if_overlapping_commands_changes_are_unknown() {
-    let done = run_with_overlap("git status --porcelain", None).await;
+async fn runon_capture_warns_for_git_status_without_watcher_evidence() {
+    let done = run_with_overlaps(&[("git status --porcelain", None, true)]).await;
     assert_warning(&done, Some("Copied while another command in this checkout was still running (`git status --porcelain`); its changes may be missing from the job."));
 }
 
-async fn run_with_overlap(command: &str, observed_path: Option<&str>) -> BgTaskSnapshot {
+#[tokio::test]
+async fn runon_capture_does_not_warn_for_proven_read_only_overlap_without_a_watcher() {
+    let done = run_with_overlaps(&[("set -eu; git rev-parse --show-toplevel", None, false)]).await;
+    assert_warning(&done, None);
+}
+
+#[tokio::test]
+async fn runon_capture_warns_for_unmodeled_overlap_without_a_watcher() {
+    let done = run_with_overlaps(&[("eval 'printf optional'", None, true)]).await;
+    assert_warning(&done, Some("Copied while another command in this checkout was still running (`eval 'printf optional'`); its changes may be missing from the job."));
+}
+
+#[tokio::test]
+async fn runon_capture_names_only_the_writer_in_a_mixed_overlap() {
+    let writer = "printf 'edited during copy\\n' > tracked.txt";
+    let done = run_with_overlaps(&[("printf reader", None, false), (writer, None, true)]).await;
+    assert_warning(&done, Some("Copied while another command in this checkout was still running (`printf 'edited during copy\\n' > tracked.txt`); its changes may be missing from the job."));
+}
+
+#[tokio::test]
+async fn runon_capture_warns_for_a_write_through_an_outside_hard_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("checkout");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("tracked.txt"), "fixture\n").unwrap();
+    // The outside name is the checkout's tracked.txt under a second name, so
+    // writing it edits the checkout even though the target is outside. The
+    // command names it relative to the checkout so it stays short enough to
+    // be saved and shown in full.
+    fs::hard_link(root.join("tracked.txt"), base.join("outside")).unwrap();
+    let writer = "printf 'edited during copy\\n' > ../outside";
+    let done = run_overlaps_in(&root, &[(writer, None, true)]).await;
+    assert_eq!(
+        fs::read_to_string(root.join("tracked.txt")).unwrap(),
+        "edited during copy\n"
+    );
+    assert_warning(&done, Some(&format!("Copied while another command in this checkout was still running (`{writer}`); its changes may be missing from the job.")));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runon_capture_warns_for_a_write_after_parent_traversal_through_a_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("checkout");
+    let subdir = root.join("subdir");
+    let outside = base.join("out");
+    fs::create_dir_all(&subdir).unwrap();
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&subdir, outside.join("link")).unwrap();
+
+    let writer = "printf hi > ../out/link/../new.txt";
+    let done = run_overlaps_in(&root, &[(writer, None, true)]).await;
+    assert_eq!(fs::read_to_string(root.join("new.txt")).unwrap(), "hi");
+    assert_warning(&done, Some(&format!("Copied while another command in this checkout was still running (`{writer}`); its changes may be missing from the job.")));
+}
+
+async fn run_with_overlaps(commands: &[(&str, Option<&str>, bool)]) -> BgTaskSnapshot {
+    let dir = tempfile::tempdir().unwrap();
+    run_overlaps_in(&dir.path().canonicalize().unwrap(), commands).await
+}
+
+async fn run_overlaps_in(root: &Path, commands: &[(&str, Option<&str>, bool)]) -> BgTaskSnapshot {
     use crate::bash_background::TaskSlot::Foreground;
     let daemon = daemon(Script::CaptureCheckoutThenGate, "exec-remote/v1").await;
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = root.to_owned();
     let ctx = remote_test_context(&root);
     let job = start_runon(&ctx, &daemon);
     tokio::time::timeout(Duration::from_secs(30), daemon.output_gate().notified())
         .await
         .expect("runner must read the tracked file before acceptance");
-    let capture = observed_path.map(|path| {
-        // Feed the watcher journal directly so the shell and acceptance gates
-        // don't depend on the operating system's event delivery timing.
-        let journal = Arc::new(Journal::default());
-        let capture = Capture::begin(
-            root.clone(),
-            journal.clone(),
-            crate::config::BashChangedFiles::List,
-            true,
-        );
-        test_fixture::event(
-            &journal,
-            &root,
-            path,
-            notify::EventKind::Modify(notify::event::ModifyKind::Data(
-                notify::event::DataChange::Content,
-            )),
-        );
-        capture
-    });
-    let local = test_fixture::with_capture_for_spawn(capture, || {
-        local_command(&ctx, &root, "session", Foreground, command)
-    });
-    let local_done = terminal(ctx.bash_background(), &local).await;
-    assert_eq!(local_done.exit_code, Some(0), "{local_done:?}");
-    assert_eq!(local_done.changed_files.is_some(), observed_path.is_some());
-    if observed_path == Some("tracked.txt") {
-        assert_eq!(
-            fs::read_to_string(root.join("tracked.txt")).unwrap(),
-            "edited during copy\n"
-        );
+    let mut warned = Vec::new();
+    for &(command, observed_path, warns) in commands {
+        let capture = observed_path.map(|path| watcher_capture(&root, path));
+        let local = test_fixture::with_capture_for_spawn(capture, || {
+            local_command(&ctx, &root, "session", Foreground, command)
+        });
+        let local_done = terminal(ctx.bash_background(), &local).await;
+        assert_eq!(local_done.exit_code, Some(0), "{local_done:?}");
+        assert_eq!(local_done.changed_files.is_some(), observed_path.is_some());
+        if observed_path == Some("tracked.txt") {
+            assert_eq!(
+                fs::read_to_string(root.join("tracked.txt")).unwrap(),
+                "edited during copy\n"
+            );
+        }
+        if warns {
+            warned.push((local, command));
+        }
     }
     daemon.acceptance_gate().notify_one();
     let done = terminal(ctx.bash_background(), &job).await;
@@ -398,10 +447,35 @@ async fn run_with_overlap(command: &str, observed_path: Option<&str>) -> BgTaskS
         done.output_preview.lines().any(|line| line == "fixture"),
         "{done:?}"
     );
-    if observed_path != Some(".git/index") {
-        assert_saved_overlaps(ctx.bash_background(), &job, &[(&local, command)]);
+    if !warned.is_empty() {
+        let warned: Vec<_> = warned
+            .iter()
+            .map(|(id, command)| (id.as_str(), *command))
+            .collect();
+        assert_saved_overlaps(ctx.bash_background(), &job, &warned);
     }
     done
+}
+
+fn watcher_capture(root: &Path, path: &str) -> Arc<Capture> {
+    // Feed the watcher journal directly so the shell and acceptance gates
+    // don't depend on the operating system's event delivery timing.
+    let journal = Arc::new(Journal::default());
+    let capture = Capture::begin(
+        root.to_owned(),
+        journal.clone(),
+        crate::config::BashChangedFiles::List,
+        true,
+    );
+    test_fixture::event(
+        &journal,
+        root,
+        path,
+        notify::EventKind::Modify(notify::event::ModifyKind::Data(
+            notify::event::DataChange::Content,
+        )),
+    );
+    capture
 }
 
 // Tests run in parallel in one process. Had these fixtures shared the default
@@ -437,21 +511,18 @@ async fn runon_capture_warns_with_one_name_and_counts_other_overlapping_tasks() 
     assert_waiting_for_editor(&wait, &daemon).await;
     wait.expire();
     daemon.wait_for_requests("exec.run", 1).await;
-    let second = local_command(&ctx, &root, "session", Foreground, "printf second");
+    let second_command = "eval 'printf second'";
+    let second = local_command(&ctx, &root, "session", Foreground, second_command);
     terminal(ctx.bash_background(), &second).await;
     daemon.acceptance_gate().notify_one();
 
-    let shown = if first < second {
-        HOLD
-    } else {
-        "printf second"
-    };
+    let shown = if first < second { HOLD } else { second_command };
     let done = terminal(ctx.bash_background(), &job).await;
     assert_warning(&done, Some(&format!("Copied while another command in this checkout was still running (`{shown}` and 1 more); its changes may be missing from the job.")));
     assert_saved_overlaps(
         ctx.bash_background(),
         &job,
-        &[(&first, HOLD), (&second, "printf second")],
+        &[(&first, HOLD), (&second, second_command)],
     );
     fs::write(root.join(".release-editor"), "").unwrap();
     terminal(ctx.bash_background(), &first).await;
@@ -465,7 +536,10 @@ async fn runon_capture_shortens_a_long_command_on_a_character_boundary() {
     let ctx = remote_test_context(dir.path());
     let job = start_runon(&ctx, &daemon);
     daemon.wait_for_requests("exec.run", 1).await;
-    let command = format!("printf '%s' '{}'\nprintf second-line", "é".repeat(100));
+    let command = format!(
+        "printf '%s' '{}'\neval 'printf second-line'",
+        "é".repeat(100)
+    );
     let local = local_command(&ctx, dir.path(), "session", Foreground, &command);
     terminal(ctx.bash_background(), &local).await;
     daemon.acceptance_gate().notify_one();
