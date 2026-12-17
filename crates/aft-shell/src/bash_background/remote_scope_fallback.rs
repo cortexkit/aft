@@ -142,7 +142,14 @@ impl BgTaskRegistry {
         let start_capture = || {
             (!task.holds_background_slot.load(Ordering::Acquire)
                 && task.local_capture_command.get().is_none())
-            .then(|| runon_capture::LocalCommand::start(task, &metadata.workdir, &metadata.command))
+            .then(|| {
+                runon_capture::LocalCommand::start(
+                    task,
+                    &metadata.workdir,
+                    &metadata.command,
+                    super::super::super::BashShell::Bash,
+                )
+            })
         };
         // An ungated child can edit the checkout as soon as it spawns. Keep
         // the guard here until launch succeeds so setup errors unregister it.
