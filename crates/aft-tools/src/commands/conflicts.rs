@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::context::AppContext;
@@ -16,6 +17,7 @@ use render::{render_conflicts, FileSection};
 
 /// Number of context lines to show before and after each conflict block.
 const CONTEXT_LINES: usize = 3;
+const MIN_MARKER_WIDTH: usize = 7;
 
 /// A single parsed conflict region within a file.
 struct ConflictRegion {
@@ -23,6 +25,43 @@ struct ConflictRegion {
     start_line: usize,
     /// 1-based line number of the `>>>>>>>` marker.
     end_line: usize,
+    base_marker: Option<usize>,
+    separator: Option<usize>,
+}
+
+#[derive(serde::Serialize)]
+struct ConflictSpan {
+    start_line: usize,
+    end_line: usize,
+    ours_lines: usize,
+    theirs_lines: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_lines: Option<usize>,
+}
+
+impl ConflictRegion {
+    fn ours(&self) -> Range<usize> {
+        self.start_line + 1..self.base_marker.or(self.separator).unwrap_or(self.end_line)
+    }
+
+    fn theirs(&self) -> Range<usize> {
+        self.separator.map_or(self.end_line, |line| line + 1)..self.end_line
+    }
+
+    fn base(&self) -> Option<Range<usize>> {
+        self.base_marker
+            .map(|line| line + 1..self.separator.unwrap_or(self.end_line))
+    }
+
+    fn span(&self) -> ConflictSpan {
+        ConflictSpan {
+            start_line: self.start_line,
+            end_line: self.end_line,
+            ours_lines: self.ours().len(),
+            theirs_lines: self.theirs().len(),
+            base_lines: self.base().map(|lines| lines.len()),
+        }
+    }
 }
 
 /// Resolve the git toplevel containing `base_path`, which may be a file or directory.
@@ -198,27 +237,72 @@ fn discover_conflicted_files(
     Ok((toplevel, files, unmerged_files, sweep_error))
 }
 
-/// Parse a file's content and find all conflict regions (marker line numbers).
+/// Parse a file's content and find all conflict regions and their side boundaries.
+///
+/// Git writes every marker of one conflict at the same width (seven unless the
+/// `conflict-marker-size` attribute says otherwise), so a marker-like line of a
+/// different width is ordinary content. A line that opens a conflict but is
+/// never followed by a same-width separator and closer is content too: the scan
+/// drops that candidate and resumes on the line after it, so a stray opener
+/// cannot hide a real conflict further down.
+///
+/// A dropped candidate ends at the next opener or closer of its own width (or
+/// at the end of the file), so each line is re-read at most once per distinct opener
+/// width.
 fn find_conflict_regions(content: &str) -> Vec<ConflictRegion> {
+    let lines: Vec<&str> = content.lines().collect();
     let mut regions = Vec::new();
-    let mut current_start: Option<usize> = None;
+    let mut idx = 0;
+    while idx < lines.len() {
+        let width = marker_width(lines[idx], '<');
+        if width >= MIN_MARKER_WIDTH {
+            if let Some(region) = parse_conflict_region(&lines, idx, width) {
+                // `end_line` is 1-based, so it is also the index of the line
+                // after the closer.
+                idx = region.end_line;
+                regions.push(region);
+                continue;
+            }
+        }
+        idx += 1;
+    }
+    regions
+}
 
-    for (idx, line) in content.lines().enumerate() {
+/// Read one conflict whose opener sits at index `open` with markers `width`
+/// characters wide. Returns `None` when the opener is not a complete conflict:
+/// another same-width opener or the end of the file comes before the closer,
+/// or the closer arrives without a separator.
+fn parse_conflict_region(lines: &[&str], open: usize, width: usize) -> Option<ConflictRegion> {
+    let mut region = ConflictRegion {
+        start_line: open + 1,
+        end_line: open + 1,
+        base_marker: None,
+        separator: None,
+    };
+    for (idx, line) in lines.iter().enumerate().skip(open + 1) {
         let line_num = idx + 1; // 1-based
-        if line.starts_with("<<<<<<<") {
-            current_start = Some(line_num);
-        } else if line.starts_with(">>>>>>>") {
-            if let Some(start) = current_start {
-                regions.push(ConflictRegion {
-                    start_line: start,
-                    end_line: line_num,
-                });
-                current_start = None;
+        if marker_width(line, '<') == width {
+            return None;
+        }
+        if marker_width(line, '>') == width {
+            region.end_line = line_num;
+            return region.separator.is_some().then_some(region);
+        }
+        if region.separator.is_none() {
+            if region.base_marker.is_none() && marker_width(line, '|') == width {
+                region.base_marker = Some(line_num);
+            } else if line.len() == width && marker_width(line, '=') == width {
+                region.separator = Some(line_num);
             }
         }
     }
+    None
+}
 
-    regions
+/// Number of leading `marker` characters on `line`.
+fn marker_width(line: &str, marker: char) -> usize {
+    line.len() - line.trim_start_matches(marker).len()
 }
 
 /// Handle a `git_conflicts` request.
@@ -302,6 +386,7 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
             "conflict_count": 0,
             "unmerged_count": unmerged_files.len(),
             "checked_root": checked_root,
+            "files": [],
         });
         if let Some(sweep_error) = sweep_error {
             if let Some(data) = data.as_object_mut() {
@@ -313,6 +398,7 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
     }
 
     let mut sections = Vec::new();
+    let mut files_with_regions = Vec::new();
     let mut total_conflicts = 0;
     let mut files_with_conflicts = 0;
     let mut possible_regions = 0;
@@ -368,6 +454,11 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
             possible_regions += regions.len();
         }
 
+        files_with_regions.push(serde_json::json!({
+            "file": display_path,
+            "unmerged": unmerged,
+            "regions": regions.iter().map(ConflictRegion::span).collect::<Vec<_>>(),
+        }));
         sections.push(FileSection::from_regions(
             &display_path,
             &content,
@@ -428,6 +519,7 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
         "conflict_count": total_conflicts,
         "unmerged_count": unmerged_files.len(),
         "checked_root": checked_root,
+        "files": files_with_regions,
     });
     if let Some(data) = data.as_object_mut() {
         if let Some(envelope) = envelope {
@@ -565,6 +657,147 @@ after
         assert_eq!(regions.len(), 1);
         assert_eq!(regions[0].start_line, 2);
         assert_eq!(regions[0].end_line, 8);
+    }
+
+    #[test]
+    fn test_find_conflict_regions_exact_marker_width_preserves_ours_underline() {
+        let content = format!(
+            "<<<<<<< HEAD\nTitle\n========\n{}=======\nreplacement\n>>>>>>> branch\n",
+            "old text\n".repeat(45)
+        );
+        let regions = find_conflict_regions(&content);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].separator, Some(49));
+        let output = format_file_conflicts("page.txt", &content, &regions, 0);
+        assert!(output.contains("── Lines 1-51 (ours: 47 lines, theirs: 1 line) ──"));
+        assert!(output.contains("   3: ========\n"));
+        assert!(output.contains("  49: =======\n  50: replacement\n"));
+    }
+
+    #[test]
+    fn test_find_conflict_regions_exact_marker_width_matches_diff3() {
+        let content = concat!(
+            "<<<<<<<<< HEAD\n",
+            "ours\n",
+            "========\n",
+            "==========\n",
+            "||||||| not the base\n",
+            "|||||||||| not the base\n",
+            ">>>>>>> not the end\n",
+            ">>>>>>>>>> not the end\n",
+            "||||||||| base\n",
+            "ancestor\n",
+            "=========\n",
+            "theirs\n",
+            ">>>>>>>>> branch\n",
+        );
+        let regions = find_conflict_regions(content);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].end_line, 13);
+        assert_eq!(regions[0].base_marker, Some(9));
+        assert_eq!(regions[0].separator, Some(11));
+        let output = format_file_conflicts("diff3.txt", content, &regions, 0);
+        assert!(output.contains("── Lines 1-13 (ours: 7 lines, theirs: 1 line, base: 1 line) ──"));
+    }
+
+    #[test]
+    fn test_find_conflict_regions_wider_opener_inside_ours_is_content() {
+        let content = concat!(
+            "before\n",
+            "<<<<<<< HEAD\n",
+            "<<<<<<<< example\n",
+            "ours\n",
+            "=======\n",
+            "theirs\n",
+            ">>>>>>> branch\n",
+            "after\n",
+        );
+        let regions = find_conflict_regions(content);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].start_line, 2);
+        assert_eq!(regions[0].separator, Some(5));
+        assert_eq!(regions[0].end_line, 7);
+        let output = format_file_conflicts("example.txt", content, &regions, 0);
+        assert!(output.contains("── Lines 2-7 (ours: 2 lines, theirs: 1 line) ──"));
+        assert!(output.contains("   3: <<<<<<<< example\n"));
+    }
+
+    #[test]
+    fn test_find_conflict_regions_wider_markers_inside_theirs_are_content() {
+        let content = concat!(
+            "<<<<<<< HEAD\n",
+            "ours\n",
+            "=======\n",
+            "<<<<<<<<< nested example\n",
+            "theirs\n",
+            ">>>>>>>>> nested example\n",
+            ">>>>>>> branch\n",
+        );
+        let regions = find_conflict_regions(content);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].start_line, 1);
+        assert_eq!(regions[0].separator, Some(3));
+        assert_eq!(regions[0].end_line, 7);
+        let output = format_file_conflicts("example.txt", content, &regions, 0);
+        assert!(output.contains("── Lines 1-7 (ours: 1 line, theirs: 3 lines) ──"));
+    }
+
+    #[test]
+    fn test_find_conflict_regions_stray_wider_opener_does_not_hide_later_conflict() {
+        let content = concat!(
+            "<<<<<<<< example\n",
+            "intro\n",
+            "<<<<<<< HEAD\n",
+            "ours\n",
+            "=======\n",
+            "theirs\n",
+            ">>>>>>> branch\n",
+            "after\n",
+        );
+        let regions = find_conflict_regions(content);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].start_line, 3);
+        assert_eq!(regions[0].separator, Some(5));
+        assert_eq!(regions[0].end_line, 7);
+    }
+
+    #[test]
+    fn test_find_conflict_regions_wider_opener_and_closer_without_separator_are_content() {
+        // The eight-wide pair has no eight-wide separator, so it is not a
+        // conflict and must not absorb the real seven-wide one between them.
+        let content = concat!(
+            "<<<<<<<< example\n",
+            "<<<<<<< HEAD\n",
+            "<<<<<<<< nested example\n",
+            "ours\n",
+            "=======\n",
+            "theirs\n",
+            ">>>>>>> branch\n",
+            ">>>>>>>> example\n",
+        );
+        let regions = find_conflict_regions(content);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].start_line, 2);
+        assert_eq!(regions[0].separator, Some(5));
+        assert_eq!(regions[0].end_line, 7);
+    }
+
+    #[test]
+    fn test_find_conflict_regions_unclosed_opener_before_conflict_is_content() {
+        let content = concat!(
+            "<<<<<<< stray\n",
+            "text\n",
+            "<<<<<<< HEAD\n",
+            "ours\n",
+            "=======\n",
+            "theirs\n",
+            ">>>>>>> branch\n",
+            "<<<<<<< dangling\n",
+        );
+        let regions = find_conflict_regions(content);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].start_line, 3);
+        assert_eq!(regions[0].end_line, 7);
     }
 
     #[test]
