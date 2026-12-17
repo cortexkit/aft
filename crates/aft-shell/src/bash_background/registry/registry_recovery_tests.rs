@@ -835,9 +835,9 @@ fn project_replay_examined_across_new_binds() {
         let session = format!("replay-history-{owner}");
         for index in 0..600 {
             let task_id = format!("bash-{:016x}", owner * 600 + index);
-            let paths = task_paths(storage.path(), &session, &task_id).unwrap();
+            let layout = create_task_layout(storage.path(), &session, &task_id).unwrap();
             let mut metadata = PersistedTask::starting(
-                task_id.clone(),
+                task_id,
                 session.clone(),
                 "fixture".to_string(),
                 project.path().to_path_buf(),
@@ -847,14 +847,17 @@ fn project_replay_examined_across_new_binds() {
                 true,
             );
             if index == 0 {
-                write_running_project_task(storage.path(), project.path(), &session, &task_id);
-                metadata = read_task(&paths.json).unwrap();
+                metadata.status = BgTaskStatus::Running;
+                // This replay-only fixture does not signal the recorded PID.
+                metadata.child_pid = Some(std::process::id());
+                fs::write(&layout.paths.stdout, "still running\n").unwrap();
+                fs::write(&layout.paths.stderr, "").unwrap();
             } else {
                 metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
                 metadata.completion_delivered = true;
-                write_task(&paths.json, &metadata).unwrap();
             }
-            let row = metadata.to_bash_task_row("opencode", &paths).unwrap();
+            write_task_at(&layout, &metadata).unwrap();
+            let row = metadata.to_bash_task_row("opencode", &layout.paths).unwrap();
             crate::db::bash_tasks::upsert_bash_task(&tx, &row).unwrap();
         }
     }
