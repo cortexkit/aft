@@ -1009,10 +1009,7 @@ mod bash_background {
                 let _ = legacy.send(frame);
             }
         }))));
-        restarted
-            .bash_background()
-            .replay_session_for_project(f.dir.path(), "shell-session", f.root.as_path())
-            .unwrap();
+        replay_startup_task(&f, &restarted, &key);
         let executor = Arc::new(Executor::new());
         executor.register_actor(f.root.clone(), restarted);
         let (service, wire, mut calls) =
@@ -1020,9 +1017,10 @@ mod bash_background {
         *service.wire.write() = None;
         reconcile(&service, wire, &executor).await.unwrap();
         assert!(matches!(call(&mut calls).await, (Request::List(_), None)));
-        assert!(
-            matches!(call(&mut calls).await, (Request::Sync(sync), None) if sync.open == [key.clone()])
-        );
+        let (Request::Sync(sync), None) = call(&mut calls).await else {
+            panic!("expected unscoped Sync after List");
+        };
+        assert_eq!(sync.open, [key.clone()], "Sync.open");
         let result = call(&mut calls).await;
         if cancel {
             assert!(matches!(result, (Request::Cancel(cancel), None) if cancel.key == key));
@@ -1212,6 +1210,13 @@ mod bash_background {
                 ..Default::default()
             },
         ));
+        replay_startup_task(f, &restarted, key);
+        let executor = Arc::new(Executor::new());
+        executor.register_actor(f.root.clone(), restarted.clone());
+        (executor, restarted)
+    }
+
+    fn replay_startup_task(f: &Fixture, restarted: &AppContext, key: &str) {
         let registry = restarted.bash_background();
         let storage = f.dir.path();
         let root = f.root.as_path();
@@ -1222,7 +1227,7 @@ mod bash_background {
             .unwrap();
         assert!(registry.project_replay_pending(storage, root));
         assert!(!registry.task_registration_exists(key));
-        // The provider recovers known tasks by ID before reconciling awaited
+        // Daemon startup recovers tracked tasks by ID before reconciling awaited
         // work, even when the bounded project scan did not reach them.
         registry
             .recover_watch_task(storage, "shell-session", key, Some(root), None)
@@ -1231,9 +1236,6 @@ mod bash_background {
             registry.task_registration_exists(key),
             "fixture task was not replayed"
         );
-        let executor = Arc::new(Executor::new());
-        executor.register_actor(f.root.clone(), restarted.clone());
-        (executor, restarted)
     }
 
     async fn unlisted_mark_is_retired(opening: bool) {

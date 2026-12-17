@@ -4,9 +4,16 @@ use std::{
 };
 
 use super::{scan_in_launch_shell, windows_launch_syntax, ExecutableNames, WindowsShell};
-use crate::bash_permissions::{
-    indirect::ShellSyntax, scan::scan_with_syntax, PermissionAsk, PermissionKind,
+use crate::{
+    access_policy::{
+        directory_scope::with_directory_scope_probe_answer, AccessOperation, GrantKind,
+    },
+    bash_permissions::{
+        indirect::ShellSyntax, scan::scan_with_syntax, PermissionAsk, PermissionKind,
+    },
 };
+
+const PROBE_TIMEOUT: Result<bool, &'static str> = Err("directory probe timed out");
 
 fn fixture() -> (tempfile::TempDir, PathBuf) {
     let scratch = std::env::current_dir().unwrap().join("target");
@@ -36,15 +43,20 @@ fn powershell_asks(
     )
 }
 
-fn assert_parity(project: &Path, cases: &[(&str, &str)]) {
+fn bash_path_ask(source: &str, project: &Path) -> PermissionAsk {
+    scan_with_syntax(source, project, project, None, ShellSyntax::Bash)
+        .into_iter()
+        .find(|ask| ask.kind == PermissionKind::ExternalDirectory)
+        .unwrap_or_else(|| panic!("Bash fixture should name an external path: {source}"))
+}
+
+fn assert_parity(project: &Path, cases: &[(&str, &str)], answer: Result<bool, &'static str>) {
     for (source, bash) in cases {
-        let expected = scan_with_syntax(bash, project, project, None, ShellSyntax::Bash);
-        let expected = expected
-            .iter()
-            .find(|ask| ask.kind == PermissionKind::ExternalDirectory)
-            .unwrap_or_else(|| panic!("Bash fixture should name an external path: {expected:?}"));
+        let expected = with_directory_scope_probe_answer(answer, || bash_path_ask(bash, project));
         for shell in [WindowsShell::Pwsh, WindowsShell::Powershell] {
-            let actual = powershell_asks(source, project, shell, None);
+            let actual = with_directory_scope_probe_answer(answer, || {
+                powershell_asks(source, project, shell, None)
+            });
             let [path, command] = actual.as_slice() else {
                 panic!("{source}: expected an external ask and a command ask, got {actual:?}");
             };
@@ -72,6 +84,7 @@ fn native_file_operands_ask_like_bash() {
                 "rm -f -option/../../outside/skip.txt ../outside/x.txt",
             ),
         ],
+        Ok(true),
     );
 }
 
@@ -126,34 +139,66 @@ fn reader_cmdlet_operands_ask_like_bash_cat() {
             ("dir ../outside", "cat ../outside"),
             ("gci ../outside", "cat ../outside"),
         ],
+        Ok(true),
     );
 }
 
 #[test]
 fn existing_targets_and_new_write_paths_ask_like_bash() {
+    let cases = [
+        (
+            "touch ../outside/existing.txt",
+            "touch ../outside/existing.txt",
+        ),
+        (
+            "Get-Content ../outside/existing.txt",
+            "cat ../outside/existing.txt",
+        ),
+        (
+            "Set-Content ../outside/new.txt fixture",
+            "touch ../outside/new.txt",
+        ),
+        (
+            "Write-Output fixture > ../outside/redirect.txt",
+            "echo fixture > ../outside/redirect.txt",
+        ),
+    ];
+    for answer in [PROBE_TIMEOUT, Ok(true)] {
+        // Use a fresh directory so a cached answer cannot hide the other case.
+        let (_fixture, project) = fixture();
+        fs::write(project.join("../outside/existing.txt"), b"fixture").unwrap();
+        assert_parity(&project, &cases, answer);
+    }
+}
+
+#[test]
+fn directory_probe_timeout_then_success_changes_offer_not_target() {
     let (_fixture, project) = fixture();
     fs::write(project.join("../outside/existing.txt"), b"fixture").unwrap();
-    assert_parity(
-        &project,
-        &[
-            (
-                "touch ../outside/existing.txt",
-                "touch ../outside/existing.txt",
-            ),
-            (
-                "Get-Content ../outside/existing.txt",
-                "cat ../outside/existing.txt",
-            ),
-            (
-                "Set-Content ../outside/new.txt fixture",
-                "touch ../outside/new.txt",
-            ),
-            (
-                "Write-Output fixture > ../outside/redirect.txt",
-                "echo fixture > ../outside/redirect.txt",
-            ),
-        ],
+    let source = "touch ../outside/existing.txt";
+
+    let bash = with_directory_scope_probe_answer(PROBE_TIMEOUT, || bash_path_ask(source, &project));
+    let powershell = with_directory_scope_probe_answer(Ok(true), || {
+        powershell_asks(source, &project, WindowsShell::Pwsh, None)
+    });
+    let [path, _] = powershell.as_slice() else {
+        panic!("expected a PowerShell path ask and command ask: {powershell:?}");
+    };
+    assert_eq!(path.kind, PermissionKind::ExternalDirectory);
+    assert_eq!(path.targets, bash.targets);
+    let [target] = bash.targets.as_slice() else {
+        panic!("expected one Bash target: {bash:?}");
+    };
+    assert!(target.path.ends_with("outside/existing.txt"));
+    assert_eq!(target.kind, GrantKind::File);
+    assert_eq!(target.operation, AccessOperation::Write);
+    assert_eq!(bash.patterns, [target.path.to_string_lossy().into_owned()]);
+    assert_eq!(
+        path.patterns,
+        [format!("{}/*", target.path.parent().unwrap().display())]
     );
+    assert_eq!(bash.always, bash.patterns);
+    assert_eq!(path.always, path.patterns);
 }
 
 #[test]
