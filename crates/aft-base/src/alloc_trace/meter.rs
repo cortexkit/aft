@@ -107,14 +107,16 @@ fn live_of(word: u64) -> i64 {
 #[inline(never)]
 pub(super) fn credit(id: MeterId, delta: isize) {
     let generation = id.generation();
-    let _ = TABLE[id.slot()]
-        .word
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
-            (generation_of(word) == generation).then(|| {
-                let live = live_of(word).saturating_add(delta as i64);
-                pack(generation, live.clamp(LIVE_MIN, LIVE_MAX))
-            })
-        });
+    let word = &TABLE[id.slot()].word;
+    let mut previous = word.load(Ordering::Relaxed);
+    while generation_of(previous) == generation {
+        let live = live_of(previous).saturating_add(delta as i64);
+        let next = pack(generation, live.clamp(LIVE_MIN, LIVE_MAX));
+        match word.compare_exchange_weak(previous, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(observed) => previous = observed,
+        }
+    }
 }
 
 /// Counts `delta` toward the thread's open meter and returns the bytes the

@@ -345,6 +345,7 @@ fn account_traced(delta: isize) {
 
 /// Counts `delta` toward this thread's meter only. For the test allocator,
 /// which reports labels separately and only while a probe asks it to.
+#[cfg(any(test, feature = "test-support"))]
 #[inline(always)]
 pub(crate) fn account_meter(delta: isize) {
     let (meter, owed) = THREAD.with(|thread| {
@@ -361,6 +362,7 @@ pub(crate) fn account_meter(delta: isize) {
 }
 
 /// Adds `delta` to the current label's pending bytes on this thread.
+#[cfg(any(test, feature = "test-support"))]
 #[inline(always)]
 fn account(delta: isize) {
     THREAD.with(|thread| account_label(thread, delta));
