@@ -213,6 +213,8 @@ struct ArtifactLifecycleState {
     active_builds: usize,
     cancellation_requested: bool,
     checkpoint_acknowledged: bool,
+    #[cfg(test)]
+    entered_checkpoint_wait: bool,
 }
 
 impl Default for ArtifactLifecycle {
@@ -329,6 +331,10 @@ impl ArtifactLifecycle {
         let mut state = self.state.lock();
         if state.checkpoint_acknowledged {
             return true;
+        }
+        #[cfg(test)]
+        {
+            state.entered_checkpoint_wait = true;
         }
         self.checkpoint_acknowledged.wait_for(&mut state, timeout);
         state.checkpoint_acknowledged
@@ -1616,10 +1622,11 @@ mod tests {
         let state = lifecycle.state.lock();
         assert_eq!(state.active_builds, 1);
         assert!(!state.checkpoint_acknowledged);
+        assert!(state.entered_checkpoint_wait);
     }
 
     #[test]
-    fn bind_revokes_admission_and_checkpoint_join_is_bounded() {
+    fn bind_revokes_admission_without_waiting_for_checkpoint() {
         let storage = tempdir().unwrap();
         let root_dir = tempdir().unwrap();
         let roots = StandingRoots::default();
@@ -1628,21 +1635,23 @@ mod tests {
             vec![root(root_dir.path(), vec![IndexKind::Search])],
         );
         roots.reconcile(&cfg).unwrap();
-        let build = roots
-            .admit_build(root_dir.path().to_str().unwrap())
-            .unwrap();
-        let before = std::time::Instant::now();
-        roots
-            .begin_case_a_bind(root_dir.path().to_str().unwrap())
-            .unwrap();
+        let literal = root_dir.path().to_str().unwrap();
+        let build = roots.admit_build(literal).unwrap();
+        roots.begin_case_a_bind(literal).unwrap();
+        assert!(roots.admit_build(literal).is_none());
+        {
+            // The build cannot acknowledge cancellation until this thread reaches
+            // its checkpoint. The marker also catches a join that already timed out.
+            let state = build.lifecycle.state.lock();
+            assert!(!state.checkpoint_acknowledged);
+            assert!(
+                !state.entered_checkpoint_wait,
+                "starting the bind must not wait for the build's checkpoint"
+            );
+        }
         assert!(build.checkpoint());
-        assert!(roots
-            .wait_for_case_a_checkpoint(root_dir.path().to_str().unwrap())
-            .unwrap());
-        assert!(before.elapsed() < Duration::from_secs(2));
-        assert!(roots
-            .admit_build(root_dir.path().to_str().unwrap())
-            .is_none());
+        assert!(roots.wait_for_case_a_checkpoint(literal).unwrap());
+        assert!(!build.lifecycle.state.lock().entered_checkpoint_wait);
     }
 }
 
