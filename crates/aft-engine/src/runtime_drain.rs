@@ -2076,8 +2076,7 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
         {
             let interval = watcher_counters.begin_rescan(rescan_reason);
             wait_on_watcher_rescan_gate_for_test(ctx);
-            let app = ctx.app();
-            let db = app.db();
+            let db = ctx.database_for_background_observation();
             crate::watcher_filter::persist_watcher_observations(
                 &root,
                 &watcher_counters,

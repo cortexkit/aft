@@ -24,7 +24,11 @@ pub mod call_ledger;
 pub mod catalog_edit_modes;
 pub mod codemode_owners;
 pub mod compression_events;
-#[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
+#[cfg(any(
+    debug_assertions,
+    feature = "test-timing-hooks",
+    feature = "test-hooks"
+))]
 pub mod contention_probe;
 pub mod deferred_checkpoint;
 pub mod display_records;
@@ -712,6 +716,8 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
 
     if mode == OpenMode::SingleAttempt {
         // Request-path retries must not repeat the deferred ten-second wait.
+        #[cfg(feature = "test-hooks")]
+        contention_probe::wait_for_single_attempt_release();
         let mut conn = TrackedConnection::open(path, SqliteStore::AftDb)?;
         apply_pragmas_with_timeout(&conn, TOOL_RETRY_BUSY_WAIT)?;
         run_migrations(&mut conn)?;

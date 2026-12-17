@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["standalone-database-retry"],
+  "note": "Move standalone SQLite reopens off the stdin dispatch loop and test read availability while a reopen is held. No search ranking or routing changes."
+}

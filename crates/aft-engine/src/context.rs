@@ -31,6 +31,7 @@ pub(crate) use aft_base::test_support::memory_walk::memory_walk_now_for_test;
 #[cfg(feature = "test-support")]
 pub(crate) use aft_base::test_support::memory_walk::with_memory_walk_clock_for_test;
 
+mod database_retry;
 mod status_bar_todos;
 mod watcher_changes;
 mod watcher_drain_phase;
@@ -1844,7 +1845,7 @@ pub struct App {
     /// One process-wide handle for the current AFT database. Every project
     /// actor points at this handle so roots do not open duplicate SQLite/WAL
     /// descriptors for the same database.
-    db: parking_lot::Mutex<Option<(PathBuf, Arc<Mutex<TrackedConnection>>)>>,
+    db: parking_lot::Mutex<database_retry::AppDbSlot>,
     grant_revokes: Arc<aft_shell::late_result_bus::grant_revokes::Gate>,
     /// The authenticated module connection's endpoint, independent of model
     /// backend configuration. Consumer routes must use this same daemon.
@@ -1956,50 +1957,6 @@ impl App {
                 })
                 .collect(),
         )
-    }
-
-    /// Return the process-shared database handle, opening it only when the
-    /// requested path is not already resident. The connection mutex serializes
-    /// transactions from all roots; callers never hold the App lock while using
-    /// the returned connection.
-    pub fn open_db(
-        &self,
-        path: &Path,
-    ) -> Result<Arc<Mutex<TrackedConnection>>, crate::db::OpenError> {
-        self.open_db_with_mode(path, crate::db::OpenMode::Deferred)
-    }
-
-    pub fn open_db_with_mode(
-        &self,
-        path: &Path,
-        mode: crate::db::OpenMode,
-    ) -> Result<Arc<Mutex<TrackedConnection>>, crate::db::OpenError> {
-        let key = database_path_key(path);
-        let mut slot = lock_database_slot(&self.db, mode)?;
-        if let Some((existing_path, conn)) = slot.as_ref() {
-            if existing_path == &key {
-                return Ok(Arc::clone(conn));
-            }
-        }
-
-        let created = !path.exists();
-        let conn = Arc::new(Mutex::new(crate::db::open_with_mode(path, mode)?));
-        crate::db::deferred_checkpoint::register_shared(&conn);
-        *slot = Some((key, Arc::clone(&conn)));
-        aft_base::scope_watch_events::context_changed();
-        drop(slot);
-        if created {
-            // The startup catalog cannot declare a database that does not
-            // exist yet, so on a fresh machine it would stay undeclared until
-            // the next restart. Describe the storage root again now that it
-            // has one.
-            if let Some(storage_root) = path.parent() {
-                #[cfg(test)]
-                DB_CATALOG_REFRESHES_FOR_TEST.with(|count| count.set(count.get() + 1));
-                crate::engram_catalog::refresh_catalog(storage_root);
-            }
-        }
-        Ok(conn)
     }
 
     /// Peek through the resident handle if this process already owns the file.
@@ -2430,6 +2387,7 @@ pub struct AppContext {
     // 4: busy not yet reported, 5: busy reported (next call may retry). Dispatch must not
     // run persistence-dependent tools while the root's database is opening.
     database_runtime_state: AtomicU8,
+    transport_defers_database_retry: AtomicBool,
     database_runtime_changed: tokio::sync::Notify,
     database_runtime_failure: parking_lot::Mutex<DatabaseRuntimeFailure>,
     /// Whether each scoped worker (identified by its remote-exec policy key)
@@ -2693,7 +2651,7 @@ impl AppContext {
         project: String,
         session: String,
     ) {
-        if let Some(db) = self.db() {
+        if let Some(db) = self.try_database_handle().flatten() {
             self.compression_aggregates.refresh_for_status(
                 db,
                 harness,
@@ -2910,6 +2868,7 @@ impl AppContext {
             hashline_bindings: crate::hashline::integration::BindingRegistry::new(),
             configure_maintenance_jobs: parking_lot::Mutex::new(VecDeque::new()),
             database_runtime_state: AtomicU8::new(0),
+            transport_defers_database_retry: AtomicBool::new(false),
             database_runtime_changed: tokio::sync::Notify::new(),
             database_runtime_failure: parking_lot::Mutex::new(DatabaseRuntimeFailure::default()),
             policy_confinement: parking_lot::Mutex::new(PolicyConfinementMemo::default()),
@@ -3768,7 +3727,12 @@ impl AppContext {
         // Idle release holds the lifecycle gate while clearing the pools. Once
         // mark_bound returns, an earlier release has finished and later releases
         // skip this root. Repair even if configure committed before the release.
-        self.attach_ready_database_pools(&self.database_open.lock());
+        if self.database_runtime_state.load(Ordering::Acquire) == 2 {
+            // A ready daemon bind can wait for the App slot, but never while
+            // holding the epoch mutex needed by the opener.
+            let app_slot = self.app.db.lock();
+            self.attach_ready_database_pools(&self.database_open.lock(), app_slot);
+        }
         self.inspect_manager.resume_root_work();
     }
 
@@ -4776,7 +4740,13 @@ impl AppContext {
     ) {
         let mut slot = self.database_open.lock();
         let target = (canonical_cache_root, storage_root);
-        if slot.ready_for.as_ref() == Some(&target) && self.attach_ready_database_pools(&slot) {
+        if slot.ready_for.as_ref() == Some(&target)
+            && self
+                .app
+                .db
+                .try_lock()
+                .is_some_and(|app_slot| self.attach_ready_database_pools(&slot, app_slot))
+        {
             return;
         }
         slot.epoch = slot.epoch.wrapping_add(1);
@@ -4795,7 +4765,11 @@ impl AppContext {
 
     /// The caller holds the database-open slot so a newer configure or open
     /// cannot replace the ready target between checking and attaching its pool.
-    fn attach_ready_database_pools(&self, slot: &crate::database_open::DatabaseOpenSlot) -> bool {
+    fn attach_ready_database_pools(
+        &self,
+        slot: &crate::database_open::DatabaseOpenSlot,
+        app_slot: parking_lot::MutexGuard<'_, database_retry::AppDbSlot>,
+    ) -> bool {
         if self.database_runtime_state.load(Ordering::Acquire) != 2
             || slot.running
             || slot.pending.is_some()
@@ -4805,9 +4779,15 @@ impl AppContext {
         let Some((_, storage_root)) = slot.ready_for.as_ref() else {
             return false;
         };
-        let Some(shared) = self.app.db_for_path(&storage_root.join("aft.db")) else {
+        let key = database_path_key(&storage_root.join("aft.db"));
+        let Some(shared) = app_slot
+            .as_ref()
+            .filter(|(path, _)| path == &key)
+            .map(|(_, db)| Arc::clone(db))
+        else {
             return false;
         };
+        drop(app_slot);
         {
             let backup = self.backup.lock();
             if !backup.uses_db_pool(&shared) {
@@ -4867,7 +4847,9 @@ impl AppContext {
     /// `epoch` began. The open runs outside the actor's write gate, so without
     /// this an open for an older configure could finish after a newer
     /// configure marked persistence as initializing and report its database
-    /// as ready. Returns whether `publish` ran.
+    /// as ready. The callback must not wait on the App database slot: handle
+    /// installation takes that slot before the epoch mutex. Returns whether
+    /// `publish` ran.
     pub fn publish_database_open(
         &self,
         epoch: u64,
@@ -4913,53 +4895,6 @@ impl AppContext {
             .store(if busy { 4 } else { 3 }, Ordering::Release);
         drop(failure);
         self.database_runtime_changed.notify_waiters();
-    }
-
-    pub fn claim_database_runtime_retry(&self, command: &str) -> bool {
-        if !crate::persistence_gate::requires_database(command) {
-            return false;
-        }
-        let state = self.database_runtime_state.load(Ordering::Acquire);
-        // Only the registered database-open callback can finish an initializing retry.
-        if !matches!(state, 3 | 5) || crate::runtime_drain::configure::database_runtime().is_none()
-        {
-            return false;
-        }
-        if state == 3 {
-            // Concurrent calls must neither queue on a retry nor start their
-            // own open. Only the claimant changes failed to initializing.
-            let Some(failure) = self.database_runtime_failure.try_lock() else {
-                return false;
-            };
-            if failure.retry_at.is_none_or(|at| Instant::now() < at) {
-                return false;
-            }
-            return self
-                .database_runtime_state
-                .compare_exchange(3, 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok();
-        }
-        self.database_runtime_state
-            .compare_exchange(5, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    }
-
-    pub fn retry_database_runtime(&self) {
-        let Some(root) = self.canonical_cache_root_opt() else {
-            let error = "Cannot retry project persistence: configured database root is missing";
-            log::warn!("{error}");
-            self.finish_database_runtime_error(error.into(), false);
-            return;
-        };
-        let Some(database_runtime) = crate::runtime_drain::configure::database_runtime() else {
-            return;
-        };
-        let storage = crate::storage_path::storage_dir(self.config().storage_dir.as_deref());
-        if let Err(error) = crate::reader_floor::refresh_refused(&storage) {
-            self.finish_database_runtime_error(error.to_string(), false);
-            return;
-        }
-        database_runtime(self, &root, &storage, crate::db::OpenMode::SingleAttempt);
     }
 
     pub fn database_runtime_pending(&self, command: &str) -> bool {
@@ -5195,28 +5130,25 @@ impl AppContext {
         // Some library callers enter this gate without transport admission.
         // They get the same bounded reopen as standalone and daemon calls,
         // never the bind's longer deferred initialization retry loop.
-        if matches!(self.database_runtime_state.load(Ordering::Acquire), 3 | 5)
-            && self.claim_database_runtime_retry(command)
-        {
-            self.retry_database_runtime();
-        }
+        self.retry_database_runtime_inline(command);
         let failure;
         let (code, message, retryable) = match self.database_runtime_state.load(Ordering::Acquire) {
-            1 => (
-                "database_initializing",
-                "Project persistence is still initializing after route bind; retry the tool shortly. No tool operation was performed.",
-                true,
-            ),
+            1 => return Some(Self::database_initializing_refusal(request_id)),
             4 | 5 => {
                 // Report exhaustion once before permitting another bounded attempt.
                 // Otherwise the waiter that exhausted the budget would reopen again.
-                let _ = self.database_runtime_state.compare_exchange(4, 5, Ordering::AcqRel, Ordering::Acquire);
+                let _ = self.database_runtime_state.compare_exchange(
+                    4,
+                    5,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 failure = format!(
                     "Project persistence is busy after bounded initialization retries: {}. Retry the tool shortly; no rebind is needed. No tool operation was performed.",
                     self.database_runtime_failure.lock().error.as_deref().unwrap_or("database busy")
                 );
                 ("database_unavailable", failure.as_str(), true)
-            },
+            }
             3 => {
                 let state = self.database_runtime_failure.lock();
                 let remaining = state.retry_at.map_or(Duration::ZERO, |at| {
@@ -5228,7 +5160,7 @@ impl AppContext {
                     remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0),
                 );
                 ("database_unavailable", failure.as_str(), true)
-            },
+            }
             _ => return None,
         };
         Some(crate::protocol::Response::error_with_data(
@@ -5237,6 +5169,15 @@ impl AppContext {
             message,
             serde_json::json!({ "retryable": retryable }),
         ))
+    }
+
+    pub fn database_initializing_refusal(request_id: &str) -> crate::protocol::Response {
+        crate::protocol::Response::error_with_data(
+            request_id,
+            "database_initializing",
+            "Project persistence is still initializing after route bind; retry the tool shortly. No tool operation was performed.",
+            serde_json::json!({"retryable": true}),
+        )
     }
 
     pub(crate) fn compression_aggregate_cache(
