@@ -5303,7 +5303,7 @@ mod tests {
             }
             CLOCK.with(|(start, checks)| {
                 checks.set(checks.get() + 1);
-                *start + Duration::from_millis(u64::from(checks.get() > 5))
+                *start + Duration::from_millis(u64::from(checks.get() > 6))
             })
         }
 

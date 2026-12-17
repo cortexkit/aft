@@ -2444,7 +2444,7 @@ impl SearchMatcher {
         }
     }
 
-    /// Visit the first occurrence of the pattern on each line, in file order.
+    /// Visit matches in file order, restricting every search to one line.
     fn scan_whole(
         &self,
         content: &[u8],
