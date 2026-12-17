@@ -1905,7 +1905,7 @@ pub struct Prepared {
     pub request: Value,
     pub selector: ScopeSelector,
     pub grant: Permission,
-    pub(crate) head_request: Option<sandbox_escape::head_route::RequestOrigin>,
+    head_request: Option<sandbox_escape::head_route::RequestOrigin>,
 }
 
 pub enum Prep {
