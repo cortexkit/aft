@@ -483,7 +483,7 @@ fn scoped_diagnostics_names_swift_in_ignored_sibling_package() {
                 );
                 assert!(
                     text.starts_with("PARTIAL: Swift wasn't checked for errors"),
-                    "{text}"
+                    "{text}\n{response:#}"
                 );
                 assert!(
                     response["gaps"].as_array().unwrap().iter().any(|gap| {
