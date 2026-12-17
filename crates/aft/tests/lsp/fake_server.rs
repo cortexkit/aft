@@ -580,6 +580,27 @@ pub(crate) fn main() -> io::Result<()> {
                 if let Some(marker) = std::env::var_os("AFT_FAKE_CARGO_CHECK_MARKER") {
                     std::fs::write(marker, "checked\n")?;
                 }
+                if let Ok(file) = std::env::var("AFT_FAKE_CARGO_CHECK_ERROR_FILE") {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "reason": "compiler-message",
+                            "message": {
+                                "level": "error",
+                                "message": "mismatched types",
+                                "spans": [{
+                                    "file_name": file,
+                                    "line_start": 1,
+                                    "column_start": 1,
+                                    "is_primary": true
+                                }]
+                            }
+                        })
+                    );
+                    println!("{{\"reason\":\"build-finished\",\"success\":false}}");
+                    io::stdout().flush()?;
+                    std::process::exit(101);
+                }
                 println!("{{\"reason\":\"build-finished\",\"success\":true}}");
                 return Ok(());
             }

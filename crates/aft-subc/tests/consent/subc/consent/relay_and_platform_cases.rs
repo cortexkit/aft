@@ -512,6 +512,12 @@ async fn audit2_plugin_token_cannot_cross_routes_or_sessions() {
 
 #[tokio::test]
 async fn standalone_untrusted_reverse_asks_then_reads_once_without_cingulate() {
+    fn read_with_fixture_cap(request: RawRequest, ctx: &AppContext) -> Response {
+        let budget = aft_base::bounded_io::current().expect("tool job has a budget");
+        assert_eq!(budget.access_budget_for_test(), crate::fixture_io::ACCESS_CAP);
+        read_dispatch(request, ctx)
+    }
+
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     let target = f.head_root.join("shared.txt");
@@ -525,7 +531,7 @@ async fn standalone_untrusted_reverse_asks_then_reads_once_without_cingulate() {
             "read",
             json!({"filePath": target}),
             20,
-            read_dispatch,
+            read_with_fixture_cap,
         )
         .await;
     let ask = tokio::time::timeout(Duration::from_secs(10), replies.recv())
@@ -3089,6 +3095,12 @@ fn allow_frame(ask: &WriterFrame) -> Frame {
 /// approved run has its own, renewed I/O budget.
 #[tokio::test]
 async fn standalone_late_approval_reruns_with_a_renewed_io_budget() {
+    fn read_with_production_cap(request: RawRequest, ctx: &AppContext) -> Response {
+        let budget = aft_base::bounded_io::current().expect("tool job has a budget");
+        assert_eq!(budget.access_budget_for_test(), aft_base::bounded_io::IO_BUDGET);
+        read_dispatch(request, ctx)
+    }
+
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture_with_executor(
         FakeCingulate::up(),
@@ -3101,7 +3113,8 @@ async fn standalone_late_approval_reruns_with_a_renewed_io_budget() {
                 ..aft_engine::executor::ExecutorConfig::default()
             },
         )),
-    );
+    )
+    .with_production_os_access_cap();
     let corr = 9_100_001;
     let _overrides = CallOverrides(corr);
     aft_subc::testing::PLAIN_RUN_IO_BUDGET_FOR_TEST
@@ -3119,7 +3132,7 @@ async fn standalone_late_approval_reruns_with_a_renewed_io_budget() {
             "read",
             json!({"path": f.head_root.join("shared.txt")}),
             corr,
-            read_dispatch,
+            read_with_production_cap,
         )
         .await;
     let ask = tokio::time::timeout(Duration::from_secs(10), replies.recv())

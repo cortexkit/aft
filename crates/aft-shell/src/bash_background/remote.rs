@@ -2267,8 +2267,8 @@ fn runon_write_refusal(command: &str, request: &RunRequest) -> Option<String> {
             if returned.contains(&target.path) {
                 return false;
             }
-            // Other formatter outputs remain protected by the server's read-only checkout.
-            if target.formatter_directory
+            // Other directory outputs remain protected by the server's read-only checkout.
+            if target.allows_returned_descendants
                 && returned
                     .iter()
                     .any(|path| path != &target.path && path.starts_with(&target.path))

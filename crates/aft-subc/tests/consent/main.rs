@@ -10,6 +10,25 @@ use aft_tools::commands;
 #[path = "../../src/subc/test_root_fixture.rs"]
 mod test_root_fixture;
 
+mod fixture_io {
+    use aft_base::bounded_io::{self, Budget};
+    use std::{future::Future, time::Duration};
+
+    // Permission and grant tests use real paths. Filesystem latency should not
+    // decide whether a policy check reaches its assertion on a slow runner.
+    pub(super) const ACCESS_CAP: Duration = Duration::from_secs(60);
+
+    pub(super) fn enter() -> bounded_io::Scope {
+        bounded_io::enter(Some(
+            Budget::after(ACCESS_CAP).with_access_budget(ACCESS_CAP),
+        ))
+    }
+
+    pub(super) fn tool<T>(call: impl Future<Output = T>) -> impl Future<Output = T> {
+        aft_subc::testing::with_tool_access_budget_for_test(ACCESS_CAP, call)
+    }
+}
+
 mod prelude {
     pub(crate) use aft_base::{
         policy_path::policy_path,
