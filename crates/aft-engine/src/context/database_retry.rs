@@ -6,9 +6,8 @@ use std::time::Instant;
 use super::AppContext;
 
 impl AppContext {
-    /// Optional maintenance on stdin must not wait for the App slot while a
-    /// reopen owns it. This does not open a second connection or fall back to
-    /// a different store. Attached runtimes keep their usual handle lookup.
+    /// Skip optional maintenance rather than queue on an in-progress stdin
+    /// reopen. Daemon and library callers keep the blocking handle lookup.
     pub fn database_for_background_observation(
         &self,
     ) -> Option<Arc<Mutex<crate::db::TrackedConnection>>> {
