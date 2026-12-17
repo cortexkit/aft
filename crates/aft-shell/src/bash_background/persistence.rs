@@ -593,8 +593,8 @@ pub struct PersistedTask {
     /// so retry backoff survives daemon restarts; it is not a delivery limit.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub runner_completion_offers: usize,
-    /// The first notice fixes optional wire members and reminder timing for
-    /// this task. Discovery or config changes must not change a send's identity.
+    /// Frozen reminder timing and the most recent reminder's wire policy. A
+    /// later notice may discover more capabilities without changing an old send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_notice_policy: Option<RunnerNoticePolicy>,
     /// Scheduled elapsed time of the latest reminder, also embedded in its
