@@ -249,7 +249,7 @@ impl PlainToolRun {
                                         &dispatch,
                                         Some(&finalizer),
                                         trace.as_mut(),
-                                        run_id,
+                                        run_id.is_some(),
                                     )
                                 },
                             )
@@ -1287,17 +1287,22 @@ pub(super) async fn handle_tool_call_with_capabilities(
 
     if matches!(bare_name.as_str(), "bash" | "powershell") {
         // Subc answers bash on its own deferred path, not the shared tool-call
-        // runner, so it captures the call for the repeat breaker here.
-        let repeat = crate::run_tool_call::RepeatObservation::for_agent_call(
-            &identity.session,
-            &bare_name,
-            &arguments,
-            call.preview,
-            role.is_worker(),
-            format_context
-                .bash_watch_available
-                .unwrap_or(role.is_worker()),
-        );
+        // runner, so capture direct calls here. A program's shell commands
+        // are internal calls, just like its other tools.
+        let repeat = if identity.run_owner.is_none() {
+            crate::run_tool_call::RepeatObservation::for_agent_call(
+                &identity.session,
+                &bare_name,
+                &arguments,
+                call.preview,
+                role.is_worker(),
+                format_context
+                    .bash_watch_available
+                    .unwrap_or(role.is_worker()),
+            )
+        } else {
+            None
+        };
         if matches!(bind_trust, BindTrust::Untrusted) && module_draining {
             // A permission ask sent now would hold this call open across the
             // drain; the command has not run, so answer with the retryable
