@@ -3,7 +3,7 @@ use super::*;
 use std::sync::Weak;
 use tokio::task::JoinSet;
 
-const BUSY_RETRY_BASE_MS: [u32; 4] = [100, 200, 400, 800];
+const PROJECT_GET_RETRY_BASE_MS: [u32; 4] = [100, 200, 400, 800];
 
 #[derive(Default)]
 pub(super) struct Projects(parking_lot::Mutex<HashMap<String, Weak<Project>>>);
@@ -241,13 +241,17 @@ async fn request_project_view(
     // All attempts and backoff share the original settings request budget.
     let deadline = Instant::now() + CONFIG_TIMEOUT;
     tokio::time::timeout_at(deadline, async {
-        let mut delays = BUSY_RETRY_BASE_MS.into_iter();
+        let mut delays = PROJECT_GET_RETRY_BASE_MS.into_iter();
         loop {
-            // A busy get was not run. Each new request allocates its own correlation.
             match control.config_request(input).await {
-                Err(ControlError::Refused { code, .. }) if code == "config_busy" => {}
+                Err(ControlError::Refused { code, .. })
+                    if matches!(
+                        code.as_str(),
+                        "config_busy" | "project_registry_unavailable"
+                    ) => {}
                 outcome => return outcome,
             }
+            // These refusals mean the get wasn't served. Each retry gets a fresh correlation.
             let Some(base_ms) = delays.next() else {
                 return Err(ControlError::Timeout);
             };
