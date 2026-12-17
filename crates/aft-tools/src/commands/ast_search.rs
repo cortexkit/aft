@@ -134,6 +134,7 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
     let bounded = crate::context::call_context::active();
     let mut budget = MatchBudget {
         remaining: bounded.then_some(crate::tool_output::LIST_BODY_BYTES),
+        remaining_lines: crate::tool_output::LIST_BODY_LINES,
         cut: false,
     };
     let progress = crate::executor::current_job_cancellation();
@@ -246,6 +247,8 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
 #[derive(Default)]
 struct MatchBudget {
     remaining: Option<usize>,
+    /// Rendered lines left beside `remaining` bytes; used only with them.
+    remaining_lines: usize,
     cut: bool,
 }
 
@@ -346,16 +349,19 @@ fn search_file_compiled(
             if let Some(remaining) = &mut budget.remaining {
                 // The native result and its rendered row share this budget.
                 // Escaping and capture previews can make either form larger.
+                let rendered = crate::subc_format::format_ast_search_match(&result);
                 let bytes = serde_json::to_vec(&result)
                     .expect("match is JSON")
                     .len()
-                    .max(crate::subc_format::format_ast_search_match(&result).len());
-                if bytes > *remaining {
+                    .max(rendered.len());
+                let lines = crate::tool_output::line_count(&rendered);
+                if bytes > *remaining || lines > budget.remaining_lines {
                     *remaining = 0;
                     budget.cut = true;
                     return None;
                 }
                 *remaining -= bytes;
+                budget.remaining_lines -= lines;
             }
             Some(result)
         })

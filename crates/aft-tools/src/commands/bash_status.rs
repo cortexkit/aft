@@ -532,10 +532,15 @@ fn read_status_artifact_page(
         registry.read_artifact_page(task_id, session, artifact, offset)?
     };
     let start = page.next_offset - page.bytes.len() as u64;
-    let mut end = status_page_endpoint(&page.bytes, text_budget);
+    // The line budget shrinks with the byte budget when two streams share a reply.
+    let line_budget = crate::tool_output::LIST_BODY_LINES * text_budget / STATUS_PAGE_TEXT_BYTES;
+    let line_end = memchr::memchr_iter(b'\n', &page.bytes)
+        .nth(line_budget.saturating_sub(1))
+        .map_or(page.bytes.len(), |newline| newline + 1);
+    let mut end = status_page_endpoint(&page.bytes, text_budget.min(line_end));
     let text = loop {
         let text = registry.masked_status_page(task_id, artifact, start, &page.bytes[..end]);
-        if text.len() <= text_budget {
+        if text.len() <= text_budget && crate::tool_output::line_count(&text) <= line_budget {
             break text;
         }
         // Lossy UTF-8 conversion and masking can expand the preview. Retry

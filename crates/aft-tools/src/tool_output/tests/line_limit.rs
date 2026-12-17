@@ -244,3 +244,70 @@ fn tool_output_cap_read_of_2000_short_lines_trims_source_and_keeps_footer() {
         );
     }
 }
+
+#[test]
+fn tool_output_cap_hashline_read_of_short_lines_elides_rows_past_the_line_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let ctx = context(&root, &root.join("store"));
+    assert!(
+        ctx.hashline_bindings()
+            .register(
+                &root,
+                "owner",
+                crate::hashline::integration::RegistrationRequest {
+                    configured_enabled: true,
+                    edit_slot_survives: true,
+                    read_slot_survives: true,
+                }
+            )
+            .effective
+    );
+    let source: String = (1..=2500).map(|line| format!("r{line}\n")).collect();
+    let path = root.join("short-hashline.txt");
+    std::fs::write(&path, &source).unwrap();
+    let response = read_response(
+        &ctx,
+        json!({"file": path, "_hashline_requested_path": "short-hashline.txt"}),
+    );
+    let content = response.data["content"].as_str().unwrap();
+    let mut text = crate::subc_format::format_response("read", &response, false);
+    text.push_str(&format!(
+        "\n<system-reminder>\n{}</system-reminder>\nstatus bar",
+        "reminder\n".repeat(300)
+    ));
+    assert!(line_count(&text) > LINE_LIMIT);
+    cap(&ctx, "owner", "read", &response, &mut text);
+    assert_within_limits(&text);
+    assert!(text.starts_with(content), "published rows stay intact");
+    assert!(text.ends_with("\nstatus bar"));
+    assert!(!text.contains("[output cut"));
+    assert!(ctx.output_files().files_are_empty());
+
+    let shown: std::collections::BTreeSet<usize> = text
+        .lines()
+        .skip(1)
+        .take_while(|line| line.starts_with(|c: char| c.is_ascii_digit()))
+        .map(|line| line.split_once(':').unwrap().0.parse().unwrap())
+        .collect();
+    let last = *shown.last().unwrap();
+    assert_eq!(shown, (1..=last).collect());
+    assert!(last < 2000, "{last}");
+    let notice = format!(
+        "... (output cut at 2,000 lines, use start_line/end_line to read sections; lines {}-",
+        last + 1
+    );
+    assert!(
+        content.contains(&notice),
+        "{}",
+        &content[content.len() - 200..]
+    );
+    let guard = ctx
+        .hashline_bindings()
+        .capture(root.clone(), "owner")
+        .unwrap();
+    guard.with_binding(|binding| {
+        let (_, snapshot) = binding.snapshots().iter().next().unwrap();
+        assert_eq!(snapshot.coverage.seen_lines, shown);
+    });
+}

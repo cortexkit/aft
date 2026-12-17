@@ -20,6 +20,9 @@ pub const LINE_LIMIT: usize = 2000;
 /// Existing list producers reserve 10 KiB for their envelope, disclosures,
 /// reminders and status bar rather than spending the final transport budget.
 pub(crate) const LIST_BODY_BYTES: usize = TEXT_LIMIT - 10 * 1024;
+/// The line budget beside [`LIST_BODY_BYTES`]: list producers leave the same
+/// fifth of [`LINE_LIMIT`] for their envelope, reminders and status bar.
+pub(crate) const LIST_BODY_LINES: usize = LINE_LIMIT - 400;
 
 /// Bound text inside one structured record without cutting any records or
 /// changing rendered text. Only changed fields gain a length and cut flag.

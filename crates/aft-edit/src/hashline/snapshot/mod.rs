@@ -2081,6 +2081,47 @@ mod tests {
     }
 
     #[test]
+    fn line_limit_elides_rows_past_the_reserved_lines_and_leaves_them_unseen() {
+        let temp = tempfile::tempdir().unwrap();
+        let bytes = (1..=50).map(|line| format!("{line}\n")).collect::<String>();
+        let path = writable_fixture(temp.path(), "short.txt", bytes.as_bytes());
+        let mut store = SnapshotStore::new();
+        let publication = capture_taggable_read_with_options(
+            &mut store,
+            &path,
+            "short.txt",
+            ReadSelection::WholeFile,
+            RenderOptions {
+                reserved_bytes: 1024,
+                max_output_lines: 20,
+                reserved_lines: 5,
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
+        let ReadPublication::Tagged {
+            snapshot,
+            rendering,
+        } = publication
+        else {
+            panic!("expected tagged publication");
+        };
+        // 20 lines less 5 reserved, the header and the elision notice.
+        assert_eq!(rendering.rendered_lines, (1..=13).collect());
+        assert_eq!(rendering.elided_range, Some(LineRange::new(14, 50)));
+        assert_eq!(rendering.text.lines().count(), 15);
+        assert!(rendering.text.ends_with(
+            "... (output cut at 20 lines, use start_line/end_line to read sections; lines 14-50 are not addressable)\n"
+        ));
+        assert_eq!(snapshot.coverage.seen_lines, rendering.rendered_lines);
+        assert!(!snapshot.coverage.is_seen(14));
+        assert_eq!(
+            line_elision_notice(2_000, 1, 2).split(" lines,").next(),
+            Some("... (output cut at 2,000")
+        );
+    }
+
+    #[test]
     fn ranged_and_bash_tail_publications_have_only_seen_rows() {
         let temp = tempfile::tempdir().unwrap();
         let path = writable_fixture(temp.path(), "tail.txt", b"one\ntwo\nthree\nfour\n");
