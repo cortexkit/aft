@@ -3755,7 +3755,7 @@ impl BgTaskRegistry {
                     if verdict == Verdict::OutcomeUnknown && seams::stop_draining_worker(&root) {
                         return Ok(());
                     }
-                    if !platform_ok {
+                    if !platform_ok && !terminal_proof::windows_exit(&task, stream, &verdict) {
                         return self.finish_unacknowledged_platform_terminal(&task);
                     }
                     if verdict == Verdict::OutcomeUnknown
