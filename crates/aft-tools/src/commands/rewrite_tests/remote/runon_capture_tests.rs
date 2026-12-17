@@ -369,11 +369,34 @@ async fn runon_capture_names_only_the_writer_in_a_mixed_overlap() {
     assert_warning(&done, Some("Copied while another command in this checkout was still running (`printf 'edited during copy\\n' > tracked.txt`); its changes may be missing from the job."));
 }
 
-async fn run_with_overlaps(commands: &[(&str, Option<&str>, bool)]) -> BgTaskSnapshot {
-    use crate::bash_background::TaskSlot::Foreground;
-    let daemon = daemon(Script::CaptureCheckoutThenGate, "exec-remote/v1").await;
+#[tokio::test]
+async fn runon_capture_warns_for_a_write_through_an_outside_hard_link() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside = outside_dir.path().canonicalize().unwrap().join("outside");
+    fs::write(root.join("tracked.txt"), "fixture\n").unwrap();
+    // The outside name is the checkout's tracked.txt under a second name, so
+    // writing it edits the checkout even though the target is outside.
+    fs::hard_link(root.join("tracked.txt"), &outside).unwrap();
+    let writer = format!("printf 'edited during copy\\n' > '{}'", outside.display());
+    let done = run_overlaps_in(&root, &[(&writer, None, true)]).await;
+    assert_eq!(
+        fs::read_to_string(root.join("tracked.txt")).unwrap(),
+        "edited during copy\n"
+    );
+    assert_warning(&done, Some(&format!("Copied while another command in this checkout was still running (`{writer}`); its changes may be missing from the job.")));
+}
+
+async fn run_with_overlaps(commands: &[(&str, Option<&str>, bool)]) -> BgTaskSnapshot {
+    let dir = tempfile::tempdir().unwrap();
+    run_overlaps_in(&dir.path().canonicalize().unwrap(), commands).await
+}
+
+async fn run_overlaps_in(root: &Path, commands: &[(&str, Option<&str>, bool)]) -> BgTaskSnapshot {
+    use crate::bash_background::TaskSlot::Foreground;
+    let daemon = daemon(Script::CaptureCheckoutThenGate, "exec-remote/v1").await;
+    let root = root.to_owned();
     let ctx = remote_test_context(&root);
     let job = start_runon(&ctx, &daemon);
     tokio::time::timeout(Duration::from_secs(30), daemon.output_gate().notified())
