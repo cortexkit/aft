@@ -4383,7 +4383,7 @@ impl BgTaskRegistry {
         );
         let kill_unconfirmed = matches!(&finish, RemoteFinish::KillUnconfirmed(_));
         let cancel_owed = kill_unconfirmed || matches!(&finish, RemoteFinish::AdmissionUnconfirmed);
-        let (session_id, job_id, status_label, late_proof) = {
+        let (session_id, job_id, status_label, late_proof, refusal_log) = {
             let mut db = DeferredDbWrites::new(self, task);
             let Ok(mut state) = task.state.lock() else {
                 return;
@@ -4529,8 +4529,22 @@ impl BgTaskRegistry {
             }
             task.publish_runon_launch_state(&state);
             task.kill_settled.notify_all();
-            (session_id, job_id, status_label, late_proof)
+            let refusal_log = refused
+                .then(|| {
+                    remote_refusal(&state.metadata).map(|refusal| (state.metadata.clone(), refusal))
+                })
+                .flatten();
+            (session_id, job_id, status_label, late_proof, refusal_log)
         };
+        if let Some((metadata, refusal)) = refusal_log {
+            let message = self.mask_notice_text(&metadata, &refusal.message);
+            crate::slog_info!(
+                "runon: remote task refusal task_id={} code={} message={:?}",
+                task.task_id,
+                refusal.code,
+                message,
+            );
+        }
         crate::slog_info!(
             "runon: remote task ended task_id={} session={} job_id={} status={}",
             task.task_id,
