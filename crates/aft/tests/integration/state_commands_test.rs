@@ -1172,7 +1172,6 @@ async fn standalone_database_retry_cannot_replace_newer_handle() {
 
     let mut fixture =
         standalone_database_retry_fixture_with_gate("AFT_TEST_BEFORE_RETRY_APP_OPEN_GATE").await;
-    fixture.lock.execute_batch("ROLLBACK").unwrap();
     let mut gate = fixture.park_retry().await;
 
     // The old retry has checked its epoch, but does not yet hold the App slot.
@@ -1190,6 +1189,9 @@ async fn standalone_database_retry_cannot_replace_newer_handle() {
     let write = set_host_state(&mut fixture.aft, "epoch-owner", "new-storage");
     assert_eq!(write["success"], true, "{write}");
 
+    // Keep the old database locked until the retry is parked and superseded.
+    // Unlock before resuming it so SQLite contention cannot mask a stale swap.
+    fixture.lock.execute_batch("ROLLBACK").unwrap();
     gate.write_u8(1).await.unwrap();
     let mut byte = [0];
     let bytes = tokio::time::timeout(RETRY_HANG_GUARD, gate.read(&mut byte))
