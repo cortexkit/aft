@@ -75,6 +75,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     files_to_scan.extend(collect_rs_files(&index_dir.join("search_index")));
     files_to_scan.push(index_dir.join("data_layer/callgraph_store_adapter.rs"));
     files_to_scan.push(shell_dir.join("bash_background/scoped_tasks.rs"));
+    files_to_scan.push(shell_dir.join("bash_background/registry/wake_sessions.rs"));
     files_to_scan.push(tools_dir.join("run_tool_call.rs"));
     files_to_scan.push(tools_dir.join("subc_format.rs"));
     files_to_scan.push(subc_dir.join("subc/bind_log.rs"));
