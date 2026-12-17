@@ -60,6 +60,7 @@ import {
   resolvedIndexes,
 } from "./config.js";
 import { bridgeLogger, error, log, warn } from "./logger.js";
+import { PLUGIN_PACKAGE_NAME } from "./plugin-version.js";
 import { openCodeHashlineDowngrade, openCodeHashlineEditRegistered } from "./tool-registration.js";
 
 /** Delivers a user-visible warning through whatever channel the host entry has. */
@@ -124,7 +125,7 @@ export interface BridgeBootstrapDependencies {
  * its version off-thread and fails closed on a mismatch.
  */
 async function resolveBinaryWithWarmup(version: string): Promise<string> {
-  if (process.env.AFT_BINARY_PATH?.trim()) return findBinary(version);
+  if (process.env.AFT_BINARY_PATH?.trim()) return findBinary(version, PLUGIN_PACKAGE_NAME);
   const trusted = findBinarySync(version);
   if (trusted) return trusted;
   void ensureBinary(version).then(
@@ -135,7 +136,7 @@ async function resolveBinaryWithWarmup(version: string): Promise<string> {
       warn(`Background binary warmup failed: ${err instanceof Error ? err.message : String(err)}`);
     },
   );
-  return findBinary(version);
+  return findBinary(version, PLUGIN_PACKAGE_NAME);
 }
 
 /**
@@ -445,6 +446,7 @@ export function createSharedPoolOptions(options: {
   return {
     errorPrefix: "[aft-plugin]",
     minVersion: options.pluginVersion,
+    pluginPackageName: PLUGIN_PACKAGE_NAME,
     // Each project's own config tiers win for its bridge. Without this, a host
     // serving many projects from one plugin instance would configure every
     // bridge with whichever project was visible at plugin startup.

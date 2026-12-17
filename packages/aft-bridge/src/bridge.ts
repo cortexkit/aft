@@ -491,6 +491,8 @@ export interface BridgeOptions {
   maxRestarts?: number;
   /** Minimum binary version required (semver). If the binary is older, onVersionMismatch is called. */
   minVersion?: string;
+  /** Plugin package named in install instructions if binary recovery fails. */
+  pluginPackageName?: string;
   /**
    * Called when binary version is older than minVersion. Receives (binaryVersion, minVersion).
    * Return a replacement binary path to coordinate a one-shot retry, null to abort, or void for
@@ -703,6 +705,7 @@ export class BinaryBridge implements AftProjectTransport {
     { lastEmittedAt: number; suppressed: number }
   >();
   private minVersion: string | undefined;
+  private readonly pluginPackageName: string | undefined;
   private onVersionMismatch: VersionMismatchCallback | undefined;
   private onConfigureWarnings:
     | ((context: ConfigureWarningsContext) => void | Promise<void>)
@@ -810,6 +813,7 @@ export class BinaryBridge implements AftProjectTransport {
       this.editSlotSurvivesCaptured = true;
     }
     this.minVersion = options?.minVersion;
+    this.pluginPackageName = options?.pluginPackageName;
     this.onVersionMismatch = options?.onVersionMismatch;
     this.onConfigureWarnings = options?.onConfigureWarnings;
     this.onBashCompletion = options?.onBashCompletion;
@@ -1773,7 +1777,7 @@ export class BinaryBridge implements AftProjectTransport {
       const tag = versionedCacheTag(getAftBinaryCacheDir(), this.binaryPath);
       if (tag) {
         // Another host can prune a path this bridge has held since an earlier spawn.
-        this.binaryRecovery = findBinary(tag.slice(1))
+        this.binaryRecovery = findBinary(tag.slice(1), this.pluginPackageName)
           .then((path) => {
             if (this._shuttingDown) {
               throw new BridgeTransportUnavailableError(
