@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Makes the backup discard retry test control cleanup expiry rather than depend on disk speed. No search code, ranking inputs, or reference changes."
+}
