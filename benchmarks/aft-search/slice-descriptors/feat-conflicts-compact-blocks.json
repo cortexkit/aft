@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["aft-conflicts-compact-large-conflict-blocks-span"],
+  "note": "Conflict parsing and display only. Search routing, ranking, and inputs are unchanged."
+}
