@@ -1,6 +1,17 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-import type { AftProjectTransport, AftTransportPool } from "@cortexkit/aft-bridge";
+import {
+  type AftProjectTransport,
+  type AftTransportPool,
+  acquireBridge,
+  RevivableTransportPool,
+  releaseBridge,
+  SubcTransportPool,
+} from "@cortexkit/aft-bridge";
+import { SocketClosedError } from "@cortexkit/subc-client";
 import { Effect } from "effect";
 import { AftRpc } from "../../src/rpc/contract.js";
 import {
@@ -275,6 +286,237 @@ describe("registerAftRpc", () => {
     expect(host.clients.tui[2]).toEqual({ name: "statusInvalidated", payload: {} });
 
     await registered.dispose();
+  });
+
+  for (const reapingEnabled of [false, true]) {
+    test(`LocationBridgeLease over SubcTransportPool (reaper=${reapingEnabled}) emits statusInvalidated while first call is in flight and refreshes status across disconnect/reconnect without intermediate getStatus`, async () => {
+      const projectRoot = mkdtempSync(join(tmpdir(), "aft-subc-lease-rpc-"));
+      const envelope = (flat: Record<string, unknown>) => ({
+        content: [{ type: "text", text: flat.text ?? "" }],
+        isError: flat.success === false,
+        structuredContent: flat,
+      });
+
+      let resolveInflight!: () => void;
+      let firstCallEntered!: () => void;
+      const firstCallStarted = new Promise<void>((resolve) => {
+        firstCallEntered = resolve;
+      });
+      let connectCount = 0;
+      let closedClients = 0;
+      let statusRequestCount = 0;
+      let failNextRequestWithSocketClosed = false;
+
+      const makeFakeClient = (generation: number) => {
+        let nextChannel = 1;
+        const client = {
+          async routeOpen() {
+            const ch = nextChannel++;
+            return { channel: ch, epoch: ch };
+          },
+          async request(_route: unknown, rawBody: unknown) {
+            const body = rawBody as { name?: string };
+            if (body?.name === "status") {
+              statusRequestCount += 1;
+              return envelope({
+                ...statusSnapshot("ses_live"),
+                cache_role: "main",
+                status_bar: { errors: generation, warnings: 2, todos: 3 },
+              });
+            }
+            if (failNextRequestWithSocketClosed) {
+              failNextRequestWithSocketClosed = false;
+              throw new SocketClosedError("daemon restarted");
+            }
+            if (generation === 1 && body?.name === "aft_outline") {
+              firstCallEntered();
+              await new Promise<void>((resolve) => {
+                resolveInflight = resolve;
+              });
+            }
+            return envelope({ success: true, text: "ok" });
+          },
+          subscribe() {
+            return {
+              closed: new Promise<void>(() => {}),
+              unsubscribe() {},
+            };
+          },
+          async closeRouteChannel() {},
+          close() {
+            closedClients += 1;
+          },
+        };
+        return client;
+      };
+
+      const subcPool = new SubcTransportPool({
+        connectionFile: "/fake/subc-connection.json",
+        harness: "opencode",
+        reapingEnabled,
+        demandCheck: () => true,
+        connect: async () => {
+          connectCount += 1;
+          return makeFakeClient(connectCount) as never;
+        },
+      });
+      const revivable = new RevivableTransportPool(subcPool, async () => subcPool);
+      const lease = await acquireBridge(
+        projectRoot,
+        {
+          harness: "opencode",
+          binaryPath: "/fixture/aft",
+          poolOptions: {},
+          configOverrides: {},
+          subcConnectionFile: "/fake/subc-connection.json",
+        },
+        { createPool: async () => revivable },
+      );
+
+      // Register a throwing lifecycle listener ahead of RPC to verify listener
+      // isolation never suppresses downstream listeners or client.close().
+      const unsubThrowing = lease.subscribeBridgeEvictions?.(() => {
+        throw new Error("boom in eviction listener");
+      });
+
+      const host = hostHarness();
+      const registered = await Effect.runPromise(
+        Effect.scoped(registerAftRpc(host.context, { directory: projectRoot }, lease)),
+      );
+
+      try {
+        // Cold state before any tool call: hidden footer, no invalidations yet.
+        const before = await host.getStatus()({ sessionID: "ses_live" });
+        expect(before).toMatchObject({ startup_state: "not_started" });
+        expect(formatAftStatusSegment(coerceAftStatus(before))).toBeNull();
+        expect(host.clients.tui).toEqual([]);
+
+        // Scenario 1: First long-running tool call is still in flight. Once Subc
+        // connects, Location-level activation fires immediately without waiting
+        // for the tool call to settle.
+        const inflight = lease.getBridge(projectRoot).toolCall("ses_live", "aft_outline", {});
+        await firstCallStarted;
+        await settleEmits();
+
+        expect(connectCount).toBe(1);
+        expect(host.clients.tui).toEqual([{ name: "statusInvalidated", payload: {} }]);
+
+        const during = await host.getStatus()({ sessionID: "ses_live" });
+        expect(formatAftStatusSegment(coerceAftStatus(during))).toBe("AFT E1 W2 | T3");
+        expect(statusRequestCount).toBe(1);
+
+        // Completing the first call must not emit a redundant activation event.
+        resolveInflight();
+        await inflight;
+        await settleEmits();
+        expect(host.clients.tui).toHaveLength(1);
+
+        // Scenario 2: Bridge disconnects and later reconnects with NO
+        // intermediate getStatus() read while disconnected. Eviction must clear
+        // active state & cached status through LocationBridgeLease (even with a
+        // throwing sibling listener) so reconnect fires a fresh invalidation
+        // and same-session status reads fetch the new connection's counts.
+        failNextRequestWithSocketClosed = true;
+        await expect(
+          lease.getBridge(projectRoot).toolCall("ses_live", "aft_outline", {}),
+        ).rejects.toThrow();
+        expect(closedClients).toBe(1);
+        expect(lease.getActiveBridgeForRoot(projectRoot)).toBeNull();
+        expect(host.clients.tui).toHaveLength(1);
+
+        // Next call reconnects directly (no getStatus() call in between).
+        await lease.getBridge(projectRoot).toolCall("ses_live", "aft_outline", {});
+        await settleEmits();
+        expect(connectCount).toBe(2);
+        expect(host.clients.tui).toHaveLength(2);
+        expect(host.clients.tui[1]).toEqual({ name: "statusInvalidated", payload: {} });
+
+        const afterReconnect = await host.getStatus()({ sessionID: "ses_live" });
+        expect(statusRequestCount).toBe(2);
+        expect(formatAftStatusSegment(coerceAftStatus(afterReconnect))).toBe("AFT E2 W2 | T3");
+      } finally {
+        unsubThrowing?.();
+        await registered.dispose();
+        await releaseBridge(lease);
+        rmSync(projectRoot, { recursive: true, force: true });
+      }
+    });
+  }
+
+  test("standalone bridge reports starting while initial configure is in flight and transitions to counts once configured", async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), "aft-standalone-starting-rpc-"));
+    const activationListeners = new Set<(root: string) => void>();
+    let spawned = false;
+    let configured = false;
+    let epoch = 0;
+
+    const standaloneBridge: AftProjectTransport = {
+      async send(command) {
+        if (command === "status") {
+          return {
+            ...statusSnapshot("ses_standalone"),
+            cache_role: "main",
+            status_bar: { errors: 4, warnings: 1, todos: 0 },
+          };
+        }
+        return { success: true };
+      },
+      async toolCall() {
+        return { success: true, text: "ok" };
+      },
+      getCwd: () => projectRoot,
+      getCachedStatus: () => null,
+      cacheStatusSnapshot() {},
+      getStatusCacheEpoch: () => epoch,
+      isStarting: () => spawned && !configured,
+    };
+
+    const pool = {
+      ...poolHarness(null),
+      getBridge: () => standaloneBridge,
+      getActiveBridgeForRoot: () => (spawned ? standaloneBridge : null),
+      subscribeBridgeActivations(listener: (root: string) => void) {
+        activationListeners.add(listener);
+        return () => activationListeners.delete(listener);
+      },
+    } as AftTransportPool;
+
+    const host = hostHarness();
+    const registered = await Effect.runPromise(
+      Effect.scoped(registerAftRpc(host.context, { directory: projectRoot }, pool)),
+    );
+
+    try {
+      // Cold: getBridge() alone before spawn keeps footer omitted.
+      pool.getBridge(projectRoot);
+      const cold = await host.getStatus()({ sessionID: "ses_standalone" });
+      expect(formatAftStatusSegment(coerceAftStatus(cold))).toBeNull();
+      expect(host.clients.tui).toEqual([]);
+
+      // Child spawned, initial configure in flight -> emits invalidation and
+      // status reports startup_state: "starting" -> "AFT starting…".
+      spawned = true;
+      epoch = 1;
+      for (const listener of activationListeners) listener(projectRoot);
+      await settleEmits();
+      expect(host.clients.tui).toHaveLength(1);
+
+      const starting = await host.getStatus()({ sessionID: "ses_standalone" });
+      expect(starting).toMatchObject({ startup_state: "starting" });
+      expect(formatAftStatusSegment(coerceAftStatus(starting))).toBe("AFT starting…");
+
+      // Configure finishes -> emits second invalidation and status switches to counts.
+      configured = true;
+      for (const listener of activationListeners) listener(projectRoot);
+      await settleEmits();
+      expect(host.clients.tui).toHaveLength(2);
+
+      const ready = await host.getStatus()({ sessionID: "ses_standalone" });
+      expect(formatAftStatusSegment(coerceAftStatus(ready))).toBe("AFT E4 W1 | T0");
+    } finally {
+      await registered.dispose();
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
   });
 
   test("does not resubscribe or emit after dispose when an in-flight toolCall settles late", async () => {

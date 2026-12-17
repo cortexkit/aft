@@ -95,6 +95,16 @@ export interface AftProjectTransport {
   getCwd(): string;
   getCachedStatus(): StatusSnapshot | null;
   cacheStatusSnapshot(snapshot: StatusSnapshot): void;
+  /**
+   * Optional monotonic connection/process generation for guarding status-cache
+   * writes against late replies from a superseded connection.
+   */
+  getStatusCacheEpoch?(): number;
+  /**
+   * Optional startup readiness hint: true while a newly spawned standalone
+   * process is still completing its initial configure handshake.
+   */
+  isStarting?(): boolean;
 }
 
 // The pool of project transports (today: BridgePool).
@@ -119,6 +129,12 @@ export interface AftTransportPool {
     options?: ToolCallOptions,
   ): Promise<ToolCallResult>;
   getActiveBridgeForRoot(projectRoot: string): AftProjectTransport | null;
+  /**
+   * Observe concrete bridge activation/readiness for a canonical root without
+   * creating a bridge (e.g. standalone spawn, subc client connect/reconnect, or
+   * revivable pool revival).
+   */
+  subscribeBridgeActivations?(listener: (canonicalRoot: string) => void): () => void;
   /** Observe concrete eviction without creating a replacement bridge. */
   subscribeBridgeEvictions?(listener: (canonicalRoot: string) => void): () => void;
   /**
