@@ -1122,6 +1122,8 @@ pub(super) async fn handle_tool_call_with_capabilities(
         identity.project_root.as_path(),
     );
     format_context.worker_session = role.is_worker();
+    format_context.bash_hint_names =
+        crate::bash_background::BashHintNames::for_harness_label(&identity.harness);
     format_context.host_tool_names = call.host_tool_names.as_ref().and_then(|field| {
         crate::host_tool_names::HostToolNames::from_request_field(Some(field))
             .map_err(|error| log::warn!("subc tool call: {error}; using the default tool names"))
