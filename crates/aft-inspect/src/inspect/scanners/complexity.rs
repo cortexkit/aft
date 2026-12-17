@@ -417,13 +417,22 @@ pub(crate) fn aggregate_complexity_contributions_with_limit(
     contributions: &[FileContribution],
     drill_down_limit: Option<usize>,
 ) -> Value {
+    let roles = crate::inspect::entry_points::resolve_project_roles(project_root);
+    aggregate_cached_complexity(contributions, drill_down_limit, &roles)
+}
+
+pub(in crate::inspect) fn aggregate_cached_complexity(
+    contributions: &[FileContribution],
+    drill_down_limit: Option<usize>,
+    roles: &crate::inspect::entry_points::ProjectRoles,
+) -> Value {
     let scans = contributions
         .iter()
         .filter_map(|contribution| {
             serde_json::from_value::<ComplexityContribution>(contribution.contribution.clone()).ok()
         })
         .collect::<Vec<_>>();
-    aggregate_contributions(project_root, &scans, drill_down_limit)
+    aggregate_with_roles(&scans, drill_down_limit, roles)
 }
 
 /// Scan one scope file. `Ok(None)` means the file vanished between the walk
@@ -734,6 +743,15 @@ fn aggregate_contributions(
     contributions: &[ComplexityContribution],
     drill_down_limit: Option<usize>,
 ) -> Value {
+    let roles = crate::inspect::entry_points::resolve_project_roles(project_root);
+    aggregate_with_roles(contributions, drill_down_limit, &roles)
+}
+
+fn aggregate_with_roles(
+    contributions: &[ComplexityContribution],
+    drill_down_limit: Option<usize>,
+    roles: &crate::inspect::entry_points::ProjectRoles,
+) -> Value {
     let mut hotspots = Vec::new();
     let mut parse_errors = Vec::new();
     let mut skipped_files = Vec::new();
@@ -780,9 +798,8 @@ fn aggregate_contributions(
             .then_with(|| left["line"].as_u64().cmp(&right["line"].as_u64()))
     });
     let count = hotspots.len();
-    let roles = crate::inspect::entry_points::resolve_project_roles(project_root);
     let items =
-        crate::inspect::entry_points::rank_and_truncate_items(hotspots, &roles, drill_down_limit);
+        crate::inspect::entry_points::rank_and_truncate_items(hotspots, roles, drill_down_limit);
     let limit = drill_down_limit.unwrap_or(usize::MAX);
     let mut aggregate = json!({
         "count": count,
