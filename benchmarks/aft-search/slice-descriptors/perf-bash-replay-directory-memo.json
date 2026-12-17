@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["bash-task-replay-memo"],
+  "note": "Bash task replay skips unchanged session directories only when database rows still cover their bundles. No changed path matches RANKING_FENCE_PREFIXES."
+}

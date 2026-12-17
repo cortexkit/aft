@@ -9,6 +9,7 @@ mod garbage_collection;
 mod kill;
 mod launch;
 mod recovery;
+mod replay_memo;
 mod scope_control;
 mod session_cleanup;
 mod status;
@@ -1079,6 +1080,7 @@ struct ProjectReplaySessionScan {
     entries: fs::ReadDir,
     seen_task_ids: HashSet<String>,
     database_task_ids: HashSet<String>,
+    memo_stamp: Option<replay_memo::DirectoryStamp>,
 }
 
 struct ProjectReplayScanCursor {
@@ -1118,6 +1120,13 @@ impl ProjectReplayScanCursor {
                 self.sessions.push_back(session_id);
             }
         }
+    }
+
+    fn invalidate_current_memo(&mut self) {
+        self.current
+            .as_mut()
+            .expect("current project replay session")
+            .memo_stamp = None;
     }
 
     fn park_session(
@@ -1286,6 +1295,9 @@ pub(crate) struct RegistryInner {
     /// Project replay retains its iterator between bounded maintenance passes
     /// rather than restarting at the first session after every bind.
     project_replay_scan: Mutex<Option<ProjectReplayScanCursor>>,
+    project_replay_memo: Mutex<replay_memo::ReplayMemo>,
+    #[cfg(test)]
+    project_replay_examined: AtomicUsize,
     project_replay_batch_claimed: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
     project_replay_scan_budget_for_test: Mutex<Option<(usize, Duration)>>,
@@ -2128,6 +2140,9 @@ impl BgTaskRegistry {
                 persisted_gc_thread: Mutex::new(None),
                 session_recovery: Mutex::new(HashMap::new()),
                 project_replay_scan: Mutex::new(None),
+                project_replay_memo: Mutex::new(Default::default()),
+                #[cfg(test)]
+                project_replay_examined: AtomicUsize::new(0),
                 project_replay_batch_claimed: AtomicBool::new(false),
                 #[cfg(any(test, feature = "test-support"))]
                 project_replay_scan_budget_for_test: Mutex::new(None),
@@ -2226,6 +2241,11 @@ impl BgTaskRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        *self
+            .inner
+            .project_replay_memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
         self.prune_session_harnesses();
         #[cfg(unix)]
         self.inner.remote_detached.cancel();
