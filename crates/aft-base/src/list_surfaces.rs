@@ -1203,6 +1203,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "a command preview, not a result list; command_truncated identifies the UTF-8 byte ceiling",
     },
     ExclusionEntry {
+        file: "bash_background/registry/wake_sessions.rs",
+        enclosing_item: "collect_sessions",
+        location_or_primitive: ".take(MAX_WAKE_TASKS_PER_INDEX)",
+        reason: "standalone host wake-route recovery, not an agent result list; complete false discloses an incomplete scan",
+    },
+    ExclusionEntry {
         file: "bash_background/runner_notice_scheduler.rs",
         enclosing_item: "offer_follow",
         location_or_primitive: "QUEUE_CAPACITY",

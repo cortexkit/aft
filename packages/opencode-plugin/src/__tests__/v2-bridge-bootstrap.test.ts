@@ -213,8 +213,8 @@ class RecordingPool {
   async shutdown(): Promise<void> {}
 }
 
-describe.serial("OpenCode 1 and OpenCode 2 configure bridges identically", () => {
-  test("both entries apply the same configure overrides to the first bridge", async () => {
+describe.serial("OpenCode 1 and OpenCode 2 share bridge bootstrap configuration", () => {
+  test("the first bridge differs only in the OpenCode 2 wake recovery opt-in", async () => {
     tempDir = mkdtempSync(join(tmpdir(), "aft-v1-v2-parity-"));
     const project = join(tempDir, "project");
     mkdirSync(project, { recursive: true });
@@ -286,8 +286,8 @@ describe.serial("OpenCode 1 and OpenCode 2 configure bridges identically", () =>
       ),
     );
 
-    expect(Object.keys(v2Configure ?? {}).sort()).toEqual(Object.keys(v1Configure).sort());
-    expect(v2Configure).toEqual(v1Configure);
+    expect(v1Configure).not.toHaveProperty("retain_unrouted_completions");
+    expect(v2Configure).toEqual({ ...v1Configure, retain_unrouted_completions: true });
     for (const key of ["lsp_paths_extra", "lsp_auto_install_binaries", "lsp_inflight_installs"]) {
       expect(v1Configure).not.toHaveProperty(key);
     }
