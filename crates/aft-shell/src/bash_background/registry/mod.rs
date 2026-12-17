@@ -17,6 +17,7 @@ mod structured_output;
 mod task_index;
 mod task_poll;
 mod terminal_output;
+mod wake_sessions;
 mod watch_delivery;
 use artifact_access::canonical_artifact_root;
 use child_exit::reap_piped_child;
@@ -1349,6 +1350,7 @@ pub(crate) struct RegistryInner {
     pub(crate) watch_registry: CountedMutex<WatchRegistry>,
     persisted_watch_cursors: Mutex<HashMap<String, (u64, u64, u64)>>,
     live_delivery_sessions: Mutex<LiveDelivery>,
+    retain_unrouted_completions: AtomicBool,
     completion_delivery_listener: Mutex<Option<completion_listener::Listener>>,
     live_delivery_lock_diagnostics: Arc<crate::lock_diagnostics::LockDiagnostics>,
     wait_detach: Mutex<WaitDetachState>,
@@ -2163,6 +2165,7 @@ impl BgTaskRegistry {
                 watch_registry: CountedMutex::new(WatchRegistry::default()),
                 persisted_watch_cursors: Mutex::new(HashMap::new()),
                 live_delivery_sessions: Mutex::new(LiveDelivery::default()),
+                retain_unrouted_completions: AtomicBool::new(false),
                 completion_delivery_listener: Mutex::default(),
                 live_delivery_lock_diagnostics: crate::lock_diagnostics::LockDiagnostics::new(
                     file!(),

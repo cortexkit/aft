@@ -33,6 +33,7 @@ pub mod bash_regex_match;
 pub(crate) mod bash_remote_env;
 pub mod bash_status;
 pub mod bash_wait_detach;
+pub mod bash_wake_sessions;
 pub mod bash_watch;
 pub mod bash_write;
 pub mod batch;
