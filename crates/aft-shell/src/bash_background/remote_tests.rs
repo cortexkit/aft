@@ -11,6 +11,43 @@ mod placement_cancel;
 #[path = "remote_tests/windows_cancel.rs"]
 mod windows_cancel;
 #[test]
+fn remote_connection_refusal_log_includes_masked_agent_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, task_id, _) =
+        persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "true");
+    let task = registry.task(&task_id).unwrap();
+    {
+        let mut state = task.state.lock().unwrap();
+        let remote = state.metadata.remote.as_mut().unwrap();
+        remote.explicit_runon = true;
+        remote.accepted = false;
+    }
+    let secret = "opaque-deploy-credential";
+    *task.completion_secrets.lock().unwrap() =
+        Some(crate::log_redact::SecretValues::from_environment([(
+            std::ffi::OsStr::new("DEPLOY_TOKEN"),
+            std::ffi::OsStr::new(secret),
+        )]));
+    let error = format!("remote execution connection: failed to connect to subc endpoint claim binding from '': claim authentication failed ({secret})");
+    let (_, logs) = crate::logging::capture_log_lines(|| {
+        registry
+            .refuse_remote_before_dispatch(&task, &error)
+            .unwrap();
+    });
+    let line = logs
+        .iter()
+        .find(|line| line.contains("runon: remote task refusal"))
+        .expect("refusal log line");
+    assert!(line.contains("code=remote_unavailable"), "{line}");
+    assert!(line.contains("remote execution connection: failed to connect to subc endpoint claim binding from '': claim authentication failed"), "{line}");
+    assert!(!line.contains(secret), "{line}");
+    assert!(
+        line.contains(crate::log_redact::SECRET_PLACEHOLDER),
+        "{line}"
+    );
+}
+
+#[test]
 fn runon_read_only_note_ignores_stdout_and_local_tasks() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, task_id, _) =
