@@ -712,6 +712,8 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
 
     if mode == OpenMode::SingleAttempt {
         // Request-path retries must not repeat the deferred ten-second wait.
+        #[cfg(feature = "test-hooks")]
+        contention_probe::wait_for_single_attempt_release();
         let mut conn = TrackedConnection::open(path, SqliteStore::AftDb)?;
         apply_pragmas_with_timeout(&conn, TOOL_RETRY_BUSY_WAIT)?;
         run_migrations(&mut conn)?;

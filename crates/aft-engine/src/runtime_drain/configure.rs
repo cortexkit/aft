@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use crate::context::{AppContext, ConfigureMaintenanceJob};
 
-pub(crate) type DatabaseRuntime = fn(&AppContext, &Path, &Path, crate::db::OpenMode);
+pub(crate) type DatabaseRuntime = fn(&AppContext, &Path, &Path, crate::db::OpenMode, u64);
 pub(crate) type DatabaseOpen = fn(
     &AppContext,
     &Path,
@@ -47,7 +47,7 @@ static IDLE_HOOKS: Hooks = Hooks {
     pending: |_, _| false,
     prefix: |_, _| false,
     unit: |_, _| false,
-    database_runtime: |_, _, _, _| {},
+    database_runtime: |_, _, _, _, _| {},
     database_open: None,
     identity_retry: None,
     cache_retry: None,

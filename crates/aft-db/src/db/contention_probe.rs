@@ -20,6 +20,31 @@ fn publish(directory: &Path, name: &str, evidence: &Value) {
     std::fs::rename(temporary, directory.join(name)).expect("publish contention evidence");
 }
 
+/// Signal the fixture once a reopen has taken the App slot and wait for its
+/// release before opening SQLite. The fixture keeps its real SQLite lock held.
+pub(super) fn wait_for_single_attempt_release() {
+    use std::io::Read;
+    use std::net::{SocketAddr, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static USED: AtomicBool = AtomicBool::new(false);
+    let Ok(address) = std::env::var("AFT_TEST_SINGLE_ATTEMPT_GATE") else {
+        return;
+    };
+    if USED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let address: SocketAddr = address.parse().expect("database retry test gate address");
+    assert!(address.ip().is_loopback());
+    let ceiling = Duration::from_secs(60);
+    let mut stream =
+        TcpStream::connect_timeout(&address, ceiling).expect("connect retry test gate");
+    stream.set_read_timeout(Some(ceiling)).unwrap();
+    stream
+        .read_exact(&mut [0])
+        .expect("release retry test gate");
+}
+
 /// Pause after a real SQLite BUSY result. Observe the actual mutex rather than
 /// assuming the caller dropped its guard. The ceiling only bounds abandoned
 /// fixtures; a test must finish its reads before releasing the retry.

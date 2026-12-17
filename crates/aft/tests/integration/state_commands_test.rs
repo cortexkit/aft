@@ -967,16 +967,28 @@ fn provisional_identity_search_answers_through_the_unindexed_fallback() {
     assert!(aft.shutdown().success());
 }
 
-#[test]
-fn standalone_database_retry_does_not_block_read_only_requests() {
-    use std::time::{Duration, Instant};
+const RETRY_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
 
+struct ParkedRetryFixture {
+    aft: AftProcess,
+    lock: rusqlite::Connection,
+    gate: tokio::net::TcpStream,
+    readable: std::path::PathBuf,
+    busy_message: String,
+    _project: tempfile::TempDir,
+    _storage: tempfile::TempDir,
+}
+
+async fn park_standalone_database_retry() -> ParkedRetryFixture {
     let project = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
-    let path = project.path().join("readable.txt");
-    fs::write(&path, "available during database contention\n").unwrap();
+    let readable = project.path().join("readable.txt");
+    fs::write(&readable, "available during database contention\n").unwrap();
     let lock = journal_lock(storage.path());
-    let mut aft = configured_aft(project.path(), storage.path(), "opencode");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let mut aft = AftProcess::spawn_with_env(&[("AFT_TEST_SINGLE_ATTEMPT_GATE", address.as_ref())]);
+    configure(&mut aft, project.path(), storage.path(), "opencode");
     let exhausted = set_host_state(&mut aft, "initial", "no");
     assert_eq!(exhausted["retryable"], true, "{exhausted}");
     assert_eq!(exhausted["code"], "database_unavailable", "{exhausted}");
@@ -999,34 +1011,111 @@ fn standalone_database_retry_does_not_block_read_only_requests() {
         "{exhausted}"
     );
 
-    // Keep the lock held through both responses. Send the read behind the retry
-    // so a long synchronous retry cannot masquerade as a responsive main loop.
-    let deadline = Instant::now() + Duration::from_secs(2);
     aft.send_silent(&json!({"id": "retry-held", "command": "db_set_host_state", "params": {"key": "retry", "value": "no"}}).to_string());
-    aft.send_silent(&json!({"id": "read-held", "command": "read", "file": path}).to_string());
-    let mut saw_read = false;
-    let mut saw_retry = false;
-    while !saw_read || !saw_retry {
+    let (gate, _) = tokio::time::timeout(RETRY_HANG_GUARD, listener.accept())
+        .await
+        .expect("the SQLite reopen did not enter its test barrier")
+        .unwrap();
+    ParkedRetryFixture {
+        aft,
+        lock,
+        gate,
+        readable,
+        busy_message: busy_message.to_owned(),
+        _project: project,
+        _storage: storage,
+    }
+}
+
+fn next_retry_response(aft: &mut AftProcess, id: &str) -> Value {
+    let deadline = std::time::Instant::now() + RETRY_HANG_GUARD;
+    loop {
         let response = aft
-            .try_read_next_timeout(deadline.saturating_duration_since(Instant::now()))
-            .expect("read-only request must answer within two seconds while SQLite remains locked");
-        match response["id"].as_str() {
-            Some("read-held") => {
-                assert_eq!(response["success"], true, "{response}");
-                saw_read = true;
-            }
-            Some("retry-held") => {
-                assert_eq!(response["success"], false, "{response}");
-                assert_eq!(response["retryable"], true, "{response}");
-                assert_eq!(response["code"], "database_unavailable", "{response}");
-                assert_eq!(response["message"], busy_message, "{response}");
-                saw_retry = true;
-            }
-            _ => {}
+            .try_read_next_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap_or_else(|| panic!("standalone request {id} did not answer"));
+        if response["id"].is_string() {
+            assert_eq!(response["id"], id, "{response}");
+            return response;
         }
     }
-    lock.execute_batch("ROLLBACK").unwrap();
-    let released = set_host_state(&mut aft, "released", "yes");
+}
+
+#[tokio::test]
+async fn standalone_database_retry_does_not_block_read_only_requests() {
+    use tokio::io::AsyncWriteExt;
+
+    let mut fixture = park_standalone_database_retry().await;
+    // Both the reopen barrier and the real SQLite lock remain held. A retry
+    // on the stdin thread cannot answer either request until we release it.
+    fixture.aft.send_silent(
+        &json!({"id": "read-held", "command": "read", "file": fixture.readable}).to_string(),
+    );
+    let read = next_retry_response(&mut fixture.aft, "read-held");
+    assert_eq!(read["success"], true, "{read}");
+    assert!(read["content"]
+        .as_str()
+        .unwrap()
+        .contains("available during database contention"));
+
+    fixture.aft.send_silent(&json!({"id": "sibling", "command": "db_set_host_state", "params": {"key": "sibling", "value": "no"}}).to_string());
+    let sibling = next_retry_response(&mut fixture.aft, "sibling");
+    assert_eq!(sibling["code"], "database_initializing", "{sibling}");
+    assert_eq!(sibling["retryable"], true, "{sibling}");
+
+    fixture.gate.write_u8(1).await.unwrap();
+    let retry = next_retry_response(&mut fixture.aft, "retry-held");
+    assert_eq!(retry["success"], false, "{retry}");
+    assert_eq!(retry["retryable"], true, "{retry}");
+    assert_eq!(retry["code"], "database_unavailable", "{retry}");
+    assert_eq!(retry["message"], fixture.busy_message, "{retry}");
+    fixture.lock.execute_batch("ROLLBACK").unwrap();
+    let released = set_host_state(&mut fixture.aft, "released", "yes");
     assert_eq!(released["success"], true, "{released}");
-    assert!(aft.shutdown().success());
+    assert!(fixture.aft.shutdown().success());
+}
+
+#[tokio::test]
+async fn standalone_database_retry_can_cancel_the_parked_request() {
+    use tokio::io::AsyncWriteExt;
+
+    let mut fixture = park_standalone_database_retry().await;
+    fixture.aft.send_silent(
+        &json!({"id": "cancel", "command": "cancel_request", "params": {"id": "retry-held"}})
+            .to_string(),
+    );
+    let terminal = next_retry_response(&mut fixture.aft, "retry-held");
+    assert_eq!(terminal["code"], "request_cancelled", "{terminal}");
+    let cancel = next_retry_response(&mut fixture.aft, "cancel");
+    assert_eq!(cancel["cancelled"], true, "{cancel}");
+    fixture.gate.write_u8(1).await.unwrap();
+    assert!(fixture.aft.shutdown().success());
+}
+
+#[tokio::test]
+async fn standalone_database_retry_cannot_replay_after_reconfigure() {
+    use tokio::io::AsyncWriteExt;
+
+    let mut fixture = park_standalone_database_retry().await;
+    let other_project = tempfile::tempdir().unwrap();
+    let other_storage = tempfile::tempdir().unwrap();
+    fixture.aft.send_silent(
+        &json!({
+            "id": "reconfigure",
+            "command": "configure",
+            "harness": "pi",
+            "project_root": other_project.path(),
+            "storage_dir": other_storage.path(),
+        })
+        .to_string(),
+    );
+    let configured = next_retry_response(&mut fixture.aft, "reconfigure");
+    assert_eq!(configured["success"], true, "{configured}");
+    let stale = next_retry_response(&mut fixture.aft, "retry-held");
+    assert_eq!(stale["code"], "database_initializing", "{stale}");
+    assert_eq!(stale["retryable"], true, "{stale}");
+    fixture.gate.write_u8(1).await.unwrap();
+    let state = get_host_state(&mut fixture.aft, "retry");
+    assert_eq!(state["success"], true, "{state}");
+    assert!(state["value"].is_null(), "{state}");
+    assert!(fixture.aft.shutdown().success());
 }

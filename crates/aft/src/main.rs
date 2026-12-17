@@ -3,6 +3,7 @@ mod conformance_custody_gate;
 #[cfg(feature = "test-hooks")]
 mod conformance_read_gate;
 mod doctor;
+mod standalone_database_retry;
 mod standalone_input;
 
 #[cfg(test)]
@@ -54,6 +55,7 @@ use aft::protocol::{EchoParams, PushFrame, RawRequest, Response};
 use aft::response_finalize::{DispatchOutcome, PendingResponse, PendingResponses};
 use aft::runtime_registry::RuntimeRegistry;
 use aft_tools::cli;
+use standalone_database_retry::ParkedDatabaseRetry;
 use standalone_input::{
     HeldInput, InputBudget, InputFrame, OversizedLine, MAX_HELD_BYTES, MAX_HELD_ITEMS,
     MAX_LINE_BYTES, MAX_RETAINED_BYTES, MAX_RETAINED_ITEMS,
@@ -846,6 +848,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     // Same catalog as in subc mode, written before the first request.
     aft::engram_catalog::refresh_catalog(&ctx.storage_dir());
     ctx.set_daemonless_query_mode(true);
+    ctx.defer_database_retry_at_transport();
     let registry = RuntimeRegistry::standalone(app, ctx);
     // P3-02 slice 2: signal handling aggregates all per-actor
     // background registries; drain/dispatch multi-root routing remains later.
@@ -893,6 +896,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     const DRAIN_INTERVAL: Duration = Duration::from_millis(250);
     let pending_poll_interval = standalone_pending_poll_interval();
     let mut pending = PendingResponses::default();
+    let mut database_retry: Option<ParkedDatabaseRetry> = None;
     let mut configure_maintenance = aft::runtime_drain::StandaloneConfigureMaintenance::default();
     let mut queued_lines = VecDeque::new();
     let input_budget = InputBudget::new(MAX_RETAINED_BYTES, MAX_RETAINED_ITEMS);
@@ -975,7 +979,16 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
         } else {
             pending_poll_interval
         };
-        let line_frame = if let Some(result) = queued_lines.pop_front() {
+        let mut retry_epoch = None;
+        let line_frame = if !gated
+            && database_retry
+                .as_ref()
+                .is_some_and(|retry| retry.ready(registry.current()))
+        {
+            let retry = database_retry.take().unwrap();
+            retry_epoch = Some(retry.epoch);
+            retry.frame
+        } else if let Some(result) = queued_lines.pop_front() {
             result
         } else {
             match wait_for_loop_input(&line_rx, &deferred_wake_rx, recv_timeout) {
@@ -1068,8 +1081,34 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
         let mut progress_request_id = None;
         let response = match parse_transport_request(trimmed) {
             Ok((req, handles_progress)) => {
-                if let Some(response) = duplicate_pending_response(&req, &pending) {
+                if database_retry
+                    .as_ref()
+                    .is_some_and(|retry| retry.id == req.id)
+                {
+                    Some(duplicate_request_response(&req.id))
+                } else if let Some(response) = duplicate_pending_response(&req, &pending) {
                     Some(response)
+                } else if retry_epoch
+                    .is_some_and(|epoch| epoch != registry.current().database_open_epoch())
+                {
+                    Some(AppContext::database_initializing_refusal(&req.id))
+                } else if req.command == "cancel_request"
+                    && database_retry
+                        .as_ref()
+                        .is_some_and(|retry| cancel_request_target(&req) == Some(retry.id.as_str()))
+                {
+                    let terminal = database_retry.take().unwrap().cancelled();
+                    if let Err(error) = write_response(registry.current(), &terminal) {
+                        aft::slog_error!("stdout write error: {error}");
+                        break;
+                    }
+                    Some(Response::success(
+                        &req.id,
+                        serde_json::json!({
+                            "cancelled": true,
+                            "request_id": terminal.id,
+                        }),
+                    ))
                 } else {
                     if gated && !is_served_during_pending_validation(&req.command) {
                         if let Err(_refused) = held_lines.push(line_frame) {
@@ -1108,6 +1147,16 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                     // has no separate root selector, so do not infer a runtime from
                     // a file path inside an individual tool's arguments.
                     let runtime = registry.current();
+                    if retry_epoch.is_none()
+                        && database_retry.is_none()
+                        && runtime.claim_database_runtime_retry(
+                            tool_call_name(&req).unwrap_or(&req.command),
+                        )
+                    {
+                        database_retry =
+                            Some(ParkedDatabaseRetry::start(&req, line_frame, runtime));
+                        continue;
+                    }
                     if handles_progress {
                         runtime.record_request_handles_progress(&request_id);
                     }
@@ -1235,6 +1284,11 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
         "shutdown phase=begin graceful_stdin={}",
         graceful_stdin_shutdown
     );
+    if let Some(retry) = database_retry {
+        if let Err(error) = write_response(registry.current(), &retry.cancelled()) {
+            aft::slog_error!("stdout write error while emitting shutdown terminal: {error}");
+        }
+    }
     pending.drain_on_shutdown_delivering(registry.current(), |mut resolved| {
         aft::response_finalize::finalize_response(
             &mut resolved.response,
@@ -1724,9 +1778,6 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
     if req.worker_session() {
         ctx.disable_rust_cargo_for_worker();
     }
-    if ctx.claim_database_runtime_retry(&req.command) {
-        ctx.retry_database_runtime();
-    }
     if let Some(response) = ctx.database_runtime_refusal(&req.id, &req.command) {
         return response;
     }
@@ -2132,6 +2183,9 @@ fn dispatch_outcome_on_route(req: RawRequest, ctx: &Arc<AppContext>) -> Dispatch
         );
     }
     if matches!(req.command.as_str(), "bash" | "powershell") {
+        if ctx.database_runtime_pending(&req.command) {
+            return DispatchOutcome::Immediate(AppContext::database_initializing_refusal(&req.id));
+        }
         // A top-level bash request is a model's bash call sent straight from a
         // plugin; the tool-call runner and subc reach the bash handler through
         // `dispatch` and observe their own calls, so only this entry observes.

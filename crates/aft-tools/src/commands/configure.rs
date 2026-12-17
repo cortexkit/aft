@@ -4133,8 +4133,8 @@ pub(crate) fn configure_database_runtime_with_mode(
     canonical_cache_root: &Path,
     storage_root: &Path,
     mode: crate::db::OpenMode,
+    epoch: u64,
 ) {
-    let epoch = ctx.database_open_epoch();
     let _ = open_database_runtime(ctx, canonical_cache_root, storage_root, mode, epoch);
 }
 
@@ -4158,12 +4158,6 @@ pub(crate) fn open_database_runtime(
         canonical_cache_root,
         ConfigureMaintenanceStage::DatabaseRuntime,
     );
-    ctx.backup()
-        .lock()
-        .set_db_project_key(crate::path_identity::project_scope_key(
-            canonical_cache_root,
-        ));
-
     let db_path = storage_root.join("aft.db");
     // Hold deferred migration in conformance tests until the caller releases it.
     // The marker proves the bind replied while persistence was still opening.
@@ -4250,7 +4244,13 @@ pub(crate) fn open_database_runtime(
                     canonical_cache_root.to_path_buf(),
                     storage_root.to_path_buf(),
                 ));
-                ctx.backup().lock().set_db_pool(shared.clone());
+                {
+                    let backup = ctx.backup().lock();
+                    backup.set_db_project_key(crate::path_identity::project_scope_key(
+                        canonical_cache_root,
+                    ));
+                    backup.set_db_pool(shared.clone());
+                }
                 ctx.bash_background().set_db_pool(shared);
                 ctx.finish_database_runtime(Ok(()));
             }),
