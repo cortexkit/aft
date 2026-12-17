@@ -303,7 +303,7 @@ fn config_resolver_matches_typescript_golden_fixtures() {
         cases.len()
     );
 
-    let _env = crate::helpers::process_env_lock();
+    let _env = crate::test_helpers::process_env_lock();
     const KEY: &str = "AFT_CONFIG_PARITY_PROVIDER_KEY";
     let previous = std::env::var_os(KEY);
     std::env::set_var(KEY, "fixture-provider-key");
