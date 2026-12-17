@@ -1,6 +1,7 @@
 //! Coordinate local foreground shells with remote checkout capture.
 
-use super::{remote::RemoteTask, BashShell, BgTask, BgTaskStatus};
+use super::{remote::RemoteTask, BgTask, BgTaskStatus};
+use crate::bash_background::BashShell;
 use crate::bash_changed_files::Capture;
 use crate::bash_permissions::writes::complete_write_paths;
 use crate::exec_remote::{self, types::Ran, Verdict};
