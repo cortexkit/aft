@@ -69,15 +69,9 @@ fn managed_ts5_modules() -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-fn inspect_with_managed_typescript(
-    modules: &Path,
-    root: &Path,
-    temp_root: &Path,
-    scope: impl serde::Serialize,
-) -> Value {
-    use crate::helpers::{user_config, AftProcess};
+fn configure_managed_typescript(aft: &mut crate::helpers::AftProcess, modules: &Path, root: &Path) {
+    use crate::helpers::user_config;
 
-    let mut aft = AftProcess::spawn_with_env(&[("TMPDIR", temp_root.as_os_str())]);
     seed_managed_typescript(aft.cache_dir(), modules);
     let configured = aft.send(
         &json!({
@@ -94,14 +88,98 @@ fn inspect_with_managed_typescript(
     if configured["warnings_pending"] == true {
         aft.wait_for_configure_warnings_frame();
     }
+}
+
+#[cfg(unix)]
+fn inspect_managed_typescript(
+    aft: &mut crate::helpers::AftProcess,
+    scope: impl serde::Serialize,
+) -> Value {
     let response = aft.send(
         &json!({
-            "id": "inspect-mjs", "command": "inspect", "scope": scope, "sections": "diagnostics"
+            "id": "inspect-typescript", "command": "inspect", "scope": scope, "sections": "diagnostics"
         })
         .to_string(),
     );
     assert_eq!(response["success"], true, "{response:#}");
     response
+}
+
+#[cfg(unix)]
+fn inspect_with_managed_typescript(
+    modules: &Path,
+    root: &Path,
+    temp_root: &Path,
+    scope: impl serde::Serialize,
+) -> Value {
+    let mut aft = crate::helpers::AftProcess::spawn_with_env(&[("TMPDIR", temp_root.as_os_str())]);
+    configure_managed_typescript(&mut aft, modules, root);
+    inspect_managed_typescript(&mut aft, scope)
+}
+
+#[cfg(unix)]
+#[test]
+fn scoped_typescript_inspect_sees_external_declaration_creation() {
+    let Some(modules) = managed_ts5_modules() else {
+        return;
+    };
+    let mut failures = Vec::new();
+    for declarations in [1, 15_000] {
+        let (temp, root) = fixture_project();
+        write_file(
+            &root,
+            "tsconfig.json",
+            r#"{"include":["src/**/*.ts","types/*.d.ts"]}"#,
+        );
+        write_file(
+            &root,
+            "src/a.ts",
+            "export const value = GENERATED_GLOBAL;\n",
+        );
+        fs::create_dir(root.join("types")).unwrap();
+        let mut aft = crate::helpers::AftProcess::spawn_with_real_watcher_env(&[(
+            "TMPDIR",
+            temp.path().as_os_str(),
+        )]);
+        configure_managed_typescript(&mut aft, &modules, &root);
+
+        let before = inspect_managed_typescript(&mut aft, "src/a.ts");
+        assert_eq!(before["complete"], true, "{before:#}");
+        assert_eq!(before["summary"]["diagnostics"]["errors"], 1, "{before:#}");
+        assert!(
+            before["text"]
+                .as_str()
+                .unwrap()
+                .contains("Cannot find name 'GENERATED_GLOBAL'"),
+            "{before:#}"
+        );
+
+        let mut generated = String::from("declare const GENERATED_GLOBAL: string;\n");
+        for i in 1..declarations {
+            use std::fmt::Write as _;
+            writeln!(generated, "declare const OTHER_GLOBAL_{i}: number;").unwrap();
+        }
+        fs::write(root.join("types/env.d.ts"), generated).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let after = inspect_managed_typescript(&mut aft, "src/a.ts");
+            if after["complete"] == true {
+                if after["summary"]["diagnostics"]["errors"] != 0 {
+                    failures.push(format!(
+                        "{declarations} declaration(s): FRESH with stale diagnostics: {after:#}"
+                    ));
+                }
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{declarations} declaration(s): never FRESH: {after:#}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[cfg(unix)]
