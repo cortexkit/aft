@@ -90,7 +90,6 @@ pub enum WorkClass {
 pub struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     account_ref: Option<String>,
-    charge_basis: &'static str,
     measurements: [Measurement; 1],
     model: String,
     occurred_at_ms: u64,
@@ -223,7 +222,6 @@ impl Provider {
         Some(Event {
             producer: "aft",
             producer_ref: format!("aft:{nonce:032x}-{sequence:x}"),
-            charge_basis: "metered_api",
             occurred_at_ms: epoch_ms(),
             provider: self.name.clone(),
             model: self.model.clone(),
