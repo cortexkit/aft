@@ -533,6 +533,87 @@ fn load_average() -> Option<[f64; 3]> {
     None
 }
 
+#[cfg(target_os = "linux")]
+fn os_snapshot() -> Result<Value, String> {
+    // Sample the daemon directly so scheduling a ps child cannot turn a live
+    // process's metrics into a timeout gap.
+    let stat = std::fs::read("/proc/self/stat").map_err(|e| format!("/proc/self/stat: {e}"))?;
+    let uptime =
+        std::fs::read_to_string("/proc/uptime").map_err(|e| format!("/proc/uptime: {e}"))?;
+    // SAFETY: sysconf takes a selector and no pointers.
+    let (ticks, page_size) = unsafe {
+        (
+            libc::sysconf(libc::_SC_CLK_TCK),
+            libc::sysconf(libc::_SC_PAGESIZE),
+        )
+    };
+    if ticks <= 0 || page_size <= 0 {
+        return Err("sysconf did not report a positive clock tick frequency and page size".into());
+    }
+    parse_proc_snapshot(&stat, &uptime, ticks as u64, page_size as u64)
+}
+
+#[cfg(target_os = "linux")]
+pub fn parse_proc_snapshot(
+    stat: &[u8],
+    uptime: &str,
+    ticks_per_second: u64,
+    page_size: u64,
+) -> Result<Value, String> {
+    // Field 2 (comm) can contain spaces, ')' and non-UTF-8 bytes. The final
+    // ')' terminates it; the trailing ASCII fields begin at field 3 (state).
+    let fields = stat
+        .iter()
+        .rposition(|&b| b == b')')
+        .and_then(|end| std::str::from_utf8(&stat[end + 1..]).ok())
+        .ok_or("invalid /proc/self/stat")?;
+    let field = |number: usize, name: &str| {
+        fields
+            .split_ascii_whitespace()
+            .nth(number - 3)
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(|| format!("/proc/self/stat: invalid {name}"))
+    };
+    let user_ticks = field(14, "utime")?;
+    let system_ticks = field(15, "stime")?;
+    let start_ticks = field(22, "starttime")?;
+    let rss = field(24, "rss")?
+        .checked_mul(page_size)
+        .ok_or("/proc/self/stat: RSS byte count overflow")?;
+    let boot_elapsed = uptime
+        .split_ascii_whitespace()
+        .next()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .ok_or("invalid /proc/uptime")?;
+
+    let elapsed = (boot_elapsed - start_ticks as f64 / ticks_per_second as f64).max(0.0);
+    // Like ps %cpu, this is CPU time as a percentage of the process lifetime,
+    // excluding child CPU time, not an instantaneous sample.
+    let cpu = if elapsed > 0.0 {
+        let cpu_seconds = (user_ticks as f64 + system_ticks as f64) / ticks_per_second as f64;
+        (cpu_seconds / elapsed * 1000.0).floor() / 10.0
+    } else {
+        0.0
+    };
+    let seconds = elapsed as u64;
+    let (days, hours, minutes, seconds) = (
+        seconds / 86_400,
+        seconds / 3_600 % 24,
+        seconds / 60 % 60,
+        seconds % 60,
+    );
+    let uptime = if days > 0 {
+        format!("{days}-{hours:02}:{minutes:02}:{seconds:02}")
+    } else if hours > 0 {
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    };
+    Ok(json!({"cpu_percent": cpu, "rss_bytes": rss, "uptime": uptime}))
+}
+
+#[cfg(not(target_os = "linux"))]
 fn os_snapshot() -> Result<Value, String> {
     let bytes = child_output(
         Path::new("/bin/ps"),
