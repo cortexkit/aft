@@ -155,36 +155,7 @@ fn workspace_owner_holders(detail: &str) -> Vec<Uuid> {
         .collect()
 }
 
-/// Derive the error from persisted remote proof, never from command output.
-/// Keeping it in snapshots lets foreground and restarted/background readers
-/// report the same named refusal without changing older task records.
-pub(crate) fn remote_refusal(metadata: &super::PersistedTask) -> Option<super::RemoteRefusal> {
-    if metadata.status != super::BgTaskStatus::Failed {
-        return None;
-    }
-    let remote = metadata.remote.as_ref().filter(|r| r.explicit_runon)?;
-    if let Some(refusal) = remote.pre_start_refusal.as_ref() {
-        return Some(refusal.as_response());
-    }
-    if remote.terminal.is_none() && remote.job_id.is_none() {
-        return Some(super::RemoteRefusal {
-            code: "remote_unavailable",
-            message: super::rendered_execution_note(metadata)?,
-        });
-    }
-    let crate::exec_remote::Verdict::RunLocally {
-        reason,
-        refusal_detail,
-    } = crate::exec_remote::grade(remote.terminal.as_ref()?)
-    else {
-        return None;
-    };
-    let reason = serde_json::to_value(reason).ok()?;
-    Some(super::RemoteRefusal {
-        code: "remote_unavailable",
-        message: remote_refusal_message(reason.as_str()?, refusal_detail.as_deref(), remote),
-    })
-}
+pub(crate) use worker::remote_refusal;
 
 /// How long AFT keeps re-attaching after a job's own limits have passed, and
 /// after the last record it received from the job. It covers the runner's

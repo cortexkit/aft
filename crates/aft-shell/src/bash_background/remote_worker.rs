@@ -1,5 +1,36 @@
 use super::*;
 
+/// Derive the error from persisted remote metadata, never from command output.
+/// Keeping it in snapshots lets foreground and restarted/background readers
+/// report the same named refusal without changing older task records.
+pub(crate) fn remote_refusal(metadata: &PersistedTask) -> Option<super::super::RemoteRefusal> {
+    if metadata.status != BgTaskStatus::Failed {
+        return None;
+    }
+    let remote = metadata.remote.as_ref().filter(|r| r.explicit_runon)?;
+    if let Some(refusal) = remote.pre_start_refusal.as_ref() {
+        return Some(refusal.as_response());
+    }
+    if remote.terminal.is_none() && remote.job_id.is_none() {
+        return Some(super::super::RemoteRefusal {
+            code: "remote_unavailable",
+            message: super::super::rendered_execution_note(metadata)?,
+        });
+    }
+    let Verdict::RunLocally {
+        reason,
+        refusal_detail,
+    } = crate::exec_remote::grade(remote.terminal.as_ref()?)
+    else {
+        return None;
+    };
+    let reason = serde_json::to_value(reason).ok()?;
+    Some(super::super::RemoteRefusal {
+        code: "remote_unavailable",
+        message: remote_refusal_message(reason.as_str()?, refusal_detail.as_deref(), remote),
+    })
+}
+
 /// Only an offline remote job is safe to repeat without checking outside effects.
 /// Local fallback has its own warnings and never uses this advice.
 ///
