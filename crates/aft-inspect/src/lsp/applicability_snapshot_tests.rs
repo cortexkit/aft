@@ -128,3 +128,68 @@ fn compact_applicability_snapshot_matches_legacy_indexes_for_real_fixture() {
     assert_eq!(legacy.server_keys, packed.server_keys);
     assert_eq!(legacy.inspect_file_counts(), packed.inspect_file_counts());
 }
+
+fn assert_invalidation_wait_leaves_other_roots_available(batch: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = crate::path_identity::canonicalize_normalized(temp.path());
+    let blocked_root = parent.join("blocked");
+    let other_root = parent.join("other");
+    let cache = ApplicabilityCache::default();
+    let config = Config::default();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for root in [&blocked_root, &other_root] {
+        std::fs::create_dir(root).unwrap();
+        cache
+            .walk(root, &config, deadline, || {
+                walk_inspect_area(root, None, &config, deadline, true, &[])
+            })
+            .unwrap();
+    }
+    let flight = Arc::clone(
+        &cache.entries.lock()[&(blocked_root.clone(), Arc::new(DiscoveryKey::new(&config)))],
+    );
+
+    std::thread::scope(|scope| {
+        let state = flight.state.lock();
+        let invalidation = scope.spawn(|| {
+            if batch {
+                cache.invalidate_batch(&blocked_root, &[blocked_root.join("missing.txt")], false);
+            } else {
+                cache.invalidate(&blocked_root, InvalidationCause::CreateRemoveRename);
+            }
+        });
+        // A waiter either takes a flight reference or locks the entries map
+        // before waiting for state. Don't race the unrelated lookup against it.
+        let wait_until = Instant::now() + Duration::from_secs(5);
+        while !cache.entries.is_locked() && Arc::strong_count(&flight) == 2 {
+            assert!(Instant::now() < wait_until, "invalidation did not start");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let (sent, received) = std::sync::mpsc::channel();
+        let (cache, other_root, config) = (&cache, &other_root, &config);
+        let lookup = scope.spawn(move || {
+            let result = cache.walk(other_root, config, deadline, || {
+                panic!("the unrelated root should stay warm")
+            });
+            sent.send(result).unwrap();
+        });
+        let result = received.recv_timeout(Duration::from_secs(5));
+        drop(state);
+        invalidation.join().unwrap();
+        lookup.join().unwrap();
+        result
+            .expect("an unrelated lookup must finish before the blocked flight is released")
+            .unwrap();
+    });
+}
+
+#[test]
+fn applicability_invalidation_wait_leaves_other_roots_available() {
+    assert_invalidation_wait_leaves_other_roots_available(false);
+}
+
+#[test]
+fn applicability_invalidation_wait_leaves_other_roots_available_for_batches() {
+    assert_invalidation_wait_leaves_other_roots_available(true);
+}
