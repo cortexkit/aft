@@ -1,19 +1,6 @@
 {
-  "aft_search_registered": true,
-  "disabled_tools": [
-    "aft_delete",
-    "aft_move"
-  ],
-  "experimental_bash_background": true,
-  "experimental_bash_compress": true,
-  "experimental_bash_rewrite": true,
-  "file_access": {
-    "outside_project": "ask"
-  },
-  "indexes": {
-    "callgraph": true,
-    "semantic": true,
-    "trigram": true
-  },
-  "semantic": {}
+  "rejected": [
+    "removed_config_key:semantic.api_key_env; run npx @cortexkit/aft doctor --fix",
+    "removed_config_key:harnesses.pi.search.rerank.api_key_env; run npx @cortexkit/aft doctor --fix"
+  ]
 }

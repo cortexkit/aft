@@ -105,7 +105,7 @@ fn read_harness(dir: &Path) -> Harness {
 
 /// Whether the plugins refuse this user file before the engine sees it: they
 /// refuse the removed OpenCode prompt-server keys in every tier and the removed
-/// data-layer keys in user config. Older retired names still translate.
+/// data-layer and provider environment keys in user config. Older retired names still translate.
 fn plugins_refuse_user_file(user: &ConfigTier) -> bool {
     resolve_config_for_harness(std::slice::from_ref(user), None)
         .errors
@@ -117,6 +117,7 @@ fn plugins_refuse_user_file(user: &ConfigTier) -> bool {
                     .any(|(path, _)| error.contains(path))
                     || aft::feature_config::REMOVED_DATA_LAYER_PATHS
                         .iter()
+                        .chain(&aft::feature_config::REMOVED_PROVIDER_ENV_PATHS)
                         .any(|path| error.contains(path)))
         })
 }

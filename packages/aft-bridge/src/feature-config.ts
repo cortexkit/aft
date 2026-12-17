@@ -264,7 +264,10 @@ function removedBlockKeyErrors(
   refuseRetired: boolean,
 ): string[] {
   const paths: string[] = REMOVED_OPENCODE_PATHS.filter((path) => hasPath(value, path));
-  if (refuseRetired) paths.push(...refusedRetiredNames(value));
+  if (refuseRetired) {
+    paths.push(...refusedRetiredNames(value));
+    paths.push(...REMOVED_PROVIDER_ENV_PATHS.filter((path) => hasPath(value, path)));
+  }
   if (refuseRetired && releaseAtLeast(release, DATA_LAYER_KEYS_REFUSED_FROM))
     paths.push(...DATA_LAYER_RETIRED_PATHS.filter((path) => hasPath(value, path)));
   if (
@@ -312,9 +315,12 @@ export const REFUSED_RETIRED_PATHS = [
   "views.callgraph_copies",
   "views.enabled",
   "worktree.ram_overlay",
+  RETIRED_OUTSIDE_PROJECT[0],
+] as const;
+
+export const REMOVED_PROVIDER_ENV_PATHS = [
   "semantic.api_key_env",
   "search.rerank.api_key_env",
-  RETIRED_OUTSIDE_PROJECT[0],
 ] as const;
 
 /**

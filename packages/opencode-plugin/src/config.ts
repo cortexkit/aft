@@ -41,6 +41,7 @@ import {
   type ProjectFilters,
   partitionProjectDisables,
   REMOVED_DATA_LAYER_PATHS,
+  REMOVED_PROVIDER_ENV_PATHS,
   type ResolvedIndexesConfig,
   readConfigTiers,
   removedConfigKeyErrors,
@@ -1755,9 +1756,12 @@ function loadConfigFromPath(configPath: string, tier: "user" | "project"): AftCo
   if (tier === "user") {
     removed.push(
       ...removedConfigKeyErrors(cleanConfig).filter((error) =>
-        [...REMOVED_DATA_LAYER_PATHS, ...DATA_LAYER_RETIRED_PATHS, CALLGRAPH_CHUNK_KEY].some(
-          (path) => error.endsWith(`${path}; run npx @cortexkit/aft doctor --fix`),
-        ),
+        [
+          ...REMOVED_DATA_LAYER_PATHS,
+          ...DATA_LAYER_RETIRED_PATHS,
+          CALLGRAPH_CHUNK_KEY,
+          ...REMOVED_PROVIDER_ENV_PATHS,
+        ].some((path) => error.endsWith(`${path}; run npx @cortexkit/aft doctor --fix`)),
       ),
     );
   }

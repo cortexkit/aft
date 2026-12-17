@@ -238,13 +238,22 @@ fn removed_block_key_errors(
 ) -> Vec<String> {
     let mut errors = removed_opencode_key_errors(map);
     if refuse_retired {
-        errors.extend(refused_retired_names(map).into_iter().map(|name| {
-            if name == RETIRED_OUTSIDE_PROJECT.0 {
-                format!("removed_config_key:{name}; {RETIRED_OUTSIDE_PROJECT_NOTE}")
-            } else {
-                format!("removed_config_key:{name}; run npx @cortexkit/aft doctor --fix")
-            }
-        }));
+        let provider_keys = REMOVED_PROVIDER_ENV_PATHS
+            .into_iter()
+            .filter(|path| has_path(map, path))
+            .map(str::to_owned);
+        errors.extend(
+            refused_retired_names(map)
+                .into_iter()
+                .chain(provider_keys)
+                .map(|name| {
+                    if name == RETIRED_OUTSIDE_PROJECT.0 {
+                        format!("removed_config_key:{name}; {RETIRED_OUTSIDE_PROJECT_NOTE}")
+                    } else {
+                        format!("removed_config_key:{name}; run npx @cortexkit/aft doctor --fix")
+                    }
+                }),
+        );
     }
     if refuse_retired && release >= DATA_LAYER_KEYS_REFUSED_FROM {
         for path in DATA_LAYER_RETIRED_PATHS {
@@ -288,7 +297,7 @@ fn removed_opencode_key_errors(map: &Map<String, Value>) -> Vec<String> {
 /// more recently (`bridge.hang_threshold`) are not
 /// listed: they are still translated, with a notice. Mirrors the TypeScript
 /// `REFUSED_RETIRED_PATHS`.
-pub const REFUSED_RETIRED_PATHS: [&str; 26] = [
+pub const REFUSED_RETIRED_PATHS: [&str; 24] = [
     "sandbox.enabled",
     "tool_surface",
     "hoist_builtin_tools",
@@ -312,10 +321,12 @@ pub const REFUSED_RETIRED_PATHS: [&str; 26] = [
     "views.callgraph_copies",
     "views.enabled",
     "worktree.ram_overlay",
-    "semantic.api_key_env",
-    "search.rerank.api_key_env",
     RETIRED_OUTSIDE_PROJECT.0,
 ];
+
+/// Loading refuses these keys until `aft doctor --fix` rewrites the user file.
+pub const REMOVED_PROVIDER_ENV_PATHS: [&str; 2] =
+    ["semantic.api_key_env", "search.rerank.api_key_env"];
 
 /// The refused retired names one block sets: the paths in
 /// [`REFUSED_RETIRED_PATHS`], then each prefixed tool name
