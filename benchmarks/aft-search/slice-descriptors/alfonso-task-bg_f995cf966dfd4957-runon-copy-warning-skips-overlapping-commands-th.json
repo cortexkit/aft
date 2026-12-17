@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["runon-copy-warning"],
+  "note": "Runon omits copy warnings for overlaps the shell scan shows cannot write into the checkout. Search ranking and routing are unchanged."
+}
