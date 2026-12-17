@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -11,6 +10,7 @@ use super::types::{
 };
 use crate::inspect::entry_points::EXECUTABLE_ROOT_ALL_EXPORTS;
 use crate::inspect::frameworks::{detected_decorator_frameworks, Framework};
+use crate::inspect::rollup_reads;
 use crate::inspect::scanners::dead_code::is_test_code_file;
 
 #[derive(Debug, Clone)]
@@ -1275,7 +1275,7 @@ impl DecoratorFrameworkCache {
         let mut dir = start_dir.to_path_buf();
         loop {
             let manifest = dir.join("package.json");
-            if manifest.is_file() {
+            if rollup_reads::is_file(&manifest) {
                 return self.frameworks_for_manifest(&manifest);
             }
             if dir == self.project_root || !dir.pop() || !dir.starts_with(&self.project_root) {
@@ -1289,11 +1289,12 @@ impl DecoratorFrameworkCache {
         if let Some(frameworks) = self.by_manifest.get(&manifest) {
             return frameworks.clone();
         }
-        let frameworks = crate::bounded_io::read(&manifest, None)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .map(|manifest| detected_decorator_frameworks(&manifest))
-            .unwrap_or_default();
+        let frameworks =
+            rollup_reads::read_contents(&manifest, || crate::bounded_io::read(&manifest, None))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .map(|manifest| detected_decorator_frameworks(&manifest))
+                .unwrap_or_default();
         self.by_manifest.insert(manifest, frameworks.clone());
         frameworks
     }
@@ -1344,8 +1345,8 @@ fn relative_string(project_root: &Path, path: &Path) -> String {
     }
 
     let canonical_root =
-        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
-    let canonical_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        rollup_reads::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let canonical_path = rollup_reads::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     canonical_path
         .strip_prefix(&canonical_root)
         .unwrap_or(path)

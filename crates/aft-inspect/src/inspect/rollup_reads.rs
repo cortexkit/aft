@@ -161,13 +161,20 @@ pub(super) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
 }
 
 pub(super) fn read_config(path: &Path) -> io::Result<String> {
+    read_contents(path, || crate::bounded_io::read_content_to_string(path))
+}
+
+pub(super) fn read_contents<T>(path: &Path, read: impl FnOnce() -> T) -> T {
     Probe::Contents.record(path, || Probe::Contents.observe(path));
-    crate::bounded_io::read_content_to_string(path)
+    read()
 }
 
 pub(super) fn generated(project_root: &Path, relative_file: &str, hint: Option<bool>) -> bool {
     let path = Path::new(relative_file);
-    if hint.is_none() && !super::generated::relative_shape_is_generated(project_root, path) {
+    if hint.is_none()
+        && READS.with(|slot| slot.borrow().is_some())
+        && !super::generated::relative_shape_is_generated(project_root, path)
+    {
         let absolute = project_root.join(path);
         Probe::Marker.record(&absolute, || Probe::Marker.observe(&absolute));
     }
@@ -182,13 +189,11 @@ impl FileSystem for ResolverFs {
     }
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        Probe::Contents.record(path, || Probe::Contents.observe(path));
-        self.0.read(path)
+        read_contents(path, || self.0.read(path))
     }
 
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
-        Probe::Contents.record(path, || Probe::Contents.observe(path));
-        self.0.read_to_string(path)
+        read_contents(path, || self.0.read_to_string(path))
     }
 
     fn metadata(&self, path: &Path) -> io::Result<FileMetadata> {
