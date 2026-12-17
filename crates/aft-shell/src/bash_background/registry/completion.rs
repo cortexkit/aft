@@ -613,6 +613,22 @@ impl BgTaskRegistry {
         Some(send())
     }
 
+    /// Serialize reminder sends with completion withdrawal for the same task.
+    /// A completion must not retract a reminder before the runner has received it.
+    pub fn with_runner_reminders<T>(
+        &self,
+        task_id: &str,
+        work: impl FnOnce(&mut HashMap<String, Option<String>>) -> T,
+    ) -> Option<T> {
+        let task = self.task(task_id)?;
+        let mut reminders = task
+            .db_write_order
+            .runner_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(work(&mut reminders))
+    }
+
     /// Records that the call waiting on this still-running task was cancelled
     /// (client cancel, transport loss, restart) while the task keeps running,
     /// so the session's next bash-family reply names the task once (see
@@ -1126,12 +1142,12 @@ impl BgTaskRegistry {
         Ok(())
     }
 
-    pub fn freeze_runner_notice_policy(
+    pub fn freeze_runner_reminder_policy(
         &self,
         session: &str,
         task_id: &str,
         dedupe: bool,
-        reminder_elapsed_ms: Option<u64>,
+        reminder_elapsed_ms: u64,
     ) -> std::io::Result<super::super::persistence::RunnerNoticePolicy> {
         let task = self
             .task_for_session(task_id, session)
@@ -1142,17 +1158,7 @@ impl BgTaskRegistry {
             .lock_state()
             .map_err(|_| std::io::Error::other("background task lock poisoned"))?;
         state.metadata = self.update_task_metadata_locked(&task, &mut db, |metadata| {
-            let dedupe = metadata
-                .runner_completion_notice
-                .as_ref()
-                .map_or(dedupe, |request| {
-                    request
-                        .delivery_order()
-                        .ok()
-                        .flatten()
-                        .is_some_and(|order| order.dedupe_key.is_some())
-                });
-            metadata.runner_notice_policy.get_or_insert(
+            let policy = metadata.runner_notice_policy.get_or_insert(
                 super::super::persistence::RunnerNoticePolicy {
                     dedupe,
                     reminder_interval_ms: self
@@ -1161,8 +1167,10 @@ impl BgTaskRegistry {
                         .load(Ordering::SeqCst),
                 },
             );
-            metadata.runner_reminder_elapsed_ms =
-                metadata.runner_reminder_elapsed_ms.max(reminder_elapsed_ms);
+            if Some(reminder_elapsed_ms) > metadata.runner_reminder_elapsed_ms {
+                policy.dedupe = dedupe;
+                metadata.runner_reminder_elapsed_ms = Some(reminder_elapsed_ms);
+            }
         })?;
         Ok(state
             .metadata

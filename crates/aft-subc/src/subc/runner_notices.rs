@@ -1,6 +1,7 @@
 //! The runner records each notice's send_id durably, so retries cannot deliver
 //! the same notice twice. Runner sessions do not acknowledge AFT push frames.
 
+mod bash_reminders;
 mod bash_requests;
 pub(super) use bash_requests::notice_send_id;
 pub(crate) mod notice_templates;
@@ -851,19 +852,24 @@ struct RunnerIncarnation {
 
 #[derive(Default)]
 struct RunnerCapabilities {
-    entries: HashMap<(PathBuf, String, String), (RunnerIncarnation, bool)>,
+    entries: HashMap<(PathBuf, String, String, String), (RunnerIncarnation, bool)>,
 }
 
 impl RunnerCapabilities {
     fn get(
         &self,
         path: &Path,
-        module: &str,
+        runner: (&str, &str),
         incarnation: &RunnerIncarnation,
         capability: &str,
     ) -> Option<bool> {
         self.entries
-            .get(&(path.into(), module.into(), capability.into()))
+            .get(&(
+                path.into(),
+                runner.0.into(),
+                runner.1.into(),
+                capability.into(),
+            ))
             .filter(|(cached, _)| cached == incarnation)
             .map(|(_, supported)| *supported)
     }
@@ -871,13 +877,18 @@ impl RunnerCapabilities {
     fn insert(
         &mut self,
         path: &Path,
-        module: &str,
+        runner: (&str, &str),
         incarnation: RunnerIncarnation,
         supported: bool,
         capability: &str,
     ) {
         self.entries.insert(
-            (path.into(), module.into(), capability.into()),
+            (
+                path.into(),
+                runner.0.into(),
+                runner.1.into(),
+                capability.into(),
+            ),
             (incarnation, supported),
         );
     }
@@ -1018,9 +1029,8 @@ async fn runner_delivery_order(path: &Path, address: &Address) -> Option<bool> {
 }
 
 fn capability_address(address: &Address) -> Address {
-    // The SDK requires a session identity even on an unscoped route. This
-    // AFT-owned session is only for runner-wide describes, never sends, so a
-    // head session's plan cannot restrict the probe to its readers.
+    // Probe on an unscoped AFT session in the same harness. A real session's
+    // plan can restrict which callers may read it and refuse the describe.
     Address {
         identity: BindIdentity::new(&address.identity.harness, "aft:runner-capability-probe"),
         scope: None,
@@ -1047,15 +1057,12 @@ async fn runner_capability(path: &Path, address: &Address, capability: &str) -> 
         Ok(consumer) => consumer,
         Err(error) => return failed(error),
     };
+    // A module can serve multiple harnesses with different capabilities.
+    let runner = (address.module.as_str(), address.identity.harness.as_str());
     let result = async {
         let before = consumer.incarnation(&address.module).await?;
         let cache = RUNNER_CAPABILITIES.get_or_init(Default::default);
-        if let Some(supported) =
-            cache
-                .lock()
-                .unwrap()
-                .get(path, &address.module, &before, capability)
-        {
+        if let Some(supported) = cache.lock().unwrap().get(path, runner, &before, capability) {
             return Ok(supported);
         }
         let bytes = consumer
@@ -1073,7 +1080,7 @@ async fn runner_capability(path: &Path, address: &Address, capability: &str) -> 
         cache
             .lock()
             .unwrap()
-            .insert(path, &address.module, before, supported, capability);
+            .insert(path, runner, before, supported, capability);
         Ok(supported)
     }
     .await;
@@ -1111,6 +1118,8 @@ pub(super) mod test_endpoint {
         delivery_order: std::sync::Mutex<Option<bool>>,
         cleared: AtomicBool,
         send_status: AtomicBool,
+        retract: AtomicBool,
+        retract_replies: std::sync::Mutex<std::collections::VecDeque<Option<&'static str>>>,
         replies: std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>,
         states: std::sync::Mutex<HashMap<String, Vec<u8>>>,
         lose_response: AtomicBool,
@@ -1170,6 +1179,16 @@ pub(super) mod test_endpoint {
                 .send_status
                 .store(supported, Ordering::Relaxed);
         }
+        pub(super) fn retract(&self, supported: bool) {
+            self.endpoint.retract.store(supported, Ordering::Relaxed);
+        }
+        pub(super) fn retract_reply(&self, reply: Option<&'static str>) {
+            self.endpoint
+                .retract_replies
+                .lock()
+                .unwrap()
+                .push_back(reply);
+        }
         pub(super) fn reply(&self, reply: SendReply) {
             self.endpoint
                 .replies
@@ -1226,6 +1245,8 @@ pub(super) mod test_endpoint {
             delivery_order: Default::default(),
             cleared: AtomicBool::new(false),
             send_status: AtomicBool::new(false),
+            retract: AtomicBool::new(false),
+            retract_replies: Default::default(),
             replies: Default::default(),
             states: Default::default(),
             lose_response: AtomicBool::new(lose_response),
@@ -1264,6 +1285,8 @@ pub(super) mod test_endpoint {
             Some(endpoint.cleared.load(Ordering::Relaxed))
         } else if capability == "send_status" {
             Some(endpoint.send_status.load(Ordering::Relaxed))
+        } else if capability == "retract" {
+            Some(endpoint.retract.load(Ordering::Relaxed))
         } else {
             *endpoint.delivery_order.lock().unwrap()
         };
@@ -1323,6 +1346,9 @@ pub(super) mod test_endpoint {
             if self.endpoint.send_status.load(Ordering::Relaxed) {
                 capabilities.push("send_status");
             }
+            if self.endpoint.retract.load(Ordering::Relaxed) {
+                capabilities.push("retract");
+            }
             let modes = if self.endpoint.cleared.load(Ordering::Relaxed) {
                 vec!["turn_system_cleared"]
             } else {
@@ -1367,6 +1393,17 @@ pub(super) mod test_endpoint {
         let delay_ms = endpoint.reply_delay_ms.load(Ordering::Relaxed);
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        if body["method"] == cortexkit_role_llm_runner::ops::SESSION_RETRACT {
+            assert!(endpoint.retract.load(Ordering::Relaxed));
+            let _: cortexkit_role_llm_runner::retract::RetractRequest =
+                serde_json::from_value(body["params"].clone()).unwrap();
+            let reply = endpoint.retract_replies.lock().unwrap().pop_front();
+            return Some(match reply.unwrap_or(Some("retracted")) {
+                Some(reply) => cortexkit_role_llm_runner::wire::reply_body(&reply)
+                    .map_err(|error| retry(FailureClass::TestEndpoint, error)),
+                None => Err(retry(FailureClass::TestEndpoint, "retract failed")),
+            });
         }
         if body["method"] != "session.send"
             && body["method"] != cortexkit_role_llm_runner::ops::SESSION_SEND_STATUS
@@ -1591,7 +1628,7 @@ async fn send(
     request: &SendRequest,
     delivery_order: bool,
 ) -> Outcome {
-    send_if_current(path, address, request, delivery_order, || true).await
+    send_if_current(path, address, request, delivery_order, || true, None).await
 }
 
 async fn send_if_current(
@@ -1600,11 +1637,31 @@ async fn send_if_current(
     request: &SendRequest,
     delivery_order: bool,
     still_current: impl Fn() -> bool,
+    reminders: Option<&mut bash_reminders::Candidates>,
 ) -> Outcome {
     let outcome = match call_if_current(path, address, envelope(request), still_current).await {
-        Ok(bytes) => decode_send_reply(&bytes, tracks_delivery_receipt(request, delivery_order)),
+        Ok(bytes) => {
+            let outcome =
+                decode_send_reply(&bytes, tracks_delivery_receipt(request, delivery_order));
+            if let Some(reminders) = reminders {
+                bash_reminders::observe(reminders, &request.send_id, &bytes);
+                if matches!(&outcome, Outcome::Retry(failure) if failure.class == FailureClass::ReplyDecode)
+                {
+                    bash_reminders::observe_unknown(reminders, &request.send_id);
+                }
+            }
+            outcome
+        }
         Err(Outcome::Accepted) => return Outcome::Accepted,
-        Err(outcome) => outcome,
+        Err(outcome) => {
+            if let Some(reminders) = reminders {
+                if matches!(&outcome, Outcome::Retry(failure) if failure.class == FailureClass::Request)
+                {
+                    bash_reminders::observe_unknown(reminders, &request.send_id);
+                }
+            }
+            outcome
+        }
     };
     if matches!(outcome, Outcome::Accepted) {
         log::info!(
@@ -2095,6 +2152,7 @@ fn offer(
         _ => None,
     };
     let mut attempt = None;
+    let mut reminder_policy = None;
     let mut retry_logged = false;
     let mut settled = false;
     let mut delivery_update: Option<DeliveryUpdate> = None;
@@ -2200,24 +2258,11 @@ fn offer(
                         Ok(runtime) => runtime,
                         Err(error) => return retry(FailureClass::Runtime, error),
                     };
-                    let mut request = request(id.clone(), text.clone(), completion, address.worker);
-                    let mut delivery_order = false;
-                    if completion || reminder_elapsed_ms.is_some() {
-                        let policy = if let Some(policy) = metadata.runner_notice_policy.filter(|_| {
-                            reminder_elapsed_ms <= metadata.runner_reminder_elapsed_ms
-                        }) {
-                            policy
-                        } else {
-                            let dedupe = metadata.runner_notice_policy.map(|policy| policy.dedupe)
-                                .unwrap_or_else(|| runtime.block_on(runner_delivery_order(&path, &address)) == Some(true));
-                            match registry.freeze_runner_notice_policy(&owner.session, &task_id, dedupe, reminder_elapsed_ms) {
-                                Ok(policy) => policy,
-                                Err(error) => return retry(FailureClass::Persistence, error),
-                            }
-                        };
-                        delivery_order = policy.dedupe;
-                        request = task_request(request, &task_id, metadata.started_at, metadata.finished_at, reminder_elapsed_ms, policy);
-                    }
+                    let request = request(id.clone(), text.clone(), completion, address.worker);
+                    // A failed probe must not pin later notice IDs to the legacy wire
+                    // format. Retries of the same ID still use the original policy.
+                    let dedupe = || metadata.runner_notice_policy.is_some_and(|policy| policy.dedupe)
+                        || runtime.block_on(runner_delivery_order(&path, &address)) == Some(true);
                     let request = if let Some(request) = metadata
                         .runner_completion_notice
                         .clone()
@@ -2225,6 +2270,11 @@ fn offer(
                     {
                         request
                     } else if completion {
+                        let policy = crate::bash_background::persistence::RunnerNoticePolicy {
+                            dedupe: dedupe(),
+                            reminder_interval_ms: 0, // Completion expiry uses the finish time.
+                        };
+                        let request = task_request(request, &task_id, metadata.started_at, metadata.finished_at, None, policy);
                         match registry.freeze_runner_completion_notice(
                             &owner.session,
                             &task_id,
@@ -2238,9 +2288,23 @@ fn offer(
                                 return retry(FailureClass::Persistence, error);
                             }
                         }
+                    } else if let Some(elapsed) = reminder_elapsed_ms {
+                        let saved = metadata.runner_notice_policy.filter(|_| {
+                            Some(elapsed) <= metadata.runner_reminder_elapsed_ms
+                        });
+                        let policy = match reminder_policy.or(saved) {
+                            Some(policy) => policy,
+                            None => match registry.freeze_runner_reminder_policy(&owner.session, &task_id, dedupe(), elapsed) {
+                                Ok(policy) => policy,
+                                Err(error) => return retry(FailureClass::Persistence, error),
+                            },
+                        };
+                        reminder_policy = Some(policy);
+                        task_request(request, &task_id, metadata.started_at, metadata.finished_at, Some(elapsed), policy)
                     } else {
                         request
                     };
+                    let delivery_order = tracks_delivery_receipt(&request, true);
                     current_request = Some(request.clone());
                     if checking {
                         return runtime.block_on(check_send(&path, &address, &request, delivery_order));
@@ -2262,7 +2326,15 @@ fn offer(
                         }
                     }
                     let send_request = |request: &SendRequest| {
-                        let send = || runtime.block_on(async {
+                        let send = |reminders: Option<&mut bash_reminders::Candidates>| runtime.block_on(async {
+                            let reminders = if completion {
+                                if let Some(reminders) = reminders {
+                                    bash_reminders::withdraw(&path, &address, reminders).await;
+                                }
+                                None
+                            } else {
+                                reminders
+                            };
                             let stale_reminder = || reminder_elapsed_ms.is_some() && registry.notice_metadata(&task_id)
                                 .is_none_or(|latest| latest.is_terminal() || latest.completion_delivered);
                             // Preparing the request and staging its display can both race with a kill.
@@ -2275,12 +2347,15 @@ fn offer(
                                     return Outcome::Accepted;
                                 }
                             }
-                            send_if_current(&path, &address, request, delivery_order, || !stale_reminder()).await
+                            send_if_current(&path, &address, request, delivery_order, || !stale_reminder(), reminders).await
                         });
+                        let with_reminders = || registry.with_runner_reminders(&task_id, |reminders| send(Some(reminders))).unwrap_or(Outcome::Accepted);
                         if completion {
-                            registry.send_runner_completion(&task_id, send).unwrap_or(Outcome::Accepted)
+                            registry.send_runner_completion(&task_id, with_reminders).unwrap_or(Outcome::Accepted)
+                        } else if reminder_elapsed_ms.is_some() {
+                            with_reminders()
                         } else {
-                            send()
+                            send(None)
                         }
                     };
                     let mut outcome = send_request(&request);
