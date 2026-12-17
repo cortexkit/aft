@@ -21,6 +21,9 @@ jobs:
   platform-rust-tests:
     name: Rust PR advisory
     uses: ./.github/workflows/_unit-suite.yml
+    permissions:
+      contents: read
+      actions: read
     with:
       pr_platform_advisory: true
 
@@ -29,6 +32,7 @@ jobs:
     uses: ./.github/workflows/_unit-suite.yml
     permissions:
       contents: read
+      actions: read
     with:
       pr_platform_advisory: true
       windows_arm64_only: true

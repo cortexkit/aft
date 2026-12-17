@@ -907,9 +907,9 @@ class LightPREventGateTests(unittest.TestCase):
         for job, step in wrappers:
             platform, shard = step["with"]["platform"], step["with"]["shard"]
             label, runner, timeout = {
-                "linux": ("Linux", "ubuntu-22.04", "20"),
+                "linux": ("Linux", "ubuntu-22.04", "45"),
                 "macos": ("macOS", "macos-26", "70"),
-                "windows": ("Windows", WINDOWS_UNIT_RUNNER, "25"),
+                "windows": ("Windows", WINDOWS_UNIT_RUNNER, "30"),
             }[platform]
             with self.subTest(platform=platform, shard=shard):
                 self.assertEqual(job["name"], f"Cargo integration shard {shard}/3 ({label})")
@@ -3737,10 +3737,7 @@ class CortexkitTrackingGateTests(unittest.TestCase):
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UPLOAD_RETRY = "./.github/actions/upload-artifact-retry"
 DOWNLOAD_RETRY = "./.github/actions/download-artifact-retry"
-RETRY_ACTIONS = {
-    UPLOAD_RETRY: "actions/upload-artifact@v4",
-    DOWNLOAD_RETRY: "actions/download-artifact@v4",
-}
+RETRY_ACTIONS = (UPLOAD_RETRY, DOWNLOAD_RETRY)
 DIRECT_ARTIFACT_PREFIXES = ("actions/upload-artifact@", "actions/download-artifact@")
 
 # Direct, single-attempt artifact steps that a required check may still run,
@@ -3839,65 +3836,30 @@ class ArtifactRetryTests(unittest.TestCase):
         ):
             self.assertIn(expected, files)
 
-    def test_download_verification_checks_producer_size_and_zstd_frame(self) -> None:
+    def test_download_action_delegates_to_the_bounded_downloader(self) -> None:
         document = workflow_gates.parse_workflow(str(_local_target(DOWNLOAD_RETRY)))
-        steps = document["runs"]["steps"]
-        verifications = [step for step in steps if str(step.get("id", "")).startswith("verify-")]
-        self.assertEqual(len(verifications), 3)
-        self.assertEqual([step.get("continue-on-error") for step in verifications], ["true", "true", None])
-        scratch = REPO_ROOT / "target/scratch"
-        scratch.mkdir(parents=True, exist_ok=True)
-        compressed = subprocess.run(["zstd", "-q", "-c"], input=b"nextest test executable" * 1000,
-                                    capture_output=True, check=True).stdout
-        runner_os = {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "Linux")
-        for index, verify in enumerate(verifications, 1):
-            with self.subTest(attempt=index):
-                self.assertEqual(verify["id"], f"verify-{index}")
-                self.assertIn(f"steps.attempt-{index}.outcome == 'success'", verify["if"])
-                self.assertIn("inputs.verify-zstd != ''", verify["if"])
-                self.assertEqual(verify["env"]["ARCHIVE_PATH"], "${{ inputs.path }}/${{ inputs.verify-zstd }}")
-                self.assertLess(steps.index(next(step for step in steps if step.get("id") == f"attempt-{index}")),
-                                steps.index(verify))
-                with tempfile.TemporaryDirectory(dir=scratch) as temp:
-                    archive = Path(temp) / "archive with spaces.tar.zst"
-                    sidecar = archive.with_suffix(".zst.size")
-                    env = dict(os.environ, ARCHIVE_PATH=str(archive), RUNNER_OS=runner_os)
-                    for payload, size, error in (
-                        (compressed, None, "Missing archive or producer size record"),
-                        (compressed, len(compressed), None),
-                        (compressed, len(compressed) + 1, "Archive size mismatch"),
-                        (compressed[:-1], len(compressed) - 1, "premature end"),
-                    ):
-                        archive.write_bytes(payload)
-                        if size is not None:
-                            sidecar.write_text(str(size), encoding="ascii")
-                        result = subprocess.run(["bash", "-c", verify["run"]], env=env, cwd=REPO_ROOT,
-                                                text=True, capture_output=True, check=False)
-                        self.assertEqual(result.returncode == 0, error is None, result.stdout + result.stderr)
-                        if error is not None:
-                            self.assertIn(error, result.stderr)
+        self.assertEqual(document["runs"]["using"], "composite")
+        step, = document["runs"]["steps"]
+        self.assertEqual(step["if"], "${{ !cancelled() }}")
+        self.assertNotIn("continue-on-error", step)
+        self.assertNotIn("uses", step)
+        self.assertIn("scripts/ci-download-artifact.py", step["run"])
+        self.assertEqual(step["env"], {
+            "GITHUB_TOKEN": "${{ github.token }}",
+            "ARTIFACT_NAME": f"{ARTIFACT_PREFIX}${{{{ inputs.name }}}}",
+            "ARTIFACT_DEST": "${{ inputs.path }}",
+            "ARTIFACT_ZSTD": "${{ inputs.verify-zstd }}",
+        })
 
-    def test_download_retries_remove_partial_archive_and_size_only(self) -> None:
-        steps = workflow_gates.parse_workflow(str(_local_target(DOWNLOAD_RETRY)))["runs"]["steps"]
-        waits = [step for step in steps if step.get("name", "").startswith("Wait ")]
-        self.assertEqual(len(waits), 2)
-        scratch = REPO_ROOT / "target/scratch"
-        scratch.mkdir(parents=True, exist_ok=True)
-        for wait in waits:
-            with self.subTest(wait=wait["name"]), tempfile.TemporaryDirectory(dir=scratch) as temp:
-                archive = Path(temp) / "archive with spaces.tar.zst"
-                sidecar = archive.with_suffix(".zst.size")
-                archive.write_bytes(b"partial archive")
-                sidecar.write_text("100", encoding="ascii")
-                other = Path(temp) / "unrelated-artifact.json"
-                other.touch()
-                env = dict(os.environ, ARCHIVE_NAME=archive.name, ARCHIVE_PATH=str(archive))
-                subprocess.run(["bash", "-ec", "sleep() { :; }\n" + wait["run"]], env=env, check=True)
-                self.assertFalse(archive.exists())
-                self.assertFalse(sidecar.exists())
-                self.assertTrue(other.is_file())
-                self.assertEqual(wait["env"]["ARCHIVE_NAME"], "${{ inputs.verify-zstd }}")
-                self.assertEqual(wait["env"]["ARCHIVE_PATH"], "${{ inputs.path }}/${{ inputs.verify-zstd }}")
+    def test_artifact_consumers_get_actions_read_through_reusable_workflows(self) -> None:
+        unit = "./.github/workflows/_unit-suite.yml"
+        e2e = "./.github/workflows/_e2e-suite.yml"
+        for path in ("tests.yml", "rust-pr-advisory.yml"):
+            workflow = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows" / path))
+            for name, job in workflow["jobs"].items():
+                if job.get("uses") in (unit, e2e):
+                    with self.subTest(workflow=path, job=name):
+                        self.assertEqual(job["permissions"]["actions"], "read")
 
     def test_nextest_archive_uploads_include_the_producer_size(self) -> None:
         archives = set()
@@ -3953,49 +3915,33 @@ class ArtifactRetryTests(unittest.TestCase):
                 self.assertIn(name, by_name)
                 self.assertEqual(by_name[name]["with"].get("if-no-files-found"), "error")
 
-    def test_retry_actions_try_three_times_with_growing_pauses(self) -> None:
-        for action, inner in RETRY_ACTIONS.items():
-            with self.subTest(action=action):
-                document = workflow_gates.parse_workflow(str(_local_target(action)))
-                self.assertEqual(document["runs"]["using"], "composite")
-                steps = document["runs"]["steps"]
-                transfer_steps = [step for step in steps if not str(step.get("id", "")).startswith("verify-")]
-                kinds = ["attempt" if step.get("uses") == inner else step["run"].splitlines()[0]
-                         for step in transfer_steps]
-                self.assertEqual(kinds, ["attempt", "sleep 60", "attempt", "sleep 120", "attempt"])
-                attempts = [step for step in steps if step.get("uses") == inner]
-                self.assertEqual([step["id"] for step in attempts], ["attempt-1", "attempt-2", "attempt-3"])
-                self.assertEqual(attempts[0]["if"], "${{ !cancelled() }}")
-                for index in (1, 2):
-                    failure = f"steps.attempt-{index}.outcome == 'failure'"
-                    wait = transfer_steps[2 * index - 1]
-                    if action == DOWNLOAD_RETRY:
-                        failure = f"({failure} || steps.verify-{index}.outcome == 'failure')"
-                        self.assertEqual(wait["id"], f"wait-{index + 1}")
-                        self.assertNotIn("continue-on-error", wait)
-                    retry_if = f"${{{{ !cancelled() && {failure} }}}}"
-                    self.assertEqual(wait["if"], retry_if)
-                    self.assertEqual(wait["shell"], "bash")
-                    download_after_cleanup = f"${{{{ !cancelled() && steps.wait-{index + 1}.outcome == 'success' }}}}"
-                    self.assertEqual(attempts[index]["if"], download_after_cleanup if action == DOWNLOAD_RETRY else retry_if)
-                # Only the last attempt may fail the action: that is what keeps
-                # a missing artifact failing the job.
-                self.assertEqual([step.get("continue-on-error") for step in attempts], ["true", "true", None])
-                inputs = document["inputs"]
-                for step in attempts:
-                    for name in inputs:
-                        if name == "verify-zstd":
-                            continue
-                        prefix = ARTIFACT_PREFIX if name == "name" else ""
-                        self.assertEqual(step["with"][name], f"{prefix}${{{{ inputs.{name} }}}}")
-                if action == UPLOAD_RETRY:
-                    self.assertEqual(inputs["if-no-files-found"]["default"], "warn")
-                    self.assertNotIn("overwrite", attempts[0]["with"])
-                    self.assertEqual([step["with"].get("overwrite") for step in attempts[1:]], ["true", "true"])
+    def test_upload_action_tries_three_times_with_growing_pauses(self) -> None:
+        document = workflow_gates.parse_workflow(str(_local_target(UPLOAD_RETRY)))
+        self.assertEqual(document["runs"]["using"], "composite")
+        steps = document["runs"]["steps"]
+        a1, w2, a2, w3, a3 = steps
+        attempts = [a1, a2, a3]
+        self.assertEqual([step.get("uses") for step in attempts], ["actions/upload-artifact@v4"] * 3)
+        self.assertEqual([step["id"] for step in attempts], ["attempt-1", "attempt-2", "attempt-3"])
+        self.assertEqual(a1["if"], "${{ !cancelled() }}")
+        for index, wait, pause in ((1, w2, 60), (2, w3, 120)):
+            retry_if = f"${{{{ !cancelled() && steps.attempt-{index}.outcome == 'failure' }}}}"
+            self.assertEqual(wait["if"], retry_if)
+            self.assertEqual(wait["shell"], "bash")
+            self.assertEqual(wait["run"].splitlines()[0], f"sleep {pause}")
+            self.assertEqual(attempts[index]["if"], retry_if)
+        self.assertEqual([step.get("continue-on-error") for step in attempts], ["true", "true", None])
+        inputs = document["inputs"]
+        for step in attempts:
+            for name in inputs:
+                prefix = ARTIFACT_PREFIX if name == "name" else ""
+                self.assertEqual(step["with"][name], f"{prefix}${{{{ inputs.{name} }}}}")
+        self.assertEqual(inputs["if-no-files-found"]["default"], "warn")
+        self.assertNotIn("overwrite", a1["with"])
+        self.assertEqual([step["with"].get("overwrite") for step in attempts[1:]], ["true", "true"])
 
 
-# Time a job must keep after its inner caps for a retrying artifact transfer:
-# the retry actions pause 60 s + 120 s and make up to three attempts.
+# Leave time outside the known caps for a retrying upload or other job steps.
 RETRY_MARGIN_MINUTES = 5.0
 
 # The word `timeout` followed by a duration, as the coreutils command is
@@ -4048,9 +3994,9 @@ def expanded_steps(steps: list) -> list[dict]:
 
 
 def retry_job_budgets() -> list[tuple[str, str, float, float]]:
-    """(file, job, job timeout, inner caps before the job's last retrying
-    artifact step) for every job that uses a retry action, in tests.yml and
-    the reusable workflows it calls."""
+    """Collect job timeouts, including capped steps before the last artifact
+    transfer and the full download retry budgets."""
+    downloader = runpy.run_path(str(REPO_ROOT / "scripts/ci-download-artifact.py"))
     files = sorted({
         relative for relative, _, _ in required_check_steps()
         if relative.startswith(".github/workflows/")
@@ -4066,6 +4012,15 @@ def retry_job_budgets() -> list[tuple[str, str, float, float]]:
             if not retries:
                 continue
             caps = sum(step_cap_minutes(step) for step in steps[: retries[-1]])
+            runner = str(job.get("runs-on", ""))
+            archive_cap = "LINUX_ARCHIVE_SECONDS"
+            if "ubuntu-" not in runner and ("macos-" in runner or "windows-" in runner):
+                archive_cap = "OTHER_ARCHIVE_SECONDS"
+            pauses = downloader["RETRY_PAUSES"]
+            for step in steps:
+                if step.get("uses") == DOWNLOAD_RETRY:
+                    cap = archive_cap if step["with"].get("verify-zstd") else "SMALL_ARTIFACT_SECONDS"
+                    caps += (len(pauses) + 1) * downloader[cap] / 60 + sum(pauses) / 60
             # GitHub's default job timeout is 360 minutes.
             raw_timeout = job.get("timeout-minutes", "360")
             arm64_switch = re.fullmatch(r"\$\{\{ inputs\.windows_arm64_only && (\d+) \|\| (\d+) \}\}", raw_timeout)
@@ -4092,9 +4047,10 @@ class ArtifactRetryTimeBudgetTests(unittest.TestCase):
     def test_budget_scan_sees_the_capped_opencode2_matrix(self) -> None:
         budgets = {(relative, job_id): caps for relative, job_id, _, caps in retry_job_budgets()}
         self.assertGreaterEqual(len(budgets), 15)
-        self.assertAlmostEqual(budgets[(".github/workflows/_e2e-suite.yml", "e2e-opencode2-linux")], 22.5)
-        # The integration-shard action's download is found through the composite.
-        self.assertIn((".github/workflows/_unit-suite.yml", "unit-macos-nextest"), budgets)
+        self.assertAlmostEqual(budgets[(".github/workflows/_e2e-suite.yml", "e2e-opencode2-linux")], 28.5)
+        # A nested download and a job with multiple sequential downloads both count.
+        self.assertEqual(budgets[(".github/workflows/_unit-suite.yml", "unit-macos-nextest")], 15)
+        self.assertEqual(budgets[(".github/workflows/_unit-suite.yml", "unit-macos-inventory-proof")], 51)
 
     def test_step_caps_read_timeout_commands_and_step_limits(self) -> None:
         for step, minutes in (
