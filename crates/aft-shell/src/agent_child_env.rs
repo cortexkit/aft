@@ -2583,6 +2583,7 @@ mod tests {
             "pty_capture.rs",
             "recovered_output.rs",
             "recovery.rs",
+            "replay_memo.rs",
             "saved_delivery.rs",
             "scope_control.rs",
             "session_cleanup.rs",
