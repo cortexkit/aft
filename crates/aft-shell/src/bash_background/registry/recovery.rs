@@ -1599,6 +1599,11 @@ impl BgTaskRegistry {
             *scan_slot = Some(ProjectReplayScanCursor::new(storage_dir, &project_root));
         }
         let cursor = scan_slot.as_mut().expect("project replay cursor installed");
+        let mut memo = self
+            .inner
+            .project_replay_memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cursor.enqueue_sessions(sessions);
         // Continuations do not repeat the project query. Keep its exclusions
         // until the saved directory iterator is exhausted.
@@ -1611,6 +1616,7 @@ impl BgTaskRegistry {
             cursor.database_tasks.clear();
             if let Some(current) = cursor.current.as_mut() {
                 current.database_task_ids.clear();
+                current.memo_stamp = None;
             }
         }
 
@@ -1641,28 +1647,49 @@ impl BgTaskRegistry {
                     cursor.total_examined = cursor.total_examined.saturating_add(1);
                 }
                 let session_dir = session_tasks_dir(storage_dir, &session_id);
+                let stamp = if cursor.database_replay_failed {
+                    None
+                } else {
+                    replay_memo::DirectoryStamp::read(&session_dir)
+                        .filter(|stamp| stamp.is_settled())
+                };
+                let mut checked_ids = None;
+                if let Some(scan) = stamp.and_then(|stamp| memo.lookup(&session_dir, stamp)) {
+                    let ids = self.replay_database_task_ids(&session_id);
+                    // A row could have been removed since the last scan without
+                    // touching the directory. Reuse only coverage that still exists.
+                    if ids.as_ref().is_ok_and(|ids| scan.covered_by(ids)) {
+                        cursor.failures.remove(&session_id);
+                        continue;
+                    }
+                    checked_ids = Some(ids);
+                }
                 match fs::read_dir(&session_dir) {
                     Ok(entries) => {
                         // The project query returns only tasks needing recovery.
                         // Include all indexed IDs here, even completed tasks and
                         // other projects, to avoid reopening their metadata files.
-                        let database_task_ids = match if cursor.database_replay_failed {
-                            Ok(HashSet::new())
-                        } else {
-                            self.replay_database_task_ids(&session_id)
-                        } {
-                            Ok(ids) => ids,
-                            Err(reason) => {
-                                cursor.database_incomplete_reason = Some(reason);
-                                HashSet::new()
-                            }
-                        };
+                        let (database_task_ids, memo_stamp) =
+                            match checked_ids.unwrap_or_else(|| {
+                                if cursor.database_replay_failed {
+                                    Ok(HashSet::new())
+                                } else {
+                                    self.replay_database_task_ids(&session_id)
+                                }
+                            }) {
+                                Ok(ids) => (ids, stamp),
+                                Err(reason) => {
+                                    cursor.database_incomplete_reason = Some(reason);
+                                    (HashSet::new(), None)
+                                }
+                            };
                         cursor.current = Some(ProjectReplaySessionScan {
                             session_id,
                             session_dir,
                             entries,
                             seen_task_ids: HashSet::new(),
                             database_task_ids,
+                            memo_stamp,
                         });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1699,6 +1726,11 @@ impl BgTaskRegistry {
                         .take()
                         .expect("finished project replay session");
                     cursor.failures.remove(&current.session_id);
+                    if let Some(stamp) = current.memo_stamp {
+                        if replay_memo::DirectoryStamp::read(&current.session_dir) == Some(stamp) {
+                            memo.remember(current.session_dir, stamp, current.seen_task_ids);
+                        }
+                    }
                     continue;
                 }
                 Some(Ok(entry)) => entry,
@@ -1717,12 +1749,14 @@ impl BgTaskRegistry {
             };
             let name = entry.file_name();
             let Some(text) = name.to_str() else {
-                let session_dir = &cursor
+                let current = cursor
                     .current
-                    .as_ref()
-                    .expect("current project replay session")
-                    .session_dir;
-                if let Err(error) = quarantine_invalid_entry(storage_dir, session_dir, &name) {
+                    .as_mut()
+                    .expect("current project replay session");
+                if let Err(error) =
+                    quarantine_invalid_entry(storage_dir, &current.session_dir, &name)
+                {
+                    current.memo_stamp = None;
                     crate::slog_warn!(
                         "failed to quarantine invalid Bash task entry during project replay: {error}"
                     );
@@ -1736,12 +1770,14 @@ impl BgTaskRegistry {
             };
             if validate_task_id(task_id).is_err() {
                 if task_id.starts_with("bash-") {
-                    let session_dir = &cursor
+                    let current = cursor
                         .current
-                        .as_ref()
-                        .expect("current project replay session")
-                        .session_dir;
-                    if let Err(error) = quarantine_invalid_entry(storage_dir, session_dir, &name) {
+                        .as_mut()
+                        .expect("current project replay session");
+                    if let Err(error) =
+                        quarantine_invalid_entry(storage_dir, &current.session_dir, &name)
+                    {
+                        current.memo_stamp = None;
                         crate::slog_warn!(
                             "failed to quarantine invalid Bash task entry during project replay: {error}"
                         );
@@ -1777,7 +1813,10 @@ impl BgTaskRegistry {
                     resolve_uninitialized_task_layout(&session_dir, task_id)
                 }) {
                     Ok(resolved) => resolved,
-                    Err(_) => continue,
+                    Err(_) => {
+                        cursor.invalidate_current_memo();
+                        continue;
+                    }
                 };
             #[cfg(test)]
             bundle_reads.push(task_id.to_string());
@@ -1790,6 +1829,9 @@ impl BgTaskRegistry {
                         crate::slog_warn!(
                             "failed to read Bash task {task_id} during project replay: {error}"
                         );
+                        // Initial metadata may appear inside an existing bundle
+                        // without modifying the parent session directory.
+                        cursor.invalidate_current_memo();
                         continue;
                     }
                 };
@@ -1797,6 +1839,7 @@ impl BgTaskRegistry {
                 || metadata.session_id != session_id
                 || session_tasks_dir(storage_dir, &metadata.session_id) != session_dir
             {
+                cursor.invalidate_current_memo();
                 continue;
             }
             // Index every valid unindexed file before filtering by project or
@@ -1805,6 +1848,7 @@ impl BgTaskRegistry {
             // and must not be replaced with this older disk snapshot.
             if let Err(reason) = self.record_replay_discovery(&metadata, &resolved.paths) {
                 cursor.database_incomplete_reason = Some(reason);
+                cursor.invalidate_current_memo();
             }
             if metadata.is_terminal() && metadata.completion_delivered {
                 continue;
@@ -1828,6 +1872,10 @@ impl BgTaskRegistry {
         if cursor.current.is_none() && cursor.sessions.is_empty() && cursor.failures.is_empty() {
             scan_slot.take();
         }
+        #[cfg(test)]
+        self.inner
+            .project_replay_examined
+            .fetch_add(examined, Ordering::Relaxed);
         ProjectReplayDiskBatch {
             tasks,
             examined,
