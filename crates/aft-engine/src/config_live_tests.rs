@@ -645,6 +645,38 @@ fn user_can_remove_their_explicit_worker_default_when_sandbox_is_unavailable() {
 }
 
 #[test]
+fn project_cannot_remove_person_worker_escape_route_until_reconnect() {
+    use crate::config::SandboxWorkerEscapeRoute::{Head, Person};
+
+    const KEY: &str = "sandbox.worker_escape_route";
+    const USER: &str = r#"{"sandbox":{"worker_escape_route":"head"}}"#;
+    const PROJECT: &str = r#"{"sandbox":{"worker_escape_route":"person"}}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _, project_path) = sandbox_profile_context(dir.path(), USER, "{}");
+    assert_eq!(ctx.config().sandbox.worker_escape_route, Head);
+
+    std::fs::write(&project_path, PROJECT).unwrap();
+    reload_worker_sandbox(&ctx, &[KEY], &[]);
+    assert_eq!(ctx.config().sandbox.worker_escape_route, Person);
+
+    for edit in [None, Some("{}"), Some(r#"{"format_on_edit":true}"#)] {
+        match edit {
+            None => std::fs::remove_file(&project_path).unwrap(),
+            Some(doc) => std::fs::write(&project_path, doc).unwrap(),
+        }
+        let outcome = reload_config_now(&ctx);
+        assert!(
+            matches!(&outcome, ReloadOutcome::Reloaded { held, .. } if held == &[KEY]),
+            "{outcome:?}"
+        );
+        assert_eq!(ctx.config().sandbox.worker_escape_route, Person);
+    }
+
+    let (reconnected, _, _) = sandbox_profile_context(dir.path(), USER, "{}");
+    assert_eq!(reconnected.config().sandbox.worker_escape_route, Head);
+}
+
+#[test]
 fn shell_env_provider_changes_apply_to_the_next_call() {
     let published = Config::default();
     let mut candidate = published.clone();

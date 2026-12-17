@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 struct HeadState {
     calls: Vec<(HeadRoute, Value)>,
     replies: VecDeque<Option<Value>>,
+    cancels: VecDeque<Option<Value>>,
 }
 
 /// Prefrontal's worker escape operations. A request or wait with no scripted
@@ -38,7 +39,11 @@ impl HeadWire for FakeHead {
         let cancel = body["method"] == "worker.escape_cancel";
         state.calls.push((route, body));
         if cancel {
-            return Box::pin(async { Some(json!({"cancelled": true})) });
+            let reply = state
+                .cancels
+                .pop_front()
+                .unwrap_or_else(|| Some(json!({"cancelled": true})));
+            return Box::pin(async move { reply });
         }
         match state.replies.pop_front() {
             Some(reply) => Box::pin(async move { reply }),
@@ -366,11 +371,32 @@ async fn head_route_survives_a_restart_by_its_request_key() {
         .methods()
         .contains(&"worker.escape_cancel".to_owned()));
 
-    // The retried call asks again with the same key and gets the head's answer.
+    // Reopening the database and binding again must not turn a head request into a card.
+    reopen_consent_database(&s.f);
+    reattach(&s.f.ctx, &s.worker, &tokio::runtime::Handle::current());
+    let row = {
+        let db = s.f.ctx.db().unwrap();
+        let conn = db.lock().unwrap();
+        asks::for_scope(&conn, &access_grants::scope_key(&s.worker))
+            .unwrap()
+            .pop()
+            .expect("the head request survived detaching")
+    };
+    assert!(
+        open_prepared(row).is_none(),
+        "a saved head ask is not a card"
+    );
+    assert!(s.f.fake.calls("consent.request").is_empty());
+
+    // A changed setting applies to new requests, not one the head already owns.
+    s.f.ctx.update_config(|config| {
+        config.sandbox.worker_escape_route = Route::Person;
+    });
     s.fake.0.lock().unwrap().replies =
         vec![Some(json!({"decision": "ran", "output": "after restart"}))].into();
-    let (response, _) = settle(s.run()).await.unwrap();
+    let (response, text) = settle(s.run()).await.unwrap();
     assert!(response.success, "{response:?}");
+    assert!(text.unwrap().ends_with("\n\nafter restart"));
     let requests: Vec<_> = s
         .fake
         .calls()
@@ -409,6 +435,54 @@ async fn head_route_refusal_or_lost_wait_falls_back_to_the_card() {
             "worker.escape_cancel"
         ]
     );
+}
+
+#[tokio::test]
+async fn head_route_unconfirmed_cancel_keeps_the_request_for_retry() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    for (wait, cancel) in [
+        (None, None),
+        (None, Some(json!({"cancelled": false}))),
+        (Some(json!({"code": "unknown_operation"})), Some(json!({}))),
+    ] {
+        let s = start(Case {
+            replies: vec![pending("wer_5"), wait],
+            ..Case::default()
+        });
+        s.fake.0.lock().unwrap().cancels.push_back(cancel);
+        let (response, text) = tokio::select! {
+            reply = settle(s.run()) => reply.unwrap(),
+            _ = wait_for_request(&s.f.fake) => panic!("a failed cancel must not file a card"),
+        };
+        let line = "Your Fonso still has this request and may still run the command. Ask again later to get its answer.";
+        assert!(!response.success);
+        assert_eq!(response.data["message"], line);
+        assert_eq!(text.as_deref(), Some(line));
+        assert_eq!(
+            s.fake.methods(),
+            [
+                "worker.escape_request",
+                "worker.escape_wait",
+                "worker.escape_cancel"
+            ]
+        );
+
+        s.fake.0.lock().unwrap().replies = vec![
+            pending("wer_5"),
+            Some(json!({"decision": "ran", "output": "recovered answer"})),
+        ]
+        .into();
+        let (response, text) = settle(s.run()).await.unwrap();
+        assert!(response.success);
+        assert!(text.unwrap().ends_with("\n\nrecovered answer"));
+        let calls = s.fake.calls();
+        assert_eq!(
+            calls[3].1["params"]["request_key"],
+            calls[0].1["params"]["request_key"]
+        );
+        assert_eq!(calls[4].1["params"]["request_id"], "wer_5");
+        assert!(s.f.fake.calls("consent.request").is_empty());
+    }
 }
 
 #[tokio::test]
