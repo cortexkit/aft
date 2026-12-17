@@ -37,7 +37,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
-use super::helpers::ReleaseOnDrop;
+use super::helpers::{hold_bash_until_release_command, shell_path, ReleaseOnDrop};
 
 #[cfg(feature = "test-hooks")]
 mod management_surface;
@@ -1760,6 +1760,11 @@ fn run_subc_bridge_test_inner<E, F, Fut, A>(
     };
     let join_result = daemon.join();
     clear_bridge_state();
+    // A daemon assertion closes the socket. Report that assertion instead of
+    // the bridge's resulting ConnectionLost error.
+    if let Err(panic) = join_result {
+        std::panic::resume_unwind(panic);
+    }
 
     // A fatal-actor teardown must NOT end cleanly: the supervisor reads a
     // clean exit as "stopped on request" and never respawns (2026-09-11).
@@ -1780,7 +1785,6 @@ fn run_subc_bridge_test_inner<E, F, Fut, A>(
     } else {
         run_result.expect("subc mode exits cleanly");
     }
-    join_result.expect("fake daemon joins");
     after(&state, &executor_for_check, &roots);
 }
 
@@ -3341,12 +3345,8 @@ fn subc_bridge_repeat_breaker_steers_bash_on_every_answer_path() {
     // turns the bash rewrite on.
     run_subc_bridge_test_inner(
         "subc_bridge_repeat_breaker_steers_bash_on_every_answer_path",
-        Duration::from_secs(120),
-        || {
-            vec![set_test_foreground_wait_ms(
-                super::repeat_breaker_test::REPEAT_FOREGROUND_WAIT_MS,
-            )]
-        },
+        Duration::from_secs(180),
+        Vec::new,
         drive_bash_repeat_breaker_daemon,
         |_, _, _| {},
         false,
@@ -3363,6 +3363,7 @@ fn bash_repeat_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
     match req.command.as_str() {
         "configure" => aft::commands::configure::handle_configure(&req, ctx),
         "bash" => aft::commands::bash::handle(&req, ctx),
+        "bash_status" => aft::commands::bash_status::handle(&req, ctx),
         "bash_drain_completions" => aft::commands::bash_drain_completions::handle(&req, ctx),
         other => Response::error(
             req.id,
@@ -4921,10 +4922,13 @@ async fn drive_repeat_breaker_daemon(input: FakeDaemonInput) {
 /// foreground wait when the command finishes, or by promoting a command that
 /// outlives the wait.
 async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
+    use super::repeat_breaker_test as fixture;
     let FakeDaemonSession {
         mut stream, root1, ..
     } = open_fake_daemon_session(input).await;
-    super::repeat_breaker_test::write_rewritten_grep_fixture(&root1);
+    let gate = tempfile::tempdir().expect("repeat promotion gate");
+    let release = gate.path().join("release");
+    fixture::write_rewritten_grep_fixture(&root1);
     send_route_bind_with_session_and_doc(
         &mut stream,
         1,
@@ -4942,48 +4946,57 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
     let mut finished = Vec::new();
     let mut promoted = Vec::new();
 
-    for (index, description) in super::repeat_breaker_test::DESCRIPTIONS
-        .into_iter()
-        .enumerate()
-    {
+    for (index, description) in fixture::DESCRIPTIONS.into_iter().enumerate() {
         for (offset, kind, arguments) in [
             (
                 0,
                 "rewritten",
-                super::repeat_breaker_test::rewritten_bash_grep_arguments(description),
+                fixture::rewritten_bash_grep_arguments(description),
             ),
             (
                 10,
                 "finished",
-                super::repeat_breaker_test::finished_bash_arguments(description),
+                fixture::finished_bash_arguments(description),
             ),
             (
                 20,
                 "promoted",
-                super::repeat_breaker_test::promoted_bash_arguments(description),
+                fixture::promoted_bash_arguments(description, &release),
             ),
         ] {
             let corr = 900 + offset + index as u64;
-            let response = {
-                // Allow slow shell startup for the positive foreground-finish
-                // assertion without lengthening the promotion-path wait.
-                let _foreground_wait =
-                    (kind == "finished").then(|| set_test_foreground_wait_ms(30_000));
-                call_tool_response(&mut stream, 1, corr, "bash", arguments, "repeated bash").await
-            };
-            assert_tool_success(&response, kind);
+            let release_guard = (kind == "promoted").then(|| ReleaseOnDrop::new(&release));
+            let response =
+                call_tool_response(&mut stream, 1, corr, "bash", arguments, "repeated bash").await;
+            drop(release_guard);
             let text = response["text"].as_str().unwrap_or_default().to_string();
+            if text.contains("promoted to background") {
+                let task_id = extract_bash_task_id(&text);
+                let status = wait_for_bash_completion(
+                    &mut stream,
+                    1,
+                    corr * 1_000,
+                    "repeat-breaker-bash-session",
+                    &task_id,
+                )
+                .await;
+                assert_eq!(status["status"], "completed", "{status:?}");
+            }
+            if kind == "promoted" {
+                std::fs::remove_file(&release).expect("reset promotion gate for the same command");
+            }
+            assert_tool_success(&response, kind);
             match kind {
                 "rewritten" => {
-                    super::repeat_breaker_test::assert_answered_by_rewrite(&text);
+                    fixture::assert_answered_by_rewrite(&text);
                     rewritten.push(text);
                 }
                 "finished" => {
-                    super::repeat_breaker_test::assert_finished_in_foreground(&text);
+                    fixture::assert_finished_in_foreground(&text);
                     finished.push(text);
                 }
                 _ => {
-                    super::repeat_breaker_test::assert_promoted(&text);
+                    fixture::assert_promoted(&text);
                     promoted.push(text);
                 }
             }
@@ -5004,14 +5017,10 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
         }
     }
 
-    super::repeat_breaker_test::assert_transport_repeat_sequence(&rewritten);
-    super::repeat_breaker_test::assert_third_call_steers(
-        "foreground-finished bash",
-        &finished,
-        true,
-    );
+    fixture::assert_transport_repeat_sequence(&rewritten);
+    fixture::assert_third_call_steers("foreground-finished bash", &finished, true);
     // Each promotion names a new task, so the output drifts.
-    super::repeat_breaker_test::assert_third_call_steers("promoted bash", &promoted, false);
+    fixture::assert_third_call_steers("promoted bash", &promoted, false);
     send_connection_goodbye(&mut stream).await;
 }
 
@@ -5461,7 +5470,7 @@ async fn drive_bash_background_daemon(input: FakeDaemonInput) {
         104,
         "bash",
         json!({
-            "command": "sleep 1; printf 'background-done\\n'",
+            "command": "printf 'background-done\\n'",
             "background": true,
             "foreground_orchestrate": true,
             "compressed": false,
@@ -5472,22 +5481,13 @@ async fn drive_bash_background_daemon(input: FakeDaemonInput) {
     assert_eq!(frame.header.corr, 104);
     assert!(!tool_result_is_error(&frame));
     let text = tool_result_text(&frame);
+    let task_id = extract_bash_task_id(&text);
+    let status = wait_for_bash_completion(&mut stream, 1, 105, "session-1", &task_id).await;
+    assert_eq!(status["status"], "completed", "{status:?}");
     assert!(
         text.contains("Background task started"),
         "unexpected background launch text: {text:?}"
     );
-    let task_id = extract_bash_task_id(&text);
-    send_tool_call(
-        &mut stream,
-        1,
-        105,
-        "bash_status",
-        json!({ "params": { "task_id": task_id } }),
-    )
-    .await;
-    let status = read_frame_timeout(&mut stream, "background bash status").await;
-    let response = tool_response_json(&status);
-    assert_eq!(response["success"].as_bool(), Some(true));
     send_connection_goodbye(&mut stream).await;
 }
 
@@ -10788,17 +10788,6 @@ async fn call_untrusted_tool_text(
     untrusted_tool_response_text(&frame)
 }
 
-fn shell_path(path: &std::path::Path) -> String {
-    let rendered = path.to_string_lossy().replace('"', "\\\"");
-    if cfg!(windows) {
-        // Git Bash treats bare Windows backslashes as escapes. Forward slashes and
-        // quoting keep commands pointed at the fixture file.
-        rendered.replace('\\', "/")
-    } else {
-        rendered
-    }
-}
-
 fn touch_command(path: &std::path::Path) -> String {
     format!("touch \"{}\"", shell_path(path))
 }
@@ -10814,21 +10803,6 @@ fn hold_bash_until_done_command(
 ) -> String {
     let hold = hold_bash_until_release_command(marker, release, "released");
     format!("{hold}; printf done > \"{}\"", shell_path(done))
-}
-
-fn hold_bash_until_release_command(
-    marker: &std::path::Path,
-    release: &std::path::Path,
-    terminal_text: &str,
-) -> String {
-    // Ends when the release file appears, when the test's temp folder is gone
-    // (the test ended first), or after 300 s of wall time; a poll count would
-    // overshoot, since each `sleep` also spawns a process.
-    let (m, r) = (shell_path(marker), shell_path(release));
-    let f = shell_path(release.parent().expect("release file has a parent folder"));
-    format!(
-        "printf started > \"{m}\"; end=$(( $(date +%s) + 300 )); until [ -e \"{r}\" ] || [ ! -d \"{f}\" ] || [ \"$(date +%s)\" -ge \"$end\" ]; do sleep 0.05; done; if [ -e \"{r}\" ]; then printf '{terminal_text}\\n'; else printf 'gate-timeout\\n'; fi"
-    )
 }
 
 async fn wait_for_path_event(path: &std::path::Path, event: &str) {

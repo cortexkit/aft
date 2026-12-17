@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::helpers::{user_config, AftProcess, ReleaseOnDrop};
+use super::helpers::{hold_bash_until_release_command, user_config, AftProcess, ReleaseOnDrop};
 
 /// How long a test waits for a frame or state it expects to arrive. Hosted
 /// Windows runners can run this binary several times slower than a local
@@ -213,8 +213,24 @@ fn bash_regex_match_command_uses_multiline_regex_and_byte_offsets() {
 fn register_pattern_watch_returns_watch_id() {
     let mut aft = AftProcess::spawn();
     let _dir = configure_background(&mut aft);
-    let task_id = spawn(&mut aft, "sleep 1; echo READY");
+    let gate = tempfile::tempdir().expect("pattern watch gate");
+    let release = ReleaseOnDrop::new(gate.path().join("release"));
+    let command =
+        hold_bash_until_release_command(&gate.path().join("started"), &release.0, "READY");
+    let task_id = spawn(&mut aft, &command);
     let response = notify(&mut aft, &task_id, json!({ "pattern": "READY" }));
+    drop(release);
+    let deadline = Instant::now() + EXPECTED_WAIT;
+    loop {
+        let task = status(&mut aft, &task_id);
+        match task["status"].as_str() {
+            Some("completed") => break,
+            Some("running" | "starting") if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => panic!("watched bash did not complete successfully: {task:?}"),
+        }
+    }
     assert_eq!(response["success"], true, "notify failed: {response:?}");
     assert!(response["watch_id"].as_str().unwrap().starts_with("watch-"));
     assert!(aft.shutdown().success());

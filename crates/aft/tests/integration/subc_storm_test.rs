@@ -28,6 +28,7 @@ use subc_protocol::{BindIdentity, Flags, Frame, FrameType, Principal, Priority, 
 use subc_transport::{read_frame, write_frame};
 use tokio::sync::mpsc;
 
+use super::helpers::{hold_bash_until_release_command, ReleaseOnDrop};
 use super::subc_bridge_test::{self, FakeDaemonInput};
 
 // Latency bounds are production-headroom assertions calibrated for RELEASE
@@ -1185,7 +1186,7 @@ fn subc_storm_slow_config_read_does_not_delay_bind_ack() {
 fn subc_storm_detach_rebind_replays_completion_and_preserves_bash_task() {
     subc_bridge_test::run_subc_bridge_test_with_dispatch_and_lifecycle_probe(
         "subc_storm_detach_rebind_replays_completion_and_preserves_bash_task",
-        Duration::from_secs(45),
+        Duration::from_secs(120),
         drive_detach_rebind_daemon,
         |_, _, _| {},
         storm_dispatch,
@@ -1751,6 +1752,13 @@ async fn drive_detach_rebind_daemon(input: FakeDaemonInput) {
     let _detach_delay = EnvGuard::set("AFT_TEST_SUBC_ROUTE_DETACH_DELAY_MS", "200");
     let session = subc_bridge_test::open_fake_daemon_session(input).await;
     let root = session.root1.clone();
+    let gate = tempfile::tempdir().expect("detach/rebind bash gate");
+    let release = ReleaseOnDrop::new(gate.path().join("release"));
+    let command = hold_bash_until_release_command(
+        &gate.path().join("started"),
+        &release.0,
+        "storm-task-done",
+    );
     let state = Arc::clone(&session.state);
     let executor = Arc::clone(&session.executor);
     let mut lifecycle_events = session
@@ -1777,7 +1785,7 @@ async fn drive_detach_rebind_daemon(input: FakeDaemonInput) {
         1,
         corr,
         "bash",
-        json!({ "command": "sleep 1; printf storm-task-done", "background": true, "timeout": 10_000 }),
+        json!({ "command": command, "background": true }),
     );
     let launch = expect_tool_response_or_watchdog(&mut rx, corr).await;
     let task_id = launch["task_id"].as_str().expect("task_id").to_string();
@@ -1833,6 +1841,8 @@ async fn drive_detach_rebind_daemon(input: FakeDaemonInput) {
     )
     .await;
 
+    // Keep the command alive through detach and rebind, then let it finish.
+    drop(release);
     wait_for_registered_bash_task(&executor, &root, &task_id, SESSION).await;
     send_goodbye_and_wait(&tx).await;
 }
@@ -3076,6 +3086,10 @@ async fn wait_for_registered_bash_task(
                 snapshot.exit_code,
                 Some(0),
                 "detached background task should preserve its successful exit: {snapshot:?}"
+            );
+            assert!(
+                snapshot.output_preview.contains("storm-task-done"),
+                "{snapshot:?}"
             );
             return;
         }
