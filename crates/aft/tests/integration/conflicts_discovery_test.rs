@@ -223,6 +223,48 @@ fn large_conflict_keeps_all_three_spans_and_points_to_omitted_lines() {
 }
 
 #[test]
+fn wider_git_markers_are_found_after_a_seven_wide_content_line() {
+    // With `conflict-marker-size=9`, a seven-wide `<<<<<<<` line is ordinary
+    // file content and the conflict Git writes uses nine-wide markers.
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let file = "notes.md";
+    let base_branch = init_repo(repo);
+    write_file(repo, ".gitattributes", "*.md conflict-marker-size=9\n");
+    write_file(repo, file, "<<<<<<< example\nshared\nvalue base\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "base"]);
+    for side in ["theirs", "ours"] {
+        git(repo, &["checkout", "-b", side, &base_branch]);
+        write_file(
+            repo,
+            file,
+            &format!("<<<<<<< example\nshared\nvalue {side}\n"),
+        );
+        git(repo, &["commit", "-am", side]);
+    }
+    let output = git_allow_fail(repo, &["merge", "theirs"]);
+    assert!(!output.status.success(), "merge should conflict");
+    let merged = fs::read_to_string(repo.join(file)).unwrap();
+    assert!(merged.contains("\n=========\nvalue theirs\n>>>>>>>>> theirs\n"));
+
+    let (aft, reply) = configure_and_conflicts(repo);
+    assert_eq!(reply["conflict_count"], 1, "conflicts response: {reply:?}");
+    assert_eq!(
+        reply["files"],
+        json!([{
+            "file": file,
+            "unmerged": true,
+            "regions": [
+                {"start_line": 3, "end_line": 7, "ours_lines": 1, "theirs_lines": 1},
+            ],
+        }])
+    );
+    assert!(response_text(&reply).contains("── Lines 3-7 (ours: 1 line, theirs: 1 line) ──"));
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn over_budget_conflicts_keep_each_file_and_allow_narrowing() {
     const FILES: usize = 12;
     const LINES_PER_FILE: usize = 90;
