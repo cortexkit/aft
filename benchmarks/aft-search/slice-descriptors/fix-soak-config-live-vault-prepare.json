@@ -1,0 +1,12 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "slices": [
+    "config-live-vault-parent-test"
+  ],
+  "note": "The Vault reload test prepares its parent fixture without configure's wall-clock probe. Only unit-test code changes; production discovery, query routing and ranking are unchanged."
+}
