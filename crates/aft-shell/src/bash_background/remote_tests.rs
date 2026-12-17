@@ -6704,7 +6704,7 @@ fn runon_write_shapes_respect_snapshot_membership() {
             "{command}"
         );
     }
-    let expected = format!("runon refused: this command writes {} (and 1 more), and a build-server job's changes to checkout files are not copied back. Edit it in a local call, or name it in return_paths to regenerate it remotely.", root.join("tracked.rs").display());
+    let expected = format!("runon refused: this command writes {} (and 1 more), and a build-server job's changes to checkout files are not copied back. Edit it in a local call, or name it in return_paths to regenerate it remotely. For files the job needs only while it runs, use a temporary folder ($TMPDIR) instead.", root.join("tracked.rs").display());
     assert_eq!(
         runon_write_refusal("tee tracked.rs new.rs", &request).unwrap(),
         expected
