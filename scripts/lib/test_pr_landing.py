@@ -1467,6 +1467,17 @@ class MergeAdmissionTests(PRFixture):
         self.assertIn("1 review comment(s)/review(s) are newer", result.stderr)
         self.assertEqual(self.merges(), [])
 
+    def test_unidentifiable_pr_author_refuses_admission(self) -> None:
+        for author, reason in ((None, "NoneType"), ({}, "login"),
+                               ({"login": "invalid login"}, "could not identify the author")):
+            with self.subTest(author=author):
+                self.write_state(author=author)
+                result = self.merge()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("REFUSED", result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(self.merges(), [])
+
     def test_explicit_findings_acknowledgment_still_works(self) -> None:
         self.write_state(findings=True)
         result = self.merge(env={"AFT_MERGE_PR_ACK_FINDINGS": "resolved and reviewed"})
