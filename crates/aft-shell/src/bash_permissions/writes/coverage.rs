@@ -1,0 +1,213 @@
+//! Proof of coverage for the advisory runon copy warning.
+
+use super::super::{folder_options, path_resolution, redirect_args, scan, working_directory};
+use super::{file_redirect_parts, redirect_writes, resolve, shape, Shape};
+use crate::bash_parse::decode_literal_word;
+use std::path::{Path, PathBuf};
+use tree_sitter::Node;
+
+/// Unlike the preflight's best-effort targets, `None` means some part of the
+/// command could write to a path we cannot account for.
+pub(crate) fn complete_write_paths(source: &str, cwd: &Path) -> Option<Vec<PathBuf>> {
+    let tree = scan::parse_tree(source)?;
+    let mut paths = Vec::new();
+    collect(tree.root_node(), source, cwd, &mut paths)?;
+    Some(paths)
+}
+
+fn collect(node: Node<'_>, source: &str, cwd: &Path, paths: &mut Vec<PathBuf>) -> Option<()> {
+    let mut cursor = node.walk();
+    match node.kind() {
+        "program" | "list" | "pipeline" | "redirected_statement" => {
+            for child in node.named_children(&mut cursor) {
+                collect(child, source, cwd, paths)?;
+            }
+        }
+        "command" => {
+            let name = node.child_by_field_name("name")?;
+            let program = source.get(name.byte_range())?;
+            if !working_directory::plain_program(program) {
+                return None;
+            }
+            let words = redirect_args::arguments(node, source)?;
+            let args = words
+                .iter()
+                .map(|word| decode_literal_word(source.get(word.byte_range())?))
+                .collect::<Option<Vec<_>>>()?;
+            if !reads_command(node, source, program, &args) {
+                return None;
+            }
+            // Assignments, here-strings, and other syntax not accounted for by
+            // the argument parser must also be understood before clearing a warning.
+            for child in node.named_children(&mut cursor) {
+                if child != name && !words.contains(&child) {
+                    collect(child, source, cwd, paths)?;
+                }
+            }
+        }
+        "file_redirect" => {
+            let (operator, raw) = file_redirect_parts(source, node)?;
+            let target = match raw {
+                Some(word) => Some(decode_literal_word(word)?),
+                None if matches!(operator, ">&-" | "<&-") => None,
+                None => return None,
+            };
+            if redirect_writes(operator, target.as_deref())? {
+                let target = target?;
+                if path_resolution::reaches_own_process(Path::new(&target)) {
+                    return None;
+                }
+                paths.push(resolve(&target, Some(cwd))?);
+            }
+        }
+        "comment" => {}
+        _ => return None,
+    }
+    Some(())
+}
+
+fn reads_command(node: Node<'_>, source: &str, program: &str, args: &[String]) -> bool {
+    // These flags do not change how later commands or redirections are read.
+    if program == "set" {
+        return !args.is_empty()
+            && args.iter().all(|arg| {
+                arg.strip_prefix(['-', '+']).is_some_and(|flags| {
+                    !flags.is_empty() && flags.bytes().all(|b| matches!(b, b'e' | b'u'))
+                })
+            });
+    }
+    // Bash's printf can assign through a %n conversion, including to an
+    // array subscript that Bash evaluates. Leave those formats unmodeled.
+    if program == "printf"
+        && args
+            .iter()
+            .any(|arg| arg.contains('%') && arg.contains('n'))
+    {
+        return false;
+    }
+    match shape(program) {
+        Some(Shape::Git) => {
+            // Do not infer safety from a bare diff, status, log or show:
+            // index refreshes and configured Git helpers are not modeled here.
+            args.first()
+                .is_some_and(|subcommand| folder_options::git_revision_reader(subcommand))
+        }
+        Some(Shape::Formatter) => formatter_check(program, args),
+        _ => working_directory::reads_command(node, source, &[], program) == Some(true),
+    }
+}
+
+fn formatter_check(program: &str, args: &[String]) -> bool {
+    let mut args = args.iter().map(String::as_str);
+    if program == "cargo" && args.next() != Some("fmt") {
+        return false;
+    }
+    let mut cargo_options = program == "cargo";
+    if !cargo_options && program != "rustfmt" {
+        return false;
+    }
+    let mut check = false;
+    while let Some(arg) = args.next() {
+        match arg {
+            "--check" => check = true,
+            "--" if cargo_options => cargo_options = false,
+            "--all" if cargo_options => {}
+            "-p" | "--package" | "--manifest-path" if cargo_options => {
+                if args.next().is_none_or(|value| value.starts_with('-')) {
+                    return false;
+                }
+            }
+            "--edition" | "--style-edition" if !cargo_options => {
+                if !args.next().is_some_and(edition) {
+                    return false;
+                }
+            }
+            _ if !cargo_options && !arg.starts_with('-') => {}
+            _ if !cargo_options
+                && arg
+                    .strip_prefix("--edition=")
+                    .or_else(|| arg.strip_prefix("--style-edition="))
+                    .is_some_and(edition) => {}
+            _ => return false,
+        }
+    }
+    check
+}
+
+fn edition(value: &str) -> bool {
+    matches!(value, "2015" | "2018" | "2021" | "2024")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runon_capture_write_coverage_proves_literal_revision_and_formatter_checks() {
+        for command in [
+            "set -eu; git merge-base HEAD origin/main; git rev-parse --show-toplevel",
+            "rustfmt --edition 2021 --check src/main.rs",
+            "rustfmt --check",
+            "cargo fmt --check",
+            "cargo fmt --all -- --check",
+            "printf 'hello' 2>&1",
+        ] {
+            assert_eq!(
+                complete_write_paths(command, Path::new("/")),
+                Some(vec![]),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn runon_capture_write_coverage_keeps_unmodeled_effects_unknown() {
+        for command in [
+            "eval 'printf ok'",
+            "./rustfmt --check",
+            "./report.sh",
+            "RUSTFMT=./formatter cargo fmt --check",
+            "echo <(touch generated)",
+            "echo $(touch generated)",
+            "echo \"$name\"",
+            "printf '%n' 'array[$(touch generated)]'",
+            "echo hi > \"$output\"",
+            "echo hi >",
+            "echo hi; git custom-alias",
+            "git -c core.fsmonitor=./hook status",
+            "git diff --output=changes.patch",
+            "git log --oneline origin/main..HEAD",
+            "git show HEAD",
+            "git status --porcelain",
+            "rustfmt src/main.rs",
+            "rustfmt --config-path --check src/main.rs",
+            "rustfmt -- --check",
+            "cargo fmt --manifest-path --check",
+            "cargo fmt --all",
+            "cargo check --check",
+        ] {
+            assert_eq!(
+                complete_write_paths(command, Path::new("/")),
+                None,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn runon_capture_write_coverage_uses_the_preflights_literal_redirect_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let command = "printf 'hello' > 'inside file'; git rev-parse HEAD > ../outside";
+        let preflight = super::super::literal_write_targets(command, &root, &Path::is_dir);
+        let preflight: Vec<_> = preflight.into_iter().map(|target| target.path).collect();
+        assert_eq!(
+            preflight,
+            [
+                root.join("inside file"),
+                root.parent().unwrap().join("outside")
+            ]
+        );
+        assert_eq!(complete_write_paths(command, &root), Some(preflight));
+    }
+}
