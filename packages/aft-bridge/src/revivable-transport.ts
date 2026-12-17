@@ -36,7 +36,9 @@ export class RevivableTransportPool implements AftTransportPool {
   private revivalRetryNotBefore = 0;
   private shutdownReason: string | null = null;
   private readonly statusTransports = new Map<string, RevivableProjectTransport>();
+  private readonly activationListeners = new Set<(root: string) => void>();
   private readonly evictionListeners = new Set<(root: string) => void>();
+  private unsubscribeActivations: (() => void) | undefined;
   private unsubscribeEvictions: (() => void) | undefined;
   private cancelRevivalDelay: (() => void) | undefined;
   private readonly transports = new Map<string, RevivableProjectTransport>();
@@ -53,7 +55,7 @@ export class RevivableTransportPool implements AftTransportPool {
     private readonly onDemand?: (pool: AftTransportPool, canonicalRoot: CanonicalRootPath) => void,
   ) {
     this.activePool = initialPool;
-    this.bindEvictions(initialPool);
+    this.bindPoolLifecycle(initialPool);
   }
 
   getBridge(projectRoot: string): RevivableProjectTransport {
@@ -74,6 +76,13 @@ export class RevivableTransportPool implements AftTransportPool {
     return transport;
   }
 
+  subscribeBridgeActivations(listener: (root: string) => void): () => void {
+    this.activationListeners.add(listener);
+    return () => {
+      this.activationListeners.delete(listener);
+    };
+  }
+
   subscribeBridgeEvictions(listener: (root: string) => void): () => void {
     this.evictionListeners.add(listener);
     return () => {
@@ -81,7 +90,27 @@ export class RevivableTransportPool implements AftTransportPool {
     };
   }
 
-  private bindEvictions(pool: AftTransportPool | null): void {
+  private notifyBridgeActivation(root: string): void {
+    for (const listener of [...this.activationListeners]) {
+      try {
+        listener(root);
+      } catch (err) {
+        warn(
+          `revivable bridge activation listener threw: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+
+  private bindPoolLifecycle(pool: AftTransportPool | null): void {
+    this.unsubscribeActivations?.();
+    this.unsubscribeActivations = pool?.subscribeBridgeActivations?.((root) => {
+      if (this.statusTransports.has(root)) {
+        const bridge = this.currentBridge(root);
+        if (bridge) this.refreshRootStatus(root, bridge);
+      }
+      this.notifyBridgeActivation(root);
+    });
     this.unsubscribeEvictions?.();
     this.unsubscribeEvictions = pool?.subscribeBridgeEvictions?.((root) =>
       this.evictInactiveFacade(root),
@@ -93,7 +122,15 @@ export class RevivableTransportPool implements AftTransportPool {
     if (this.currentBridge(root) !== null) return;
     this.refreshRootStatus(root, null);
     this.transports.delete(root);
-    for (const listener of this.evictionListeners) listener(root);
+    for (const listener of [...this.evictionListeners]) {
+      try {
+        listener(root);
+      } catch (err) {
+        warn(
+          `revivable bridge eviction listener threw: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
   }
 
   statusFacadeFor(transport: RevivableProjectTransport): RevivableProjectTransport {
@@ -278,7 +315,7 @@ export class RevivableTransportPool implements AftTransportPool {
           pool.setConfigureOverride(key, value);
         }
         this.activePool = pool;
-        this.bindEvictions(pool);
+        this.bindPoolLifecycle(pool);
         for (const [root, session] of this.pendingSessionStarts.values()) {
           pool.observeSessionStart?.(root, session);
         }
@@ -288,6 +325,9 @@ export class RevivableTransportPool implements AftTransportPool {
         this.revivalRetryNotBefore = 0;
         for (const transport of this.statusTransports.values()) {
           transport.refreshStatusSubscription(pool.getActiveBridgeForRoot(transport.getCwd()));
+        }
+        for (const bridge of pool.activeBridges()) {
+          this.notifyBridgeActivation(canonicalizeProjectRoot(bridge.getCwd()));
         }
         return pool;
       });
@@ -423,6 +463,14 @@ class RevivableProjectTransport implements AftProjectTransport {
 
   getCachedStatus() {
     return this.owner.currentBridge(this.projectRoot)?.getCachedStatus() ?? null;
+  }
+
+  getStatusCacheEpoch(): number {
+    return this.owner.currentBridge(this.projectRoot)?.getStatusCacheEpoch?.() ?? 0;
+  }
+
+  isStarting(): boolean {
+    return this.owner.currentBridge(this.projectRoot)?.isStarting?.() ?? false;
   }
 
   cacheStatusSnapshot(snapshot: Parameters<AftProjectTransport["cacheStatusSnapshot"]>[0]): void {

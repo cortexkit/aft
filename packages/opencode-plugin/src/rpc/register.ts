@@ -1,6 +1,7 @@
 import {
   type AftProjectTransport,
   type AftTransportPool,
+  canonicalizeProjectRoot,
   configErrorStatusSnapshot,
 } from "@cortexkit/aft-bridge";
 import { Effect, type Scope } from "effect";
@@ -139,13 +140,15 @@ function locationRoot(location: AftRpcLocation): string {
   return location.directory;
 }
 
-function placeholderStatus(): Record<string, unknown> {
+function placeholderStatus(
+  startupState: "not_started" | "starting" = "not_started",
+): Record<string, unknown> {
   return {
     success: true,
     status: "not_initialized",
     cache_role: "not_initialized",
-    startup_state: "not_started",
-    message: NOT_STARTED_STATUS_TEXT,
+    startup_state: startupState,
+    message: startupState === "starting" ? "AFT is starting..." : NOT_STARTED_STATUS_TEXT,
   };
 }
 
@@ -191,11 +194,22 @@ export function registerAftRpc(
 ): Effect.Effect<RegisteredAftRpc, unknown, Scope.Scope> {
   return Effect.gen(function* () {
     const root = locationRoot(location);
-    const bridgeUnsubscribes = new Map<object, () => void>();
+    const canonicalRoot = canonicalizeProjectRoot(root);
+    const matchesLocationRoot = (candidateRoot: string): boolean =>
+      candidateRoot === root ||
+      candidateRoot === canonicalRoot ||
+      canonicalizeProjectRoot(candidateRoot) === canonicalRoot;
+    let observedBridge: AftProjectTransport | null = null;
+    let observedBridgeUnsubscribe: (() => void) | null = null;
     const wrappedBridges = new WeakMap<object, AftProjectTransport>();
     let disposed = false;
     let registration!: RpcRegistration;
-    let rootWasActive = pool.getActiveBridgeForRoot(root) !== null;
+    const initialBridge = pool.getActiveBridgeForRoot(root);
+    let rootState: "not_started" | "starting" | "ready" = !initialBridge
+      ? "not_started"
+      : initialBridge.isStarting?.()
+        ? "starting"
+        : "ready";
 
     const emit = async (
       name: keyof typeof AftRpc.events,
@@ -213,11 +227,24 @@ export function registerAftRpc(
       }
     };
 
+    const clearObservedBridge = (): void => {
+      observedBridgeUnsubscribe?.();
+      observedBridgeUnsubscribe = null;
+      observedBridge = null;
+    };
+
     const observeBridge = (bridge: AftProjectTransport | null): void => {
-      if (disposed || !bridge || !isStatusSubscribable(bridge) || bridgeUnsubscribes.has(bridge)) {
+      if (disposed || !bridge || !matchesLocationRoot(bridge.getCwd())) {
         return;
       }
-      bridgeUnsubscribes.set(bridge, bridge.subscribeStatus(publishStatus));
+      if (!isStatusSubscribable(bridge)) {
+        if (observedBridge && observedBridge !== bridge) clearObservedBridge();
+        return;
+      }
+      if (observedBridge === bridge) return;
+      clearObservedBridge();
+      observedBridge = bridge;
+      observedBridgeUnsubscribe = bridge.subscribeStatus(publishStatus);
     };
 
     const syncRootActivation = (activeBridge?: AftProjectTransport | null): void => {
@@ -225,17 +252,18 @@ export function registerAftRpc(
       const resolved =
         activeBridge !== undefined ? activeBridge : pool.getActiveBridgeForRoot(root);
       if (!resolved) {
-        rootWasActive = false;
+        rootState = "not_started";
+        clearObservedBridge();
         return;
       }
       observeBridge(resolved);
-      if (rootWasActive) return;
-      rootWasActive = true;
-      // When a Location transitions lazily from `not_started` (no active
-      // bridge) to an active transport — including Subc transports that do not
-      // expose `subscribeStatus` and reconnects that reuse the same facade —
-      // broadcast a Location-wide invalidation so every mounted footer/sidebar
-      // refreshes out of its omitted/placeholder state without a remount.
+      const nextState: "starting" | "ready" = resolved.isStarting?.() ? "starting" : "ready";
+      if (rootState === nextState) return;
+      rootState = nextState;
+      // When a Location transitions lazily from `not_started` -> `starting` or
+      // `ready` (including Subc transports that do not expose `subscribeStatus`
+      // and reconnects that reuse the same facade), broadcast a Location-wide
+      // invalidation so every mounted footer/sidebar refreshes without remount.
       void emit("statusInvalidated", {}).catch(() => {});
     };
 
@@ -275,16 +303,21 @@ export function registerAftRpc(
         const sessionID = input.sessionID || "rpc";
         const bridge = pool.getActiveBridgeForRoot(root);
         if (!bridge) {
-          rootWasActive = false;
-          return Effect.succeed(placeholderStatus());
+          rootState = "not_started";
+          clearObservedBridge();
+          return Effect.succeed(placeholderStatus("not_started"));
         }
         syncRootActivation(bridge);
+        if (bridge.isStarting?.()) {
+          return Effect.succeed(placeholderStatus("starting"));
+        }
 
         const cached = bridge.getCachedStatus();
         const cachedSessionID = cached ? sessionFromSnapshot(cached) : undefined;
         if (cached && cachedSessionID === sessionID) {
           return Effect.succeed({ success: true, ...cached });
         }
+        const requestEpoch = bridge.getStatusCacheEpoch?.();
         return Effect.tryPromise({
           try: (signal) =>
             bridge.send("status", { session_id: sessionID }, { abortSignal: signal }),
@@ -292,7 +325,13 @@ export function registerAftRpc(
         }).pipe(
           Effect.tap((response) =>
             Effect.sync(() => {
-              if (response.success !== false) bridge.cacheStatusSnapshot(response);
+              if (response.success === false) return;
+              // Guard against late responses from a superseded connection/child
+              // repopulating the new connection's status cache.
+              if (requestEpoch !== undefined && bridge.getStatusCacheEpoch?.() !== requestEpoch) {
+                return;
+              }
+              bridge.cacheStatusSnapshot(response);
             }),
           ),
         );
@@ -400,7 +439,6 @@ export function registerAftRpc(
     const toolCallForCanonicalRoot = pool.toolCallForCanonicalRoot;
     let inGetBridge = false;
     const observeAndWrapBridge = (bridge: AftProjectTransport): AftProjectTransport => {
-      observeBridge(bridge);
       // Avoid re-entering `getActiveBridgeForRoot` when a pool's own
       // `getActiveBridgeForRoot` internally calls `this.getBridge(...)`
       // (e.g. RevivableTransportPool facade lookup).
@@ -412,6 +450,11 @@ export function registerAftRpc(
           inGetBridge = false;
         }
       }
+      // Keep status subscription attached to a matching-root facade returned
+      // by `getBridge` (e.g. standalone BinaryBridge before its first spawn,
+      // where `getActiveBridgeForRoot` is still null) so initial status pushes
+      // arrive as soon as the process starts.
+      observeBridge(bridge);
       return wrapTransport(bridge);
     };
     Object.defineProperty(pool, "getBridge", {
@@ -476,10 +519,21 @@ export function registerAftRpc(
         },
       });
     }
-    observeBridge(pool.getActiveBridgeForRoot(root));
-    const unsubscribeEvictions = pool.subscribeBridgeEvictions?.(() => {
+    observeBridge(initialBridge);
+    // Drive readiness/reconnect transitions directly from Location-level pool
+    // lifecycle signals (forwarded through LocationBridgeLease and
+    // RevivableTransportPool), so an in-flight first call under Subc, a
+    // standalone spawn/configure transition, or a disconnect/reconnect with no
+    // intermediate getStatus() still refreshes mounted footers immediately.
+    const unsubscribeActivations = pool.subscribeBridgeActivations?.((activatedRoot) => {
+      if (disposed || !matchesLocationRoot(activatedRoot)) return;
+      syncRootActivation();
+    });
+    const unsubscribeEvictions = pool.subscribeBridgeEvictions?.((evictedRoot) => {
+      if (disposed || !matchesLocationRoot(evictedRoot)) return;
       if (!pool.getActiveBridgeForRoot(root)) {
-        rootWasActive = false;
+        rootState = "not_started";
+        clearObservedBridge();
       }
     });
 
@@ -513,9 +567,9 @@ export function registerAftRpc(
         disposed = true;
         removeNotificationSink();
         removeStatusChangeSink();
+        unsubscribeActivations?.();
         unsubscribeEvictions?.();
-        for (const unsubscribe of bridgeUnsubscribes.values()) unsubscribe();
-        bridgeUnsubscribes.clear();
+        clearObservedBridge();
         restoreOwnProperty(pool, "getBridge", ownGetBridge);
         if (typeof getBridgeForCanonicalRoot === "function") {
           restoreOwnProperty(pool, "getBridgeForCanonicalRoot", ownGetBridgeCanonical);

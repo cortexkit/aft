@@ -513,6 +513,8 @@ export interface BridgeOptions {
   ) => void | Promise<void>;
   /** Called when a registered bash_watch pattern matches on stdout/stderr. */
   onBashPatternMatch?: (frame: BashPatternMatchFrame, bridge: BinaryBridge) => void | Promise<void>;
+  /** Called when the child process spawns and becomes live (or finishes initial configure). */
+  onProcessActivated?: (bridge: BinaryBridge) => void;
   /** Prefix for error messages. Default: "[aft-bridge]" */
   errorPrefix?: string;
   /** Optional structured logger; falls back to active logger / console. */
@@ -719,7 +721,9 @@ export class BinaryBridge implements AftProjectTransport {
   private onBashPatternMatch:
     | ((frame: BashPatternMatchFrame, bridge: BinaryBridge) => void | Promise<void>)
     | undefined;
+  private onProcessActivated: ((bridge: BinaryBridge) => void) | undefined;
   private cachedStatus: StatusSnapshot | null = null;
+  private cachedStatusGeneration = 0;
   private statusListeners = new Set<(snapshot: StatusSnapshot) => void>();
   /** Notification clients keyed by session_id for async configure warning pushes. */
   private configureWarningClients = new Map<string, unknown>();
@@ -819,6 +823,7 @@ export class BinaryBridge implements AftProjectTransport {
     this.onBashCompletion = options?.onBashCompletion;
     this.onBashLongRunning = options?.onBashLongRunning;
     this.onBashPatternMatch = options?.onBashPatternMatch;
+    this.onProcessActivated = options?.onProcessActivated;
     this.logger = options?.logger;
     this.childEnv = options?.childEnv;
     this.platform = platform;
@@ -1013,7 +1018,18 @@ export class BinaryBridge implements AftProjectTransport {
 
   /** Returns the latest pushed or primed status snapshot, or null before the cold path completes. */
   getCachedStatus(): StatusSnapshot | null {
+    if (this.cachedStatusGeneration !== this.processGeneration) return null;
     return this.cachedStatus;
+  }
+
+  /** Monotonic process generation for guarding status-cache writes. */
+  getStatusCacheEpoch(): number {
+    return this.processGeneration;
+  }
+
+  /** True when the child process has spawned but initial configure has not completed yet. */
+  isStarting(): boolean {
+    return this.isAlive() && !this.configured;
   }
 
   /**
@@ -1034,6 +1050,7 @@ export class BinaryBridge implements AftProjectTransport {
   /** Seed the plugin-side cache from the direct `status` cold path. */
   cacheStatusSnapshot(snapshot: StatusSnapshot): void {
     this.cachedStatus = snapshot;
+    this.cachedStatusGeneration = this.processGeneration;
   }
 
   /** Capture the host registration fact once without restarting a bridge created before registration. */
@@ -1334,6 +1351,7 @@ export class BinaryBridge implements AftProjectTransport {
                   );
                 }
                 this.configured = true;
+                this.notifyProcessActivated();
               } catch (error) {
                 if (sessionIdForConfigure)
                   this.configureWarningClients.delete(sessionIdForConfigure);
@@ -1628,6 +1646,7 @@ export class BinaryBridge implements AftProjectTransport {
     const snapshot = frame.snapshot;
     if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return;
     this.cachedStatus = snapshot as StatusSnapshot;
+    this.cachedStatusGeneration = this.processGeneration;
     // Status-changed frames arrive frequently (every Tier-2 completion,
     // semantic progress tick, watcher refresh). Logging each one floods the
     // plugin log, so this cache update is intentionally silent.
@@ -1972,6 +1991,7 @@ export class BinaryBridge implements AftProjectTransport {
 
     this.process = child;
     this.processGeneration += 1;
+    this.cachedStatus = null;
     this.recordSpawnedBinaryFingerprint();
     this.lastBinaryFingerprintCheckAt = Date.now();
     this.stdoutPending = [];
@@ -1985,6 +2005,18 @@ export class BinaryBridge implements AftProjectTransport {
     // by an auto-restart with nothing in flight is released right away.
     this.processLoopReferenced = true;
     this.syncEventLoopHold();
+    this.notifyProcessActivated();
+  }
+
+  private notifyProcessActivated(): void {
+    if (!this.onProcessActivated) return;
+    try {
+      this.onProcessActivated(this);
+    } catch (err) {
+      this.warnVia(
+        `process activation listener threw: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   private pushStderrLine(line: string): void {
@@ -2547,6 +2579,7 @@ export class BinaryBridge implements AftProjectTransport {
   private forgetDeadChildState(): void {
     this.spawnedBinaryFingerprint = null;
     this.configured = false;
+    this.cachedStatus = null;
     this.clearRestartResetTimer();
     this.resetHangWatchdog();
     // Completion frames can no longer arrive from the old child. Holding its

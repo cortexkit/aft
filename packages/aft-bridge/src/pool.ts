@@ -130,6 +130,7 @@ export interface PoolOptions extends BridgeOptions {
  * bridges are evicted to restore it, while busy bridges remain available.
  */
 export class BridgePool implements AftTransportPool {
+  private readonly activationListeners = new Set<(root: string) => void>();
   private readonly evictionListeners = new Set<(root: string) => void>();
   /** Project-root → bridge. Key is a normalized canonical path. */
   private readonly bridges = new Map<string, PoolEntry>();
@@ -282,7 +283,15 @@ export class BridgePool implements AftTransportPool {
     const bridge = new BinaryBridge(
       this.binaryPath,
       key,
-      this.bridgeOptions,
+      {
+        ...this.bridgeOptions,
+        onProcessActivated: (activatedBridge) => {
+          this.bridgeOptions.onProcessActivated?.(activatedBridge);
+          if (this.bridges.get(key)?.bridge === activatedBridge) {
+            this.notifyBridgeActivation(key);
+          }
+        },
+      },
       mergedOverrides,
       this.editSlotSurvivesCaptured ? this.editSlotSurvives : undefined,
     );
@@ -300,6 +309,25 @@ export class BridgePool implements AftTransportPool {
     return this.getBridge(projectRoot).toolCall(runtime.sessionID, name, rawArgs, options);
   }
 
+  subscribeBridgeActivations(listener: (root: string) => void): () => void {
+    this.activationListeners.add(listener);
+    return () => {
+      this.activationListeners.delete(listener);
+    };
+  }
+
+  private notifyBridgeActivation(root: string): void {
+    for (const listener of [...this.activationListeners]) {
+      try {
+        listener(root);
+      } catch (err) {
+        this.logger?.warn?.(
+          `bridge activation listener threw: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+
   subscribeBridgeEvictions(listener: (root: string) => void): () => void {
     this.evictionListeners.add(listener);
     return () => {
@@ -309,7 +337,15 @@ export class BridgePool implements AftTransportPool {
 
   private removeBridge(root: string): void {
     if (!this.bridges.delete(root)) return;
-    for (const listener of this.evictionListeners) listener(root);
+    for (const listener of [...this.evictionListeners]) {
+      try {
+        listener(root);
+      } catch (err) {
+        this.logger?.warn?.(
+          `bridge eviction listener threw: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
   }
 
   /** Periodic pool maintenance: retire updated binaries and evict idle bridges. */

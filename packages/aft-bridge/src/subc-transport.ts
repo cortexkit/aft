@@ -1280,6 +1280,7 @@ function reliftReply(reply: unknown): Record<string, unknown> {
  */
 class SubcTransport implements AftProjectTransport {
   private cachedStatus: StatusSnapshot | null = null;
+  private cachedStatusEpoch = 0;
 
   constructor(
     private readonly pool: SubcTransportPool,
@@ -1300,12 +1301,26 @@ class SubcTransport implements AftProjectTransport {
     return this.pool.getConcretePoolId();
   }
 
+  getStatusCacheEpoch(): number {
+    return this.pool.getClientConnectionEpoch();
+  }
+
   getCachedStatus(): StatusSnapshot | null {
+    const epoch = this.pool.getClientConnectionEpoch();
+    if (epoch === 0 || this.cachedStatusEpoch !== epoch) return null;
     return this.cachedStatus;
   }
 
   cacheStatusSnapshot(snapshot: StatusSnapshot): void {
+    const epoch = this.pool.getClientConnectionEpoch();
+    if (epoch === 0) return;
     this.cachedStatus = snapshot;
+    this.cachedStatusEpoch = epoch;
+  }
+
+  clearCachedStatus(): void {
+    this.cachedStatus = null;
+    this.cachedStatusEpoch = 0;
   }
 
   private identityFor(session: string | undefined): BindIdentity {
@@ -1504,6 +1519,9 @@ export class SubcTransportPool implements AftTransportPool {
   private clientLivenessMark = 0;
   /** Concrete per-root facades, including their captured root generation. */
   private readonly transports = new Map<CanonicalRootPath, SubcTransport>();
+  private readonly activationListeners = new Set<(root: string) => void>();
+  private readonly evictionListeners = new Set<(root: string) => void>();
+  private clientConnectionEpoch = 0;
   private readonly generationRejections = new Set<string>();
   private readonly nudgeDeliveryLogState = new Map<
     IdentityKey,
@@ -1818,6 +1836,11 @@ export class SubcTransportPool implements AftTransportPool {
     return result.exists !== false;
   }
 
+  /** Monotonic connection epoch; 0 while no authenticated client is connected. */
+  getClientConnectionEpoch(): number {
+    return this.client && !this.shuttingDown ? this.clientConnectionEpoch : 0;
+  }
+
   private makeFacade(root: CanonicalRootPath, generation?: RootGeneration): SubcTransport {
     const existing = this.transports.get(root);
     if (existing && (!this.lifecycleEnabled() || existing.getGeneration() === generation)) {
@@ -1825,7 +1848,48 @@ export class SubcTransportPool implements AftTransportPool {
     }
     const transport = new SubcTransport(this, root, generation);
     this.transports.set(root, transport);
+    if (this.client && !this.shuttingDown) {
+      this.notifyBridgeActivation(root);
+    }
     return transport;
+  }
+
+  subscribeBridgeActivations(listener: (root: string) => void): () => void {
+    this.activationListeners.add(listener);
+    return () => {
+      this.activationListeners.delete(listener);
+    };
+  }
+
+  subscribeBridgeEvictions(listener: (root: string) => void): () => void {
+    this.evictionListeners.add(listener);
+    return () => {
+      this.evictionListeners.delete(listener);
+    };
+  }
+
+  private notifyBridgeActivation(root: string): void {
+    for (const listener of [...this.activationListeners]) {
+      try {
+        listener(root);
+      } catch (err) {
+        warn(
+          `subc bridge activation listener threw: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+
+  private notifyBridgeEviction(root: string): void {
+    for (const listener of [...this.evictionListeners]) {
+      try {
+        listener(root);
+      } catch (err) {
+        warn(
+          `subc bridge eviction listener threw: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
   }
 
   /**
@@ -1884,15 +1948,18 @@ export class SubcTransportPool implements AftTransportPool {
     return this.getBridgeForDemand(projectRoot);
   }
 
+  private hasActiveBridgeForCanonicalRoot(root: CanonicalRootPath): boolean {
+    const transport = this.transports.get(root);
+    if (!transport || !this.client || this.shuttingDown) return false;
+    if (this.lifecycleEnabled()) {
+      return this.isCurrentLiveGeneration(root, transport.getGeneration());
+    }
+    return true;
+  }
+
   getActiveBridgeForRoot(projectRoot: string): SubcTransport | null {
     const root = this.canonicalRoot(projectRoot);
-    const transport = this.transports.get(root);
-    if (!transport) return null;
-    if (this.lifecycleEnabled()) {
-      return this.isCurrentLiveGeneration(root, transport.getGeneration()) ? transport : null;
-    }
-    if (!this.client || this.shuttingDown) return null;
-    return transport;
+    return this.hasActiveBridgeForCanonicalRoot(root) ? (this.transports.get(root) ?? null) : null;
   }
 
   /** Non-creating lookup requiring the complete pool/root/generation provenance. */
@@ -2788,9 +2855,13 @@ export class SubcTransportPool implements AftTransportPool {
           throw new SubcTransportShuttingDownError();
         }
         this.client = client;
+        this.clientConnectionEpoch += 1;
         owner = client;
         this.hadWorkingClient = true;
         this.transportFailures = 0;
+        for (const root of this.transports.keys()) {
+          if (this.hasActiveBridgeForCanonicalRoot(root)) this.notifyBridgeActivation(root);
+        }
         return client;
       })
       .catch((error) => {
@@ -3017,6 +3088,9 @@ export class SubcTransportPool implements AftTransportPool {
         ` message=${JSON.stringify(message)}`,
     );
     this.client = null;
+    for (const transport of this.transports.values()) {
+      transport.clearCachedStatus();
+    }
     for (const record of this.sessions.values()) {
       for (const retired of record.retiredRoutes) {
         if (retired.client !== client) continue;
@@ -3035,6 +3109,7 @@ export class SubcTransportPool implements AftTransportPool {
     } catch {
       // A dead socket is already released by the peer.
     }
+    for (const root of [...this.transports.keys()]) this.notifyBridgeEviction(root);
   }
 
   /** Record that the current client delivered a reply, which proves its socket is alive. */
@@ -3116,7 +3191,13 @@ export class SubcTransportPool implements AftTransportPool {
   /** Synchronous concrete-facade eviction used by the registry coordinator. */
   evictConcreteFacade(root: CanonicalRootPath, generation: RootGeneration): void {
     const facade = this.transports.get(root);
-    if (facade?.getGeneration() === generation) this.transports.delete(root);
+    if (facade?.getGeneration() === generation) {
+      facade.clearCachedStatus();
+      this.transports.delete(root);
+      // Do not emit bridge eviction here: the registry coordinator already
+      // invoked `evictOuterFacade` for this generation before calling
+      // `closeProjectRoot`, so emitting again would double-notify listeners.
+    }
   }
 
   /**
@@ -3221,8 +3302,17 @@ export class SubcTransportPool implements AftTransportPool {
       const owner = this.detachSession(key, "shutdown");
       if (owner) detached.push(owner);
     }
+    const evictedRoots = [...this.transports.keys()];
+    for (const transport of this.transports.values()) {
+      transport.clearCachedStatus();
+    }
     this.rootIndex.clear();
     this.transports.clear();
+    // Under lifecycle reaping, `registration.deregister()` above already ran
+    // `evictOuterFacade` for every registered root.
+    if (!this.lifecycleEnabled()) {
+      for (const root of evictedRoots) this.notifyBridgeEviction(root);
+    }
 
     const client = this.client;
     this.client = null;
