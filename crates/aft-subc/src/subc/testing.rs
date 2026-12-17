@@ -74,7 +74,7 @@ pub mod consent {
 
         pub mod head_route {
             pub use super::super::super::super::consent::sandbox_escape::head_route::{
-                decode, install_test_wire, observe_catalog, Answer, HeadReply, HeadRoute, HeadWire,
+                install_test_wire, observe_catalog, HeadReply, HeadRoute, HeadWire, WireFailure,
                 CAPABILITY,
             };
         }

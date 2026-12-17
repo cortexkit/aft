@@ -45,10 +45,16 @@ pub struct HeadRoute {
     pub session: String,
 }
 
-pub type HeadReply = Pin<Box<dyn Future<Output = Option<Value>> + Send>>;
+#[derive(Debug)]
+pub enum WireFailure {
+    Refused(String),
+    Unavailable,
+}
 
-/// One request to Prefrontal. `None` stands for every failure: a refusal, an
-/// unknown operation, a transport error or a reply that is not JSON.
+pub type HeadReply = Pin<Box<dyn Future<Output = Result<Value, WireFailure>> + Send>>;
+
+/// One request to Prefrontal. Module refusals are separate from transport
+/// failures and cannot be mistaken for successful reply bodies.
 pub trait HeadWire: Send + Sync {
     fn call(&self, route: HeadRoute, body: Value, timeout: Duration) -> HeadReply;
 }
@@ -123,10 +129,10 @@ async fn daemon_call(
     route: HeadRoute,
     body: Value,
     timeout: Duration,
-) -> Option<Value> {
-    use subc_client_rs::{CallOptions, ConsumerOptions};
+) -> Result<Value, WireFailure> {
+    use subc_client_rs::{CallError, CallOptions, ConsumerOptions};
     if !crate::subc::registration::module_consumer_allowed() {
-        return None;
+        return Err(WireFailure::Unavailable);
     }
     let consumer = crate::subc::registration::connect_consumer(
         "worker_escape_route",
@@ -134,7 +140,7 @@ async fn daemon_call(
         ConsumerOptions::default(),
     )
     .await
-    .ok()?;
+    .map_err(|_| WireFailure::Unavailable)?;
     let options = || CallOptions {
         timeout,
         route_retry_deadline: UNARY_TIMEOUT,
@@ -155,22 +161,31 @@ async fn daemon_call(
             let bytes = serde_json::to_vec(&body).expect("worker escape body is JSON");
             let reply = consumer.request(&handle, bytes, options()).await;
             let _ = consumer.close_handle(&handle, Default::default()).await;
-            reply.ok()
+            match reply {
+                Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| WireFailure::Unavailable),
+                Err(CallError::Module(body)) => Err(WireFailure::Refused(body.code)),
+                Err(_) => Err(WireFailure::Unavailable),
+            }
         }
-        Err(_) => None,
+        Err(_) => Err(WireFailure::Unavailable),
     };
     let _ = consumer.close().await;
-    serde_json::from_slice(&reply?).ok()
+    reply
 }
 
 fn envelope(method: &str, params: Value) -> Value {
     json!({"method": method, "params": params})
 }
 
+/// Prefrontal's identifier, not the AFT call key sent to `worker.escape_request`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(transparent)]
+struct RequestId(String);
+
 /// What the head has said so far.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Answer {
-    Pending(String),
+enum Answer {
+    Pending(RequestId),
     Ran(String),
     Declined(Option<String>),
     Forward,
@@ -201,21 +216,37 @@ fn final_answer(reply: &Value) -> Option<Answer> {
 
 /// Distinguish an explicit forward from a reply that says nothing about who
 /// owns the request. A wait's pending reply uses the existing request id.
-pub fn decode(reply: &Value, waiting: Option<&str>) -> Option<Answer> {
+fn decode(reply: &Value, waiting: Option<&RequestId>) -> Option<Answer> {
     if reply.get("decision").is_some() {
         return final_answer(reply);
     }
     if reply["state"] != "pending" {
         return None;
     }
-    let id = waiting.or_else(|| reply["request_id"].as_str())?;
-    (!id.is_empty()).then(|| Answer::Pending(id.to_owned()))
+    let id = match waiting {
+        Some(id) => id.clone(),
+        None => RequestId(reply["request_id"].as_str()?.to_owned()),
+    };
+    (!id.0.is_empty()).then_some(Answer::Pending(id))
 }
 
 #[derive(Clone, Copy)]
 pub(in crate::subc) enum RequestOrigin {
     New,
     Retry,
+}
+
+fn decode_request(reply: Result<Value, WireFailure>, origin: RequestOrigin) -> Option<Answer> {
+    let answer = match reply {
+        Ok(body) => decode(&body, None),
+        Err(WireFailure::Refused(code)) if code == "not_permitted" => Some(Answer::Forward),
+        Err(_) => None,
+    };
+    answer.or_else(|| matches!(origin, RequestOrigin::New).then_some(Answer::Forward))
+}
+
+fn decode_wait(reply: Result<Value, WireFailure>, id: &RequestId) -> Option<Answer> {
+    decode(&reply.ok()?, Some(id))
 }
 
 pub(in crate::subc) fn owns(request: &Value) -> bool {
@@ -286,14 +317,10 @@ pub(in crate::subc) async fn ask(
         session: call.identity.session.clone(),
     };
     let request = envelope(REQUEST, request_params(call, prep));
-    let first = wire
-        .call(route.clone(), request, UNARY_TIMEOUT)
-        .await
-        .and_then(|reply| decode(&reply, None));
-    let mut answer = match (first, origin) {
-        (Some(answer), _) => answer,
-        (None, RequestOrigin::New) => return forward(call, prep).await,
-        (None, RequestOrigin::Retry) => return Some(still_pending(call)),
+    // Re-request by the persisted AFT call key to recover Prefrontal's id.
+    let first = wire.call(route.clone(), request, UNARY_TIMEOUT).await;
+    let Some(mut answer) = decode_request(first, origin) else {
+        return Some(still_pending(call));
     };
     loop {
         let id = match answer {
@@ -354,7 +381,7 @@ pub(in crate::subc) async fn ask(
                 }
             }
         };
-        answer = match reply.and_then(|reply| decode(&reply, Some(&id))) {
+        answer = match decode_wait(reply, &id) {
             Some(answer) => answer,
             // Until the head has answered or cancellation is confirmed,
             // filing a card could let the worker and head run the same command.
@@ -406,13 +433,17 @@ fn stop(call: &HeldCall, route_hold: &RouteHold, deadline: Instant) -> Option<(b
     (Instant::now() >= deadline).then(|| (true, Hold::Answer(expired_answer(call))))
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Cancel {
     Cancelled,
     Answered(Answer),
     Unconfirmed,
 }
 
-fn decode_cancel(mut reply: Value) -> Cancel {
+fn decode_cancel(reply: Result<Value, WireFailure>) -> Cancel {
+    let Ok(mut reply) = reply else {
+        return Cancel::Unconfirmed;
+    };
     let Some(fields) = reply.as_object_mut() else {
         return Cancel::Unconfirmed;
     };
@@ -425,14 +456,14 @@ fn decode_cancel(mut reply: Value) -> Cancel {
     }
 }
 
-async fn cancel(wire: &dyn HeadWire, route: &HeadRoute, id: &str) -> Cancel {
+async fn cancel(wire: &dyn HeadWire, route: &HeadRoute, id: &RequestId) -> Cancel {
     let body = envelope(CANCEL, json!({"request_id": id}));
-    let result = wire
-        .call(route.clone(), body, UNARY_TIMEOUT)
-        .await
-        .map_or(Cancel::Unconfirmed, decode_cancel);
+    let result = decode_cancel(wire.call(route.clone(), body, UNARY_TIMEOUT).await);
     if matches!(result, Cancel::Unconfirmed) {
-        log::warn!("worker sandbox escape cancel was not accepted: request={id}");
+        log::warn!(
+            "worker sandbox escape cancel was not accepted: request={}",
+            id.0
+        );
     }
     result
 }
@@ -442,7 +473,7 @@ async fn cancel_stopped_call(
     prep: &Prepared,
     wire: &dyn HeadWire,
     route: &HeadRoute,
-    id: &str,
+    id: &RequestId,
 ) {
     // A stopped call cannot file a card or deliver the head's reply. If it
     // may still have a head reply, keep its key for a retry.
@@ -478,21 +509,26 @@ pub(in crate::subc) fn is_head_decision(decision: &str) -> bool {
 }
 
 #[cfg(test)]
+#[path = "head_route/contract_tests.rs"]
+mod contract_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn replies_decode_without_treating_unknown_replies_as_explicit_forwards() {
+        let id = RequestId("esc_1".into());
         assert_eq!(
-            decode(&json!({"request_id": "wer_1", "state": "pending"}), None),
-            Some(Answer::Pending("wer_1".into()))
+            decode(&json!({"request_id": "esc_1", "state": "pending"}), None),
+            Some(Answer::Pending(id.clone()))
         );
         assert_eq!(
-            decode(&json!({"state": "pending"}), Some("wer_1")),
-            Some(Answer::Pending("wer_1".into()))
+            decode(&json!({"state": "pending"}), Some(&id)),
+            Some(Answer::Pending(id.clone()))
         );
         assert_eq!(
-            decode(&json!({"decision": "ran", "output": "seen"}), Some("wer_1")),
+            decode(&json!({"decision": "ran", "output": "seen"}), Some(&id)),
             Some(Answer::Ran("seen".into()))
         );
         assert_eq!(
@@ -516,6 +552,24 @@ mod tests {
             json!(null),
         ] {
             assert_eq!(decode(&reply, None), None, "{reply}");
+        }
+    }
+
+    #[test]
+    fn only_a_definitive_admission_refusal_can_forward_a_retry() {
+        assert_eq!(
+            decode_request(
+                Err(WireFailure::Refused("not_permitted".into())),
+                RequestOrigin::Retry
+            ),
+            Some(Answer::Forward)
+        );
+        for reply in [
+            Err(WireFailure::Unavailable),
+            Err(WireFailure::Refused("unknown_operation".into())),
+            Ok(json!({"code": "not_permitted"})),
+        ] {
+            assert_eq!(decode_request(reply, RequestOrigin::Retry), None);
         }
     }
 

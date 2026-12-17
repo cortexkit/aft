@@ -3,7 +3,7 @@
 use super::*;
 use aft_base::config::SandboxWorkerEscapeRoute as Route;
 use aft_subc::testing::consent::sandbox_escape::head_route::{
-    self, HeadReply, HeadRoute, HeadWire,
+    self, HeadReply, HeadRoute, HeadWire, WireFailure,
 };
 use aft_subc::testing::PersistentCancelSignal;
 use std::collections::VecDeque;
@@ -43,13 +43,13 @@ impl HeadWire for FakeHead {
                 .cancels
                 .pop_front()
                 .unwrap_or_else(|| Some(json!({"cancelled": true})));
-            return Box::pin(async move { reply });
+            return Box::pin(async move { reply.ok_or(WireFailure::Unavailable) });
         }
         match state.replies.pop_front() {
-            Some(reply) => Box::pin(async move { reply }),
+            Some(reply) => Box::pin(async move { reply.ok_or(WireFailure::Unavailable) }),
             None => Box::pin(async move {
                 tokio::time::sleep(timeout).await;
-                Some(json!({"state": "pending"}))
+                Ok(json!({"state": "pending"}))
             }),
         }
     }
@@ -388,7 +388,7 @@ async fn head_route_cancels_the_request_when_the_call_ends() {
 async fn head_route_survives_a_restart_by_its_request_key() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let s = start(Case {
-        replies: vec![pending("wer_3")],
+        replies: vec![pending("esc_restart")],
         ..Case::default()
     });
     // A lost connection keeps the request open at Prefrontal.
@@ -423,8 +423,11 @@ async fn head_route_survives_a_restart_by_its_request_key() {
     s.f.ctx.update_config(|config| {
         config.sandbox.worker_escape_route = Route::Person;
     });
-    s.fake.0.lock().unwrap().replies =
-        vec![Some(json!({"decision": "ran", "output": "after restart"}))].into();
+    s.fake.0.lock().unwrap().replies = vec![
+        pending("esc_restart"),
+        Some(json!({"decision": "ran", "output": "after restart"})),
+    ]
+    .into();
     let (response, text) = settle(s.run()).await.unwrap();
     assert!(response.success, "{response:?}");
     assert!(text.unwrap().ends_with("\n\nafter restart"));
@@ -437,6 +440,10 @@ async fn head_route_survives_a_restart_by_its_request_key() {
         .collect();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0], requests[1]);
+    let calls = s.fake.calls();
+    assert_eq!(calls[3].1["method"], "worker.escape_wait");
+    assert_eq!(calls[3].1["params"]["request_id"], "esc_restart");
+    assert_ne!(calls[3].1["params"]["request_id"], requests[0]);
     assert!(s.f.fake.calls("consent.request").is_empty());
 }
 

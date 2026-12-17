@@ -1,0 +1,19 @@
+{
+  "frame": "response",
+  "reply": {
+    "decision": "declined",
+    "note": "Publish from the release checklist instead."
+  },
+  "request": {
+    "method": "worker.escape_wait",
+    "params": {
+      "budget_ms": 0,
+      "request_id": "esc_0000000000000003"
+    }
+  },
+  "route": {
+    "principal": "reserved:aft",
+    "scope_kind": "worker",
+    "surface": "management"
+  }
+}
