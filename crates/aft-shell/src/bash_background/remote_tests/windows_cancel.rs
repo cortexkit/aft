@@ -41,6 +41,106 @@ fn start_windows(registry: &BgTaskRegistry, dir: &Path, connection: PathBuf) -> 
     )
 }
 
+async fn assert_windows_reattach(
+    terminal_record: fn(&mut TerminalRecord),
+    status: BgTaskStatus,
+    exit_code: Option<i64>,
+) {
+    let daemon = crate::exec_remote::wire_fixture::daemon_with_capabilities(
+        Script::ReturnVectorAttach {
+            vector: "three-chunks-short-last",
+            terminal: terminal_record,
+        },
+        &[
+            "exec-remote/v1",
+            "exec-remote-windows/v1",
+            "exec-remote-return/v2",
+        ],
+        1,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let (original, task_id, paths) =
+        persist_accepted_with_snapshot(&root, daemon.connection.clone(), "make dist");
+    let mut saved = read_task(&paths.json).unwrap();
+    let remote = saved.remote.as_mut().unwrap();
+    remote.explicit_runon = true;
+    remote.requested_platform = Some(Platform::Windows);
+    // The job ID and start cursor survived the restart, but acceptance did not.
+    remote.accepted = false;
+    remote.last_seq = Some(0);
+    remote.return_paths = vec!["dist/app.bin".into()];
+    write_task(&paths.json, &saved).unwrap();
+    original.dual_write_task(&paths, &saved);
+    drop(original);
+
+    let restarted = registry();
+    restarted.replay_session(&root, "session").unwrap();
+    let done = terminal(&restarted, &task_id).await;
+    let log = daemon.log().lock().unwrap();
+    let attaches: Vec<_> = log
+        .iter()
+        .filter(|(_, body)| body["method"] == "exec.attach")
+        .map(|(_, body)| &body["params"])
+        .collect();
+    assert_eq!(attaches.len(), 1);
+    assert_eq!(attaches[0]["job_id"], id().to_string());
+    assert_eq!(attaches[0]["from_seq"], 1);
+    assert!(!log
+        .iter()
+        .any(|(_, body)| body["method"] == "exec.run" || body["method"] == "exec.cancel"));
+    assert_eq!(fs::read(root.join("dist/app.bin")).unwrap(), b"0123456789");
+    let remote = read_task(&paths.json).unwrap().remote.unwrap();
+    assert!(!remote.accepted);
+    assert_eq!(remote.accepted_platform, None);
+    assert_eq!(done.info.status, status, "{done:?}");
+    assert_eq!(done.exit_code, exit_code, "{done:?}");
+    assert_eq!(
+        done.output_preview.contains("result not trusted"),
+        exit_code.is_none(),
+        "{done:?}"
+    );
+}
+
+#[tokio::test]
+async fn runon_windows_reattach_zero_exit_without_acceptance() {
+    assert_windows_reattach(
+        |record| record.outcome = Outcome::WindowsExit { code: 0 },
+        BgTaskStatus::Completed,
+        Some(0),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn runon_windows_reattach_nonzero_exit_without_acceptance() {
+    assert_windows_reattach(
+        |record| record.outcome = Outcome::WindowsExit { code: 0xc0000005 },
+        BgTaskStatus::Failed,
+        Some(3_221_225_477),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn runon_windows_reattach_generic_exit_without_acceptance_stays_unknown() {
+    assert_windows_reattach(|_| {}, BgTaskStatus::FateUnknown, None).await;
+}
+
+#[tokio::test]
+async fn runon_windows_reattach_no_run_contradicts_windows_exit() {
+    assert_windows_reattach(
+        |record| {
+            record.outcome = Outcome::WindowsExit { code: 0 };
+            record.ran = Some(Ran::None);
+        },
+        BgTaskStatus::FateUnknown,
+        None,
+    )
+    .await;
+}
+
 async fn assert_unacknowledged_platform_cancel(
     record: Option<fn() -> TerminalRecord>,
     expected: BgTaskStatus,
