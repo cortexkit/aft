@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["windows-test-flakes"],
+  "note": "Test-only fixes for hosted Windows flakes (LSP handshake retry, real rust-analyzer Cargo-lock setup, inspect engine interleave deadline). Search ranking and routing are unchanged."
+}

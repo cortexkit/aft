@@ -1447,13 +1447,34 @@ async fn explicit_cancel_kills_while_keyless_and_legacy_create_no_ledger_rows() 
     daemon.bind(2, 1, "direct", None, true).await;
     let cancel = daemon.start(1, 1, shell(None, false, 15)).await;
     let task = running_task(&mut daemon, 1, cancel).await.1;
+    let child = task["child_pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .and_then(aft::bash_background::process::ProcessIdentity::of);
     daemon.send(FrameType::Cancel, 1, 1, cancel, None).await;
     assert_eq!(body(&daemon.reply(1, cancel).await)["code"], "cancelled");
     daemon
         .wait_status(1, task["task_id"].as_str().unwrap(), "killed")
         .await;
+    // The cancellation reply and terminal status can arrive before OS exit.
+    if let Some(child) = child {
+        use aft::bash_background::process::ProcessIdentity;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while ProcessIdentity::of(child.pid).is_some_and(|current| child.same_process(&current)) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "cancelled bash child did not exit: {child:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
     let legacy = daemon.call(2, shell(Some("legacy-key"), true, 1)).await;
-    assert_eq!(legacy.header.ty, FrameType::Response, "{}", body(&legacy));
+    let launch = body(&legacy);
+    assert_eq!(legacy.header.ty, FrameType::Response, "{launch}");
+    let task_id = launch["structuredContent"]["task_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("legacy bash did not launch a task: {launch}"));
+    daemon.wait_status(2, task_id, "completed (exit 0)").await;
     drop(daemon);
     fn database(path: &Path) -> Option<PathBuf> {
         for entry in std::fs::read_dir(path).ok()? {
