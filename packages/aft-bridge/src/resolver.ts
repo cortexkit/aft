@@ -548,7 +548,10 @@ export const __test__ = {
  * Returns the absolute path to the binary.
  * Throws a descriptive error with install instructions if all sources fail.
  */
-export async function findBinary(expectedVersion?: string): Promise<string> {
+export async function findBinary(
+  expectedVersion?: string,
+  pluginPackageName = "@cortexkit/aft-opencode",
+): Promise<string> {
   expectedVersion ??= ownPackageVersion() ?? undefined;
   if (!expectedVersion)
     throw new Error("Cannot determine the AFT bridge package version for binary resolution");
@@ -604,7 +607,7 @@ export async function findBinary(expectedVersion?: string): Promise<string> {
       "  - Auto-download from GitHub releases (failed)",
       "",
       "Install it using one of these methods:",
-      "  npm install @cortexkit/aft-opencode        # installs platform-specific binary via npm",
+      `  npm install ${pluginPackageName}        # installs platform-specific binary via npm`,
       "  cargo install agent-file-tools             # from crates.io",
       "  cargo build --release         # from source (binary at target/release/aft)",
       "",

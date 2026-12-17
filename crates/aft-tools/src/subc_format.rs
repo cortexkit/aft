@@ -64,6 +64,7 @@ pub struct FormatContext {
     pub worker_session: bool,
     /// Whether the caller's tool catalog includes `bash_watch`.
     pub bash_watch_available: Option<bool>,
+    pub bash_hint_names: crate::bash_background::BashHintNames,
     /// The caller's names for AFT's command and patch tools, from the call's
     /// envelope; `None` when it sent none. Carried here because this context
     /// travels with a call through every deferred path, bash included.
@@ -167,6 +168,7 @@ impl Default for FormatContext {
             bash_output_mode: None,
             worker_session: false,
             bash_watch_available: None,
+            bash_hint_names: crate::bash_background::BashHintNames::CATALOG,
             host_tool_names: None,
             bash_code_search_hint: None,
             runner_notice: None,
@@ -185,6 +187,7 @@ impl FormatContext {
         let mut context = Self::from_tool_call(bare_name, arguments, project_root);
         context.worker_session = self.worker_session;
         context.bash_watch_available = self.bash_watch_available;
+        context.bash_hint_names = self.bash_hint_names;
         context.host_tool_names = self.host_tool_names.clone();
         context.bash_code_search_hint = self.bash_code_search_hint.clone();
         context.runner_notice = self.runner_notice.clone();
@@ -215,6 +218,7 @@ impl FormatContext {
             bash_output_mode: bash_output_mode_for_call(bare_name, arguments),
             worker_session: false,
             bash_watch_available: None,
+            bash_hint_names: crate::bash_background::BashHintNames::CATALOG,
             host_tool_names: None,
             bash_code_search_hint: None,
             runner_notice: None,
@@ -453,6 +457,7 @@ pub(crate) fn format_response_unbounded(
                 ctx.bash_output_mode.as_deref(),
                 ctx.worker_session,
                 ctx.bash_watch_available.unwrap_or(ctx.worker_session),
+                ctx.bash_hint_names,
             );
             if let Some(warning) = data["timeout_cleanup_warning"].as_str() {
                 text.push('\n');
@@ -1266,6 +1271,7 @@ fn format_bash_status(
     output_mode: Option<&str>,
     worker_session: bool,
     bash_watch_available: bool,
+    hints: crate::bash_background::BashHintNames,
 ) -> String {
     let task_id = bash_task_id(data);
     let status = data
@@ -1282,7 +1288,10 @@ fn format_bash_status(
     );
     let person_note = person.filter(|_| status == "fate_unknown");
     let mut paged = false;
-    for (stream, cursor) in [("output", "outputOffset"), ("stderr", "stderrOffset")] {
+    for (stream, cursor) in [
+        ("output", hints.output_offset),
+        ("stderr", hints.stderr_offset),
+    ] {
         if let Some(page) = data
             .get(format!("{stream}_page_text"))
             .and_then(Value::as_str)
@@ -1366,8 +1375,10 @@ fn format_bash_status(
             }
         }
         if running {
+            let task_arg = hints.task_id;
+            let output_mode = hints.output_mode;
             text.push_str(&format!(
-                "\nPTY task is still running. Use bash_status({{ taskId: \"{task_id}\", outputMode: \"screen\" }}) to inspect, bash_write({{ taskId: \"{task_id}\", input: \"...\" }}) to send keystrokes."
+                "\nPTY task is still running. Use bash_status({{ {task_arg}: \"{task_id}\", {output_mode}: \"screen\" }}) to inspect, bash_write({{ {task_arg}: \"{task_id}\", input: \"...\" }}) to send keystrokes."
             ));
         }
     } else {
@@ -6044,26 +6055,75 @@ mod bash_companion_format_tests {
     }
 
     #[test]
+    fn bash_hint_names_in_pty_status_follow_the_caller() {
+        let reply = crate::protocol::Response::success(
+            "status",
+            json!({
+                "task_id": "bash-1", "status": "running", "mode": "pty", "pty_screen": ">>> "
+            }),
+        );
+        for (harness, task_arg, mode_arg) in [
+            ("pi", "task_id", "output_mode"),
+            ("opencode", "taskId", "outputMode"),
+            ("runner", "taskId", "outputMode"),
+        ] {
+            let ctx = FormatContext {
+                bash_hint_names: crate::bash_background::BashHintNames::for_harness_label(harness),
+                ..Default::default()
+            };
+            assert_eq!(format_response_with_context("bash_status", &reply, &ctx), format!(
+                "Task bash-1: running\n>>> \nPTY task is still running. Use bash_status({{ {task_arg}: \"bash-1\", {mode_arg}: \"screen\" }}) to inspect, bash_write({{ {task_arg}: \"bash-1\", input: \"...\" }}) to send keystrokes."
+            ));
+        }
+    }
+
+    #[test]
+    fn bash_hint_names_in_status_page_cursors_follow_the_caller() {
+        let reply = crate::protocol::Response::success(
+            "status",
+            json!({
+                "task_id": "bash-1", "status": "completed",
+                "output_page_text": "stdout", "output_next_offset": 31, "output_has_more": true,
+                "stderr_page_text": "stderr", "stderr_next_offset": 10, "stderr_has_more": false
+            }),
+        );
+        for (harness, out, err) in [
+            ("pi", "output_offset", "stderr_offset"),
+            ("opencode", "outputOffset", "stderrOffset"),
+            ("runner", "outputOffset", "stderrOffset"),
+        ] {
+            let ctx = FormatContext {
+                bash_hint_names: crate::bash_background::BashHintNames::for_harness_label(harness),
+                ..Default::default()
+            };
+            assert_eq!(format_response_with_context("bash_status", &reply, &ctx), format!(
+                "Task bash-1: completed\noutput page (next {out}: 31, has_more: true):\nstdout\nstderr page (next {err}: 10, has_more: false):\nstderr"
+            ));
+        }
+    }
+
+    #[test]
     fn bash_status_names_a_person_stop_without_hiding_unknown_fate() {
+        let hints = crate::bash_background::BashHintNames::CATALOG;
         let mut data = json!({
             "task_id": "bash-3f2a9c1d0e4b7a65", "status": "killed",
             "status_reason": "stopped_by_person", "exit_code": 137, "duration_ms": 12000
         });
         assert_eq!(
-            format_bash_status(&data, None, false, false),
+            format_bash_status(&data, None, false, false, hints),
             "Task bash-3f2a9c1d0e4b7a65: killed (stopped by the person) (exit 137) 12s"
         );
         data["status"] = json!("fate_unknown");
         data["exit_code"] = Value::Null;
         assert_eq!(
-            format_bash_status(&data, None, false, false),
+            format_bash_status(&data, None, false, false, hints),
             "Task bash-3f2a9c1d0e4b7a65: fate_unknown 12s\n[stopped by the person]"
         );
         assert_eq!(format_bash_kill(&data),
             "Task bash-3f2a9c1d0e4b7a65: fate_unknown\nTermination not confirmed. Check bash_status before starting a replacement.");
         data["output_preview"] = json!("AFT could not confirm the kill: the command's processes could no longer be identified, so no signal was sent.");
         assert_eq!(
-            format_bash_status(&data, None, false, false),
+            format_bash_status(&data, None, false, false, hints),
             "Task bash-3f2a9c1d0e4b7a65: fate_unknown 12s\n[stopped by the person]\nAFT could not confirm the kill: the command's processes could no longer be identified, so no signal was sent."
         );
     }
@@ -6248,12 +6308,13 @@ mod run_scope_status_tests {
 
     #[test]
     fn bash_status_names_scope_revocation() {
+        let hints = crate::bash_background::BashHintNames::CATALOG;
         for reason in [
             "scope revoked",
             crate::bash_background::registry::SCOPE_REVOKED_REASON,
         ] {
             let data = json!({"task_id":"bash-dead", "status":"killed", "status_reason":reason});
-            let text = format_bash_status(&data, None, false, false);
+            let text = format_bash_status(&data, None, false, false, hints);
             assert!(text.contains("killed (scope revoked)"), "{text}");
         }
         let ordinary = format_bash_status(
@@ -6261,6 +6322,7 @@ mod run_scope_status_tests {
             None,
             false,
             false,
+            hints,
         );
         assert_eq!(ordinary, "Task bash-dead: killed");
     }
