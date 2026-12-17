@@ -116,6 +116,14 @@ fn wait_for_flag(flag: &AtomicBool, timeout: Duration) -> bool {
     flag.load(Ordering::SeqCst)
 }
 
+/// Longest time the large interleaving scan holds its pool worker waiting for
+/// the small scan to start. Both callers wait up to `WORKER_START_LIVENESS`,
+/// which must stay well above this: when the callers used the manager's 10 s
+/// soft deadline, a hold that ran to its 10 s ceiling (a one-thread pool, or a
+/// small scan delayed on a loaded runner) returned the large scan as Pending
+/// instead of Fresh because the caller stopped waiting first.
+const LARGE_SCAN_HOLD_CEILING: Duration = Duration::from_secs(10);
+
 fn interleaving_worker(
     large_root: PathBuf,
     large_started: Arc<AtomicBool>,
@@ -135,7 +143,7 @@ fn interleaving_worker(
             // a serialized pool still reds because the small job cannot start
             // while this one holds the only worker, so the wait runs to the
             // ceiling and the small job observes the large one finished.
-            wait_for_flag(small_started.as_ref(), Duration::from_secs(10));
+            wait_for_flag(small_started.as_ref(), LARGE_SCAN_HOLD_CEILING);
             large_finished.store(true, Ordering::SeqCst);
         } else {
             small_interleaved.store(!large_finished.load(Ordering::SeqCst), Ordering::SeqCst);
@@ -459,10 +467,11 @@ fn inspect_engine_small_root_interleaves_with_large_scan() {
     let large_scope = JobScope::for_project(large_root.clone());
     let large_manager_for_thread = Arc::clone(&large_manager);
     let large = thread::spawn(move || {
-        large_manager_for_thread.submit_category(
+        large_manager_for_thread.submit_category_until(
             large_snapshot,
             InspectCategory::Todos,
             large_scope,
+            Instant::now() + WORKER_START_LIVENESS,
         )
     });
     assert!(
@@ -475,10 +484,14 @@ fn inspect_engine_small_root_interleaves_with_large_scan() {
     // Submit the small scan from this test thread. Spawning another OS thread
     // here lets a heavily loaded runner delay submission until after the fixed
     // large-scan sleep, producing a false serialization failure.
-    let small_result =
-        small_manager.submit_category(small_snapshot, InspectCategory::Todos, small_scope);
-    // Longer than the large job's ceiling so a serialized pool fails on the
-    // interleaving assertion below rather than on this completion wait.
+    let small_result = small_manager.submit_category_until(
+        small_snapshot,
+        InspectCategory::Todos,
+        small_scope,
+        Instant::now() + WORKER_START_LIVENESS,
+    );
+    // Longer than the large job's hold ceiling so a serialized pool fails on
+    // the interleaving assertion below rather than on this completion wait.
     let small_completed_before_timeout =
         wait_for_flag(small_finished.as_ref(), Duration::from_secs(15));
     let large_result = large.join().expect("large scan");
