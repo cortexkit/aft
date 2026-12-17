@@ -30,9 +30,8 @@ const WAIT_SLICE: Duration = Duration::from_secs(100);
 pub(in crate::subc) const HEAD_RAN: &str = "head_ran";
 pub(in crate::subc) const HEAD_DECLINED: &str = "head_declined";
 
-const RAN_LINE: &str = "Your Fonso ran this command outside the sandbox. Below is the Fonso's reply, not the command's own output:";
-const DECLINED_LINE: &str =
-    "Your Fonso declined to run this command outside the sandbox. The command did not run.";
+const RAN_LINE: &str = "Your Fonso ran this command in its own shell. Below is your Fonso's reply, not the command's own output:";
+const DECLINED_LINE: &str = "Your Fonso declined to run this command. The command did not run.";
 
 /// The worker session's scoped route to Prefrontal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -263,7 +262,7 @@ pub(in crate::subc) async fn ask(
             }
             Answer::Declined(note) => {
                 let text = match note {
-                    Some(note) => format!("{DECLINED_LINE} The Fonso's note: {note}"),
+                    Some(note) => format!("{DECLINED_LINE} Your Fonso's note: {note}"),
                     None => DECLINED_LINE.to_owned(),
                 };
                 let response = Response::error(

@@ -65,7 +65,7 @@ pub(super) fn title(path: &str) -> Option<&'static str> {
         "pi.external_access_ask" => Some("Ask before outside access"),
         "sandbox" => Some("Command sandbox"),
         "sandbox.escape" => Some("Sandbox escape"),
-        "sandbox.worker_escape_route" => Some("Worker escape requests"),
+        "sandbox.worker_escape_route" => Some("Worker requests to run outside the sandbox"),
         "sandbox.profile" => Some("Sandbox levels"),
         "sandbox.profile.worker" => Some("Worker sandbox level"),
         "sandbox.profile.head" => Some("Main agent sandbox level"),

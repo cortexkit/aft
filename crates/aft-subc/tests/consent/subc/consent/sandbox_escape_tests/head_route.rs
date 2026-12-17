@@ -210,12 +210,10 @@ async fn head_route_ran_returns_the_heads_reply_and_files_no_card() {
     });
     let (response, text) = settle(s.run()).await.unwrap();
     assert!(response.success, "{response:?}");
-    let text = text.unwrap();
-    assert!(
-        text.starts_with("Your Fonso ran this command outside the sandbox."),
-        "{text}"
+    assert_eq!(
+        text.unwrap(),
+        "Your Fonso ran this command in its own shell. Below is your Fonso's reply, not the command's own output:\n\nhead saw: ok"
     );
-    assert!(text.ends_with("\n\nhead saw: ok"), "{text}");
     assert!(s.f.fake.calls("consent.request").is_empty());
 
     let calls = s.fake.calls();
@@ -256,7 +254,7 @@ async fn head_route_declined_reports_the_note_and_runs_nothing() {
     let text = text.unwrap();
     assert_eq!(
         text,
-        "Your Fonso declined to run this command outside the sandbox. The command did not run. The Fonso's note: Use the fixture copy instead."
+        "Your Fonso declined to run this command. The command did not run. Your Fonso's note: Use the fixture copy instead."
     );
     assert_eq!(response.data["message"], text);
     assert!(s.f.fake.calls("consent.request").is_empty());
@@ -265,6 +263,19 @@ async fn head_route_declined_reports_the_note_and_runs_nothing() {
         .unwrap()
         .to_owned();
     assert_eq!(s.record(&key).decision, "head_declined");
+}
+
+#[tokio::test]
+async fn head_route_declined_without_a_note_omits_the_note_label() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case {
+        replies: vec![Some(json!({"decision": "declined"}))],
+        ..Case::default()
+    });
+    let (response, text) = settle(s.run()).await.unwrap();
+    let expected = "Your Fonso declined to run this command. The command did not run.";
+    assert_eq!(text.as_deref(), Some(expected));
+    assert_eq!(response.data["message"], expected);
 }
 
 #[tokio::test]

@@ -977,7 +977,7 @@ pub struct RawSandbox {
     )]
     pub escape: Option<crate::config::SandboxEscape>,
     #[schemars(
-        description = "Choose who first sees a worker's request to run one command outside its sandbox. With `head`, the worker's Fonso sees it first and can run the command itself, decline, or pass the request to you; it can never approve it. `head` applies only while the Fonso's sandbox level is looser than the worker's. A project may choose `person` but not `head`. Default: `person`."
+        description = "Who first sees a worker's request to run one command outside its sandbox. \"Ask the worker's Fonso\" sends it to the Fonso that started the worker when that Fonso's sandbox is looser than the worker's. The Fonso can run the command itself, decline, or pass the request to you, but it can never approve it. Otherwise the request comes to you. A project can choose \"Ask you\" but not \"Ask the worker's Fonso\"."
     )]
     pub worker_escape_route: Option<crate::config::SandboxWorkerEscapeRoute>,
 }

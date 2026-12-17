@@ -847,7 +847,11 @@ fn sandbox_worker_escape_route_declaration_names_both_choices() {
     let schema = validated();
     let fields = &schema.normalized()["properties"];
     let setting = &fields["sandbox"]["properties"]["worker_escape_route"];
-    assert_eq!(setting["title"], "Worker escape requests");
+    assert_eq!(
+        setting["title"],
+        "Worker requests to run outside the sandbox"
+    );
+    assert_eq!(setting["description"], "Who first sees a worker's request to run one command outside its sandbox. \"Ask the worker's Fonso\" sends it to the Fonso that started the worker when that Fonso's sandbox is looser than the worker's. The Fonso can run the command itself, decline, or pass the request to you, but it can never approve it. Otherwise the request comes to you. A project can choose \"Ask you\" but not \"Ask the worker's Fonso\".");
     assert_eq!(
         setting["oneOf"],
         json!([

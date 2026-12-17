@@ -80,7 +80,7 @@ pub fn editor_schema() -> Value {
     escape["title"] = json!("Sandbox escape");
     escape["default"] = json!(crate::config::SandboxEscape::default());
     let route = &mut sandbox["properties"]["worker_escape_route"];
-    route["title"] = json!("Worker escape requests");
+    route["title"] = json!("Worker requests to run outside the sandbox");
     route["default"] = json!(crate::config::SandboxWorkerEscapeRoute::default());
     // Only the active harness is interpreted as settings. Keep the other
     // blocks opaque and omit top-level-only keys from harness suggestions.
@@ -216,7 +216,7 @@ mod tests {
         assert!(!harness.contains_key("escape"));
         assert!(!harness.contains_key("worker_escape_route"));
         let route = &sandbox["properties"]["worker_escape_route"];
-        assert_eq!(route["title"], "Worker escape requests");
+        assert_eq!(route["title"], "Worker requests to run outside the sandbox");
         assert_eq!(route["enum"], json!(["person", "head"]));
         assert_eq!(route["default"], "person");
     }
