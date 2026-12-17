@@ -333,8 +333,10 @@ fn effective_wait_ms(
     worker: bool,
     worker_limit_ms: u64,
     primary_cap_ms: u64,
+    hints: crate::bash_background::BashHintNames,
 ) -> Result<u64, String> {
     let max = MAX_WATCH_TIMEOUT_MS;
+    let timeout_arg = hints.timeout_ms;
     let requested = match &params.timeout_ms {
         None | Some(Value::Null) => None,
         Some(value) => {
@@ -349,11 +351,11 @@ fn effective_wait_ms(
             match parsed {
                 Some(ms) => Some(ms),
                 None if worker => {
-                    return Err(format!("timeoutMs must be an integer from 1 to {max}"))
+                    return Err(format!("{timeout_arg} must be an integer from 1 to {max}"))
                 }
                 None => {
                     return Err(format!(
-                        "timeoutMs must be an integer from 1 to {max}; omit it if you do not need a specific duration."
+                        "{timeout_arg} must be an integer from 1 to {max}; omit it if you do not need a specific duration."
                     ))
                 }
             }
@@ -558,11 +560,12 @@ pub fn handle_deferred_yieldable(
             return DispatchOutcome::Immediate(Response::error(&id, "invalid_request", message))
         }
     };
+    let hints = crate::bash_background::BashHintNames::for_call(|| ctx.harness_opt());
     let Some(task_id) = params.task_id.clone().filter(|task| !task.is_empty()) else {
         return DispatchOutcome::Immediate(Response::error(
             &id,
             "invalid_request",
-            "bash_watch: missing taskId",
+            format!("bash_watch: missing {}", hints.task_id),
         ));
     };
     if params.deliver.is_some() {
@@ -584,7 +587,7 @@ pub fn handle_deferred_yieldable(
     } else {
         worker_limit_ms
     };
-    let limit_ms = match effective_wait_ms(&params, worker, wait_cap_ms, primary_cap_ms) {
+    let limit_ms = match effective_wait_ms(&params, worker, wait_cap_ms, primary_cap_ms, hints) {
         Ok(limit) => limit,
         Err(message) => {
             return DispatchOutcome::Immediate(Response::error(&id, "invalid_request", message))
@@ -677,6 +680,7 @@ pub fn handle_deferred_yieldable(
                     pattern,
                     limit_ms,
                     worker,
+                    hints,
                     worker_limit_ms,
                     primary_cap_ms,
                     budget,
@@ -826,6 +830,7 @@ struct WatchJob {
     pattern: Option<WaitPattern>,
     limit_ms: u64,
     worker: bool,
+    hints: crate::bash_background::BashHintNames,
     worker_limit_ms: u64,
     primary_cap_ms: u64,
     budget: ReplyBudget,
@@ -1321,6 +1326,8 @@ impl WatchJob {
     /// and how to wait again or stop it.
     fn worker_still_running(&self, snapshot: &BgTaskSnapshot, waited_ms: u64) -> String {
         let task_id = &self.task_id;
+        let task_arg = self.hints.task_id;
+        let timeout_arg = self.hints.timeout_ms;
         let ran = snapshot
             .info
             .duration_ms
@@ -1328,7 +1335,7 @@ impl WatchJob {
             .unwrap_or_default();
         let output = worker_output(snapshot);
         format!(
-            "The command is still running after {} of watching; this is not a failure.{ran} Call bash_watch({{ taskId: \"{task_id}\" }}) again to keep waiting (without timeoutMs a watch waits up to the worker wait limit, then reports it is still running), or bash_kill({{ taskId: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}",
+            "The command is still running after {} of watching; this is not a failure.{ran} Call bash_watch({{ {task_arg}: \"{task_id}\" }}) again to keep waiting (without {timeout_arg} a watch waits up to the worker wait limit, then reports it is still running), or bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}",
             format_wait_limit(waited_ms)
         )
     }
@@ -1465,6 +1472,43 @@ mod tests {
             r#"bash_watch: deliver: "each_line" needs background: true."#
         );
     }
+
+    #[test]
+    fn bash_hint_names_in_watch_errors_follow_the_route_not_the_shared_root() {
+        use crate::bash_background::{task_identity_scope, TaskIdentity};
+
+        let project = tempfile::tempdir().unwrap();
+        let ctx = context(project.path(), project.path());
+        ctx.set_harness(Harness::Pi);
+        for (harness, task_arg, timeout_arg) in [
+            ("pi", "task_id", "timeout_ms"),
+            ("opencode", "taskId", "timeoutMs"),
+            ("runner", "taskId", "timeoutMs"),
+        ] {
+            let _route = task_identity_scope(Some(TaskIdentity {
+                harness: harness.into(),
+                session: SESSION.into(),
+                principal: None,
+            }));
+            for (params, expected) in [
+                (json!({}), format!("bash_watch: missing {task_arg}")),
+                (
+                    json!({"task_id": TASK, "timeout_ms": 0}),
+                    format!("{timeout_arg} must be an integer from 1 to 1800000"),
+                ),
+            ] {
+                let req = serde_json::from_value(json!({
+                    "id": "watch-error", "command": "bash_watch", "worker_session": true, "params": params
+                })).unwrap();
+                let DispatchOutcome::Immediate(response) = handle_deferred(&req, ctx.clone())
+                else {
+                    panic!("invalid arguments must be refused immediately");
+                };
+                assert!(!response.success);
+                assert_eq!(serde_json::to_value(response).unwrap()["message"], expected);
+            }
+        }
+    }
     use crate::bash_background::persistence::{create_task_layout, write_task_at, PersistedTask};
     use crate::config::Config;
     use crate::harness::Harness;
@@ -1574,6 +1618,7 @@ mod tests {
                 )),
                 limit_ms: 30_000,
                 worker: false,
+                hints: crate::bash_background::BashHintNames::CATALOG,
                 worker_limit_ms: 1_800_000,
                 primary_cap_ms: 120_000,
                 budget: Instant::now().into(),
@@ -1670,6 +1715,7 @@ mod tests {
             pattern: None,
             limit_ms: 1000,
             worker: true,
+            hints: crate::bash_background::BashHintNames::CATALOG,
             worker_limit_ms: 60_000,
             primary_cap_ms: 120_000,
             budget: ReplyBudget::with_deadline(
@@ -2655,7 +2701,9 @@ mod tests {
 
     #[test]
     fn wait_limits_follow_the_role_like_the_plugins() {
-        let limit = |value, worker| effective_wait_ms(&params(value), worker, 1_800_000, 120_000);
+        let hints = crate::bash_background::BashHintNames::CATALOG;
+        let limit =
+            |value, worker| effective_wait_ms(&params(value), worker, 1_800_000, 120_000, hints);
         assert_eq!(limit(json!({}), true), Ok(1_800_000));
         assert_eq!(limit(json!({"timeout_ms": 5_000}), true), Ok(5_000));
         assert_eq!(
@@ -2685,23 +2733,30 @@ mod tests {
 
     #[test]
     fn head_watch_defaults_and_background_requests_stay_within_sync_cap() {
+        let hints = crate::bash_background::BashHintNames::CATALOG;
         for cap in [1_000, 120_000, 1_800_000] {
             for background in [false, true] {
                 let defaults = params(json!({"background":background}));
                 assert_eq!(
-                    effective_wait_ms(&defaults, false, 3_600_000, cap),
+                    effective_wait_ms(&defaults, false, 3_600_000, cap, hints),
                     Ok(30_000.min(cap))
                 );
                 let explicit = params(json!({"background":background,"timeout_ms":cap}));
-                assert_eq!(effective_wait_ms(&explicit, false, 3_600_000, cap), Ok(cap));
+                assert_eq!(
+                    effective_wait_ms(&explicit, false, 3_600_000, cap, hints),
+                    Ok(cap)
+                );
                 if cap + 1 <= MAX_WATCH_TIMEOUT_MS {
                     // Above the session cap but inside the schema range: clamp.
                     let too_long = params(json!({"background":background,"timeout_ms":cap+1}));
-                    assert_eq!(effective_wait_ms(&too_long, false, 3_600_000, cap), Ok(cap));
+                    assert_eq!(
+                        effective_wait_ms(&too_long, false, 3_600_000, cap, hints),
+                        Ok(cap)
+                    );
                 } else {
                     // Above the schema maximum stays refused, naming that maximum.
                     let too_long = params(json!({"background":background,"timeout_ms":cap+1}));
-                    assert_eq!(effective_wait_ms(&too_long, false, 3_600_000, cap).unwrap_err(),
+                    assert_eq!(effective_wait_ms(&too_long, false, 3_600_000, cap, hints).unwrap_err(),
                         format!("timeoutMs must be an integer from 1 to {MAX_WATCH_TIMEOUT_MS}; omit it if you do not need a specific duration."));
                 }
             }

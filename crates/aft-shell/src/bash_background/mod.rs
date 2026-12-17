@@ -2039,6 +2039,52 @@ pub fn route_harness() -> Option<crate::harness::Harness> {
     TaskIdentity::current()?.harness.parse().ok()
 }
 
+/// Argument names in model-facing bash examples, not the native wire keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BashHintNames {
+    pub task_id: &'static str,
+    pub output_mode: &'static str,
+    pub output_offset: &'static str,
+    pub stderr_offset: &'static str,
+    pub timeout_ms: &'static str,
+}
+
+impl BashHintNames {
+    pub const CATALOG: Self = Self {
+        task_id: "taskId",
+        output_mode: "outputMode",
+        output_offset: "outputOffset",
+        stderr_offset: "stderrOffset",
+        timeout_ms: "timeoutMs",
+    };
+
+    const PI: Self = Self {
+        task_id: "task_id",
+        output_mode: "output_mode",
+        output_offset: "output_offset",
+        stderr_offset: "stderr_offset",
+        timeout_ms: "timeout_ms",
+    };
+
+    pub fn for_harness_label(harness: &str) -> Self {
+        if harness == "pi" {
+            Self::PI
+        } else {
+            Self::CATALOG
+        }
+    }
+
+    /// A daemon route can share its context with other harnesses. Standalone
+    /// calls have no route identity and use the harness chosen by configure.
+    pub fn for_call(configured_harness: impl FnOnce() -> Option<crate::harness::Harness>) -> Self {
+        match TaskIdentity::current() {
+            Some(route) => Self::for_harness_label(&route.harness),
+            None if configured_harness() == Some(crate::harness::Harness::Pi) => Self::PI,
+            None => Self::CATALOG,
+        }
+    }
+}
+
 #[doc(hidden)]
 pub fn task_storage_dir(ctx: &dyn PinnedConfig) -> PathBuf {
     let config = ctx.config();
