@@ -564,14 +564,18 @@ printf '%s\n' "$$" > leader-pid
     assert!(!paths.install_lock(PKG).exists());
 }
 
+// Announce worker startup only after both TERM traps are installed; use shell
+// redirections so the startup marker cannot outlive a killed `touch` process.
 const SLOW_EXIT: &str = r#"
 (
-    trap 'touch worker-exited; exit 0' TERM
-    touch worker-started
+    trap ': > worker-exited; exit 0' TERM
+    while ! test -f parent-ready; do sleep 0.02; done
+    : > worker-started
     while :; do sleep 0.02; done
 ) &
 worker=$!
-trap 'touch terminating; wait "$worker"; while ! test -f release; do sleep 0.02; done; exit 1' TERM
+trap ': > terminating; wait "$worker"; while ! test -f release; do sleep 0.02; done; exit 1' TERM
+: > parent-ready
 wait "$worker"
 "#;
 
@@ -654,13 +658,20 @@ async fn npm_cancel_after_probe_preserves_written_and_existing_records() {
         let record = fs::read(&check).unwrap();
         cancelled.store(true, Ordering::Relaxed);
         await_file(&dir.join("terminating")).await;
+        await_file(&dir.join("worker-exited")).await;
         fs::write(dir.join("release"), b"").unwrap();
         assert_eq!(
             task.await.unwrap().unwrap_err().kind(),
             io::ErrorKind::Interrupted
         );
         assert_eq!(fs::read(&check).unwrap(), record);
-        for marker in ["worker-started", "worker-exited", "terminating", "release"] {
+        for marker in [
+            "parent-ready",
+            "worker-started",
+            "worker-exited",
+            "terminating",
+            "release",
+        ] {
             fs::remove_file(dir.join(marker)).unwrap();
         }
     }
