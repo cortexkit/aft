@@ -549,7 +549,7 @@ pub fn decode_answer(
         if flag.is_some() {
             return false;
         }
-        answered_by_person(&record)
+        answered_by_person(&record.metadata)
     };
     let declined =
         || Settlement::Refused(aft_engine::sandbox_spawn::sandbox_escape::DECLINED_CODE.into());
@@ -562,7 +562,7 @@ pub fn decode_answer(
         "answered" => match record.answered_choice_id.as_deref() {
             Some(RUN_ONCE) if run_once_valid() => Ok(allow()),
             #[cfg(unix)]
-            Some(ALWAYS_PROGRAMS) if answered_by_person(&record) => {
+            Some(ALWAYS_PROGRAMS) if answered_by_person(&record.metadata) => {
                 save_worktrees = match (offered_worktrees, flag) {
                     (Some(true), Some(flag)) => flag.as_bool(),
                     (Some(false), None) => Some(false),
@@ -654,16 +654,19 @@ pub(in crate::subc) async fn resume_live_escape(call: &HeldCall) -> Option<(Resp
     ))
 }
 
-fn answered_by_person(record: &RequesterRecord) -> bool {
-    match record.metadata.get("answered_by") {
+fn answered_by_person(metadata: &serde_json::Map<String, Value>) -> bool {
+    match metadata.get("answered_by") {
         Some(answerer) => answerer.as_str() == Some("user"),
-        // The requester record for a device answer can omit `answered_by`.
-        // A device ID only proves provenance when no explicit answerer contradicts it.
-        None => record
-            .metadata
-            .get("answered_device")
-            .and_then(Value::as_str)
-            .is_some_and(|device| !device.trim().is_empty()),
+        // Ordinary cards can omit `answered_by`. For a local Desktop approval,
+        // the daemon checks the operator app and device confirmation before
+        // recording `operator_app`; there may be no paired device ID.
+        None => {
+            metadata.get("answered_surface").and_then(Value::as_str) == Some("operator_app")
+                || metadata
+                    .get("answered_device")
+                    .and_then(Value::as_str)
+                    .is_some_and(|device| !device.trim().is_empty())
+        }
     }
 }
 
@@ -1008,6 +1011,29 @@ pub(super) async fn note_settlement(
     {
         log::warn!("sandbox escape decision record failed: {error}");
     }
+}
+
+pub(super) fn warn_declined_approval(prep: &Prepared, record: &Value, id: &str) {
+    if !is_escape(&prep.grant) {
+        return;
+    }
+    let Some(metadata) = record.as_object() else {
+        return;
+    };
+    let choice = match metadata.get("answered_choice_id").and_then(Value::as_str) {
+        Some(RUN_ONCE) => RUN_ONCE,
+        #[cfg(unix)]
+        Some(ALWAYS_PROGRAMS) => ALWAYS_PROGRAMS,
+        _ => return,
+    };
+    let reason = if answered_by_person(metadata) {
+        "answer validation or program grant setup failed despite a valid person marker"
+    } else if metadata.contains_key("answered_by") {
+        "explicit answered_by was not user"
+    } else {
+        "no answered_by, nonblank answered_device, or operator_app answered_surface"
+    };
+    log::warn!("sandbox escape declined: card={id} choice={choice}: {reason}");
 }
 
 fn refusal_for_code(code: &str) -> (&'static str, &'static str) {
