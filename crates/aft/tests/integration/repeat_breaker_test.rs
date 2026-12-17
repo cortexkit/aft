@@ -5,7 +5,7 @@ use aft::response_finalize::append_repeat_breaker_reminder;
 use aft::response_finalize::repeat_breaker::{output_hash, RepeatBreaker, RepeatCall};
 use serde_json::{json, Value};
 
-use crate::test_helpers::AftProcess;
+use crate::test_helpers::{hold_bash_until_release_command, AftProcess, ReleaseOnDrop};
 
 const SESSION: &str = "repeat-breaker-session";
 const TOOL: &str = "bash";
@@ -57,26 +57,24 @@ pub(super) fn assert_answered_by_rewrite(text: &str) {
     );
 }
 
-/// Foreground window for the promotion probe. The slow command sleeps well
-/// past it; standalone probes for the finished reply wait for completion.
-pub(super) const REPEAT_FOREGROUND_WAIT_MS: u64 = 4_000;
+const REPEAT_FOREGROUND_WAIT_MS: u64 = 4_000;
 pub(super) const FINISHED_MARKER: &str = "repeat-native-finished";
 
-/// A native command that finishes inside the foreground wait, so the wait
-/// answers it with the command's result.
+/// A native command whose foreground reply waits for its result.
 pub(super) fn finished_bash_arguments(description: &str) -> Value {
     json!({
-        "command": format!("sleep 0.2; echo {FINISHED_MARKER}"),
+        "command": format!("printf '{FINISHED_MARKER}\\n'"),
+        "block_to_completion": true,
         "description": description,
     })
 }
 
-/// A native command that outlives the foreground wait, so the call is answered
-/// by promoting the command to a background task.
-pub(super) fn promoted_bash_arguments(description: &str) -> Value {
+/// The test releases the command only after receiving its promotion reply.
+pub(super) fn promoted_bash_arguments(description: &str, release: &Path) -> Value {
     json!({
-        "command": "sleep 10; echo repeat-native-promoted",
+        "command": hold_bash_until_release_command(&release.with_extension("started"), release, "repeat-native-promoted"),
         "description": description,
+        "timeout": 120_000,
     })
 }
 
@@ -299,9 +297,6 @@ fn repeat_breaker_ndjson_carries_the_worker_role_on_tool_call_and_raw_bash() {
         let object = params.as_object_mut().expect("bash arguments object");
         object.insert("workdir".to_string(), json!(project.path()));
         object.insert("foreground_orchestrate".to_string(), json!(true));
-        // Wait for the finished reply rather than racing shell startup against
-        // the promotion window.
-        object.insert("block_to_completion".to_string(), json!(true));
         let response = aft.send_with_timeout(
             &serde_json::to_string(&json!({
                 "id": format!("worker-raw-bash-{index}"),
@@ -1093,6 +1088,8 @@ fn repeat_breaker_standalone_raw_bash_steers_on_every_answer_path() {
     // bash call as a top-level `bash` request, arguments nested under `params`,
     // and show the model the response's `output`.
     let project = tempfile::tempdir().expect("raw bash repeat project");
+    let gate = tempfile::tempdir().expect("repeat promotion gate");
+    let release = gate.path().join("release");
     write_rewritten_grep_fixture(project.path());
     let wait_ms = REPEAT_FOREGROUND_WAIT_MS.to_string();
     let mut aft = AftProcess::spawn_with_env(&[(
@@ -1121,7 +1118,7 @@ fn repeat_breaker_standalone_raw_bash_steers_on_every_answer_path() {
         for (kind, arguments) in [
             ("rewritten", rewritten_bash_grep_arguments(description)),
             ("finished", finished_bash_arguments(description)),
-            ("promoted", promoted_bash_arguments(description)),
+            ("promoted", promoted_bash_arguments(description, &release)),
         ] {
             let mut params = arguments;
             let object = params.as_object_mut().expect("bash arguments object");
@@ -1130,9 +1127,8 @@ fn repeat_breaker_standalone_raw_bash_steers_on_every_answer_path() {
             object.insert("notify_on_completion".to_string(), json!(false));
             object.insert("pty".to_string(), json!(false));
             object.insert("foreground_orchestrate".to_string(), json!(true));
-            // Only the promotion probe needs the short foreground window.
-            object.insert("block_to_completion".to_string(), json!(kind == "finished"));
             object.insert("wait".to_string(), json!(false));
+            let release_guard = (kind == "promoted").then(|| ReleaseOnDrop::new(&release));
             let response = aft.send_with_timeout(
                 &serde_json::to_string(&json!({
                     "id": format!("repeat-raw-bash-{kind}-{index}"),
@@ -1141,8 +1137,16 @@ fn repeat_breaker_standalone_raw_bash_steers_on_every_answer_path() {
                     "params": params,
                 }))
                 .expect("serialize raw bash request"),
-                Duration::from_secs(20),
+                Duration::from_secs(60),
             );
+            drop(release_guard);
+            if response["status"] == "running" {
+                let task_id = response["task_id"].as_str().expect("running task id");
+                wait_for_raw_bash_completion(&mut aft, task_id);
+            }
+            if kind == "promoted" {
+                std::fs::remove_file(&release).expect("reset promotion gate for the same command");
+            }
             assert_eq!(response["success"], true, "{kind} raw bash: {response:?}");
             let output = response["output"]
                 .as_str()
@@ -1173,6 +1177,25 @@ fn repeat_breaker_standalone_raw_bash_steers_on_every_answer_path() {
     // Each promotion names a new task, so the output drifts.
     assert_third_call_steers("promoted bash", &promoted, false);
     assert!(aft.shutdown().success());
+}
+
+fn wait_for_raw_bash_completion(aft: &mut AftProcess, task_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let response = aft.send(
+            &json!({"id":"repeat-bash-cleanup", "command":"bash_status", "session_id":SESSION,
+                    "params":{"task_id":task_id}})
+            .to_string(),
+        );
+        assert_eq!(response["success"], true, "{response:?}");
+        match response["status"].as_str() {
+            Some("completed") => return,
+            Some("running" | "starting") if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => panic!("repeat bash did not complete successfully: {response:?}"),
+        }
+    }
 }
 
 #[test]

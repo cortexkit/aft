@@ -96,6 +96,30 @@ impl Drop for ReleaseOnDrop {
     }
 }
 
+pub fn shell_path(path: &Path) -> String {
+    let rendered = path.to_string_lossy().replace('"', "\\\"");
+    if cfg!(windows) {
+        // Git Bash treats bare Windows backslashes as escapes.
+        rendered.replace('\\', "/")
+    } else {
+        rendered
+    }
+}
+
+pub fn hold_bash_until_release_command(
+    marker: &Path,
+    release: &Path,
+    terminal_text: &str,
+) -> String {
+    // Exit if the fixture directory is removed during unwinding. The wall
+    // clock backstop also bounds the command if the directory is left behind.
+    let (m, r) = (shell_path(marker), shell_path(release));
+    let f = shell_path(release.parent().expect("release file has a parent folder"));
+    format!(
+        "printf started > \"{m}\"; end=$(( $(date +%s) + 300 )); until [ -e \"{r}\" ] || [ ! -d \"{f}\" ] || [ \"$(date +%s)\" -ge \"$end\" ]; do sleep 0.05; done; if [ -e \"{r}\" ]; then printf '{terminal_text}\\n'; else printf 'gate-timeout\\n'; fi"
+    )
+}
+
 thread_local! {
     static THREAD_SCRATCH_DIR: tempfile::TempDir = tempfile::Builder::new()
         .prefix("aft-test-scratch-")

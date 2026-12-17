@@ -4809,13 +4809,11 @@ fn main() {
         assert!(generated.status.success(), "{generated:?}");
         let ctx = configured_rust_context_with_lsp(&root, lsp);
         let trace = aft::lsp::CompletedRustCheckTrace::start(&root);
-        let clean = poll_lsp_diagnostics(&ctx, &source, Duration::from_secs(90), |r| {
-            r["complete"] == true
-        });
-        assert_eq!(
-            clean["complete"], true,
-            "{mode}: {clean:#}\nRust check timeline:\n{trace}"
-        );
+        // Let the startup check settle before arming the build script, so it
+        // cannot write the marker intended for the check triggered by the save.
+        eprintln!("{mode}: waiting for the analyzer startup check");
+        wait_for_first_flycheck_end(&ctx, &source, &trace);
+        wait_for_settled_rust_check(&ctx, &source, 0, &trace);
         fs::write(root.join("armed"), "").unwrap();
         let write: RawRequest = serde_json::from_value(serde_json::json!({
             "id": "save-lock-fixture", "command": "write",
