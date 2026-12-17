@@ -634,28 +634,38 @@ impl AppContext {
         let Some(harness) = self.harness_opt() else {
             return compression;
         };
-        let Some(db) = self.db() else {
+        let db = self.try_database_handle();
+        if matches!(db, Some(None)) {
             return compression;
-        };
+        }
         let harness = harness.storage_segment();
         let project_key = crate::path_identity::project_scope_key(&project_root);
         let cache = self.compression_aggregate_cache();
         // Status is polled with a short client timeout and must answer from
-        // memory. The connection mutex can be held for as long as another
-        // thread's statement waits on a different process's lock, so never
-        // block on it: fall back to the last totals this process computed.
+        // memory when a reopen holds the App slot or a statement holds the
+        // connection mutex. In either case use the last totals we computed.
+        let stale_snapshot = || {
+            let mut stats = CompressionStats {
+                stale: true,
+                ..CompressionStats::default()
+            };
+            if let Some((project, session)) =
+                cache.cached_for_session(&harness, &project_key, session_id)
+            {
+                stats.project = project.into();
+                stats.session = session.into();
+            } else if kind == StatusSnapshotKind::Push {
+                stats.unknown = true;
+            }
+            stats
+        };
+        let Some(db) = db.flatten() else {
+            return stale_snapshot();
+        };
         let conn = match db.try_lock() {
             Ok(conn) => conn,
             Err(std::sync::TryLockError::WouldBlock) => {
-                compression.stale = true;
-                if let Some((project, session)) =
-                    cache.cached_for_session(&harness, &project_key, session_id)
-                {
-                    compression.project = project.into();
-                    compression.session = session.into();
-                } else if kind == StatusSnapshotKind::Push {
-                    compression.unknown = true;
-                }
+                let compression = stale_snapshot();
                 if kind == StatusSnapshotKind::Push {
                     self.refresh_compression_for_status(
                         harness,
@@ -682,15 +692,7 @@ impl AppContext {
             compression.project = project.into();
             compression.session = session.into();
         } else if kind == StatusSnapshotKind::Push {
-            compression.stale = true;
-            if let Some((project, session)) =
-                cache.cached_for_session(&harness, &project_key, session_id)
-            {
-                compression.project = project.into();
-                compression.session = session.into();
-            } else {
-                compression.unknown = true;
-            }
+            compression = stale_snapshot();
             drop(conn);
             self.refresh_compression_for_status(harness, project_key, session_id.to_string());
         }

@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::inspect::entry_points::remap_build_output_to_src;
-use oxc_resolver::{ResolveOptions, Resolver, TsconfigDiscovery};
+use oxc_resolver::{ResolveOptions, ResolverGeneric, TsconfigDiscovery};
 use rustc_hash::FxHashMap;
 use serde_json::Value;
 
@@ -12,6 +11,7 @@ use super::types::{
     ResolverConfigInput,
 };
 use crate::inspect::frameworks::{detected_route_frameworks, Framework};
+use crate::inspect::rollup_reads::{self, ResolverFs};
 
 const JS_MODULE_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
 
@@ -85,7 +85,7 @@ impl ResolverConfigTracker {
 
 pub struct ModuleResolver {
     project_root: PathBuf,
-    resolver: Resolver,
+    resolver: ResolverGeneric<ResolverFs>,
     path_to_id: FxHashMap<PathBuf, FileId>,
     file_set: BTreeSet<PathBuf>,
     root_package_name: Option<String>,
@@ -136,7 +136,7 @@ impl ModuleResolver {
             let normalized = normalize_path(path);
             file_set.insert(normalized.clone());
             path_to_id.insert(normalized.clone(), id);
-            if let Ok(canonical) = fs::canonicalize(path) {
+            if let Ok(canonical) = rollup_reads::canonicalize(path) {
                 path_to_id.insert(normalize_path(&canonical), id);
             }
         }
@@ -317,7 +317,7 @@ impl ModuleResolver {
         candidate_paths(&base)
             .into_iter()
             .map(|candidate| normalize_path(&candidate))
-            .find(|candidate| self.file_set.contains(candidate) || candidate.is_file())
+            .find(|candidate| self.file_set.contains(candidate) || rollup_reads::is_file(candidate))
     }
 
     fn resolve_sveltekit_lib_fallback(&self, specifier: &str) -> Option<PathBuf> {
@@ -337,7 +337,7 @@ impl ModuleResolver {
         candidate_paths(&base)
             .into_iter()
             .map(|candidate| normalize_path(&candidate))
-            .find(|candidate| self.file_set.contains(candidate) || candidate.is_file())
+            .find(|candidate| self.file_set.contains(candidate) || rollup_reads::is_file(candidate))
     }
 
     fn resolve_package_fallback(
@@ -358,7 +358,7 @@ impl ModuleResolver {
             .or_insert_with(|| {
                 let package_json = package_dir.join("package.json");
                 tracker.record_if_file(&package_json);
-                let value = crate::bounded_io::read_content_to_string(&package_json)
+                let value = rollup_reads::read_config(&package_json)
                     .ok()
                     .and_then(|source| serde_json::from_str::<Value>(&source).ok())?;
                 Some(collect_package_entries(&value))
@@ -383,7 +383,7 @@ impl ModuleResolver {
             .flat_map(|entry| package_entry_bases(&package_dir, entry))
             .flat_map(|base| candidate_paths(&base))
             .map(|candidate| normalize_path(&candidate))
-            .find(|candidate| self.file_set.contains(candidate) || candidate.is_file())
+            .find(|candidate| self.file_set.contains(candidate) || rollup_reads::is_file(candidate))
     }
 
     fn id_for_resolved_path(&self, path: &Path, cache: &mut ResolverPassCache) -> Option<FileId> {
@@ -392,7 +392,7 @@ impl ModuleResolver {
             return *id;
         }
         let id = self.path_to_id.get(&normalized).copied().or_else(|| {
-            fs::canonicalize(path)
+            rollup_reads::canonicalize(path)
                 .ok()
                 .and_then(|canonical| self.path_to_id.get(&normalize_path(&canonical)).copied())
         });
@@ -412,8 +412,8 @@ impl ModuleResolver {
     }
 }
 
-fn create_resolver() -> Resolver {
-    Resolver::new(ResolveOptions {
+fn create_resolver() -> ResolverGeneric<ResolverFs> {
+    ResolverGeneric::new(ResolveOptions {
         extensions: vec![
             ".ts".into(),
             ".tsx".into(),
@@ -517,7 +517,7 @@ fn declaration_file_source_base(base: &Path) -> Option<PathBuf> {
 }
 
 fn package_json_name(package_json: &Path) -> Option<String> {
-    let value = crate::bounded_io::read_content_to_string(package_json)
+    let value = rollup_reads::read_config(package_json)
         .ok()
         .and_then(|source| serde_json::from_str::<Value>(&source).ok())?;
     value
@@ -527,7 +527,7 @@ fn package_json_name(package_json: &Path) -> Option<String> {
 }
 
 fn sveltekit_lib_alias_enabled(package_json: &Path) -> bool {
-    let Some(value) = crate::bounded_io::read_content_to_string(package_json)
+    let Some(value) = rollup_reads::read_config(package_json)
         .ok()
         .and_then(|source| serde_json::from_str::<Value>(&source).ok())
     else {

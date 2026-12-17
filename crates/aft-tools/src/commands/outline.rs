@@ -2296,7 +2296,9 @@ fn plan_outline_file_rows_with_length(
             };
             let mut candidate_rows = rows.clone();
             candidate_rows.splice(position..=position, replacement);
-            if rendered_len(&candidate_rows, directory_nodes, file_entries) <= max_bytes {
+            if rendered_len(&candidate_rows, directory_nodes, file_entries) <= max_bytes
+                && candidate_rows.len() <= crate::tool_output::LIST_BODY_LINES
+            {
                 rows = candidate_rows;
             } else {
                 level_fully_expanded = false;
@@ -4575,17 +4577,22 @@ impl MultiFileTreeWriter {
             return false;
         }
         let used = self.output.len() + file_output.len();
+        let used_lines = crate::tool_output::line_count(&self.output)
+            + crate::tool_output::line_count(&file_output);
         let block = OutlineBlock {
             text: file_output,
             parts,
             path,
             recovery_gap,
         };
-        if used + self.trailer_reserve <= self.max_bytes {
+        // The trailer takes its own line after a blank one.
+        let lines_fit =
+            |reserve: usize| used_lines + reserve <= crate::tool_output::LIST_BODY_LINES;
+        if used + self.trailer_reserve <= self.max_bytes && lines_fit(2) {
             self.accept(block);
             return true;
         }
-        if !self.walk_incomplete && !self.cut_short() && used <= self.max_bytes {
+        if !self.walk_incomplete && !self.cut_short() && used <= self.max_bytes && lines_fit(0) {
             // Fits only as the last file; keep looking for a later one.
             self.pending = Some(block);
             return true;

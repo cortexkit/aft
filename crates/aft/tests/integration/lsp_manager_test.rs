@@ -2273,17 +2273,17 @@ fn transient_handshake_timeout_on_file_events_is_retried_after_backoff_window() 
     manager.override_binary(ServerKind::Rust, fake_server_path());
     manager.set_retry_clock(clock);
     manager.set_extra_env("AFT_TEST_LSP_INITIALIZE_TIMEOUT_MS", "300");
-    manager.set_extra_env(
-        "AFT_FAKE_LSP_INIT_NO_REPLY_ONCE",
-        &temp.path().join("init-stalled").display().to_string(),
-    );
-    manager.set_extra_env("AFT_FAKE_LSP_PID_DIR", &pid_dir.display().to_string());
+    // Every child started with this setting ignores `initialize`, so the first
+    // attempt always times out. A one-shot "stall only the first initialize"
+    // marker is not enough: on a loaded runner the first child can be killed
+    // at the 300 ms budget before it reads `initialize` and writes the marker,
+    // and then the retry is the child that stalls.
+    manager.set_extra_env("AFT_FAKE_LSP_INIT_NO_REPLY", "1");
 
     let first = crate::test_helpers::settled_lsp(&mut manager, |startup_manager| {
         startup_manager.ensure_server_for_file_detailed(&main_rs, &Config::default())
     });
     assert!(first.successful.is_empty(), "{first:?}");
-    assert_eq!(fake_server_spawns(&pid_dir), 1);
     let ServerAttemptResult::SpawnFailed { reason, .. } = &first.attempts[0].result else {
         panic!("expected a spawn failure: {first:?}");
     };
@@ -2291,9 +2291,18 @@ fn transient_handshake_timeout_on_file_events_is_retried_after_backoff_window() 
         reason.starts_with("transient failure, will retry after 30s: "),
         "{reason}"
     );
-    // The short timeout only provokes the first failure. Give the retry the
-    // normal handshake budget, so a slow runner can't fail it a second time.
+    assert!(
+        reason.contains("timed out waiting for 'initialize' response"),
+        "{reason}"
+    );
+    // The short timeout and the silent server only provoke the first failure.
+    // Later children answer `initialize` under the normal handshake budget, so
+    // a slow runner can't fail the retry a second time.
+    manager.set_extra_env("AFT_FAKE_LSP_INIT_NO_REPLY", "0");
     manager.set_extra_env("AFT_TEST_LSP_INITIALIZE_TIMEOUT_MS", "0");
+    // Only count later spawns: the first child may be killed before it gets
+    // a chance to write its PID file.
+    manager.set_extra_env("AFT_FAKE_LSP_PID_DIR", &pid_dir.display().to_string());
 
     // Every file event inside the window replays the failure.
     for _ in 0..5 {
@@ -2305,7 +2314,7 @@ fn transient_handshake_timeout_on_file_events_is_retried_after_backoff_window() 
     }
     assert_eq!(
         fake_server_spawns(&pid_dir),
-        1,
+        0,
         "no spawn inside the window"
     );
 
@@ -2313,7 +2322,7 @@ fn transient_handshake_timeout_on_file_events_is_retried_after_backoff_window() 
     let retried = crate::test_helpers::settled_lsp(&mut manager, |startup_manager| {
         startup_manager.ensure_server_for_file_detailed(&main_rs, &Config::default())
     });
-    assert_eq!(fake_server_spawns(&pid_dir), 2, "{retried:?}");
+    assert_eq!(fake_server_spawns(&pid_dir), 1, "{retried:?}");
     assert_eq!(retried.successful.len(), 1, "{retried:?}");
     assert_eq!(manager.active_client_count(), 1);
     manager.shutdown_all();

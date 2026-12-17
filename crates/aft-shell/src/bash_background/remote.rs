@@ -46,6 +46,7 @@ use crate::inspect::thousands;
 pub use crate::protocol::RemoteOomKill;
 #[cfg(unix)]
 use disclosures::{append_environment_disclosure, append_executor_environment_disclosure};
+#[cfg(unix)]
 use refusal_text::remote_refusal_message;
 #[cfg(unix)]
 pub(crate) use refusal_text::rendered_refusal_reason;
@@ -155,37 +156,7 @@ fn workspace_owner_holders(detail: &str) -> Vec<Uuid> {
         .collect()
 }
 
-/// Derive the error from persisted remote proof, never from command output.
-/// Keeping it in snapshots lets foreground and restarted/background readers
-/// report the same named refusal without changing older task records.
-pub(crate) fn remote_refusal(metadata: &super::PersistedTask) -> Option<super::RemoteRefusal> {
-    if metadata.status != super::BgTaskStatus::Failed {
-        return None;
-    }
-    let remote = metadata.remote.as_ref().filter(|r| r.explicit_runon)?;
-    if let Some(refusal) = remote.pre_start_refusal.as_ref() {
-        return Some(refusal.as_response());
-    }
-    if remote.terminal.is_none() && remote.job_id.is_none() {
-        return Some(super::RemoteRefusal {
-            code: "remote_unavailable",
-            message: super::rendered_execution_note(metadata)?,
-        });
-    }
-    let crate::exec_remote::Verdict::RunLocally {
-        reason,
-        refusal_detail,
-    } = crate::exec_remote::grade(remote.terminal.as_ref()?)
-    else {
-        return None;
-    };
-    let reason = serde_json::to_value(reason).ok()?;
-    Some(super::RemoteRefusal {
-        code: "remote_unavailable",
-        message: remote_refusal_message(reason.as_str()?, refusal_detail.as_deref(), remote),
-    })
-}
-
+pub(crate) use refusal_text::remote_refusal;
 /// How long AFT keeps re-attaching after a job's own limits have passed, and
 /// after the last record it received from the job. It covers the runner's
 /// terminal delivery, ck-motor restarts and clock differences between machines.
@@ -2246,7 +2217,7 @@ const RUNON_CD_OUTSIDE_CHECKOUT_MESSAGE: &str = "runon refused: the command chan
 #[cfg(unix)]
 const RUNON_CD_WINDOWS_ABSOLUTE_MESSAGE: &str = "runon refused: the command changes into <path>, which is not valid on the Windows runner because absolute command paths are not translated (checkout <checkout root>); the command did not run. Set the bash tool's workdir to that folder instead of using cd.";
 #[cfg(unix)]
-const RUNON_EDITS_CHECKOUT_MESSAGE: &str = "runon refused: this command writes <path>, and a build-server job's changes to checkout files are not copied back. Edit it in a local call, or name it in return_paths to regenerate it remotely.";
+const RUNON_EDITS_CHECKOUT_MESSAGE: &str = "runon refused: this command writes <path>, and a build-server job's changes to checkout files are not copied back. Edit it in a local call, or name it in return_paths to regenerate it remotely. For files the job needs only while it runs, use a temporary folder ($TMPDIR) instead.";
 
 #[cfg(unix)]
 fn runon_write_refusal(command: &str, request: &RunRequest) -> Option<String> {
@@ -4383,7 +4354,7 @@ impl BgTaskRegistry {
         );
         let kill_unconfirmed = matches!(&finish, RemoteFinish::KillUnconfirmed(_));
         let cancel_owed = kill_unconfirmed || matches!(&finish, RemoteFinish::AdmissionUnconfirmed);
-        let (session_id, job_id, status_label, late_proof) = {
+        let (session_id, job_id, status_label, late_proof, refusal_log) = {
             let mut db = DeferredDbWrites::new(self, task);
             let Ok(mut state) = task.state.lock() else {
                 return;
@@ -4529,8 +4500,22 @@ impl BgTaskRegistry {
             }
             task.publish_runon_launch_state(&state);
             task.kill_settled.notify_all();
-            (session_id, job_id, status_label, late_proof)
+            let refusal_log = refused
+                .then(|| {
+                    remote_refusal(&state.metadata).map(|refusal| (state.metadata.clone(), refusal))
+                })
+                .flatten();
+            (session_id, job_id, status_label, late_proof, refusal_log)
         };
+        if let Some((metadata, refusal)) = refusal_log {
+            let message = self.mask_notice_text(&metadata, &refusal.message);
+            crate::slog_info!(
+                "runon: remote task refusal task_id={} code={} message={:?}",
+                task.task_id,
+                refusal.code,
+                message,
+            );
+        }
         crate::slog_info!(
             "runon: remote task ended task_id={} session={} job_id={} status={}",
             task.task_id,

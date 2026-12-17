@@ -37,7 +37,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
-use super::helpers::ReleaseOnDrop;
+use crate::test_helpers::{hold_bash_until_release_command, shell_path, ReleaseOnDrop};
 
 #[cfg(feature = "test-hooks")]
 mod management_surface;
@@ -1761,6 +1761,11 @@ fn run_subc_bridge_test_inner<E, F, Fut, A>(
     };
     let join_result = daemon.join();
     clear_bridge_state();
+    // A daemon assertion closes the socket. Report that assertion instead of
+    // the bridge's resulting ConnectionLost error.
+    if let Err(panic) = join_result {
+        std::panic::resume_unwind(panic);
+    }
 
     // A fatal-actor teardown must NOT end cleanly: the supervisor reads a
     // clean exit as "stopped on request" and never respawns (2026-09-11).
@@ -1781,7 +1786,6 @@ fn run_subc_bridge_test_inner<E, F, Fut, A>(
     } else {
         run_result.expect("subc mode exits cleanly");
     }
-    join_result.expect("fake daemon joins");
     after(&state, &executor_for_check, &roots);
 }
 
@@ -5330,7 +5334,7 @@ async fn drive_bash_background_daemon(input: FakeDaemonInput) {
         104,
         "bash",
         json!({
-            "command": "sleep 1; printf 'background-done\\n'",
+            "command": "printf 'background-done\\n'",
             "background": true,
             "foreground_orchestrate": true,
             "compressed": false,
@@ -5341,22 +5345,13 @@ async fn drive_bash_background_daemon(input: FakeDaemonInput) {
     assert_eq!(frame.header.corr, 104);
     assert!(!tool_result_is_error(&frame));
     let text = tool_result_text(&frame);
+    let task_id = extract_bash_task_id(&text);
+    let status = wait_for_bash_completion(&mut stream, 1, 105, "session-1", &task_id).await;
+    assert_eq!(status["status"], "completed", "{status:?}");
     assert!(
         text.contains("Background task started"),
         "unexpected background launch text: {text:?}"
     );
-    let task_id = extract_bash_task_id(&text);
-    send_tool_call(
-        &mut stream,
-        1,
-        105,
-        "bash_status",
-        json!({ "params": { "task_id": task_id } }),
-    )
-    .await;
-    let status = read_frame_timeout(&mut stream, "background bash status").await;
-    let response = tool_response_json(&status);
-    assert_eq!(response["success"].as_bool(), Some(true));
     send_connection_goodbye(&mut stream).await;
 }
 
@@ -10657,17 +10652,6 @@ async fn call_untrusted_tool_text(
     untrusted_tool_response_text(&frame)
 }
 
-fn shell_path(path: &std::path::Path) -> String {
-    let rendered = path.to_string_lossy().replace('"', "\\\"");
-    if cfg!(windows) {
-        // Git Bash treats bare Windows backslashes as escapes. Forward slashes and
-        // quoting keep commands pointed at the fixture file.
-        rendered.replace('\\', "/")
-    } else {
-        rendered
-    }
-}
-
 fn touch_command(path: &std::path::Path) -> String {
     format!("touch \"{}\"", shell_path(path))
 }
@@ -10683,21 +10667,6 @@ fn hold_bash_until_done_command(
 ) -> String {
     let hold = hold_bash_until_release_command(marker, release, "released");
     format!("{hold}; printf done > \"{}\"", shell_path(done))
-}
-
-fn hold_bash_until_release_command(
-    marker: &std::path::Path,
-    release: &std::path::Path,
-    terminal_text: &str,
-) -> String {
-    // Ends when the release file appears, when the test's temp folder is gone
-    // (the test ended first), or after 300 s of wall time; a poll count would
-    // overshoot, since each `sleep` also spawns a process.
-    let (m, r) = (shell_path(marker), shell_path(release));
-    let f = shell_path(release.parent().expect("release file has a parent folder"));
-    format!(
-        "printf started > \"{m}\"; end=$(( $(date +%s) + 300 )); until [ -e \"{r}\" ] || [ ! -d \"{f}\" ] || [ \"$(date +%s)\" -ge \"$end\" ]; do sleep 0.05; done; if [ -e \"{r}\" ]; then printf '{terminal_text}\\n'; else printf 'gate-timeout\\n'; fi"
-    )
 }
 
 async fn wait_for_path_event(path: &std::path::Path, event: &str) {

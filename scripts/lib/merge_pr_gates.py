@@ -122,6 +122,15 @@ def pull(repo, pr, head):
 
 def count_post_head_findings(repo, pr, head_ts):
     endpoint = f"repos/{repo}/pulls/{pr}"
+    author = api(endpoint)["user"]["login"]
+    if not isinstance(author, str) or not LOGIN.fullmatch(author):
+        raise ValueError(f"could not identify the author of PR #{pr}")
+    author = author.casefold()
+
+    def is_author(user):
+        login = user.get("login") if isinstance(user, dict) else None
+        return isinstance(login, str) and login.casefold() == author
+
     comments = pages(f"{endpoint}/comments")
     reviews = pages(f"{endpoint}/reviews")
     own_bot = repo.casefold() == "cortexkit/aft"
@@ -133,10 +142,11 @@ def count_post_head_findings(repo, pr, head_ts):
         review_id = comment.get("pull_request_review_id")
         if review_id is not None:
             reply_only[review_id] = reply_only.get(review_id, True) and reply
-        if not reply and comment["created_at"] > head_ts:
+        if not reply and not is_author(comment.get("user")) and comment["created_at"] > head_ts:
             count += 1
     for review in reviews:
-        if review["state"] in ("APPROVED", "PENDING") or review["submitted_at"] <= head_ts:
+        if (is_author(review.get("user")) or review["state"] in ("APPROVED", "PENDING")
+                or review["submitted_at"] <= head_ts):
             continue
         if (reply_only.get(review.get("id"), False) and review.get("body") == ""
                 and is_delivery_bot(review.get("user"))):

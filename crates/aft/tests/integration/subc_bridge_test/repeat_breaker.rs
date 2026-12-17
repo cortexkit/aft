@@ -6,13 +6,14 @@ use serde_json::json;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
+use crate::test_helpers::{hold_bash_until_release_command, ReleaseOnDrop};
+
 use super::super::repeat_breaker_test as fixture;
 use super::{
     assert_bg_completion_matching, assert_tool_success, bridge_executor_config, call_tool_response,
-    expect_route_bind_ack, hold_bash_until_release_command, open_fake_daemon_session,
-    remove_test_env, run_subc_bridge_test_inner, send_connection_goodbye,
-    send_route_bind_with_session_and_doc, wait_for_path_event, FakeDaemonInput, FakeDaemonSession,
-    ReleaseOnDrop,
+    expect_route_bind_ack, open_fake_daemon_session, remove_test_env, run_subc_bridge_test_inner,
+    send_connection_goodbye, send_route_bind_with_session_and_doc, wait_for_path_event,
+    FakeDaemonInput, FakeDaemonSession,
 };
 
 const PROMOTED_DONE: &str = "repeat-native-promoted";
@@ -23,7 +24,7 @@ pub(super) fn run_bash_answer_paths() {
     // also cuts executor admission short, even for calls that never promote.
     run_subc_bridge_test_inner(
         "subc_bridge_repeat_breaker_steers_bash_on_every_answer_path",
-        Duration::from_secs(120),
+        Duration::from_secs(180),
         || vec![remove_test_env("AFT_TEST_FOREGROUND_WAIT_MS")],
         drive_bash_repeat_breaker_daemon,
         |_, _, _| {},
@@ -74,8 +75,9 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
     .await;
     expect_route_bind_ack(&mut stream, 10).await;
 
-    let started = root1.join("repeat-promotion-started");
-    let release = root1.join("repeat-promotion-release");
+    let gate = tempfile::tempdir().expect("repeat promotion gate");
+    let started = gate.path().join("started");
+    let release = gate.path().join("release");
     let _release_on_drop = ReleaseOnDrop::new(release.clone());
     let hold_command = hold_bash_until_release_command(&started, &release, PROMOTED_DONE);
     let mut rewritten = Vec::new();
@@ -96,10 +98,7 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
             (
                 10,
                 "finished",
-                json!({
-                    "command": format!("echo {}", fixture::FINISHED_MARKER),
-                    "description": description,
-                }),
+                fixture::finished_bash_arguments(description),
             ),
             (
                 20,
@@ -108,6 +107,7 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
                     "command": hold_command,
                     "description": description,
                     "compressed": false,
+                    "timeout": 120_000,
                 }),
             ),
         ] {

@@ -20,6 +20,50 @@ fn publish(directory: &Path, name: &str, evidence: &Value) {
     std::fs::rename(temporary, directory.join(name)).expect("publish contention evidence");
 }
 
+/// Signal the fixture once a reopen has taken the App slot and wait for its
+/// release before opening SQLite. The fixture keeps its real SQLite lock held.
+#[cfg(feature = "test-hooks")]
+pub(super) fn wait_for_single_attempt_release() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static USED: AtomicBool = AtomicBool::new(false);
+    let Ok(address) = std::env::var("AFT_TEST_SINGLE_ATTEMPT_GATE") else {
+        return;
+    };
+    if USED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    drop(wait_for_retry_gate(&address));
+}
+
+/// Park a retry before it takes the App slot so a new configure can open
+/// another database. The caller retains the socket until publication finishes.
+#[cfg(feature = "test-hooks")]
+pub fn wait_for_retry_before_app_open(mode: super::OpenMode) -> Option<std::net::TcpStream> {
+    if mode != super::OpenMode::SingleAttempt {
+        return None;
+    }
+    let address = std::env::var("AFT_TEST_BEFORE_RETRY_APP_OPEN_GATE").ok()?;
+    Some(wait_for_retry_gate(&address))
+}
+
+#[cfg(feature = "test-hooks")]
+fn wait_for_retry_gate(address: &str) -> std::net::TcpStream {
+    use std::io::Read;
+    use std::net::{SocketAddr, TcpStream};
+
+    let address: SocketAddr = address.parse().expect("database retry test gate address");
+    assert!(address.ip().is_loopback());
+    let ceiling = Duration::from_secs(60);
+    let mut stream =
+        TcpStream::connect_timeout(&address, ceiling).expect("connect retry test gate");
+    stream.set_read_timeout(Some(ceiling)).unwrap();
+    stream
+        .read_exact(&mut [0])
+        .expect("release retry test gate");
+    stream
+}
+
 /// Pause after a real SQLite BUSY result. Observe the actual mutex rather than
 /// assuming the caller dropped its guard. The ceiling only bounds abandoned
 /// fixtures; a test must finish its reads before releasing the retry.

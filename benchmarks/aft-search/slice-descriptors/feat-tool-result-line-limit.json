@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Tool results also fit 2,000 lines: the final text cap, read and hashline rendering, and the grep, outline, ast_search and bash_status page budgets stop at a line budget. Search candidates, scoring and ordering are unchanged; aft_search lists were already row-capped well under the line budget."
+}
