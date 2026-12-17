@@ -90,6 +90,11 @@ impl<'a> FlightLease<'a> {
             flight: Some(flight),
         }
     }
+
+    pub(super) fn has_other_lease(&self) -> bool {
+        // The map and this lease each hold one reference.
+        Arc::strong_count(self.flight.as_ref().expect("active flight lease")) > 2
+    }
 }
 
 impl Deref for FlightLease<'_> {
@@ -209,10 +214,13 @@ impl ApplicabilityCache {
             else {
                 return;
             };
-            let flight = entries.remove(&victim).expect("victim was in the cache");
+            let mut flight = entries.remove(&victim).expect("victim was in the cache");
             let retained_bytes = self.forget_flight_size(&flight);
             let (root, key) = victim;
-            let state = flight.state.lock();
+            let state = Arc::get_mut(&mut flight)
+                .expect("only idle flights are evicted")
+                .state
+                .get_mut();
             let removed = match (state.result.is_none(), state.cause) {
                 (true, Some(cause)) => RemovedFlight::Invalidated(cause),
                 _ => RemovedFlight::Evicted { retained_bytes },

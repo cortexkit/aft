@@ -416,6 +416,8 @@ fn unchanged<'a>(paths: impl IntoIterator<Item = (impl AsRef<Path>, &'a PathStat
 #[derive(Default)]
 struct State {
     generation: u64,
+    // Advances when the cache absorbs a create, remove, or rename batch without a walk.
+    topology_revision: u64,
     pending_triggers: u64,
     running: Option<Arc<RunningScan>>,
     result: Option<ApplicabilityWalk>,
@@ -449,13 +451,34 @@ struct State {
 /// (root, configuration) result, copied out so filesystem probes run without
 /// the cache locks.
 struct TopologyBasis<'a> {
-    flight: FlightLease<'a>,
+    flight: &'a Flight,
     generation: u64,
+    topology_revision: u64,
     root: PathBuf,
     walk: ApplicabilityWalk,
     config: Arc<Config>,
     snapshot: Arc<CompactSnapshot>,
     absorbed_entries: usize,
+}
+
+impl<'a> TopologyBasis<'a> {
+    fn capture(flight: &'a Flight, root: &Path, state: &State) -> Option<Self> {
+        Some(Self {
+            flight,
+            generation: state.generation,
+            topology_revision: state.topology_revision,
+            root: crate::path_identity::normalize_path(root),
+            walk: state.result.clone()?,
+            config: Arc::clone(state.config.as_ref()?),
+            snapshot: Arc::clone(state.snapshot.as_ref()?),
+            absorbed_entries: state.absorbed_entries,
+        })
+    }
+}
+
+// Ancestor and descendant routes can see the same changes through different watchers.
+fn related_roots(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }
 
 /// Ignore-rule files and repository markers the walker reads by itself. Those
@@ -592,6 +615,25 @@ impl ApplicabilityCache {
         }
     }
 
+    /// Pin the related flights before releasing the map lock. Waiting for or
+    /// updating their state must not hold up lookups for unrelated roots.
+    fn lease_related_flights<'a>(
+        &'a self,
+        entries: &HashMap<Key, Arc<Flight>>,
+        root: &Path,
+    ) -> Vec<(PathBuf, FlightLease<'a>)> {
+        entries
+            .iter()
+            .filter(|((cached_root, _), _)| related_roots(cached_root, root))
+            .map(|((cached_root, _), flight)| {
+                (
+                    cached_root.clone(),
+                    FlightLease::new(self, Arc::clone(flight)),
+                )
+            })
+            .collect()
+    }
+
     pub(super) fn invalidate_batch(
         &self,
         root: &Path,
@@ -601,7 +643,6 @@ impl ApplicabilityCache {
         if paths.is_empty() {
             return None;
         }
-        let mut known = false;
         let mut changed_input = paths
             .iter()
             .find(|path| super::typescript_project::path_affects_typescript_selection(path));
@@ -619,73 +660,61 @@ impl ApplicabilityCache {
         } else {
             Vec::new()
         };
-        let mut bases = Vec::new();
-        {
+        let flights = {
             let mut entries = self.entries.lock();
             // Invalidated snapshots from configurations nobody is using must
             // not keep an otherwise warm configuration from retaining edits.
             entries.retain(|(cached_root, key), flight| {
-                if !(cached_root.starts_with(root) || root.starts_with(cached_root))
-                    || Arc::strong_count(flight) > 1
-                {
+                if !related_roots(cached_root, root) {
                     return true;
                 }
-                let state = flight.state.lock();
+                let Some(idle) = Arc::get_mut(flight) else {
+                    return true;
+                };
+                let state = idle.state.get_mut();
                 let keep =
                     state.result.is_some() || state.incomplete.is_some() || state.running.is_some();
                 if let Some(cause) = state.cause.filter(|_| !keep) {
                     self.record_removal(cached_root, key, RemovedFlight::Invalidated(cause));
                 }
                 if !keep {
-                    self.forget_flight_size(flight);
+                    self.forget_flight_size(idle);
                 }
                 keep
             });
-            for ((cached_root, _), flight) in entries.iter() {
-                if cached_root.starts_with(root) || root.starts_with(cached_root) {
-                    known = true;
-                    roots.insert(cached_root.clone());
-                    let state = flight.state.lock();
-                    if state.result.is_some()
-                        || state.incomplete.is_some()
-                        || state.running.is_some()
-                        || Arc::strong_count(flight) > 1
-                    {
-                        active_configurations += 1;
-                        ready &= state.result.is_some() && state.running.is_none();
-                    }
-                    changed_input = changed_input.or_else(|| {
-                        normalized_paths.iter().find(|&path| {
-                            state
-                                .snapshot
-                                .as_ref()
-                                .is_some_and(|snapshot| snapshot.contains_input(path))
-                                || state
-                                    .marker_names
-                                    .iter()
-                                    .any(|marker| path.ends_with(marker))
-                        })
-                    });
-                    changed_input = changed_input.or_else(|| normalized_paths.iter().zip(&file_states).find_map(|(path, state_of_path)| {
-                        matches!(state_of_path, PathState::Present { identity: Some(identity), is_file: true, .. }
-                            if state.snapshot.as_ref().is_some_and(|snapshot| snapshot.contains_identity(identity)))
-                            .then_some(path)
-                    }));
-                    if let (Some(walk), Some(config), Some(snapshot)) =
-                        (&state.result, &state.config, &state.snapshot)
-                    {
-                        bases.push(TopologyBasis {
-                            flight: FlightLease::new(self, Arc::clone(flight)),
-                            generation: state.generation,
-                            root: crate::path_identity::normalize_path(cached_root),
-                            walk: walk.clone(),
-                            config: Arc::clone(config),
-                            snapshot: Arc::clone(snapshot),
-                            absorbed_entries: state.absorbed_entries,
-                        });
-                    }
-                }
+            self.lease_related_flights(&entries, root)
+        };
+        let known = !flights.is_empty();
+        let mut bases = Vec::new();
+        for (cached_root, flight) in &flights {
+            roots.insert(cached_root.clone());
+            let state = flight.state.lock();
+            if state.result.is_some()
+                || state.incomplete.is_some()
+                || state.running.is_some()
+                || flight.has_other_lease()
+            {
+                active_configurations += 1;
+                ready &= state.result.is_some() && state.running.is_none();
             }
+            changed_input = changed_input.or_else(|| {
+                normalized_paths.iter().find(|&path| {
+                    state
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.contains_input(path))
+                        || state
+                            .marker_names
+                            .iter()
+                            .any(|marker| path.ends_with(marker))
+                })
+            });
+            changed_input = changed_input.or_else(|| normalized_paths.iter().zip(&file_states).find_map(|(path, state_of_path)| {
+                matches!(state_of_path, PathState::Present { identity: Some(identity), is_file: true, .. }
+                    if state.snapshot.as_ref().is_some_and(|snapshot| snapshot.contains_identity(identity)))
+                    .then_some(path)
+            }));
+            bases.extend(TopologyBasis::capture(flight, cached_root, &state));
         }
         let input_changed = changed_input.is_some();
         // Only a positively identified data modification is safe. Missing paths,
@@ -830,14 +859,11 @@ impl ApplicabilityCache {
         }
         for (basis, (added, mut walk, (mut watch, unloaded_grammar))) in bases.iter().zip(absorbed)
         {
+            // Rebuilding the compact index sorts every recorded path. Work from
+            // the captured snapshot so invalidation can proceed during the rebuild.
             watch.directories = input_directories(&basis.root, &watch.inputs);
-            let mut state = basis.flight.state.lock();
-            // A newer generation was invalidated or walked after these events.
-            if state.generation == basis.generation {
-                let snapshot = state
-                    .snapshot
-                    .as_ref()
-                    .expect("completed walk has an index");
+            let snapshot = &basis.snapshot;
+            let replacement =
                 if !walk.shares_index(snapshot) || !snapshot.covers_watch_inputs(&watch) {
                     let mut merged = snapshot.unpack_watch_inputs();
                     // Keep a state recorded earlier: if it differs from the one
@@ -854,13 +880,28 @@ impl ApplicabilityCache {
                         &walk.files_for_compaction(),
                     ));
                     walk.use_compact_index(Arc::clone(&snapshot));
-                    state.snapshot = Some(snapshot);
-                }
-                state.result = Some(walk);
-                state.absorbed_entries += added;
-                state.unloaded_systemverilog_grammar |= unloaded_grammar;
-                self.refresh_flight_size(&basis.flight, &state);
+                    Some(snapshot)
+                } else {
+                    None
+                };
+            let mut state = basis.flight.state.lock();
+            if state.generation != basis.generation {
+                // Invalidation already made a full walk responsible for this batch.
+                continue;
             }
+            if state.topology_revision != basis.topology_revision {
+                // A competing batch may have kept different edits.
+                // Invalidate rather than overwrite those edits with stale data.
+                return false;
+            }
+            if let Some(snapshot) = replacement {
+                state.snapshot = Some(snapshot);
+            }
+            state.result = Some(walk);
+            state.absorbed_entries += added;
+            state.unloaded_systemverilog_grammar |= unloaded_grammar;
+            state.topology_revision = state.topology_revision.wrapping_add(1);
+            self.refresh_flight_size(basis.flight, &state);
         }
         true
     }
@@ -1246,22 +1287,18 @@ impl ApplicabilityCache {
         trigger_path: Option<&Path>,
         trigger_path_candidates: usize,
     ) {
-        let mut affected = std::collections::HashSet::new();
-        affected.insert(root.to_path_buf());
-        for ((cached_root, _), flight) in self.entries.lock().iter() {
-            // Nested routes can observe the same change through different
-            // watchers. Ancestor/descendant invalidation covers both routes.
-            if cached_root.starts_with(root) || root.starts_with(cached_root) {
-                let mut state = flight.state.lock();
-                state.generation = state.generation.wrapping_add(1);
-                state.pending_triggers += 1;
-                state.result = None;
-                state.cause = Some(cause);
-                state.trigger_path = trigger_path.map(crate::inspect::job::normalize_path);
-                state.trigger_path_candidates = trigger_path_candidates;
-                self.refresh_flight_size(flight, &state);
-                affected.insert(cached_root.clone());
-            }
+        let flights = self.lease_related_flights(&self.entries.lock(), root);
+        let mut affected = HashSet::from([root.to_path_buf()]);
+        for (cached_root, flight) in &flights {
+            let mut state = flight.state.lock();
+            state.generation = state.generation.wrapping_add(1);
+            state.pending_triggers += 1;
+            state.result = None;
+            state.cause = Some(cause);
+            state.trigger_path = trigger_path.map(crate::inspect::job::normalize_path);
+            state.trigger_path_candidates = trigger_path_candidates;
+            self.refresh_flight_size(flight, &state);
+            affected.insert(cached_root.clone());
         }
         for root in affected {
             self.record_invalidation(&root, cause);

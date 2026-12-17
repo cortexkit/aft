@@ -193,3 +193,36 @@ fn applicability_invalidation_wait_leaves_other_roots_available() {
 fn applicability_invalidation_wait_leaves_other_roots_available_for_batches() {
     assert_invalidation_wait_leaves_other_roots_available(true);
 }
+
+#[test]
+fn applicability_topology_publish_rechecks_the_captured_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::path_identity::canonicalize_normalized(temp.path());
+    let cache = ApplicabilityCache::default();
+    let config = Config::default();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    cache
+        .walk(&root, &config, deadline, || {
+            walk_inspect_area(&root, None, &config, deadline, true, &[])
+        })
+        .unwrap();
+    let flight =
+        Arc::clone(&cache.entries.lock()[&(root.clone(), Arc::new(DiscoveryKey::new(&config)))]);
+    let basis = TopologyBasis::capture(&flight, &root, &flight.state.lock()).unwrap();
+    let publish_from_basis = |name| {
+        let paths = [root.join(name)];
+        cache.absorb_topology_batch(&paths, &paths, std::slice::from_ref(&basis))
+    };
+
+    assert!(publish_from_basis("first-removed.txt"));
+    assert!(
+        !publish_from_basis("second-removed.txt"),
+        "a competing topology publish must fall back to invalidation"
+    );
+    cache.invalidate(&root, InvalidationCause::CreateRemoveRename);
+    assert!(publish_from_basis("second-removed.txt"));
+    assert!(
+        flight.state.lock().result.is_none(),
+        "a stale topology publish must leave the invalidation in place"
+    );
+}
