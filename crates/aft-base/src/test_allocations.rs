@@ -26,6 +26,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
             LIVE_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
             record_live(layout.size());
             crate::alloc_trace::refresh_probe::account_test_allocation(layout.size() as isize);
+            crate::alloc_trace::account_meter(layout.size() as isize);
         }
         ptr
     }
@@ -34,6 +35,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
         LIVE_ALLOCATIONS.fetch_sub(1, Ordering::Relaxed);
         LIVE_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
         crate::alloc_trace::refresh_probe::account_test_allocation(-(layout.size() as isize));
+        crate::alloc_trace::account_meter(-(layout.size() as isize));
         unsafe { System.dealloc(ptr, layout) }
     }
 
@@ -46,6 +48,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
             crate::alloc_trace::refresh_probe::account_test_allocation(
                 new_size as isize - layout.size() as isize,
             );
+            crate::alloc_trace::account_meter(new_size as isize - layout.size() as isize);
         }
         next
     }

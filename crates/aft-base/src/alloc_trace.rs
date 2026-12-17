@@ -36,6 +36,7 @@ use std::sync::Mutex;
 use tikv_jemallocator::Jemalloc as ProcessAllocator;
 
 mod capture;
+mod meter;
 mod report;
 mod ring;
 
@@ -43,6 +44,8 @@ mod ring;
 #[doc(hidden)]
 pub mod refresh_probe;
 
+pub(crate) use meter::account as account_meter;
+pub use meter::{Meter, MeterGuard};
 pub use report::{drain_now, set_line_sink, start_logger};
 
 /// A single allocation at least this large is recorded with its backtrace.
@@ -290,6 +293,7 @@ unsafe impl GlobalAlloc for TracingAllocator {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe { ProcessAllocator.dealloc(ptr, layout) };
         account(-(layout.size() as isize));
+        meter::account(-(layout.size() as isize));
     }
 
     #[inline]
@@ -300,6 +304,7 @@ unsafe impl GlobalAlloc for TracingAllocator {
                 record_large(EventKind::Realloc, new_size, layout.size());
             }
             account(new_size as isize - layout.size() as isize);
+            meter::account(new_size as isize - layout.size() as isize);
         }
         next
     }
@@ -311,6 +316,7 @@ fn on_alloc(size: usize) {
         record_large(EventKind::Alloc, size, 0);
     }
     account(size as isize);
+    meter::account(size as isize);
 }
 
 /// Adds `delta` to the current label's pending bytes on this thread.
@@ -453,6 +459,8 @@ pub struct ScopeGuard {
     /// Whether this scope counts toward the label's open scopes; a carried
     /// scope in a pool task does not.
     owner: bool,
+    /// The meter to restore, when the scope entered a carried one.
+    previous_meter: Option<u8>,
     _not_send: PhantomData<*const ()>,
 }
 
@@ -461,10 +469,11 @@ pub struct ScopeGuard {
 /// root, if any, stays.
 pub fn scope(label: Label, root: Option<&Path>) -> ScopeGuard {
     let root = root.map(RootName::from_path);
-    enter(label.0, root, true)
+    enter(label.0, root, true, None)
 }
 
-fn enter(label: u8, root: Option<RootName>, owner: bool) -> ScopeGuard {
+/// Enters `label` (and `meter`, when given) on this thread.
+fn enter(label: u8, root: Option<RootName>, owner: bool, meter: Option<u8>) -> ScopeGuard {
     if owner && label != 0 {
         LABELS[usize::from(label)]
             .active
@@ -481,6 +490,7 @@ fn enter(label: u8, root: Option<RootName>, owner: bool) -> ScopeGuard {
             previous_root,
             label,
             owner,
+            previous_meter: meter.map(meter::switch),
             _not_send: PhantomData,
         }
     })
@@ -502,6 +512,9 @@ impl Drop for ScopeGuard {
             thread.root.set(self.previous_root);
             root
         });
+        if let Some(previous) = self.previous_meter {
+            meter::switch(previous);
+        }
         if !self.owner || self.label == 0 {
             return;
         }
@@ -509,18 +522,22 @@ impl Drop for ScopeGuard {
     }
 }
 
-/// The current thread's label and root, to carry into work handed to a pool.
+/// The current thread's label, root and meter, to carry into work handed to
+/// a pool.
 #[derive(Clone, Copy)]
 pub struct Carry {
     label: u8,
     root: RootName,
+    meter: u8,
 }
 
-/// Captures the current label and root for a pool task; see [`Carry::enter`].
+/// Captures the current label, root and meter for a pool task; see
+/// [`Carry::enter`].
 pub fn carry() -> Carry {
     THREAD.with(|thread| Carry {
         label: thread.label.get(),
         root: thread.root.get(),
+        meter: meter::current(),
     })
 }
 
@@ -539,6 +556,7 @@ pub fn future<F: std::future::Future>(label: Label, root: Option<&Path>, inner: 
         carry: Carry {
             label: label.0,
             root: root.map_or_else(|| carry().root, RootName::from_path),
+            meter: meter::current(),
         },
         open: false,
     }
@@ -595,10 +613,11 @@ fn close_scope(label: u8, root: RootName) {
 }
 
 impl Carry {
-    /// Attributes the pool thread's allocations to the carried label until
-    /// the guard drops. The task's owner keeps the label open meanwhile.
+    /// Attributes the pool thread's allocations to the carried label, and
+    /// counts them toward the carried meter, until the guard drops. The
+    /// task's owner keeps the label open meanwhile.
     pub fn enter(&self) -> ScopeGuard {
-        enter(self.label, Some(self.root), false)
+        enter(self.label, Some(self.root), false, Some(self.meter))
     }
 
     /// `work`, run under the carried label wherever it runs.
