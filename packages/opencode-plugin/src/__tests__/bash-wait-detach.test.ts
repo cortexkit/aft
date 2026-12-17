@@ -158,6 +158,9 @@ describe("bash wait detach helper", () => {
     async () => {
       const warn = spyOn(logger, "warn");
       const debug = spyOn(logger, "debug");
+      // Other suites can install logger mocks whose call history survives spyOn.
+      warn.mockClear();
+      debug.mockClear();
       try {
         await signalBashWaitDetachForProject(
           { getActiveBridgeForRoot: () => null, activeBridges: () => [] } as unknown as Parameters<
