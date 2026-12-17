@@ -1,7 +1,0 @@
-{
-  "slice_class": "non_ranking",
-  "targeted_mechanism": "none",
-  "kind": "harness",
-  "fixtures": ["harness-goldens"],
-  "note": "Checks standing-root bind and checkpoint ordering without a runner-dependent deadline. Search ranking and routing are unchanged."
-}
