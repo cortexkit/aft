@@ -1845,6 +1845,7 @@ fn dispatch_command(req: RawRequest, ctx: &AppContext) -> Response {
         "bash_artifact_owned" => aft::commands::bash_artifact_owned::handle(&req, ctx),
         "outside_grant_covers" => aft::commands::outside_grant_covers::handle(&req, ctx),
         "bash_owned_tasks" => aft::commands::bash_owned_tasks::handle(&req, ctx),
+        "bash_wake_sessions" => aft::commands::bash_wake_sessions::handle(&req, ctx),
         "bash_drain_completions" => aft::commands::bash_drain_completions::handle(&req, ctx),
         "bash_ack_completions" => aft::commands::bash_drain_completions::handle_ack(&req, ctx),
         "bash_status" => aft::commands::bash_status::handle(&req, ctx),
@@ -1909,6 +1910,9 @@ fn dispatch_command(req: RawRequest, ctx: &AppContext) -> Response {
         "configure" => {
             let response = aft::commands::configure::handle_configure(&req, ctx);
             if response.success {
+                if let Some(retain) = req.params["retain_unrouted_completions"].as_bool() {
+                    ctx.bash_background().set_retain_unrouted_completions(retain);
+                }
                 aft::runtime_drain::standalone_root_configured(ctx);
             }
             response

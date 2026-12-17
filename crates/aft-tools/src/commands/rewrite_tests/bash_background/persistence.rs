@@ -48,6 +48,7 @@ mod tests {
             "terminal_output.rs",
             "terminal_preview.rs",
             "terminal_watch_ack.rs",
+            "wake_sessions.rs",
             "watch_delivery.rs",
         );
         let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo package directory");

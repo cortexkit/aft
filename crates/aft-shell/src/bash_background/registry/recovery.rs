@@ -461,7 +461,7 @@ impl BgTaskRegistry {
                 state.metadata.status.is_terminal()
                     && !state.metadata.completion_delivered
                     && state.metadata.launching_identity.is_none()
-                    && (self.should_retire_foreign_delivery(&task.session_id, binding_session_id)
+                    && (self.should_retire_foreign_completion(&task.session_id, binding_session_id)
                         || !task.paths.dir.exists())
             })?;
         if !should_retire {
