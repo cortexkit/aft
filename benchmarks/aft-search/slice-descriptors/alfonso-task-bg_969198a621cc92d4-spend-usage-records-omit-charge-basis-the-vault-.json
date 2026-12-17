@@ -4,5 +4,5 @@
   "kind": "harness",
   "fixtures": ["harness-goldens"],
   "slices": ["spend-usage-reporter"],
-  "note": "Spend usage records sent to the Spending Tracker no longer carry a charge basis; the Tracker values each call from the vault's record for the paying sign-in. Search ranking and routing are unchanged."
+  "note": "Spend usage records sent to the Spending Tracker no longer carry a charge basis and name the paying vault credential as auth_selection; the Tracker values each call from the vault's record for that credential. Search ranking and routing are unchanged."
 }
