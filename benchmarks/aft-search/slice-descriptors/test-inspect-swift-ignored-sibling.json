@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Scoped Swift diagnostics coverage in an ignored sibling checkout does not change search ranking or routing."
+}

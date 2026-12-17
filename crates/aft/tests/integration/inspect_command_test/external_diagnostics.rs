@@ -293,6 +293,123 @@ fn scoped_diagnostics_explains_external_python_workspace() {
 }
 
 #[test]
+fn scoped_diagnostics_names_swift_in_ignored_sibling_package() {
+    if aft::lsp::registry::resolve_lsp_binary("sourcekit-lsp", None, &[]).is_none() {
+        eprintln!("SKIP scoped_diagnostics_names_swift_in_ignored_sibling_package: SourceKit-LSP is unavailable");
+        return;
+    }
+    let (_temp, root) = fixture_project();
+    write_file(&root, "README.md", "# Session project\n");
+    let sibling = root.with_file_name("sibling-checkout");
+    write_file(&sibling, ".gitignore", "/DerivedData/\n");
+    let package = sibling.join("DerivedData/WatchReplay");
+    write_file(
+        &package,
+        "Package.swift",
+        "// swift-tools-version: 5.9\nimport PackageDescription\n\
+         let package = Package(name: \"WatchReplay\", targets: [\n\
+         .testTarget(name: \"WatchReplayTests\", path: \"Tests\")])\n",
+    );
+    let swift = write_file(
+        &package,
+        "Tests/Mutex.swift",
+        "import XCTest\nfinal class MutexTests: XCTestCase { func testMutex() {} }\n",
+    );
+    let swift = diagnostic_path(&crate::helpers::canonicalize_like_product(&swift));
+    for args in [
+        &["init", "--quiet"][..],
+        &[
+            "check-ignore",
+            "--quiet",
+            "DerivedData/WatchReplay/Tests/Mutex.swift",
+        ],
+    ] {
+        let mut git = std::process::Command::new("git");
+        crate::test_helpers::apply_hermetic_git_env(git.current_dir(&sibling));
+        let output = git.args(args).output().expect("run fixture git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+
+    let mut aft = crate::helpers::AftProcess::spawn();
+    let configured = aft.send(
+        &json!({
+            "id": "configure-swift-sibling",
+            "command": "configure",
+            "harness": "opencode",
+            "project_root": root,
+            "config": crate::helpers::user_config(json!({
+                "indexes": {"trigram": false, "semantic": false, "callgraph": false},
+            })),
+        })
+        .to_string(),
+    );
+    assert_eq!(configured["success"], true, "{configured:#}");
+
+    let replies = [
+        (
+            "swift-tests-directory",
+            "../sibling-checkout/DerivedData/WatchReplay/Tests",
+        ),
+        (
+            "swift-test-file",
+            "../sibling-checkout/DerivedData/WatchReplay/Tests/Mutex.swift",
+        ),
+    ]
+    .map(|(id, scope)| {
+        let response = aft.send(
+            &json!({
+                "id": id,
+                "command": "tool_call",
+                "name": "aft_inspect",
+                "arguments": {"scope": scope, "sections": "diagnostics", "topK": 1},
+            })
+            .to_string(),
+        );
+        println!("{id}: {}", response["text"].as_str().unwrap_or_default());
+        response
+    });
+    for response in replies {
+        assert_eq!(response["success"], true, "{response:#}");
+        assert_eq!(response["scope_files"], 1, "{response:#}");
+        let text = response["text"].as_str().expect("rendered diagnostics");
+        match response["inspect_terminal"].as_str() {
+            Some("partial") => {
+                assert_eq!(response["complete"], false, "{response:#}");
+                // An unchecked file must read as unknown, never as zero errors.
+                assert!(
+                    response["summary"]["diagnostics"]["errors"].is_null(),
+                    "{response:#}"
+                );
+                assert!(
+                    text.starts_with("PARTIAL: Swift wasn't checked for errors"),
+                    "{text}"
+                );
+                assert!(
+                    response["gaps"].as_array().unwrap().iter().any(|gap| {
+                        gap["kind"] == "uncovered_file"
+                            && gap["file"] == swift
+                            && gap["cause"]["producer"] == "sourcekit-lsp"
+                            && gap["cause"]["reason"]
+                                .as_str()
+                                .is_some_and(|reason| !reason.is_empty())
+                    }),
+                    "{response:#}"
+                );
+            }
+            Some("fresh") => {
+                assert_eq!(response["complete"], true, "{response:#}");
+                assert!(
+                    text.contains("Diagnostics: checked 1 of 1 scoped file"),
+                    "{text}"
+                );
+            }
+            _ => panic!("expected Swift diagnostics or a named gap: {response:#}"),
+        }
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn scoped_diagnostics_external_directory_without_workspace_marker_counts_unchecked_files() {
     let (_temp, root) = fixture_project();
     let (_external, external_root) = fixture_project();
