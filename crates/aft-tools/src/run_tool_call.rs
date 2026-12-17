@@ -635,6 +635,7 @@ fn prepare_tool_call_inner(
     mut phase_trace: Option<&mut PhaseTrace>,
     mut repeat: Option<&mut Option<RepeatObservation>>,
 ) -> Result<PreparedToolCall, ToolCallResult> {
+    let _names = format_context.reply_tool_names.enter();
     app_ctx.note_request();
     if let Some(trace) = phase_trace.as_mut() {
         trace.mark_setup_done();
@@ -1145,6 +1146,7 @@ fn run_tool_call_with_origin(
     mut phase_trace: Option<&mut PhaseTrace>,
     origin: CallOrigin<'_>,
 ) -> ToolCallOutcome {
+    let _names = format_context.reply_tool_names.enter();
     // The allocation tracer attributes what the call allocates, including
     // pool work that carries the label, to the tool.
     let _alloc_label = crate::alloc_trace::scope(

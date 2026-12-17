@@ -177,7 +177,10 @@ pub(super) fn prepare_inspect_lsp_batch(
                 server_key: server.clone(),
                 result: ServerAttemptResult::SpawnFailed {
                     binary: String::new(),
-                    reason: "startup wait budget exhausted; retry aft_inspect".into(),
+                    reason: format!(
+                        "startup wait budget exhausted; retry {}",
+                        aft_base::host_tool_names::reply_tool_name("aft_inspect")
+                    ),
                 },
             });
         }

@@ -1492,9 +1492,9 @@ impl CompletedRustCheck {
         if let Some(saved) = self.validated(deadline.min(Instant::now() + BUDGET)) {
             return Ok(saved);
         }
-        let running = "cargo check running for aft_inspect; retry";
+        let inspect = aft_base::host_tool_names::reply_tool_name("aft_inspect");
         if cancelled() || Instant::now() >= deadline {
-            return Err(running.into());
+            return Err(format!("cargo check running for {inspect}; retry"));
         }
         // Capture before spawning, not after receiving a progress event. This
         // also works on platforms without inode change timestamps.
@@ -1535,7 +1535,7 @@ impl CompletedRustCheck {
         if !finished || output.truncated || (!output.status.success() && !has_error) {
             self.abort();
             return Err(format!(
-                "aft_inspect: cargo check did not produce a complete diagnostic report: {}",
+                "{inspect}: cargo check did not produce a complete diagnostic report: {}",
                 output.stderr.trim()
             ));
         }
@@ -1554,21 +1554,22 @@ impl CompletedRustCheck {
         let Some(before) = before else {
             self.abort();
             if let Some(unresolved) = unresolved {
-                return Err(format!("aft_inspect: {}", unresolved.note(&self.root)));
+                return Err(format!("{inspect}: {}", unresolved.note(&self.root)));
             }
-            return Err("aft_inspect: cargo check completed, but Rust inputs cannot be fingerprinted; diagnostics are provisional".into());
+            return Err(format!("{inspect}: cargo check completed, but Rust inputs cannot be fingerprinted; diagnostics are provisional"));
         };
-        let after =
-            self.runtime
-                .capture_with_reason(&self.root, Some(&before), deadline, None, &mut unresolved)
-                .ok_or_else(|| match unresolved {
-                    Some(unresolved) => format!("aft_inspect: {}", unresolved.note(&self.root)),
-                    None => "aft_inspect: cannot validate Rust inputs after cargo check; retry"
-                        .to_string(),
-                })?;
+        let after = self
+            .runtime
+            .capture_with_reason(&self.root, Some(&before), deadline, None, &mut unresolved)
+            .ok_or_else(|| match unresolved {
+                Some(unresolved) => format!("{inspect}: {}", unresolved.note(&self.root)),
+                None => format!("{inspect}: cannot validate Rust inputs after cargo check; retry"),
+            })?;
         if cancelled() || before.files != after.files || before.digest != after.digest {
             self.abort();
-            return Err("aft_inspect: Rust inputs changed during cargo check; retry".into());
+            return Err(format!(
+                "{inspect}: Rust inputs changed during cargo check; retry"
+            ));
         }
         self.pending = Some(before);
         self.finished = true;
@@ -1577,9 +1578,11 @@ impl CompletedRustCheck {
         // scheduling even though this check has just been certified.
         let completed = self.complete_until(deadline, true);
         if cancelled() || Instant::now() >= deadline {
-            return Err("aft_inspect: cannot certify completed cargo check; retry".into());
+            return Err(format!(
+                "{inspect}: cannot certify completed cargo check; retry"
+            ));
         }
-        completed.ok_or_else(|| "aft_inspect: cannot certify completed cargo check; retry".into())
+        completed.ok_or_else(|| format!("{inspect}: cannot certify completed cargo check; retry"))
     }
 
     fn cargo(
@@ -1588,8 +1591,9 @@ impl CompletedRustCheck {
         deadline: Instant,
         cancelled: &impl Fn() -> bool,
     ) -> Result<crate::format::SubprocessOutcome, String> {
+        let inspect = aft_base::host_tool_names::reply_tool_name("aft_inspect");
         if cancelled() || Instant::now() >= deadline {
-            return Err("cargo check running for aft_inspect; retry".into());
+            return Err(format!("cargo check running for {inspect}; retry"));
         }
         let binary = self
             .runtime
@@ -1610,13 +1614,13 @@ impl CompletedRustCheck {
         crate::format::isolate_in_process_group(&mut command);
         let child = command
             .spawn()
-            .map_err(|error| format!("aft_inspect: cargo check could not start: {error}"))?;
+            .map_err(|error| format!("{inspect}: cargo check could not start: {error}"))?;
         crate::format::wait_with_deadline(child, "cargo check", deadline, cancelled).map_err(
             |error| match error {
                 crate::format::FormatError::Timeout { .. } => {
-                    "cargo check running for aft_inspect; retry".into()
+                    format!("cargo check running for {inspect}; retry")
                 }
-                _ => format!("aft_inspect: cargo check failed: {error}"),
+                _ => format!("{inspect}: cargo check failed: {error}"),
             },
         )
     }
@@ -1649,16 +1653,25 @@ impl CompletedRustCheck {
                 )?;
                 let metadata: serde_json::Value =
                     serde_json::from_str(&output.stdout).map_err(|_| {
-                        "aft_inspect: cannot resolve Cargo target directory".to_string()
+                        format!(
+                            "{}: cannot resolve Cargo target directory",
+                            aft_base::host_tool_names::reply_tool_name("aft_inspect")
+                        )
                     })?;
                 if !output.status.success() || output.truncated {
-                    return Err("aft_inspect: cannot resolve Cargo target directory".into());
+                    return Err(format!(
+                        "{}: cannot resolve Cargo target directory",
+                        aft_base::host_tool_names::reply_tool_name("aft_inspect")
+                    ));
                 }
                 let path = metadata
                     .get("target_directory")
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| {
-                        "aft_inspect: Cargo metadata has no target directory".to_string()
+                        format!(
+                            "{}: Cargo metadata has no target directory",
+                            aft_base::host_tool_names::reply_tool_name("aft_inspect")
+                        )
                     })?;
                 Ok(Some(PathBuf::from(path).join("rust-analyzer")))
             }
@@ -2181,8 +2194,12 @@ fn cargo_reports(
 ) -> Result<(BTreeMap<PathBuf, Vec<StoredDiagnostic>>, bool), String> {
     let mut finished = false;
     for line in stdout.lines() {
-        let message: serde_json::Value = serde_json::from_str(line)
-            .map_err(|_| "aft_inspect: invalid Cargo JSON diagnostic stream".to_string())?;
+        let message: serde_json::Value = serde_json::from_str(line).map_err(|_| {
+            format!(
+                "{}: invalid Cargo JSON diagnostic stream",
+                aft_base::host_tool_names::reply_tool_name("aft_inspect")
+            )
+        })?;
         if message.get("reason").and_then(serde_json::Value::as_str) == Some("build-finished") {
             finished = true;
         }

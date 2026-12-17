@@ -82,14 +82,14 @@ pub fn detect_regex_misuse(pattern: &str) -> Option<String> {
     // in C/Rust/etc., closure delimiter in Rust, alternation in regex). It
     // never matches "any of these alternatives" the way grep -E does.
     if looks_like_alternation(src) {
-        return Some(
+        return Some(format!(
             "Hint: \"|\" does NOT mean alternation in ast-grep — patterns are AST-shaped, not \
              text-shaped. ast-grep parses `|` as bitwise-or / Rust match-arm / closure delimiter \
              (depending on language), not as \"match any of these\". Options: (a) fire one \
-             ast_grep_search per alternative, (b) wrap in an enclosing AST node that captures the \
-             whole match-arm or expression, or (c) use grep with a regex like \"foo|bar\"."
-                .to_string(),
-        );
+              {} per alternative, (b) wrap in an enclosing AST node that captures the \
+              whole match-arm or expression, or (c) use grep with a regex like \"foo|bar\".",
+            aft_base::host_tool_names::reply_tool_name("ast_grep_search")
+        ));
     }
 
     None

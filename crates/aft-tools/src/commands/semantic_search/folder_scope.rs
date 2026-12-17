@@ -202,8 +202,9 @@ fn resolve(
             &req.id,
             "path_outside_root",
             format!(
-                "aft_search path is outside the configured project root while path restriction is enabled: {}",
-                root.display()
+                "{search} path is outside the configured project root while path restriction is enabled: {}",
+                root.display(),
+                search = aft_base::host_tool_names::reply_tool_name("aft_search")
             ),
         )
     };
@@ -253,11 +254,11 @@ fn resolve(
                 }
                 GitRootResolutionError::NotAGitRoot => (
                     "not_a_git_root",
-                    format!("aft_search cannot run a bounded lexical scan at this root: {raw}. Choose a narrower folder, or use grep or glob with path."),
+                    format!("{search} cannot run a bounded lexical scan at this root: {raw}. Choose a narrower folder, or use grep or glob with path.", search = aft_base::host_tool_names::reply_tool_name("aft_search")),
                 ),
                 GitRootResolutionError::ProtectedScanRoot => (
                     "not_a_git_root",
-                    format!("aft_search path must be the root of (or inside) another Git project to search: {raw}."),
+                    format!("{search} path must be the root of (or inside) another Git project to search: {raw}.", search = aft_base::host_tool_names::reply_tool_name("aft_search")),
                 ),
                 GitRootResolutionError::Other(error) => ("path_resolution_failed", error),
             };

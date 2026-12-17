@@ -78,7 +78,7 @@ fn handed_down_code_search_notice_preserves_equality_and_debug() {
     assert_eq!(
         format!("{baseline:?}"),
         format!(concat!(
-            "FormatContext {{ agent_specified_range: false, outline_mode: Text, callgraph_op: None, ",
+            "FormatContext {{ reply_tool_names: Plugin, agent_specified_range: false, outline_mode: Text, callgraph_op: None, ",
             "callgraph_include_unresolved: false, zoom_target_label: None, ast_dry_run: false, ",
             "move_file_arg: None, move_dest_arg: None, safety_op: None, safety_file_arg: None, ",
             "safety_name_arg: None, bash_output_mode: None, worker_session: false, bash_watch_available: None, ",

@@ -173,14 +173,17 @@ impl FileTool {
     }
 
     fn format(&self) -> crate::subc_format::FormatContext {
-        crate::subc_format::FormatContext::from_tool_call(
+        let mut format = crate::subc_format::FormatContext::from_tool_call(
             self.operation,
             &self.arguments,
             &self.context.project_root,
-        )
+        );
+        format.reply_tool_names = crate::host_tool_names::ReplyToolNames::Bare;
+        format
     }
 
     fn check(&self, ctx: &AppContext) -> Result<(), Response> {
+        let _names = crate::host_tool_names::ReplyToolNames::Bare.enter();
         let id = &self.context.request_id;
         if let Some(refusal) =
             crate::tool_gate::refusal_by_name(id, self.operation, &ctx.config().disabled_tools)

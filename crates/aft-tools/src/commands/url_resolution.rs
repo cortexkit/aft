@@ -13,8 +13,14 @@ use crate::url_fetch::{
 
 /// Refusal for a placeholder fetch made outside an outline or zoom call, which
 /// would have no call end to delete its private document at.
-const SECRET_FETCH_NEEDS_CALL: &str =
-    "Secret placeholder URLs can only be fetched with aft_outline or aft_zoom; nothing was fetched.";
+fn secret_fetch_needs_call() -> String {
+    use aft_base::host_tool_names::reply_tool_name;
+    format!(
+        "Secret placeholder URLs can only be fetched with {} or {}; nothing was fetched.",
+        reply_tool_name("aft_outline"),
+        reply_tool_name("aft_zoom")
+    )
+}
 
 pub(super) fn resolve_file_or_url(
     req: &RawRequest,
@@ -157,7 +163,7 @@ fn resolve_secret_fetch(
             vault.as_ref(),
             labels,
             "url_fetch_failed",
-            SECRET_FETCH_NEEDS_CALL,
+            &secret_fetch_needs_call(),
         ));
     }
     #[allow(unused_mut)]

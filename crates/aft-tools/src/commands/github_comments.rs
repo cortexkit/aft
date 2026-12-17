@@ -10,8 +10,12 @@ use crate::github_read::{
 };
 use crate::protocol::{RawRequest, Response};
 
-const SAFETY_NOTICE: &str =
-    "Comments cannot be undone with aft_safety; deleting a comment is a deliberate `gh` act.";
+fn safety_notice() -> String {
+    format!(
+        "Comments cannot be undone with {}; deleting a comment is a deliberate `gh` act.",
+        aft_base::host_tool_names::reply_tool_name("aft_safety")
+    )
+}
 
 pub(crate) use crate::github_address::{
     github_resource_not_file_message, is_github_resource_path, reject_github_resource_path,
@@ -85,7 +89,10 @@ pub(crate) fn handle_comment_write(
             "The comment was created, but its read ordinal could not be determined from the live GitHub response",
         );
     };
-    let text = format!("{comment_url}\nComment ordinal: {ordinal}\n{SAFETY_NOTICE}");
+    let text = format!(
+        "{comment_url}\nComment ordinal: {ordinal}\n{}",
+        safety_notice()
+    );
     Response::success(
         &req.id,
         serde_json::json!({
@@ -282,7 +289,7 @@ impl CommentEditTarget {
                 "comment_url": comment_url,
                 "ordinal": ordinal,
                 "replacements": replacements,
-                "text": format!("{comment_url}\nComment ordinal: {ordinal}\n{SAFETY_NOTICE}"),
+                "text": format!("{comment_url}\nComment ordinal: {ordinal}\n{}", safety_notice()),
                 "diff": crate::edit::compute_diff_info(&body, &edited_body),
                 // GitHub caps a comment body at 65,536 characters, so its diff cannot grow large.
                 "metadata": { "diff": crate::edit::build_unbounded_unified_diff(resource_spelling, &body, &edited_body) },

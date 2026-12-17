@@ -116,8 +116,9 @@ fn refusal_for_tool(
     } else {
         tool
     };
+    let reply_name = crate::host_tool_names::reply_tool_name(public_name);
     let message = format!(
-        "`{public_name}` is disabled for this session. Use an available tool or ask the person to enable it and reconnect the session."
+        "`{reply_name}` is disabled for this session. Use an available tool or ask the person to enable it and reconnect the session."
     );
     Some(Response::error_with_data(
         request_id,

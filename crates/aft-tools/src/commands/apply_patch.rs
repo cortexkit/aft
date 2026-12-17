@@ -1612,9 +1612,10 @@ fn apply_patch(
         let failed_list = failure_paths(&failures);
         let summary = if partial {
             format!(
-                "Patch partially applied — {} of {} hunk(s) succeeded. Failed: {failed_list}. Successful changes are kept; use `aft_safety` to revert if you want to abort.",
+                "Patch partially applied — {} of {} hunk(s) succeeded. Failed: {failed_list}. Successful changes are kept; use `{safety}` to revert if you want to abort.",
                 resolved.len() - failures.len(),
-                resolved.len()
+                resolved.len(),
+                safety = aft_base::host_tool_names::reply_tool_name("aft_safety")
             )
         } else {
             format!(

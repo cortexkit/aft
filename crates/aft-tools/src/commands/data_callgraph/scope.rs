@@ -191,9 +191,10 @@ fn outside(req_id: &str, path: &Path, project_root: &Path) -> Response {
         req_id,
         "path_outside_project_root",
         format!(
-            "Callgraph target is not indexed: path is outside project_root. Got: {} (project_root: {}); use grep or aft_search with pattern to find references",
+            "Callgraph target is not indexed: path is outside project_root. Got: {} (project_root: {}); use grep or {search} with pattern to find references",
             path.display(),
             project_root.display(),
+            search = aft_base::host_tool_names::reply_tool_name("aft_search"),
         ),
     )
 }

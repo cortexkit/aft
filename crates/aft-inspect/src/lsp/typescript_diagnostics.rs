@@ -40,7 +40,11 @@ impl std::fmt::Display for CertificationFailure {
             Self::InvalidResponse(detail) => ("invalid_response", detail.as_str()),
             Self::DocumentChanged => ("document_changed", "the file changed during analysis"),
         };
-        write!(f, "typescript_sync_{code}: {detail}; retry aft_inspect")
+        write!(
+            f,
+            "typescript_sync_{code}: {detail}; retry {}",
+            aft_base::host_tool_names::reply_tool_name("aft_inspect")
+        )
     }
 }
 

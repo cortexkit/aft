@@ -2322,12 +2322,22 @@ fn translate_move(args: Value, project_root: &Path) -> Result<Translated, Transl
         .get("path")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| invalid_request("aft_move: missing required param 'path'"))?;
+        .ok_or_else(|| {
+            invalid_request(format!(
+                "{name}: missing required param 'path'",
+                name = aft_base::host_tool_names::reply_tool_name("aft_move")
+            ))
+        })?;
     let destination = map_in
         .get("destination")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| invalid_request("aft_move: missing required param 'destination'"))?;
+        .ok_or_else(|| {
+            invalid_request(format!(
+                "{name}: missing required param 'destination'",
+                name = aft_base::host_tool_names::reply_tool_name("aft_move")
+            ))
+        })?;
 
     reject_github_file_target("aft_move", file_path)?;
     reject_github_file_target("aft_move", destination)?;
@@ -2352,10 +2362,12 @@ fn translate_move(args: Value, project_root: &Path) -> Result<Translated, Transl
 
 fn translate_safety(args: Value, project_root: &Path) -> Result<Translated, TranslateError> {
     let map_in = agent_args_map(args);
-    let op = map_in
-        .get("op")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid_request("aft_safety: missing required param 'op'"))?;
+    let op = map_in.get("op").and_then(Value::as_str).ok_or_else(|| {
+        invalid_request(format!(
+            "{name}: missing required param 'op'",
+            name = aft_base::host_tool_names::reply_tool_name("aft_safety")
+        ))
+    })?;
     let command = match op {
         "undo" => "undo",
         "history" => "edit_history",
@@ -2373,7 +2385,7 @@ fn translate_safety(args: Value, project_root: &Path) -> Result<Translated, Tran
         "purge" => "safety_purge",
         other => {
             return Err(invalid_request(format!(
-                "aft_safety: invalid op {other:?}; expected 'undo', 'history', 'checkpoint', 'restore', 'list', or 'purge'"
+                "{name}: invalid op {other:?}; expected 'undo', 'history', 'checkpoint', 'restore', 'list', or 'purge'", name = aft_base::host_tool_names::reply_tool_name("aft_safety")
             )));
         }
     };
@@ -2391,7 +2403,12 @@ fn translate_safety(args: Value, project_root: &Path) -> Result<Translated, Tran
         let path = value
             .as_str()
             .filter(|path| !path.is_empty())
-            .ok_or_else(|| invalid_request("aft_safety: paths must be non-empty strings"))?;
+            .ok_or_else(|| {
+                invalid_request(format!(
+                    "{name}: paths must be non-empty strings",
+                    name = aft_base::host_tool_names::reply_tool_name("aft_safety")
+                ))
+            })?;
         reject_github_file_target("aft_safety", path)?;
         Ok(Value::String(
             resolve_path_from_project_root(project_root, path)
@@ -3047,6 +3064,43 @@ fn translate_inspect(args: Value, project_root: &Path) -> Result<Translated, Tra
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reply_catalog_translation_errors() {
+        use aft_base::host_tool_names::ReplyToolNames::{Bare, Plugin};
+        let cases = [
+            ("head", Bare, "move", "safety"),
+            ("plugin", Plugin, "aft_move", "aft_safety"),
+            ("worker", Bare, "move", "safety"),
+        ];
+        for (catalog, names, move_name, safety_name) in cases {
+            let _names = names.enter();
+            for (wire, args, expected) in [
+                (
+                    "move",
+                    serde_json::json!({}),
+                    format!("{move_name}: missing required param 'path'"),
+                ),
+                (
+                    "move",
+                    serde_json::json!({"filePath":"a"}),
+                    format!("{move_name}: missing required param 'destination'"),
+                ),
+                (
+                    "safety",
+                    serde_json::json!({}),
+                    format!("{safety_name}: missing required param 'op'"),
+                ),
+            ] {
+                let result = super::subc_translate(wire, &args, std::path::Path::new("."));
+                assert_eq!(
+                    result.err().expect("missing parameter").message,
+                    expected,
+                    "{catalog}"
+                );
+            }
+        }
+    }
+
     use super::*;
 
     /// Compares by path components, so Windows separators in the translated

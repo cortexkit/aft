@@ -431,7 +431,10 @@ fn format_url_outline(
     if no_headings {
         text.push_str("No headings found on this page.");
     } else {
-        text.push_str("Sections are read with aft_zoom using the same url plus a heading.");
+        text.push_str(&format!(
+            "Sections are read with {} using the same url plus a heading.",
+            aft_base::host_tool_names::reply_tool_name("aft_zoom")
+        ));
     }
     if !no_headings || !contents.is_empty() {
         text.push_str("\n\n");

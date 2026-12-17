@@ -5,11 +5,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use aft_base::host_tool_names::{reply_tool_name, ReplyToolNames};
+
 use super::diagnostics_host::DiagnosticsHost;
 use super::job::{language_name, InspectSnapshot, JobOutcome, JobScope};
 use super::scoped_diagnostics_sweep::{
-    producer_keys_for_file, sweep_scoped_files, sweep_scoped_files_in_pass, ScopedSweep,
-    SCOPED_SWEEP_FILE_CAP, STILL_CHECKING_REASON,
+    producer_keys_for_file, still_checking_reason, sweep_scoped_files, sweep_scoped_files_in_pass,
+    ScopedSweep, SCOPED_SWEEP_FILE_CAP,
 };
 use crate::config::{
     Config, MAX_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MIN_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
@@ -43,16 +45,35 @@ pub const RUST_CHECK_CERTIFICATION_PENDING_REASON: &str =
 /// Why diagnostics are unknown after inspect's own `cargo check` finished in
 /// this request but the follow-up check that the Rust inputs did not change
 /// meanwhile ran out of time. The next request reuses the saved result.
-pub(crate) const EXPLICIT_CHECK_UNVERIFIED_REASON: &str = "cargo check for aft_inspect completed, but Rust inputs could not be re-verified before the inspect deadline; retry aft_inspect";
+fn explicit_check_unverified_reason() -> String {
+    let inspect = reply_tool_name("aft_inspect");
+    format!("cargo check for {inspect} completed, but Rust inputs could not be re-verified before the inspect deadline; retry {inspect}")
+}
 
-const EXPLICIT_CHECK_RUNNING_REASON: &str = "cargo check running for aft_inspect; retry";
+fn explicit_check_running_reason() -> String {
+    format!(
+        "cargo check running for {}; retry",
+        reply_tool_name("aft_inspect")
+    )
+}
 
 /// Reason for a file whose diagnostics don't yet match its current content.
 /// It names a coverage gap and is never used as a checked-clean fallback.
 /// Agents see this text, so changing it needs product approval.
 #[doc(hidden)]
-pub const CURRENT_CONTENT_UNVERIFIED_REASON: &str =
-    "no diagnostics for the current file content arrived in time; retry aft_inspect";
+pub fn current_content_unverified_reason() -> &'static str {
+    // Coverage rows borrow the same reason for many files. Keep one copy per
+    // spelling rather than allocating a separate reason string for each row.
+    static TEXT: std::sync::LazyLock<[String; 2]> = std::sync::LazyLock::new(|| {
+        [ReplyToolNames::Plugin, ReplyToolNames::Bare].map(|names| {
+            format!(
+                "no diagnostics for the current file content arrived in time; retry {}",
+                names.name("aft_inspect")
+            )
+        })
+    });
+    &TEXT[usize::from(ReplyToolNames::current() == ReplyToolNames::Bare)]
+}
 
 const NO_DIAGNOSTICS_PRODUCER_REASON: &str = "no LSP producer is registered for this file type";
 #[doc(hidden)]
@@ -73,8 +94,9 @@ pub enum InspectProducerWaitGap {
 #[doc(hidden)]
 pub fn indexing_wait_reason(elapsed: Duration) -> String {
     format!(
-        "still indexing after {:.1}s; retry aft_inspect after the server settles",
-        elapsed.as_secs_f64()
+        "still indexing after {:.1}s; retry {} after the server settles",
+        elapsed.as_secs_f64(),
+        reply_tool_name("aft_inspect")
     )
 }
 
@@ -110,14 +132,16 @@ pub fn start_inspect_rust_checks(
             let worker_policy = worker_policy.clone();
             let (sender, outcome) = std::sync::mpsc::sync_channel(1);
             let cancellation = crate::executor::current_job_cancellation();
+            let reply_names = ReplyToolNames::current();
             // A thread that cannot start drops the sender, which the
             // diagnostics phase reports as a check that stopped without a result.
             let _ = std::thread::Builder::new()
                 .name("aft-inspect-cargo-check".into())
                 .spawn(move || {
+                    let _names = reply_names.enter();
                     let _cancellation = cancellation.map(crate::executor::install_job_cancellation);
                     let result = match check.try_lock_until(deadline) {
-                        None => (Err(EXPLICIT_CHECK_RUNNING_REASON.to_string()), Vec::new()),
+                        None => (Err(explicit_check_running_reason()), Vec::new()),
                         Some(mut check) => {
                             let result = check.run_for_inspect(deadline, || {
                                 worker_policy.is_worker()
@@ -418,12 +442,15 @@ fn collect_diagnostics_category(
                 explicit_check_reasons.insert(check.key, reason);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                explicit_check_reasons.insert(check.key, EXPLICIT_CHECK_RUNNING_REASON.into());
+                explicit_check_reasons.insert(check.key, explicit_check_running_reason());
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 explicit_check_reasons.insert(
                     check.key,
-                    "aft_inspect: cargo check stopped without a result; retry aft_inspect".into(),
+                    format!(
+                        "{inspect}: cargo check stopped without a result; retry {inspect}",
+                        inspect = reply_tool_name("aft_inspect")
+                    ),
                 );
             }
         }
@@ -645,14 +672,14 @@ fn collect_diagnostics_category(
                 }
                 let causes = if keys.is_empty() {
                     vec![CoverageCause::unattributed(
-                        CURRENT_CONTENT_UNVERIFIED_REASON,
+                        current_content_unverified_reason(),
                     )]
                 } else {
                     keys.iter()
                         .map(|key| {
                             CoverageCause::for_producer(
                                 key,
-                                CURRENT_CONTENT_UNVERIFIED_REASON.into(),
+                                current_content_unverified_reason().into(),
                             )
                         })
                         .collect()
@@ -661,7 +688,7 @@ fn collect_diagnostics_category(
                     .scope_coverage_gaps
                     .extend(causes.into_iter().map(|cause| ScopedCoverageGap {
                         file: file.clone(),
-                        reason: CURRENT_CONTENT_UNVERIFIED_REASON,
+                        reason: current_content_unverified_reason(),
                         cause,
                     }));
             }
@@ -691,7 +718,7 @@ fn collect_diagnostics_category(
     // must say the check finished rather than that one is still required.
     for key in explicit_checks_completed {
         if !saved.contains_key(&key) && !explicit_check_reasons.contains_key(&key) {
-            explicit_check_reasons.insert(key, EXPLICIT_CHECK_UNVERIFIED_REASON.to_string());
+            explicit_check_reasons.insert(key, explicit_check_unverified_reason());
         }
     }
     for (key, check) in saved {
@@ -1041,15 +1068,18 @@ fn collect_warm_batch(
                         .authoritative_empty_producers
                         .insert(server_id(server));
                 } else if !reported {
-                    let reason = "producer exited without an authoritative diagnostic result; retry aft_inspect";
+                    let reason = format!(
+                        "producer exited without an authoritative diagnostic result; retry {}",
+                        reply_tool_name("aft_inspect")
+                    );
                     collection
                         .producer_failures
-                        .insert(server_id(server), reason.into());
+                        .insert(server_id(server), reason.clone());
                     // Keyed by server as well, so the gap row names the
                     // workspace root like every other failed-producer row.
                     collection
                         .producer_failures_by_key
-                        .insert(server.clone(), reason.into());
+                        .insert(server.clone(), reason);
                 }
             }
             // Pyright's in-process refresh can still be reporting workspace
@@ -1252,7 +1282,7 @@ pub fn scope_walk_gap() -> Value {
     serde_json::json!({
         "kind": "analysis_incomplete",
         "producer": "scoped file walk",
-        "reason": "scope_walk_truncated: the scoped file walk reached its entry limit or deadline; file counts are lower bounds and unvisited files remain unchecked; narrow scope or retry aft_inspect",
+        "reason": format!("scope_walk_truncated: the scoped file walk reached its entry limit or deadline; file counts are lower bounds and unvisited files remain unchecked; narrow scope or retry {}", reply_tool_name("aft_inspect")),
     })
 }
 
@@ -1538,8 +1568,8 @@ impl DiagnosticsCollection {
                 continue;
             } else {
                 (
-                    CURRENT_CONTENT_UNVERIFIED_REASON,
-                    CURRENT_CONTENT_UNVERIFIED_REASON,
+                    current_content_unverified_reason(),
+                    current_content_unverified_reason(),
                 )
             };
             self.scope_coverage_gaps.push(ScopedCoverageGap {
@@ -1658,7 +1688,7 @@ impl DiagnosticsCollection {
                         reason: {
                             let reason = manager.lock().rust_check_running_reason(&key);
                             if reason == RUST_CHECK_RUNNING_REASON {
-                                STILL_CHECKING_REASON.to_string()
+                                still_checking_reason()
                             } else {
                                 reason
                             }
@@ -1708,11 +1738,11 @@ impl DiagnosticsCollection {
             {
                 self.scope_coverage_gaps.push(ScopedCoverageGap {
                     file: file.clone(),
-                    reason: CURRENT_CONTENT_UNVERIFIED_REASON,
+                    reason: current_content_unverified_reason(),
                     cause: sweep
                         .and_then(|sweep| sweep_cause(sweep, file))
                         .unwrap_or_else(|| {
-                            CoverageCause::unattributed(CURRENT_CONTENT_UNVERIFIED_REASON)
+                            CoverageCause::unattributed(current_content_unverified_reason())
                         }),
                 });
                 continue;
@@ -2615,11 +2645,11 @@ mod payload_count_tests {
         for key in [&rust, &custom, &other_rust] {
             collected.scope_coverage_gaps.push(ScopedCoverageGap {
                 file: file.clone(),
-                reason: super::CURRENT_CONTENT_UNVERIFIED_REASON,
+                reason: super::current_content_unverified_reason(),
                 cause: CoverageCause {
                     producer: Some(super::server_id(key)),
                     root: Some(key.root.clone()),
-                    reason: super::CURRENT_CONTENT_UNVERIFIED_REASON.into(),
+                    reason: super::current_content_unverified_reason().into(),
                     reason_code: None,
                 },
             });
@@ -2704,11 +2734,11 @@ mod payload_count_tests {
         assert_eq!(collected.diagnostics.len(), 1);
         collected.scope_coverage_gaps.push(ScopedCoverageGap {
             file: file.clone(),
-            reason: super::CURRENT_CONTENT_UNVERIFIED_REASON,
+            reason: super::current_content_unverified_reason(),
             cause: CoverageCause {
                 producer: Some(super::server_id(&rust)),
                 root: Some(rust.root.clone()),
-                reason: super::CURRENT_CONTENT_UNVERIFIED_REASON.into(),
+                reason: super::current_content_unverified_reason().into(),
                 reason_code: None,
             },
         });

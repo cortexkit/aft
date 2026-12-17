@@ -1667,7 +1667,10 @@ pub(crate) fn handle_github_zoom(
             return Response::error(
                 &req.id,
                 "invalid_resource",
-                "Use read for diffs; aft_zoom does not support diff links",
+                format!(
+                    "Use read for diffs; {} does not support diff links",
+                    aft_base::host_tool_names::reply_tool_name("aft_zoom")
+                ),
             )
         }
         Ok(resource) if resource.comment_selector.is_none() => resource,

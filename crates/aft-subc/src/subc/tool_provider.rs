@@ -4763,6 +4763,21 @@ impl CallerRole {
 /// [`resolve_caller_role`]).
 pub(crate) const UNSCOPED_DEFAULT_PRESET: CatalogPreset = CatalogPreset::Head;
 
+/// Runner catalogs use bare names. A presetless plugin call retains its
+/// registered names even when it is a plugin subagent's call.
+pub(super) fn reply_tool_names(
+    role: RouteRole,
+    preset: Option<&str>,
+) -> crate::host_tool_names::ReplyToolNames {
+    use crate::host_tool_names::ReplyToolNames;
+
+    if role == RouteRole::ToolProviderV1 || preset.is_some() {
+        ReplyToolNames::Bare
+    } else {
+        ReplyToolNames::Plugin
+    }
+}
+
 /// The one place a tool call's preset becomes the role it runs under.
 ///
 /// `preset` is the call's `ToolCallRequest.preset` (subc-protocol 0.29), the
@@ -10412,6 +10427,43 @@ pub(in crate::subc) mod route_tests {
                 outcomes.push(outcome);
             }
             assert_eq!(outcomes[0], outcomes[1], "{plugin}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reply_catalog_diff_refusal_uses_the_served_name() {
+        let _guard = EXCHANGE_LOCK.lock().await;
+        for (role, preset, name, zoom) in [
+            (RouteRole::ToolProviderV1, Some("head"), "aft_zoom", "zoom"),
+            (RouteRole::Legacy, None, "zoom", "aft_zoom"),
+            (RouteRole::ToolProviderV1, Some("worker"), "zoom", "zoom"),
+        ] {
+            let mut call = json!({"name": name, "arguments": {
+                "batch": [{"target": "pr://example/project/42/diff/src/lib.rs", "symbols": "1"}]
+            }});
+            if let Some(preset) = preset {
+                call["preset"] = json!(preset);
+            } else {
+                call["worker_session"] = json!(true);
+            }
+            let (_dir, root) = test_support::test_root("reply-catalog-diff-refusal");
+            let mut identity = test_support::route_identity(&root, "reply-catalog-diff-refusal");
+            Arc::get_mut(&mut identity.0).unwrap().role = role;
+            let reply = exchange_with_actor(
+                call,
+                identity,
+                test_support::test_ctx(),
+                &Arc::new(DispatchPathMetrics::new()),
+                |req, ctx| crate::commands::zoom::handle_zoom(&req, ctx),
+            )
+            .await;
+            let body = String::from_utf8_lossy(&reply.body);
+            assert!(
+                body.contains(&format!(
+                    "Use read for diffs; {zoom} does not support diff links"
+                )),
+                "{role:?} {preset:?}: {body}"
+            );
         }
     }
 

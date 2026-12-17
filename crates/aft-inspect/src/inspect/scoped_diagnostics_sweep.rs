@@ -43,20 +43,22 @@ const PULL_WINDOW: usize = 16;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Why a file the sweep opened still has no report when the budget ran out.
-pub(crate) const NO_PUBLISH_REASON: &str =
-    super::diagnostics_category::CURRENT_CONTENT_UNVERIFIED_REASON;
+use super::diagnostics_category::current_content_unverified_reason as no_publish_reason;
+use aft_base::host_tool_names::reply_tool_name;
 
 /// Why a scoped file is unknown when its document is open in a server, the
 /// file changed on disk since AFT last sent the server its text, and sending
 /// the current text failed (the file is not valid UTF-8 text, or the server
 /// rejected the change). The server's analysis describes the older text.
-pub(crate) const DRIFT_RESYNC_FAILED_REASON: &str =
-    "changed on disk since the server last analyzed it, and AFT could not send it the current text; retry aft_inspect";
+fn drift_resync_failed_reason() -> String {
+    format!("changed on disk since the server last analyzed it, and AFT could not send it the current text; retry {}", reply_tool_name("aft_inspect"))
+}
 
 /// Why Rust files are incomplete while rust-analyzer's check of the current
 /// files is running, or was expected and never began.
-pub(crate) const STILL_CHECKING_REASON: &str =
-    "still checking: rust-analyzer's cargo check of the current files had not finished within the inspect budget, so compiler errors may be missing or out of date; retry aft_inspect";
+pub(crate) fn still_checking_reason() -> String {
+    format!("still checking: rust-analyzer's cargo check of the current files had not finished within the inspect budget, so compiler errors may be missing or out of date; retry {}", reply_tool_name("aft_inspect"))
+}
 
 /// The servers that would analyze `file`, keyed the way the language-server
 /// manager keys running servers (server kind plus workspace root).
@@ -139,8 +141,7 @@ impl ScopedSweep {
                     Some(*hash) != crate::lsp::document::file_content_hash(&key.0)
                 })
             {
-                *result =
-                    Err(super::diagnostics_category::CURRENT_CONTENT_UNVERIFIED_REASON.into());
+                *result = Err(no_publish_reason().into());
             }
         }
     }
@@ -276,7 +277,7 @@ fn repull_on_new_server(
         return Err(if manager.lock().server_is_starting(key) {
             START_IN_PROGRESS_REASON.into()
         } else {
-            NO_PUBLISH_REASON.into()
+            no_publish_reason().into()
         });
     }
     match manager
@@ -310,7 +311,7 @@ fn repull_on_new_server(
         }
         let now = Instant::now();
         if now >= deadline || cancellation_requested() {
-            return Err(NO_PUBLISH_REASON.into());
+            return Err(no_publish_reason().into());
         }
         std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
     }
@@ -441,8 +442,10 @@ pub(crate) fn sweep_scoped_files_in_pass(
                     file.clone(),
                     (
                         keys[0].clone(),
-                        "background document diagnostics are still in flight; retry aft_inspect"
-                            .into(),
+                        format!(
+                            "background document diagnostics are still in flight; retry {}",
+                            reply_tool_name("aft_inspect")
+                        ),
                     ),
                 );
             }
@@ -494,7 +497,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
             for key in keys {
                 sweep
                     .unanswered
-                    .insert(file.clone(), (key.clone(), NO_PUBLISH_REASON.to_string()));
+                    .insert(file.clone(), (key.clone(), no_publish_reason().to_string()));
             }
             continue;
         }
@@ -522,13 +525,12 @@ pub(crate) fn sweep_scoped_files_in_pass(
                 {
                     true
                 } else {
-                    sweep.unanswered.insert(
-                        file.clone(),
-                        ((*key).clone(), DRIFT_RESYNC_FAILED_REASON.to_string()),
-                    );
+                    sweep
+                        .unanswered
+                        .insert(file.clone(), ((*key).clone(), drift_resync_failed_reason()));
                     sweep.requested_reports.insert(
                         (file.clone(), (*key).clone()),
-                        Err(DRIFT_RESYNC_FAILED_REASON.into()),
+                        Err(drift_resync_failed_reason()),
                     );
                     false
                 }
@@ -628,7 +630,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
                     file.clone(),
                     key,
                     epoch_before,
-                    NO_PUBLISH_REASON.to_string(),
+                    no_publish_reason().to_string(),
                 ));
                 continue;
             }
@@ -665,7 +667,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
             if Instant::now() >= deadline || cancellation_requested() {
                 sweep
                     .unanswered
-                    .insert(file.clone(), (key.clone(), NO_PUBLISH_REASON.to_string()));
+                    .insert(file.clone(), (key.clone(), no_publish_reason().to_string()));
                 continue;
             }
             let mut lsp = manager.lock();
@@ -693,7 +695,10 @@ pub(crate) fn sweep_scoped_files_in_pass(
             {
                 sweep.requested_reports.insert(
                     (file.clone(), key.clone()),
-                    Err("document diagnostics request has not completed; retry aft_inspect".into()),
+                    Err(format!(
+                        "document diagnostics request has not completed; retry {}",
+                        reply_tool_name("aft_inspect")
+                    )),
                 );
             }
             match lsp.begin_document_pull(key, file, deadline) {
@@ -825,7 +830,10 @@ pub(crate) fn sweep_scoped_files_in_pass(
             for (file, key, before) in newly_registered {
                 sweep.requested_reports.insert(
                     (file.clone(), key.clone()),
-                    Err("document diagnostics request has not completed; retry aft_inspect".into()),
+                    Err(format!(
+                        "document diagnostics request has not completed; retry {}",
+                        reply_tool_name("aft_inspect")
+                    )),
                 );
                 match pull_unlocked(ctx, &key, &file, deadline) {
                     Ok((
@@ -862,21 +870,21 @@ pub(crate) fn sweep_scoped_files_in_pass(
                     // This request cannot use a report that settles after its budget.
                     sweep
                         .requested_reports
-                        .insert((file.clone(), key.clone()), Err(NO_PUBLISH_REASON.into()));
+                        .insert((file.clone(), key.clone()), Err(no_publish_reason().into()));
                 }
-                let reason = if lsp.diagnostic_epoch(&key, &file).is_none() {
-                    NO_PUBLISH_REASON
-                } else if !lsp.analysis_progress_certifies_file(&key, &file) {
-                    "analysis_progress_pending: the server has not completed analysis after didOpen; retry aft_inspect"
+                let reason = if lsp.diagnostic_epoch(&key, &file).is_some()
+                    && !lsp.analysis_progress_certifies_file(&key, &file)
+                {
+                    format!("analysis_progress_pending: the server has not completed analysis after didOpen; retry {}", reply_tool_name("aft_inspect"))
                 } else {
-                    NO_PUBLISH_REASON
+                    no_publish_reason().to_string()
                 };
-                sweep.unanswered.insert(file, (key, reason.to_string()));
+                sweep.unanswered.insert(file, (key, reason));
             }
             sweep.still_checking = checking.into_iter().chain(unreported).collect();
             for (file, keys) in &selected {
                 if let Some(key) = keys.iter().find(|key| analysis_pending.contains(*key)) {
-                    sweep.unanswered.insert(file.clone(), (key.clone(), "analysis_progress_pending: the server has not completed analysis of its published reports; retry aft_inspect".into()));
+                    sweep.unanswered.insert(file.clone(), (key.clone(), format!("analysis_progress_pending: the server has not completed analysis of its published reports; retry {}", reply_tool_name("aft_inspect"))));
                 }
             }
             break;
@@ -949,10 +957,10 @@ pub(crate) fn sweep_scoped_files_in_pass(
             sweep.failed_rust_pulls.insert(file.clone());
         }
         let reason = if Instant::now() >= deadline {
-            NO_PUBLISH_REASON.to_string()
+            no_publish_reason().to_string()
         } else {
             format!(
-                "the server did not answer the diagnostics request within the inspect budget ({failure}); retry aft_inspect"
+                "the server did not answer the diagnostics request within the inspect budget ({failure}); retry {}", reply_tool_name("aft_inspect")
             )
         };
         sweep.unanswered.insert(file, (key, reason));
@@ -975,7 +983,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
                 {
                     sweep
                         .unanswered
-                        .insert(file, (key, NO_PUBLISH_REASON.to_string()));
+                        .insert(file, (key, no_publish_reason().to_string()));
                     continue;
                 }
                 lsp.store_pull_push_union(&key, &file, diagnostics);
