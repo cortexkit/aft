@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::context::AppContext;
@@ -23,6 +24,43 @@ struct ConflictRegion {
     start_line: usize,
     /// 1-based line number of the `>>>>>>>` marker.
     end_line: usize,
+    base_marker: Option<usize>,
+    separator: Option<usize>,
+}
+
+#[derive(serde::Serialize)]
+struct ConflictSpan {
+    start_line: usize,
+    end_line: usize,
+    ours_lines: usize,
+    theirs_lines: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_lines: Option<usize>,
+}
+
+impl ConflictRegion {
+    fn ours(&self) -> Range<usize> {
+        self.start_line + 1..self.base_marker.or(self.separator).unwrap_or(self.end_line)
+    }
+
+    fn theirs(&self) -> Range<usize> {
+        self.separator.map_or(self.end_line, |line| line + 1)..self.end_line
+    }
+
+    fn base(&self) -> Option<Range<usize>> {
+        self.base_marker
+            .map(|line| line + 1..self.separator.unwrap_or(self.end_line))
+    }
+
+    fn span(&self) -> ConflictSpan {
+        ConflictSpan {
+            start_line: self.start_line,
+            end_line: self.end_line,
+            ours_lines: self.ours().len(),
+            theirs_lines: self.theirs().len(),
+            base_lines: self.base().map(|lines| lines.len()),
+        }
+    }
 }
 
 /// Resolve the git toplevel containing `base_path`, which may be a file or directory.
@@ -198,22 +236,30 @@ fn discover_conflicted_files(
     Ok((toplevel, files, unmerged_files, sweep_error))
 }
 
-/// Parse a file's content and find all conflict regions (marker line numbers).
+/// Parse a file's content and find all conflict regions and their side boundaries.
 fn find_conflict_regions(content: &str) -> Vec<ConflictRegion> {
     let mut regions = Vec::new();
-    let mut current_start: Option<usize> = None;
+    let mut current: Option<ConflictRegion> = None;
 
     for (idx, line) in content.lines().enumerate() {
         let line_num = idx + 1; // 1-based
         if line.starts_with("<<<<<<<") {
-            current_start = Some(line_num);
-        } else if line.starts_with(">>>>>>>") {
-            if let Some(start) = current_start {
-                regions.push(ConflictRegion {
-                    start_line: start,
-                    end_line: line_num,
-                });
-                current_start = None;
+            current = Some(ConflictRegion {
+                start_line: line_num,
+                end_line: line_num,
+                base_marker: None,
+                separator: None,
+            });
+        } else if let Some(region) = &mut current {
+            if line.starts_with(">>>>>>>") {
+                region.end_line = line_num;
+                regions.extend(current.take());
+            } else if region.separator.is_none() {
+                if region.base_marker.is_none() && line.starts_with("|||||||") {
+                    region.base_marker = Some(line_num);
+                } else if line.len() >= 7 && line.bytes().all(|byte| byte == b'=') {
+                    region.separator = Some(line_num);
+                }
             }
         }
     }
@@ -302,6 +348,7 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
             "conflict_count": 0,
             "unmerged_count": unmerged_files.len(),
             "checked_root": checked_root,
+            "files": [],
         });
         if let Some(sweep_error) = sweep_error {
             if let Some(data) = data.as_object_mut() {
@@ -313,6 +360,7 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
     }
 
     let mut sections = Vec::new();
+    let mut files_with_regions = Vec::new();
     let mut total_conflicts = 0;
     let mut files_with_conflicts = 0;
     let mut possible_regions = 0;
@@ -368,6 +416,11 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
             possible_regions += regions.len();
         }
 
+        files_with_regions.push(serde_json::json!({
+            "file": display_path,
+            "unmerged": unmerged,
+            "regions": regions.iter().map(ConflictRegion::span).collect::<Vec<_>>(),
+        }));
         sections.push(FileSection::from_regions(
             &display_path,
             &content,
@@ -428,6 +481,7 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
         "conflict_count": total_conflicts,
         "unmerged_count": unmerged_files.len(),
         "checked_root": checked_root,
+        "files": files_with_regions,
     });
     if let Some(data) = data.as_object_mut() {
         if let Some(envelope) = envelope {
