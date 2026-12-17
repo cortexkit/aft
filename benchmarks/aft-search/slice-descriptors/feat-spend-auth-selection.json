@@ -1,8 +1,9 @@
 {
-  "slice_class": "non_ranking",
+  "slice_class": "engine_unwired",
   "targeted_mechanism": "none",
   "kind": "harness",
-  "fixtures": ["harness-goldens"],
-  "slices": ["spend-usage-reporter"],
-  "note": "Spend usage records sent to the Spending Tracker no longer carry a charge basis and name the paying vault credential as auth_selection; the Tracker values each call from the vault's record for that credential. Search ranking and routing are unchanged."
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "note": "Spend usage records sent to the Spending Tracker no longer carry a charge basis and name the paying vault credential as auth_selection. Off the search path: requests, ranking, routing and agent-visible responses are unchanged."
 }
