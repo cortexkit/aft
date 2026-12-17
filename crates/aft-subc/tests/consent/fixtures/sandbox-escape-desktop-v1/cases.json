@@ -1,0 +1,434 @@
+{
+  "decline": {
+    "answer": {
+      "method": "consent.answer",
+      "params": {
+        "choiceId": "decline",
+        "clientFeatures": [
+          "sandbox-escape-approval"
+        ],
+        "elicitationId": "el_4"
+      },
+      "reply": {
+        "body": {
+          "result": {
+            "alreadyAnswered": false,
+            "elicitation": {
+              "answeredAtMs": 1800000000000,
+              "answeredChoiceId": "decline",
+              "answeredSurface": "operator_app",
+              "createdAtMs": 1800000000000,
+              "default": "decline",
+              "elicitationId": "el_4",
+              "expiresAtMs": 1800000600000,
+              "facts": [],
+              "kind": "sandbox_escape",
+              "lateExecution": "notify_only",
+              "materialDamage": false,
+              "onExpiry": "deny",
+              "options": [
+                {
+                  "effect": "grant",
+                  "id": "run_once",
+                  "label": "Run once"
+                },
+                {
+                  "effect": "decline",
+                  "id": "decline",
+                  "label": "Don't run"
+                }
+              ],
+              "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+              "requesterLabel": "reserved:aft",
+              "requesterName": "Agent Foundational Toolkit",
+              "sandboxEscape": {
+                "background": false,
+                "call_key": "decline",
+                "command": "printf '%s\\n' 'Garden inventory'",
+                "cwd": "/example/orchard",
+                "escapes_level": "standard",
+                "expires_in_ms": 600000,
+                "reason": "Show the inventory report in the example folder.",
+                "shell": "/example/bin/sh"
+              },
+              "scope": {},
+              "state": "answered",
+              "subject": {
+                "agentId": "agent-alf",
+                "headAgentId": "agent-alf",
+                "label": "ALF"
+              },
+              "target": {
+                "kind": "sandbox_escape",
+                "label": "Shell command"
+              },
+              "title": "Run one command outside the sandbox?",
+              "urgency": "normal"
+            },
+            "ok": true
+          }
+        },
+        "frame_type": "response"
+      }
+    },
+    "requester_get": {
+      "method": "consent.get",
+      "params": {
+        "elicitation_id": "el_4"
+      },
+      "reply": {
+        "body": {
+          "result": {
+            "answered_at_ms": 1800000000000,
+            "answered_choice_id": "decline",
+            "answered_surface": "operator_app",
+            "created_at_ms": 1800000000000,
+            "default": "decline",
+            "elicitation_id": "el_4",
+            "expires_at_ms": 1800000600000,
+            "facts": [],
+            "kind": "sandbox_escape",
+            "late_execution": "notify_only",
+            "material_damage": false,
+            "on_expiry": "deny",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "run_once",
+                "label": "Run once"
+              },
+              {
+                "effect": "decline",
+                "id": "decline",
+                "label": "Don't run"
+              }
+            ],
+            "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+            "requester_label": "reserved:aft",
+            "sandbox_escape": {
+              "background": false,
+              "call_key": "decline",
+              "command": "printf '%s\\n' 'Garden inventory'",
+              "cwd": "/example/orchard",
+              "escapes_level": "standard",
+              "expires_in_ms": 600000,
+              "reason": "Show the inventory report in the example folder.",
+              "shell": "/example/bin/sh"
+            },
+            "scope": {},
+            "state": "answered",
+            "subject": {
+              "agent_id": "agent-alf",
+              "head_agent_id": "agent-alf",
+              "label": "ALF"
+            },
+            "target": {
+              "kind": "sandbox_escape",
+              "label": "Shell command"
+            },
+            "title": "Run one command outside the sandbox?",
+            "urgency": "normal"
+          }
+        },
+        "frame_type": "response"
+      }
+    }
+  },
+  "run-once-confirmed": {
+    "answer": {
+      "method": "consent.answer",
+      "params": {
+        "choiceId": "run_once",
+        "clientFeatures": [
+          "sandbox-escape-approval"
+        ],
+        "elicitationId": "el_1"
+      },
+      "reply": {
+        "body": {
+          "result": {
+            "alreadyAnswered": false,
+            "elicitation": {
+              "answeredAtMs": 1800000000000,
+              "answeredChoiceId": "run_once",
+              "answeredSurface": "operator_app",
+              "createdAtMs": 1800000000000,
+              "default": "decline",
+              "elicitationId": "el_1",
+              "expiresAtMs": 1800000600000,
+              "facts": [],
+              "kind": "sandbox_escape",
+              "lateExecution": "notify_only",
+              "materialDamage": false,
+              "onExpiry": "deny",
+              "options": [
+                {
+                  "effect": "grant",
+                  "id": "run_once",
+                  "label": "Run once"
+                },
+                {
+                  "effect": "decline",
+                  "id": "decline",
+                  "label": "Don't run"
+                }
+              ],
+              "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+              "requesterLabel": "reserved:aft",
+              "requesterName": "Agent Foundational Toolkit",
+              "sandboxEscape": {
+                "background": false,
+                "call_key": "run-once-confirmed",
+                "command": "printf '%s\\n' 'Garden inventory'",
+                "cwd": "/example/orchard",
+                "escapes_level": "standard",
+                "expires_in_ms": 600000,
+                "reason": "Show the inventory report in the example folder.",
+                "shell": "/example/bin/sh"
+              },
+              "scope": {},
+              "state": "answered",
+              "subject": {
+                "agentId": "agent-alf",
+                "headAgentId": "agent-alf",
+                "label": "ALF"
+              },
+              "target": {
+                "kind": "sandbox_escape",
+                "label": "Shell command"
+              },
+              "title": "Run one command outside the sandbox?",
+              "urgency": "normal"
+            },
+            "ok": true
+          }
+        },
+        "frame_type": "response"
+      }
+    },
+    "operator_confirm": {
+      "op": "operator.confirm",
+      "route_channel": 17,
+      "route_epoch": 29,
+      "summary": "Run the command shown in Alfonso once, outside the sandbox"
+    },
+    "requester_get": {
+      "method": "consent.get",
+      "params": {
+        "elicitation_id": "el_1"
+      },
+      "reply": {
+        "body": {
+          "result": {
+            "answered_at_ms": 1800000000000,
+            "answered_choice_id": "run_once",
+            "answered_surface": "operator_app",
+            "created_at_ms": 1800000000000,
+            "default": "decline",
+            "elicitation_id": "el_1",
+            "expires_at_ms": 1800000600000,
+            "facts": [],
+            "kind": "sandbox_escape",
+            "late_execution": "notify_only",
+            "material_damage": false,
+            "on_expiry": "deny",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "run_once",
+                "label": "Run once"
+              },
+              {
+                "effect": "decline",
+                "id": "decline",
+                "label": "Don't run"
+              }
+            ],
+            "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+            "requester_label": "reserved:aft",
+            "sandbox_escape": {
+              "background": false,
+              "call_key": "run-once-confirmed",
+              "command": "printf '%s\\n' 'Garden inventory'",
+              "cwd": "/example/orchard",
+              "escapes_level": "standard",
+              "expires_in_ms": 600000,
+              "reason": "Show the inventory report in the example folder.",
+              "shell": "/example/bin/sh"
+            },
+            "scope": {},
+            "state": "answered",
+            "subject": {
+              "agent_id": "agent-alf",
+              "head_agent_id": "agent-alf",
+              "label": "ALF"
+            },
+            "target": {
+              "kind": "sandbox_escape",
+              "label": "Shell command"
+            },
+            "title": "Run one command outside the sandbox?",
+            "urgency": "normal"
+          }
+        },
+        "frame_type": "response"
+      }
+    }
+  },
+  "run-once-declined": {
+    "answer": {
+      "method": "consent.answer",
+      "params": {
+        "choiceId": "run_once",
+        "clientFeatures": [
+          "sandbox-escape-approval"
+        ],
+        "elicitationId": "el_2"
+      },
+      "reply": {
+        "body": {
+          "code": "elicitation_sandbox_escape_approval_required",
+          "message": "The computer's check didn't confirm; the command didn't run"
+        },
+        "frame_type": "error"
+      }
+    },
+    "requester_get": {
+      "method": "consent.get",
+      "params": {
+        "elicitation_id": "el_2"
+      },
+      "reply": {
+        "body": {
+          "result": {
+            "created_at_ms": 1800000000000,
+            "default": "decline",
+            "elicitation_id": "el_2",
+            "expires_at_ms": 1800000600000,
+            "facts": [],
+            "kind": "sandbox_escape",
+            "late_execution": "notify_only",
+            "material_damage": false,
+            "on_expiry": "deny",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "run_once",
+                "label": "Run once"
+              },
+              {
+                "effect": "decline",
+                "id": "decline",
+                "label": "Don't run"
+              }
+            ],
+            "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+            "requester_label": "reserved:aft",
+            "sandbox_escape": {
+              "background": false,
+              "call_key": "run-once-declined",
+              "command": "printf '%s\\n' 'Garden inventory'",
+              "cwd": "/example/orchard",
+              "escapes_level": "standard",
+              "expires_in_ms": 600000,
+              "reason": "Show the inventory report in the example folder.",
+              "shell": "/example/bin/sh"
+            },
+            "scope": {},
+            "state": "pending",
+            "subject": {
+              "agent_id": "agent-alf",
+              "head_agent_id": "agent-alf",
+              "label": "ALF"
+            },
+            "target": {
+              "kind": "sandbox_escape",
+              "label": "Shell command"
+            },
+            "title": "Run one command outside the sandbox?",
+            "urgency": "normal"
+          }
+        },
+        "frame_type": "response"
+      }
+    }
+  },
+  "run-once-presence-unavailable": {
+    "answer": {
+      "method": "consent.answer",
+      "params": {
+        "choiceId": "run_once",
+        "clientFeatures": [
+          "sandbox-escape-approval"
+        ],
+        "elicitationId": "el_3"
+      },
+      "reply": {
+        "body": {
+          "code": "elicitation_sandbox_escape_approval_required",
+          "message": "The computer's check didn't confirm; the command didn't run"
+        },
+        "frame_type": "error"
+      }
+    },
+    "requester_get": {
+      "method": "consent.get",
+      "params": {
+        "elicitation_id": "el_3"
+      },
+      "reply": {
+        "body": {
+          "result": {
+            "created_at_ms": 1800000000000,
+            "default": "decline",
+            "elicitation_id": "el_3",
+            "expires_at_ms": 1800000600000,
+            "facts": [],
+            "kind": "sandbox_escape",
+            "late_execution": "notify_only",
+            "material_damage": false,
+            "on_expiry": "deny",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "run_once",
+                "label": "Run once"
+              },
+              {
+                "effect": "decline",
+                "id": "decline",
+                "label": "Don't run"
+              }
+            ],
+            "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+            "requester_label": "reserved:aft",
+            "sandbox_escape": {
+              "background": false,
+              "call_key": "run-once-presence-unavailable",
+              "command": "printf '%s\\n' 'Garden inventory'",
+              "cwd": "/example/orchard",
+              "escapes_level": "standard",
+              "expires_in_ms": 600000,
+              "reason": "Show the inventory report in the example folder.",
+              "shell": "/example/bin/sh"
+            },
+            "scope": {},
+            "state": "pending",
+            "subject": {
+              "agent_id": "agent-alf",
+              "head_agent_id": "agent-alf",
+              "label": "ALF"
+            },
+            "target": {
+              "kind": "sandbox_escape",
+              "label": "Shell command"
+            },
+            "title": "Run one command outside the sandbox?",
+            "urgency": "normal"
+          }
+        },
+        "frame_type": "response"
+      }
+    }
+  }
+}
