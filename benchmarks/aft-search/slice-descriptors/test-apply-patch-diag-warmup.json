@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Warms the fake Rust language server before checking multi-file patch diagnostics. Only the test changes; search ranking and routing are unchanged."
+}
