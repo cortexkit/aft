@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["spend-usage-reporter"],
+  "note": "Spend usage records sent to the Spending Tracker no longer carry a charge basis; the Tracker values each call from the vault's record for the paying sign-in. Search ranking and routing are unchanged."
+}
