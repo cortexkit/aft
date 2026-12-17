@@ -1182,6 +1182,13 @@ pub(super) mod test_endpoint {
             reply.push(b'}');
             self.endpoint.replies.lock().unwrap().push_back(reply);
         }
+        pub(super) fn reply_envelope(&self, bytes: &[u8]) {
+            self.endpoint
+                .replies
+                .lock()
+                .unwrap()
+                .push_back(bytes.to_vec());
+        }
         pub(super) fn refuse(&self, code: &str, field: Option<&str>) {
             let mut error = json!({"code": code, "message": "notice refused"});
             if let Some(field) = field {

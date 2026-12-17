@@ -195,6 +195,11 @@ fn runner_notices_shared_send_samples_have_pinned_bytes() {
             "e770d026b020b1c0ae5eb935f00af7969c7fe135499e75e0467ee62b650c5815",
             8,
         ),
+        (
+            "immediate-turn-receipt-v1",
+            "976cce7bc0516fac7573891d5765eacde32541a6707828382e081a9912a1b009",
+            21,
+        ),
     ] {
         let root = root.join(folder);
         let manifest = std::fs::read(root.join("SHA256SUMS")).unwrap();
@@ -1124,6 +1129,101 @@ fn runner_notices_shared_send_samples_follow_until_receipt_or_not_delivered() {
             "{name}: reminders must not follow or resend"
         );
         assert_eq!(capture.receiver.try_iter().count(), 1, "{name}");
+        assert!(scheduler.entries.lock().unwrap().is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn runner_notices_immediate_turn_receipts_settle_without_resend() {
+    let _guard = DELIVERY_COUNTER_TEST.lock().unwrap();
+    let pending = read_reply::<SendReply>(&shared_send_sample(
+        "send-answers-early-v1/01-opencode2-send-reply.json",
+    ))
+    .unwrap();
+    let root = Path::new(crate::test_support::manifest_dir())
+        .join("../aft/tests/fixtures/llm-runner/immediate-turn-receipt-v1");
+    let manifest = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
+    for (index, line) in manifest.lines().enumerate() {
+        let (_, name) = line.split_once("  ").unwrap();
+        let bytes = std::fs::read(root.join(name)).unwrap();
+        let raw: Value = serde_json::from_slice(&bytes).unwrap();
+        let reply: SendReply = read_reply(&bytes).unwrap();
+        let decoded = serde_json::to_value(&reply).unwrap();
+        let run_id = raw["result"]["run_id"].as_str().unwrap();
+        assert_eq!(decoded["run_id"], run_id, "{name}");
+        assert_eq!(decoded["delivered"]["as"], "turn", "{name}");
+        assert_eq!(decoded["delivered"]["ref"], run_id, "{name}");
+        assert!(
+            matches!(
+                decode_send_reply_with_ack(&bytes, true),
+                (Outcome::Accepted, Some(SendAck::Delivered))
+            ),
+            "{name}: expected delivery receipt"
+        );
+        for (mode, (following, typed)) in [(false, true), (true, true), (true, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let task = Completion::new_runner(
+                &format!("bash-00000000002{index:03x}{mode:02x}"),
+                0,
+                "reserved:thalamus-harness",
+                "thalamus-harness",
+            );
+            let capture = test_endpoint::capture(&task.task, false);
+            capture.delivery_order(Some(true));
+            capture.send_status(typed);
+            if following {
+                capture.reply(pending.clone());
+            }
+            capture.reply_envelope(&bytes);
+            let scheduler = Scheduler::default();
+            let clock = Arc::new(AtomicU64::new(task.finished));
+            task.offer(&scheduler, clock.clone());
+            let mut due = std::time::Instant::now();
+            let mut next = step(&scheduler, due);
+            let first = capture.receiver.try_recv().unwrap();
+            assert_eq!(first.request["method"], "session.send", "{name}");
+            if following {
+                assert!(
+                    matches!(next, Next::Retry(delay) if delay == Duration::from_secs(5)),
+                    "{name}"
+                );
+                assert!(!task.delivered(), "{name}");
+                next = advance_notice(&scheduler, &clock, &mut due, Duration::from_secs(5));
+                assert_sample_followup(&capture.receiver.try_recv().unwrap(), &first, typed, name);
+            }
+            assert!(matches!(next, Next::Done), "{name}");
+            assert!(task.delivered(), "{name}");
+            assert!(scheduler.entries.lock().unwrap().is_empty(), "{name}");
+            assert!(capture.receiver.try_recv().is_err(), "{name}: no resend");
+        }
+        let task = Completion::running_runner(
+            &format!("bash-00000000002{index:03x}03"),
+            "reserved:thalamus-harness",
+            "thalamus-harness",
+        );
+        let capture = test_endpoint::capture(&task.task, false);
+        capture.delivery_order(Some(true));
+        capture.reply_envelope(&bytes);
+        let scheduler = Scheduler::default();
+        assert!(offer(
+            &scheduler,
+            task.registry.clone(),
+            task.reminder(600_000),
+            PathBuf::new(),
+            false,
+            || 0
+        ));
+        assert!(
+            matches!(step(&scheduler, std::time::Instant::now()), Next::Done),
+            "{name}"
+        );
+        assert_eq!(
+            capture.receiver.try_iter().count(),
+            1,
+            "{name}: reminder must not resend"
+        );
         assert!(scheduler.entries.lock().unwrap().is_empty(), "{name}");
     }
 }
