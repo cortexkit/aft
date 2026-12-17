@@ -1288,7 +1288,10 @@ fn format_bash_status(
     );
     let person_note = person.filter(|_| status == "fate_unknown");
     let mut paged = false;
-    for (stream, cursor) in [("output", "outputOffset"), ("stderr", "stderrOffset")] {
+    for (stream, cursor) in [
+        ("output", hints.output_offset),
+        ("stderr", hints.stderr_offset),
+    ] {
         if let Some(page) = data
             .get(format!("{stream}_page_text"))
             .and_then(Value::as_str)
@@ -6070,6 +6073,31 @@ mod bash_companion_format_tests {
             };
             assert_eq!(format_response_with_context("bash_status", &reply, &ctx), format!(
                 "Task bash-1: running\n>>> \nPTY task is still running. Use bash_status({{ {task_arg}: \"bash-1\", {mode_arg}: \"screen\" }}) to inspect, bash_write({{ {task_arg}: \"bash-1\", input: \"...\" }}) to send keystrokes."
+            ));
+        }
+    }
+
+    #[test]
+    fn bash_hint_names_in_status_page_cursors_follow_the_caller() {
+        let reply = crate::protocol::Response::success(
+            "status",
+            json!({
+                "task_id": "bash-1", "status": "completed",
+                "output_page_text": "stdout", "output_next_offset": 31, "output_has_more": true,
+                "stderr_page_text": "stderr", "stderr_next_offset": 10, "stderr_has_more": false
+            }),
+        );
+        for (harness, out, err) in [
+            ("pi", "output_offset", "stderr_offset"),
+            ("opencode", "outputOffset", "stderrOffset"),
+            ("runner", "outputOffset", "stderrOffset"),
+        ] {
+            let ctx = FormatContext {
+                bash_hint_names: crate::bash_background::BashHintNames::for_harness_label(harness),
+                ..Default::default()
+            };
+            assert_eq!(format_response_with_context("bash_status", &reply, &ctx), format!(
+                "Task bash-1: completed\noutput page (next {out}: 31, has_more: true):\nstdout\nstderr page (next {err}: 10, has_more: false):\nstderr"
             ));
         }
     }
