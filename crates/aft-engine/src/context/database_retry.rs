@@ -1,11 +1,95 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use super::AppContext;
+use super::{database_path_key, lock_database_slot, App, AppContext};
+use crate::database_open::DatabaseOpenSlot;
+use crate::db::{OpenError, OpenMode, TrackedConnection};
+
+type SharedConnection = Arc<Mutex<TrackedConnection>>;
+pub(super) type AppDbSlot = Option<(PathBuf, SharedConnection)>;
+
+impl App {
+    /// Return the process-shared database handle, opening it only when the
+    /// requested path is not already resident. The connection mutex serializes
+    /// transactions from all roots; callers never hold the App lock while using
+    /// the returned connection.
+    pub fn open_db(&self, path: &Path) -> Result<SharedConnection, OpenError> {
+        self.open_db_with_mode(path, OpenMode::Deferred)
+    }
+
+    pub fn open_db_with_mode(
+        &self,
+        path: &Path,
+        mode: OpenMode,
+    ) -> Result<SharedConnection, OpenError> {
+        self.open_db_with_epoch_check(path, mode, None)
+            .map(|connection| connection.expect("opening without an epoch cannot be superseded"))
+    }
+
+    fn open_db_with_epoch_check(
+        &self,
+        path: &Path,
+        mode: OpenMode,
+        expected_epoch: Option<(&parking_lot::Mutex<DatabaseOpenSlot>, u64)>,
+    ) -> Result<Option<SharedConnection>, OpenError> {
+        let key = database_path_key(path);
+        let mut slot = lock_database_slot(&self.db, mode)?;
+        if let Some((existing_path, conn)) = slot.as_ref() {
+            if existing_path == &key {
+                return Ok(Some(Arc::clone(conn)));
+            }
+        }
+
+        let created = !path.exists();
+        let conn = Arc::new(Mutex::new(crate::db::open_with_mode(path, mode)?));
+        crate::db::deferred_checkpoint::register_shared(&conn);
+        // Take the App slot before the configure-epoch mutex. The epoch mutex
+        // orders the swap against a newer configure, but never covers SQLite
+        // opening or closing a handle. Configure's reattach checks the App slot
+        // with try_lock because it already holds the epoch mutex.
+        let epoch = expected_epoch.map(|(slot, expected)| (slot.lock(), expected));
+        if epoch
+            .as_ref()
+            .is_some_and(|(slot, expected)| slot.epoch != *expected)
+        {
+            return Ok(None);
+        }
+        let previous = slot.replace((key, Arc::clone(&conn)));
+        drop(epoch);
+        drop(previous);
+        aft_base::scope_watch_events::context_changed();
+        drop(slot);
+        if created {
+            // The startup catalog cannot declare a database that does not
+            // exist yet, so on a fresh machine it would stay undeclared until
+            // the next restart. Describe the storage root again now that it
+            // has one.
+            if let Some(storage_root) = path.parent() {
+                #[cfg(test)]
+                super::DB_CATALOG_REFRESHES_FOR_TEST.with(|count| count.set(count.get() + 1));
+                crate::engram_catalog::refresh_catalog(storage_root);
+            }
+        }
+        Ok(Some(conn))
+    }
+}
 
 impl AppContext {
+    /// Install a newly opened handle only if the configure epoch still owns
+    /// publication. Otherwise discard the candidate and return `Ok(None)`.
+    #[doc(hidden)]
+    pub fn open_db_for_configure_epoch(
+        &self,
+        path: &Path,
+        mode: OpenMode,
+        epoch: u64,
+    ) -> Result<Option<SharedConnection>, OpenError> {
+        self.app
+            .open_db_with_epoch_check(path, mode, Some((&self.database_open, epoch)))
+    }
+
     /// Outer `None` means a busy slot; `Some(None)` means no handle is installed.
     pub(crate) fn try_database_handle(
         &self,

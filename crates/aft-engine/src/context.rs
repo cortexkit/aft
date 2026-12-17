@@ -1845,7 +1845,7 @@ pub struct App {
     /// One process-wide handle for the current AFT database. Every project
     /// actor points at this handle so roots do not open duplicate SQLite/WAL
     /// descriptors for the same database.
-    db: parking_lot::Mutex<Option<(PathBuf, Arc<Mutex<TrackedConnection>>)>>,
+    db: parking_lot::Mutex<database_retry::AppDbSlot>,
     grant_revokes: Arc<aft_shell::late_result_bus::grant_revokes::Gate>,
     /// The authenticated module connection's endpoint, independent of model
     /// backend configuration. Consumer routes must use this same daemon.
@@ -1957,50 +1957,6 @@ impl App {
                 })
                 .collect(),
         )
-    }
-
-    /// Return the process-shared database handle, opening it only when the
-    /// requested path is not already resident. The connection mutex serializes
-    /// transactions from all roots; callers never hold the App lock while using
-    /// the returned connection.
-    pub fn open_db(
-        &self,
-        path: &Path,
-    ) -> Result<Arc<Mutex<TrackedConnection>>, crate::db::OpenError> {
-        self.open_db_with_mode(path, crate::db::OpenMode::Deferred)
-    }
-
-    pub fn open_db_with_mode(
-        &self,
-        path: &Path,
-        mode: crate::db::OpenMode,
-    ) -> Result<Arc<Mutex<TrackedConnection>>, crate::db::OpenError> {
-        let key = database_path_key(path);
-        let mut slot = lock_database_slot(&self.db, mode)?;
-        if let Some((existing_path, conn)) = slot.as_ref() {
-            if existing_path == &key {
-                return Ok(Arc::clone(conn));
-            }
-        }
-
-        let created = !path.exists();
-        let conn = Arc::new(Mutex::new(crate::db::open_with_mode(path, mode)?));
-        crate::db::deferred_checkpoint::register_shared(&conn);
-        *slot = Some((key, Arc::clone(&conn)));
-        aft_base::scope_watch_events::context_changed();
-        drop(slot);
-        if created {
-            // The startup catalog cannot declare a database that does not
-            // exist yet, so on a fresh machine it would stay undeclared until
-            // the next restart. Describe the storage root again now that it
-            // has one.
-            if let Some(storage_root) = path.parent() {
-                #[cfg(test)]
-                DB_CATALOG_REFRESHES_FOR_TEST.with(|count| count.set(count.get() + 1));
-                crate::engram_catalog::refresh_catalog(storage_root);
-            }
-        }
-        Ok(conn)
     }
 
     /// Peek through the resident handle if this process already owns the file.
@@ -3771,7 +3727,12 @@ impl AppContext {
         // Idle release holds the lifecycle gate while clearing the pools. Once
         // mark_bound returns, an earlier release has finished and later releases
         // skip this root. Repair even if configure committed before the release.
-        self.attach_ready_database_pools(&self.database_open.lock());
+        if self.database_runtime_state.load(Ordering::Acquire) == 2 {
+            // A ready daemon bind can wait for the App slot, but never while
+            // holding the epoch mutex needed by the opener.
+            let app_slot = self.app.db.lock();
+            self.attach_ready_database_pools(&self.database_open.lock(), app_slot);
+        }
         self.inspect_manager.resume_root_work();
     }
 
@@ -4779,7 +4740,13 @@ impl AppContext {
     ) {
         let mut slot = self.database_open.lock();
         let target = (canonical_cache_root, storage_root);
-        if slot.ready_for.as_ref() == Some(&target) && self.attach_ready_database_pools(&slot) {
+        if slot.ready_for.as_ref() == Some(&target)
+            && self
+                .app
+                .db
+                .try_lock()
+                .is_some_and(|app_slot| self.attach_ready_database_pools(&slot, app_slot))
+        {
             return;
         }
         slot.epoch = slot.epoch.wrapping_add(1);
@@ -4798,7 +4765,11 @@ impl AppContext {
 
     /// The caller holds the database-open slot so a newer configure or open
     /// cannot replace the ready target between checking and attaching its pool.
-    fn attach_ready_database_pools(&self, slot: &crate::database_open::DatabaseOpenSlot) -> bool {
+    fn attach_ready_database_pools(
+        &self,
+        slot: &crate::database_open::DatabaseOpenSlot,
+        app_slot: parking_lot::MutexGuard<'_, database_retry::AppDbSlot>,
+    ) -> bool {
         if self.database_runtime_state.load(Ordering::Acquire) != 2
             || slot.running
             || slot.pending.is_some()
@@ -4808,9 +4779,15 @@ impl AppContext {
         let Some((_, storage_root)) = slot.ready_for.as_ref() else {
             return false;
         };
-        let Some(shared) = self.app.db_for_path(&storage_root.join("aft.db")) else {
+        let key = database_path_key(&storage_root.join("aft.db"));
+        let Some(shared) = app_slot
+            .as_ref()
+            .filter(|(path, _)| path == &key)
+            .map(|(_, db)| Arc::clone(db))
+        else {
             return false;
         };
+        drop(app_slot);
         {
             let backup = self.backup.lock();
             if !backup.uses_db_pool(&shared) {
@@ -4870,7 +4847,9 @@ impl AppContext {
     /// `epoch` began. The open runs outside the actor's write gate, so without
     /// this an open for an older configure could finish after a newer
     /// configure marked persistence as initializing and report its database
-    /// as ready. Returns whether `publish` ran.
+    /// as ready. The callback must not wait on the App database slot: handle
+    /// installation takes that slot before the epoch mutex. Returns whether
+    /// `publish` ran.
     pub fn publish_database_open(
         &self,
         epoch: u64,
