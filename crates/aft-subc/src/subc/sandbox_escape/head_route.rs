@@ -27,7 +27,8 @@ const WAIT: &str = "worker.escape_wait";
 const CANCEL: &str = "worker.escape_cancel";
 // Stored in the ask row, never sent to either recipient.
 const HEAD_OWNER: &str = "aft_worker_escape_head_owned";
-const REQUEST_ATTEMPTS: usize = 3;
+const REQUEST_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_millis(250), Duration::from_millis(500)];
 /// Prefrontal holds one wait for at most this long.
 const WAIT_SLICE: Duration = Duration::from_secs(100);
 
@@ -299,18 +300,45 @@ fn request_params(call: &HeldCall, prep: &Prepared) -> Value {
     })
 }
 
-async fn request_head(wire: &dyn HeadWire, route: &HeadRoute, request: Value) -> Option<Answer> {
-    // Even the first request can be accepted before its reply is lost. Resend
-    // the same key on the same worker route to recover its id or final answer.
-    for _ in 0..REQUEST_ATTEMPTS {
+async fn request_head(
+    wire: &dyn HeadWire,
+    route: &HeadRoute,
+    call: &HeldCall,
+    prep: &Prepared,
+    deadline: Instant,
+    route_hold: &RouteHold,
+) -> Result<Answer, Hold> {
+    let request = envelope(REQUEST, request_params(call, prep));
+    let mut delays = REQUEST_RETRY_DELAYS.into_iter();
+    let mut sent = false;
+    loop {
+        if let Some((_, hold)) = stop(call, route_hold, deadline) {
+            if !sent && matches!(prep.head_request, Some(RequestOrigin::New)) {
+                discard(call, prep).await;
+            }
+            // A lost reply leaves no request id to cancel. Keep the saved ask
+            // head-owned so a retried call can recover it by the same key.
+            return Err(hold);
+        }
+        if sent {
+            let Some(delay) = delays.next() else {
+                return Err(still_pending(call));
+            };
+            tokio::time::sleep(delay.min(deadline.saturating_duration_since(Instant::now()))).await;
+            if let Some((_, hold)) = stop(call, route_hold, deadline) {
+                return Err(hold);
+            }
+        }
+        // A lost reply can follow an accepted request. Resend the same key on
+        // the same worker route to recover the request id or final answer.
         let reply = wire
             .call(route.clone(), request.clone(), UNARY_TIMEOUT)
             .await;
         if let Some(answer) = decode_request(reply) {
-            return Some(answer);
+            return Ok(answer);
         }
+        sent = true;
     }
-    None
 }
 
 /// Ask the head first. `None` means file the person's card as usual.
@@ -331,9 +359,9 @@ pub(in crate::subc) async fn ask(
         scope: prep.selector.clone(),
         session: call.identity.session.clone(),
     };
-    let request = envelope(REQUEST, request_params(call, prep));
-    let Some(mut answer) = request_head(&*wire, &route, request).await else {
-        return Some(still_pending(call));
+    let mut answer = match request_head(&*wire, &route, call, prep, deadline, route_hold).await {
+        Ok(answer) => answer,
+        Err(hold) => return Some(hold),
     };
     loop {
         let id = match answer {
