@@ -152,6 +152,8 @@ pub struct WriterFrame {
     pub(super) held_mark: Option<HeldMark>,
     /// Task facts the ledger proxy captures off-thread for a fast bash reply.
     pub(super) bash_display_handoff: Option<super::bash::DisplayHandoff>,
+    /// The drain reply ends the request, but the shell still owns the ledger outcome.
+    pub(super) bash_drain_detach: bool,
     /// Keep the recipient policy after retention consumes result_projection.
     response_policy: Option<ToolResponsePolicy>,
     result_projection: Option<(ToolResponsePolicy, usize, Option<ToolCallResult>)>,
@@ -187,6 +189,7 @@ impl WriterFrame {
             held_reply: false,
             held_mark: None,
             bash_display_handoff: None,
+            bash_drain_detach: false,
             response_policy: None,
             result_projection: None,
             prepared_projection: None,
@@ -216,6 +219,7 @@ impl WriterFrame {
             held_reply: false,
             held_mark: None,
             bash_display_handoff: None,
+            bash_drain_detach: false,
             response_policy: None,
             result_projection: None,
             prepared_projection: None,
