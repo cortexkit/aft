@@ -13,6 +13,7 @@ fn remote_connection_refusal_log_includes_masked_agent_reason() {
         let remote = state.metadata.remote.as_mut().unwrap();
         remote.explicit_runon = true;
         remote.accepted = false;
+        remote.job_id = None;
     }
     let secret = "opaque-deploy-credential";
     *task.completion_secrets.lock().unwrap() =
