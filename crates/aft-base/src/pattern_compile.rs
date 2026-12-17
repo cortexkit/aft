@@ -1,5 +1,5 @@
-use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
+use std::{fmt, ops::Deref};
 
 use regex::bytes::{Regex, RegexBuilder};
 use regex_automata::{meta, util::syntax, Input};
@@ -16,11 +16,17 @@ pub enum CompiledPattern {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CompiledRegex {
     bytes: Regex,
     line_search: Arc<OnceLock<meta::Regex>>,
     options: CompileOpts,
+}
+
+impl fmt::Debug for CompiledRegex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.bytes, f)
+    }
 }
 
 impl Deref for CompiledRegex {
@@ -32,7 +38,7 @@ impl Deref for CompiledRegex {
 }
 
 impl CompiledRegex {
-    /// Find the first match on each physical line. A span bounds the search
+    /// Find matches on each physical line. A span bounds the search
     /// without hiding the file context that anchors and word boundaries see.
     pub fn for_each_line_match(
         &self,
@@ -59,10 +65,10 @@ impl CompiledRegex {
                 .build(self.bytes.as_str())
                 .expect("the byte regex accepted this pattern with these settings")
         });
-        for_each_grep_line(content, stop, |start, end| {
+        for_each_grep_line(content, stop, |start, end, stop| {
             regex
-                .search(&Input::new(content).span(start..end))
-                .is_none_or(|matched| visit(matched.start(), matched.end()))
+                .find_iter(Input::new(content).span(start..end))
+                .all(|matched| !stop() && visit(matched.start(), matched.end()))
         });
     }
 }
@@ -91,7 +97,7 @@ impl LiteralSearch {
             content
         };
         let finder = memchr::memmem::Finder::new(&self.needle);
-        for_each_grep_line(haystack, stop, |start, end| {
+        for_each_grep_line(haystack, stop, |start, end, _stop| {
             finder.find(&haystack[start..end]).is_none_or(|position| {
                 let offset = start + position;
                 visit(offset, offset + self.needle.len())
@@ -175,15 +181,15 @@ impl CompiledPattern {
 
 /// Visit each physical line without its LF, checking for interruption before
 /// searching even lines with no matches.
-fn for_each_grep_line(
+fn for_each_grep_line<S: FnMut() -> bool>(
     content: &[u8],
-    mut stop: impl FnMut() -> bool,
-    mut visit: impl FnMut(usize, usize) -> bool,
+    mut stop: S,
+    mut visit: impl FnMut(usize, usize, &mut S) -> bool,
 ) {
     let mut start = 0;
     while !stop() {
         let end = memchr::memchr(b'\n', &content[start..]).map_or(content.len(), |lf| start + lf);
-        if !visit(start, end) {
+        if !visit(start, end, &mut stop) {
             break;
         }
         if end == content.len() {
