@@ -6,20 +6,26 @@
 //! and the process footprint counts every thread. A meter counts one
 //! operation alone. Its owner takes a free slot with [`Meter::take`], enters
 //! it on the thread that runs the operation, and pool tasks carry it there
-//! like a label (see [`super::Carry`]). The meter then reads the net bytes
-//! that those threads allocated and freed while it was entered.
+//! exactly as they carry a label (see [`super::Carry`]).
+//!
+//! A meter reads net bytes: what its threads allocated while it was entered,
+//! minus what they freed meanwhile, never below zero. So an operation that
+//! frees cached data while it works is not charged for what it replaced.
+//! A free is charged to the meter of the thread that frees, so memory the
+//! operation allocated and another, unmetered thread frees stays counted
+//! (an over-count, never an under-count, while the operation runs); memory
+//! someone else allocated and the operation frees lowers its count.
 //!
 //! Like labels, a meter sees only Rust heap allocations that pass through
-//! the global allocator, and only once that allocator reports to it (the
+//! the global allocator, and only when that allocator reports to it (the
 //! `aft` binary's tracing allocator and the test counting allocator do).
-//! [`Meter::take`] returns `None` before then, and when every slot is taken,
+//! [`Meter::take`] returns `None` otherwise, and when every slot is taken,
 //! so callers keep a fallback.
 
-use std::cell::Cell;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 
-use super::FLUSH_QUANTUM_BYTES;
+use super::{ThreadState, FLUSH_QUANTUM_BYTES, THREAD};
 
 /// Slot ids are one byte; id 0 means "no meter", so 255 meters can be open
 /// at once.
@@ -39,87 +45,40 @@ static TABLE: [Slot; SLOTS] = [const {
     }
 }; SLOTS];
 
-/// Set by the first allocation the global allocator reports here: until
-/// then (or ever, with an allocator that does not report) a meter would
-/// read zero however much its operation allocated.
-static REPORTING: AtomicBool = AtomicBool::new(false);
-
-/// Per-thread meter state. Plain `Cell`s with const initial values and no
-/// destructor, so the allocator can read them without allocating, even
-/// while the thread's other locals are torn down.
-struct ThreadMeter {
-    /// The meter new allocations on this thread count toward.
-    current: Cell<u8>,
-    /// The meter `pending` belongs to.
-    pending_id: Cell<u8>,
-    /// Net bytes not yet added to `pending_id`'s shared count.
-    pending: Cell<isize>,
-}
-
-thread_local! {
-    static THREAD: ThreadMeter = const {
-        ThreadMeter {
-            current: Cell::new(0),
-            pending_id: Cell::new(0),
-            pending: Cell::new(0),
-        }
-    };
-}
-
-/// Called by the global allocator for every allocation (positive) and free
-/// (negative). Never allocates or locks.
-#[inline(always)]
-pub(crate) fn account(delta: isize) {
-    if !REPORTING.load(Ordering::Relaxed) {
-        REPORTING.store(true, Ordering::Relaxed);
-    }
-    THREAD.with(|thread| {
-        let id = thread.current.get();
-        if id != thread.pending_id.get() {
-            hand_over(thread);
-            thread.pending_id.set(id);
-        }
-        if id == 0 {
-            return;
-        }
-        let pending = thread.pending.get() + delta;
-        if pending >= FLUSH_QUANTUM_BYTES || pending <= -FLUSH_QUANTUM_BYTES {
-            thread.pending.set(0);
-            TABLE[usize::from(id)]
-                .live
-                .fetch_add(pending, Ordering::Relaxed);
-        } else {
-            thread.pending.set(pending);
-        }
-    });
-}
-
-/// Adds this thread's pending bytes to the meter they belong to.
-#[cold]
-fn hand_over(thread: &ThreadMeter) {
-    let owed = thread.pending.replace(0);
-    let id = thread.pending_id.get();
-    if id != 0 && owed != 0 {
+/// Counts `delta` toward the thread's open meter. The allocator calls it
+/// only when one is open; it never allocates or locks.
+#[inline]
+pub(super) fn account(thread: &ThreadState, delta: isize) {
+    let id = thread.meter.get();
+    let pending = thread.meter_pending.get() + delta;
+    if pending >= FLUSH_QUANTUM_BYTES || pending <= -FLUSH_QUANTUM_BYTES {
+        thread.meter_pending.set(0);
         TABLE[usize::from(id)]
             .live
-            .fetch_add(owed, Ordering::Relaxed);
+            .fetch_add(pending, Ordering::Relaxed);
+    } else {
+        thread.meter_pending.set(pending);
     }
 }
 
 /// The meter this thread's allocations count toward; 0 for none.
 pub(super) fn current() -> u8 {
-    THREAD.with(|thread| thread.current.get())
+    THREAD.with(|thread| thread.meter.get())
 }
 
 /// Makes `id` this thread's meter and returns the one it replaces. What the
 /// thread counted so far goes to its meter first, so a pool task's bytes
-/// reach the owner's reading when the task ends rather than at the thread's
-/// next allocation.
+/// reach the owner's reading when the task ends rather than later.
 pub(super) fn switch(id: u8) -> u8 {
     THREAD.with(|thread| {
-        hand_over(thread);
-        thread.pending_id.set(id);
-        thread.current.replace(id)
+        let owed = thread.meter_pending.replace(0);
+        let previous = thread.meter.replace(id);
+        if previous != 0 && owed != 0 {
+            TABLE[usize::from(previous)]
+                .live
+                .fetch_add(owed, Ordering::Relaxed);
+        }
+        previous
     })
 }
 
@@ -133,17 +92,39 @@ impl Meter {
     /// A free meter starting from zero, or `None` when the global allocator
     /// does not report to meters or every slot is in use.
     pub fn take() -> Option<Meter> {
-        if !REPORTING.load(Ordering::Relaxed) {
-            return None;
-        }
-        (1..SLOTS).find_map(|index| {
-            let slot = &TABLE[index];
-            slot.taken
+        let meter = (1..SLOTS).find_map(|index| {
+            TABLE[index]
+                .taken
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
                 .ok()?;
-            slot.live.store(0, Ordering::Relaxed);
             Some(Meter { id: index as u8 })
-        })
+        })?;
+        if !meter.reported() {
+            return None;
+        }
+        TABLE[usize::from(meter.id)]
+            .live
+            .store(0, Ordering::Relaxed);
+        Some(meter)
+    }
+
+    /// Whether the global allocator reports to meters, found once by
+    /// allocating under this one.
+    fn reported(&self) -> bool {
+        const UNKNOWN: u8 = 0;
+        const YES: u8 = 1;
+        static REPORTED: AtomicU8 = AtomicU8::new(UNKNOWN);
+        match REPORTED.load(Ordering::Relaxed) {
+            UNKNOWN => {}
+            known => return known == YES,
+        }
+        let entered = self.enter();
+        let probe = std::hint::black_box(Box::new([0u8; 64]));
+        let seen = self.bytes() > 0;
+        drop(probe);
+        drop(entered);
+        REPORTED.store(if seen { YES } else { 2 }, Ordering::Relaxed);
+        seen
     }
 
     /// Counts this thread's allocations toward the meter until the guard
@@ -160,8 +141,8 @@ impl Meter {
     /// share not yet handed over; zero when it freed more than it allocated.
     pub fn bytes(&self) -> u64 {
         let pending = THREAD.with(|thread| {
-            if thread.pending_id.get() == self.id {
-                thread.pending.get()
+            if thread.meter.get() == self.id {
+                thread.meter_pending.get()
             } else {
                 0
             }
@@ -196,10 +177,10 @@ impl Drop for MeterGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alloc_trace::account_meter as account;
 
     #[test]
     fn a_meter_counts_its_threads_and_carried_tasks_only() {
-        account(0);
         let meter = Meter::take().expect("a free slot");
         let outside = std::thread::spawn(|| {
             // Not under the meter: must not count.

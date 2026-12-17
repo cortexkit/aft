@@ -72,7 +72,7 @@ impl RefreshMemory {
         Self::new(floor.max(cold))
     }
 
-    fn new(ceiling: u64) -> Self {
+    pub(super) fn new(ceiling: u64) -> Self {
         let growth = match Meter::take() {
             Some(meter) => Growth::Meter(meter),
             None => bytes().map_or(Growth::Unknown, Growth::Footprint),

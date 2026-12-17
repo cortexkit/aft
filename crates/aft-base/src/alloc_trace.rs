@@ -44,7 +44,6 @@ mod ring;
 #[doc(hidden)]
 pub mod refresh_probe;
 
-pub(crate) use meter::account as account_meter;
 pub use meter::{Meter, MeterGuard};
 pub use report::{drain_now, set_line_sink, start_logger};
 
@@ -252,6 +251,10 @@ struct ThreadState {
     /// nothing done there is traced again.
     busy: Cell<bool>,
     root: Cell<RootName>,
+    /// The meter new allocations count toward; 0 for none (see `meter`).
+    meter: Cell<u8>,
+    /// Net bytes not yet added to `meter`'s shared count.
+    meter_pending: Cell<isize>,
 }
 
 thread_local! {
@@ -262,6 +265,8 @@ thread_local! {
             pending: Cell::new(0),
             busy: Cell::new(false),
             root: Cell::new(RootName::EMPTY),
+            meter: Cell::new(0),
+            meter_pending: Cell::new(0),
         }
     };
 }
@@ -292,8 +297,7 @@ unsafe impl GlobalAlloc for TracingAllocator {
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe { ProcessAllocator.dealloc(ptr, layout) };
-        account(-(layout.size() as isize));
-        meter::account(-(layout.size() as isize));
+        account_traced(-(layout.size() as isize));
     }
 
     #[inline]
@@ -303,8 +307,7 @@ unsafe impl GlobalAlloc for TracingAllocator {
             if new_size >= LARGE_ALLOCATION_BYTES {
                 record_large(EventKind::Realloc, new_size, layout.size());
             }
-            account(new_size as isize - layout.size() as isize);
-            meter::account(new_size as isize - layout.size() as isize);
+            account_traced(new_size as isize - layout.size() as isize);
         }
         next
     }
@@ -315,30 +318,56 @@ fn on_alloc(size: usize) {
     if size >= LARGE_ALLOCATION_BYTES {
         record_large(EventKind::Alloc, size, 0);
     }
-    account(size as isize);
-    meter::account(size as isize);
+    account_traced(size as isize);
+}
+
+/// The tracing allocator's accounting: the thread's meter, then its label,
+/// in one thread-local access. With no meter open on the thread, the meter
+/// costs one read of a field already loaded and a branch.
+#[inline(always)]
+fn account_traced(delta: isize) {
+    THREAD.with(|thread| {
+        if thread.meter.get() != 0 {
+            meter::account(thread, delta);
+        }
+        account_label(thread, delta);
+    });
+}
+
+/// Counts `delta` toward this thread's meter only. For the test allocator,
+/// which reports labels separately and only while a probe asks it to.
+#[inline(always)]
+pub(crate) fn account_meter(delta: isize) {
+    THREAD.with(|thread| {
+        if thread.meter.get() != 0 {
+            meter::account(thread, delta);
+        }
+    });
 }
 
 /// Adds `delta` to the current label's pending bytes on this thread.
 #[inline(always)]
 fn account(delta: isize) {
-    THREAD.with(|thread| {
-        let label = thread.label.get();
-        if label != thread.pending_label.get() {
-            switch_pending(thread, label, delta);
-            return;
-        }
-        if label == 0 {
-            return;
-        }
-        let pending = thread.pending.get() + delta;
-        if pending >= FLUSH_QUANTUM_BYTES || pending <= -FLUSH_QUANTUM_BYTES {
-            thread.pending.set(0);
-            flush(thread, label, pending);
-        } else {
-            thread.pending.set(pending);
-        }
-    });
+    THREAD.with(|thread| account_label(thread, delta));
+}
+
+#[inline(always)]
+fn account_label(thread: &ThreadState, delta: isize) {
+    let label = thread.label.get();
+    if label != thread.pending_label.get() {
+        switch_pending(thread, label, delta);
+        return;
+    }
+    if label == 0 {
+        return;
+    }
+    let pending = thread.pending.get() + delta;
+    if pending >= FLUSH_QUANTUM_BYTES || pending <= -FLUSH_QUANTUM_BYTES {
+        thread.pending.set(0);
+        flush(thread, label, pending);
+    } else {
+        thread.pending.set(pending);
+    }
 }
 
 /// The thread's label changed since its last allocation: hand the old label
