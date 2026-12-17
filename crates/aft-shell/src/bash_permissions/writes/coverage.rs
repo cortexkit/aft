@@ -58,13 +58,30 @@ fn collect(node: Node<'_>, source: &str, cwd: &Path, paths: &mut Vec<PathBuf>) -
                 if path_resolution::reaches_own_process(&cwd.join(&target)) {
                     return None;
                 }
-                paths.push(resolve(&target, Some(cwd))?);
+                let path = resolve(&target, Some(cwd))?;
+                if !plain_file_or_missing(&path) {
+                    return None;
+                }
+                paths.push(path);
             }
         }
         "comment" => {}
         _ => return None,
     }
     Some(())
+}
+
+/// Whether a write to `path` changes only the file at that name. A regular
+/// file with a second hard link is also reachable under that other name,
+/// which may be inside the checkout even when `path` is not. A symlink left
+/// after resolution points at a missing target, which the write creates
+/// wherever the link points. Any other existing entry, or one whose link
+/// count can't be read, is not accounted for either.
+fn plain_file_or_missing(path: &Path) -> bool {
+    match aft_base::file_identity::symlink_metadata_with_link_count(path) {
+        Ok((metadata, links)) => metadata.is_file() && links == 1,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 fn reads_command(node: Node<'_>, source: &str, program: &str, args: &[String]) -> bool {
@@ -210,6 +227,46 @@ mod tests {
             ]
         );
         assert_eq!(complete_write_paths(command, &root), Some(preflight));
+    }
+
+    #[test]
+    fn runon_capture_write_coverage_leaves_a_hard_linked_target_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let checkout = base.join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::write(checkout.join("tracked.txt"), "tracked").unwrap();
+        std::fs::write(base.join("single"), "single").unwrap();
+        let command = "printf edited > ../single";
+        assert_eq!(
+            complete_write_paths(command, &checkout),
+            Some(vec![base.join("single")])
+        );
+        // The outside name and the checkout's tracked.txt are one file, so a
+        // write through the outside name edits the checkout.
+        std::fs::hard_link(checkout.join("tracked.txt"), base.join("outside")).unwrap();
+        assert_eq!(
+            complete_write_paths("printf edited > ../outside", &checkout),
+            None
+        );
+        assert_eq!(
+            complete_write_paths("printf edited >> ../outside", &checkout),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runon_capture_write_coverage_leaves_a_dangling_symlink_target_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let checkout = base.join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        std::os::unix::fs::symlink(checkout.join("new.txt"), base.join("outside")).unwrap();
+        assert_eq!(
+            complete_write_paths("printf edited > ../outside", &checkout),
+            None
+        );
     }
 
     #[cfg(target_os = "linux")]
