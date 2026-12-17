@@ -461,12 +461,16 @@ fn read_raw_frame(reader: &mut impl io::BufRead) -> io::Result<Option<(Vec<u8>, 
 /// AFT_FAKE_LSP_PROXY_QUIESCENCE_RELEASE_FILE holds the first quiescent
 /// status until the release file appears. A sibling `.ready` file marks the
 /// held status. The check delay does not start until that status is sent.
+/// AFT_FAKE_LSP_PROXY_CHECK_RELEASE_FILE holds check progress and diagnostics
+/// until the release file appears, even after any configured check delay.
 fn run_proxy(program: std::ffi::OsString) -> io::Result<()> {
     use std::sync::{Arc, Condvar, Mutex};
     let delay = std::env::var("AFT_FAKE_LSP_PROXY_CHECK_DELAY_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .map(std::time::Duration::from_millis);
+    let mut check_release =
+        std::env::var_os("AFT_FAKE_LSP_PROXY_CHECK_RELEASE_FILE").map(std::path::PathBuf::from);
     let mut quiescence_release = std::env::var_os("AFT_FAKE_LSP_PROXY_QUIESCENCE_RELEASE_FILE")
         .map(std::path::PathBuf::from);
     let mut child = std::process::Command::new(program)
@@ -537,7 +541,7 @@ fn run_proxy(program: std::ffi::OsString) -> io::Result<()> {
             }
             continue;
         }
-        if let Some(delay) = delay {
+        if delay.is_some() || check_release.is_some() {
             let begins_check = check_progress
                 && message
                     .pointer("/params/value/kind")
@@ -548,11 +552,19 @@ fn run_proxy(program: std::ffi::OsString) -> io::Result<()> {
                 state.active = true;
                 let hold = Arc::clone(&hold);
                 let quiescence_sent = Arc::clone(&quiescence_sent);
+                let check_release = check_release.take();
                 std::thread::spawn(move || {
                     let state = hold.lock().expect("hold lock");
                     drop(quiescence_sent.wait_while(state, |state| !state.quiescence_released)
                         .expect("hold lock"));
-                    std::thread::sleep(delay);
+                    if let Some(delay) = delay {
+                        std::thread::sleep(delay);
+                    }
+                    if let Some(release) = check_release {
+                        while !release.is_file() {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                    }
                     let mut state = hold.lock().expect("hold lock");
                     let mut stdout = io::stdout().lock();
                     for frame in state.queue.drain(..) {
