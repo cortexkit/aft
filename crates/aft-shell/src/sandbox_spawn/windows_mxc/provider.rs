@@ -69,6 +69,7 @@ pub(crate) fn capture(
         &profile,
         command_line,
         true,
+        None,
         cwd,
         environment,
         memory_mib,

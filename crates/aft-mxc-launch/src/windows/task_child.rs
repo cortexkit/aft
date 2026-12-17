@@ -130,7 +130,7 @@ fn duplicate_standard_handle(which: STD_HANDLE) -> io::Result<Option<OwnedHandle
     Ok(Some(unsafe { OwnedHandle::from_raw_handle(duplicate) }))
 }
 
-fn debug(message: &str) {
+pub(super) fn debug(message: &str) {
     let message = wide(OsStr::new(message));
     // SAFETY: the message buffer is NUL-terminated and lives through the call.
     // Use the Windows debugger channel, not the command's captured stderr.

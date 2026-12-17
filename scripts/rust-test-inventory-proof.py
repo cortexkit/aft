@@ -40,6 +40,13 @@ COUNT_RE = re.compile(r"^(\d+) tests?, \d+ benchmarks?$")
 TEST_LINE_RE = re.compile(r"^(.*): test$")
 
 
+def suite_key(suite: str) -> str:
+    # Cargo names a binary's test executable after the crate-style name
+    # (aft_mxc_launch-<hash>), while nextest reports the bin target name
+    # (aft-mxc-launch). Compare suites with hyphens folded to underscores.
+    return suite.replace("-", "_")
+
+
 @dataclass(frozen=True)
 class CargoEntry:
     kind: str
@@ -50,8 +57,8 @@ class CargoEntry:
     @property
     def key(self) -> str:
         if self.kind in {"lib", "bin", "test"}:
-            return f"{self.kind}|{self.suite}|{self.name}"
-        return f"{self.kind}|{self.suite}|{self.source}|{self.name}"
+            return f"{self.kind}|{suite_key(self.suite)}|{self.name}"
+        return f"{self.kind}|{suite_key(self.suite)}|{self.source}|{self.name}"
 
 
 @dataclass(frozen=True)
@@ -62,7 +69,7 @@ class NextestEntry:
 
     @property
     def key(self) -> str:
-        return f"{self.kind}|{self.suite}|{self.name}"
+        return f"{self.kind}|{suite_key(self.suite)}|{self.name}"
 
 
 def resolve_shell_command(command: list[str]) -> list[str]:

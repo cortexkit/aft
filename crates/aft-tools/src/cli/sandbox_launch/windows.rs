@@ -16,6 +16,7 @@ struct Launch {
     profile: SandboxProfile,
     command_line: String,
     capture_pipes: bool,
+    bash_start_marker: Option<String>,
     cwd: PathBuf,
     environment: Vec<String>,
     memory_mib: Option<u64>,
@@ -134,7 +135,7 @@ impl Launch {
         if std::env::var_os("AFT_MXC_LAUNCHER_DEBUG").is_some() {
             eprintln!("MXC filesystem request: {}", request["filesystem"]);
         }
-        let data = serde_json::to_vec(&json!({
+        let mut payload = json!({
             "protocol": 1,
             "request": request,
             "capture_pipes": self.capture_pipes,
@@ -142,7 +143,11 @@ impl Launch {
             "cancel": self.cancel,
             "exit": self.exit,
             "failure": self.failure,
-        }))?;
+        });
+        if let Some(marker) = &self.bash_start_marker {
+            payload["bash_start_marker"] = json!(marker);
+        }
+        let data = serde_json::to_vec(&payload)?;
         let mut child = Command::new(launcher)
             .arg("--launch")
             .stdin(Stdio::piped())

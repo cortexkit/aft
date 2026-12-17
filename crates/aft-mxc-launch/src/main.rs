@@ -1,3 +1,5 @@
+#[cfg(any(windows, test))]
+mod startup_retry;
 #[cfg(windows)]
 mod windows;
 

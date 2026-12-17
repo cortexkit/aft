@@ -3,6 +3,7 @@ use crate::bash_background::persistence::{TaskArtifact, TaskIoHandles, TaskPaths
 use crate::bash_background::BashShell;
 use crate::sandbox_profile::SandboxProfile;
 use crate::windows_shell::WindowsShell;
+use base64::Engine as _;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -73,6 +74,7 @@ fn launch(
         }));
     let mut environment = environment(plan, &profile.temp_dir, env)?;
     let capture_pipes = matches!(shell, WindowsShell::Posix(_));
+    let bash_start_marker = capture_pipes.then(bash_start_marker).transpose()?;
     if capture_pipes {
         environment.entry("HOME".into()).or_insert_with(|| {
             crate::windows_path::normalize_windows_path(&profile.temp_dir).into_os_string()
@@ -109,17 +111,8 @@ fn launch(
         environment.insert("AFT_MXC_SCRIPT".into(), script_path.into_os_string());
         command_line.push_str(" /d /s /v:on /c \"\"!AFT_MXC_SCRIPT!\"\"");
     } else {
-        let args = if capture_pipes {
-            // Use Git Bash's -c startup, but keep the potentially long command
-            // text in a file rather than in the Windows process arguments.
-            vec![
-                "--noprofile".into(),
-                "--norc".into(),
-                "-c".into(),
-                r#". "$1""#.into(),
-                "aft-bash".into(),
-                script_path.display().to_string(),
-            ]
+        let args = if let Some(marker) = &bash_start_marker {
+            bash_args(&script_path, marker)
         } else {
             shell.wrapper_file_args(&script_path)
         };
@@ -132,6 +125,7 @@ fn launch(
         &profile,
         command_line,
         capture_pipes,
+        bash_start_marker.as_deref(),
         workdir,
         environment,
         memory_mib,
@@ -145,6 +139,29 @@ fn launch(
             Stdio::from(handles.clone_file(TaskArtifact::Stderr)?),
         ))
     })?)
+}
+
+fn bash_start_marker() -> io::Result<String> {
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).map_err(io::Error::other)?;
+    Ok(format!(
+        "[AFT MXC start {}]",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce)
+    ))
+}
+
+fn bash_args(script_path: &Path, marker: &str) -> Vec<String> {
+    // The isolated environment drops Bash startup hooks. Require the builtin
+    // to write the marker before the user script can run, then restore its argv.
+    vec![
+        "--noprofile".into(),
+        "--norc".into(),
+        "-c".into(),
+        r#"builtin printf '%s' "$2" || exit $?; set -- "$1"; . "$1""#.into(),
+        "aft-bash".into(),
+        script_path.display().to_string(),
+        marker.into(),
+    ]
 }
 
 pub(super) fn prepare_temp(profile: &mut SandboxProfile, paths: &TaskPaths) -> io::Result<()> {
@@ -202,6 +219,7 @@ pub(super) fn payload(
     profile: &SandboxProfile,
     command_line: String,
     capture_pipes: bool,
+    bash_start_marker: Option<&str>,
     workdir: &Path,
     environment: BTreeMap<OsString, OsString>,
     memory_mib: Option<u64>,
@@ -221,7 +239,7 @@ pub(super) fn payload(
             Ok(format!("{key}={value}"))
         })
         .collect::<io::Result<Vec<_>>>()?;
-    Ok(serde_json::to_vec(&json!({
+    let mut payload = json!({
         "profile": serde_json::to_value(profile)?,
         "command_line": command_line,
         "capture_pipes": capture_pipes,
@@ -231,7 +249,11 @@ pub(super) fn payload(
         "cancel": cancel,
         "exit": exit,
         "failure": failure,
-    }))?)
+    });
+    if let Some(marker) = bash_start_marker {
+        payload["bash_start_marker"] = json!(marker);
+    }
+    Ok(serde_json::to_vec(&payload)?)
 }
 
 fn start(
@@ -304,4 +326,34 @@ pub fn quote(arg: &str) -> String {
     quoted.extend(std::iter::repeat_n('\\', slashes * 2));
     quoted.push('"');
     quoted
+}
+
+#[cfg(test)]
+#[test]
+fn windows_mxc_git_bash_marks_before_sourcing_the_script() {
+    let bash = std::env::var_os("AFT_TEST_GIT_BASH")
+        .map(PathBuf::from)
+        .or_else(|| {
+            // A Git wrapper earlier on PATH may not live next to Git Bash.
+            which::which_all("git.exe").ok()?.find_map(|git| {
+                let bash = git.parent()?.parent()?.join("bin/bash.exe");
+                bash.is_file().then_some(bash)
+            })
+        })
+        .expect("Git Bash is required; set AFT_TEST_GIT_BASH if Git is not on PATH");
+    let temp = tempfile::tempdir().unwrap();
+    let script = crate::windows_path::normalize_windows_path(&temp.path().join("user script.sh"));
+    std::fs::write(&script, b"printf '<%s|%s|%s>' \"$0\" \"$#\" \"$1\"\n").unwrap();
+    let marker = bash_start_marker().unwrap();
+    let output = Command::new(bash)
+        .env_clear()
+        .args(bash_args(&script, &marker))
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        format!("{marker}<aft-bash|1|{}>", script.display()).as_bytes()
+    );
 }
