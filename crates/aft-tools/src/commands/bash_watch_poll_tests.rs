@@ -75,6 +75,7 @@ impl RunningWatch {
                 pattern: None,
                 limit_ms: MAX_WATCH_TIMEOUT_MS,
                 worker: true,
+                hints: crate::bash_background::BashHintNames::CATALOG,
                 worker_limit_ms: MAX_WATCH_TIMEOUT_MS,
                 primary_cap_ms: 120_000,
                 budget: ReplyBudget::with_deadline(now, now + WINDOW),
