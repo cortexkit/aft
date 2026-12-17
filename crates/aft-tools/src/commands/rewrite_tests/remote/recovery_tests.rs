@@ -43,12 +43,12 @@ async fn bash_status_and_watch_show_the_persisted_remote_phase_after_a_restart()
             );
             assert!(status.starts_with(&header), "{status}");
             assert!(
-                status.lines().next().unwrap().ends_with(" s, position 1)"),
+                status.lines().next().unwrap().ends_with(" s)"),
                 "{status}"
             );
             let last = watch.lines().last().unwrap();
             assert!(
-                last.starts_with("Queued on the runner (") && last.ends_with(" s, position 1)."),
+                last.starts_with("Queued on the runner (") && last.ends_with(" s)."),
                 "{watch}"
             );
         }
@@ -819,7 +819,7 @@ async fn capped_promotion_reports_queued_remote_job() {
         reply.data["output"]
             .as_str()
             .unwrap()
-            .contains("Phase: queued at position 9"),
+            .contains("Phase: queued on ck-motor (no output yet)"),
         "{reply:?}"
     );
     assert_eq!(runner_cancels(&daemon), 0);

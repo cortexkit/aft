@@ -175,12 +175,7 @@ pub fn long_running(value: &Value) -> String {
         command.into()
     };
     let timing = match serde_json::from_value(value["remote_timing"].clone()).ok() {
-        Some(BashRemoteTiming::Queued {
-            position: Some(position),
-        }) => {
-            format!(" (queued the whole time, position {position})")
-        }
-        Some(BashRemoteTiming::Queued { position: None }) => " (queued the whole time)".into(),
+        Some(BashRemoteTiming::Queued { .. }) => " (queued the whole time)".into(),
         Some(BashRemoteTiming::Running {
             queued_ms,
             running_ms,
@@ -321,7 +316,7 @@ mod tests {
         frame["remote_timing"] = json!({"phase":"queued", "position":3});
         assert_eq!(
             line(&frame),
-            "- bash-demo still running after 50m 2s (queued the whole time, position 3): cargo test"
+            "- bash-demo still running after 50m 2s (queued the whole time): cargo test"
         );
         frame["remote_timing"] = json!({"phase":"queued"});
         assert_eq!(
