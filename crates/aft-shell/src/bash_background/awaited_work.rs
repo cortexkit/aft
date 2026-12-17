@@ -617,23 +617,17 @@ impl BgTaskRegistry {
         opened
     }
 
-    pub(super) fn awaited_opening(&self, task: &BgTask) -> bool {
-        task.lock_state().is_ok_and(|state| {
-            state
-                .metadata
+    pub(super) fn awaited_opening(&self, metadata: &PersistedTask) -> bool {
+        metadata.awaited_work.as_ref().is_some_and(State::opening)
+            || (matches!(
+                metadata.awaited_work,
+                Some(State::Open | State::Finish { .. })
+            ) && self
+                .inner
                 .awaited_work
+                .lock()
                 .as_ref()
-                .is_some_and(State::opening)
-                || (matches!(
-                    state.metadata.awaited_work,
-                    Some(State::Open | State::Finish { .. })
-                ) && self
-                    .inner
-                    .awaited_work
-                    .lock()
-                    .as_ref()
-                    .is_none_or(|sink| sink.strong_count() == 0))
-        })
+                .is_none_or(|sink| sink.strong_count() == 0))
     }
 
     pub fn has_awaited_open_pending(&self, key: &str) -> bool {

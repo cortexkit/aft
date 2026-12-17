@@ -3496,7 +3496,15 @@ fn submit_admitted_bash(
                                 repeat.observe(&spawn_ctx, &mut result.response, &mut result.text);
                             }
                             let result = finalize_timed_promotion_reply(result, &deadline_target.registry, awaited_promotion.as_ref(), None, reply_budget).await;
-                            detach_held_bash_in_background(deadline_target, false);
+                            #[cfg(test)]
+                            let detached = timing_for_test.clone();
+                            tokio::task::spawn_blocking(move || {
+                                detach_held_bash_sync(deadline_target, false);
+                                #[cfg(test)]
+                                if let Some(timing) = detached {
+                                    timing.deadline_detached.notify_one();
+                                }
+                            });
                             send_bash_fast_handoff(&completion_tx, &task_metrics, route, corr, flags, ver, root_for_task, request_id, Some(result), spawn_ctx.bash_background()).await;
                         }
                     }
