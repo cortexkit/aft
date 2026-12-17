@@ -954,10 +954,10 @@ impl ApplicabilityCache {
                 entries.insert(key, Arc::clone(&flight));
                 flight
             };
-            FlightLease::new(self, flight)
+            flight
                 .last_used
                 .store(self.uses.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
-            flight
+            FlightLease::new(self, flight)
         };
         loop {
             let mut state = flight.state.lock();
