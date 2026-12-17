@@ -25,6 +25,7 @@ pub mod job;
 pub(crate) mod manager;
 pub mod oxc_engine;
 pub mod phase_log;
+mod rollup_reads;
 pub mod scanners;
 #[cfg(test)]
 mod test_support;

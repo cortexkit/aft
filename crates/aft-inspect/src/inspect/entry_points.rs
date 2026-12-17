@@ -1001,7 +1001,7 @@ pub(crate) enum SignalTier {
 /// drill-down so product findings surface above benchmark/tooling noise — never
 /// to filter, so a misclassification only re-orders and can never hide a
 /// finding.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ProjectRoles {
     /// Relative, '/'-normalized package directories that expose a public API
     /// (package.json main/module/exports/bin) or are real Cargo crates.
