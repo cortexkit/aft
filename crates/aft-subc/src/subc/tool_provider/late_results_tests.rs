@@ -9,7 +9,7 @@ use super::super::{
     consent, control_flags, route_key, test_support, AuthenticatedPrincipal, DecodedFrame,
     DispatchPathMetrics, PhaseTrace, ProjectRootId, PROTOCOL_VERSION,
 };
-use super::{LedgerEdge, RouteRole};
+use super::{LedgerEdge, LedgerPrerequisites, RouteRole};
 use crate::context::Executor;
 use crate::db::call_ledger::{self as ledger, Key, RecordedFrame, ScopeIdentity, State};
 
@@ -181,7 +181,10 @@ async fn step_order_live_replay_cannot_follow_an_acknowledged_and_reused_key() {
             &executor,
             &writer,
             &Arc::new(DispatchPathMetrics::new()),
-            Some(Resume::Replay(Box::new(Ok(saved_probe)))),
+            LedgerPrerequisites {
+                step_resume: Some(Resume::Replay(Box::new(Ok(saved_probe)))),
+                database_waits: None,
+            },
         )
         .is_ok());
     let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())

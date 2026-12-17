@@ -42,6 +42,7 @@ pub(super) use offered_schemas::tools_for_session;
 use offered_schemas::tools_for_session_with_escape;
 mod guidance;
 mod ledger_admission;
+pub(super) use ledger_admission::LedgerPrerequisites;
 mod ledger_stop;
 mod route_order;
 mod shell_detaches;
@@ -2666,7 +2667,14 @@ impl LedgerEdge {
         writer: &super::WriterSender,
         metrics: &std::sync::Arc<super::DispatchPathMetrics>,
     ) -> Result<(), super::DecodedFrame> {
-        self.defer_after_step(decoded, routes, executor, writer, metrics, None)
+        self.defer_after_step(
+            decoded,
+            routes,
+            executor,
+            writer,
+            metrics,
+            Default::default(),
+        )
     }
 
     pub(super) fn defer_after_step(
@@ -2676,7 +2684,7 @@ impl LedgerEdge {
         executor: &std::sync::Arc<crate::context::Executor>,
         writer: &super::WriterSender,
         metrics: &std::sync::Arc<super::DispatchPathMetrics>,
-        resume: Option<super::step_order::Resume>,
+        mut prerequisites: LedgerPrerequisites<'_>,
     ) -> Result<(), super::DecodedFrame> {
         use super::*;
         use crate::db::call_ledger::{self as ledger, Admission, State};
@@ -2771,11 +2779,15 @@ impl LedgerEdge {
                 return Err(decoded);
             };
         }
-        let key = Self::key(&identity, call_key);
-        if let Some(response) = executor
-            .actor_context(&identity.root)
-            .and_then(|ctx| ctx.database_runtime_refusal("ledger-admission", "bash"))
-        {
+        let has_step = body.get("step").is_some();
+        if let Some((ctx, response)) = executor.actor_context(&identity.root).and_then(|ctx| {
+            ctx.database_runtime_refusal("ledger-admission", "bash")
+                .map(|response| (ctx, response))
+        }) {
+            let decoded = match prerequisites.defer_open(decoded, &ctx, &call.name, &response) {
+                Ok(()) => return Ok(()),
+                Err(frame) => frame,
+            };
             let writer = writer.clone();
             let metrics = metrics.clone();
             tokio::spawn(async move {
@@ -2805,6 +2817,7 @@ impl LedgerEdge {
             });
             return Ok(());
         }
+        let key = Self::key(&identity, call_key);
         // Carrier observations must not enter the scope owner's ack sequence,
         // late-results feed or retention accounting.
         let scope = if super::occipital_route(&identity) {
@@ -2824,12 +2837,13 @@ impl LedgerEdge {
             digest,
             scope,
         };
+        let resume = prerequisites.step_resume;
         let gate_checked = matches!(&resume, Some(step_order::Resume::Allowed));
         let replay = match resume {
             Some(step_order::Resume::Replay(result)) => Some(*result),
             _ => None,
         };
-        let mut decoded = if !gate_checked && replay.is_none() && body.get("step").is_some() {
+        let mut decoded = if !gate_checked && replay.is_none() && has_step {
             self.note_received(&decoded, routes);
             match self.check_step_key(
                 decoded,

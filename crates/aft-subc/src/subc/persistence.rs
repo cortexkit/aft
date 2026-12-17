@@ -7,6 +7,7 @@ pub(super) mod timing;
 /// How long a call may wait for its root's persistence before it is admitted
 /// anyway and answered by its ordinary refusal path.
 pub(super) const WAIT_BUDGET: Duration = Duration::from_secs(10);
+const KEYED_OPEN_BUDGET: Duration = Duration::from_secs(3);
 const MAX_WAITERS: usize = 256;
 const MAX_CONFINEMENT_READS: usize = 8;
 
@@ -570,6 +571,26 @@ impl DatabaseWaits {
         )
     }
 
+    /// Validated calls carrying a `call_key` need durable admission even when
+    /// the tool is read-only. Wait without occupying the frame loop or the
+    /// executor lane that records admissions in the ledger.
+    pub(super) fn defer_keyed_call(
+        &mut self,
+        decoded: DecodedFrame,
+        route: RouteChannel,
+        ctx: &Arc<AppContext>,
+        name: &str,
+        deadline_ms: Option<u64>,
+    ) -> Result<(), DecodedFrame> {
+        let deadline = keyed_open_deadline(&decoded, wait_deadline(&decoded, deadline_ms));
+        // A resumed request can still see an opening store. Do not park it
+        // again once its original budget has elapsed.
+        if tokio::time::Instant::from_std(deadline) <= tokio::time::Instant::now() {
+            return Err(decoded);
+        }
+        self.wait_with_deadline(decoded, route, ctx, name.to_owned(), deadline, true)
+    }
+
     /// Read a scoped worker route's saved confinement on a blocking thread
     /// before one of its tool calls reaches admission, when memory cannot
     /// answer it. The read takes the aft.db lock, which a catalog job can
@@ -656,7 +677,12 @@ impl DatabaseWaits {
             .unwrap_or("tool.call")
             .to_owned();
         let deadline = wait_deadline(&decoded, body.get("deadline_ms").and_then(Value::as_u64));
-        if deadline <= Instant::now() {
+        let open_deadline = if opening && tool_provider::keyed_route_frame(&decoded, routes) {
+            keyed_open_deadline(&decoded, deadline)
+        } else {
+            deadline
+        };
+        if open_deadline <= Instant::now() {
             decoded.confinement = Some(remote_policy::CarriedConfinement::unavailable());
             return Err(decoded);
         }
@@ -674,10 +700,14 @@ impl DatabaseWaits {
         }
         decoded.phase_trace.begin_pre_dispatch_wait("confinement");
         let handle = self.tasks.spawn(async move {
-            // Keyed calls skip the general persistence wait because the ledger
-            // owns admission, but their policy still needs a completed open.
+            // Read the saved policy only after the open; the ledger checks
+            // database readiness separately before durable admission.
             if opening {
-                ctx.wait_for_database_open(deadline).await;
+                ctx.wait_for_database_open(open_deadline).await;
+                if ctx.database_runtime_initializing() {
+                    decoded.confinement = Some(remote_policy::CarriedConfinement::unavailable());
+                    return decoded;
+                }
             }
             if deadline <= Instant::now() {
                 decoded.confinement = Some(remote_policy::CarriedConfinement::unavailable());
@@ -722,11 +752,36 @@ impl DatabaseWaits {
     /// itself finishes, whatever tool `name` is.
     fn wait(
         &mut self,
-        mut decoded: DecodedFrame,
+        decoded: DecodedFrame,
         route: RouteChannel,
         ctx: &Arc<AppContext>,
         name: String,
         deadline_ms: Option<u64>,
+        any_command: bool,
+    ) -> Result<(), DecodedFrame> {
+        // A caller may shorten the wait with an absolute Unix-millisecond
+        // deadline. The bash timeout limits command execution, not the wait
+        // for permission to admit the command.
+        let mut deadline = wait_deadline(&decoded, deadline_ms);
+        if matches!(
+            name.as_str(),
+            "tool.catalog" | "grants.list" | "grants.revoke"
+        ) {
+            // Catalog/grant callers have a short transport budget. Resume after
+            // it expires so an unfinished aft.db open can be refused without
+            // another synchronous open wait on an executor worker.
+            deadline = deadline.min(decoded.phase_trace.received_at() + Duration::from_secs(2));
+        }
+        self.wait_with_deadline(decoded, route, ctx, name, deadline, any_command)
+    }
+
+    fn wait_with_deadline(
+        &mut self,
+        mut decoded: DecodedFrame,
+        route: RouteChannel,
+        ctx: &Arc<AppContext>,
+        name: String,
+        deadline: Instant,
         any_command: bool,
     ) -> Result<(), DecodedFrame> {
         // A root reported as initializing always has its open staged or
@@ -741,19 +796,6 @@ impl DatabaseWaits {
         }
         let key = (route, decoded.frame.header.corr);
         let admission = AdmissionWait::from_decoded(&decoded, &name);
-        // A caller may shorten the wait with an absolute Unix-millisecond
-        // deadline. The bash timeout limits command execution, not the wait
-        // for permission to admit the command.
-        let mut deadline = wait_deadline(&decoded, deadline_ms);
-        if matches!(
-            name.as_str(),
-            "tool.catalog" | "grants.list" | "grants.revoke"
-        ) {
-            // Catalog/grant callers have a short transport budget. Resume after
-            // it expires so an unfinished aft.db open can be refused without
-            // another synchronous open wait on an executor worker.
-            deadline = deadline.min(decoded.phase_trace.received_at() + Duration::from_secs(2));
-        }
         let ctx = Arc::clone(ctx);
         decoded.phase_trace.begin_pre_dispatch_wait("database_open");
         let handle = self.tasks.spawn(async move {
@@ -852,6 +894,10 @@ impl DatabaseWaits {
             })
             .collect()
     }
+}
+
+fn keyed_open_deadline(decoded: &DecodedFrame, deadline: Instant) -> Instant {
+    deadline.min(decoded.phase_trace.received_at() + KEYED_OPEN_BUDGET)
 }
 
 fn wait_deadline(decoded: &DecodedFrame, deadline_ms: Option<u64>) -> Instant {
