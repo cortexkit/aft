@@ -6,6 +6,8 @@ use crate::parser::SymbolCache;
 use std::fs;
 use std::sync::RwLock;
 
+mod other_categories;
+
 const CATEGORY: InspectCategory = InspectCategory::UnusedExports;
 const ALIASES: &str =
     r#"{"compilerOptions":{"baseUrl":".","paths":{"@right/*":["packages/right/*"]}}}"#;
