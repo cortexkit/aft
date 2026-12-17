@@ -74,7 +74,9 @@ describe("findBinary async download", () => {
 
   test("missing binary instructions name the requesting plugin", async () => {
     __setEnsureBinaryForTests(async () => null);
-    const error = await findBinary("0.99.0-test", "@cortexkit/aft-pi").catch((error: Error) => error);
+    const error = await findBinary("0.99.0-test", "@cortexkit/aft-pi").catch(
+      (error: Error) => error,
+    );
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message.split("\n")).toContain(
       "  npm install @cortexkit/aft-pi        # installs platform-specific binary via npm",
