@@ -116,8 +116,9 @@ fn refusal_for_tool(
     } else {
         tool
     };
+    let reply_name = crate::host_tool_names::reply_tool_name(public_name);
     let message = format!(
-        "`{public_name}` is disabled for this session. Use an available tool or ask the person to enable it and reconnect the session."
+        "`{reply_name}` is disabled for this session. Use an available tool or ask the person to enable it and reconnect the session."
     );
     Some(Response::error_with_data(
         request_id,
@@ -135,6 +136,17 @@ pub fn catalog_keeps(catalog_name: &str, disabled: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reply_catalog_disabled_name_changes_the_message_only() {
+        crate::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let reply =
+                super::refusal("1", "zoom", &serde_json::json!({}), &["aft_zoom".into()]).unwrap();
+            let name = if bare { "zoom" } else { "aft_zoom" };
+            assert_eq!(reply.data["message"], format!("`{name}` is disabled for this session. Use an available tool or ask the person to enable it and reconnect the session."), "{catalog}");
+            assert_eq!(reply.data["tool"], "aft_zoom", "{catalog}");
+        });
+    }
+
     use super::*;
 
     fn disabled(names: &[&str]) -> Vec<String> {

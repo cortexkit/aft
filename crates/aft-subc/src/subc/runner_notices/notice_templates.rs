@@ -15,7 +15,7 @@ pub(crate) fn templates(preset: &str) -> Vec<Template> {
     let mut templates = if preset == "reader" {
         vec![]
     } else {
-        bash_templates(preset == "worker")
+        bash_templates()
     };
     let mut instructions = vec![];
     for worker in [false, true] {

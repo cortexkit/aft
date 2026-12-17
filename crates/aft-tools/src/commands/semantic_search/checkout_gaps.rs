@@ -3,7 +3,63 @@
 
 use std::path::{Path, PathBuf};
 
-use super::project_relative_path;
+use super::{
+    callgraph_enrichment_json, project_relative_path, AppContext, IndexEffective, RawRequest,
+    Response, SearchLaneStatus,
+};
+
+impl SearchLaneStatus {
+    /// The refusal when no lane is ready: `no_search_lanes_enabled` when both
+    /// indexes are configured off, otherwise `search_lanes_unavailable`.
+    pub(super) fn refusal(&self, req: &RawRequest, ctx: &AppContext) -> Option<Response> {
+        if self.trigram.is_ready() || self.semantic.is_ready() {
+            return None;
+        }
+        let both_off = self.trigram.effective == IndexEffective::Off
+            && self.semantic.effective == IndexEffective::Off;
+        let search = aft_base::host_tool_names::reply_tool_name("aft_search");
+        let (code, message) = if ctx.root_too_broad() {
+            (
+                "no_search_lanes_enabled",
+                format!("{search} indexing is off: root_too_broad. Open a project subdirectory, or use grep with an explicit path."),
+            )
+        } else if both_off {
+            (
+                "no_search_lanes_enabled",
+                "Search indexes are off. Use grep for exact matches, or ask the person to enable a search index.".into(),
+            )
+        } else {
+            (
+                "search_lanes_unavailable",
+                format!("{search} has no ready index lane."),
+            )
+        };
+        let advice = if self.trigram.effective == IndexEffective::Building
+            || self.semantic.effective == IndexEffective::Building
+        {
+            "\nRetry shortly or use grep."
+        } else if both_off || self.trigram.disk_paused() || self.semantic.disk_paused() {
+            ""
+        } else {
+            "\nUse grep, or inspect the unavailable lane's configuration."
+        };
+        let message = format!(
+            "{message}\n{}{advice}",
+            self.text(ctx, req.worker_session())
+        );
+        Some(Response::error_with_data(
+            &req.id,
+            code,
+            message,
+            serde_json::json!({
+                "results": [],
+                "lanes": self.lanes_json(),
+                "omitted_lanes": self.omitted_lanes(),
+                "enrichment": callgraph_enrichment_json(ctx),
+            }),
+        ))
+    }
+}
 
 /// What an index-store semantic answer could not cover, named so an incomplete
 /// answer says which files it is missing instead of looking complete.

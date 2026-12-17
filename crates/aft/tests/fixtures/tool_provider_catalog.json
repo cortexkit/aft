@@ -16,8 +16,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "9a9ac941061ba83ffd04e0a2aa9ff9f4a1e040fe1f71ad52b31d73a4a07cf280",
-      "catalog_digest": "9a9ac941061ba83ffd04e0a2aa9ff9f4a1e040fe1f71ad52b31d73a4a07cf280",
+      "generation": "9d6aa5af300cd15da38defd0a5b69547a032c878492e4b355a23fc7b7f3042da",
+      "catalog_digest": "9d6aa5af300cd15da38defd0a5b69547a032c878492e4b355a23fc7b7f3042da",
       "tools": [
         {
           "remote": true,
@@ -38,7 +38,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -61,7 +61,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "ptyCols": {
@@ -398,7 +398,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search code with one tool: concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -718,7 +718,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -729,7 +729,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -753,7 +753,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -786,7 +787,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -797,7 +798,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -825,7 +826,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -1169,8 +1171,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "979b252bf2de8072ee677095cbfd7fad6c1354e86a5f4e19d0c0b59fe0b4c239",
-      "catalog_digest": "979b252bf2de8072ee677095cbfd7fad6c1354e86a5f4e19d0c0b59fe0b4c239",
+      "generation": "b002aa3ad2713f9ff3f7aa525a5d7bef2a9556eaa085778d8e20d27811bf4ca8",
+      "catalog_digest": "b002aa3ad2713f9ff3f7aa525a5d7bef2a9556eaa085778d8e20d27811bf4ca8",
       "tools": [
         {
           "remote": true,
@@ -1191,7 +1193,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -1214,7 +1216,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "ptyCols": {
@@ -1551,7 +1553,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search code with one tool: concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1871,7 +1873,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -1882,7 +1884,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1906,7 +1908,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -1939,7 +1942,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -1950,7 +1953,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1978,7 +1981,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -2324,8 +2328,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "072985dfb2f15a7d6764ef3dc3e1959a866f331968bb067893024d512307e74f",
-      "catalog_digest": "072985dfb2f15a7d6764ef3dc3e1959a866f331968bb067893024d512307e74f",
+      "generation": "968c8d231ec97bf7f7cbb992983889e86d2835bedc23f50e7adb25c00996633c",
+      "catalog_digest": "968c8d231ec97bf7f7cbb992983889e86d2835bedc23f50e7adb25c00996633c",
       "tools": [
         {
           "read_only": true,
@@ -2626,7 +2630,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search code with one tool: concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -2946,7 +2950,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -2957,7 +2961,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -2981,7 +2985,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -3014,7 +3019,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -3025,7 +3030,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -3053,7 +3058,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -3398,8 +3404,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "f8eb7a49b5c51f7e447709b1206d3a067786d304fffc408a526a62caaadf0531",
-      "catalog_digest": "f8eb7a49b5c51f7e447709b1206d3a067786d304fffc408a526a62caaadf0531",
+      "generation": "f2ed1b853af981d962cc6a408e027de504dd7612a2ffca16c41ed428b9e80e24",
+      "catalog_digest": "f2ed1b853af981d962cc6a408e027de504dd7612a2ffca16c41ed428b9e80e24",
       "tools": [
         {
           "remote": true,
@@ -3420,7 +3426,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -3443,7 +3449,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "ptyCols": {
@@ -3780,7 +3786,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search code with one tool: concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -4051,7 +4057,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -4062,7 +4068,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -4086,7 +4092,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -4119,7 +4126,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -4130,7 +4137,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -4158,7 +4165,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -4503,8 +4511,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "63c68ddadcd69fd4b44445c21fccedf16834eec246e115bc16cc05044a241339",
-      "catalog_digest": "63c68ddadcd69fd4b44445c21fccedf16834eec246e115bc16cc05044a241339",
+      "generation": "f240035610ece1b9c7d1e21aa06cff1e0878ca2ce22a257adde7bc9a3c04bf3a",
+      "catalog_digest": "f240035610ece1b9c7d1e21aa06cff1e0878ca2ce22a257adde7bc9a3c04bf3a",
       "tools": [
         {
           "remote": true,
@@ -4525,7 +4533,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -4548,7 +4556,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "ptyCols": {
@@ -5153,7 +5161,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -5164,7 +5172,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -5188,7 +5196,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -5221,7 +5230,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -5232,7 +5241,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -5260,7 +5269,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -5606,8 +5616,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "2f62f26f29effbec6ed600fb57c456e2acd40918fc757a9de47bd8079ac859e8",
-      "catalog_digest": "2f62f26f29effbec6ed600fb57c456e2acd40918fc757a9de47bd8079ac859e8",
+      "generation": "71d427716fade7be05b12845de039452bd15d03c45d2d3b0ea6eae44f2b2d1e0",
+      "catalog_digest": "71d427716fade7be05b12845de039452bd15d03c45d2d3b0ea6eae44f2b2d1e0",
       "tools": [
         {
           "remote": true,
@@ -5628,7 +5638,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -5651,7 +5661,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "ptyCols": {
@@ -5988,7 +5998,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search code with one tool: concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -6198,7 +6208,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -6209,7 +6219,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -6233,7 +6243,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -6266,7 +6277,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -6277,7 +6288,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -6305,7 +6316,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -6650,8 +6662,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "39315767946e450139715f685e93a2eabb5f7f9bf1513d5b56c1114b6699538d",
-      "catalog_digest": "39315767946e450139715f685e93a2eabb5f7f9bf1513d5b56c1114b6699538d",
+      "generation": "8f48b6a4e1cdb43769b93c468b21ef61d60a953a79610ecf6fc2fceada924d01",
+      "catalog_digest": "8f48b6a4e1cdb43769b93c468b21ef61d60a953a79610ecf6fc2fceada924d01",
       "tools": [
         {
           "remote": true,
@@ -6672,7 +6684,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -6695,7 +6707,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "ptyCols": {
@@ -7239,7 +7251,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -7250,7 +7262,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -7274,7 +7286,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -7307,7 +7320,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -7318,7 +7331,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -7346,7 +7359,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -7691,8 +7705,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "6b733573c2c7921142c6ea812b0a80e9cdbcc0716931c4393c34fbb0cd50250c",
-      "catalog_digest": "6b733573c2c7921142c6ea812b0a80e9cdbcc0716931c4393c34fbb0cd50250c",
+      "generation": "c337b4f77317857a17906304bca04ace17fc6aec12dd9591c57b5f9728499336",
+      "catalog_digest": "c337b4f77317857a17906304bca04ace17fc6aec12dd9591c57b5f9728499336",
       "tools": [
         {
           "remote": true,
@@ -7713,7 +7727,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -7736,7 +7750,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "ptyCols": {
@@ -8073,7 +8087,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search code with one tool: concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -8275,7 +8289,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -8286,7 +8300,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -8310,7 +8324,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -8343,7 +8358,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -8354,7 +8369,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -8382,7 +8397,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -8727,8 +8743,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "08d873245910b29eae711d31a302a79b64c443a28c5caef78b564fae840e785f",
-      "catalog_digest": "08d873245910b29eae711d31a302a79b64c443a28c5caef78b564fae840e785f",
+      "generation": "7e76f1d63efc49f8cc6212b9f343d6e0e37fd92ad15d09cc64a4f077f83529d7",
+      "catalog_digest": "7e76f1d63efc49f8cc6212b9f343d6e0e37fd92ad15d09cc64a4f077f83529d7",
       "tools": [
         {
           "remote": true,
@@ -8749,7 +8765,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -8772,7 +8788,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "ptyCols": {
@@ -9308,7 +9324,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -9319,7 +9335,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -9343,7 +9359,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -9376,7 +9393,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -9387,7 +9404,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -9415,7 +9432,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -9757,8 +9775,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "265a0269fb78b8b9e6e3368d7a6d3e7c87af6b6d5ad9d6a1ea7ba7711b2be6f3",
-      "catalog_digest": "265a0269fb78b8b9e6e3368d7a6d3e7c87af6b6d5ad9d6a1ea7ba7711b2be6f3",
+      "generation": "2b1690e9baf6efb3a60b9a250d2ef8f0b3ecdb7a5b366953f83596c0bfd82f9e",
+      "catalog_digest": "2b1690e9baf6efb3a60b9a250d2ef8f0b3ecdb7a5b366953f83596c0bfd82f9e",
       "tools": [
         {
           "remote": true,
@@ -9779,7 +9797,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -9802,7 +9820,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "ptyCols": {
@@ -10209,7 +10227,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search code with one tool: concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -10529,7 +10547,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -10540,7 +10558,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -10564,7 +10582,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -10597,7 +10616,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -10608,7 +10627,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -10636,7 +10655,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -10981,8 +11001,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "7fe12f35c3b3ec827ae3addf6c189364b29227ed21cf4f1c2943ec4d3b52bc68",
-      "catalog_digest": "7fe12f35c3b3ec827ae3addf6c189364b29227ed21cf4f1c2943ec4d3b52bc68",
+      "generation": "33d7f35bacb63d564437464fbf5c16b1d5854ff50e10ffe14ec21fc3f079057a",
+      "catalog_digest": "33d7f35bacb63d564437464fbf5c16b1d5854ff50e10ffe14ec21fc3f079057a",
       "tools": [
         {
           "remote": true,
@@ -11003,7 +11023,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -11026,7 +11046,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "ptyCols": {
@@ -11433,7 +11453,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search code with one tool: concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -11753,7 +11773,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -11764,7 +11784,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -11788,7 +11808,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -11821,7 +11842,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -11832,7 +11853,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -11860,7 +11881,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -12207,8 +12229,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "5ecc3fe1a77bcc003eeac68b26e632b5eaa2dedee8f92153e833eda3b15ac801",
-      "catalog_digest": "5ecc3fe1a77bcc003eeac68b26e632b5eaa2dedee8f92153e833eda3b15ac801",
+      "generation": "56779cb6b13d5caa9aafd7ff9200d2e1dc86995fb2123d1606a00d5ec1f1be7e",
+      "catalog_digest": "56779cb6b13d5caa9aafd7ff9200d2e1dc86995fb2123d1606a00d5ec1f1be7e",
       "tools": [
         {
           "name": "powershell",
@@ -12579,7 +12601,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search code with one tool: concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -12899,7 +12921,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -12910,7 +12932,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -12934,7 +12956,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -12967,7 +12990,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -12978,7 +13001,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -13006,7 +13029,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -13352,8 +13376,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "927ed72d91c7c4c9e223b6585908930879df976257bd4e5a611078bcc5ac2283",
-      "catalog_digest": "927ed72d91c7c4c9e223b6585908930879df976257bd4e5a611078bcc5ac2283",
+      "generation": "c8414c03fdd7f65d82b40bfed52e5c448381bd37e6aa49c0b38fabf0f812b8b6",
+      "catalog_digest": "c8414c03fdd7f65d82b40bfed52e5c448381bd37e6aa49c0b38fabf0f812b8b6",
       "tools": [
         {
           "remote": true,
@@ -13374,7 +13398,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -13397,7 +13421,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "ptyCols": {
@@ -13804,7 +13828,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search code with one tool: concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -14075,7 +14099,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -14086,7 +14110,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -14110,7 +14134,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -14143,7 +14168,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -14154,7 +14179,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -14182,7 +14207,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -14528,8 +14554,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "be0ae3c0274c26ccbdb99bcf6b3eea77074768a7c307fe73ffad6238ef08c8e7",
-      "catalog_digest": "be0ae3c0274c26ccbdb99bcf6b3eea77074768a7c307fe73ffad6238ef08c8e7",
+      "generation": "679ac4ca3c0e89d0041458cd3b27217364cf37f100536796972cd6769e8bd180",
+      "catalog_digest": "679ac4ca3c0e89d0041458cd3b27217364cf37f100536796972cd6769e8bd180",
       "tools": [
         {
           "remote": true,
@@ -14550,7 +14576,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -14573,7 +14599,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "ptyCols": {
@@ -15248,7 +15274,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -15259,7 +15285,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -15283,7 +15309,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -15316,7 +15343,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -15327,7 +15354,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -15355,7 +15382,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -15702,8 +15730,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "61e308198c76a32461d3924d7f6b200f478928ebc34e7909aacfcbd81b8ac1ae",
-      "catalog_digest": "61e308198c76a32461d3924d7f6b200f478928ebc34e7909aacfcbd81b8ac1ae",
+      "generation": "82c394ddd7620d9f3b612959d0c87f83a84edef8ac738bf073eb588b8fd3a9d4",
+      "catalog_digest": "82c394ddd7620d9f3b612959d0c87f83a84edef8ac738bf073eb588b8fd3a9d4",
       "tools": [
         {
           "remote": true,
@@ -15724,7 +15752,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -15747,7 +15775,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "ptyCols": {
@@ -16154,7 +16182,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search code with one tool: concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -16364,7 +16392,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -16375,7 +16403,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -16399,7 +16427,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -16432,7 +16461,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -16443,7 +16472,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -16471,7 +16500,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -16817,8 +16847,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "fd691c156bf32a547109017851dec8a904e39ac6993c84c588e028a9bef397e2",
-      "catalog_digest": "fd691c156bf32a547109017851dec8a904e39ac6993c84c588e028a9bef397e2",
+      "generation": "8068fe5de8b9c9c937b2911a8793cb9fdb473a68fa289f94844d39aea8ef2da7",
+      "catalog_digest": "8068fe5de8b9c9c937b2911a8793cb9fdb473a68fa289f94844d39aea8ef2da7",
       "tools": [
         {
           "remote": true,
@@ -16839,7 +16869,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -16862,7 +16892,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "ptyCols": {
@@ -17476,7 +17506,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -17487,7 +17517,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -17511,7 +17541,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -17544,7 +17575,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -17555,7 +17586,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -17583,7 +17614,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -17929,8 +17961,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "e4af266b8b64ab3c906cb0acbc704e37b28ff804eef0b24dc5bd6392a720f4f0",
-      "catalog_digest": "e4af266b8b64ab3c906cb0acbc704e37b28ff804eef0b24dc5bd6392a720f4f0",
+      "generation": "e6fde293f35ac0cd75ab6ee6fc636b55649b58f515e4337e552a3816ae194c26",
+      "catalog_digest": "e6fde293f35ac0cd75ab6ee6fc636b55649b58f515e4337e552a3816ae194c26",
       "tools": [
         {
           "remote": true,
@@ -17951,7 +17983,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -17974,7 +18006,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "ptyCols": {
@@ -18381,7 +18413,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search code with one tool: concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -18583,7 +18615,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -18594,7 +18626,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -18618,7 +18650,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -18651,7 +18684,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -18662,7 +18695,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -18690,7 +18723,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -19036,8 +19070,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "f156a6daea9975a370ea994ec89f2e5cc1a346ba7858ee91cf663cc9e2e55879",
-      "catalog_digest": "f156a6daea9975a370ea994ec89f2e5cc1a346ba7858ee91cf663cc9e2e55879",
+      "generation": "15fdfca250175a6fcdf9d8a33aa4cce86446e424a68a4cf61fa53fa10d7224db",
+      "catalog_digest": "15fdfca250175a6fcdf9d8a33aa4cce86446e424a68a4cf61fa53fa10d7224db",
       "tools": [
         {
           "remote": true,
@@ -19058,7 +19092,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -19081,7 +19115,7 @@
                 "type": "string"
               },
               "description": {
-                "description": "Human-readable description shown in UI (5-10 words)",
+                "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
                 "type": "string"
               },
               "ptyCols": {
@@ -19687,7 +19721,7 @@
           "read_only": true,
           "remote": true,
           "name": "ast_search",
-          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
+          "schema_digest": "ea600460ebeed71c3c1a38512d73883edf2d3d3cd657bb00dab126b50e65deb4",
           "semantics": 1,
           "modes": [
             "classic",
@@ -19698,7 +19732,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -19722,7 +19756,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {
@@ -19755,7 +19790,7 @@
         {
           "remote": true,
           "name": "ast_replace",
-          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
+          "schema_digest": "7c8fdfcd458ca93e42840d025137648b830388d5724fd9539de45162399b96f7",
           "semantics": 1,
           "modes": [
             "classic",
@@ -19766,7 +19801,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
+          "description": "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB). Consider creating a safety checkpoint before bulk replacements.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -19794,7 +19829,8 @@
                   "pascal",
                   "r",
                   "objc",
-                  "nix"
+                  "nix",
+                  "systemverilog"
                 ]
               },
               "paths": {

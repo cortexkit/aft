@@ -17,6 +17,20 @@ pub(crate) struct WarmingRustCheckInputStamp {
 }
 
 impl LspManager {
+    pub fn rust_check_running_reason(&self, key: &ServerKey) -> String {
+        if self.rust_automatic_checks_disabled(key) {
+            let inspect = aft_base::host_tool_names::reply_tool_name("aft_inspect");
+            return format!("cargo check required for {inspect}; retry {inspect}");
+        }
+        self.clients
+            .get(key)
+            .and_then(|c| c.completed_rust_check.as_ref())
+            .and_then(|cache| cache.running_reason())
+            .unwrap_or_else(|| {
+                crate::inspect::diagnostics_category::RUST_CHECK_RUNNING_REASON.to_string()
+            })
+    }
+
     /// Marks the inputs seen by a still-indexing server whose own saved check
     /// can answer. A different client or a delivered edit invalidates the mark.
     pub(crate) fn warming_rust_check_input_stamp(

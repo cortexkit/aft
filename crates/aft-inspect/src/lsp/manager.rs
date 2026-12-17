@@ -3670,19 +3670,6 @@ impl LspManager {
             .collect()
     }
 
-    pub fn rust_check_running_reason(&self, key: &ServerKey) -> String {
-        if self.rust_automatic_checks_disabled(key) {
-            return "cargo check required for aft_inspect; retry aft_inspect".into();
-        }
-        self.clients
-            .get(key)
-            .and_then(|c| c.completed_rust_check.as_ref())
-            .and_then(|cache| cache.running_reason())
-            .unwrap_or_else(|| {
-                crate::inspect::diagnostics_category::RUST_CHECK_RUNNING_REASON.to_string()
-            })
-    }
-
     pub(crate) fn rust_automatic_checks_disabled(&self, key: &ServerKey) -> bool {
         self.inspect_rust_checks.contains_key(key)
             || self

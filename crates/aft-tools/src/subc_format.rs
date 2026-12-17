@@ -46,6 +46,8 @@ impl Eq for dyn CodeSearchNotice {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormatContext {
+    /// Catalog spelling used by this call, including after deferred execution.
+    pub reply_tool_names: crate::host_tool_names::ReplyToolNames,
     pub agent_specified_range: bool,
     pub outline_mode: OutlineMode,
     pub callgraph_op: Option<String>,
@@ -153,6 +155,7 @@ impl BashCodeSearchHint {
 impl Default for FormatContext {
     fn default() -> Self {
         Self {
+            reply_tool_names: Default::default(),
             agent_specified_range: false,
             outline_mode: OutlineMode::Text,
             callgraph_op: None,
@@ -183,6 +186,7 @@ impl FormatContext {
         project_root: &Path,
     ) -> Self {
         let mut context = Self::from_tool_call(bare_name, arguments, project_root);
+        context.reply_tool_names = self.reply_tool_names;
         context.worker_session = self.worker_session;
         context.bash_watch_available = self.bash_watch_available;
         context.host_tool_names = self.host_tool_names.clone();
@@ -199,6 +203,7 @@ impl FormatContext {
 
     pub fn from_tool_call(bare_name: &str, arguments: &Value, project_root: &Path) -> Self {
         Self {
+            reply_tool_names: Default::default(),
             agent_specified_range: agent_specified_read_range(arguments),
             outline_mode: outline_mode_for_call(bare_name, arguments, project_root),
             callgraph_op: callgraph_op_for_call(bare_name, arguments),
@@ -396,6 +401,7 @@ pub(crate) fn format_response_unbounded(
     response: &Response,
     ctx: &FormatContext,
 ) -> String {
+    let _names = ctx.reply_tool_names.enter();
     // The inspect tool is registered as `aft_inspect`; standalone tool calls
     // keep that spelling while subc hoists it to `inspect`. Both must reach
     // the inspect renderer rather than the raw-JSON fallback for tools the
@@ -1127,10 +1133,10 @@ fn format_safety_purge(response: &serde_json::Map<String, Value>) -> String {
             .unwrap_or("unknown error");
         lines.push(format!("not removed: {target}: {error}"));
     }
-    lines.push(
-        "This cannot be undone: the removed copies are gone and aft_safety undo or restore cannot bring them back."
-            .to_string(),
-    );
+    lines.push(format!(
+        "This cannot be undone: the removed copies are gone and {} undo or restore cannot bring them back.",
+        aft_base::host_tool_names::reply_tool_name("aft_safety")
+    ));
     lines.join("\n")
 }
 
@@ -1616,8 +1622,9 @@ fn append_lsp_server_notes(output: &mut String, data: &Value) {
     if !pending.is_empty() {
         let status = status.unwrap_or("Diagnostics are incomplete for this call");
         output.push_str(&format!(
-            "\n\nNote: LSP server(s) did not respond in time: {}. {}; wait for the LSP update and use the next normal aft_inspect, not repeated polling.",
-            pending.join(", "), status
+            "\n\nNote: LSP server(s) did not respond in time: {}. {}; wait for the LSP update and use the next normal {inspect}, not repeated polling.",
+            pending.join(", "), status,
+            inspect = aft_base::host_tool_names::reply_tool_name("aft_inspect")
         ));
     } else if data.get("lsp_complete").and_then(Value::as_bool) == Some(false) {
         if let Some(status) = status {
@@ -3322,10 +3329,14 @@ fn inspect_partial_header(data: &Value) -> Option<String> {
     if data.get("inspect_terminal").and_then(Value::as_str) != Some("partial") {
         return None;
     }
+    let inspect = aft_base::host_tool_names::reply_tool_name("aft_inspect");
     let reason = data
         .get("partial_reason")
         .and_then(Value::as_str)
-        .unwrap_or("analysis incomplete; retry aft_inspect.");
+        .map_or_else(
+            || format!("analysis incomplete; retry {inspect}."),
+            str::to_owned,
+        );
     Some(format!("PARTIAL — {reason}"))
 }
 
@@ -3501,9 +3512,10 @@ pub(crate) fn format_diagnostics_summary_with(
 
     match status {
         Some("pending") => Some(format!(
-            "diagnostics: {} — still pending (servers: {}); wait for the LSP update and use the next normal aft_inspect, not repeated polling",
+            "diagnostics: {} — still pending (servers: {}); wait for the LSP update and use the next normal {inspect}, not repeated polling",
             provisional_framing(),
-            diagnostics_server_summary(section)
+            diagnostics_server_summary(section),
+            inspect = aft_base::host_tool_names::reply_tool_name("aft_inspect")
         )),
         Some("incomplete") => Some(format!(
             "diagnostics: {} (incomplete — servers: {})",
@@ -5094,15 +5106,12 @@ fn format_inspect_terminal(data: &Value) -> Option<String> {
             let detail = compact_inspect_terminal_field(data.get("failure_detail"), "not supplied");
             let reason = compact_inspect_terminal_field(data.get("failure_reason"), "not supplied");
             Some(format!(
-                "PHASE-FAILED — inspect could not complete: {detail} ({reason}). Retry aft_inspect, or narrow the scope."
+                "PHASE-FAILED — inspect could not complete: {detail} ({reason}). Retry {}, or narrow the scope.", aft_base::host_tool_names::reply_tool_name("aft_inspect")
             ))
         }
-        "interrupted" => {
-            Some(
-                "INTERRUPTED — inspect stopped before it could complete; no fresh snapshot was produced. Retry aft_inspect, or narrow the scope."
-                    .to_string()
-            )
-        }
+        "interrupted" => Some(format!(
+            "INTERRUPTED — inspect stopped before it could complete; no fresh snapshot was produced. Retry {}, or narrow the scope.", aft_base::host_tool_names::reply_tool_name("aft_inspect")
+        )),
         _ => None,
     }
 }
@@ -6176,6 +6185,34 @@ mod incomplete_diagnostics_tests {
 #[cfg(test)]
 mod inspect_header_tests {
     use super::*;
+
+    #[test]
+    fn reply_catalog_formatter_names_only_its_own_text() {
+        use aft_base::host_tool_names::ReplyToolNames::{Bare, Plugin};
+        for (catalog, names, inspect) in [
+            ("head", Bare, "inspect"),
+            ("plugin", Plugin, "aft_inspect"),
+            ("worker", Bare, "inspect"),
+        ] {
+            let ctx = FormatContext {
+                reply_tool_names: names,
+                ..Default::default()
+            };
+            let response = Response::success(
+                "1",
+                serde_json::json!({
+                    "inspect_terminal": "phase_failed",
+                    "failure_detail": "file aft_zoom.rs",
+                    "failure_reason": "reason mentions aft_inspect"
+                }),
+            );
+            assert_eq!(
+                format_response_with_context("inspect", &response, &ctx),
+                format!("PHASE-FAILED — inspect could not complete: file aft_zoom.rs (reason mentions aft_inspect). Retry {inspect}, or narrow the scope."),
+                "{catalog}"
+            );
+        }
+    }
 
     #[test]
     fn inspect_header_passes_through_non_diagnostic_partial_without_a_second_status() {

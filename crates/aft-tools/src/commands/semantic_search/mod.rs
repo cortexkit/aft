@@ -1660,56 +1660,6 @@ impl SearchLaneStatus {
             .collect()
     }
 
-    /// The refusal when no lane is ready: `no_search_lanes_enabled` when both
-    /// indexes are configured off, otherwise `search_lanes_unavailable`.
-    fn refusal(&self, req: &RawRequest, ctx: &AppContext) -> Option<Response> {
-        if self.trigram.is_ready() || self.semantic.is_ready() {
-            return None;
-        }
-        let both_off = self.trigram.effective == IndexEffective::Off
-            && self.semantic.effective == IndexEffective::Off;
-        let (code, message) = if ctx.root_too_broad() {
-            (
-                "no_search_lanes_enabled",
-                "aft_search indexing is off: root_too_broad. Open a project subdirectory, or use grep with an explicit path.",
-            )
-        } else if both_off {
-            (
-                "no_search_lanes_enabled",
-                "Search indexes are off. Use grep for exact matches, or ask the person to enable a search index.",
-            )
-        } else {
-            (
-                "search_lanes_unavailable",
-                "aft_search has no ready index lane.",
-            )
-        };
-        let advice = if self.trigram.effective == IndexEffective::Building
-            || self.semantic.effective == IndexEffective::Building
-        {
-            "\nRetry shortly or use grep."
-        } else if both_off || self.trigram.disk_paused() || self.semantic.disk_paused() {
-            ""
-        } else {
-            "\nUse grep, or inspect the unavailable lane's configuration."
-        };
-        let message = format!(
-            "{message}\n{}{advice}",
-            self.text(ctx, req.worker_session())
-        );
-        Some(Response::error_with_data(
-            &req.id,
-            code,
-            message,
-            serde_json::json!({
-                "results": [],
-                "lanes": self.lanes_json(),
-                "omitted_lanes": self.omitted_lanes(),
-                "enrichment": callgraph_enrichment_json(ctx),
-            }),
-        ))
-    }
-
     fn attach_labels(&self, response: &mut Response, ctx: &AppContext, req: &RawRequest) {
         let Some(data) = response.data.as_object_mut() else {
             return;
@@ -6699,9 +6649,10 @@ fn semantic_unavailable_or_fallback_response(
             text = answer.render(project_root);
         }
         if snippets_incomplete && !ranked.results.is_empty() {
-            text.push_str(
-                "\n\nSome snippets were truncated; use read or aft_zoom for full context.",
-            );
+            text.push_str(&format!(
+                "\n\nSome snippets were truncated; use read or {} for full context.",
+                aft_base::host_tool_names::reply_tool_name("aft_zoom")
+            ));
         }
         if let Some(line) = ranked.confidence_line {
             text.push_str("\n\n");
@@ -8707,7 +8658,10 @@ pub(crate) fn format_ranked_text_counted(
     // actionable, not on every search.
     if snippets_incomplete {
         if ctx.map_or(true, |ctx| ctx.tool_enabled("aft_zoom")) {
-            text.push_str("\nZoom any result for full source: aft_zoom <file> <symbol>.");
+            text.push_str(&format!(
+                "\nZoom any result for full source: {} <file> <symbol>.",
+                aft_base::host_tool_names::reply_tool_name("aft_zoom")
+            ));
         } else {
             text.push_str("\nRead any result for full source: read <file> [startLine..endLine].");
         }
@@ -13061,6 +13015,27 @@ mod tests {
     }
 
     #[test]
+    fn reply_catalog_search_lane_refusal() {
+        let project = tempfile::tempdir().unwrap();
+        let ctx = test_context(project.path());
+        let lanes = SearchLaneStatus {
+            trigram: IndexObservation::building(),
+            semantic: IndexObservation::unavailable("semantic_backend_unavailable"),
+            semantic_reload_started: false,
+        };
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let search = if bare { "search" } else { "aft_search" };
+            let response = lanes.refusal(&semantic_request("", 1), &ctx).unwrap();
+            let message = response.data["message"].as_str().unwrap();
+            assert_eq!(
+                message.lines().next(),
+                Some(format!("{search} has no ready index lane.").as_str()),
+                "{catalog}: {message}"
+            );
+        });
+    }
+
+    #[test]
     fn refusal_message_names_both_lane_states() {
         let project = tempfile::tempdir().unwrap();
         let ctx = test_context(project.path());
@@ -15479,6 +15454,28 @@ mod tests {
         assert!(text.contains("foo [function] lines 1-2"));
         assert!(!text.contains("score"));
         assert!(!text.contains("source"));
+    }
+
+    #[test]
+    fn reply_catalog_search_snippets_point_to_zoom() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut results = vec![write_symbol_hit(dir.path(), "aft_zoom.rs", "aft_zoom", 30)];
+        let incomplete = enrich_snippets_from_source(&mut results, dir.path());
+        assert!(incomplete);
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let zoom = if bare { "zoom" } else { "aft_zoom" };
+            let text = format_semantic_text(&results, dir.path(), false, incomplete, None);
+            assert!(
+                text.contains(&format!(
+                    "Zoom any result for full source: {zoom} <file> <symbol>."
+                )),
+                "{catalog}: {text}"
+            );
+            assert!(
+                text.contains("aft_zoom.rs") && text.contains("aft_zoom [function]"),
+                "{catalog}: {text}"
+            );
+        });
     }
 
     #[test]
