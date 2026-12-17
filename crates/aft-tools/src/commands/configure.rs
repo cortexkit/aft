@@ -17,8 +17,7 @@ use crate::context::{AppContext, ConfigureMaintenanceJob, SemanticIndexStatus};
 use crate::harness::Harness;
 use crate::log_ctx;
 use crate::lsp::registry::{
-    resolve_lsp_binary, resolve_server_binary, servers_for_file_in_pass, BiomeSelectionMemo,
-    ServerDef, ServerKind,
+    resolve_lsp_binary, resolve_server_binary, FileServerSelection, ServerDef, ServerKind,
 };
 use crate::parser::LangId;
 use crate::protocol::{RawRequest, Response};
@@ -1661,13 +1660,11 @@ type LspWarningWorkspace = Option<PathBuf>;
 struct LspWarningCandidates {
     builtins: HashMap<LspWarningIdentity, HashMap<LspWarningWorkspace, ServerDef>>,
     custom: HashMap<LspWarningIdentity, (ServerDef, LspWarningWorkspace)>,
-    biome_memo: BiomeSelectionMemo,
 }
 
 impl LspWarningCandidates {
-    fn observe(&mut self, file: &Path, config: &Config) {
-        let project_root = config.project_root.as_deref();
-        for server in servers_for_file_in_pass(file, config, &mut self.biome_memo) {
+    fn observe(&mut self, file: &Path, project_root: Option<&Path>, servers: Vec<ServerDef>) {
+        for server in servers {
             let workspace_root = if matches!(server.kind, ServerKind::Python | ServerKind::Ty) {
                 server.workspace_root_for_file_with_project_root(file, project_root)
             } else {
@@ -1780,8 +1777,13 @@ impl LspWarningCandidates {
 #[cfg(test)]
 fn detect_missing_lsp_binaries(files: &[PathBuf], config: &Config) -> Vec<Value> {
     let mut lsp = LspWarningCandidates::default();
+    let mut selection = FileServerSelection::new(config);
     for file in files {
-        lsp.observe(file, config);
+        lsp.observe(
+            file,
+            config.project_root.as_deref(),
+            selection.for_file(file),
+        );
     }
     lsp.warnings(
         config.project_root.as_deref().unwrap(),
@@ -1907,7 +1909,8 @@ fn configure_warnings_canonicalize_biome_directories_not_each_file() {
 
 /// Run directly on Unix with AFT_CONFIGURE_WARNING_MEASURE_ROOT pointing at
 /// a checkout. CPU time covers the complete warning pass, including path-call
-/// tracing, but not test setup.
+/// tracing, but not test setup. Set AFT_CONFIGURE_WARNING_MEASURE_OVERRIDE to
+/// exercise a pass with a built-in LSP override.
 #[cfg(all(test, unix))]
 #[test]
 #[ignore = "manual configure-warning CPU measurement"]
@@ -1926,15 +1929,28 @@ fn configure_warnings_cpu_measurement() {
     let root = crate::path_identity::canonicalize_normalized(Path::new(
         &std::env::var_os("AFT_CONFIGURE_WARNING_MEASURE_ROOT").expect("measurement checkout"),
     ));
+    let mut config = Config {
+        project_root: Some(root.clone()),
+        ..Default::default()
+    };
+    if std::env::var_os("AFT_CONFIGURE_WARNING_MEASURE_OVERRIDE").is_some() {
+        config.lsp_servers = vec![crate::config::UserServerDef {
+            id: "rust".into(),
+            binary: "aft-bench-rust-analyzer".into(),
+            extensions: vec![],
+            args: vec![],
+            root_markers: vec![],
+            env: Default::default(),
+            initialization_options: None,
+            disabled: false,
+        }];
+    }
     let (tx, rx) = crossbeam_channel::unbounded();
     let work = ConfigureWarningWork {
         root: root.clone(),
         installer_root: root.clone(),
         installer: settled_warning_installer(&root),
-        config: Arc::new(Config {
-            project_root: Some(root),
-            ..Default::default()
-        }),
+        config: Arc::new(config),
         generation_flag: Arc::new(AtomicU64::new(1)),
         generation: 1,
         tx,

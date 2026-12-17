@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Configure warning discovery resolves the configured language-server definitions once per pass. Search ranking and routing are unchanged."
+}
