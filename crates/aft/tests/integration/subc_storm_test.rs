@@ -28,8 +28,8 @@ use subc_protocol::{BindIdentity, Flags, Frame, FrameType, Principal, Priority, 
 use subc_transport::{read_frame, write_frame};
 use tokio::sync::mpsc;
 
-use super::helpers::{hold_bash_until_release_command, ReleaseOnDrop};
 use super::subc_bridge_test::{self, FakeDaemonInput};
+use crate::test_helpers::{hold_bash_until_release_command, ReleaseOnDrop};
 
 // Latency bounds are production-headroom assertions calibrated for RELEASE
 // builds (the daemon ships release; the release-profile storm suite passes

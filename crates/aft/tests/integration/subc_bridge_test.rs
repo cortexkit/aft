@@ -37,7 +37,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
-use super::helpers::{hold_bash_until_release_command, shell_path, ReleaseOnDrop};
+use crate::test_helpers::{hold_bash_until_release_command, shell_path, ReleaseOnDrop};
 
 #[cfg(feature = "test-hooks")]
 mod management_surface;

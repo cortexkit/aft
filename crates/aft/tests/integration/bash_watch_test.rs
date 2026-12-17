@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::helpers::{hold_bash_until_release_command, user_config, AftProcess, ReleaseOnDrop};
+use super::helpers::{user_config, AftProcess, ReleaseOnDrop};
+use crate::test_helpers::hold_bash_until_release_command;
 
 /// How long a test waits for a frame or state it expects to arrive. Hosted
 /// Windows runners can run this binary several times slower than a local
