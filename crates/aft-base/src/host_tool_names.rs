@@ -1,4 +1,4 @@
-//! The names a host registers AFT's command tool and patch tool under.
+//! The names a host registers AFT's tools under, for use in reply text.
 //!
 //! The engine renders reply text that tells the agent which tool to call next
 //! ("Prefer `read` tool over bash.", "use apply_patch for this destructive
@@ -14,12 +14,79 @@
 //! arguments. A request without the field gets the default names, so every
 //! host that does not send it renders exactly the text it always did.
 
+use std::{cell::Cell, marker::PhantomData, rc::Rc};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The default names, used by every host that does not say otherwise.
 pub const DEFAULT_SHELL_TOOL: &str = "bash";
 pub const DEFAULT_PATCH_TOOL: &str = "apply_patch";
+
+/// Spelling of AFT tool IDs in the caller's catalog, independent of how a call
+/// was routed (a runner can still call an old alias).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReplyToolNames {
+    #[default]
+    Plugin,
+    Bare,
+}
+
+thread_local! {
+    static REPLY_TOOL_NAMES: Cell<ReplyToolNames> = const { Cell::new(ReplyToolNames::Plugin) };
+}
+
+impl ReplyToolNames {
+    /// Capture the spelling when handing off work that belongs to this request.
+    pub fn current() -> Self {
+        REPLY_TOOL_NAMES.get()
+    }
+
+    /// Use these names while translating, executing or rendering a request.
+    pub fn enter(self) -> ReplyToolNameScope {
+        ReplyToolNameScope(REPLY_TOOL_NAMES.replace(self), PhantomData)
+    }
+
+    pub fn name(self, canonical: &str) -> &str {
+        match self {
+            Self::Plugin => canonical,
+            Self::Bare => match canonical {
+                "apply_patch" => "patch",
+                "ast_grep_search" => "ast_search",
+                "ast_grep_replace" => "ast_replace",
+                other => other.strip_prefix("aft_").unwrap_or(other),
+            },
+        }
+    }
+}
+
+/// Restores the previous catalog on the same thread, including on early return.
+pub struct ReplyToolNameScope(ReplyToolNames, PhantomData<Rc<()>>);
+
+impl Drop for ReplyToolNameScope {
+    fn drop(&mut self) {
+        REPLY_TOOL_NAMES.set(self.0);
+    }
+}
+
+/// Spell a canonical AFT ID for request-owned prose, not for routing or data.
+/// Without a request scope, keep the plugin spelling.
+pub fn reply_tool_name(canonical: &str) -> &str {
+    ReplyToolNames::current().name(canonical)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn for_each_reply_catalog(mut check: impl FnMut(&str, bool)) {
+    for (catalog, names, bare) in [
+        ("head", ReplyToolNames::Bare, true),
+        ("plugin", ReplyToolNames::Plugin, false),
+        ("worker", ReplyToolNames::Bare, true),
+    ] {
+        let _names = names.enter();
+        check(catalog, bare);
+    }
+}
 
 /// Host-facing names for AFT's command tool (engine command `bash`) and patch
 /// tool (engine command `apply_patch`). Only reply text uses them; the engine

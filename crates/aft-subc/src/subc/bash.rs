@@ -2207,7 +2207,7 @@ fn submit_admitted_bash(
                     .map(str::to_owned),
                 (search_registered && crate::tool_gate::catalog_keeps("search", disabled)).then(
                     || {
-                        if worker_preset {
+                        if worker_preset || server_completion {
                             "search"
                         } else {
                             "aft_search"

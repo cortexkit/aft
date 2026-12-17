@@ -2857,7 +2857,7 @@ pub fn not_indexed_response_with_ignore(
     Response::error_with_data(
         req_id,
         "not_indexed",
-        format!("{operation}: not_indexed: {detail}: {}; use grep or aft_search with pattern to find references", path.display()),
+        format!("{operation}: not_indexed: {detail}: {}; use grep or {} with pattern to find references", path.display(), aft_base::host_tool_names::reply_tool_name("aft_search")),
         serde_json::json!({ "reason": reason, "file": path, "results": serde_json::Value::Null }),
     )
 }
@@ -2865,6 +2865,16 @@ pub fn not_indexed_response_with_ignore(
 #[cfg(test)]
 mod serialization_tests {
     use super::*;
+
+    #[test]
+    fn reply_catalog_callgraph_coverage_refusal() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let reply =
+                not_indexed_response_with_ignore("1", "callers", Path::new("aft_search.rs"), true);
+            let search = if bare { "search" } else { "aft_search" };
+            assert_eq!(reply.data["message"], format!("callers: not_indexed: path is ignored by the project's ignore rules: aft_search.rs; use grep or {search} with pattern to find references"), "{catalog}");
+        });
+    }
 
     #[test]
     fn sqlite_contention_is_retryable_but_other_store_errors_are_not() {
@@ -3070,7 +3080,7 @@ pub fn unavailable_response(req_id: &str, operation: &str, worktree: bool) -> Re
             req_id,
             "callgraph_unavailable",
             format!(
-                "{operation}: no call graph has been built for this repository yet; it is built when the main checkout is opened; use grep or aft_search with pattern to find references in this checkout"
+                "{operation}: no call graph has been built for this repository yet; it is built when the main checkout is opened; use grep or {} with pattern to find references in this checkout", aft_base::host_tool_names::reply_tool_name("aft_search")
             ),
             IndexObservation::unavailable(cause::READ_ONLY_STORE_NOT_BUILT),
         );

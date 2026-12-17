@@ -40,7 +40,22 @@ impl std::fmt::Display for CertificationFailure {
             Self::InvalidResponse(detail) => ("invalid_response", detail.as_str()),
             Self::DocumentChanged => ("document_changed", "the file changed during analysis"),
         };
-        write!(f, "typescript_sync_{code}: {detail}; retry aft_inspect")
+        write!(
+            f,
+            "typescript_sync_{code}: {detail}; retry {}",
+            aft_base::host_tool_names::reply_tool_name("aft_inspect")
+        )
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_typescript_diagnostics_retry() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let inspect = if bare { "inspect" } else { "aft_inspect" };
+            assert_eq!(super::CertificationFailure::DocumentChanged.to_string(), format!("typescript_sync_document_changed: the file changed during analysis; retry {inspect}"), "{catalog}");
+        });
     }
 }
 

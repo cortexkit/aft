@@ -11,10 +11,10 @@
       "expires_at_ms": 1700000060000,
       "template": {
         "id": "aft.bash.code_search",
-        "digest": "e452d83cb806745d329e900d1f3514ca18a85041bfd3447fc1dfb8f100d60cbc",
+        "digest": "43f3caebf95698c12db9681aeeb90600f1cf8664b6b7cc282f4ef9499071c9ad",
         "slots": {
           "shell": "bash",
-          "redirect": "Use the `aft_search` tool instead (it auto-routes concepts, identifiers, regex, and literals)."
+          "redirect": "Use the `search` tool instead (it auto-routes concepts, identifiers, regex, and literals)."
         }
       },
       "notice": true

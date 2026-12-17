@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use subc_protocol::ErrorBody;
 
 use super::catalog_guides::{self, MAX_GUIDE_BYTES};
-use super::{guidance, runner_tool_name, versions, CatalogPreset, CatalogTool};
+use super::{guidance, legacy_head_tool_alias, versions, CatalogPreset, CatalogTool};
 use crate::config_live::ConfigFileWatch;
 
 #[cfg(test)]
@@ -77,11 +77,11 @@ where
     de.deserialize_map(UniqueMap(std::marker::PhantomData))
 }
 
-/// Union of every served spelling and schema variant, independent of the current selection.
+/// Union of current and legacy override keys and their schema variants.
 static PARAMETER_PATHS: LazyLock<BTreeMap<String, BTreeSet<String>>> = LazyLock::new(|| {
     let mut paths = BTreeMap::new();
     for tool in versions::current_pin_tools() {
-        for name in [&*tool.name, runner_tool_name(&tool.name)] {
+        for name in std::iter::once(tool.name.as_str()).chain(legacy_head_tool_alias(&tool.name)) {
             collect_paths(
                 &tool.input_schema,
                 "",
@@ -150,21 +150,34 @@ impl Text {
         Ok(())
     }
 
-    fn hidden(&self, name: &str) -> bool {
-        self.tools.get(name).is_some_and(|tool| tool.hidden)
+    fn tool(&self, name: &str, alias: Option<&str>) -> Option<&ToolText> {
+        self.tools
+            .get(name)
+            .or_else(|| alias.and_then(|alias| self.tools.get(alias)))
     }
 
-    pub(super) fn hide_tools(&self, tools: &mut Vec<CatalogTool>) -> bool {
+    pub(super) fn hide_tools(
+        &self,
+        tools: &mut Vec<CatalogTool>,
+        legacy_name: impl Fn(&str) -> Option<&'static str>,
+    ) -> bool {
+        let hidden = |name: &str| {
+            self.tool(name, legacy_name(name))
+                .is_some_and(|tool| tool.hidden)
+        };
         let before = tools.len();
-        tools.retain(|tool| {
-            !self.hidden(&tool.name) && (tool.name != "bash_watch" || !self.hidden("bash"))
-        });
+        tools.retain(|tool| !hidden(&tool.name) && (tool.name != "bash_watch" || !hidden("bash")));
         tools.len() != before
     }
 
-    pub(super) fn replace_tool_text(&self, tools: &mut [CatalogTool], served: &[String]) {
+    pub(super) fn replace_tool_text(
+        &self,
+        tools: &mut [CatalogTool],
+        served: &[String],
+        legacy_name: impl Fn(&str) -> Option<&'static str>,
+    ) {
         for tool in tools {
-            if let Some(replacement) = self.tools.get(&tool.name) {
+            if let Some(replacement) = self.tool(&tool.name, legacy_name(&tool.name)) {
                 if let Some(description) = &replacement.description {
                     tool.description = Some(super::resolve_tool_references(description, served));
                 }
@@ -436,7 +449,7 @@ impl Registry {
                     let hidden = text.tools.iter().filter_map(|(name, tool)| tool.hidden.then_some(name)).collect::<Vec<_>>();
                     let effective = |preset| {
                         let mut tools = super::tools_for_session(preset, &snapshot.disabled_tools, powershell, false, false);
-                        text.hide_tools(&mut tools);
+                        text.hide_tools(&mut tools, |_| None);
                         tools.into_iter().map(|tool| tool.name).collect::<Vec<_>>()
                     };
                     item["valid"] = json!(true);

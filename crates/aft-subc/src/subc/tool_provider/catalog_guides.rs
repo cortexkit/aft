@@ -14,19 +14,19 @@ type Sentence = (&'static [&'static str], &'static str);
 const EDIT_CAPABILITY: &str = "code.edit/v1";
 const DIAGNOSTICS_CAPABILITY: &str = "code.diagnostics/v1";
 const AFTER_EDITS: Sentence = (
-    &["aft_inspect"],
-    "After a batch of edits, check for errors with `aft_inspect`.",
+    &["inspect"],
+    "After a batch of edits, check for errors with `inspect`.",
 );
 
 const DEFINED: &[(&str, &[Sentence])] = &[
     (
         "code.search/v1",
         &[
-            (&["aft_search"], "`aft_search` is the main code search."),
-            (&["aft_search"], "One call routes concepts, identifiers, regex, error strings and literals, and ranks the results."),
-            (&["aft_search"], "Put a name or string that must appear in `pattern`, and the question in `query`."),
+            (&["search"], "`search` is the main code search."),
+            (&["search"], "One call routes concepts, identifiers, regex, error strings and literals, and ranks the results."),
+            (&["search"], "Put a name or string that must appear in `pattern`, and the question in `query`."),
             (&["grep"], "Use `grep` when you need every matching line."),
-            (&["aft_search", "grep"], "Don't search code through the shell (grep, rg, find): that path is unindexed and unranked."),
+            (&["search", "grep"], "Don't search code through the shell (grep, rg, find): that path is unindexed and unranked."),
         ],
     ),
     (
@@ -42,9 +42,9 @@ const DEFINED: &[(&str, &[Sentence])] = &[
     (
         "code.outline/v1",
         &[
-            (&["aft_outline"], "`aft_outline` lists the symbols of a file or folder with their line ranges, or the headings of a web page."),
-            (&["aft_zoom"], "`aft_zoom` returns named symbols or sections in one batch: `batch: [{target, symbols}]`."),
-            (&["aft_outline", "aft_zoom"], "Outline for structure, then zoom into the symbols you need, instead of reading whole files."),
+            (&["outline"], "`outline` lists the symbols of a file or folder with their line ranges, or the headings of a web page."),
+            (&["zoom"], "`zoom` returns named symbols or sections in one batch: `batch: [{target, symbols}]`."),
+            (&["outline", "zoom"], "Outline for structure, then zoom into the symbols you need, instead of reading whole files."),
         ],
     ),
     (
@@ -53,27 +53,27 @@ const DEFINED: &[(&str, &[Sentence])] = &[
             (&["edit"], "`edit` replaces text with `edits[]` (`oldString`, `newString`, 1-based `occurrence`) or replaces a whole named symbol."),
             (&["write"], "`write` creates or replaces a whole file."),
             (&["patch"], "`patch` applies a patch to several files."),
-            (&["ast_grep_replace"], "`ast_grep_replace` rewrites code that matches a syntax-tree pattern; preview with `dryRun` first."),
-            (&["aft_delete", "aft_move"], "`aft_delete` and `aft_move` delete or move files and folders."),
+            (&["ast_replace"], "`ast_replace` rewrites code that matches a syntax-tree pattern; preview with `dryRun` first."),
+            (&["delete", "move"], "`delete` and `move` delete or move files and folders."),
             (&[], "Every change is backed up."),
-            (&["aft_safety"], "`aft_safety` undoes the last edit or tool call, lists a file's edit history, and saves or restores named checkpoints; make a checkpoint before a risky change to many files."),
+            (&["safety"], "`safety` undoes the last edit or tool call, lists a file's edit history, and saves or restores named checkpoints; make a checkpoint before a risky change to many files."),
         ],
     ),
     (
         DIAGNOSTICS_CAPABILITY,
         &[
-            (&["aft_inspect"], "`aft_inspect` reports errors, warnings and TODOs, and cross-file findings such as dead code and duplicates."),
-            (&["aft_inspect"], "It waits for current analysis."),
-            (&["aft_inspect"], "FRESH means the report is current."),
-            (&["aft_inspect"], "PARTIAL names what is missing."),
-            (&["aft_inspect"], "Treat dead code as a hint, not proof."),
+            (&["inspect"], "`inspect` reports errors, warnings and TODOs, and cross-file findings such as dead code and duplicates."),
+            (&["inspect"], "It waits for current analysis."),
+            (&["inspect"], "FRESH means the report is current."),
+            (&["inspect"], "PARTIAL names what is missing."),
+            (&["inspect"], "Treat dead code as a hint, not proof."),
         ],
     ),
     (
         "code.callgraph/v1",
         &[
-            (&["aft_callgraph"], "`aft_callgraph` answers how code connects: callers, what a change would break, call trees, how execution reaches a function, and how a value flows."),
-            (&["aft_callgraph"], "Use it instead of chains of searches and reads."),
+            (&["callgraph"], "`callgraph` answers how code connects: callers, what a change would break, call trees, how execution reaches a function, and how a value flows."),
+            (&["callgraph"], "Use it instead of chains of searches and reads."),
         ],
     ),
     (
@@ -102,9 +102,9 @@ const NAMESPACED: &[(&str, &str, &str, &[Sentence])] = &[
         "Code pattern search",
         "Find code by its syntax tree shape, across many languages.",
         &[
-            (&["ast_grep_search"], "`ast_grep_search` finds code by syntax-tree pattern."),
-            (&["ast_grep_search"], "`$VAR` matches one node and `$$$` matches many."),
-            (&["ast_grep_search"], "Patterns must be complete code fragments."),
+            (&["ast_search"], "`ast_search` finds code by syntax-tree pattern."),
+            (&["ast_search"], "`$VAR` matches one node and `$$$` matches many."),
+            (&["ast_search"], "Patterns must be complete code fragments."),
         ],
     ),
     (
@@ -112,7 +112,7 @@ const NAMESPACED: &[(&str, &str, &str, &[Sentence])] = &[
         "Merge conflicts",
         "Show every Git merge conflict in a repository with its surrounding lines.",
         &[
-            (&["aft_conflicts"], "`aft_conflicts` shows every merge conflict in the repository, with line numbers and context, in one call."),
+            (&["conflicts"], "`conflicts` shows every merge conflict in the repository, with line numbers and context, in one call."),
         ],
     ),
 ];
@@ -213,32 +213,25 @@ mod tests {
     use super::{canonical_tool_name, for_tools, CapabilityGuide, CatalogTool, MAX_GUIDE_BYTES};
     use crate::subc::tool_provider::{catalog, catalog_for_session_with, HeadSettings};
 
-    const SEARCH: &str = "`aft_search` is the main code search. One call routes concepts, identifiers, regex, error strings and literals, and ranks the results. Put a name or string that must appear in `pattern`, and the question in `query`.";
+    const SEARCH: &str = "`search` is the main code search. One call routes concepts, identifiers, regex, error strings and literals, and ranks the results. Put a name or string that must appear in `pattern`, and the question in `query`.";
     const READ: &str = "`read` returns a file's lines with line numbers. Pass `startLine`/`endLine` or `offset`/`limit` to read a section. It also lists folders and returns images and PDFs as attachments. Read a file before you change it. Read it again only when it may have changed.";
 
     #[test]
     fn full_selection_preserves_approved_guide_bytes_and_size_limit() {
         let reply = catalog(json!({"preset": "worker"}), &[], false).unwrap();
-        let mut tools: Vec<CatalogTool> = serde_json::from_value(reply["tools"].clone()).unwrap();
-        // A model-less worker has every guided tool, but uses legacy names.
-        // Use the approved spellings to compare wording without name changes.
-        for tool in &mut tools {
-            if tool.name != "patch" {
-                tool.name = canonical_tool_name(&tool.name).unwrap().into();
-            }
-        }
+        let tools: Vec<CatalogTool> = serde_json::from_value(reply["tools"].clone()).unwrap();
         let guides = for_tools(&tools, false);
         let expected = [
-            ("code.search/v1", "`aft_search` is the main code search. One call routes concepts, identifiers, regex, error strings and literals, and ranks the results. Put a name or string that must appear in `pattern`, and the question in `query`. Use `grep` when you need every matching line. Don't search code through the shell (grep, rg, find): that path is unindexed and unranked."),
+            ("code.search/v1", "`search` is the main code search. One call routes concepts, identifiers, regex, error strings and literals, and ranks the results. Put a name or string that must appear in `pattern`, and the question in `query`. Use `grep` when you need every matching line. Don't search code through the shell (grep, rg, find): that path is unindexed and unranked."),
             ("code.read/v1", READ),
-            ("code.outline/v1", "`aft_outline` lists the symbols of a file or folder with their line ranges, or the headings of a web page. `aft_zoom` returns named symbols or sections in one batch: `batch: [{target, symbols}]`. Outline for structure, then zoom into the symbols you need, instead of reading whole files."),
-            ("code.edit/v1", "`edit` replaces text with `edits[]` (`oldString`, `newString`, 1-based `occurrence`) or replaces a whole named symbol. `write` creates or replaces a whole file. `patch` applies a patch to several files. `ast_grep_replace` rewrites code that matches a syntax-tree pattern; preview with `dryRun` first. `aft_delete` and `aft_move` delete or move files and folders. Every change is backed up. `aft_safety` undoes the last edit or tool call, lists a file's edit history, and saves or restores named checkpoints; make a checkpoint before a risky change to many files.\n\nAfter a batch of edits, check for errors with `aft_inspect`."),
-            ("code.diagnostics/v1", "`aft_inspect` reports errors, warnings and TODOs, and cross-file findings such as dead code and duplicates. It waits for current analysis. FRESH means the report is current. PARTIAL names what is missing. Treat dead code as a hint, not proof."),
-            ("code.callgraph/v1", "`aft_callgraph` answers how code connects: callers, what a change would break, call trees, how execution reaches a function, and how a value flows. Use it instead of chains of searches and reads."),
+            ("code.outline/v1", "`outline` lists the symbols of a file or folder with their line ranges, or the headings of a web page. `zoom` returns named symbols or sections in one batch: `batch: [{target, symbols}]`. Outline for structure, then zoom into the symbols you need, instead of reading whole files."),
+            ("code.edit/v1", "`edit` replaces text with `edits[]` (`oldString`, `newString`, 1-based `occurrence`) or replaces a whole named symbol. `write` creates or replaces a whole file. `patch` applies a patch to several files. `ast_replace` rewrites code that matches a syntax-tree pattern; preview with `dryRun` first. `delete` and `move` delete or move files and folders. Every change is backed up. `safety` undoes the last edit or tool call, lists a file's edit history, and saves or restores named checkpoints; make a checkpoint before a risky change to many files.\n\nAfter a batch of edits, check for errors with `inspect`."),
+            ("code.diagnostics/v1", "`inspect` reports errors, warnings and TODOs, and cross-file findings such as dead code and duplicates. It waits for current analysis. FRESH means the report is current. PARTIAL names what is missing. Treat dead code as a hint, not proof."),
+            ("code.callgraph/v1", "`callgraph` answers how code connects: callers, what a change would break, call trees, how execution reaches a function, and how a value flows. Use it instead of chains of searches and reads."),
             ("code.files/v1", "`glob` finds files by path pattern, such as `**/*.rs`. Use `!` entries to exclude paths. Results are sorted by modification time."),
             ("shell.exec/v1", "`bash` runs a command. A long command moves to the background, and a notice brings its result. Use `bash_watch` only for a short remaining wait, `bash_status` to read output, `bash_kill` to stop a command, and `bash_write` to type into an interactive one. Don't pipe test or build output through head, tail or grep: AFT already shortens it. Don't use the shell to search or read code."),
-            ("aft:code.ast_grep/v1", "`ast_grep_search` finds code by syntax-tree pattern. `$VAR` matches one node and `$$$` matches many. Patterns must be complete code fragments."),
-            ("aft:git.conflicts/v1", "`aft_conflicts` shows every merge conflict in the repository, with line numbers and context, in one call."),
+            ("aft:code.ast_grep/v1", "`ast_search` finds code by syntax-tree pattern. `$VAR` matches one node and `$$$` matches many. Patterns must be complete code fragments."),
+            ("aft:git.conflicts/v1", "`conflicts` shows every merge conflict in the repository, with line numbers and context, in one call."),
         ];
         assert_eq!(guides.len(), expected.len());
         for (tag, approved) in expected {
@@ -287,7 +280,7 @@ mod tests {
         let search = catalog(json!({"params": {"tools": ["search"]}}), &[], false).unwrap();
         assert_eq!(
             search["capability_guides"],
-            json!({"code.search/v1": {"guide": SEARCH.replacen("aft_search", "search", 1)}})
+            json!({"code.search/v1": {"guide": SEARCH}})
         );
         let read_grep =
             catalog(json!({"params": {"tools": ["read", "grep"]}}), &[], false).unwrap();
@@ -319,12 +312,12 @@ mod tests {
             serde_json::from_value(reply["capability_guides"]["code.edit/v1"].clone()).unwrap()
         };
         let base = "`patch` applies a patch to several files. Every change is backed up.";
-        let with_inspect = render(&["patch", "aft_inspect"]);
+        let with_inspect = render(&["patch", "inspect"]);
         assert_eq!(with_inspect.sections.len(), 1);
         assert_eq!(with_inspect.sections[0].requires, ["code.diagnostics/v1"]);
         assert_eq!(
             with_inspect.compose(|id| id == "code.diagnostics/v1"),
-            format!("{base}\n\nAfter a batch of edits, check for errors with `aft_inspect`.")
+            format!("{base}\n\nAfter a batch of edits, check for errors with `inspect`.")
         );
         assert_eq!(with_inspect.compose(|_| false), base);
 
@@ -337,8 +330,8 @@ mod tests {
     fn model_aware_guides_use_runner_names_and_only_direct_tools() {
         let mut request = json!({"params": {
             "model": {"provider": "example", "model": "gpt-5.5"},
-            "tools": ["aft_search", "grep", "patch", "aft_delete", "aft_move", "aft_inspect"],
-            "direct": ["aft_search", "patch", "aft_delete"],
+            "tools": ["search", "grep", "patch", "delete", "move", "inspect"],
+            "direct": ["search", "patch", "delete"],
         }});
         let direct = catalog(request.clone(), &[], false).unwrap();
         assert_eq!(

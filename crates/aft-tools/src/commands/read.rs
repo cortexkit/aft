@@ -1672,7 +1672,10 @@ pub(crate) fn handle_github_zoom(
             return Response::error(
                 &req.id,
                 "invalid_resource",
-                "Use read for diffs; aft_zoom does not support diff links",
+                format!(
+                    "Use read for diffs; {} does not support diff links",
+                    aft_base::host_tool_names::reply_tool_name("aft_zoom")
+                ),
             )
         }
         Ok(resource) if resource.comment_selector.is_none() => resource,
@@ -1710,6 +1713,28 @@ pub(crate) fn handle_github_zoom(
             )
         }
         Err(error) => Response::error(&req.id, error.code(), error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_github_zoom_diff_refusal() {
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Default::default(),
+        );
+        let req = serde_json::from_value(serde_json::json!({"id":"1", "command":"zoom"})).unwrap();
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let zoom = if bare { "zoom" } else { "aft_zoom" };
+            let response =
+                super::handle_github_zoom(&req, &ctx, "pr://owner/repo/42/diff/a.rs", "1");
+            assert_eq!(
+                response.data["message"],
+                format!("Use read for diffs; {zoom} does not support diff links"),
+                "{catalog}"
+            );
+        });
     }
 }
 

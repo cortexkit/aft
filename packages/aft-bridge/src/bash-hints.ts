@@ -91,7 +91,7 @@ export function bashToolDescription(options: BashDescriptionOptions): string {
     );
   }
   if (!options.powershell) {
-    foreground.push("timeout kills the command and its child processes (exit 124).");
+    foreground.push("A timeout stops the command and the processes it can track (exit 124).");
   }
   const first = `${opening}${compression}\n\n${foreground.join(" ")}`;
   if (options.powershell) {

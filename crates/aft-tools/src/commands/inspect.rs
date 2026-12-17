@@ -1019,7 +1019,7 @@ fn handle_inspect_payload(
                 } else {
                     serde_json::json!({
                         "unavailable": true, "complete": false,
-                        "gaps": [{"kind": "analysis_incomplete", "producer": producer, "reason": format!("{reason}; retry aft_inspect") }]
+                         "gaps": [{"kind": "analysis_incomplete", "producer": producer, "reason": format!("{reason}; retry {}", aft_base::host_tool_names::reply_tool_name("aft_inspect")) }]
                     })
                 };
                 *outcome = JobOutcome::Fresh { payload };
@@ -1349,9 +1349,11 @@ pub(crate) fn handle_inspect_deferred_with_clock(
             .unwrap_or_else(|| crate::bounded_io::Budget::after(deadline.budget))
             .capped(deadline.terminal_at),
     );
+    let reply_names = crate::host_tool_names::ReplyToolNames::current();
     std::thread::Builder::new()
         .name("aft-inspect-request".into())
         .spawn(move || {
+            let _names = reply_names.enter();
             #[cfg(test)]
             let (deadline, io_budget) =
                 deferred_terminal_tests::checkpoint_worker_budget(&request.id, deadline, io_budget);
@@ -1462,6 +1464,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                     _ => {
                         settled = true;
                         timeout_cancellation.request_cancel();
+                        let _names = reply_names.enter();
                         Some(build_inspect_terminal(&timeout_id, &timeout_log,
                             InspectTerminal::Fresh(timeout_payload.get(), sections.clone())))
                     }
@@ -1884,7 +1887,7 @@ fn verify_response_stats(
         {
             response.data["complete"] = Value::Bool(false);
             let gap = serde_json::json!({"kind": "stat_verification_incomplete",
-                "reason": "file freshness verification exceeded the request budget; retry aft_inspect"});
+                 "reason": format!("file freshness verification exceeded the request budget; retry {}", aft_base::host_tool_names::reply_tool_name("aft_inspect"))});
             if !response.data["gaps"].is_array() {
                 response.data["gaps"] = serde_json::json!([]);
             }
@@ -2253,6 +2256,8 @@ fn compact_inspect_reason(reason: &str) -> String {
     reason
         .trim_end_matches("; retry aft_inspect.")
         .trim_end_matches("; retry aft_inspect")
+        .trim_end_matches("; retry inspect.")
+        .trim_end_matches("; retry inspect")
         .trim_end_matches("; retry")
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -2411,10 +2416,35 @@ fn partial_reason_from_parts(parts: &[InspectIncompleteReason]) -> Option<String
         shown.push(format!("+{} more", parts.len() - shown.len()));
     }
     Some(if parts.iter().any(|part| part.retryable) {
-        format!("{}; retry aft_inspect.", shown.join("; "))
+        format!(
+            "{}; retry {}.",
+            shown.join("; "),
+            aft_base::host_tool_names::reply_tool_name("aft_inspect")
+        )
     } else {
         shown.join("; ")
     })
+}
+
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_partial_inspect_reason() {
+        let part = super::InspectIncompleteReason {
+            requested: true,
+            diagnostic: false,
+            text: "still checking aft_inspect.rs".into(),
+            retryable: true,
+        };
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let inspect = if bare { "inspect" } else { "aft_inspect" };
+            assert_eq!(
+                super::partial_reason_from_parts(std::slice::from_ref(&part)).unwrap(),
+                format!("still checking aft_inspect.rs; retry {inspect}."),
+                "{catalog}"
+            );
+        });
+    }
 }
 
 fn diagnostics_unknown_causes(diagnostics: &Value) -> Option<Vec<InspectIncompleteReason>> {
@@ -2688,7 +2718,10 @@ fn build_snapshot(ctx: &AppContext) -> Result<InspectSnapshot, Response> {
         return Err(Response::error(
             "inspect",
             "not_configured",
-            "inspect: configure must run before aft_inspect so the harness-scoped cache path is known",
+            format!(
+                "inspect: configure must run before {} so the harness-scoped cache path is known",
+                aft_base::host_tool_names::reply_tool_name("aft_inspect")
+            ),
         ));
     }
 
@@ -2737,7 +2770,10 @@ fn finish_tier2_phases(
             if let Some(tier2_phase) = tier2_phase {
                 if payload["status"] == "pending" {
                     let reason = payload["reason"].as_str().unwrap_or("callgraph_building");
-                    tier2_phase.fail(format!("{reason}; retry aft_inspect"));
+                    tier2_phase.fail(format!(
+                        "{reason}; retry {}",
+                        aft_base::host_tool_names::reply_tool_name("aft_inspect")
+                    ));
                 } else {
                     tier2_phase.complete();
                 }
@@ -3164,7 +3200,7 @@ fn build_inspect_payload_with_offset(
             let requested = sections.includes(*category);
             let mut category_summary = serde_json::json!({
                 "not_computed": true, "complete": !requested,
-                "reason": "not computed for scoped inspects; run aft_inspect without scope"
+                "reason": format!("not computed for scoped inspects; run {} without scope", aft_base::host_tool_names::reply_tool_name("aft_inspect"))
             });
             if requested {
                 let gap = serde_json::json!({
@@ -7771,6 +7807,8 @@ mod deferred_terminal_tests {
             ) else {
                 panic!("inspect must be deferred")
             };
+            // The transport can poll on a thread without the request's scope.
+            let _poll_names = aft_base::host_tool_names::ReplyToolNames::Plugin.enter();
             let cancellation = pending.cancellation.clone().unwrap();
             assert_eq!(pending.poll_interval(), Some(Duration::from_millis(50)));
             assert!((pending.poll)(&ctx).is_none());
@@ -7787,6 +7825,22 @@ mod deferred_terminal_tests {
             assert!(cancellation.cancel_requested_before_commit());
             assert!((pending.poll)(&ctx).is_none(), "only one terminal reply");
             response
+        }
+
+        #[test]
+        fn reply_catalog_inspect_deadline_poll_keeps_its_callers_names() {
+            let (_root, ctx, mut request) = fixture();
+            request.params["sections"] = serde_json::json!("diagnostics");
+            let _held = ctx.lsp();
+            aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+                let inspect = if bare { "inspect" } else { "aft_inspect" };
+                let response = assert_capped(ctx.clone(), &request);
+                let reason = response.data["partial_reason"].as_str().unwrap();
+                assert!(
+                    reason.ends_with(&format!("; retry {inspect}.")),
+                    "{catalog}: {reason}"
+                );
+            });
         }
 
         #[test]
@@ -7851,7 +7905,7 @@ mod deferred_terminal_tests {
                 for file in ["one.rs", "two.rs"] {
                     assert!(gaps.iter().any(|gap| {
                         gap["file"] == file && gap["reason"] ==
-                        crate::inspect::diagnostics_category::CURRENT_CONTENT_UNVERIFIED_REASON
+                         crate::inspect::diagnostics_category::current_content_unverified_reason()
                     }));
                 }
             }
