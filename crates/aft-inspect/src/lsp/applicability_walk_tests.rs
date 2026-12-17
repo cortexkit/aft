@@ -1,5 +1,5 @@
 use super::*;
-use crate::lsp::applicability_cache::{ApplicabilityCache, MAX_CACHED_SNAPSHOTS};
+use crate::lsp::applicability_cache::ApplicabilityCache;
 use crate::lsp::registry::servers_with_root_marker;
 use crate::lsp::roots::RootPathMode;
 
@@ -62,11 +62,12 @@ fn applicability_snapshot_retained_bytes() {
         // The returned walk is gone, so the cache is the sole owner of its
         // file index and watcher bookkeeping.
         println!("applicability_snapshot root={}", root.display());
-        let bytes = cache.measure_retained_heap(&root);
+        let charged_bytes = cache.retained_bytes_for_test();
+        let bytes = cache.measure_retained_heap();
         assert!(bytes > 0);
         samples.push(bytes);
         println!(
-            "applicability_snapshot root={} entries={entries} dependencies={dependencies} retained_bytes={bytes} hit_p50_ns={hit_p50_ns} hit_p95_ns={hit_p95_ns}",
+            "applicability_snapshot root={} entries={entries} dependencies={dependencies} retained_bytes={bytes} charged_bytes={charged_bytes} hit_p50_ns={hit_p50_ns} hit_p95_ns={hit_p95_ns}",
             root.display()
         );
     }
@@ -488,7 +489,7 @@ fn applicability_walk_fifty_content_batches_do_zero_full_walks() {
 }
 
 #[test]
-fn applicability_walk_cache_cap_keeps_recently_used_snapshots() {
+fn applicability_walk_byte_budget_keeps_recently_used_snapshots() {
     // The product hands the cache and the walk roots in
     // `canonicalize_normalized` form (see `walk_applicable_area`); a bare
     // `fs::canonicalize` gives a verbatim `\\?\C:\...` root on Windows,
@@ -517,15 +518,17 @@ fn applicability_walk_cache_cap_keeps_recently_used_snapshots() {
             .unwrap();
     };
     walk(&warm_root, &warm_config);
-    // Fill the cache to capacity with idle snapshots of other keys.
-    for n in 0..MAX_CACHED_SNAPSHOTS - 1 {
+    for n in 0..2 {
         walk(&other_root, &other_config(n));
     }
+    let budget = cache.retained_bytes_for_test();
+    cache.set_budget_for_test(budget);
     // At capacity, a lookup must still find its own warm snapshot.
     walk(&warm_root, &warm_config);
     // A new key at capacity makes room by dropping the least recently used
     // idle snapshot, not one a caller has just used.
-    walk(&other_root, &other_config(MAX_CACHED_SNAPSHOTS - 1));
+    walk(&other_root, &other_config(2));
+    assert_eq!(cache.retained_bytes_for_test(), budget);
     walk(&warm_root, &warm_config);
     let warm_metrics = cache.metrics(&warm_root);
     assert_eq!(
@@ -539,8 +542,59 @@ fn applicability_walk_cache_cap_keeps_recently_used_snapshots() {
     let other_walks = cache.metrics(&other_root).full_walks;
     walk(&other_root, &other_config(0));
     assert_eq!(cache.metrics(&other_root).full_walks, other_walks + 1);
-    walk(&other_root, &other_config(MAX_CACHED_SNAPSHOTS - 2));
+    walk(&other_root, &other_config(2));
     assert_eq!(cache.metrics(&other_root).full_walks, other_walks + 1);
+}
+
+#[test]
+fn applicability_walk_byte_budget_prefers_routes_but_still_evicts_bound_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = crate::path_identity::canonicalize_normalized(temp.path());
+    let a = parent.join("a");
+    let b = parent.join("b");
+    for root in [&a, &b] {
+        std::fs::create_dir(root).unwrap();
+        std::fs::write(root.join("main.py"), "print(1)\n").unwrap();
+    }
+    let cache = ApplicabilityCache::default();
+    let walk = |root: &Path| {
+        let config = config(root);
+        cache
+            .walk(
+                root,
+                &config,
+                Instant::now() + Duration::from_secs(10),
+                || Ok(scan(root, &config)),
+            )
+            .unwrap();
+    };
+    walk(&a);
+    let a_bytes = cache.retained_bytes_for_test();
+    walk(&b);
+    let one_snapshot = a_bytes.max(cache.retained_bytes_for_test() - a_bytes);
+
+    cache.add_bound_route_for_test(a.clone());
+    cache.add_bound_route_for_test(a.clone());
+    cache.remove_bound_route_for_test(&a);
+    cache.set_budget_for_test(one_snapshot);
+    assert_eq!(cache.retained_bytes_for_test(), a_bytes);
+    cache.set_budget_for_test(usize::MAX);
+    walk(&a);
+    walk(&b);
+    assert_eq!(cache.metrics(&a).hits, 1, "older bound root must survive");
+    assert_eq!(
+        cache.metrics(&b).full_walks,
+        2,
+        "newer unbound root must go first"
+    );
+
+    cache.add_bound_route_for_test(b.clone());
+    cache.set_budget_for_test(one_snapshot);
+    cache.set_budget_for_test(usize::MAX);
+    walk(&b);
+    walk(&a);
+    assert_eq!(cache.metrics(&b).hits, 1);
+    assert_eq!(cache.metrics(&a).full_walks, 2, "bound roots still use LRU");
 }
 
 #[test]
@@ -812,7 +866,16 @@ fn capture_applicability_walk_miss<T>(
     assert_eq!(walks.next(), None, "{lines:?}");
     let (cause, work) = line.split_once(" entries=").unwrap();
     if let Some(watcher_reason) = cause.strip_prefix("watcher_event watcher_reason=") {
-        assert!(info.contains(&format!(" cause={watcher_reason} ")), "{info}");
+        assert!(
+            info.contains(&format!(" cause={watcher_reason} ")),
+            "{info}"
+        );
+    }
+    if let Some(eviction) = cause.strip_prefix("evicted ") {
+        assert!(
+            info.contains(&format!(" miss_reason=evicted {eviction} ")),
+            "{info}"
+        );
     }
     let (entries, elapsed) = work.split_once(" elapsed_ms=").unwrap();
     assert!(elapsed.parse::<f64>().unwrap().is_finite());
@@ -901,24 +964,17 @@ fn applicability_walk_distinguishes_eviction_from_config_change() {
     let fixture = WatcherWalkFixture::new();
     fixture.walk();
 
-    // Fill the cache with other keys while the first root is idle. Callers with
-    // exhausted deadlines reserve a key but never reach their filesystem walk.
-    let other_root = fixture.root.join("other-checkout");
-    for n in 0..MAX_CACHED_SNAPSHOTS {
-        let mut other = config(&other_root);
-        other.disabled_lsp.insert(format!("server-{n}"));
-        let result = fixture.cache.walk(&other_root, &other, Instant::now(), || {
-            panic!("a caller without a deadline budget must not scan")
-        });
-        assert!(matches!(
-            result,
-            Err(ApplicabilityResolutionError::RequestDeadline { .. })
-        ));
-    }
+    let warm_bytes = fixture.cache.retained_bytes_for_test();
+    let budget = warm_bytes - 1;
+    fixture.cache.set_budget_for_test(budget);
 
     let (_, cause, _) =
         capture_applicability_walk_miss(&fixture.root, || fixture.walk(), "evicted");
-    assert_eq!(cause, "evicted");
+    assert_eq!(
+        cause,
+        format!("evicted eviction_budget_bytes={budget} evicted_retained_bytes={warm_bytes}")
+    );
+    assert_eq!(fixture.cache.retained_bytes_for_test(), 0);
 }
 
 #[test]

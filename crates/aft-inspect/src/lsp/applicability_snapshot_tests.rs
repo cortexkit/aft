@@ -1,0 +1,130 @@
+use super::*;
+use crate::lsp::applicability_snapshot::is_test_tree;
+use crate::lsp::manager::{walk_inspect_area, LspManager};
+
+fn copy_tree(source: &Path, target: &Path) {
+    std::fs::create_dir(target).unwrap();
+    for entry in source.read_dir().unwrap() {
+        let entry = entry.unwrap();
+        let target = target.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn compact_applicability_snapshot_matches_legacy_indexes_for_real_fixture() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = crate::path_identity::canonicalize_normalized(temp.path());
+    let root = parent.join("rust_bin_targets");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../aft/tests/fixtures/callgraph/rust_bin_targets"),
+        &root,
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"nonutf8-\xff.rs");
+        std::fs::write(root.join("src").join(name), "fn f() {}\n").unwrap();
+    }
+    let external = parent.join(".gitignore");
+    std::fs::write(&external, "# external dependency\n").unwrap();
+    let config = Config {
+        project_root: Some(root.clone()),
+        ..Config::default()
+    };
+    let capture = Capture::start(&root);
+    observe_ancestor_ignores(&root);
+    // Test-inclusive walks bypass the shared cache, leaving the legacy file map.
+    let mut walk = walk_inspect_area(
+        &root,
+        None,
+        &config,
+        Instant::now() + Duration::from_secs(10),
+        true,
+        &[],
+    )
+    .unwrap();
+    let (mut watch, _) = capture.finish();
+    watch.directories = input_directories(&root, &watch.inputs);
+    let files = walk.files_for_compaction();
+    let compact = Arc::new(CompactSnapshot::new(&root, &watch, &files));
+
+    assert!(files.len() > 5);
+    assert!(watch.dependencies.contains_key(&external));
+    assert!(watch.inputs.contains(&external));
+    assert!(!watch.directories.is_empty());
+    assert!(!watch.identities.is_empty());
+    assert_eq!(compact.unpack_files(), *files);
+    let round_trip = compact.unpack_watch_inputs();
+    assert_eq!(round_trip.dependencies, watch.dependencies);
+    assert_eq!(round_trip.inputs, watch.inputs);
+    assert_eq!(round_trip.directories, watch.directories);
+    assert_eq!(round_trip.identities, watch.identities);
+
+    let nonexistent = root.join("no-such-file");
+    for path in watch
+        .inputs
+        .iter()
+        .chain(&watch.directories)
+        .chain(files.keys())
+        .chain([&root, &parent, &nonexistent])
+    {
+        assert_eq!(
+            compact.contains_input(path),
+            watch.inputs.contains(path),
+            "{path:?}"
+        );
+        assert_eq!(
+            compact.contains_directory(path),
+            watch.directories.contains(path),
+            "{path:?}"
+        );
+        assert_eq!(
+            compact.contains_file(path),
+            files.contains_key(path),
+            "{path:?}"
+        );
+    }
+    for identity in watch
+        .identities
+        .iter()
+        .copied()
+        .chain([(0, 0), (u64::MAX, u64::MAX)])
+    {
+        assert_eq!(
+            compact.contains_identity(&identity),
+            watch.identities.contains(&identity)
+        );
+    }
+    let mut expected_examples = HashMap::new();
+    for (path, producers) in &*files {
+        if !is_test_tree(&root, path) {
+            for producer in producers {
+                expected_examples
+                    .entry(producer.clone())
+                    .or_insert_with(|| path.clone());
+            }
+        }
+    }
+    assert_eq!(compact.source_examples(), expected_examples);
+    assert!(unchanged(compact.dependencies()));
+    std::fs::write(&external, "longer than the old external dependency\n").unwrap();
+    assert_eq!(
+        unchanged(compact.dependencies()),
+        unchanged(&watch.dependencies)
+    );
+    assert!(!unchanged(compact.dependencies()));
+
+    drop(files);
+    let manager = LspManager::new();
+    let legacy = manager.classify_applicable_servers(walk.clone(), &config);
+    walk.use_compact_index(compact);
+    let packed = manager.classify_applicable_servers(walk, &config);
+    assert_eq!(legacy.server_keys, packed.server_keys);
+    assert_eq!(legacy.inspect_file_counts(), packed.inspect_file_counts());
+}
