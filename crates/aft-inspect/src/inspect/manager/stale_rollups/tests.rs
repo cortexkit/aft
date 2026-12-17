@@ -149,6 +149,23 @@ fn stale_rollup_scope_bytes_match_and_invalidate_on_contribution_or_aggregate_wr
     assert_eq!(before[2]["last_complete"]["payload"]["count"], 1);
     assert_eq!(before[3]["last_complete"]["payload"]["count"], 0);
 
+    // The contributions already record whether each source is generated. Editing
+    // a source in place must not force a rollup of those unchanged facts.
+    fs::write(
+        fixture
+            .snapshot
+            .project_root
+            .join("packages/right/file-2.ts"),
+        "export const edited = 1;\n",
+    )
+    .unwrap();
+    let start = rollups();
+    assert_eq!(
+        fixture.call(&memoized, &fixture.scopes[0], generated + 3),
+        before[0]
+    );
+    assert_eq!(rollups(), start);
+
     // The aggregate and its timestamp stay unchanged when only a contribution changes.
     fixture
         .cache

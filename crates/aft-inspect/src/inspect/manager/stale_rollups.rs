@@ -27,6 +27,7 @@ struct Entry {
     inputs: Inputs,
     live_reads: ReadSet,
     payload: Value,
+    estimated_bytes: u64,
 }
 
 #[derive(PartialEq, Eq)]
@@ -92,10 +93,7 @@ impl StaleRollups {
             checkout
                 .entries
                 .values()
-                .map(|entry| {
-                    crate::memory::estimated_json_bytes(&entry.payload)
-                        + entry.live_reads.estimated_bytes()
-                })
+                .map(|entry| entry.estimated_bytes)
                 .sum()
         })
     }
@@ -212,6 +210,8 @@ impl StaleRollups {
             }
         });
         let scoped = filter_payload_for_scope(payload.clone(), scope);
+        let estimated_bytes =
+            crate::memory::estimated_json_bytes(&payload) + live_reads.estimated_bytes();
         self.insert(
             stamp,
             category,
@@ -219,6 +219,7 @@ impl StaleRollups {
                 inputs,
                 live_reads,
                 payload,
+                estimated_bytes,
             },
         );
         scoped
