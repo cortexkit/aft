@@ -159,6 +159,7 @@ fn head_capped_wait_promotion_preserves_default_hard_kill() {
         crate::commands::bash_orchestrate::WaitLimitCaller::Primary,
         false,
         true,
+        crate::bash_background::BashHintNames::CATALOG,
     );
     assert!(response.success, "promotion failed: {:?}", response.data);
     assert_eq!(
@@ -193,6 +194,7 @@ fn worker_capped_wait_promotion_renews_default_hard_kill() {
         crate::commands::bash_orchestrate::WaitLimitCaller::RunnerWorker,
         true,
         true,
+        crate::bash_background::BashHintNames::CATALOG,
     );
     assert!(response.success, "promotion failed: {:?}", response.data);
     assert!(

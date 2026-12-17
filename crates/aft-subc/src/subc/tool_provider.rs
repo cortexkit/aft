@@ -8040,6 +8040,7 @@ mod tests {
                 15_000,
                 worker,
                 role.has_bash_watch(),
+                crate::bash_background::BashHintNames::CATALOG,
             );
             assert_eq!(promotion.contains("won't wake you"), worker, "{promotion}");
             assert_eq!(
@@ -8052,6 +8053,7 @@ mod tests {
                 false,
                 worker,
                 role.has_bash_watch(),
+                crate::bash_background::BashHintNames::CATALOG,
             );
             assert_eq!(launch.contains("completion reminder"), !worker, "{launch}");
             let status_context = crate::subc_format::FormatContext {

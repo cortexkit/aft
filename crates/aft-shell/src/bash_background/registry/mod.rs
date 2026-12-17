@@ -152,7 +152,7 @@ use super::watches::{
     PatternMatch, WatchPattern, WatchRegistry, WATCH_TARGET_ERASED_CONTEXT,
     WATCH_TARGET_ERASED_TEXT, WATCH_TASK_EXIT_TEXT,
 };
-use super::{counted_mutex::CountedMutex, BgTaskInfo, BgTaskStatus};
+use super::{counted_mutex::CountedMutex, BashHintNames, BgTaskInfo, BgTaskStatus};
 use crate::db::bash_tasks::BashTaskRow;
 use crate::db::bash_watches::BashPatternWatchRow;
 mod composition;
@@ -800,6 +800,7 @@ struct TerminalOutputCache {
 struct ArtifactRecoveryAccess {
     task_id: String,
     readable: bool,
+    hint_names: BashHintNames,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

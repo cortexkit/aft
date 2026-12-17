@@ -34,12 +34,14 @@ pub(super) fn recovery_marker(recovery: &RecoveryContext) -> Option<String> {
 fn bash_status_recovery_hint(access: &ArtifactRecoveryAccess, include_stderr: bool) -> String {
     let task_id = serde_json::to_string(&access.task_id)
         .unwrap_or_else(|_| format!("\"{}\"", access.task_id));
-    let stderr = if include_stderr {
-        ", stderrOffset: 0"
-    } else {
-        ""
-    };
-    format!("use bash_status({{taskId: {task_id}, outputOffset: 0{stderr}}})")
+    let names = access.hint_names;
+    let stderr = include_stderr
+        .then(|| format!(", {}: 0", names.stderr_offset))
+        .unwrap_or_default();
+    format!(
+        "use bash_status({{{}: {task_id}, {}: 0{stderr}}})",
+        names.task_id, names.output_offset
+    )
 }
 
 fn recovery_hint(recovery: &RecoveryContext) -> String {
@@ -104,6 +106,7 @@ pub(super) fn is_recovery_marker(line: &str) -> bool {
             || line.contains("retained output: read ")
             || line.contains("see remaining: tail -n +")
             || line.contains("use bash_status({taskId:")
+            || line.contains("use bash_status({task_id:")
             || line.contains("full output unavailable"))
 }
 

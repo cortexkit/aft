@@ -82,6 +82,8 @@ fn handed_down_code_search_notice_preserves_equality_and_debug() {
             "callgraph_include_unresolved: false, zoom_target_label: None, ast_dry_run: false, ",
             "move_file_arg: None, move_dest_arg: None, safety_op: None, safety_file_arg: None, ",
             "safety_name_arg: None, bash_output_mode: None, worker_session: false, bash_watch_available: None, ",
+            "bash_hint_names: BashHintNames {{ task_id: \"taskId\", output_mode: \"outputMode\", ",
+            "output_offset: \"outputOffset\", stderr_offset: \"stderrOffset\", timeout_ms: \"timeoutMs\" }}, ",
             "host_tool_names: None, bash_code_search_hint: Some(BashCodeSearchHint {{ command: \"rg needle\", ",
             "workdir: None, search_tool: Some(\"search\"), grep_tool: None, shell_tool: \"bash\", ",
             "runner_notice: Some({0}) }}), runner_notice: Some({0}) }}",
