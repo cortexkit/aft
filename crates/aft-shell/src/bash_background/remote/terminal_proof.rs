@@ -147,6 +147,29 @@ pub(super) fn has_terminal_proof(record: &TerminalRecord) -> bool {
     ) || record.execution_ended()
 }
 
+pub(super) fn windows_exit(task: &BgTask, stream: &exec::RemoteStream, verdict: &Verdict) -> bool {
+    // A resumed stream can replay the exit without replaying acceptance.
+    // The Windows-specific outcome proves the platform for the attached job,
+    // but it must not override an acceptance that failed to acknowledge Windows.
+    if !stream.is_attach() || !matches!(verdict, Verdict::Exited { .. }) {
+        return false;
+    }
+    let Some(point) = stream.resume_point() else {
+        return false;
+    };
+    task.state.lock().is_ok_and(|state| {
+        state.metadata.remote.as_ref().is_some_and(|remote| {
+            !remote.accepted
+                && remote.accepted_platform.is_none()
+                && remote.terminal.as_ref().is_some_and(|record| {
+                    record.job_id == point.job_id
+                        && matches!(record.outcome, Outcome::WindowsExit { .. })
+                        && record.ran != Some(Ran::None)
+                })
+        })
+    })
+}
+
 pub(super) fn saved_proof(metadata: &PersistedTask) -> Option<&TerminalRecord> {
     let remote = metadata.remote.as_ref()?;
     if remote.accepted && !platform_acknowledged(remote) {
