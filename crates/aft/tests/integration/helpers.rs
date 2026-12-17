@@ -66,10 +66,20 @@ pub fn inspect_until_metrics_complete(
 /// the retry to be complete without extending the product's deadline.
 #[allow(dead_code)] // Shared with watcher_integration, which has no inspect tests.
 pub fn inspect_retrying_cold_deadline(
-    mut inspect: impl FnMut() -> serde_json::Value,
+    inspect: impl FnMut() -> serde_json::Value,
 ) -> serde_json::Value {
-    let response = inspect();
-    let deadline = response["failure_reason"] == "inspect_request_timeout"
+    let (response, retried) = inspect_retrying_once_if(inspect, cold_inspect_deadline);
+    if retried {
+        assert_eq!(
+            response["complete"], true,
+            "cold inspect retry remained incomplete: {response:#}"
+        );
+    }
+    response
+}
+
+fn cold_inspect_deadline(response: &serde_json::Value) -> bool {
+    response["failure_reason"] == "inspect_request_timeout"
         || (response["complete"] == false
             && response["gaps"].as_array().is_some_and(|gaps| {
                 gaps.iter().any(|gap| {
@@ -98,16 +108,20 @@ pub fn inspect_retrying_cold_deadline(
                         || rust_indexing
                         || typescript_sync
                 })
-            }));
-    if deadline {
-        let retried = inspect();
-        assert_eq!(
-            retried["complete"], true,
-            "cold inspect retry remained incomplete: {retried:#}"
-        );
-        retried
+            }))
+}
+
+/// Retry one reply matching the fixture's transient condition. The caller
+/// checks the final reply, which can still contain a legitimate coverage gap.
+pub fn inspect_retrying_once_if(
+    mut inspect: impl FnMut() -> serde_json::Value,
+    retryable: impl FnOnce(&serde_json::Value) -> bool,
+) -> (serde_json::Value, bool) {
+    let response = inspect();
+    if retryable(&response) {
+        (inspect(), true)
     } else {
-        response
+        (response, false)
     }
 }
 
