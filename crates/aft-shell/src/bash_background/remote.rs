@@ -46,6 +46,7 @@ use crate::inspect::thousands;
 pub use crate::protocol::RemoteOomKill;
 #[cfg(unix)]
 use disclosures::{append_environment_disclosure, append_executor_environment_disclosure};
+#[cfg(unix)]
 use refusal_text::remote_refusal_message;
 #[cfg(unix)]
 pub(crate) use refusal_text::rendered_refusal_reason;
@@ -155,8 +156,7 @@ fn workspace_owner_holders(detail: &str) -> Vec<Uuid> {
         .collect()
 }
 
-pub(crate) use worker::remote_refusal;
-
+pub(crate) use refusal_text::remote_refusal;
 /// How long AFT keeps re-attaching after a job's own limits have passed, and
 /// after the last record it received from the job. It covers the runner's
 /// terminal delivery, ck-motor restarts and clock differences between machines.
