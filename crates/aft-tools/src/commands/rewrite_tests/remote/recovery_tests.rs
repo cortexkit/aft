@@ -2202,7 +2202,7 @@ async fn runon_write_python_heredoc_refusal_never_submits_or_spawns() {
     assert_eq!(done.child_pid, None);
     let refusal = refusal_response(done);
     assert_eq!(refusal.data["code"], "runon_edits_checkout");
-    let expected = format!("runon refused: this command writes {}, and a build-server job's changes to checkout files are not copied back. Edit it in a local call, or name it in return_paths to regenerate it remotely.", dir.path().canonicalize().unwrap().join("source.rs").display());
+    let expected = format!("runon refused: this command writes {}, and a build-server job's changes to checkout files are not copied back. Edit it in a local call, or name it in return_paths to regenerate it remotely. For files the job needs only while it runs, use a temporary folder ($TMPDIR) instead.", dir.path().canonicalize().unwrap().join("source.rs").display());
     assert_eq!(refusal.data["message"], expected);
     let task = ctx.bash_background().test_task(task_id).unwrap();
     let state = task.test_state().lock().unwrap();
