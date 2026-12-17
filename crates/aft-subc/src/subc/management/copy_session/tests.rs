@@ -144,6 +144,142 @@ fn request(key: &str, from: &str, to: &str) -> Value {
     }})
 }
 
+#[test]
+fn copy_session_refusals_log_safe_messages_and_preserve_error_bodies() {
+    let cases = [
+        (
+            Error::Invalid("A fixed reason."),
+            "invalid_params",
+            "A fixed reason.",
+        ),
+        (
+            Error::Conflict,
+            "request_key_conflict",
+            "This request key was used for a different copy.",
+        ),
+        (
+            Error::Busy,
+            "busy",
+            "Session history is busy; retry the copy.",
+        ),
+        (
+            Error::TargetNotEmpty,
+            "target_not_empty",
+            "The target session already has history.",
+        ),
+        (
+            Error::Unavailable("store read failed".into()),
+            "unavailable",
+            "Session history could not be copied.",
+        ),
+    ];
+    for (error, code, message) in cases {
+        let (actual, logs) = crate::logging::capture_log_lines(|| refusal(error));
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            serde_json::to_value(ErrorBody::new(code, message)).unwrap()
+        );
+        let line = logs
+            .iter()
+            .find(|line| line.contains("agent_data.copy_session:"))
+            .unwrap();
+        assert!(line.contains(&format!("{code}: {message}")), "{line}");
+        if code == "unavailable" {
+            assert!(line.contains("store read failed"), "{line}");
+        }
+    }
+
+    let (denied, logs) = crate::logging::capture_log_lines(|| {
+        handle(Some(&Principal::Direct), None, || {
+            panic!("must not open stores")
+        })
+    });
+    let denied = denied.unwrap_err();
+    assert_eq!(
+        serde_json::to_value(denied).unwrap(),
+        serde_json::to_value(ErrorBody::new(
+            "not_allowed",
+            "Only prefrontal may copy session history."
+        ))
+        .unwrap()
+    );
+    assert!(logs.iter().any(|line| line.contains(
+        "agent_data.copy_session: not_allowed: Only prefrontal may copy session history."
+    )));
+
+    let mut invalid = request("private-key", "pi", "pi");
+    invalid["params"]["folder"] = json!(42);
+    let (error, logs) = crate::logging::capture_log_lines(|| {
+        handle(Some(&prefrontal()), Some(invalid), || {
+            panic!("must not open stores")
+        })
+    });
+    let error = error.unwrap_err();
+    assert_eq!(
+        serde_json::to_value(error).unwrap(),
+        serde_json::to_value(ErrorBody::new(
+            "invalid_params",
+            "Expected request_key, from, to, and folder."
+        ))
+        .unwrap()
+    );
+    assert!(logs.iter().any(|line| line.contains("agent_data.copy_session: invalid_params: Expected request_key, from, to, and folder. (decode: invalid type)")));
+
+    let mut invalid = request("private-key", "pi", "pi");
+    invalid["params"]["private-field-name"] = json!("private-value");
+    let (error, logs) = crate::logging::capture_log_lines(|| {
+        handle(Some(&prefrontal()), Some(invalid), || {
+            panic!("must not open stores")
+        })
+    });
+    let error = error.unwrap_err();
+    assert_eq!(
+        serde_json::to_value(error).unwrap(),
+        serde_json::to_value(ErrorBody::new(
+            "invalid_params",
+            "Expected request_key, from, to, and folder."
+        ))
+        .unwrap()
+    );
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("decode: unknown field `private-field-name`")),
+        "{logs:?}"
+    );
+    assert!(
+        logs.iter().all(|line| !line.contains("private-value")),
+        "{logs:?}"
+    );
+}
+
+#[test]
+fn copy_session_decode_categories_include_names_without_values() {
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Named {
+        #[allow(dead_code)]
+        field: String,
+    }
+    #[derive(Debug, serde::Deserialize)]
+    enum Choice {
+        Known,
+    }
+
+    for (input, expected) in [
+        (r#"{"field":"x","extra":"secret"}"#, "unknown field `extra`"),
+        (r#"{}"#, "missing field `field`"),
+        (
+            r#"{"field":"x","field":"secret"}"#,
+            "duplicate field `field`",
+        ),
+    ] {
+        let error = serde_json::from_str::<Named>(input).unwrap_err();
+        assert_eq!(decode_category(&error), expected);
+    }
+    let error = serde_json::from_str::<Choice>(r#""Other""#).unwrap_err();
+    assert_eq!(decode_category(&error), "unknown variant `Other`");
+}
+
 fn session_bytes(root: &Path, harness: &str, session: &str) -> Vec<(PathBuf, Vec<u8>)> {
     fn collect(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
         for item in fs::read_dir(dir).unwrap() {
