@@ -37,6 +37,10 @@ mod unranged;
 const DEFAULT_LIMIT: u32 = 2000;
 const MAX_LINE_LENGTH: usize = 2000;
 const MAX_BYTES: usize = 50 * 1024; // 50KB output cap
+/// Lines a hashline read leaves free under the tool-result line limit for its
+/// paging footer and the reminders and status bar appended after it. The
+/// final cap trims those notices, never published rows, if they need more.
+const HASHLINE_RESERVED_LINES: usize = 100;
 const MAX_FILE_READ_BYTES: u64 = 50 * 1024 * 1024; // 50MB input guard
 const MAX_DIRECTORY_ENTRIES: usize = 1000;
 const MAX_DIRECTORY_SCAN: usize = 10_000;
@@ -1369,6 +1373,7 @@ impl GithubCommentRead {
         };
         let options = RenderOptions {
             reserved_bytes: 10 * 1024,
+            reserved_lines: HASHLINE_RESERVED_LINES,
             ..Default::default()
         };
         match self.guard.with_binding_mut(|binding| {
@@ -1928,6 +1933,7 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     // cap can shorten those notices, never published rows.
     let render_options = crate::hashline::snapshot::RenderOptions {
         reserved_bytes: 10 * 1024,
+        reserved_lines: HASHLINE_RESERVED_LINES,
         max_raw_text_json_bytes: raw_text::wants_hashline_text(req)
             .then_some(raw_text::MAX_HASHLINE_JSON_BYTES),
         ..Default::default()
@@ -3033,7 +3039,7 @@ fn handle_streaming_range_read(
 
 /// The line a ranged read ends with when its scan or response budget stopped
 /// it before the requested range ended.
-fn scan_budget_note(shown: usize, examined: usize, scanned_bytes: usize) -> String {
+pub(crate) fn scan_budget_note(shown: usize, examined: usize, scanned_bytes: usize) -> String {
     format!("shown {shown} of at least {examined} examined lines (line or response scan budget) · narrow: startLine/endLine; {scanned_bytes} bytes scanned\n")
 }
 
