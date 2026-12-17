@@ -61,6 +61,34 @@ fn fan_out_children<T: Sync, U: Sync, R: Send>(
     })
 }
 
+fn child_search_failure(response: &Response) -> String {
+    format!(
+        "{} failed in this repository: {}",
+        aft_base::host_tool_names::reply_tool_name("aft_search"),
+        response.data["message"].as_str().unwrap_or("unknown error")
+    )
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    #[test]
+    fn reply_catalog_parent_search_propagates_names_to_child_threads() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let search = if bare { "search" } else { "aft_search" };
+            let messages = fan_out_children(&[(), ()], &[(), ()], |_, _| {
+                child_search_failure(&Response::error("1", "fixture", "missing aft_search.rs"))
+            });
+            assert_eq!(
+                messages,
+                vec![format!("{search} failed in this repository: missing aft_search.rs"); 2],
+                "{catalog}"
+            );
+        });
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The parent's aft_search
 // ---------------------------------------------------------------------------
@@ -527,14 +555,7 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
             None
         };
         if !response.success {
-            return (
-                Err(format!(
-                    "{} failed in this repository: {}",
-                    aft_base::host_tool_names::reply_tool_name("aft_search"),
-                    response.data["message"].as_str().unwrap_or("unknown error")
-                )),
-                returned,
-            );
+            return (Err(child_search_failure(&response)), returned);
         }
         (Ok((response.data, pattern_page)), returned)
     };

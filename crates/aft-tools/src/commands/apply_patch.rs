@@ -1611,11 +1611,10 @@ fn apply_patch(
         let partial = failures.len() < resolved.len();
         let failed_list = failure_paths(&failures);
         let summary = if partial {
-            format!(
-                "Patch partially applied — {} of {} hunk(s) succeeded. Failed: {failed_list}. Successful changes are kept; use `{safety}` to revert if you want to abort.",
+            partial_patch_summary(
                 resolved.len() - failures.len(),
                 resolved.len(),
-                safety = aft_base::host_tool_names::reply_tool_name("aft_safety")
+                &failed_list,
             )
         } else {
             format!(
@@ -1732,8 +1731,23 @@ fn apply_patch(
     Response::success(&req.id, result)
 }
 
+fn partial_patch_summary(applied: usize, total: usize, failed_list: &str) -> String {
+    format!(
+        "Patch partially applied — {applied} of {total} hunk(s) succeeded. Failed: {failed_list}. Successful changes are kept; use `{safety}` to revert if you want to abort.",
+        safety = aft_base::host_tool_names::reply_tool_name("aft_safety")
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reply_catalog_partial_patch_safety_advice() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let safety = if bare { "safety" } else { "aft_safety" };
+            assert_eq!(super::partial_patch_summary(1, 2, "aft_safety.rs"), format!("Patch partially applied — 1 of 2 hunk(s) succeeded. Failed: aft_safety.rs. Successful changes are kept; use `{safety}` to revert if you want to abort."), "{catalog}");
+        });
+    }
+
     use super::*;
 
     #[test]

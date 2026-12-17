@@ -1,4 +1,4 @@
-//! The names a host registers AFT's command tool and patch tool under.
+//! The names a host registers AFT's tools under, for use in reply text.
 //!
 //! The engine renders reply text that tells the agent which tool to call next
 //! ("Prefer `read` tool over bash.", "use apply_patch for this destructive
@@ -51,6 +51,7 @@ impl ReplyToolNames {
         match self {
             Self::Plugin => canonical,
             Self::Bare => match canonical {
+                "apply_patch" => "patch",
                 "ast_grep_search" => "ast_search",
                 "ast_grep_replace" => "ast_replace",
                 other => other.strip_prefix("aft_").unwrap_or(other),
@@ -72,6 +73,19 @@ impl Drop for ReplyToolNameScope {
 /// Without a request scope, keep the plugin spelling.
 pub fn reply_tool_name(canonical: &str) -> &str {
     ReplyToolNames::current().name(canonical)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn for_each_reply_catalog(mut check: impl FnMut(&str, bool)) {
+    for (catalog, names, bare) in [
+        ("head", ReplyToolNames::Bare, true),
+        ("plugin", ReplyToolNames::Plugin, false),
+        ("worker", ReplyToolNames::Bare, true),
+    ] {
+        let _names = names.enter();
+        check(catalog, bare);
+    }
 }
 
 /// Host-facing names for AFT's command tool (engine command `bash`) and patch

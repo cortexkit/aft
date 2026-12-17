@@ -2867,6 +2867,16 @@ mod serialization_tests {
     use super::*;
 
     #[test]
+    fn reply_catalog_callgraph_coverage_refusal() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let reply =
+                not_indexed_response_with_ignore("1", "callers", Path::new("aft_search.rs"), true);
+            let search = if bare { "search" } else { "aft_search" };
+            assert_eq!(reply.data["message"], format!("callers: not_indexed: path is ignored by the project's ignore rules: aft_search.rs; use grep or {search} with pattern to find references"), "{catalog}");
+        });
+    }
+
+    #[test]
     fn sqlite_contention_is_retryable_but_other_store_errors_are_not() {
         for code in [rusqlite::ffi::SQLITE_BUSY, rusqlite::ffi::SQLITE_LOCKED] {
             let error = CallGraphStoreError::Sqlite(rusqlite::Error::SqliteFailure(

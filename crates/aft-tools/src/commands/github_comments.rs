@@ -17,6 +17,17 @@ fn safety_notice() -> String {
     )
 }
 
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_comment_undo_advice() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let safety = if bare { "safety" } else { "aft_safety" };
+            assert_eq!(super::safety_notice(), format!("Comments cannot be undone with {safety}; deleting a comment is a deliberate `gh` act."), "{catalog}");
+        });
+    }
+}
+
 pub(crate) use crate::github_address::{
     github_resource_not_file_message, is_github_resource_path, reject_github_resource_path,
     GITHUB_RESOURCE_NOT_FILE,

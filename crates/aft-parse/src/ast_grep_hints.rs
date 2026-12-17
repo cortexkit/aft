@@ -1307,6 +1307,19 @@ fn name_only_meta_var(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reply_catalog_ast_alternation_advice() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let ast = if bare {
+                "ast_search"
+            } else {
+                "ast_grep_search"
+            };
+            let hint = super::detect_regex_misuse("foo|bar").expect("alternation hint");
+            assert_eq!(hint, format!("Hint: \"|\" does NOT mean alternation in ast-grep — patterns are AST-shaped, not text-shaped. ast-grep parses `|` as bitwise-or / Rust match-arm / closure delimiter (depending on language), not as \"match any of these\". Options: (a) fire one {ast} per alternative, (b) wrap in an enclosing AST node that captures the whole match-arm or expression, or (c) use grep with a regex like \"foo|bar\"."), "{catalog}");
+        });
+    }
+
     use super::*;
 
     // ----- regex misuse: backslash escapes ---------------------------------

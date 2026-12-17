@@ -13015,6 +13015,27 @@ mod tests {
     }
 
     #[test]
+    fn reply_catalog_search_lane_refusal() {
+        let project = tempfile::tempdir().unwrap();
+        let ctx = test_context(project.path());
+        let lanes = SearchLaneStatus {
+            trigram: IndexObservation::building(),
+            semantic: IndexObservation::unavailable("semantic_backend_unavailable"),
+            semantic_reload_started: false,
+        };
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let search = if bare { "search" } else { "aft_search" };
+            let response = lanes.refusal(&semantic_request("", 1), &ctx).unwrap();
+            let message = response.data["message"].as_str().unwrap();
+            assert_eq!(
+                message.lines().next(),
+                Some(format!("{search} has no ready index lane.").as_str()),
+                "{catalog}: {message}"
+            );
+        });
+    }
+
+    #[test]
     fn refusal_message_names_both_lane_states() {
         let project = tempfile::tempdir().unwrap();
         let ctx = test_context(project.path());
@@ -15433,6 +15454,28 @@ mod tests {
         assert!(text.contains("foo [function] lines 1-2"));
         assert!(!text.contains("score"));
         assert!(!text.contains("source"));
+    }
+
+    #[test]
+    fn reply_catalog_search_snippets_point_to_zoom() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut results = vec![write_symbol_hit(dir.path(), "aft_zoom.rs", "aft_zoom", 30)];
+        let incomplete = enrich_snippets_from_source(&mut results, dir.path());
+        assert!(incomplete);
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let zoom = if bare { "zoom" } else { "aft_zoom" };
+            let text = format_semantic_text(&results, dir.path(), false, incomplete, None);
+            assert!(
+                text.contains(&format!(
+                    "Zoom any result for full source: {zoom} <file> <symbol>."
+                )),
+                "{catalog}: {text}"
+            );
+            assert!(
+                text.contains("aft_zoom.rs") && text.contains("aft_zoom [function]"),
+                "{catalog}: {text}"
+            );
+        });
     }
 
     #[test]

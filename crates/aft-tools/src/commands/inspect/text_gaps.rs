@@ -95,6 +95,21 @@ pub(super) fn scoped_skip_line(categories: &[&str]) -> String {
     )
 }
 
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_scoped_inspect_advice() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let inspect = if bare { "inspect" } else { "aft_inspect" };
+            assert_eq!(
+                super::scoped_skip_line(&["Complexity"]),
+                format!("Complexity: not checked for this scope; run {inspect} without scope."),
+                "{catalog}"
+            );
+        });
+    }
+}
+
 fn ranked(gaps: &[Gap]) -> Option<&Gap> {
     gaps.iter()
         .filter(|gap| gap.rank != Rank::Informational)

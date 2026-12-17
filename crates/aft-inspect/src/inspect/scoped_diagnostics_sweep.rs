@@ -60,6 +60,17 @@ pub(crate) fn still_checking_reason() -> String {
     format!("still checking: rust-analyzer's cargo check of the current files had not finished within the inspect budget, so compiler errors may be missing or out of date; retry {}", reply_tool_name("aft_inspect"))
 }
 
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_resync_failure_reason() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let inspect = if bare { "inspect" } else { "aft_inspect" };
+            assert_eq!(super::drift_resync_failed_reason(), format!("changed on disk since the server last analyzed it, and AFT could not send it the current text; retry {inspect}"), "{catalog}");
+        });
+    }
+}
+
 /// The servers that would analyze `file`, keyed the way the language-server
 /// manager keys running servers (server kind plus workspace root).
 pub(crate) fn producer_keys_for_file(

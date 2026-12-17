@@ -1739,6 +1739,17 @@ fn other_filesystem_message(paths: &[String]) -> String {
     message
 }
 
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_mount_refusal_keeps_the_path() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let name = if bare { "delete" } else { "aft_delete" };
+            assert_eq!(super::other_filesystem_message(&["aft_delete".into()]), format!("{name} refuses to delete a directory tree that contains a mount point of another filesystem: removing the tree would delete that filesystem's contents. Unmount it first. Offending path(s): aft_delete"), "{catalog}");
+        });
+    }
+}
+
 fn append_offending_paths(message: &mut String, paths: &[String]) {
     const MAX_PATHS: usize = 5;
     message.push_str(" Offending path(s): ");

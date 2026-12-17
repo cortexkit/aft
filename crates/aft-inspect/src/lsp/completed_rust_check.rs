@@ -2234,6 +2234,22 @@ fn cargo_reports(
     Ok((reports, finished))
 }
 
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_invalid_cargo_diagnostics() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let inspect = if bare { "inspect" } else { "aft_inspect" };
+            let result = super::cargo_reports(super::Path::new("."), "not JSON");
+            assert_eq!(
+                result.err().unwrap(),
+                format!("{inspect}: invalid Cargo JSON diagnostic stream"),
+                "{catalog}"
+            );
+        });
+    }
+}
+
 fn accept_saved(saved: &SavedCheck, current: Fingerprint) -> Option<SavedCheck> {
     if current.digest != saved.fingerprint.digest {
         return None;

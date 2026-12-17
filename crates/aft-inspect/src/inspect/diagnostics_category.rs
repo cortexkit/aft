@@ -100,6 +100,28 @@ pub fn indexing_wait_reason(elapsed: Duration) -> String {
     )
 }
 
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_indexing_and_coverage_reasons() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let inspect = if bare { "inspect" } else { "aft_inspect" };
+            assert_eq!(
+                super::indexing_wait_reason(super::Duration::from_secs(2)),
+                format!("still indexing after 2.0s; retry {inspect} after the server settles"),
+                "{catalog}"
+            );
+            assert_eq!(
+                super::current_content_unverified_reason(),
+                format!(
+                    "no diagnostics for the current file content arrived in time; retry {inspect}"
+                ),
+                "{catalog}"
+            );
+        });
+    }
+}
+
 /// The cargo check inspect runs itself for one Rust producer whose automatic
 /// checks are off. Its outcome arrives on `outcome`: `Ok` once the result is
 /// saved and certified current, or the reason it is unknown together with any

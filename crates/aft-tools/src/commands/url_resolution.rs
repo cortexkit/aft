@@ -22,6 +22,21 @@ fn secret_fetch_needs_call() -> String {
     )
 }
 
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_secret_fetch_refusal() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let names = if bare {
+                "outline or zoom"
+            } else {
+                "aft_outline or aft_zoom"
+            };
+            assert_eq!(super::secret_fetch_needs_call(), format!("Secret placeholder URLs can only be fetched with {names}; nothing was fetched."), "{catalog}");
+        });
+    }
+}
+
 pub(super) fn resolve_file_or_url(
     req: &RawRequest,
     ctx: &AppContext,

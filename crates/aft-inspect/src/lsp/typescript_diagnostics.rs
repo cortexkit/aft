@@ -48,6 +48,17 @@ impl std::fmt::Display for CertificationFailure {
     }
 }
 
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_typescript_diagnostics_retry() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let inspect = if bare { "inspect" } else { "aft_inspect" };
+            assert_eq!(super::CertificationFailure::DocumentChanged.to_string(), format!("typescript_sync_document_changed: the file changed during analysis; retry {inspect}"), "{catalog}");
+        });
+    }
+}
+
 impl From<LspError> for CertificationFailure {
     fn from(error: LspError) -> Self {
         match error {

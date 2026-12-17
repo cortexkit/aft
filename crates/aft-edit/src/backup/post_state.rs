@@ -15,6 +15,17 @@ pub fn external_change_warning(checkpoint: &str) -> String {
     )
 }
 
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_undo_warning_preserves_the_checkpoint_name() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let safety = if bare { "safety" } else { "aft_safety" };
+            assert_eq!(super::external_change_warning("aft_safety"), format!("The file had changed outside AFT; its content was saved as checkpoint 'aft_safety' ({safety} restore name=aft_safety) before undoing."), "{catalog}");
+        });
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum PostStateDurability {
     BestEffort,

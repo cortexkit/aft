@@ -2425,6 +2425,27 @@ fn partial_reason_from_parts(parts: &[InspectIncompleteReason]) -> Option<String
     })
 }
 
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_partial_inspect_reason() {
+        let part = super::InspectIncompleteReason {
+            requested: true,
+            diagnostic: false,
+            text: "still checking aft_inspect.rs".into(),
+            retryable: true,
+        };
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let inspect = if bare { "inspect" } else { "aft_inspect" };
+            assert_eq!(
+                super::partial_reason_from_parts(std::slice::from_ref(&part)).unwrap(),
+                format!("still checking aft_inspect.rs; retry {inspect}."),
+                "{catalog}"
+            );
+        });
+    }
+}
+
 fn diagnostics_unknown_causes(diagnostics: &Value) -> Option<Vec<InspectIncompleteReason>> {
     if diagnostics.get("complete").and_then(Value::as_bool) != Some(false) {
         return None;

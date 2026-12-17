@@ -1711,6 +1711,28 @@ pub(crate) fn handle_github_zoom(
     }
 }
 
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_github_zoom_diff_refusal() {
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Default::default(),
+        );
+        let req = serde_json::from_value(serde_json::json!({"id":"1", "command":"zoom"})).unwrap();
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let zoom = if bare { "zoom" } else { "aft_zoom" };
+            let response =
+                super::handle_github_zoom(&req, &ctx, "pr://owner/repo/42/diff/a.rs", "1");
+            assert_eq!(
+                response.data["message"],
+                format!("Use read for diffs; {zoom} does not support diff links"),
+                "{catalog}"
+            );
+        });
+    }
+}
+
 /// Build a standalone `read` outcome without waiting on network-backed GitHub work.
 pub fn build_read_outcome(req: RawRequest, ctx: &AppContext) -> DispatchOutcome {
     let Some(file) = req

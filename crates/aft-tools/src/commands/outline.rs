@@ -443,6 +443,19 @@ fn format_url_outline(
     text
 }
 
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_url_outline_points_to_zoom() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let zoom = if bare { "zoom" } else { "aft_zoom" };
+            let text =
+                super::format_url_outline("https://example.test/aft_zoom", None, "# Title", false);
+            assert_eq!(text, format!("https://example.test/aft_zoom\nSections are read with {zoom} using the same url plus a heading.\n\n# Title"), "{catalog}");
+        });
+    }
+}
+
 fn format_url_outline_with_header(
     url: &str,
     redirect_to: Option<&str>,

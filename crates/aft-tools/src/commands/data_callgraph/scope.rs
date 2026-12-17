@@ -200,6 +200,22 @@ fn outside(req_id: &str, path: &Path, project_root: &Path) -> Response {
 }
 
 #[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_callgraph_outside_project_advice() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let search = if bare { "search" } else { "aft_search" };
+            let reply = super::outside(
+                "1",
+                super::Path::new("outside.rs"),
+                super::Path::new("project"),
+            );
+            assert_eq!(reply.data["message"], format!("Callgraph target is not indexed: path is outside project_root. Got: outside.rs (project_root: project); use grep or {search} with pattern to find references"), "{catalog}");
+        });
+    }
+}
+
+#[cfg(test)]
 #[test]
 fn outside_project_callgraph_scope_matches_ask() {
     use crate::commands::callgraph_side_copies_tests::{request, Fixture, SOURCE};
