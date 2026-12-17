@@ -151,11 +151,10 @@ fn long_conflict_line_does_not_hide_the_next_file() {
     assert!(text.contains(
         "src/test.rs [1 conflict] ──\n── Lines 1-189 (ours: 92 lines, theirs: 94 lines) ──"
     ));
-    assert!(text
-        .contains("86 ours lines omitted; use read on this file with startLine: 5, endLine: 90."));
-    assert!(text.contains(
-        "88 theirs lines omitted; use read on this file with startLine: 98, endLine: 185."
-    ));
+    assert!(text.contains("… 86 lines of ours left out; read lines 5-90 of this file to see them."));
+    assert!(
+        text.contains("… 88 lines of theirs left out; read lines 98-185 of this file to see them.")
+    );
     assert!(text.contains(" 189: >>>>>>> theirs"));
     assert!(!text.contains("[output cut"));
     assert!(!text.contains(" · narrow: "));
@@ -196,9 +195,9 @@ fn large_conflict_keeps_all_three_spans_and_points_to_omitted_lines() {
     );
     let text = response_text(&reply);
     assert!(text.contains("── Lines 1-1004 (ours: 1000 lines, theirs: 1 line) ──"));
-    assert!(text.contains(
-        "994 ours lines omitted; use read on this file with startLine: 5, endLine: 998."
-    ));
+    assert!(
+        text.contains("… 994 lines of ours left out; read lines 5-998 of this file to see them.")
+    );
     for shown in [
         "old line 0001",
         "old line 0003",
