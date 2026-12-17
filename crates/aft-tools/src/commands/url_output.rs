@@ -88,6 +88,11 @@ pub(crate) fn redact_url_cache_paths(
         for folder in ["url_cache", crate::url_fetch::SECRET_FETCH_DIR] {
             let cache_dir = root.join(folder).to_string_lossy().into_owned();
             redact_cache_paths_in_value(&mut response.data, &cache_dir);
+            // The outer tool call can rebuild the refusal from the recorded
+            // I/O failure, so redact its message as well as the current reply.
+            crate::bounded_io::redact_failure_message(|message| {
+                redact_cache_paths_in_text(message, &cache_dir);
+            });
         }
     }
 }
