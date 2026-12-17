@@ -34,6 +34,7 @@ import {
   formatPatternMatchReminder,
   formatSystemReminder,
   handlePushedBgCompletion,
+  handlePushedBgLongRunning,
   handlePushedPatternMatch,
   handleSubcBgEventsNudge,
   handleTurnEndBgCompletions,
@@ -61,6 +62,66 @@ afterEach(() => {
 });
 
 describe("Pi background notifications", () => {
+  test("drops a queued still-running reminder at tool-result delivery without losing completion", async () => {
+    let finished = false;
+    const task = completion("bash-finished", "cargo test");
+    const { ctx } = harness((command, params) => {
+      if (Array.isArray(params.reminder_task_ids)) {
+        return { success: true, terminal_reminder_task_ids: finished ? [task.task_id] : [] };
+      }
+      if (command === "bash_drain_completions") {
+        return { success: true, bg_completions: finished ? [task] : [] };
+      }
+      return { success: true, acked_task_ids: [task.task_id] };
+    });
+    const sessionID = "finished-before-tool-result";
+    const drainCtx = { ctx, directory: "/project", sessionID, runtime: { sendUserMessage() {} } };
+    trackBgTask(sessionID, task.task_id);
+    await handlePushedBgLongRunning(drainCtx, {
+      task_id: task.task_id,
+      session_id: sessionID,
+      command: task.command,
+      elapsed_ms: 600_000,
+    });
+    finished = true;
+
+    const result = await appendToolResultBgCompletions(drainCtx, [
+      { type: "text", text: "tool result" },
+    ]);
+    const text = result?.map((block) => (block.type === "text" ? block.text : "")).join("\n");
+    expect(text).toContain(`[BACKGROUND BASH COMPLETED]\n- task ${task.task_id} (exit 0)`);
+    expect(text).not.toContain("[BACKGROUND BASH STILL RUNNING]");
+  });
+
+  test("a steered wake drops a reminder if the daemon says the task finished", async () => {
+    const finished = "bash-wake-finished";
+    const live = "bash-wake-live";
+    let terminal: string[] = [];
+    const send = mock((_command: string, params: Record<string, unknown>) => ({
+      success: true,
+      terminal_reminder_task_ids: params.reminder_task_ids ? terminal : [],
+    }));
+    const { ctx } = harness(send);
+    const sendUserMessage = mock((_text: string) => {});
+    const sessionID = "steer-reminder";
+    const drainCtx = { ctx, directory: "/project", sessionID, runtime: { sendUserMessage } };
+    for (const task_id of [finished, live]) {
+      await handlePushedBgLongRunning(drainCtx, {
+        task_id,
+        session_id: sessionID,
+        command: "cargo test",
+        elapsed_ms: 600_000,
+      });
+    }
+    terminal = [finished];
+
+    await waitForMockCallCount(sendUserMessage, 1);
+    expect(send.mock.calls.map(([, p]) => p.reminder_task_ids)).toEqual([[finished, live]]);
+    const [text] = sendUserMessage.mock.calls[0];
+    expect(text).not.toContain(finished);
+    expect(text).toContain(`${live} still running`);
+  });
+
   test("the long-running reminder shows remote time without changing local bullets", () => {
     const local = {
       task_id: "bash-local",
