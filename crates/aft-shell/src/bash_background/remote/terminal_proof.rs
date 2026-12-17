@@ -151,6 +151,7 @@ pub(super) fn windows_exit(task: &BgTask, stream: &exec::RemoteStream, verdict: 
     // A resumed stream can replay the exit without replaying acceptance.
     // The Windows-specific outcome proves the platform for the attached job,
     // but it must not override an acceptance that failed to acknowledge Windows.
+    // The worker diverts platform mismatches, and the stream checks the terminal job ID.
     if !stream.is_attach() || !matches!(verdict, Verdict::Exited { .. }) {
         return false;
     }
