@@ -13990,6 +13990,81 @@ mod metadata_lane_tests {
     }
 
     #[tokio::test]
+    async fn worker_catalog_survives_two_seconds_of_provider_contention_beside_a_writer() {
+        let (_dir, root) = test_support::test_root("worker-catalog-contention");
+        let executor = Arc::new(Executor::new());
+        executor.register_actor(root.clone(), test_support::test_ctx());
+
+        let hold_lane = |lane, name: &str| {
+            let (entered, running) = oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel();
+            let blocker = executor.submit_async(
+                root.clone(),
+                lane,
+                name.into(),
+                Box::new(move |_| {
+                    let _ = entered.send(());
+                    let _ = held.recv_timeout(Duration::from_secs(30));
+                    Response::success("held", json!({}))
+                }),
+            );
+            (running, release, blocker)
+        };
+        let (writing, release_writer, mut writer_job) = hold_lane(Lane::Mutating, "held-writer");
+        tokio::time::timeout(Duration::from_secs(5), writing)
+            .await
+            .expect("writer started")
+            .unwrap();
+        let (serving_metadata, release_metadata, metadata_job) =
+            hold_lane(Lane::ProviderMetadata, "held-metadata");
+        tokio::time::timeout(Duration::from_secs(5), serving_metadata)
+            .await
+            .expect("provider work can start while the writer holds the actor epoch")
+            .unwrap();
+
+        let (writer, mut replies) = mpsc::channel(8);
+        let frame = Frame::build(FrameType::Request, control_flags(), 41, 1, 7, vec![]).unwrap();
+        // Model three seconds of admission contention without sleeping.
+        tokio::time::pause();
+        submit_provider_read(
+            &writer,
+            &frame,
+            test_support::route_identity(&root, "worker-preflight"),
+            &executor,
+            &Arc::default(),
+            &Arc::new(DispatchPathMetrics::new()),
+            "tool.catalog",
+            json!({"preset":"worker"}),
+            PhaseTrace::new(Instant::now() - Duration::from_secs(3)),
+            test_support::test_request_meta(),
+        )
+        .await
+        .unwrap();
+        let premature = tokio::time::timeout(Duration::from_millis(100), replies.recv()).await;
+        tokio::time::resume();
+        if let Ok(reply) = premature {
+            let reply = reply.expect("catalog reply sender should remain open");
+            panic!(
+                "catalog replied while the provider lane was held: {}",
+                String::from_utf8_lossy(&reply.body)
+            );
+        }
+
+        release_metadata.send(()).unwrap();
+        assert!(metadata_job.await.unwrap().success);
+        let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+            .await
+            .expect("catalog should complete while the writer is still held")
+            .unwrap();
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply.header.ty, FrameType::Response, "{body}");
+        assert!(!body["tools"].as_array().unwrap().is_empty());
+        assert!(writer_job.try_recv().is_err());
+        release_writer.send(()).unwrap();
+        assert!(writer_job.await.unwrap().success);
+    }
+
+    #[tokio::test]
     async fn queued_metadata_admission_budget_sends_a_terminal_without_waiting_for_the_lane() {
         let (_dir, root) = test_support::test_root("metadata-admission-timeout");
         let executor = Arc::new(Executor::new());
@@ -14002,40 +14077,55 @@ mod metadata_lane_tests {
             "held-metadata".into(),
             Box::new(move |_| {
                 let _ = entered.send(());
-                let _ = held.recv_timeout(Duration::from_secs(5));
+                let _ = held.recv_timeout(Duration::from_secs(30));
                 Response::success("held", json!({}))
             }),
         );
         running.await.unwrap();
-        let (writer, mut replies) = mpsc::channel(8);
-        let frame = Frame::build(FrameType::Request, control_flags(), 41, 1, 7, vec![]).unwrap();
         let active = Arc::default();
-        submit_provider_read(
-            &writer,
-            &frame,
-            test_support::route_identity(&root, "preflight"),
-            &executor,
-            &active,
-            &Arc::new(DispatchPathMetrics::new()),
-            "tool.catalog",
-            json!({}),
-            PhaseTrace::new(Instant::now() - Duration::from_secs(2)),
-            test_support::test_request_meta(),
-        )
-        .await
-        .unwrap();
-        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv()).await;
+        for (operation, age, caller_expired, expected) in [
+            ("role.describe", 2, false, "provider_busy"),
+            ("tool.catalog", 5, false, "provider_busy"),
+            ("tool.catalog", 0, true, "deadline_exceeded"),
+        ] {
+            let (writer, mut replies) = mpsc::channel(8);
+            let frame =
+                Frame::build(FrameType::Request, control_flags(), 41, 1, 7, vec![]).unwrap();
+            let received_at = Instant::now() - Duration::from_secs(age);
+            let mut request = test_support::test_request_meta();
+            if caller_expired {
+                request.deadline =
+                    queued_call::Deadline::from_envelope(received_at, &json!({"deadline_ms":1}));
+            }
+            tokio::time::pause();
+            submit_provider_read(
+                &writer,
+                &frame,
+                test_support::route_identity(&root, "preflight"),
+                &executor,
+                &active,
+                &Arc::new(DispatchPathMetrics::new()),
+                operation,
+                json!({}),
+                PhaseTrace::new(received_at),
+                request,
+            )
+            .await
+            .unwrap();
+            let reply = tokio::time::timeout(Duration::from_millis(100), replies.recv()).await;
+            tokio::time::resume();
+            let reply = reply
+                .expect("queued metadata must refuse at its own admission deadline")
+                .unwrap();
+            assert_eq!(reply.header.ty, FrameType::Error, "{operation}");
+            let body: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(body["code"], expected, "{operation}: {body}");
+            tokio::task::yield_now().await;
+            assert!(active.lock().unwrap().is_empty());
+            assert!(replies.try_recv().is_err());
+        }
         release.send(()).unwrap();
         assert!(blocker.await.unwrap().success);
-        let reply = reply
-            .expect("queued metadata must refuse before the held operation finishes")
-            .unwrap();
-        assert_eq!(reply.header.ty, FrameType::Error);
-        let body: Value = serde_json::from_slice(&reply.body).unwrap();
-        assert_eq!(body["code"], "provider_busy", "{body}");
-        tokio::task::yield_now().await;
-        assert!(active.lock().unwrap().is_empty());
-        assert!(replies.try_recv().is_err());
     }
 
     #[cfg(test)]
