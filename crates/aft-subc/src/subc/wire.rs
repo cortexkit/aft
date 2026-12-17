@@ -2592,7 +2592,8 @@ pub(super) mod tests {
             },
         )
         .with_test_checkpoint_store();
-        let original = "structured body\n".repeat(20_000);
+        // Rows long enough that the byte limit, not the line limit, cuts.
+        let original = format!("{}\n", "structured body ".repeat(4)).repeat(20_000);
         let result = ToolCallResult {
             text: original.clone(),
             response: Response::success("id", json!({"output":original})),
@@ -2620,6 +2621,49 @@ pub(super) mod tests {
                 .unwrap()
                 .contains("[output cut at 50 KB of "));
         }
+    }
+
+    #[test]
+    fn tool_output_cap_codemode_cuts_text_over_the_line_limit_only() {
+        use subc_protocol::call_mode::CallMode;
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                storage_dir: Some(storage.path().into()),
+                ..Default::default()
+            },
+        )
+        .with_test_checkpoint_store();
+        // Well under 50 KB, but 2,500 lines.
+        let original = "short\n".repeat(2_500);
+        let result = ToolCallResult {
+            text: original.clone(),
+            response: Response::success("id", json!({"output":original})),
+        };
+        let route = result_route(Some("reserved:broca"), "opencode", CallMode::Codemode);
+        route
+            .output_scope
+            .set(Arc::new(crate::output_store::OutputScope::new(
+                &ctx,
+                "result-session",
+                Some("opencode"),
+            )))
+            .unwrap();
+        let body: Value = serde_json::from_slice(&projected_result_body(&result, &route)).unwrap();
+        let text = body["content"][0]["text"].as_str().unwrap();
+        assert!(!crate::tool_output::exceeds_limits(text));
+        assert!(text.contains("\n[output cut at 2,000 lines of 2,500 lines; full result saved to "));
+        assert_eq!(body["structuredContent"]["output"], original);
+        assert!(crate::tool_output::json_text_may_exceed_limits(
+            &serde_json::to_vec(&json!({"content":[{"type":"text","text":original}]})).unwrap()
+        ));
+        assert!(!crate::tool_output::json_text_may_exceed_limits(
+            &serde_json::to_vec(
+                &json!({"content":[{"type":"text","text":"short\n".repeat(1_000)}]})
+            )
+            .unwrap()
+        ));
     }
 
     #[test]

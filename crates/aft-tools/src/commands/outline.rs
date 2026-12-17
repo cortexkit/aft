@@ -2296,7 +2296,9 @@ fn plan_outline_file_rows_with_length(
             };
             let mut candidate_rows = rows.clone();
             candidate_rows.splice(position..=position, replacement);
-            if rendered_len(&candidate_rows, directory_nodes, file_entries) <= max_bytes {
+            if rendered_len(&candidate_rows, directory_nodes, file_entries) <= max_bytes
+                && candidate_rows.len() <= crate::tool_output::LIST_BODY_LINES
+            {
                 rows = candidate_rows;
             } else {
                 level_fully_expanded = false;
