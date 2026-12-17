@@ -4137,6 +4137,28 @@ pub(crate) fn configure_database_runtime_with_mode(
     let _ = open_database_runtime(ctx, canonical_cache_root, storage_root, mode, epoch);
 }
 
+#[cfg(feature = "test-hooks")]
+fn pause_single_attempt_before_app_open(mode: crate::db::OpenMode) -> Option<std::net::TcpStream> {
+    use std::io::Read;
+    use std::net::{SocketAddr, TcpStream};
+
+    if mode != crate::db::OpenMode::SingleAttempt {
+        return None;
+    }
+    let address: SocketAddr = std::env::var("AFT_TEST_BEFORE_RETRY_APP_OPEN_GATE")
+        .ok()?
+        .parse()
+        .expect("parse the retry test gate address");
+    assert!(address.ip().is_loopback());
+    let ceiling = Duration::from_secs(60);
+    let mut stream = TcpStream::connect_timeout(&address, ceiling).expect("enter retry test gate");
+    stream.set_read_timeout(Some(ceiling)).unwrap();
+    stream
+        .read_exact(&mut [0])
+        .expect("release retry test gate");
+    Some(stream)
+}
+
 /// Open `aft.db` under `storage_root`, install it for backups and bash, and
 /// publish the root's persistence readiness, unless a configure newer than
 /// `epoch` committed meanwhile (then the newer configure's open publishes).
@@ -4234,6 +4256,9 @@ pub(crate) fn open_database_runtime(
     }
     let reused_handle = schema.as_ref().is_ok_and(|(_, reused)| *reused);
     let open_started = Instant::now();
+    // Keep the test socket until publication finishes; EOF acknowledges completion.
+    #[cfg(feature = "test-hooks")]
+    let _retry_gate = pause_single_attempt_before_app_open(mode);
     let opened = schema.and_then(|_| ctx.app().open_db_with_mode(&db_path, mode));
     let open = open_started.elapsed();
     let (published, outcome) = match opened {

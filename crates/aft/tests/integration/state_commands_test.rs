@@ -991,6 +991,10 @@ impl StandaloneDatabaseRetryFixture {
 }
 
 async fn standalone_database_retry_fixture() -> StandaloneDatabaseRetryFixture {
+    standalone_database_retry_fixture_with_gate("AFT_TEST_SINGLE_ATTEMPT_GATE").await
+}
+
+async fn standalone_database_retry_fixture_with_gate(gate: &str) -> StandaloneDatabaseRetryFixture {
     let project = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
     let readable = project.path().join("readable.txt");
@@ -998,7 +1002,7 @@ async fn standalone_database_retry_fixture() -> StandaloneDatabaseRetryFixture {
     let lock = journal_lock(storage.path());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
-    let mut aft = AftProcess::spawn_with_env(&[("AFT_TEST_SINGLE_ATTEMPT_GATE", address.as_ref())]);
+    let mut aft = AftProcess::spawn_with_env(&[(gate, address.as_ref())]);
     configure(&mut aft, project.path(), storage.path(), "opencode");
     let exhausted = set_host_state(&mut aft, "initial", "no");
     assert_eq!(exhausted["retryable"], true, "{exhausted}");
@@ -1159,5 +1163,47 @@ async fn standalone_database_retry_cannot_replay_after_reconfigure() {
     let state = get_host_state(&mut fixture.aft, "retry");
     assert_eq!(state["success"], true, "{state}");
     assert!(state["value"].is_null(), "{state}");
+    assert!(fixture.aft.shutdown().success());
+}
+
+#[tokio::test]
+async fn standalone_database_retry_cannot_replace_newer_handle() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut fixture =
+        standalone_database_retry_fixture_with_gate("AFT_TEST_BEFORE_RETRY_APP_OPEN_GATE").await;
+    fixture.lock.execute_batch("ROLLBACK").unwrap();
+    let mut gate = fixture.park_retry().await;
+
+    // The old retry has checked its epoch, but does not yet hold the App slot.
+    // Commit a new configure and prove its database is already ready.
+    let second_project = tempfile::tempdir().unwrap();
+    let second_storage = tempfile::tempdir().unwrap();
+    configure(
+        &mut fixture.aft,
+        second_project.path(),
+        second_storage.path(),
+        "pi",
+    );
+    let superseded = next_retry_response(&mut fixture.aft, "retry-held");
+    assert_eq!(superseded["code"], "database_initializing", "{superseded}");
+    let write = set_host_state(&mut fixture.aft, "epoch-owner", "new-storage");
+    assert_eq!(write["success"], true, "{write}");
+
+    gate.write_u8(1).await.unwrap();
+    let mut byte = [0];
+    let bytes = tokio::time::timeout(RETRY_HANG_GUARD, gate.read(&mut byte))
+        .await
+        .expect("the superseded reopen did not finish")
+        .unwrap();
+    assert_eq!(
+        bytes, 0,
+        "the reopen signals completion by closing its socket"
+    );
+
+    // This key has no legacy-file fallback. Only the current App handle can
+    // read it, regardless of which configure epoch reported readiness.
+    let read = get_host_state(&mut fixture.aft, "epoch-owner");
+    assert_eq!(read["value"], "new-storage", "{read}");
     assert!(fixture.aft.shutdown().success());
 }
