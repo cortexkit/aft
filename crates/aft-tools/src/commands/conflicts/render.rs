@@ -3,10 +3,12 @@ use std::ops::{Range, RangeInclusive};
 use crate::hashline::snapshot::{truncate_display_line, MAX_RENDER_LINE_LENGTH};
 use crate::list_envelope::ListEnvelope;
 use crate::list_surfaces::conflicts::build_conflict_lines_envelope;
+use crate::tool_output::{line_count, LIST_BODY_LINES};
 
 use super::ConflictRegion;
 
 const MAX_DISPLAY_CONFLICT_BYTES: usize = crate::tool_output::LIST_BODY_BYTES;
+const MAX_DISPLAY_CONFLICT_LINES: usize = LIST_BODY_LINES;
 const MAX_INLINE_SIDE_LINES: usize = 40;
 const SIDE_EDGE_LINES: usize = 3;
 const REGION_HEADER_PREFIX: &str = "── Lines";
@@ -74,6 +76,10 @@ impl FileSection {
         self.heading.len() + 2 // heading newline and trailing blank line
     }
 
+    fn heading_lines(&self) -> usize {
+        self.heading.split('\n').count() + 1 // heading rows and trailing blank line
+    }
+
     fn full_bytes(&self) -> usize {
         self.heading_bytes()
             + self.regions.len().saturating_sub(1)
@@ -88,6 +94,16 @@ impl FileSection {
                             .map(|line| line.text.len())
                             .sum::<usize>()
                 })
+                .sum::<usize>()
+    }
+
+    fn full_lines(&self) -> usize {
+        self.heading_lines()
+            + self.regions.len().saturating_sub(1)
+            + self
+                .regions
+                .iter()
+                .map(|region| 1 + region.lines.len())
                 .sum::<usize>()
     }
 
@@ -194,10 +210,10 @@ impl RegionSection {
         }
     }
 
-    fn preview_bytes(&self) -> usize {
+    fn row_bytes(&self, preview: bool) -> usize {
         self.lines
             .iter()
-            .filter(|line| line.preview)
+            .filter(|line| line.preview == preview)
             .map(|line| line.text.len())
             .sum()
     }
@@ -224,61 +240,44 @@ fn clip_heading(text: &str) -> String {
         .join("\n")
 }
 
-fn reserve(bytes_left: &mut usize, bytes: usize) -> bool {
-    let Some(remainder) = bytes_left.checked_sub(bytes) else {
-        return false;
-    };
-    *bytes_left = remainder;
-    true
+#[derive(Clone, Copy)]
+struct DisplayBudget {
+    bytes: usize,
+    lines: usize,
 }
 
-fn select_conflict_lines(files: &mut [FileSection], mut bytes_left: usize) {
-    // Name every file we can before spending any bytes on its source lines.
+impl DisplayBudget {
+    fn reserve(&mut self, bytes: usize, lines: usize) -> bool {
+        if bytes > self.bytes || lines > self.lines {
+            return false;
+        }
+        self.bytes -= bytes;
+        self.lines -= lines;
+        true
+    }
+}
+
+fn select_conflict_lines(files: &mut [FileSection], mut remaining: DisplayBudget) {
+    // Name every file we can before spending the budget on its source lines.
     for file in &mut *files {
-        file.shown = reserve(&mut bytes_left, file.heading_bytes());
+        file.shown = remaining.reserve(file.heading_bytes(), file.heading_lines());
     }
     // Reserve room for block spans before spending any of the budget on previews.
     for file in files.iter_mut().filter(|file| file.shown) {
         let mut separator = 0;
         for region in &mut file.regions {
-            region.shown = reserve(&mut bytes_left, separator + region.heading.len());
+            region.shown = remaining.reserve(separator + region.heading.len(), separator + 1);
             if region.shown {
                 separator = 1;
             }
         }
     }
-    // Short previews use only what they need and return the rest of their share.
-    let mut previews: Vec<_> = files
-        .iter()
-        .enumerate()
-        .filter_map(|(index, file)| {
-            let bytes: usize = file
-                .regions
-                .iter()
-                .filter(|region| region.shown)
-                .map(RegionSection::preview_bytes)
-                .sum();
-            (bytes > 0).then_some((bytes, index))
-        })
-        .collect();
-    previews.sort_unstable();
-    let count = previews.len();
-    for (served, (_, index)) in previews.into_iter().enumerate() {
-        let share = bytes_left / (count - served);
-        let mut spare = share;
-        for region in files[index]
-            .regions
-            .iter_mut()
-            .filter(|region| region.shown)
-        {
-            for line in region.lines.iter_mut().filter(|line| line.preview) {
-                line.shown = reserve(&mut spare, line.text.len());
-            }
-        }
-        bytes_left -= share - spare;
-    }
+    select_rows(files, &mut remaining, true);
+    select_rows(files, &mut remaining, false);
+}
 
-    // Split spare bytes among files, letting short files return their unused share.
+fn select_rows(files: &mut [FileSection], remaining: &mut DisplayBudget, preview: bool) {
+    // Split space among files, letting short files return their unused share.
     let mut demand: Vec<_> = files
         .iter()
         .enumerate()
@@ -287,9 +286,7 @@ fn select_conflict_lines(files: &mut [FileSection], mut bytes_left: usize) {
                 .regions
                 .iter()
                 .filter(|region| region.shown)
-                .flat_map(|region| &region.lines)
-                .filter(|line| !line.shown && !line.preview)
-                .map(|line| line.text.len())
+                .map(|region| region.row_bytes(preview))
                 .sum();
             (bytes > 0).then_some((bytes, index))
         })
@@ -297,7 +294,11 @@ fn select_conflict_lines(files: &mut [FileSection], mut bytes_left: usize) {
     demand.sort_unstable();
     let count = demand.len();
     for (served, (_, index)) in demand.into_iter().enumerate() {
-        let share = bytes_left / (count - served);
+        let files_left = count - served;
+        let share = DisplayBudget {
+            bytes: remaining.bytes / files_left,
+            lines: remaining.lines / files_left,
+        };
         let mut spare = share;
         for region in files[index]
             .regions
@@ -307,12 +308,13 @@ fn select_conflict_lines(files: &mut [FileSection], mut bytes_left: usize) {
             for line in region
                 .lines
                 .iter_mut()
-                .filter(|line| !line.shown && !line.preview)
+                .filter(|line| line.preview == preview)
             {
-                line.shown = reserve(&mut spare, line.text.len());
+                line.shown = spare.reserve(line.text.len(), 1);
             }
         }
-        bytes_left -= share - spare;
+        remaining.bytes -= share.bytes - spare.bytes;
+        remaining.lines -= share.lines - spare.lines;
     }
 }
 
@@ -322,9 +324,14 @@ pub(super) fn render_conflicts(
     possible_header: Option<(usize, &str)>,
 ) -> (String, Option<ListEnvelope>) {
     let mut output = clip_heading(header);
-    let remaining = MAX_DISPLAY_CONFLICT_BYTES
-        .saturating_sub(output.len() + possible_header.map_or(0, |(_, text)| text.len()));
-    let full = files.iter().map(FileSection::full_bytes).sum::<usize>() <= remaining;
+    let possible_text = possible_header.map_or("", |(_, text)| text);
+    let remaining = DisplayBudget {
+        bytes: MAX_DISPLAY_CONFLICT_BYTES.saturating_sub(output.len() + possible_text.len()),
+        lines: MAX_DISPLAY_CONFLICT_LINES
+            .saturating_sub(line_count(&output) + line_count(possible_text)),
+    };
+    let full = files.iter().map(FileSection::full_bytes).sum::<usize>() <= remaining.bytes
+        && files.iter().map(FileSection::full_lines).sum::<usize>() <= remaining.lines;
     if !full {
         select_conflict_lines(&mut files, remaining);
     }
@@ -374,6 +381,52 @@ mod tests {
     }
 
     #[test]
+    fn many_short_conflicts_stay_within_the_list_line_budget() {
+        use crate::tool_output::{exceeds_limits, LIST_BODY_BYTES};
+
+        // The smaller fixture has room for some non-preview rows; the larger one does not.
+        for count in [220, 260] {
+            let content = "<<<<<<< a\n\n\n\n=======\n\n\n\n>>>>>>> b\n".repeat(count);
+            let regions = super::super::find_conflict_regions(&content);
+            assert_eq!(regions.len(), count);
+            let file = FileSection::from_regions("many.txt", &content, &regions, 0, true);
+            let header = "1 file\nChecked repo root: repo\n\n";
+            assert!(header.len() + file.full_bytes() < LIST_BODY_BYTES);
+
+            let (output, envelope) = render_conflicts(header, vec![file], None);
+            assert!(
+                !exceeds_limits(&output),
+                "{count} conflicts rendered {} lines, exceeding the tool result limit",
+                line_count(&output)
+            );
+            let (body, trailer) = output.rsplit_once("\n\n").expect("budget trailer");
+            assert!(line_count(body) <= LIST_BODY_LINES);
+            assert_eq!(
+                body.lines()
+                    .filter(|line| line.starts_with("── Lines "))
+                    .count(),
+                count
+            );
+            let shown = body
+                .lines()
+                .filter(|line| {
+                    line.split_once(':')
+                        .is_some_and(|(number, _)| number.trim().parse::<usize>().is_ok())
+                })
+                .count();
+            assert!(shown > 0 && shown < 9 * count);
+            assert_eq!(
+                trailer,
+                format!(
+                    "shown {shown} of {} lines (budget) · narrow: path",
+                    9 * count
+                )
+            );
+            assert_eq!(envelope.unwrap().shown, shown);
+        }
+    }
+
+    #[test]
     fn tight_budget_keeps_every_heading_and_shares_preview_space() {
         let long = "x".repeat(MAX_RENDER_LINE_LENGTH);
         let conflict = format!(
@@ -391,8 +444,14 @@ mod tests {
             .iter()
             .map(|file| file.heading_bytes() + file.regions[0].heading.len())
             .sum::<usize>()
-            + first.regions[0].preview_bytes();
-        select_conflict_lines(&mut files, budget);
+            + first.regions[0].row_bytes(true);
+        select_conflict_lines(
+            &mut files,
+            DisplayBudget {
+                bytes: budget,
+                lines: LIST_BODY_LINES,
+            },
+        );
         let mut output = String::new();
         for (i, file) in files.iter().enumerate() {
             let start = output.len();

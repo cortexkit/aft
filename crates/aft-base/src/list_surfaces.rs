@@ -345,7 +345,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
         reasons: &[ReasonEntry {
             reason: Reason::Budget,
             kind: ReasonKind::Selecting,
-            predicate_name: "MAX_DISPLAY_CONFLICT_BYTES, render_conflicts, select_conflict_lines",
+            predicate_name: "MAX_DISPLAY_CONFLICT_BYTES, MAX_DISPLAY_CONFLICT_LINES, render_conflicts, select_conflict_lines",
         }],
     },
     SurfaceEntry {
