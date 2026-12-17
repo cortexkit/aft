@@ -819,6 +819,73 @@ fn project_replay_history_reads_only_unknown_bundles_and_records_them() {
 }
 
 #[test]
+fn project_replay_examined_across_new_binds() {
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let (registry, db, _) = registry_with_db_and_frames(storage.path());
+    registry.inner.persisted_gc_started.store(true, Ordering::SeqCst);
+    registry.set_project_replay_scan_budget_for_test(
+        PROJECT_REPLAY_SCAN_ENTRY_BUDGET,
+        Duration::from_secs(60),
+    );
+
+    let conn = db.lock().unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    for owner in 0..4 {
+        let session = format!("replay-history-{owner}");
+        for index in 0..600 {
+            let task_id = format!("bash-{:016x}", owner * 600 + index);
+            let paths = task_paths(storage.path(), &session, &task_id).unwrap();
+            let mut metadata = PersistedTask::starting(
+                task_id.clone(),
+                session.clone(),
+                "fixture".to_string(),
+                project.path().to_path_buf(),
+                Some(project.path().to_path_buf()),
+                None,
+                true,
+                true,
+            );
+            if index == 0 {
+                write_running_project_task(storage.path(), project.path(), &session, &task_id);
+                metadata = read_task(&paths.json).unwrap();
+            } else {
+                metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
+                metadata.completion_delivered = true;
+                write_task(&paths.json, &metadata).unwrap();
+            }
+            let row = metadata.to_bash_task_row("opencode", &paths).unwrap();
+            crate::db::bash_tasks::upsert_bash_task(&tx, &row).unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    drop(conn);
+
+    let mut measurements = Vec::new();
+    for index in 0..5 {
+        let session = format!("ses_basal:codemode:fixture-{index}");
+        let before = registry.inner.project_replay_examined.load(Ordering::Relaxed);
+        registry
+            .replay_session_for_project(storage.path(), &session, project.path())
+            .unwrap();
+        let initial = registry.inner.project_replay_examined.load(Ordering::Relaxed) - before;
+        let mut continuations = 0;
+        while registry.project_replay_pending(storage.path(), project.path()) {
+            assert!(continuations < 8, "the fixture must finish within its scan budget");
+            registry
+                .continue_project_replay(storage.path(), &session, project.path(), false)
+                .unwrap();
+            continuations += 1;
+        }
+        let total = registry.inner.project_replay_examined.load(Ordering::Relaxed) - before;
+        measurements.push((initial, total, continuations));
+    }
+    eprintln!("2400 task folders; (initial examined, total examined, continuations) per bind: {measurements:?}");
+    assert_eq!(measurements, [(512, 2409, 4); 5]);
+    registry.detach();
+}
+
+#[test]
 fn project_replay_backfill_cannot_overwrite_an_existing_row() {
     let storage = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
