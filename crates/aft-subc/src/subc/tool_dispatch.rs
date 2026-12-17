@@ -258,7 +258,16 @@ impl PlainToolRun {
                                 || {
                                     let mut trace = phase_trace.borrow_mut();
                                     let dispatch = |request: RawRequest, ctx: &AppContext| {
-                                        if bare_name == "bash_status" {
+                                        // Keep ordinary status and the native disabled-shell
+                                        // refusal on the usual command dispatch path.
+                                        if bare_name == "bash_status"
+                                            && (observation_only
+                                                || (ctx.config().bash.enabled
+                                                    && manifest::tool_call_is_mutating(
+                                                        &bare_name,
+                                                        &request.params,
+                                                    )))
+                                        {
                                             dispatch_bash_status(&identity_for_run, &request, ctx)
                                         } else {
                                             dispatch(request, ctx)
