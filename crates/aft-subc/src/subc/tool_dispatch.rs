@@ -2,6 +2,30 @@
 
 use super::*;
 
+pub(super) fn dispatch_bash_status(
+    identity: &RouteIdentity,
+    request: &RawRequest,
+    ctx: &AppContext,
+) -> Response {
+    // Code-mode background tasks are registered under the owning route so
+    // that ending the program's run doesn't stop them.
+    let owner_scope = identity
+        .run_owner
+        .as_ref()
+        .and_then(|owner| owner.owner_route.scope.as_ref());
+    let scopes = [identity.scope.as_ref(), owner_scope];
+    crate::commands::bash_status::handle_with_task_scopes(
+        request,
+        ctx,
+        carrier_read_only::restricted(identity),
+        if owner_scope.is_some() {
+            &scopes
+        } else {
+            &scopes[..1]
+        },
+    )
+}
+
 /// The I/O budget one plain tool-call run gets.
 pub(super) fn plain_run_io_budget(corr: u64) -> Duration {
     #[cfg(any(test, feature = "test-hooks"))]
@@ -234,8 +258,8 @@ impl PlainToolRun {
                                 || {
                                     let mut trace = phase_trace.borrow_mut();
                                     let dispatch = |request: RawRequest, ctx: &AppContext| {
-                                        if observation_only && bare_name == "bash_status" {
-                                            crate::commands::bash_status::handle_with_observation_only(&request,ctx,observation_only)
+                                        if bare_name == "bash_status" {
+                                            dispatch_bash_status(&identity_for_run, &request, ctx)
                                         } else {
                                             dispatch(request, ctx)
                                         }

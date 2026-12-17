@@ -331,10 +331,11 @@ impl BgTaskRegistry {
         task_id: &str,
         session_id: &str,
         extra: std::num::NonZeroU64,
+        scopes: &[Option<crate::db::access_grants::ScopeKey>],
     ) -> Result<u64, ExtendHardKillError> {
         let task = self
             .task_for_session(task_id, session_id)
-            .filter(|task| crate::access_policy::scope_matches(&task.scope_key))
+            .filter(|task| scopes.contains(&task.scope_key))
             .ok_or(ExtendHardKillError::NotFound)?;
         let mut db = DeferredDbWrites::new(self, &task);
         let mut state = task
@@ -394,9 +395,14 @@ impl BgTaskRegistry {
             .map_err(|error| error.to_string())
     }
 
-    pub fn task_is_outside_current_scope(&self, task_id: &str, session_id: &str) -> bool {
+    pub fn task_is_outside_timeout_scopes(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        scopes: &[Option<crate::db::access_grants::ScopeKey>],
+    ) -> bool {
         self.task_for_session(task_id, session_id)
-            .is_some_and(|task| !crate::access_policy::scope_matches(&task.scope_key))
+            .is_some_and(|task| !scopes.contains(&task.scope_key))
     }
 
     /// The task's own kill deadline, for replies that hand the task back.

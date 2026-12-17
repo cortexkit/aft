@@ -84,6 +84,16 @@ pub fn handle_with_observation_only(
     ctx: &AppContext,
     observation_only: bool,
 ) -> Response {
+    handle_with_task_scopes(req, ctx, observation_only, &[None])
+}
+
+/// Only the transport supplies the authenticated task lifetime scopes.
+pub fn handle_with_task_scopes(
+    req: &RawRequest,
+    ctx: &AppContext,
+    observation_only: bool,
+    scopes: &[Option<&subc_protocol::scope::ScopeStamp>],
+) -> Response {
     let raw_params = req
         .params
         .get("params")
@@ -115,6 +125,12 @@ pub fn handle_with_observation_only(
             "Cannot extend a timeout from a read-only status call.",
         );
     }
+    let timeout_scopes = extend_timeout.map(|_| {
+        scopes
+            .iter()
+            .map(|scope| scope.map(crate::db::access_grants::ScopeKey::from_stamp))
+            .collect::<Vec<_>>()
+    });
 
     if let Some(output_mode) = output_mode.as_deref() {
         if !matches!(output_mode, "screen" | "raw" | "both") {
@@ -252,11 +268,12 @@ pub fn handle_with_observation_only(
     let task_session = worker_owner.as_deref().unwrap_or(req.session());
     match snapshot {
         Some(mut snapshot) => {
-            if extend_timeout.is_some() {
-                if ctx
-                    .bash_background()
-                    .task_is_outside_current_scope(&task_id, req.session())
-                {
+            if let Some(scopes) = &timeout_scopes {
+                if ctx.bash_background().task_is_outside_timeout_scopes(
+                    &task_id,
+                    req.session(),
+                    scopes,
+                ) {
                     return timeout_extension_error(req, &task_id, ExtendHardKillError::NotFound);
                 }
                 if snapshot.info.status.is_terminal() {
@@ -410,10 +427,13 @@ pub fn handle_with_observation_only(
                         }
                     }
                 }
-                if let Some(extra) = extend_timeout {
-                    let result =
-                        ctx.bash_background()
-                            .extend_hard_kill(&task_id, req.session(), extra);
+                if let (Some(extra), Some(scopes)) = (extend_timeout, timeout_scopes.as_deref()) {
+                    let result = ctx.bash_background().extend_hard_kill(
+                        &task_id,
+                        req.session(),
+                        extra,
+                        scopes,
+                    );
                     let total = match result {
                         Ok(limit) => crate::shell_format::format_wait_limit(limit),
                         Err(error) => return timeout_extension_error(req, &task_id, error),
@@ -683,23 +703,21 @@ mod tests {
             serde_json::json!(1.5),
         ] {
             assert_eq!(
-                call(RUNNING_TASK, bad, false).error.unwrap().code,
+                call(RUNNING_TASK, bad, false).data["code"],
                 "invalid_request"
             );
         }
         let ms = serde_json::json!(1_000);
-        let finished = call(COMPLETED_TASK, ms.clone(), false).error.unwrap();
+        let finished = call(COMPLETED_TASK, ms.clone(), false);
         assert_eq!(
-            finished.message,
+            finished.data["message"],
             "Cannot extend the timeout: the task is no longer running."
         );
-        let missing = call("bash-0000000000000010", ms.clone(), false)
-            .error
-            .unwrap();
-        assert_eq!(missing.code, "task_not_found");
-        let observation = call(RUNNING_TASK, ms, true).error.unwrap();
+        let missing = call("bash-0000000000000010", ms.clone(), false);
+        assert_eq!(missing.data["code"], "task_not_found");
+        let observation = call(RUNNING_TASK, ms, true);
         assert_eq!(
-            observation.message,
+            observation.data["message"],
             "Cannot extend a timeout from a read-only status call."
         );
     }
