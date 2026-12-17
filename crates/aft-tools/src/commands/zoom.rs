@@ -1706,7 +1706,35 @@ fn zoom_one_symbol_inner(
             Some("systemverilog") => "::",
             _ => ".",
         };
-        let suggestions = ambiguous_symbol_selectors(&matches, lang, symbol_name, separator);
+        let mut suggestions = ambiguous_symbol_selectors(&matches, lang, symbol_name, separator);
+        for (candidate, selector) in matches.iter().zip(&mut suggestions) {
+            if split_zoom_line_anchor(selector).1.is_some() {
+                continue;
+            }
+            let resolved = match resolve_zoom_symbol(
+                ctx.provider(),
+                path,
+                selector,
+                lang,
+                source,
+                file,
+                analysis,
+            ) {
+                Ok(resolved) => resolved,
+                Err(e) => {
+                    return crate::data_layer::grammar::error_response_for_path(&req.id, &e, path)
+                }
+            };
+            if resolved.len() != 1
+                || resolved[0].file != candidate.file
+                || resolved[0].symbol.range != candidate.symbol.range
+            {
+                *selector = format!(
+                    "{selector}#L{}",
+                    candidate.symbol.range.start_line.saturating_add(1)
+                );
+            }
+        }
         let content = render_ambiguous_symbol_menu(symbol_name, &matches, &suggestions);
         let candidates = matches
             .iter()
@@ -6095,6 +6123,43 @@ def local():
             assert_eq!(candidate["qualified_name"], *suggestion);
             assert_eq!(response["range"], candidate["range"]);
             assert!(response["content"].as_str().unwrap().contains(marker));
+        }
+    }
+
+    #[test]
+    fn zoom_ambiguous_rust_function_and_method_selectors_round_trip() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("owners.rs");
+        std::fs::write(
+            &path,
+            "struct Views;\nimpl Views {\n    fn held(&self) { let method_marker = 1; }\n}\n\nfn held() { let function_marker = 2; }\n",
+        )
+        .unwrap();
+        let ctx = make_ctx();
+        let ambiguous = zoom_fixture(&ctx, &path, "held");
+        assert_eq!(ambiguous["kind"], "ambiguous_symbol", "{ambiguous}");
+        let candidates = ambiguous["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2);
+        for (selector, marker) in [
+            ("Views.held", "method_marker"),
+            ("held#L6", "function_marker"),
+        ] {
+            let candidate = candidates
+                .iter()
+                .find(|c| c["qualified_name"] == selector)
+                .unwrap();
+            assert!(ambiguous["content"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("`{selector}`")));
+            let result = zoom_fixture(&ctx, &path, selector);
+            assert_eq!(result["success"], true, "{selector}: {result}");
+            assert_ne!(result["kind"], "ambiguous_symbol", "{selector}: {result}");
+            assert_eq!(result["range"], candidate["range"]);
+            assert!(
+                result["content"].as_str().unwrap().contains(marker),
+                "{selector}: {result}"
+            );
         }
     }
 
