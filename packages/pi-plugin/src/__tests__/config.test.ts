@@ -1807,10 +1807,12 @@ describe("loadAftConfig", () => {
         search: { rerank: { endpoint: "{env:OTHER_URL}", api_key: "{env:OTHER_KEY}" } },
       }),
     );
-    const config = JSON.parse(runConfigLoader(fixture.projectDirectory, {
-      HOME: fixture.home,
-      XDG_CONFIG_HOME: fixture.xdgConfigHome,
-    }).stdout);
+    const config = JSON.parse(
+      runConfigLoader(fixture.projectDirectory, {
+        HOME: fixture.home,
+        XDG_CONFIG_HOME: fixture.xdgConfigHome,
+      }).stdout,
+    );
     expect(config.semantic).toEqual(semantic);
     expect(config.search.rerank).toEqual(rerank);
   });
