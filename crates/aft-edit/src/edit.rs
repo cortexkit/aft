@@ -3238,6 +3238,52 @@ mod tests {
 
     use super::*;
 
+    const SPLIT_EXTERN: &str = include_str!("../tests/fixtures/split-extern.h");
+
+    fn assert_conditional_syntax_is_unchecked(path: &str) {
+        let path = Path::new(path);
+        let tree = parse_captured_syntax(path, SPLIT_EXTERN).unwrap();
+        assert!(
+            tree.root_node().has_error(),
+            "fixture must exercise a parser error"
+        );
+        let check = check_edited_source_syntax(path, SPLIT_EXTERN);
+        assert_eq!(
+            check.valid,
+            None,
+            "{}: {}",
+            path.display(),
+            tree.root_node().to_sexp()
+        );
+        assert!(check.skipped_reason.is_some());
+    }
+
+    #[test]
+    fn c_conditional_syntax_is_unchecked() {
+        assert_conditional_syntax_is_unchecked("sample.h");
+    }
+
+    #[test]
+    fn cpp_conditional_syntax_is_unchecked() {
+        assert_conditional_syntax_is_unchecked("sample.hpp");
+    }
+
+    #[test]
+    fn objc_conditional_syntax_is_unchecked() {
+        assert_conditional_syntax_is_unchecked("sample.m");
+    }
+
+    #[test]
+    fn conditional_syntax_keeps_errors_in_unconditional_code() {
+        for path in [Path::new("sample.h"), Path::new("sample.hpp")] {
+            let source = format!("{SPLIT_EXTERN}\nint broken = ;\n");
+            let check = check_created_file_syntax(&test_launcher::Unconfined, path, &source);
+            assert_eq!(check.valid, Some(false), "{}", path.display());
+            assert!(check.first_error_line.is_some());
+            assert_eq!(check.skipped_reason, None);
+        }
+    }
+
     /// A valid script whose escaped `[ ... \< ... ]` comparison tree-sitter-bash
     /// cannot parse. Error recovery wraps lines 6-69 in one ERROR that starts
     /// at `set -u`; inside it, the complete statements of lines 6-18 are
