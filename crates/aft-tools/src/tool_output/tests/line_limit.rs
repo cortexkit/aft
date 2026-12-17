@@ -246,6 +246,52 @@ fn tool_output_cap_read_of_2000_short_lines_trims_source_and_keeps_footer() {
 }
 
 #[test]
+fn tool_output_cap_ranged_read_with_a_clipped_line_names_rows_dropped_by_line_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = context(temp.path(), &temp.path().join("store"));
+    // Every requested row is read, but row 1000 is longer than a read keeps,
+    // so the read reports a scan gap and ends with its clipped-line notice
+    // rather than a note about omitted rows.
+    let source: String = (1..=2000)
+        .map(|line| match line {
+            1000 => format!("row {line} {}\n", "x".repeat(3000)),
+            _ => format!("row {line}\n"),
+        })
+        .collect();
+    let path = temp.path().join("clipped.txt");
+    std::fs::write(&path, source).unwrap();
+    let response = read_response(
+        &ctx,
+        json!({ "file": path, "start_line": 1, "end_line": 2000 }),
+    );
+    assert_eq!(response.data["lines_read"], 2000);
+    assert!(response.data["scan_gap"].is_string());
+    let content = response.data["content"].as_str().unwrap();
+    assert!(!content.contains("\nshown 2000 of at least "), "{content}");
+    let notices = "\n<system-reminder>\ncompletion reminder\n</system-reminder>\nstatus bar";
+    let mut text = crate::subc_format::format_response("read", &response, true);
+    text.push_str(notices);
+    assert!(line_count(&text) > LINE_LIMIT);
+    cap(&ctx, "owner", "read", &response, &mut text);
+
+    assert_within_limits(&text);
+    assert!(text.ends_with(notices));
+    let rows = text
+        .lines()
+        .take_while(|line| line.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+        .count();
+    assert!(rows > 1900 && rows < 2000, "{rows}");
+    let footer = format!(
+        "\nshown {rows} of at least 2000 examined lines (line or response scan budget) · narrow: startLine/endLine; "
+    );
+    assert!(
+        text.contains(&footer),
+        "the rows the line limit dropped are named: {}",
+        &text[text.len() - 400..]
+    );
+}
+
+#[test]
 fn tool_output_cap_hashline_read_of_short_lines_elides_rows_past_the_line_limit() {
     let temp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(temp.path()).unwrap();

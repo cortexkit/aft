@@ -280,13 +280,14 @@ fn cap_read(response: &Response, text: &mut String) -> Option<()> {
     };
     let (mut appended, mut end) = fit(if has_paging { &paging } else { "" })?;
     // A read cut here must still say where to continue. A truncated read's
-    // paging footer or its native size notice already does; otherwise add the
-    // paging footer, sized for the largest line numbers it can name.
+    // paging footer, its native size notice or its scan budget note already
+    // does; otherwise add the paging footer, sized for the largest line
+    // numbers it can name. A scan gap alone is not enough: a read that clipped
+    // an overlong line but showed every requested row ends with the clipped
+    // line notice instead of the scan budget note, which names no next row.
     let has_recovery = (has_paging && data["truncated"] == true)
         || native_tail.contains("... (output truncated at ")
-        || data
-            .get("scan_gap")
-            .is_some_and(serde_json::Value::is_string);
+        || native_tail.contains(&scan_note_prefix(&data["lines_read"]));
     let mut add_footer = false;
     if end < body.len() && !has_recovery {
         let lines_read = usize::try_from(data.get("lines_read")?.as_u64()?).ok()?;
@@ -306,8 +307,8 @@ fn cap_read(response: &Response, text: &mut String) -> Option<()> {
         .is_some_and(serde_json::Value::is_string)
     {
         tail = tail.replacen(
-            &format!("\nshown {} of ", data["lines_read"]),
-            &format!("\nshown {kept} of "),
+            &scan_note_prefix(&data["lines_read"]),
+            &scan_note_prefix(&kept.into()),
             1,
         );
     }
@@ -330,6 +331,12 @@ fn cap_read(response: &Response, text: &mut String) -> Option<()> {
     tail.push_str(appended);
     text.replace_range(start + end.., &tail);
     Some(())
+}
+
+/// How a read's scan budget note begins when it reports `shown` rows; its
+/// presence in the read's tail means the reply already names omitted rows.
+fn scan_note_prefix(shown: &serde_json::Value) -> String {
+    format!("\nshown {shown} of at least ")
 }
 
 /// The continuation line for a read cut here to its first `kept` lines, in the
