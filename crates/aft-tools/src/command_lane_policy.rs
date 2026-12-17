@@ -19,6 +19,7 @@ pub fn command_lane_explicit(command: &str) -> Option<Lane> {
         | "bash_artifact_owned"
         | "outside_grant_covers"
         | "bash_owned_tasks"
+        | "bash_wake_sessions"
         | "bash_wait_detach"
         | "db_get_state"
         | "db_get_host_state"

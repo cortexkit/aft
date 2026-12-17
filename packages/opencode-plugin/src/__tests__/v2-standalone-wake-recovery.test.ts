@@ -1,0 +1,239 @@
+import { afterEach, expect, test } from "bun:test";
+import type {
+  AftProjectTransport,
+  AftTransportFactoryOptions,
+  BashCompletedPayload,
+} from "@cortexkit/aft-bridge";
+import { Effect, Exit, Scope } from "effect";
+import { makeServerEffect } from "../entry/server-runtime.mjs";
+import { __resetV2WakeRoutesForTests } from "../wakes/runtime-consumer.js";
+import type { V2SessionSyntheticInput } from "../wakes/session-delivery.js";
+import { drainEntry } from "./helpers/drain-wire.js";
+
+const location = { directory: "/project/linked-worktree", workspaceID: "current" };
+const completion = (session_id: string): BashCompletedPayload => ({
+  type: "bash_completed",
+  session_id,
+  task_id: `task-${session_id}`,
+  status: "completed",
+  command: "true",
+  exit_code: 0,
+  output_preview: `finished ${session_id}`,
+});
+
+function registry() {
+  let push: AftTransportFactoryOptions["poolOptions"]["onBashCompletion"];
+  const pending = new Map<string, BashCompletedPayload>();
+  const running = new Set<string>();
+  const acked: string[] = [];
+  const drained: string[] = [];
+  let replayPending = false;
+  let inventoryReads = 0;
+  const bridge = {
+    getCwd: () => location.directory,
+    async send(command: string, params: Record<string, unknown> = {}) {
+      const { session_id: sessionID } = params;
+      if (command === "bash_wake_sessions") {
+        inventoryReads++;
+        return {
+          success: true,
+          session_ids: [...new Set([...running, ...pending.keys()])],
+          replay_pending: replayPending,
+        };
+      }
+      if (typeof sessionID !== "string") throw new Error(`Missing session for ${command}`);
+      if (command === "bash_drain_completions") {
+        drained.push(sessionID);
+        const notice = pending.get(sessionID);
+        return {
+          success: true,
+          bg_completions: notice ? [drainEntry(notice)] : [],
+          pending_matches: [],
+        };
+      }
+      if (command === "bash_ack_completions") {
+        const notice = pending.get(sessionID);
+        if (!notice || !Array.isArray(params.task_ids) || !params.task_ids.includes(notice.task_id))
+          return { success: true, acked_task_ids: [] };
+        pending.delete(sessionID);
+        acked.push(sessionID);
+        return { success: true, acked_task_ids: [notice.task_id] };
+      }
+      throw new Error(`Unexpected command ${command}`);
+    },
+  };
+  return {
+    pending,
+    running,
+    acked,
+    drained,
+    get inventoryReads() {
+      return inventoryReads;
+    },
+    setReplayPending(value: boolean) {
+      replayPending = value;
+    },
+    async finish(id: string, notify = true) {
+      const notice = completion(id);
+      running.delete(id);
+      pending.set(id, notice);
+      if (notify) await push?.(notice, bridge as AftProjectTransport);
+    },
+    async acquire(directory: string, options: AftTransportFactoryOptions) {
+      expect(directory).toBe(location.directory);
+      expect(options.configOverrides?.retain_unrouted_completions).toBe(true);
+      push ??= options.poolOptions.onBashCompletion;
+      return {
+        setConfigureOverride: () => {},
+        getBridge: (root: string) => {
+          expect(root).toBe(directory);
+          return bridge;
+        },
+      };
+    },
+  };
+}
+
+type SessionLookup = (id: string) => Effect.Effect<{ location: typeof location }, unknown>;
+
+async function start(tasks: ReturnType<typeof registry>, lookup?: SessionLookup) {
+  const synthetic: V2SessionSyntheticInput[] = [];
+  const lookups: string[] = [];
+  const scope = await Effect.runPromise(Scope.make());
+  const host = {
+    location,
+    permission: { assert: () => Effect.void },
+    session: {
+      get: ({ sessionID }: { sessionID: string }) => {
+        lookups.push(sessionID);
+        return lookup ? lookup(sessionID) : Effect.succeed({ location });
+      },
+      prompt: () => Effect.die("recovery must not require a prompt"),
+      synthetic: (input: V2SessionSyntheticInput) => Effect.sync(() => synthetic.push(input)),
+    },
+  };
+  const effect = makeServerEffect({
+    loadConfig: () => ({ disabled_tools: [], indexes: { semantic: false } }),
+    configLoadErrors: () => [],
+    configLoadSources: () => [],
+    configLoadTexts: () => new Map(),
+    deliverLoadNotices: () => {},
+    migrateConfigLocations: () => [],
+    ensureOnnxRuntime: async () => null,
+    resolveStorageRoot: () => "/isolated/storage",
+    buildConfigureParams: () => ({}),
+    resolveVersion: () => "0.0.0-test",
+    resolveBinary: async () => "/isolated/aft",
+    acquireBridge: tasks.acquire,
+    releaseBridge: async () => {},
+    registerRpc: () => Effect.succeed({ dispose: async () => {} }),
+    registerTools: () => Effect.void,
+    registerPromptHook: () => Effect.void,
+    registerToolHooks: () => Effect.void,
+    registerWorkflowHints: () => Effect.void,
+    startLiveConfigReload: () => ({ stop: () => {} }),
+    buildToolMap: () => ({}),
+  });
+  await Effect.runPromise(effect(host).pipe(Effect.provideService(Scope.Scope, scope)));
+  return { lookups, synthetic, stop: () => Effect.runPromise(Scope.close(scope, Exit.void)) };
+}
+
+async function until(condition: () => boolean) {
+  const deadline = performance.now() + 2000;
+  while (!condition()) {
+    if (performance.now() > deadline) throw new Error("standalone recovery did not settle");
+    await Bun.sleep(5);
+  }
+}
+
+afterEach(__resetV2WakeRoutesForTests);
+
+test("OpenCode 2 standalone Location reload registers a running task's session without a prompt", async () => {
+  const tasks = registry();
+  tasks.running.add("running");
+  const old = await start(tasks);
+  await until(() => tasks.drained.includes("running"));
+  await old.stop();
+  tasks.drained.length = 0;
+
+  const replacement = await start(tasks);
+  try {
+    await until(() => tasks.drained.includes("running"));
+    await tasks.finish("running");
+    await until(() => tasks.acked.includes("running"));
+    expect(old.synthetic).toEqual([]);
+    expect(replacement.synthetic).toEqual([
+      expect.objectContaining({
+        sessionID: "running",
+        text: expect.stringContaining("finished running"),
+      }),
+    ]);
+  } finally {
+    await replacement.stop();
+  }
+});
+
+test("OpenCode 2 standalone restart wakes for held and durable completion notices", async () => {
+  const tasks = registry();
+  tasks.running.add("evicted");
+  const old = await start(tasks);
+  await until(() => tasks.drained.includes("evicted"));
+  await old.stop();
+  await tasks.finish("evicted");
+  expect(tasks.acked).toEqual([]);
+  expect(old.synthetic).toEqual([]);
+
+  // The replacement also sees a persisted completion whose push never
+  // reached this process at all.
+  await tasks.finish("cold", false);
+  const replacement = await start(tasks);
+  try {
+    await until(() => tasks.acked.length === 2);
+    expect(replacement.synthetic.map((wake) => wake.sessionID).sort()).toEqual(["cold", "evicted"]);
+  } finally {
+    await replacement.stop();
+  }
+});
+
+test("OpenCode 2 standalone restart retires a deleted session but leaves foreign and unverified notices alone", async () => {
+  const tasks = registry();
+  for (const id of ["foreign-root", "foreign-workspace", "lookup-fails", "deleted", "local"]) {
+    await tasks.finish(id, false);
+  }
+  const replacement = await start(tasks, (id) => {
+    if (id === "deleted") return Effect.fail({ _tag: "Session.NotFoundError", sessionID: id });
+    if (id === "lookup-fails") return Effect.fail(new Error("host temporarily unavailable"));
+    if (id === "foreign-root")
+      return Effect.succeed({ location: { ...location, directory: "/project/main" } });
+    if (id === "foreign-workspace")
+      return Effect.succeed({ location: { ...location, workspaceID: "another" } });
+    return Effect.succeed({ location });
+  });
+  try {
+    await until(() => tasks.acked.includes("local"));
+    expect(tasks.acked).toEqual(["deleted", "local"]);
+    expect([...tasks.pending.keys()]).toEqual([
+      "foreign-root",
+      "foreign-workspace",
+      "lookup-fails",
+    ]);
+    expect(replacement.synthetic.map((wake) => wake.sessionID)).toEqual(["local"]);
+  } finally {
+    await replacement.stop();
+  }
+});
+
+test("OpenCode 2 standalone startup checks for completions restored by deferred replay", async () => {
+  const tasks = registry();
+  tasks.setReplayPending(true);
+  const runtime = await start(tasks);
+  try {
+    await until(() => tasks.inventoryReads > 0);
+    await tasks.finish("replayed", false);
+    tasks.setReplayPending(false);
+    await until(() => tasks.acked.includes("replayed"));
+    expect(runtime.synthetic.map((wake) => wake.sessionID)).toEqual(["replayed"]);
+  } finally {
+    await runtime.stop();
+  }
+});
