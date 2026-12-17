@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Reuse of scoped inspect's stale Tier-2 rollups; no search engine, routing, or ranking change."
+}
