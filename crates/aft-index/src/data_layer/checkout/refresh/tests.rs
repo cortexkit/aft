@@ -178,9 +178,14 @@ fn a_refresh_that_allocates_past_its_own_ceiling_still_falls_back() {
     // Any engine the refresh starts and keeps is more than one byte.
     let guard = RefreshMemory::new(1);
     let stats = checkout
-        .refresh_callgraph_with(None, &guard)
+        .refresh_inner(None, &guard, StoredRecords::default)
         .unwrap()
         .unwrap();
+    assert!(
+        guard.metered_peak_growth().is_some_and(|bytes| bytes > 1),
+        "the refresh must meter its own growth past the ceiling: {:?}",
+        guard.metered_peak_growth()
+    );
     assert!(stats.cold_build);
     assert_eq!(
         checkout.refresh_counts(),

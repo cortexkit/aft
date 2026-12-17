@@ -132,6 +132,11 @@ impl RefreshMemory {
         (!matches!(self.growth, Growth::Unknown)).then(|| self.peak_growth.load(Relaxed))
     }
 
+    #[cfg(test)]
+    pub(super) fn metered_peak_growth(&self) -> Option<u64> {
+        matches!(self.growth, Growth::Meter(_)).then(|| self.peak_growth.load(Relaxed))
+    }
+
     fn check(&self) -> Result<(), RefreshStop> {
         if self
             .cancellation
