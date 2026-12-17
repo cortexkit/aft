@@ -54,6 +54,7 @@ dependencies = [
  "rayon",
  "rcgen",
  "regex",
+ "regex-automata",
  "reqwest",
  "rusqlite",
  "rustc-demangle",
