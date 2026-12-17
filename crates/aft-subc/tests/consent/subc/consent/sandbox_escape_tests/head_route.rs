@@ -359,6 +359,41 @@ async fn head_route_pending_then_ran_waits_with_the_request_id() {
 }
 
 #[tokio::test]
+async fn head_route_recovers_when_prefrontal_accepts_but_the_first_reply_is_lost() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case {
+        replies: vec![
+            None,
+            pending("wer_lost_reply"),
+            Some(json!({"decision": "ran", "output": "recovered answer"})),
+        ],
+        ..Case::default()
+    });
+    let running = s.run();
+    let (response, text) = tokio::select! {
+        reply = settle(running) => reply.unwrap(),
+        _ = wait_for_request(&s.f.fake) => panic!("a lost first reply must not file a card"),
+    };
+    assert!(response.success, "{response:?}");
+    assert!(text.unwrap().ends_with("\n\nrecovered answer"));
+    assert_eq!(
+        s.fake.methods(),
+        [
+            "worker.escape_request",
+            "worker.escape_request",
+            "worker.escape_wait"
+        ]
+    );
+    let calls = s.fake.calls();
+    assert_eq!(calls[0], calls[1]);
+    assert_eq!(calls[2].1["params"]["request_id"], "wer_lost_reply");
+    let row = s.record(calls[0].1["params"]["request_key"].as_str().unwrap());
+    assert_eq!(row.decision, "head_ran");
+    assert_eq!(row.elicitation_id, None);
+    assert!(s.f.fake.calls("consent.request").is_empty());
+}
+
+#[tokio::test]
 async fn head_route_cancels_the_request_when_the_call_ends() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let s = start(Case {
