@@ -110,6 +110,9 @@ The daemon may call the tools; the tools do not depend on the daemon. This inven
 | `tool_output::cap` | function | Public API | Both paths cap rendered text after all applicable notices and status lines. |
 | `tool_output::cap_with_scope` | function | Public API | The shared cap and daemon retention both honor an existing output scope. |
 | `tool_output::TEXT_LIMIT` | const | Public API | Wire projection and tool rendering use the same text size cap. |
+| `tool_output::LINE_LIMIT` | const | Public API | Wire projection and tool rendering use the same text line cap. |
+| `tool_output::exceeds_limits` | function | Public API | Wire projection re-caps rendered text only when it is over either limit. |
+| `tool_output::json_text_may_exceed_limits` | function | Public API | Wire projection skips parsing a serialized reply whose text cannot be over either limit. |
 | `aft_base::clock::ThreadCpuSample` | struct | Public API (lower export) | Daemon write timing and tools tracing use the same sampler without a private re-export. |
 | `aft_base::pending_response::DeferredResponseWake` | struct | Public API (lower export) | The daemon uses the lower response wake type instead of a tool-finalizer alias. |
 | `aft_engine::blocking_wait` | module | Public API (lower export) | Both sides use the same budget and headroom without the private commands alias. |
