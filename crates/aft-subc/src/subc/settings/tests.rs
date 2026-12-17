@@ -635,7 +635,7 @@ async fn settings_first_declaration_timeout_is_retried_without_a_push() {
                 assert_eq!(first["op"], "config.declare");
                 let (corr, second) = next(&mut written).await;
                 assert_eq!(second["op"], "config.declare", "{second}");
-                // The declaration committed even though the daemon couldn't check project views.
+                // The daemon may commit the declaration without checking every project's settings.
                 let mut declared: Value = json_as(golden!("config_declare_reply"));
                 declared["project_scan_incomplete"] = json!(true);
                 incoming(&incoming_tx, frame(FrameType::Response, corr, declared)).await;
