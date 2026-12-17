@@ -7,6 +7,9 @@ use tree_sitter::{Node, Parser};
 
 use super::{readability::bare_comparison_word, scan::walk_shell_commands};
 
+mod coverage;
+pub(crate) use coverage::complete_write_paths;
+
 #[derive(Clone, Copy)]
 enum Shape {
     Tee,
@@ -55,6 +58,13 @@ const SHAPES: &[(&str, Shape)] = &[
     ("python3", Shape::Interpreter),
     ("node", Shape::Interpreter),
 ];
+
+fn shape(program: &str) -> Option<Shape> {
+    SHAPES
+        .iter()
+        .find(|(name, _)| *name == program)
+        .map(|(_, shape)| *shape)
+}
 
 fn literal(raw: &str) -> Option<String> {
     shell_word(raw, &HashMap::new())
@@ -250,31 +260,13 @@ fn redirected(
     out: &mut Vec<String>,
 ) {
     if node.kind() == "file_redirect" {
-        let mut cursor = node.walk();
-        let operator = node
-            .children(&mut cursor)
-            .find(|child| !child.is_named())
-            .map(|child| child.kind());
-        let words = shell_words(
-            source,
-            node.children_by_field_name("destination", &mut cursor),
-        );
-        // Only the first word is the target; later words are arguments.
-        let target = words
-            .first()
-            .and_then(|word| shell_word(&escapes_as_quotes(word)?, bindings));
-        // `>& file` sends both output streams to a file, but `>& 2`, `>&2-`
-        // and `>&-` copy, move or close a descriptor.
-        let writes = match operator {
-            Some(">" | ">>" | "&>" | "&>>" | ">|") => true,
-            Some(">&") => target.as_deref().is_some_and(|word| {
-                let digits = word.strip_suffix('-').unwrap_or(word);
-                word != "-" && (digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()))
-            }),
-            _ => false,
-        };
-        if let Some(path) = target.filter(|_| writes) {
-            out.push(path);
+        if let Some((operator, Some(word))) = file_redirect_parts(source, node) {
+            let target = escapes_as_quotes(word).and_then(|word| shell_word(&word, bindings));
+            if let Some(path) =
+                target.filter(|path| redirect_writes(operator, Some(path)) == Some(true))
+            {
+                out.push(path);
+            }
         }
         return;
     }
@@ -292,6 +284,34 @@ fn redirected(
         if child.kind() != "command" {
             redirected(source, child, bindings, out);
         }
+    }
+}
+
+fn file_redirect_parts<'a>(
+    source: &'a str,
+    node: Node<'_>,
+) -> Option<(&'static str, Option<&'a str>)> {
+    let mut cursor = node.walk();
+    let operator = node.children(&mut cursor).find(|child| !child.is_named())?;
+    // Only the first word is the target; later words are arguments.
+    let words = shell_words(
+        source,
+        node.children_by_field_name("destination", &mut cursor),
+    );
+    Some((operator.kind(), words.first().copied()))
+}
+
+fn redirect_writes(operator: &str, target: Option<&str>) -> Option<bool> {
+    match operator {
+        ">" | ">>" | "&>" | "&>>" | ">|" => Some(true),
+        "<" | "<&" | ">&-" | "<&-" => Some(false),
+        // `>& file` sends both output streams to a file, but `>& 2`, `>&2-`
+        // and `>&-` copy, move or close a descriptor.
+        ">&" => target.map(|word| {
+            let digits = word.strip_suffix('-').unwrap_or(word);
+            word != "-" && (digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()))
+        }),
+        _ => None,
     }
 }
 
@@ -619,10 +639,7 @@ fn command_writes(
             .collect();
     };
     let args = &words[1..];
-    let shape = SHAPES
-        .iter()
-        .find(|(name, _)| *name == head)
-        .map(|(_, shape)| *shape);
+    let shape = shape(head);
     let mut copy_or_move_directory = false;
     let targets: Vec<String> = match shape {
         Some(Shape::Tee) => operands(args, &[]).into_iter().map(str::to_owned).collect(),

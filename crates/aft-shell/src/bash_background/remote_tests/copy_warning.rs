@@ -81,7 +81,7 @@ async fn run_late_local_command(registry: &BgTaskRegistry, root: &Path) {
     let local = registry
         .spawn_with_shell_in_slot(
             SpawnPlan::Unsandboxed,
-            "printf late-local-command",
+            "eval 'printf late-local-command'",
             BashShell::Bash,
             resolve_posix_shell(),
             "session".into(),
