@@ -37,6 +37,8 @@ use shared_flight::{builder_attempt_terminal, BuilderAttemptTerminal, DeferredRe
 
 mod reuse;
 mod shared_flight;
+mod stale_rollups;
+use stale_rollups::{StaleRollups, UnusedExportsInputs};
 
 const DEFAULT_SOFT_DEADLINE: Duration = Duration::from_secs(1);
 
@@ -586,6 +588,7 @@ pub struct InspectManager {
     /// The data-layer checkouts dead code reads its call graph from while
     /// they are ready; empty unless the process runs the data layer.
     data_layer_dead_code: crate::inspect::data_sources::DeadCodeSources,
+    stale_rollups: StaleRollups,
     /// When an `aft_inspect` that read the dead-code graph last finished;
     /// `None` once the graph was released, or before any such request.
     last_dead_code_request: Mutex<Option<Instant>>,
@@ -756,6 +759,7 @@ impl InspectManager {
             cold_build_limiter: Mutex::new(cold_build_limiter::global_limiter()),
             interactive_tier2_permits: Mutex::new(HashMap::new()),
             data_layer_dead_code: crate::inspect::data_sources::DeadCodeSources::default(),
+            stale_rollups: StaleRollups::default(),
             last_dead_code_request: Mutex::new(None),
             dead_code_release_armed: AtomicBool::new(false),
             dead_code_release_timer: Mutex::new(None),
@@ -1118,87 +1122,6 @@ impl InspectManager {
             })
     }
 
-    /// Keep unfinished analysis separate from current findings. Cached rows are
-    /// shown only inside a labelled stale result, never as a verified count.
-    pub fn tier2_incomplete_payload(
-        &self,
-        snapshot: &InspectSnapshot,
-        category: InspectCategory,
-        scope: &JobScope,
-        kind: &str,
-        mut reason: String,
-    ) -> Value {
-        let key = JobKey::for_project_category(category);
-        let mut payload = serde_json::json!({"unavailable": true, "complete": false});
-        if let Ok(states) = self.builder_states.lock() {
-            if let Some(entry) = states.get(&key).filter(|entry| entry.is_in_flight()) {
-                let estimate = self
-                    .completed_build_durations
-                    .lock()
-                    .ok()
-                    .and_then(|durations| durations.get(&category).copied())
-                    .map(|duration| {
-                        duration
-                            .saturating_sub(entry.started_at.elapsed())
-                            .as_millis() as u64
-                    });
-                let estimate_text = estimate.map_or_else(
-                    || "estimate unavailable (no completed build in this session)".to_string(),
-                    |ms| format!("estimated remaining {ms}ms (based on the last completed build; not a deadline)"),
-                );
-                reason = format!(
-                    "{}; progress: {}; {estimate_text}",
-                    if kind == "view_pending" {
-                        reason
-                    } else {
-                        entry.detail()
-                    },
-                    entry.progress
-                );
-                payload["building"] = serde_json::json!({
-                    "state": entry.state.unwrap().as_str(), "started_at": entry.started_unix,
-                    "elapsed_ms": entry.started_at.elapsed().as_millis() as u64,
-                    "progress": entry.progress, "estimated_remaining_ms": estimate,
-                    "estimate_basis": "last completed build in this session; unavailable on cold start"
-                });
-            }
-        }
-        // This cache belongs to the checkout, not its artifact owner. Do not
-        // substitute a sibling checkout's aggregate when it is absent.
-        if let Ok(Some(cache)) =
-            InspectCache::open_readonly(snapshot.inspect_dir.clone(), snapshot.project_root.clone())
-        {
-            if let Ok(Some(cached)) = cache.latest_aggregate_any_hash(category) {
-                if cached.get("callgraph_available").and_then(Value::as_bool) != Some(false) {
-                    let generated_at = cache.last_full_run(category).ok().flatten();
-                    let age =
-                        generated_at.map(|at| unix_now_secs().saturating_sub(at.max(0) as u64));
-                    let cached = filter_outcome_for_scope_with_contributions(
-                        &self.data_layer_dead_code,
-                        None,
-                        JobOutcome::Fresh { payload: cached },
-                        snapshot,
-                        category,
-                        &cache,
-                        scope,
-                    )
-                    .payload()
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                    payload["last_complete"] = serde_json::json!({
-                        "stale": true, "generated_at": generated_at, "age_s": age, "payload": cached
-                    });
-                    reason.push_str(&format!(
-                        "; last complete result is stale (age_s={})",
-                        age.map_or_else(|| "unknown".into(), |age| age.to_string())
-                    ));
-                }
-            }
-        }
-        payload["gaps"] = serde_json::json!([{"kind": kind, "reason": reason}]);
-        payload
-    }
-
     fn builder_state_detail_for_job(&self, job: &InspectJob) -> String {
         if job_is_borrow_only(job) {
             InspectBuilderState::BuildDenied.as_str().to_string()
@@ -1477,6 +1400,7 @@ impl InspectManager {
     /// [`Self::tier2_any_in_flight`] first so a running scan never loses its
     /// cache while it is being used.
     pub fn evict_idle_caches(&self) {
+        self.stale_rollups.clear();
         // Drop watches before taking the maps their callbacks may access.
         if let Ok(mut watches) = self.cache_writer_watches.lock() {
             watches.clear();
@@ -1511,7 +1435,7 @@ impl InspectManager {
             Ok(facts) => (facts.len(), facts.estimated_payload_bytes()),
             Err(_) => return crate::memory::MemoryEstimate::busy(),
         };
-        let mut bytes = facts_bytes;
+        let mut bytes = facts_bytes.saturating_add(self.stale_rollups.estimated_bytes());
         let mut memory_aggregates = 0u64;
         for cache in &caches {
             let estimate = cache.estimated_memory();
@@ -3662,6 +3586,16 @@ fn roll_up_unused_exports_contributions(
     contributions: &[FileContribution],
     drill_down_limit: Option<usize>,
 ) -> Value {
+    let inputs = UnusedExportsInputs::read(&job.project_root);
+    roll_up_unused_exports_with_inputs(job, contributions, drill_down_limit, &inputs)
+}
+
+fn roll_up_unused_exports_with_inputs(
+    job: &InspectJob,
+    contributions: &[FileContribution],
+    drill_down_limit: Option<usize>,
+    inputs: &UnusedExportsInputs,
+) -> Value {
     let parsed = contributions
         .iter()
         .filter_map(|contribution| {
@@ -3671,10 +3605,10 @@ fn roll_up_unused_exports_contributions(
         .collect::<Vec<_>>();
 
     if parsed.iter().any(|scan| scan.oxc_facts.is_some()) {
-        return roll_up_unused_exports_oxc_contributions(job, &parsed, drill_down_limit);
+        return roll_up_unused_exports_oxc_contributions(job, &parsed, drill_down_limit, inputs);
     }
 
-    let (public_api_files, package_warnings) = unused_public_api_entries(&job.project_root);
+    let (public_api_files, package_warnings, roles) = inputs.summary();
     let mut imported_by: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let mut uncertain_by: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for scan in &parsed {
@@ -3723,11 +3657,8 @@ fn roll_up_unused_exports_contributions(
         // the product exports they keep live, but their own exports are
         // withheld from the product count and tallied as excluded.
         let test_tree = is_test_tree_file(&scan.file);
-        let generated_file = super::generated::is_generated_file_with_cached_hint(
-            &job.project_root,
-            &scan.file,
-            scan.generated,
-        );
+        let generated_file =
+            super::rollup_reads::generated(&job.project_root, &scan.file, scan.generated);
 
         for export in &scan.exports {
             if export_uses_oxc(export) {
@@ -3802,10 +3733,9 @@ fn roll_up_unused_exports_contributions(
         }
     }
 
-    let roles = super::entry_points::resolve_project_roles(&job.project_root);
-    let items = super::entry_points::rank_and_truncate_items(items, &roles, drill_down_limit);
+    let items = super::entry_points::rank_and_truncate_items(items, roles, drill_down_limit);
     let generated_items =
-        super::entry_points::rank_and_truncate_items(generated_items, &roles, drill_down_limit);
+        super::entry_points::rank_and_truncate_items(generated_items, roles, drill_down_limit);
     let top = super::entry_points::top_preview_symbols(&items);
     let generated_top = generated_items
         .iter()
@@ -3818,7 +3748,7 @@ fn roll_up_unused_exports_contributions(
         all_items.truncate(limit);
     }
     let test_only_items =
-        super::entry_points::rank_and_truncate_items(test_only_items, &roles, drill_down_limit);
+        super::entry_points::rank_and_truncate_items(test_only_items, roles, drill_down_limit);
     let test_only_top = test_only_items
         .iter()
         .take(super::entry_points::TOP_PREVIEW_ITEMS)
@@ -3861,8 +3791,9 @@ fn roll_up_unused_exports_oxc_contributions(
     job: &InspectJob,
     parsed: &[UnusedExportsContribution],
     drill_down_limit: Option<usize>,
+    inputs: &UnusedExportsInputs,
 ) -> Value {
-    let (public_api_files, package_warnings) = unused_public_api_entries(&job.project_root);
+    let (public_api_files, package_warnings, roles) = inputs.summary();
     let facts = parsed
         .iter()
         .filter_map(|scan| {
@@ -3895,7 +3826,7 @@ fn roll_up_unused_exports_oxc_contributions(
             (
                 scan.file.clone(),
                 !scan.excluded_from_graph
-                    && super::generated::is_generated_file_with_cached_hint(
+                    && super::rollup_reads::generated(
                         &job.project_root,
                         &scan.file,
                         scan.generated,
@@ -3903,20 +3834,18 @@ fn roll_up_unused_exports_oxc_contributions(
             )
         })
         .collect::<BTreeMap<_, _>>();
-    let entry_point_set = crate::inspect::entry_points::resolve_entry_points(&job.project_root);
     let oxc_result = analyze_file_facts(
         &job.project_root,
         facts,
         AnalyzeOptions {
             entry_points: Vec::new(),
-            public_api_files: entry_point_set.public_api_files(),
-            executable_root_exports: entry_point_set.executable_root_exports(),
+            public_api_files: inputs.public_api_files.clone(),
+            executable_root_exports: inputs.executable_root_exports.clone(),
             force_reparse_files: Vec::new(),
             entry_reachability: false,
         },
         Vec::new(),
     );
-    let roles = super::entry_points::resolve_project_roles(&job.project_root);
 
     let mut count = 0usize;
     let mut items = Vec::new();
@@ -3941,10 +3870,7 @@ fn roll_up_unused_exports_oxc_contributions(
             .get(&file.relative_file)
             .copied()
             .unwrap_or_else(|| {
-                super::generated::is_generated_file(
-                    &job.project_root,
-                    Path::new(&file.relative_file),
-                )
+                super::rollup_reads::generated(&job.project_root, &file.relative_file, None)
             });
 
         for export in &file.exports {
@@ -4059,9 +3985,9 @@ fn roll_up_unused_exports_oxc_contributions(
         }
     }
 
-    let items = super::entry_points::rank_and_truncate_items(items, &roles, drill_down_limit);
+    let items = super::entry_points::rank_and_truncate_items(items, roles, drill_down_limit);
     let generated_items =
-        super::entry_points::rank_and_truncate_items(generated_items, &roles, drill_down_limit);
+        super::entry_points::rank_and_truncate_items(generated_items, roles, drill_down_limit);
     let top = super::entry_points::top_preview_symbols(&items);
     let generated_top = generated_items
         .iter()
@@ -4074,7 +4000,7 @@ fn roll_up_unused_exports_oxc_contributions(
         all_items.truncate(limit);
     }
     let test_only_items =
-        super::entry_points::rank_and_truncate_items(test_only_items, &roles, drill_down_limit);
+        super::entry_points::rank_and_truncate_items(test_only_items, roles, drill_down_limit);
     let test_only_top = test_only_items
         .iter()
         .take(super::entry_points::TOP_PREVIEW_ITEMS)
@@ -4338,14 +4264,6 @@ fn is_js_ts_language(language: crate::parser::LangId) -> bool {
 }
 
 use crate::callgraph_store::lang_label as language_name;
-
-fn unused_public_api_entries(project_root: &Path) -> (BTreeSet<String>, Vec<String>) {
-    let entry_points = crate::inspect::entry_points::resolve_entry_points(project_root);
-    (
-        entry_points.public_api_files_relative(project_root),
-        entry_points.warnings().to_vec(),
-    )
-}
 
 fn filter_outcome_for_scope_with_contributions(
     dead_code_sources: &crate::inspect::data_sources::DeadCodeSources,

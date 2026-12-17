@@ -50,6 +50,61 @@ fn inspect(aft: &mut AftProcess, id: &str) -> String {
     agent_text(aft, id, "aft_inspect", json!({}))
 }
 
+/// Whether an inspect reply lists the TODO count among the checks it could not
+/// finish, as opposed to reporting a count (`TODOs: 1 (...)`).
+fn todo_count_unfinished(text: &str) -> bool {
+    let reports_count = text.lines().any(|line| {
+        line.strip_prefix("TODOs: ")
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    });
+    !reports_count && text.lines().any(|line| line.starts_with("- TODOs: "))
+}
+
+/// Inspect until the reply carries a TODO count, the first event that can put
+/// a TODO count in the status bar.
+///
+/// On a cold start the TODO count waits for the index store's first build. On
+/// a slow runner the inspect request's wait budget can run out before that
+/// build lands, and the reply then lists TODOs as unfinished. Such a reply
+/// publishes no TODO count, and with no diagnostics producer for the fixture
+/// the bar has nothing to show, so it is left off. Leaving it off records no
+/// bar as shown, so the reply that does carry the count must still show its
+/// bar. Any other reply is returned unchanged for the caller's assertions.
+fn inspect_until_todos_counted(aft: &mut AftProcess, id: &str) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    let mut attempt = 1;
+    loop {
+        let text = inspect(aft, &format!("{id}-attempt-{attempt}"));
+        if !todo_count_unfinished(&text) {
+            return text;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "inspect never finished the TODO count: {text:?}"
+        );
+        assert!(
+            trailing_bar(&text).is_none_or(|bar| bar.ends_with(" | T?]")),
+            "a reply without a TODO count must not show one in the bar: {text:?}"
+        );
+        attempt += 1;
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// The retry condition holds for the reply a slow Windows runner returned when
+/// the TODO count had not finished, and not once a count is reported.
+#[test]
+fn unfinished_todo_count_is_told_apart_from_a_reported_count() {
+    let unfinished = "PARTIAL: Dead code: still building. Retry in about a minute. 1 more gap at the end.\n\nDuplicates: 0 duplicated lines (0.0% of 2 analyzed lines) across 0 files, 0 groups\nComplexity: 0 functions at 10 or more.\nUnused exports: 1:\n  a.ts::a\n\nNot checked:\n- Dead code: still building. Retry in about a minute.\n- TODOs: didn't finish this time. Retry.";
+    assert!(todo_count_unfinished(unfinished));
+    let counted = "FRESH\nTODOs: 1 (BUG 0, FIXME 0, HACK 0, TODO 1, XXX 0)\n\n[AFT E? W? | T1]";
+    assert!(!todo_count_unfinished(counted));
+    // A reply that fails for another reason is left to the caller's assertions.
+    assert!(!todo_count_unfinished(
+        "PARTIAL: Dead code: still building."
+    ));
+}
+
 fn read(aft: &mut AftProcess, id: &str, file: &Path) -> String {
     agent_text(aft, id, "read", json!({ "filePath": file }))
 }
@@ -66,7 +121,7 @@ fn standalone_status_bar_trails_text_on_change_and_not_on_unchanged_result() {
     // Inspect produces the TODO count. The bar carries no dead-code,
     // unused-export or duplicate segment: those analyses run only inside
     // aft_inspect.
-    let text = inspect(&mut aft, "inspect-1");
+    let text = inspect_until_todos_counted(&mut aft, "inspect-1");
     let bar = trailing_bar(&text).unwrap_or_else(|| panic!("no trailing bar: {text:?}"));
     assert!(bar.ends_with(" | T1]"), "unexpected bar {bar:?}");
     assert!(
@@ -171,7 +226,7 @@ fn inspect_right_after_an_outside_edit_counts_the_edited_todos() {
     aft.opt_into_status_bar();
     aft.configure(project.path());
 
-    let text = inspect(&mut aft, "inspect-before");
+    let text = inspect_until_todos_counted(&mut aft, "inspect-before");
     let bar = trailing_bar(&text).unwrap_or_else(|| panic!("no trailing bar: {text:?}"));
     assert!(bar.ends_with("| T1]"), "unexpected bar {bar:?}");
 
