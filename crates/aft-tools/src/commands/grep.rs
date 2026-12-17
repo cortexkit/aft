@@ -1083,21 +1083,47 @@ pub(crate) fn grep_page_output<'a>(
         }
         + 1024;
     let byte_cap = byte_cap.min(GREP_MAX_OUTPUT_BYTES.saturating_sub(metadata_bytes));
+    // The same summaries, joined by blank lines, inside the page's line budget.
+    let metadata_lines = [
+        counted_text.as_deref(),
+        only_counted_note.as_deref(),
+        Some(footer.as_str()),
+        request.ignored_scope_note,
+    ]
+    .into_iter()
+    .flatten()
+    .map(|section| section.lines().count() + 1)
+    .sum::<usize>()
+        + if first {
+            files_first_summary(&shown, &files, DEFAULT_MAX_RESULTS)
+                .lines()
+                .count()
+                + 1
+        } else {
+            0
+        }
+        + 4;
+    let line_cap = crate::tool_output::LIST_BODY_LINES.saturating_sub(metadata_lines);
 
-    // Cut the page at the byte budget, counting each file's header once.
+    // Cut the page at the byte and line budgets, counting each file's header
+    // (a blank line and the path) once.
     let mut rendered = 0usize;
     let mut bytes = 0usize;
+    let mut lines = 0usize;
     let mut headed = HashSet::new();
     for (slot, row) in page_slots.iter().zip(&page) {
         let mut cost = format!("{}: {}\n", row.line, texts.text(row)).len();
+        let mut cost_lines = 1;
         if !headed.contains(&slot.0) {
             cost += files[slot.0].display.len() + 2;
+            cost_lines += 2;
         }
-        if bytes + cost > byte_cap {
+        if bytes + cost > byte_cap || lines + cost_lines > line_cap {
             break;
         }
         headed.insert(slot.0);
         bytes += cost;
+        lines += cost_lines;
         rendered += 1;
     }
     let next = offset.saturating_add(rendered);
@@ -2328,6 +2354,42 @@ mod tests {
             output.rendered
         );
         assert_eq!(output.next_offset, Some(output.rendered));
+    }
+
+    #[test]
+    fn list_body_budget_grep_stops_short_rows_at_the_line_budget() {
+        let rows = (1..=3000)
+            .map(|line| grep_match("/project/a.rs", line, "x"))
+            .collect();
+        let result = grep_result(rows, 3000, 1, 1, IndexStatus::Ready, false);
+        let root = root();
+        let output = grep_page_output(
+            &result,
+            &GrepPageRequest {
+                project_root: &root,
+                include: &[],
+                file_roots: &[],
+                single_file_checkout_status: None,
+                offset: 0,
+                explicit_page_rows: Some(3000),
+                ignored_scope_note: None,
+            },
+        );
+        // 3,000 short rows fit the byte budget but not the line budget.
+        assert!(output.text.len() <= GREP_MAX_OUTPUT_BYTES);
+        assert!(
+            output.rendered > 1000 && output.rendered < 1600,
+            "{}",
+            output.rendered
+        );
+        assert!(
+            crate::tool_output::line_count(&output.text) <= crate::tool_output::LIST_BODY_LINES
+        );
+        assert_eq!(output.next_offset, Some(output.rendered));
+        assert!(output.text.ends_with(&format!(
+            "(More lines; continue with offset={}.)",
+            output.rendered
+        )));
     }
 
     #[test]
