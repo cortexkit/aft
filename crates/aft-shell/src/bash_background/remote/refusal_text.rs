@@ -1,5 +1,38 @@
 use super::{retry_duration, Platform, RemoteTask};
 
+/// Derive the error from persisted remote metadata, never from command output.
+/// Keeping it in snapshots lets foreground and restarted/background readers
+/// report the same named refusal without changing older task records.
+pub(crate) fn remote_refusal(
+    metadata: &super::super::PersistedTask,
+) -> Option<super::super::RemoteRefusal> {
+    if metadata.status != super::super::BgTaskStatus::Failed {
+        return None;
+    }
+    let remote = metadata.remote.as_ref().filter(|r| r.explicit_runon)?;
+    if let Some(refusal) = remote.pre_start_refusal.as_ref() {
+        return Some(refusal.as_response());
+    }
+    if remote.terminal.is_none() && remote.job_id.is_none() {
+        return Some(super::super::RemoteRefusal {
+            code: "remote_unavailable",
+            message: super::super::rendered_execution_note(metadata)?,
+        });
+    }
+    let crate::exec_remote::Verdict::RunLocally {
+        reason,
+        refusal_detail,
+    } = crate::exec_remote::grade(remote.terminal.as_ref()?)
+    else {
+        return None;
+    };
+    let reason = serde_json::to_value(reason).ok()?;
+    Some(super::super::RemoteRefusal {
+        code: "remote_unavailable",
+        message: remote_refusal_message(reason.as_str()?, refusal_detail.as_deref(), remote),
+    })
+}
+
 pub(crate) fn rendered_refusal_reason(reason: &str, detail: Option<&str>) -> String {
     let Some(detail) = detail else {
         return reason.to_owned();
