@@ -1464,6 +1464,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                     _ => {
                         settled = true;
                         timeout_cancellation.request_cancel();
+                        let _names = reply_names.enter();
                         Some(build_inspect_terminal(&timeout_id, &timeout_log,
                             InspectTerminal::Fresh(timeout_payload.get(), sections.clone())))
                     }
@@ -7805,6 +7806,8 @@ mod deferred_terminal_tests {
             ) else {
                 panic!("inspect must be deferred")
             };
+            // The transport can poll on a thread without the request's scope.
+            let _poll_names = aft_base::host_tool_names::ReplyToolNames::Plugin.enter();
             let cancellation = pending.cancellation.clone().unwrap();
             assert_eq!(pending.poll_interval(), Some(Duration::from_millis(50)));
             assert!((pending.poll)(&ctx).is_none());
@@ -7821,6 +7824,22 @@ mod deferred_terminal_tests {
             assert!(cancellation.cancel_requested_before_commit());
             assert!((pending.poll)(&ctx).is_none(), "only one terminal reply");
             response
+        }
+
+        #[test]
+        fn reply_catalog_inspect_deadline_poll_keeps_its_callers_names() {
+            let (_root, ctx, mut request) = fixture();
+            request.params["sections"] = serde_json::json!("diagnostics");
+            let _held = ctx.lsp();
+            aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+                let inspect = if bare { "inspect" } else { "aft_inspect" };
+                let response = assert_capped(ctx.clone(), &request);
+                let reason = response.data["partial_reason"].as_str().unwrap();
+                assert!(
+                    reason.ends_with(&format!("; retry {inspect}.")),
+                    "{catalog}: {reason}"
+                );
+            });
         }
 
         #[test]
