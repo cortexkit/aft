@@ -103,20 +103,26 @@ fn saved_external_rust_errors_stay_in_the_approved_scope() {
     let (_temp, root) = fixture_project();
     let approved = root.with_file_name("external-rust-workspace");
     let file = write_rust_workspace(&approved);
-    std::fs::write(&file, "pub fn side() -> u32 { \"not a number\" }\n").unwrap();
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    assert!(std::process::Command::new(&cargo)
-        .current_dir(&approved)
-        .args(["generate-lockfile", "--offline"])
-        .status()
-        .unwrap()
-        .success());
+    write_file(
+        &approved,
+        "Cargo.lock",
+        "version = 4\n[[package]]\nname = \"side\"\nversion = \"0.1.0\"\n",
+    );
 
     let ctx = configured_context(&root);
-    ctx.lsp()
-        .override_binary(ServerKind::Rust, fake_server_path());
-    ctx.lsp().set_extra_env("AFT_FAKE_LSP_PULL", "1");
-    ctx.lsp().set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
+    {
+        let fake = fake_server_path();
+        let mut lsp = ctx.lsp();
+        lsp.override_binary(ServerKind::Rust, fake.clone());
+        lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
+        lsp.set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
+        // Inspect runs Cargo itself. Script that report and the version probe so
+        // the saved-check assertion does not depend on toolchain startup time.
+        lsp.set_extra_env("CARGO", fake.to_str().unwrap());
+        lsp.set_extra_env("RUSTC", fake.to_str().unwrap());
+        lsp.set_extra_env("AFT_FAKE_CARGO_CHECK", "1");
+        lsp.set_extra_env("AFT_FAKE_CARGO_CHECK_ERROR_FILE", "crates/side/src/lib.rs");
+    }
 
     let session = "chat-with-saved-external-rust-check";
     let request = |id, scoped| {
@@ -143,11 +149,16 @@ fn saved_external_rust_errors_stay_in_the_approved_scope() {
 
     let scoped = request("scoped-saved-error", true);
     let file_display = diagnostic_path(&crate::helpers::canonicalize_like_product(&file));
+    assert_eq!(scoped["inspect_terminal"], "fresh", "{scoped:#}");
     assert!(
-        diagnostic_messages_for(&scoped, &file_display)
-            .iter()
-            .any(|message| message.contains("mismatched types")),
-        "approved scoped inspect must see the compiler diagnostic: {scoped:#}"
+        scoped["details"]["diagnostics"]
+            .as_array()
+            .is_some_and(|diagnostics| diagnostics.iter().any(|row| {
+                row["file"] == file_display
+                    && row["message"] == "mismatched types"
+                    && row["source"] == "cargo check (aft_inspect)"
+            })),
+        "approved scoped inspect must see the explicit Cargo diagnostic: {scoped:#}"
     );
     assert!(
         rust_readiness::has_saved_compiler_check(&scoped["summary"]["diagnostics"]),
