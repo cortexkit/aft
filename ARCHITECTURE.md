@@ -17,9 +17,9 @@ Agents reach it in three ways:
   transport.
 - **Session runners.** A runner that hosts sessions without an AFT plugin
   (Broca for delegated workers; CortexKit's harness modules for OpenCode 2,
-  Claude Code and Pi sessions) fetches AFT's tool catalog and calls tools over
+  Claude Code, Antigravity and Pi sessions) fetches AFT's tool catalog and calls tools over
   the tool-provider role. AFT names these sessions harness `runner`
-  (`opencode2` and `claude-code` parse to it).
+  (`opencode2`, `claude-code`, `antigravity`, and `broca` parse to it).
 - **MCP facades.** Clients outside the fleet bind as `mcp:<client>` and are
   untrusted (see Config and trust).
 

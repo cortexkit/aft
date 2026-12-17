@@ -3486,7 +3486,7 @@ fn runner_notices_address_never_uses_runner_alias() {
     let mut head = owner("reserved:thalamus-harness", "runner");
     head.session = "unknown-concrete-head".into();
     assert!(Address::new(&head, "runner".into(), None).is_none());
-    for raw in ["opencode2", "pi", "claude-code"] {
+    for raw in ["opencode2", "pi", "claude-code", "antigravity"] {
         assert_eq!(
             Address::new(&head, raw.into(), None)
                 .unwrap()

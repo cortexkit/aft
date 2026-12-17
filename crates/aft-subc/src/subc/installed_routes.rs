@@ -522,7 +522,7 @@ mod tests {
         use crate::semantic_admission::{admission, SemanticAdmission};
         use aft_engine::test_bridge::display_data::meaning::fill_with_constant_vectors_for_test;
 
-        for harness in ["opencode2", "claude-code", "broca"] {
+        for harness in ["opencode2", "claude-code", "antigravity", "broca"] {
             let (_dir, root) = test_root("meaning-hosted-head");
             std::fs::write(
                 root.as_path().join("lib.rs"),
@@ -565,6 +565,7 @@ mod tests {
             ("pi", None, InteractiveSession),
             ("opencode2", None, NotOpened),
             ("claude-code", None, NotOpened),
+            ("antigravity", None, NotOpened),
             ("broca", None, NotOpened),
             ("opencode", Some("worker"), NotOpened),
             ("pi", Some("ephemeral"), NotOpened),
