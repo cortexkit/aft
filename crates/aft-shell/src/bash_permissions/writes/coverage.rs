@@ -11,8 +11,9 @@ use tree_sitter::Node;
 pub(crate) fn complete_write_paths(source: &str, cwd: &Path) -> Option<Vec<PathBuf>> {
     let tree = scan::parse_tree(source)?;
     let mut paths = Vec::new();
-    collect(tree.root_node(), source, cwd, &mut paths)?;
-    Some(paths)
+    let root = tree.root_node();
+    collect(root, source, cwd, &mut paths)?;
+    (!redirect_args::orphaned(root)).then_some(paths)
 }
 
 fn collect(node: Node<'_>, source: &str, cwd: &Path, paths: &mut Vec<PathBuf>) -> Option<()> {
@@ -54,7 +55,7 @@ fn collect(node: Node<'_>, source: &str, cwd: &Path, paths: &mut Vec<PathBuf>) -
             };
             if redirect_writes(operator, target.as_deref())? {
                 let target = target?;
-                if path_resolution::reaches_own_process(Path::new(&target)) {
+                if path_resolution::reaches_own_process(&cwd.join(&target)) {
                     return None;
                 }
                 paths.push(resolve(&target, Some(cwd))?);
@@ -209,5 +210,14 @@ mod tests {
             ]
         );
         assert_eq!(complete_write_paths(command, &root), Some(preflight));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn runon_capture_write_coverage_leaves_process_relative_redirects_unknown() {
+        assert_eq!(
+            complete_write_paths("echo hi > ../proc/self/cwd/generated", Path::new("/tmp")),
+            None
+        );
     }
 }
