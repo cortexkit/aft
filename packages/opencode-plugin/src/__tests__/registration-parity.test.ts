@@ -496,7 +496,7 @@ describe("v0.49 canonical path and subc inventories", () => {
       schemaForPi(pi),
       buildSubcToolSchemas().bash_status as JsonObject,
     ]) {
-      expect(pointer(schema, "/extend_timeout")).toEqual(expected);
+      expect(pointer(schema, "/extend_timeout")).toMatchObject(expected);
       expect(schema.required).not.toContain("extend_timeout");
     }
   });

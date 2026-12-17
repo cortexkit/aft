@@ -419,10 +419,12 @@ const BashTaskParams = Type.Object({
 });
 
 const BashStatusParams = Type.Object({
-  extend_timeout: optionalInt(
-    1,
-    Number.MAX_SAFE_INTEGER,
-    "Add this many milliseconds to the running task's kill limit.",
+  extend_timeout: Type.Optional(
+    Type.Integer({
+      minimum: 1,
+      maximum: Number.MAX_SAFE_INTEGER,
+      description: "Add this many milliseconds to the running task's kill limit.",
+    }),
   ),
   output_offset: Type.Optional(
     Type.Integer({
