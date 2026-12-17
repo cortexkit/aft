@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Test code only: the inspect engine interleaving test waits on its scans' results with a liveness deadline instead of the manager's 10 s soft deadline, which a slow hosted Windows runner outlasted. No search code, ranking input or reference changes."
+}
