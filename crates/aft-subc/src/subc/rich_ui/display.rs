@@ -455,6 +455,8 @@ fn file_bodies(capture: &Capture, success: bool) -> (Value, Option<Value>) {
     let mut record = json!({"outcome": if success {"success"} else if capture.files.is_empty() {"error"} else {"partial"}, "fileCount":0,"modifiedCount":0,"createdCount":0,"deletedCount":0,"movedCount":0});
     let mut files = Vec::new();
     let mut hunks = edit_hunks::Hunks::default();
+    // Each edited file's place in the shared hunk list: (file index, first hunk, hunk count).
+    let mut file_hunks = Vec::new();
     let (mut added, mut removed, mut known) = (0u64, 0u64, true);
     let mut changes = capture.files.clone();
     changes.sort_by(|a, b| a.path.cmp(&b.path));
@@ -512,7 +514,9 @@ fn file_bodies(capture: &Capture, success: bool) -> (Value, Option<Value>) {
             added += counts["additions"].as_u64().unwrap_or(0);
             removed += counts["deletions"].as_u64().unwrap_or(0);
             if capture.tool == "edit" {
+                let first = hunks.items.len();
                 edit_hunks::diff(&mut hunks, before, after);
+                file_hunks.push((files.len(), first, hunks.items.len() - first));
             } else {
                 let relative_paths = path
                     .as_deref()
@@ -524,6 +528,15 @@ fn file_bodies(capture: &Capture, success: bool) -> (Value, Option<Value>) {
             known = false;
         }
         files.push(entry);
+    }
+    if files.len() > 1 {
+        // An edit's hunks share one list in file order. With two or more files,
+        // each file names its own run of hunks so the page can draw them under
+        // that file's name. A page about one file needs no split.
+        for (index, first, count) in file_hunks {
+            files[index]["firstHunk"] = json!(first);
+            files[index]["hunkCount"] = json!(count);
+        }
     }
     if !success {
         record["outcome"] = json!(if files.is_empty() { "error" } else { "partial" });
