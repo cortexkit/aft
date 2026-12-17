@@ -635,15 +635,10 @@ async fn settings_first_declaration_timeout_is_retried_without_a_push() {
                 assert_eq!(first["op"], "config.declare");
                 let (corr, second) = next(&mut written).await;
                 assert_eq!(second["op"], "config.declare", "{second}");
-                incoming(
-                    &incoming_tx,
-                    frame(
-                        FrameType::Response,
-                        corr,
-                        json_as(golden!("config_declare_reply")),
-                    ),
-                )
-                .await;
+                // The declaration committed even though the daemon couldn't check project views.
+                let mut declared: Value = json_as(golden!("config_declare_reply"));
+                declared["project_scan_incomplete"] = json!(true);
+                incoming(&incoming_tx, frame(FrameType::Response, corr, declared)).await;
                 let (corr, get) = next(&mut written).await;
                 assert_eq!(get, json_as::<Value>(golden!("config_get_request")));
                 // A `config_gated` refusal (no approved settings yet) is not

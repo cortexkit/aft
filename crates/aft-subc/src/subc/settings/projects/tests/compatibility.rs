@@ -178,6 +178,35 @@ impl Fixture {
         assert!(self.replies.resolve(control_frame(kind, corr, body)));
     }
 
+    fn refuse_busy(&self, corr: u64) {
+        self.respond(
+            corr,
+            FrameType::Error,
+            json!(ErrorBody::new("config_busy", "project registry is busy")),
+        );
+    }
+
+    async fn exhaust_busy_retries(&mut self, project: &Project) -> (Result<(), &'static str>, u32) {
+        let control = self.control.clone();
+        let executor = self.executor.clone();
+        let fetch = project.fetch(&control, &executor, false);
+        tokio::pin!(fetch);
+        let mut attempts = 0;
+        tokio::time::timeout(CONFIG_TIMEOUT + Duration::from_millis(50), async {
+            loop {
+                tokio::select! {
+                    result = &mut fetch => break (result, attempts),
+                    corr = self.get() => {
+                        attempts += 1;
+                        self.refuse_busy(corr);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("busy retries must fit inside the settings request budget")
+    }
+
     fn admit(&mut self, result: Option<ProjectBind>) -> Result<bool, (&'static str, &'static str)> {
         let (user, project) =
             select_for_bind(&self.channels, &self.root, Some((&self.session, result)))?;
@@ -369,6 +398,83 @@ async fn settings_project_timeout_warms_only_without_a_view() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_project_busy_retries_and_loads_the_project_view() {
+    let mut fixture = Fixture::new(true).await;
+    assert!(fixture.defer_bind().await);
+    let first = fixture.get().await;
+    let refused_at = tokio::time::Instant::now();
+    fixture.refuse_busy(first);
+
+    let second = tokio::time::timeout(CONFIG_TIMEOUT, fixture.get())
+        .await
+        .expect("config_busy must trigger another project get");
+    assert_ne!(second, first, "retry must use a fresh correlation");
+    assert!(refused_at.elapsed() >= Duration::from_millis(100));
+    fixture.respond(
+        second,
+        FrameType::Response,
+        Fixture::project_reply(ConfigStatus::Active, None),
+    );
+    assert_eq!(fixture.finish_bind().await, Ok(true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_project_busy_exhaustion_leaves_an_unloaded_project_unloaded() {
+    let mut fixture = Fixture::new(true).await;
+    let project =
+        fixture
+            .session
+            .projects
+            .slot(PROJECT, &fixture.session.user, &fixture.session.schema);
+    let (result, attempts) = fixture.exhaust_busy_retries(&project).await;
+    assert_eq!(result, Err("settings_request_failed"));
+    assert_eq!(attempts, 5, "one initial get and four retries");
+    assert!(matches!(*project.view.lock().await, ViewState::Unloaded));
+    assert!(!project.registered());
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_project_busy_exhaustion_keeps_a_loaded_project_view() {
+    let mut fixture = Fixture::new(true).await;
+    assert!(fixture.defer_bind().await);
+    let corr = fixture.get().await;
+    fixture.respond(
+        corr,
+        FrameType::Response,
+        Fixture::project_reply(ConfigStatus::Active, None),
+    );
+    assert_eq!(fixture.finish_bind().await, Ok(true));
+    let project = fixture.session.projects.existing(PROJECT).unwrap();
+
+    let (result, attempts) = fixture.exhaust_busy_retries(&project).await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(attempts, 5, "one initial get and four retries");
+    assert!(project.registered());
+    assert!(fixture.defer_bind().await);
+    assert_eq!(fixture.finish_bind().await, Ok(true));
+    assert!(fixture.written.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_project_busy_retry_uses_the_remaining_request_budget() {
+    let mut fixture = Fixture::new(true).await;
+    tokio::time::timeout(CONFIG_TIMEOUT + Duration::from_millis(50), async {
+        assert!(fixture.defer_bind().await);
+        let first = fixture.get().await;
+        tokio::time::sleep(CONFIG_TIMEOUT - Duration::from_millis(500)).await;
+        fixture.refuse_busy(first);
+        let second = fixture.get().await;
+        assert_ne!(second, first);
+        assert_eq!(
+            fixture.finish_bind().await,
+            Err(("actor_not_ready", "module is warming"))
+        );
+    })
+    .await
+    .expect("waiting for a retry reply must not start a fresh request budget");
 }
 
 #[test]
