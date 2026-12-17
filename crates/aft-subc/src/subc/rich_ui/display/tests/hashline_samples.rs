@@ -149,10 +149,13 @@ fn hashline_display_reports_cut_and_remove_across_files_in_the_completion() {
     assert_eq!(completion["addedLines"], 0);
     assert_eq!(completion["removedLines"], 2);
     assert!(completion.get("path").is_none());
+    // Each file also names its run of the shared hunks, so the page can draw
+    // them under that file's name.
     assert_eq!(
         sample["detail"]["files"],
         json!([
-            {"change":"deleted","path":"before.txt"}, {"change":"modified","path":"other.txt"}
+            {"change":"deleted","path":"before.txt","firstHunk":0,"hunkCount":1},
+            {"change":"modified","path":"other.txt","firstHunk":1,"hunkCount":1}
         ])
     );
 }
@@ -168,10 +171,13 @@ fn hashline_display_does_not_merge_a_deleted_file_with_a_move_to_its_path() {
     assert_eq!(sample["record"]["deletedCount"], 1);
     assert_eq!(sample["record"]["movedCount"], 1);
     assert_eq!(sample["record"]["removedLines"], 2);
+    // Both entries share a path, so each names its hunks by position: the
+    // move changed no lines and owns none.
     assert_eq!(
         sample["detail"]["files"],
         json!([
-            {"change":"deleted","path":"other.txt"}, {"change":"moved","path":"other.txt","oldPath":"before.txt"}
+            {"change":"deleted","path":"other.txt","firstHunk":0,"hunkCount":1},
+            {"change":"moved","path":"other.txt","oldPath":"before.txt","firstHunk":1,"hunkCount":0}
         ])
     );
 }
