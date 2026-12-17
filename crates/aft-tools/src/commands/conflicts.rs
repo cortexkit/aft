@@ -250,16 +250,17 @@ fn find_conflict_regions(content: &str) -> Vec<ConflictRegion> {
                 base_marker: None,
                 separator: None,
             });
-        } else if let Some(region) = &mut current {
-            if line.starts_with(">>>>>>>") {
+        } else if line.starts_with(">>>>>>>") {
+            if let Some(mut region) = current {
                 region.end_line = line_num;
-                regions.extend(current.take());
-            } else if region.separator.is_none() {
-                if region.base_marker.is_none() && line.starts_with("|||||||") {
-                    region.base_marker = Some(line_num);
-                } else if line.len() >= 7 && line.bytes().all(|byte| byte == b'=') {
-                    region.separator = Some(line_num);
-                }
+                regions.push(region);
+            }
+            current = None;
+        } else if let Some(region) = current.as_mut().filter(|region| region.separator.is_none()) {
+            if region.base_marker.is_none() && line.starts_with("|||||||") {
+                region.base_marker = Some(line_num);
+            } else if line.len() >= 7 && line.bytes().all(|byte| byte == b'=') {
+                region.separator = Some(line_num);
             }
         }
     }
