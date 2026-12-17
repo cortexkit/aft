@@ -178,15 +178,19 @@ impl Fixture {
         assert!(self.replies.resolve(control_frame(kind, corr, body)));
     }
 
-    fn refuse_busy(&self, corr: u64) {
+    fn refuse(&self, corr: u64, code: &str) {
         self.respond(
             corr,
             FrameType::Error,
-            json!(ErrorBody::new("config_busy", "project registry is busy")),
+            json!(ErrorBody::new(code, "project settings were not served")),
         );
     }
 
-    async fn exhaust_busy_retries(&mut self, project: &Project) -> (Result<(), &'static str>, u32) {
+    async fn exhaust_retries(
+        &mut self,
+        project: &Project,
+        code: &str,
+    ) -> (Result<(), &'static str>, u32) {
         let control = self.control.clone();
         let executor = self.executor.clone();
         let fetch = project.fetch(&control, &executor, false);
@@ -198,13 +202,13 @@ impl Fixture {
                     result = &mut fetch => break (result, attempts),
                     corr = self.get() => {
                         attempts += 1;
-                        self.refuse_busy(corr);
+                        self.refuse(corr, code);
                     }
                 }
             }
         })
         .await
-        .expect("busy retries must fit inside the settings request budget")
+        .expect("project retries must fit inside the settings request budget")
     }
 
     fn admit(&mut self, result: Option<ProjectBind>) -> Result<bool, (&'static str, &'static str)> {
@@ -292,14 +296,7 @@ fn settings_definite_project_refusal_admits_user_then_retries_bind_and_change() 
         for _ in 0..2 {
             assert!(fixture.defer_bind().await);
             let corr = fixture.get().await;
-            fixture.respond(
-                corr,
-                FrameType::Error,
-                json!(ErrorBody::new(
-                    "project_registry_unavailable",
-                    "registry is not ready"
-                )),
-            );
+            fixture.refuse(corr, "module_ungated");
             assert_eq!(fixture.finish_bind().await, Ok(false));
         }
         let watch = tokio::spawn({
@@ -343,10 +340,7 @@ fn settings_definite_project_refusal_admits_user_then_retries_bind_and_change() 
         .filter(|line| line.starts_with("WARN ") && line.contains(PROJECT))
         .collect();
     assert_eq!(warnings.len(), 1, "{logs:?}");
-    assert!(
-        warnings[0].contains("project_registry_unavailable")
-            && warnings[0].contains("using the user view")
-    );
+    assert!(warnings[0].contains("module_ungated") && warnings[0].contains("using the user view"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -402,15 +396,24 @@ async fn settings_project_timeout_warms_only_without_a_view() {
 
 #[tokio::test(start_paused = true)]
 async fn settings_project_busy_retries_and_loads_the_project_view() {
+    assert_project_get_retry_loads_view("config_busy").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_project_registry_unavailable_retries_and_loads_the_project_view() {
+    assert_project_get_retry_loads_view("project_registry_unavailable").await;
+}
+
+async fn assert_project_get_retry_loads_view(code: &str) {
     let mut fixture = Fixture::new(true).await;
     assert!(fixture.defer_bind().await);
     let first = fixture.get().await;
     let refused_at = tokio::time::Instant::now();
-    fixture.refuse_busy(first);
+    fixture.refuse(first, code);
 
     let second = tokio::time::timeout(CONFIG_TIMEOUT, fixture.get())
         .await
-        .expect("config_busy must trigger another project get");
+        .unwrap_or_else(|_| panic!("{code} must trigger another project get"));
     assert_ne!(second, first, "retry must use a fresh correlation");
     assert!(refused_at.elapsed() >= Duration::from_millis(100));
     fixture.respond(
@@ -423,13 +426,22 @@ async fn settings_project_busy_retries_and_loads_the_project_view() {
 
 #[tokio::test(start_paused = true)]
 async fn settings_project_busy_exhaustion_leaves_an_unloaded_project_unloaded() {
+    assert_project_get_exhaustion_leaves_project_unloaded("config_busy").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_project_registry_unavailable_exhaustion_leaves_project_unloaded() {
+    assert_project_get_exhaustion_leaves_project_unloaded("project_registry_unavailable").await;
+}
+
+async fn assert_project_get_exhaustion_leaves_project_unloaded(code: &str) {
     let mut fixture = Fixture::new(true).await;
     let project =
         fixture
             .session
             .projects
             .slot(PROJECT, &fixture.session.user, &fixture.session.schema);
-    let (result, attempts) = fixture.exhaust_busy_retries(&project).await;
+    let (result, attempts) = fixture.exhaust_retries(&project, code).await;
     assert_eq!(result, Err("settings_request_failed"));
     assert_eq!(attempts, 5, "one initial get and four retries");
     assert!(matches!(*project.view.lock().await, ViewState::Unloaded));
@@ -449,7 +461,7 @@ async fn settings_project_busy_exhaustion_keeps_a_loaded_project_view() {
     assert_eq!(fixture.finish_bind().await, Ok(true));
     let project = fixture.session.projects.existing(PROJECT).unwrap();
 
-    let (result, attempts) = fixture.exhaust_busy_retries(&project).await;
+    let (result, attempts) = fixture.exhaust_retries(&project, "config_busy").await;
     assert_eq!(result, Ok(()));
     assert_eq!(attempts, 5, "one initial get and four retries");
     assert!(project.registered());
@@ -465,7 +477,7 @@ async fn settings_project_busy_retry_uses_the_remaining_request_budget() {
         assert!(fixture.defer_bind().await);
         let first = fixture.get().await;
         tokio::time::sleep(CONFIG_TIMEOUT - Duration::from_millis(500)).await;
-        fixture.refuse_busy(first);
+        fixture.refuse(first, "config_busy");
         let second = fixture.get().await;
         assert_ne!(second, first);
         assert_eq!(
@@ -481,7 +493,7 @@ async fn settings_project_busy_retry_uses_the_remaining_request_budget() {
 fn settings_refused_refetch_keeps_the_projects_raised_sandbox() {
     use crate::config::SandboxMode;
 
-    let codes = ["project_registry_unavailable", "module_ungated"];
+    let codes = ["declaration_order", "module_ungated"];
     let logs = capture_runtime(async {
         let mut fixture = Fixture::new(true).await;
         fixture.session.user().replace(
