@@ -10,7 +10,8 @@ const MAX_DISPLAY_CONFLICT_BYTES: usize = crate::tool_output::LIST_BODY_BYTES;
 const MAX_INLINE_SIDE_LINES: usize = 40;
 const SIDE_EDGE_LINES: usize = 3;
 const REGION_HEADER_PREFIX: &str = "── Lines";
-const OMITTED_LINES_READ_HINT: &str = "use read on this file with";
+const OMITTED_LINES: &str =
+    "   … <count> lines of <side> left out; read lines <range> of this file to see them.\n";
 
 pub(super) struct FileSection {
     heading: String,
@@ -165,11 +166,10 @@ impl RegionSection {
                     .map(|range| (side, range))
             }) {
                 lines.push(Line {
-                    text: format!(
-                        "   … {} {side} lines omitted; {OMITTED_LINES_READ_HINT} startLine: {number}, endLine: {}.\n",
-                        omitted.len(),
-                        omitted.end - 1,
-                    ),
+                    text: OMITTED_LINES
+                        .replace("<count>", &omitted.len().to_string())
+                        .replace("<side>", side)
+                        .replace("<range>", &format!("{number}-{}", omitted.end - 1)),
                     preview: true,
                     shown: false,
                 });
@@ -368,9 +368,8 @@ mod tests {
         let (output, envelope) = render_conflicts("", vec![file], None);
         assert!(output.contains("── Lines 1-46 (ours: 1 line, theirs: 0 lines, base: 41 lines) ──"));
         assert!(output.contains("  44: ancestor\n  45: =======\n  46: >>>>>>> branch"));
-        assert!(output.contains(
-            "35 base lines omitted; use read on this file with startLine: 7, endLine: 41."
-        ));
+        assert!(output
+            .contains("… 35 lines of base left out; read lines 7-41 of this file to see them."));
         assert!(envelope.is_none());
     }
 

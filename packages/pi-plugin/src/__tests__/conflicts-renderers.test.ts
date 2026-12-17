@@ -27,7 +27,7 @@ describe("conflicts renderer", () => {
             "   2: ours",
             "   3: ours",
             "   4: ours",
-            "   … 994 ours lines omitted; use read on this file with startLine: 5, endLine: 998.",
+            "   … 994 lines of ours left out; read lines 5-998 of this file to see them.",
             " 999: ours",
             "1000: ours",
             "1001: ours",
@@ -45,7 +45,7 @@ describe("conflicts renderer", () => {
     expect(output).toContain("src/a.ts");
     expect(output).toContain("<<<<<<< HEAD");
     expect(output).toContain("Lines 1-1004 (ours: 1000 lines, theirs: 1 line)");
-    expect(output).toContain("startLine: 5, endLine: 998");
+    expect(output).toContain("read lines 5-998 of this file");
   });
 
   test("renderConflictToolResult handles error and empty text", () => {
