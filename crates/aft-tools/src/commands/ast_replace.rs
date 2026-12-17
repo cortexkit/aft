@@ -8,13 +8,14 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 
 use crate::ast_grep_hints::{detect_compile_error_hint, detect_pattern_hint};
-use crate::ast_grep_lang::systemverilog::HdlRewrite;
+use crate::ast_grep_lang::systemverilog::{HdlRewrite, SystemVerilogLang};
 use crate::commands::ast_scope::collect_ast_files;
 use crate::commands::ast_scope::language::{
     hdl_gap, hdl_timeout_gap, hdl_timeout_response, io_error, within_deadline, AstDocument,
     AstLanguage,
 };
 use crate::context::AppContext;
+use crate::error::AftError;
 use crate::protocol::{RawRequest, Response};
 
 /// Reply to a dry run whose rewrite would leave at least one file with invalid
@@ -415,16 +416,20 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
         for change in &computed {
             let file = &change.file_path;
             match within_deadline(deadline, || {
-                crate::edit::check_edited_source_syntax(file, &change.new_content)
+                SystemVerilogLang::check_rewrite_syntax(file, &change.new_content)
             }) {
-                Ok(verdict) if verdict.valid == Some(true) => (),
-                Ok(verdict) if verdict.valid == Some(false) => {
-                    invalid_rewrites.push(file.display().to_string())
+                Ok(Ok(Some(true))) => (),
+                Ok(Ok(Some(false))) => invalid_rewrites.push(file.display().to_string()),
+                Ok(result) => {
+                    let reason = match result {
+                        Err(
+                            error @ (AftError::GrammarUnavailable { .. }
+                            | AftError::GrammarParseTimeout { .. }),
+                        ) => error.code(),
+                        _ => "syntax_unchecked",
+                    };
+                    unchecked.push(serde_json::json!({"file":file,"reason":reason}));
                 }
-                Ok(verdict) => unchecked.push(serde_json::json!({
-                    "file":file,
-                    "reason":verdict.skipped_reason.unwrap_or("syntax_unchecked"),
-                })),
                 Err(_) => unchecked.push(hdl_timeout_gap(file)),
             }
         }

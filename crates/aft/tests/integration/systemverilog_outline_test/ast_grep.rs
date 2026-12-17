@@ -1,6 +1,9 @@
 use super::*;
 
 const ASSIGN: &str = "assign $LHS = $RHS;";
+const HEADER_WIRE: &str = "wire ready;\n";
+const HEADER_TYPE: &str = "`define WIDTH 4\ntypedef logic [`WIDTH-1:0] ready_t;\n";
+const COQ_PROOF: &str = "Theorem not_hdl : True. Proof. exact I. Qed.";
 const EXAMPLE: &str = r#"module example;
   // assign comment = 0;
   logic [7:0] _NAME;
@@ -56,6 +59,120 @@ fn systemverilog_ast_grep_deadline_is_not_a_zero_match() {
     assert_eq!(reply["complete"], false, "{reply}");
 }
 
+#[test]
+#[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the published artifact"]
+fn systemverilog_ast_grep_search_matches_declaration_only_headers() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    install_systemverilog_fixture(storage.path());
+    let mut aft = offline_aft(root.path(), storage.path());
+    for (name, source, pattern, expected) in [
+        ("signals.vh", HEADER_WIRE, "wire $NAME;", "ready"),
+        (
+            "types.svh",
+            HEADER_TYPE,
+            "typedef logic [`WIDTH-1:0] $NAME;",
+            "ready_t",
+        ),
+    ] {
+        let file = root.path().join(name);
+        fs::write(&file, source).unwrap();
+        let reply = request(
+            &mut aft,
+            "ast_search",
+            json!({"pattern":pattern,"lang":"systemverilog","paths":[file]}),
+            true,
+        );
+        assert_eq!(reply["success"], true, "{reply:#}");
+        assert_eq!(reply["complete"], true, "{reply:#}");
+        assert_eq!(reply["files_searched"], 1, "{reply:#}");
+        assert_eq!(reply["total_matches"], 1, "{reply:#}");
+        assert_eq!(reply["matches"][0]["meta_variables"]["$NAME"], expected);
+    }
+}
+
+#[test]
+#[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the published artifact"]
+fn systemverilog_ast_grep_replace_updates_declaration_only_headers() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    install_systemverilog_fixture(storage.path());
+    let vh = root.path().join("signals.vh");
+    let svh = root.path().join("signals.svh");
+    let coq = root.path().join("proof.v");
+    for file in [&vh, &svh] {
+        fs::write(file, HEADER_WIRE).unwrap();
+    }
+    fs::write(&coq, COQ_PROOF).unwrap();
+    let mut aft = offline_aft(root.path(), storage.path());
+    let replace = |aft: &mut AftProcess, rewrite: &str| {
+        request(
+            aft,
+            "ast_replace",
+            json!({"pattern":"wire $NAME;","rewrite":rewrite,"lang":"systemverilog","dryRun":false}),
+            true,
+        )
+    };
+    let invalid = replace(&mut aft, "wire [;");
+    assert_eq!(invalid["code"], "invalid_rewrite", "{invalid:#}");
+    assert_eq!(invalid["invalid_files"].as_array().unwrap().len(), 2);
+    for file in [&vh, &svh] {
+        assert_eq!(fs::read_to_string(file).unwrap(), HEADER_WIRE);
+    }
+
+    let reply = replace(&mut aft, "wire renamed;");
+    assert_eq!(reply["success"], true, "{reply:#}");
+    assert_eq!(reply["files_searched"], 2, "{reply:#}");
+    assert_eq!(reply["total_replacements"], 2, "{reply:#}");
+    for file in [&vh, &svh] {
+        assert_eq!(fs::read_to_string(file).unwrap(), "wire renamed;\n");
+    }
+    assert_eq!(fs::read_to_string(&coq).unwrap(), COQ_PROOF);
+}
+
+#[test]
+#[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the published artifact"]
+fn systemverilog_ast_grep_unparseable_header_is_a_gap_and_blocks_replacement() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    install_systemverilog_fixture(storage.path());
+    let valid = root.path().join("example.sv");
+    fs::write(&valid, EXAMPLE).unwrap();
+    fs::write(root.path().join("broken.vh"), "wire [;").unwrap();
+    let mut aft = offline_aft(root.path(), storage.path());
+    let search = request(
+        &mut aft,
+        "ast_search",
+        json!({"pattern":ASSIGN,"lang":"systemverilog"}),
+        true,
+    );
+    assert_eq!(search["success"], true, "{search:#}");
+    assert_eq!(search["complete"], false, "{search:#}");
+    assert_eq!(search["total_matches"], 2, "{search:#}");
+    assert_parse_gap(&search["skipped_files"]);
+
+    let replace = request(
+        &mut aft,
+        "ast_replace",
+        json!({"pattern":ASSIGN,"rewrite":"assign $LHS = 1;","lang":"systemverilog","dryRun":false}),
+        true,
+    );
+    assert_eq!(replace["code"], "incomplete_analysis", "{replace:#}");
+    assert_eq!(replace["complete"], false, "{replace:#}");
+    assert_eq!(replace["rolled_back"], true, "{replace:#}");
+    assert_parse_gap(&replace["failed_files"]);
+    assert_eq!(fs::read_to_string(&valid).unwrap(), EXAMPLE);
+}
+
+fn assert_parse_gap(gaps: &Value) {
+    let gaps = gaps.as_array().unwrap();
+    assert_eq!(gaps.len(), 1, "{gaps:#?}");
+    let gap = &gaps[0];
+    let path = Path::new(gap["file"].as_str().unwrap());
+    assert_eq!(path.file_name().unwrap(), "broken.vh");
+    assert_eq!(gap["reason"], "parse_error", "{gap:#}");
+}
+
 #[cfg(feature = "wasm-grammars")]
 #[test]
 #[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the published artifact"]
@@ -64,11 +181,7 @@ fn systemverilog_ast_grep_search_captures_literals_and_discloses_skips() {
     let storage = tempfile::tempdir().unwrap();
     install_systemverilog_fixture(storage.path());
     fs::write(root.path().join("example.v"), EXAMPLE).unwrap();
-    fs::write(
-        root.path().join("proof.v"),
-        "Theorem not_hdl : True. Proof. exact I. Qed.",
-    )
-    .unwrap();
+    fs::write(root.path().join("proof.v"), COQ_PROOF).unwrap();
     fs::write(
         root.path().join("too-big.svh"),
         vec![b' '; 4 * 1024 * 1024 + 1],

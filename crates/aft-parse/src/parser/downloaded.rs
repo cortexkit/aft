@@ -132,13 +132,16 @@ fn detect_hdl(
     })
 }
 
+pub(crate) fn parse_known_hdl(path: &Path, source: &str) -> Result<Tree, AftError> {
+    let (_, tree) = detect_hdl(path, source, TreeNeeded::Always)?;
+    Ok(tree.expect("an unconditional HDL parse returns its tree"))
+}
+
 pub fn parse_hdl(path: &Path, source: &str) -> Result<Tree, AftError> {
-    let tree = if ambiguous_hdl_path(path) {
-        classify_hdl_source(path, source)?
-    } else {
-        detect_hdl(path, source, TreeNeeded::Always)?.1
-    };
-    tree.ok_or_else(|| AftError::InvalidRequest {
+    if !ambiguous_hdl_path(path) {
+        return parse_known_hdl(path, source);
+    }
+    classify_hdl_source(path, source)?.ok_or_else(|| AftError::InvalidRequest {
             message: format!(
                 "unsupported file type: {} is not confirmed as SystemVerilog (requires a design unit and no top-level parse error)",
                 path.display()

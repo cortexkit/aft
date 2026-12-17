@@ -83,6 +83,15 @@ fn parse_pattern_tree(source: &str) -> Result<tree_sitter::Tree, AftError> {
     )
 }
 
+fn parse_document_tree(path: &Path, source: &str) -> Result<Option<tree_sitter::Tree>, AftError> {
+    // Coq also uses .v. In an explicit HDL search, headers can contain only
+    // declarations or directives, so they don't need a design unit.
+    if path.extension().is_some_and(|ext| ext == "v") {
+        return downloaded::classify_hdl_source(path, source);
+    }
+    downloaded::parse_known_hdl(path, source).map(Some)
+}
+
 impl SystemVerilogLang {
     pub fn new(grammar: TSLanguage) -> Self {
         Self {
@@ -104,13 +113,8 @@ impl SystemVerilogLang {
         path: &Path,
         source: &str,
     ) -> Result<Option<HdlDocument>, AftError> {
-        let tree = if downloaded::ambiguous_hdl_path(path) {
-            let Some(tree) = downloaded::classify_hdl_source(path, source)? else {
-                return Ok(None);
-            };
-            tree
-        } else {
-            downloaded::parse_hdl(path, source)?
+        let Some(tree) = parse_document_tree(path, source)? else {
+            return Ok(None);
         };
         if tree.root_node().has_error() {
             return Err(AftError::ParseError {
@@ -118,6 +122,10 @@ impl SystemVerilogLang {
             });
         }
         Ok(Some(AstGrep::doc(self.document(source, tree))))
+    }
+
+    pub fn check_rewrite_syntax(path: &Path, source: &str) -> Result<Option<bool>, AftError> {
+        parse_document_tree(path, source).map(|tree| tree.map(|tree| !tree.root_node().has_error()))
     }
 
     /// Compile one design unit, module member, or procedural statement.
