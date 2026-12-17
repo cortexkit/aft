@@ -20,6 +20,17 @@ fn refused() -> TerminalRecord {
     .with_ran(Ran::None)
 }
 
+fn windows_exit() -> TerminalRecord {
+    TerminalRecord::new(id(), Outcome::WindowsExit { code: 0 }, 1, 0, 0)
+}
+
+fn other_windows_exit() -> TerminalRecord {
+    let mut record = windows_exit();
+    record.job_id = Uuid::from_u128(2);
+    assert_ne!(record.job_id, id());
+    record
+}
+
 async fn windows_cancel_daemon(script: Script) -> crate::exec_remote::wire_fixture::Daemon {
     crate::exec_remote::wire_fixture::daemon_with_capabilities(
         script,
@@ -39,6 +50,235 @@ fn start_windows(registry: &BgTaskRegistry, dir: &Path, connection: PathBuf) -> 
         launch,
         crate::bash_background::HardKill::After(Duration::from_secs(30)),
     )
+}
+
+fn persist_windows_reattach(
+    root: &Path,
+    connection: PathBuf,
+    configure: impl FnOnce(&mut RemoteTask),
+) -> (String, TaskPaths) {
+    let (original, task_id, paths) = persist_accepted_with_snapshot(root, connection, "make dist");
+    let mut saved = read_task(&paths.json).unwrap();
+    let remote = saved.remote.as_mut().unwrap();
+    remote.explicit_runon = true;
+    remote.requested_platform = Some(Platform::Windows);
+    configure(remote);
+    write_task(&paths.json, &saved).unwrap();
+    original.dual_write_task(&paths, &saved);
+    (task_id, paths)
+}
+
+async fn assert_windows_reattach(
+    terminal_record: fn(&mut TerminalRecord),
+    status: BgTaskStatus,
+    exit_code: Option<i64>,
+) {
+    let daemon = crate::exec_remote::wire_fixture::daemon_with_capabilities(
+        Script::ReturnVectorAttach {
+            vector: "three-chunks-short-last",
+            terminal: terminal_record,
+        },
+        &[
+            "exec-remote/v1",
+            "exec-remote-windows/v1",
+            "exec-remote-return/v2",
+        ],
+        1,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let (task_id, paths) = persist_windows_reattach(&root, daemon.connection.clone(), |remote| {
+        // The job ID and start cursor survived the restart, but acceptance did not.
+        remote.accepted = false;
+        remote.last_seq = Some(0);
+        remote.return_paths = vec!["dist/app.bin".into()];
+    });
+
+    let restarted = registry();
+    restarted.replay_session(&root, "session").unwrap();
+    let done = terminal(&restarted, &task_id).await;
+    let log = daemon.log().lock().unwrap();
+    let attaches: Vec<_> = log
+        .iter()
+        .filter(|(_, body)| body["method"] == "exec.attach")
+        .map(|(_, body)| &body["params"])
+        .collect();
+    assert_eq!(attaches.len(), 1);
+    assert_eq!(attaches[0]["job_id"], id().to_string());
+    assert_eq!(attaches[0]["from_seq"], 1);
+    assert!(!log
+        .iter()
+        .any(|(_, body)| body["method"] == "exec.run" || body["method"] == "exec.cancel"));
+    assert_eq!(fs::read(root.join("dist/app.bin")).unwrap(), b"0123456789");
+    let remote = read_task(&paths.json).unwrap().remote.unwrap();
+    assert!(!remote.accepted);
+    assert_eq!(remote.accepted_platform, None);
+    assert_eq!(done.info.status, status, "{done:?}");
+    assert_eq!(done.exit_code, exit_code, "{done:?}");
+    assert_eq!(
+        done.output_preview.contains("result not trusted"),
+        exit_code.is_none(),
+        "{done:?}"
+    );
+}
+
+#[tokio::test]
+async fn runon_windows_reattach_zero_exit_without_acceptance() {
+    assert_windows_reattach(
+        |record| record.outcome = Outcome::WindowsExit { code: 0 },
+        BgTaskStatus::Completed,
+        Some(0),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn runon_windows_reattach_nonzero_exit_without_acceptance() {
+    assert_windows_reattach(
+        |record| record.outcome = Outcome::WindowsExit { code: 0xc0000005 },
+        BgTaskStatus::Failed,
+        Some(3_221_225_477),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn runon_windows_reattach_generic_exit_without_acceptance_stays_unknown() {
+    assert_windows_reattach(|_| {}, BgTaskStatus::FateUnknown, None).await;
+}
+
+#[tokio::test]
+async fn runon_windows_reattach_no_run_contradicts_windows_exit() {
+    assert_windows_reattach(
+        |record| {
+            record.outcome = Outcome::WindowsExit { code: 0 };
+            record.ran = Some(Ran::None);
+        },
+        BgTaskStatus::FateUnknown,
+        None,
+    )
+    .await;
+}
+
+async fn assert_windows_exit_after_unacknowledged_acceptance(platform: Option<Platform>) {
+    let daemon = windows_cancel_daemon(Script::WindowsCancelTerminal(Some(windows_exit))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (task_id, _) = persist_windows_reattach(dir.path(), daemon.connection.clone(), |remote| {
+        remote.accepted = true;
+        remote.accepted_platform = platform;
+    });
+    let restarted = registry();
+    restarted.replay_session(dir.path(), "session").unwrap();
+    let done = terminal(&restarted, &task_id).await;
+    assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
+    assert_eq!(done.exit_code, None, "{done:?}");
+    assert!(done.output_preview.contains(UNKNOWN), "{done:?}");
+    let log = daemon.log().lock().unwrap();
+    let methods: Vec<_> = log
+        .iter()
+        .filter_map(|(_, body)| body["method"].as_str())
+        .filter(|method| matches!(*method, "exec.cancel" | "exec.attach" | "exec.run"))
+        .collect();
+    assert_eq!(methods, ["exec.cancel", "exec.attach"]);
+}
+
+// Rehydrate without starting the worker so the stream and proof checks can be
+// exercised separately from the worker's cancellation for platform mismatches.
+async fn read_reattached_windows_exit(
+    record: fn() -> TerminalRecord,
+    configure: impl FnOnce(&mut RemoteTask),
+) -> (
+    Arc<BgTask>,
+    exec::RemoteStream,
+    Result<StreamProgress, exec::Error>,
+) {
+    let daemon = windows_cancel_daemon(Script::WindowsCancelTerminal(Some(record))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (task_id, paths) =
+        persist_windows_reattach(dir.path(), daemon.connection.clone(), configure);
+    let saved = read_task(&paths.json).unwrap();
+    let point = saved.remote.as_ref().unwrap().point().unwrap();
+    let restarted = registry();
+    restarted
+        .insert_rehydrated_task(saved, paths, false)
+        .unwrap();
+    let task = restarted.task(&task_id).unwrap();
+    let mut sink = TaskSink::new(&restarted, task.clone()).unwrap();
+    let identity = subc_protocol::BindIdentity::new("runner", "session");
+    let client = ExecRemoteClient::connect(&daemon.connection, identity)
+        .await
+        .unwrap();
+    // The test runner replays the terminal only after acknowledging cancellation.
+    client.cancel_job(point.job_id).await.unwrap();
+    let mut stream = client.attach(point).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match stream.next(&mut sink).await {
+                Ok(StreamProgress::Record) => {}
+                result => break result,
+            }
+        }
+    })
+    .await
+    .expect("the attached runner must replay the terminal");
+    (task, stream, result)
+}
+
+#[tokio::test]
+async fn runon_windows_reattach_refuses_non_windows_platform() {
+    assert_windows_exit_after_unacknowledged_acceptance(Some(Platform::Linux)).await;
+
+    let (task, stream, result) = read_reattached_windows_exit(windows_exit, |remote| {
+        // A partial record isolates platform evidence from the acceptance flag.
+        remote.accepted = false;
+        remote.accepted_platform = Some(Platform::Linux);
+    })
+    .await;
+    let verdict = exec::grade(&windows_exit());
+    assert_eq!(result.unwrap(), StreamProgress::Complete(verdict.clone()));
+    assert!(
+        !terminal_proof::windows_exit(&task, &stream, &verdict),
+        "WindowsExit must not override a saved non-Windows platform"
+    );
+}
+
+#[tokio::test]
+async fn runon_windows_reattach_refuses_acceptance_without_platform() {
+    assert_windows_exit_after_unacknowledged_acceptance(None).await;
+
+    let (task, stream, result) = read_reattached_windows_exit(windows_exit, |remote| {
+        remote.accepted = true;
+        remote.accepted_platform = None;
+    })
+    .await;
+    let verdict = exec::grade(&windows_exit());
+    assert_eq!(result.unwrap(), StreamProgress::Complete(verdict.clone()));
+    assert!(
+        !terminal_proof::windows_exit(&task, &stream, &verdict),
+        "WindowsExit must not override saved acceptance without a platform"
+    );
+}
+
+#[tokio::test]
+async fn runon_windows_reattach_refuses_wrong_job() {
+    let (task, stream, result) = read_reattached_windows_exit(other_windows_exit, |remote| {
+        remote.accepted = false;
+        // The stream rejects this frame before saving it. Seed the conflicting
+        // record to test that the proof check also checks the saved job ID.
+        remote.terminal = Some(other_windows_exit());
+    })
+    .await;
+    let error = result.unwrap_err();
+    assert!(
+        error.to_string().contains("record belongs to another job"),
+        "{error}"
+    );
+    let verdict = exec::grade(&other_windows_exit());
+    assert!(
+        !terminal_proof::windows_exit(&task, &stream, &verdict),
+        "a saved WindowsExit must belong to the job being attached"
+    );
 }
 
 async fn assert_unacknowledged_platform_cancel(

@@ -306,6 +306,10 @@ pub enum Script {
     /// past seq 0, so empty output stands in for the seqs before it. An
     /// attach replays the vector's records from the requested seq.
     ReturnVector(&'static str),
+    ReturnVectorAttach {
+        vector: &'static str,
+        terminal: fn(&mut TerminalRecord),
+    },
     /// Like `ReturnVector`, but the manifest echoes different workdir-relative
     /// paths and the terminal record lists changes relative to the checkout.
     ReturnVectorReporting {
@@ -637,12 +641,18 @@ async fn daemon_with_options(
                             replies.push(reply(FrameType::StreamData, terminal));
                             replies.push(Frame::build_with_version(header.ver, FrameType::StreamEnd, header.flags, header.channel, header.epoch, header.corr, vec![]).unwrap());
                         }
-                        "exec.attach" if matches!(script, Script::ReturnVector(_)) => {
+                        "exec.attach" if matches!(script, Script::ReturnVector(_) | Script::ReturnVectorAttach { .. }) => {
                             // Replay the vector from the requested seq, as a
                             // runner that still keeps the job's files does.
-                            let Script::ReturnVector(name) = script else { unreachable!() };
+                            let name = match script {
+                                Script::ReturnVector(name) | Script::ReturnVectorAttach { vector: name, .. } => name,
+                                _ => unreachable!(),
+                            };
                             let from = body["params"]["from_seq"].as_u64().unwrap();
-                            for record in super::return_vector_fixture::return_vector_records(name) {
+                            for mut record in super::return_vector_fixture::return_vector_records(name) {
+                                if let (Script::ReturnVectorAttach { terminal, .. }, StreamRecord::Terminal(record)) = (script, &mut record) {
+                                    terminal(record);
+                                }
                                 let seq = match &record {
                                     StreamRecord::Accepted(_) => continue,
                                     StreamRecord::Started(started) => Some(started.seq),
