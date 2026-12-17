@@ -10,7 +10,8 @@ enum Outcome {
 fn recorded_worker_escape_replies_decode_to_the_expected_outcomes() {
     use Outcome::{Cancellation, Reply};
 
-    let vectors = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/worker-escape-v1");
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo package directory");
+    let vectors = Path::new(&manifest_dir).join("../../test-vectors/worker-escape-v1");
     let ran = || Answer::Ran("Published prefrontal-core 0.4.0.".into());
     let declined = || Answer::Declined(Some("Publish from the release checklist instead.".into()));
     let pending = || Answer::Pending(RequestId("esc_0000000000000001".into()));
