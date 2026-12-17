@@ -144,6 +144,120 @@ fn request(key: &str, from: &str, to: &str) -> Value {
     }})
 }
 
+#[test]
+fn copy_session_refusals_log_safe_messages_and_preserve_error_bodies() {
+    struct Logger;
+    thread_local! {
+        static LOGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    impl log::Log for Logger {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::Level::Warn
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                LOGS.with(|logs| logs.borrow_mut().push(record.args().to_string()));
+            }
+        }
+        fn flush(&self) {}
+    }
+    static LOGGER: Logger = Logger;
+    log::set_logger(&LOGGER).unwrap();
+    log::set_max_level(log::LevelFilter::Warn);
+
+    let cases = [
+        (
+            Error::Invalid("A fixed reason."),
+            "invalid_params",
+            "A fixed reason.",
+        ),
+        (
+            Error::Conflict,
+            "request_key_conflict",
+            "This request key was used for a different copy.",
+        ),
+        (
+            Error::Busy,
+            "busy",
+            "Session history is busy; retry the copy.",
+        ),
+        (
+            Error::TargetNotEmpty,
+            "target_not_empty",
+            "The target session already has history.",
+        ),
+        (
+            Error::Unavailable("private folder and session".into()),
+            "unavailable",
+            "Session history could not be copied.",
+        ),
+    ];
+    for (error, code, message) in cases {
+        let actual = refusal(error);
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            serde_json::to_value(ErrorBody::new(code, message)).unwrap()
+        );
+        LOGS.with(|logs| {
+            assert_eq!(
+                logs.borrow_mut().drain(..).collect::<Vec<_>>(),
+                vec![format!("agent_data.copy_session: {code}: {message}")]
+            )
+        });
+    }
+
+    let denied = handle(Some(&Principal::Direct), None, || {
+        panic!("must not open stores")
+    })
+    .unwrap_err();
+    assert_eq!(
+        serde_json::to_value(denied).unwrap(),
+        serde_json::to_value(ErrorBody::new(
+            "not_allowed",
+            "Only prefrontal may copy session history."
+        ))
+        .unwrap()
+    );
+    LOGS.with(|logs| {
+        assert_eq!(
+            logs.borrow_mut().drain(..).collect::<Vec<_>>(),
+            vec!["agent_data.copy_session: not_allowed: Only prefrontal may copy session history."]
+        )
+    });
+
+    let mut invalid = request("private-key", "pi", "pi");
+    invalid["params"]["folder"] = json!(42);
+    let error = handle(Some(&prefrontal()), Some(invalid), || {
+        panic!("must not open stores")
+    })
+    .unwrap_err();
+    assert_eq!(
+        serde_json::to_value(error).unwrap(),
+        serde_json::to_value(ErrorBody::new(
+            "invalid_params",
+            "Expected request_key, from, to, and folder."
+        ))
+        .unwrap()
+    );
+    LOGS.with(|logs| assert_eq!(logs.borrow_mut().drain(..).collect::<Vec<_>>(), vec!["agent_data.copy_session: invalid_params: Expected request_key, from, to, and folder. (decode: invalid type)"]));
+
+    let mut invalid = request("private-key", "pi", "pi");
+    invalid["params"]["private-field-name"] = json!("private-value");
+    let error = handle(Some(&prefrontal()), Some(invalid), || {
+        panic!("must not open stores")
+    })
+    .unwrap_err();
+    assert_eq!(
+        serde_json::to_value(error).unwrap(),
+        serde_json::to_value(ErrorBody::new(
+            "invalid_params",
+            "Expected request_key, from, to, and folder."
+        ))
+        .unwrap()
+    );
+    LOGS.with(|logs| assert_eq!(logs.borrow_mut().drain(..).collect::<Vec<_>>(), vec!["agent_data.copy_session: invalid_params: Expected request_key, from, to, and folder. (decode: unknown field)"]));
+}
+
 fn session_bytes(root: &Path, harness: &str, session: &str) -> Vec<(PathBuf, Vec<u8>)> {
     fn collect(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
         for item in fs::read_dir(dir).unwrap() {
