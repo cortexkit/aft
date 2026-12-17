@@ -1,0 +1,27 @@
+name: macOS Rust failure diagnostics
+description: Save filtered macOS system logs and print lines mentioning marker-test PIDs
+inputs:
+  gate-log:
+    description: Test gate log to search for marker-test PIDs
+    required: true
+  artifact-name:
+    description: Shard-specific name for the system log artifact
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Collect macOS kernel and security logs
+      if: ${{ !cancelled() }}
+      shell: bash
+      env:
+        AFT_GATE_LOG: ${{ inputs.gate-log }}
+      run: python3 scripts/macos-failure-diagnostics.py "$AFT_GATE_LOG" "$RUNNER_TEMP/macos-kernel-failure.log"
+
+    - name: Upload macOS failure diagnostics
+      if: ${{ !cancelled() }}
+      uses: ./.github/actions/upload-artifact-retry
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ runner.temp }}/macos-kernel-failure.log
+        if-no-files-found: warn
+        retention-days: 3

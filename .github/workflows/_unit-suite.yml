@@ -434,6 +434,7 @@ jobs:
           python3 -m unittest discover -s scripts/lib -p test_ci_rustc_cache.py -v
           python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_macos_integration_archive.py -v
+          python3 -m unittest discover -s scripts/lib -p test_macos_failure_diagnostics.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_windows_probes.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_storm_inventory.py -v
           python3 -m unittest discover -s scripts/lib -p test_cache_write_policy.py -v
@@ -1468,9 +1469,18 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - uses: ./.github/actions/integration-shard
+        id: integration-shard
+        env:
+          AFT_GATE_LOG: ${{ runner.temp }}/macos-integration-shard-1.log
         with:
           platform: macos
           shard: "1"
+      - uses: ./.github/actions/macos-failure-diagnostics
+        if: ${{ failure() && runner.environment == 'github-hosted' && steps.integration-shard.outcome == 'failure' }}
+        timeout-minutes: 5
+        with:
+          gate-log: ${{ runner.temp }}/macos-integration-shard-1.log
+          artifact-name: macos-integration-shard-1-kernel-log
 
   unit-macos-nextest-2:
     name: Cargo integration shard 2/3 (macOS)
@@ -1498,9 +1508,18 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - uses: ./.github/actions/integration-shard
+        id: integration-shard
+        env:
+          AFT_GATE_LOG: ${{ runner.temp }}/macos-integration-shard-2.log
         with:
           platform: macos
           shard: "2"
+      - uses: ./.github/actions/macos-failure-diagnostics
+        if: ${{ failure() && runner.environment == 'github-hosted' && steps.integration-shard.outcome == 'failure' }}
+        timeout-minutes: 5
+        with:
+          gate-log: ${{ runner.temp }}/macos-integration-shard-2.log
+          artifact-name: macos-integration-shard-2-kernel-log
 
   unit-macos-nextest-3:
     name: Cargo integration shard 3/3 (macOS)
@@ -1528,9 +1547,18 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - uses: ./.github/actions/integration-shard
+        id: integration-shard
+        env:
+          AFT_GATE_LOG: ${{ runner.temp }}/macos-integration-shard-3.log
         with:
           platform: macos
           shard: "3"
+      - uses: ./.github/actions/macos-failure-diagnostics
+        if: ${{ failure() && runner.environment == 'github-hosted' && steps.integration-shard.outcome == 'failure' }}
+        timeout-minutes: 5
+        with:
+          gate-log: ${{ runner.temp }}/macos-integration-shard-3.log
+          artifact-name: macos-integration-shard-3-kernel-log
 
   unit-macos-libtest-shard:
     name: Cargo libtest shard ${{ matrix.shard }}/8 (macOS)
@@ -1604,6 +1632,7 @@ jobs:
         run: python3 scripts/ci-fake-lsp-helper.py prepare "$AFT_CI_ARCHIVE_DIR"
 
       - name: Rust libtest shard (nextest archive)
+        id: libtest-shard
         run: |
           unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
           started=$SECONDS
@@ -1625,6 +1654,13 @@ jobs:
           AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/8
           AFT_GATE_SKIP_RELEASE_STORM: "1"
           NEXTEST_TEST_THREADS: "num-cpus"
+
+      - uses: ./.github/actions/macos-failure-diagnostics
+        if: ${{ failure() && runner.environment == 'github-hosted' && steps.libtest-shard.outcome == 'failure' }}
+        timeout-minutes: 5
+        with:
+          gate-log: ${{ runner.temp }}/macos-libtest-shard-${{ matrix.shard }}.log
+          artifact-name: macos-libtest-shard-${{ matrix.shard }}-kernel-log
 
       - name: Upload macOS libtest shard output
         if: ${{ runner.environment == 'github-hosted' && (always()) }}

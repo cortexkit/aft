@@ -928,7 +928,17 @@ class LightPREventGateTests(unittest.TestCase):
                     self.assertEqual(work[2]["uses"], "./.github/actions/setup-bun")
                     self.assertEqual(work[3]["uses"], "actions/setup-node@v5")
                     setup = [{"uses": WINDOWS_PAGEFILE_ACTION}] if platform == "windows" else []
-                    self.assertEqual(work[4:], [*setup, step])
+                    # Hosted macOS shards save filtered system logs when they fail.
+                    diagnostics = [{
+                        "uses": "./.github/actions/macos-failure-diagnostics",
+                        "if": "${{ failure() && runner.environment == 'github-hosted' && steps.integration-shard.outcome == 'failure' }}",
+                        "timeout-minutes": "5",
+                        "with": {
+                            "gate-log": f"${{{{ runner.temp }}}}/macos-integration-shard-{shard}.log",
+                            "artifact-name": f"macos-integration-shard-{shard}-kernel-log",
+                        },
+                    }] if platform == "macos" else []
+                    self.assertEqual(work[4:], [*setup, step, *diagnostics])
         action = workflow_gates.parse_workflow(str(root / ".github/actions/integration-shard/action.yml"))
         self.assertEqual(action["runs"]["using"], "composite")
         steps = action["runs"]["steps"]
