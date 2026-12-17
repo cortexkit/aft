@@ -34,7 +34,9 @@ use super::checkout::{
 use super::meaning::{Meaning, MeaningState, Round};
 use super::vectors::VectorPlane;
 use crate::executor::{JobCancellation, Lane, RootMaintenanceExecutor};
-use crate::write_intent::{WriteIntent, WriteIntentListener, WritePhase};
+#[cfg(any(test, feature = "test-support"))]
+use crate::write_intent::WriteIntent;
+use crate::write_intent::{resolve_paths, WriteIntentListener, WriteNotification, WritePhase};
 
 /// The process's data layer, once the first checkout binds.
 static LAYER: OnceLock<Arc<DataLayer>> = OnceLock::new();
@@ -2281,7 +2283,7 @@ impl DataCheckout {
     #[doc(hidden)]
     pub fn note_paths(&self, paths: &[PathBuf]) {
         let root = std::fs::canonicalize(self.root()).unwrap_or_else(|_| self.root().to_path_buf());
-        record(&self.work.checkout, &root, paths);
+        record(&self.work.checkout, &root, &resolve_paths(paths));
         if let Some(settle) = &self.work.settle {
             settle.note_change();
         }
@@ -2670,19 +2672,14 @@ pub fn root_bound(ctx: &dyn crate::data_layer::host::IndexHost) {
     }
 }
 
-/// Records changed absolute `paths` under `root`. The checkout scans each
+/// Records changed `paths` with resolved parents under `root`. The checkout scans each
 /// one again, a folder with everything under it, under the same rules as a
 /// build, so this only turns the paths into checkout-relative form. Returns
 /// how many paths lie under `root`.
 fn record(checkout: &Arc<Checkout>, root: &Path, paths: &[PathBuf]) -> usize {
-    let mut relative_paths = Vec::with_capacity(paths.len());
+    let mut relative_paths = Vec::new();
     for path in paths {
-        let canonical_parent = path
-            .parent()
-            .and_then(|parent| std::fs::canonicalize(parent).ok())
-            .map(|parent| parent.join(path.file_name().unwrap_or_default()))
-            .unwrap_or_else(|| path.clone());
-        let Ok(relative) = canonical_parent.strip_prefix(root) else {
+        let Ok(relative) = path.strip_prefix(root) else {
             continue;
         };
         let Some(relative) = relative.to_str().map(|text| text.replace('\\', "/")) else {
@@ -2808,7 +2805,7 @@ struct EditListener {
 }
 
 impl WriteIntentListener for EditListener {
-    fn record_change(&self, change: &WriteIntent, phase: WritePhase) {
+    fn record_change(&self, change: &WriteNotification<'_>, phase: WritePhase) {
         // After the write, the bytes are final (formatting and rollback
         // included).
         if phase != WritePhase::After {
@@ -2817,13 +2814,7 @@ impl WriteIntentListener for EditListener {
         let Some(checkout) = self.checkout.upgrade() else {
             return;
         };
-        let recorded = match change {
-            WriteIntent::Paths(paths) => record(&checkout, &self.root, paths),
-            // A folder is scanned again whole, under the scan's rules.
-            WriteIntent::Directory(path) => {
-                record(&checkout, &self.root, std::slice::from_ref(path))
-            }
-        };
+        let recorded = record(&checkout, &self.root, change.resolved_paths());
         // Every bound checkout hears every AFT edit. Only the checkout that
         // holds an edited path moves its deadlines; the others stay idle.
         if recorded == 0 {
@@ -4157,6 +4148,32 @@ pub(crate) mod tests {
                 .load(Ordering::Acquire),
             sentinel
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_listener_follows_symlinked_parents_for_root_membership() {
+        use std::os::unix::fs::symlink;
+
+        let quiet = Duration::from_secs(120);
+        let fixture = PublicationFixture::new(quiet, quiet);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let escape = fixture.root().join("escape");
+        symlink(elsewhere.path(), &escape).unwrap();
+        let outside = escape.join("outside.rs");
+        let guard = crate::write_intent::record_paths([outside.as_path()]);
+        std::fs::write(&outside, "pub fn outside() {}\n").unwrap();
+        drop(guard);
+        assert!(!fixture.quiet_armed());
+
+        let alias = elsewhere.path().join("alias");
+        symlink(fixture.root().join("src"), &alias).unwrap();
+        let inside = alias.join("lib.rs");
+        let guard = crate::write_intent::record_paths([inside.as_path()]);
+        std::fs::write(&inside, "pub fn through_alias() {}\n").unwrap();
+        drop(guard);
+        assert!(fixture.quiet_armed());
+        assert!(fixture.pending());
     }
 
     /// A reader waiting for a fresh view sleeps on the checkout's readiness

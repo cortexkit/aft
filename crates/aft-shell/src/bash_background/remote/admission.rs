@@ -7,6 +7,12 @@ pub(super) const ADMISSION_EXPIRED_NOTE: &str =
 pub(super) const ADMISSION_UNCONFIRMED_NOTE: &str =
     "runner never admitted the job within its queue limit; cancellation not confirmed, so it may still run";
 
+/// A short runtime should still get the usual chance to find an available
+/// runner. For longer calls, ck-motor accepts at most an hour of queue wait.
+pub(super) fn queue_wait_limit_s(timeout_seconds: u64) -> u64 {
+    timeout_seconds.clamp(RUNNER_QUEUE_WAIT_LIMIT.as_secs(), 3600)
+}
+
 impl BgTaskRegistry {
     pub(super) fn record_admission_deadline(&self, task: &BgTask, request: &RunRequest) {
         let mut db = DeferredDbWrites::new(self, task);

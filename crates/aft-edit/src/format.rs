@@ -196,7 +196,14 @@ pub fn capture_bounded_command(
         tool: tool.to_string(),
         stderr: error.to_string(),
     })?;
-    wait_with_deadline_with_limit(child, tool, deadline, cancelled, capture_bytes)
+    wait_with_deadline_with_limit(
+        child,
+        tool,
+        deadline,
+        cancelled,
+        capture_bytes,
+        kill_and_wait,
+    )
 }
 
 /// Share output capture and process-tree cleanup with deadline-bound inspect checks.
@@ -207,15 +214,31 @@ pub fn wait_with_deadline(
     deadline: Instant,
     cancelled: impl Fn() -> bool,
 ) -> Result<SubprocessOutcome, FormatError> {
-    wait_with_deadline_with_limit(child, command, deadline, cancelled, MAX_CAPTURE_BYTES)
+    wait_with_deadline_with_limit(
+        child,
+        command,
+        deadline,
+        cancelled,
+        MAX_CAPTURE_BYTES,
+        kill_and_wait,
+    )
 }
 
-fn wait_with_deadline_with_limit(
+fn kill_and_wait(child: &mut Child) -> Result<(), String> {
+    kill_process_tree(child);
+    let _ = child.wait();
+    Ok(())
+}
+
+/// Drain both pipes while the caller handles stopping the supervised process.
+#[doc(hidden)]
+pub fn wait_with_deadline_with_limit(
     mut child: Child,
     command: &str,
     deadline: Instant,
     cancelled: impl Fn() -> bool,
     capture_bytes: usize,
+    stop: impl FnOnce(&mut Child) -> Result<(), String>,
 ) -> Result<SubprocessOutcome, FormatError> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     let timeout_secs = remaining
@@ -265,8 +288,10 @@ fn wait_with_deadline_with_limit(
                 }
                 let now = Instant::now();
                 if now >= deadline || cancelled() {
-                    kill_process_tree(&mut child);
-                    let _ = child.wait();
+                    stop(&mut child).map_err(|stderr| FormatError::Failed {
+                        tool: command.to_string(),
+                        stderr,
+                    })?;
                     // Do NOT block joining the reader threads — orphaned
                     // grandchildren may still hold the pipes open even after
                     // the immediate child is gone. The threads will detach
@@ -298,8 +323,10 @@ fn wait_with_deadline_with_limit(
                 }
             }
             Err(e) => {
-                kill_process_tree(&mut child);
-                let _ = child.wait();
+                stop(&mut child).map_err(|stderr| FormatError::Failed {
+                    tool: command.to_string(),
+                    stderr,
+                })?;
                 // Same rationale as the timeout branch: don't block on join.
                 return Err(FormatError::Failed {
                     tool: command.to_string(),

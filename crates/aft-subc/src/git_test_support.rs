@@ -14,7 +14,7 @@ use std::process::Command;
 
 /// A `git` command isolated from global, system and inherited command-scope
 /// config.
-pub(crate) fn git_command() -> Command {
+pub fn git_command() -> Command {
     let mut command = Command::new("git");
     isolate_git_config(&mut command);
     command

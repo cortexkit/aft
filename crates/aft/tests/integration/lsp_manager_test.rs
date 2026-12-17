@@ -1427,7 +1427,11 @@ fn sourcekit_scratch_path_is_per_checkout_and_outside_workspace() {
             .join("inspect")
             .join(aft::path_identity::project_scope_key(root))
             .join("sourcekit-lsp");
-        assert_eq!(scratch, &expected);
+        assert_eq!(scratch.parent(), Some(expected.as_path()));
+        assert!(scratch
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("toolchain-")));
     }
     assert_ne!(scratch_paths[0], scratch_paths[1]);
 }

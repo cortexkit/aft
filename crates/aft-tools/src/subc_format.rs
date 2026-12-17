@@ -447,12 +447,19 @@ pub(crate) fn format_response_unbounded(
         "delete" => format_delete(data),
         "move" => format_move(data, ctx),
         "safety" => format_safety(data, ctx),
-        "bash_status" => format_bash_status(
-            data,
-            ctx.bash_output_mode.as_deref(),
-            ctx.worker_session,
-            ctx.bash_watch_available.unwrap_or(ctx.worker_session),
-        ),
+        "bash_status" => {
+            let mut text = format_bash_status(
+                data,
+                ctx.bash_output_mode.as_deref(),
+                ctx.worker_session,
+                ctx.bash_watch_available.unwrap_or(ctx.worker_session),
+            );
+            if let Some(warning) = data["timeout_cleanup_warning"].as_str() {
+                text.push('\n');
+                text.push_str(warning);
+            }
+            text
+        }
         "bash_kill" => format_bash_kill(data),
         "bash_write" => format_bash_write(data),
         _ => unreachable!("core agent tools are exhaustive"),
@@ -2107,16 +2114,23 @@ fn format_glob_response(data: &Value) -> String {
     let envelope = data
         .get("files_list_envelope")
         .and_then(|v| serde_json::from_value::<crate::list_envelope::ListEnvelope>(v.clone()).ok());
+    let append_skips = |base: &str| {
+        if data.get("skipped_files_list_envelope").is_some() {
+            crate::bounded_io::append_skipped_files_text(base.to_string(), data)
+        } else {
+            append_ast_skipped_files(base.to_string(), data.get("skipped_files"))
+        }
+    };
     if let Some(env) = envelope {
         let trailer = render_envelope_trailer(&env).map(|trailer| format!("\n\n{trailer}"));
         let base = trailer
             .as_ref()
             .and_then(|trailer| base.strip_suffix(trailer))
             .unwrap_or(base);
-        let base = append_ast_skipped_files(base.to_string(), data.get("skipped_files"));
+        let base = append_skips(base);
         append_glob_envelope_trailer(&base, &env)
     } else {
-        append_ast_skipped_files(base.to_string(), data.get("skipped_files"))
+        append_skips(base)
     }
 }
 

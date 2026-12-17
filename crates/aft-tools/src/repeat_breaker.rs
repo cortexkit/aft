@@ -1,7 +1,9 @@
 use std::hash::{Hash, Hasher};
 
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::protocol::{BgTaskStatus, Response};
 pub use crate::repeat_state::{escalation_starts_at, RepeatBreaker, RepeatIntervention};
 use crate::repeat_state::{hash_value, RepeatObservation, RepeatOutput};
 
@@ -22,6 +24,13 @@ impl RepeatCall {
             observation.semantic_key = semantic_key(normalized, input);
         }
         Self(observation)
+    }
+
+    pub(crate) fn is_terminal_status(&self, response: &Response) -> bool {
+        self.tool == "bash_status"
+            && response.success
+            && BgTaskStatus::deserialize(&response.data["status"])
+                .is_ok_and(|status| status.is_terminal())
     }
 }
 

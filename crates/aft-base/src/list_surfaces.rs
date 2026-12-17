@@ -1546,8 +1546,14 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
     ExclusionEntry {
         file: "commands/bash_status.rs",
         enclosing_item: "read_status_artifact_page",
-        location_or_primitive: "ARTIFACT_PAGE_BYTES",
-        reason: "store-unavailable status reads use the same bounded byte pages as registered tasks; next_offset and has_more describe the remaining artifact rather than a list truncation envelope",
+        location_or_primitive: "ARTIFACT_PAGE_BYTES / truncate",
+        reason: "status pages fit the rendered reply by bounding artifact bytes; next_offset and has_more describe the remaining bytes rather than a list truncation envelope",
+    },
+    ExclusionEntry {
+        file: "compress/cargo.rs",
+        enclosing_item: "cargo_test_total_line",
+        location_or_primitive: "truncate",
+        reason: "unwinds parser state when a nested libtest run ends; it does not cap tests or output rows",
     },
     ExclusionEntry {
         file: "commands/status.rs",

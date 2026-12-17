@@ -4,7 +4,7 @@ use futures_util::future::{BoxFuture, FutureExt, Shared};
 use subc_client_rs::{ScopeWatchEvent, ScopeWatchSelector};
 use subc_protocol::scope::ScopeStamp;
 
-pub(super) type Key = (String, String, u64);
+pub type Key = (String, String, u64);
 const SELECTORS_PER_WATCH: usize = 256;
 const WATCHES_PER_CONNECTION: usize = 16;
 pub(super) const BACKSTOP: Duration = Duration::from_secs(5 * 60);
@@ -340,11 +340,11 @@ pub(super) struct Health {
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(super) struct Coverage {
+pub struct Coverage {
     // Poll protection includes a bounded replacement handoff, not just health.
-    pub(super) keys: HashSet<Key>,
+    pub keys: HashSet<Key>,
     // Every active census key is protected, including when there are none.
-    pub(super) all: bool,
+    pub all: bool,
 }
 impl Coverage {
     pub(super) fn contains_reference(&self, stamp: &ScopeStamp) -> bool {
@@ -354,7 +354,7 @@ impl Coverage {
             .any(|watched| watched.0 == owner && watched.1 == scope_ref)
     }
 
-    pub(super) fn covers_grant_reference(&self, stamp: &ScopeStamp) -> bool {
+    pub fn covers_grant_reference(&self, stamp: &ScopeStamp) -> bool {
         // The census enumerates saved grants, so full coverage parks the
         // grant fallback. Registration alone does not add a census entry.
         self.all || self.contains_reference(stamp)

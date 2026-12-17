@@ -1,5 +1,5 @@
 use crate::compress::caps::{cap_classified_blocks, ClassifiedBlock, DropClass};
-use crate::compress::generic::GenericCompressor;
+use crate::compress::generic::{floor_char_boundary, GenericCompressor};
 use crate::compress::line_cut::ensure_final_lines;
 use crate::compress::{CompressionResult, Compressor};
 
@@ -472,12 +472,21 @@ fn compress_test(output: &str, exit_code: Option<i64>) -> CompressionResult {
     let lines: Vec<&str> = output.lines().collect();
     let noise = test_noise_mask(&lines);
     let failure_headers = failure_list_headers(&lines);
-    let has_failures = failure_headers.iter().any(|header| *header);
-    let total = cargo_test_total_line(&lines);
+    let successes = success_output_mask(&lines, &failure_headers);
+    let has_failures = failure_headers
+        .iter()
+        .zip(&successes)
+        .any(|(header, success)| *header && !success);
+    let total = cargo_test_total_line(&lines, &successes);
     if !has_failures {
-        let has_error_diagnostic = lines.iter().any(|line| is_error_diagnostic(line));
-        let has_warning_or_error = lines
-            .iter()
+        let outside_successes = || {
+            lines
+                .iter()
+                .zip(&successes)
+                .filter_map(|(line, success)| (!success).then_some(*line))
+        };
+        let has_error_diagnostic = outside_successes().any(is_error_diagnostic);
+        let has_warning_or_error = outside_successes()
             .any(|line| is_warning_or_error(line) || line.trim_start().starts_with("error["));
         if has_error_diagnostic
             || (matches!(exit_code, Some(code) if code != 0) && has_warning_or_error)
@@ -488,14 +497,16 @@ fn compress_test(output: &str, exit_code: Option<i64>) -> CompressionResult {
         let result: Vec<String> = lines
             .iter()
             .zip(&noise)
-            .filter(|(line, noise)| {
+            .zip(&successes)
+            .filter(|((line, noise), success)| {
                 let trimmed = line.trim_start();
-                trimmed.starts_with("running ")
+                **success
+                    || trimmed.starts_with("running ")
                     || trimmed.starts_with("test result:")
                     || is_final_cargo_summary(trimmed)
                     || !**noise
             })
-            .map(|(line, _)| (*line).to_string())
+            .map(|((line, _), _)| (*line).to_string())
             .collect();
         return append_cargo_test_total(
             CompressionResult::new(ensure_final_lines(
@@ -508,6 +519,11 @@ fn compress_test(output: &str, exit_code: Option<i64>) -> CompressionResult {
 
     let mut sections = Vec::new();
     let mut summary = Vec::new();
+    let mut failed_verdicts = Vec::new();
+    let mixed = successes.iter().any(|success| *success)
+        || lines
+            .iter()
+            .any(|line| line.trim_start().starts_with("test result: ok."));
     let mut names = Vec::new();
     let mut seen_names = std::collections::HashSet::new();
     let mut in_failure_list = false;
@@ -516,6 +532,12 @@ fn compress_test(output: &str, exit_code: Option<i64>) -> CompressionResult {
     while index < lines.len() {
         let line = lines[index];
         let trimmed = line.trim_start();
+        if successes[index] {
+            summary.push(line);
+            in_failure_list = false;
+            index += 1;
+            continue;
+        }
         if failure_headers[index] {
             in_failure_list = true;
             index += 1;
@@ -525,7 +547,7 @@ fn compress_test(output: &str, exit_code: Option<i64>) -> CompressionResult {
             if seen_names.insert(name) {
                 names.push(name);
             }
-            if !line.starts_with("---- ") {
+            if libtest_stdout_name(line).is_none() {
                 index += 1;
                 continue;
             }
@@ -533,14 +555,15 @@ fn compress_test(output: &str, exit_code: Option<i64>) -> CompressionResult {
             in_failure_list = false;
         }
 
-        if line.starts_with("---- ") {
+        if libtest_stdout_name(line).is_some() {
             let start = index;
             while index < lines.len() {
                 index += 1;
                 if index < lines.len()
-                    && (lines[index].starts_with("---- ")
+                    && (libtest_stdout_name(lines[index]).is_some()
                         || lines[index].trim_start().starts_with("test result:")
-                        || failure_headers[index])
+                        || failure_headers[index]
+                        || successes[index])
                 {
                     break;
                 }
@@ -557,28 +580,59 @@ fn compress_test(output: &str, exit_code: Option<i64>) -> CompressionResult {
             // A new test binary may report the same name as an earlier one.
             seen_names.clear();
         }
-        if !noise[index] {
+        if mixed && trimmed.starts_with("test result: FAILED.") {
+            failed_verdicts.push(line);
+        } else if !noise[index] {
             summary.push(line);
         }
         index += 1;
     }
 
     let list = format!("failures:\n    {}", names.join("\n    "));
-    let verdict_at = summary
-        .iter()
-        .position(|line| line.trim_start().starts_with("test result:"))
-        .unwrap_or(summary.len());
-    summary.insert(verdict_at, &list);
-    let summary =
-        append_cargo_test_total(CompressionResult::new(summary.join("\n")), total.as_deref());
-    let summary = summary.map_text(|text| ensure_final_lines(output, text));
-    let (details, dropped) = bounded_failure_sections(&sections, summary.text.len());
-    let text = if details.is_empty() {
-        summary.text
+    let prioritize = !failed_verdicts.is_empty();
+    // Successful test binaries can print more than the entire preview.
+    // Keep that context after the failure and out of its detail budget.
+    let failure_bytes = list.len()
+        + failed_verdicts
+            .iter()
+            .map(|line| line.len() + 1)
+            .sum::<usize>();
+    let verdict_at = if prioritize {
+        0
     } else {
         summary
-            .text
-            .replacen(&list, &format!("{details}\n{list}"), 1)
+            .iter()
+            .position(|line| line.trim_start().starts_with("test result:"))
+            .unwrap_or(summary.len())
+    };
+    summary.splice(
+        verdict_at..verdict_at,
+        std::iter::once(list.as_str()).chain(failed_verdicts),
+    );
+    let summary =
+        append_cargo_test_total(CompressionResult::new(summary.join("\n")), total.as_deref());
+    // Moving the failed verdict to the front must not restore a duplicate
+    // verdict at the end if it was already the command's last line.
+    let text = if prioritize
+        && lines
+            .iter()
+            .rfind(|line| !line.trim().is_empty())
+            .is_some_and(|last| last.trim_start().starts_with("test result: FAILED."))
+    {
+        summary.text
+    } else {
+        ensure_final_lines(output, &summary.text)
+    };
+    let reserved = if prioritize {
+        failure_bytes
+    } else {
+        text.len()
+    };
+    let (details, dropped) = bounded_failure_sections(&sections, reserved);
+    let text = if details.is_empty() {
+        text
+    } else {
+        text.replacen(&list, &format!("{details}\n{list}"), 1)
     };
     let mut drops = std::collections::BTreeMap::new();
     if warnings > 0 {
@@ -611,7 +665,7 @@ fn bounded_failure_sections(sections: &[&[&str]], summary_bytes: usize) -> (Stri
     for section in sections {
         let panic = section.iter().position(|line| line.contains("panicked at"));
         let start = panic.unwrap_or(1);
-        let body: Vec<&str> = section[start..]
+        let mut body: Vec<&str> = section[start..]
             .iter()
             .copied()
             .filter(|line| {
@@ -626,11 +680,31 @@ fn bounded_failure_sections(sections: &[&[&str]], summary_bytes: usize) -> (Stri
         // A panic location alone does not explain why the assertion failed.
         // Keep the header and the first two body lines together, or omit them.
         let minimum = body.len().min(2);
-        let minimum_bytes = bytes
+        let mut minimum_bytes = bytes
             + body[..minimum]
                 .iter()
                 .map(|line| line.len() + 1)
                 .sum::<usize>();
+        let shortened;
+        let mut clipped = false;
+        if panic.is_some() && minimum == 2 && minimum_bytes > remaining_bytes {
+            // A long assertion message should not hide the panic location or
+            // the start of the message. Keep the existing inline byte marker.
+            let message = body[1];
+            let room = remaining_bytes.saturating_sub(bytes + body[0].len() + 2);
+            let marker_len = "...<truncated  bytes>...".len() + message.len().ilog10() as usize + 1;
+            let end = floor_char_boundary(message, room.saturating_sub(marker_len));
+            if end > 0 {
+                shortened = format!(
+                    "{}...<truncated {} bytes>...",
+                    &message[..end],
+                    message.len() - end
+                );
+                minimum_bytes = minimum_bytes - message.len() + shortened.len();
+                body[1] = &shortened;
+                clipped = true;
+            }
+        }
         if remaining_lines < minimum + 1 || remaining_bytes < minimum_bytes {
             dropped += 1;
             continue;
@@ -645,12 +719,12 @@ fn bounded_failure_sections(sections: &[&[&str]], summary_bytes: usize) -> (Stri
             candidate.push(line);
             bytes += line.len() + 1;
         }
-        if candidate.len() < body.len() + 1 {
+        if clipped || candidate.len() < body.len() + 1 {
             dropped += 1;
         }
         remaining_lines -= candidate.len();
         remaining_bytes -= bytes;
-        kept.extend(candidate);
+        kept.extend(candidate.into_iter().map(str::to_owned));
     }
     (kept.join("\n"), dropped)
 }
@@ -698,7 +772,7 @@ fn failure_list_headers(lines: &[&str]) -> Vec<bool> {
                 if trimmed.is_empty() {
                     continue;
                 }
-                if !saw_name && trimmed.starts_with("---- ") && trimmed.ends_with(" stdout ----") {
+                if !saw_name && libtest_stdout_name(trimmed).is_some() {
                     return true;
                 }
                 if next.starts_with(char::is_whitespace) && failure_name(trimmed, true).is_some() {
@@ -712,12 +786,44 @@ fn failure_list_headers(lines: &[&str]) -> Vec<bool> {
         .collect()
 }
 
+// Libtest gives captured stdout and the name list separate `successes:`
+// headings. Neither is part of the subsequent failure report or verdict.
+fn success_output_mask(lines: &[&str], failure_headers: &[bool]) -> Vec<bool> {
+    let mut in_successes = false;
+    lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let trimmed = line.trim();
+            if failure_headers[index] || trimmed.starts_with("test result:") {
+                in_successes = false;
+            } else if *line == "successes:" && !in_successes {
+                in_successes = lines[index + 1..]
+                    .iter()
+                    .find(|next| !next.trim().is_empty())
+                    .is_some_and(|next| {
+                        libtest_stdout_name(next).is_some()
+                            || *next == "successes:"
+                            || next.starts_with(char::is_whitespace)
+                            || next.starts_with("test result:")
+                    });
+            }
+            in_successes
+        })
+        .collect()
+}
+
 fn failure_name_counts(output: &str) -> std::collections::HashMap<&str, [usize; 3]> {
     let lines: Vec<_> = output.lines().collect();
     let headers = failure_list_headers(&lines);
+    let successes = success_output_mask(&lines, &headers);
     let mut counts = std::collections::HashMap::<_, [usize; 3]>::new();
     let mut in_list = false;
     for (index, line) in lines.iter().enumerate() {
+        if successes[index] {
+            in_list = false;
+            continue;
+        }
         let trimmed = line.trim();
         if headers[index] {
             in_list = true;
@@ -768,26 +874,80 @@ fn insert_cargo_test_total(output: &str, total: &str) -> String {
     lines.join("\n")
 }
 
-fn cargo_test_total_line(lines: &[&str]) -> Option<String> {
+enum LibtestEvent {
+    Start(usize),
+    Result([Option<usize>; 4]),
+}
+
+impl LibtestEvent {
+    fn parse(line: &str) -> Option<Self> {
+        let line = line.trim_start();
+        if line.starts_with("test result:") {
+            let counts = ["passed", "failed", "ignored", "measured"].map(|label| {
+                line.split(';').find_map(|field| {
+                    let mut words = field.split_whitespace().rev();
+                    (words.next()? == label).then(|| words.next()?.parse::<usize>().ok())?
+                })
+            });
+            return Some(Self::Result(counts));
+        }
+        let mut words = line.strip_prefix("running ")?.split_whitespace();
+        let count = words.next()?.parse().ok()?;
+        matches!(words.next(), Some("test" | "tests")).then_some(Self::Start(count))
+    }
+}
+
+fn libtest_result_count(counts: &[Option<usize>; 4]) -> Option<usize> {
+    let &[passed, failed, ignored, measured] = counts;
+    passed?
+        .checked_add(failed?)?
+        .checked_add(ignored?)?
+        .checked_add(measured.unwrap_or(0))
+}
+
+fn cargo_test_total_line(lines: &[&str], successes: &[bool]) -> Option<String> {
+    let mut open_starts = Vec::new();
+    let mut verdicts = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if successes[index] {
+            continue;
+        }
+        match LibtestEvent::parse(line) {
+            Some(LibtestEvent::Start(count)) => open_starts.push((count, index)),
+            Some(LibtestEvent::Result(counts)) => {
+                let start = libtest_result_count(&counts).and_then(|reported| {
+                    let at = open_starts
+                        .iter()
+                        .rposition(|&(count, _)| count == reported)?;
+                    Some(open_starts.remove(at).1)
+                });
+                verdicts.push((index, start, counts));
+            }
+            None => {}
+        }
+    }
+    let cut_off_binaries = open_starts.len();
+
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut ignored = 0usize;
     let mut binaries = 0usize;
     let mut unparsed_binaries = 0usize;
 
-    for line in lines {
-        if !line.trim_start().starts_with("test result:") {
+    // Scan backwards so only runs with a later verdict can enclose this one.
+    // An unmatched start is not enough to prove that a verdict was nested.
+    let mut earliest_later_start = lines.len();
+    for (index, start, counts) in verdicts.into_iter().rev() {
+        let nested = earliest_later_start < index;
+        if let Some(start) = start {
+            earliest_later_start = earliest_later_start.min(start);
+        }
+        if nested {
             continue;
         }
         binaries += 1;
-        let counts = ["passed", "failed", "ignored"].map(|label| {
-            line.split(';').find_map(|field| {
-                let mut words = field.split_whitespace().rev();
-                (words.next()? == label).then(|| words.next()?.parse::<usize>().ok())?
-            })
-        });
         match counts {
-            [Some(binary_passed), Some(binary_failed), Some(binary_ignored)] => {
+            [Some(binary_passed), Some(binary_failed), Some(binary_ignored), _] => {
                 passed = passed.saturating_add(binary_passed);
                 failed = failed.saturating_add(binary_failed);
                 ignored = ignored.saturating_add(binary_ignored);
@@ -796,12 +956,13 @@ fn cargo_test_total_line(lines: &[&str]) -> Option<String> {
         }
     }
 
-    if binaries < 2 {
+    if binaries == 0 || binaries + cut_off_binaries < 2 {
         return None;
     }
 
+    let binary_label = if binaries == 1 { "binary" } else { "binaries" };
     let mut total = format!(
-        "cargo test total: {passed} passed, {failed} failed, {ignored} ignored across {binaries} binaries"
+        "cargo test total: {passed} passed, {failed} failed, {ignored} ignored across {binaries} {binary_label}"
     );
     let mut incomplete = Vec::new();
     if lines
@@ -810,20 +971,6 @@ fn cargo_test_total_line(lines: &[&str]) -> Option<String> {
     {
         incomplete.push("one or more test binaries failed to compile".to_string());
     }
-    let started_binaries = lines
-        .iter()
-        .filter(|line| {
-            let Some(rest) = line.trim_start().strip_prefix("running ") else {
-                return false;
-            };
-            let mut words = rest.split_whitespace();
-            words
-                .next()
-                .is_some_and(|count| count.parse::<usize>().is_ok())
-                && matches!(words.next(), Some("test" | "tests"))
-        })
-        .count();
-    let cut_off_binaries = started_binaries.saturating_sub(binaries);
     if cut_off_binaries == 1 {
         incomplete.push("1 test binary was cut off before reporting a result".to_string());
     } else if cut_off_binaries > 1 {
@@ -861,6 +1008,8 @@ fn trim_trailing_lines(input: &str) -> String {
 pub struct TestVerdict {
     pub required: Vec<usize>,
     pub empty_results: Vec<usize>,
+    /// Inclusive end of a failure summary already placed before other output.
+    pub leading_failure_end: Option<usize>,
 }
 
 pub fn test_verdict(lines: &[&str]) -> Option<TestVerdict> {
@@ -877,9 +1026,14 @@ pub fn test_verdict(lines: &[&str]) -> Option<TestVerdict> {
     let mut names = std::collections::HashMap::<_, [usize; 3]>::new();
     let mut locations = HashSet::new();
     let failure_headers = failure_list_headers(lines);
+    let successes = success_output_mask(lines, &failure_headers);
     let mut in_failure_list = false;
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
+        if successes[index] {
+            in_failure_list = false;
+            continue;
+        }
         if failure_headers[index] {
             in_failure_list = true;
             continue;
@@ -912,28 +1066,61 @@ pub fn test_verdict(lines: &[&str]) -> Option<TestVerdict> {
             required.push(index);
         }
     }
-    if let Some(bounded) = bounded_failure_verdict_lines(lines) {
+    if let Some(bounded) = bounded_failure_verdict_lines(lines, &failure_headers, &successes) {
         required.extend(bounded);
         required.sort_unstable();
         required.dedup();
     }
+    let leading_failure_end = if failure_headers[0] || libtest_stdout_name(lines[0]).is_some() {
+        lines
+            .iter()
+            .enumerate()
+            .find(|(index, line)| {
+                !successes[*index] && line.trim_start().starts_with("test result:")
+            })
+            .and_then(|(first, _)| {
+                failure_headers[..first]
+                    .iter()
+                    .any(|header| *header)
+                    .then_some(first)
+            })
+            .and_then(|first| {
+                lines[first..]
+                    .iter()
+                    .enumerate()
+                    .take_while(|(_, line)| line.trim_start().starts_with("test result: FAILED."))
+                    .last()
+                    .map(|(offset, _)| first + offset)
+            })
+    } else {
+        None
+    };
     Some(TestVerdict {
         required,
         empty_results,
+        leading_failure_end,
     })
 }
 
-fn bounded_failure_verdict_lines(lines: &[&str]) -> Option<Vec<usize>> {
+fn bounded_failure_verdict_lines(
+    lines: &[&str],
+    failure_headers: &[bool],
+    successes: &[bool],
+) -> Option<Vec<usize>> {
     let mut required = Vec::new();
     let mut in_section = false;
     let mut in_list = false;
     let mut section_lines = 0;
     let mut detail_lines = 0;
     let mut bytes = 0;
-    let failure_headers = failure_list_headers(lines);
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if line.starts_with("---- ") && line.ends_with(" stdout ----") {
+        if successes[index] {
+            in_section = false;
+            in_list = false;
+            continue;
+        }
+        if libtest_stdout_name(line).is_some() {
             in_section = true;
             in_list = false;
             section_lines = 0;
@@ -959,12 +1146,7 @@ fn bounded_failure_verdict_lines(lines: &[&str]) -> Option<Vec<usize>> {
                 return None;
             }
         }
-        if in_section
-            || in_list
-            || trimmed.starts_with("test result:")
-            || trimmed.starts_with("cargo test total:")
-            || trimmed.starts_with("error: test failed, to rerun")
-        {
+        if in_section || in_list {
             bytes += line.len() + 1;
             if bytes > FAILURE_DETAIL_BYTES {
                 return None;
@@ -981,6 +1163,10 @@ fn is_nextest_verdict(line: &str) -> bool {
         .any(|prefix| line.starts_with(prefix))
 }
 
+fn libtest_stdout_name(line: &str) -> Option<&str> {
+    line.strip_prefix("---- ")?.strip_suffix(" stdout ----")
+}
+
 fn failure_name(line: &str, in_failure_list: bool) -> Option<&str> {
     if let Some(name) = line
         .strip_prefix("test ")
@@ -988,10 +1174,7 @@ fn failure_name(line: &str, in_failure_list: bool) -> Option<&str> {
     {
         return Some(name);
     }
-    if let Some(name) = line
-        .strip_prefix("---- ")
-        .and_then(|line| line.strip_suffix(" stdout ----"))
-    {
+    if let Some(name) = libtest_stdout_name(line) {
         return Some(name);
     }
     if line.starts_with("FAIL [") || line.starts_with("TIMEOUT [") {
@@ -1105,6 +1288,62 @@ mod tests {
     }
 
     #[test]
+    fn cargo_test_show_output_prioritizes_the_only_failure() {
+        // A long event dump and verbose successful stdout both exceed the
+        // space reserved for the failure preview.
+        let raw = include_str!("../../tests/fixtures/cargo_test_show_output.txt")
+            .replace("{SUCCESS_OUTPUT}", &"family inventory row\n".repeat(150))
+            .replace(
+                "{EVENTS}",
+                &"LogEvent { outcome: interrupted }, ".repeat(60),
+            );
+        let registry = build_registry(builtin_filters::ALL, None, None);
+        let result = compress_with_registry_exit_code(
+            "bash scripts/linux-preflight.sh",
+            &raw,
+            Some(101),
+            &registry,
+        );
+
+        let failed = "store_actor::differential::warm::startup_shapes::startup_request_shape_warm_spends_its_budget_on_the_newest_idle_heads";
+        assert!(result.bounded_cargo_test_details);
+        assert_eq!(result.dropped_by_class.get(&DropClass::Failure), Some(&1));
+        assert!(result
+            .text
+            .starts_with(&format!("---- {failed} stdout ----\n")));
+        let (failure, context) = result.text.split_once("successes:\n").unwrap();
+        assert!(failure.contains("startup_shapes.rs:83:9:"));
+        assert!(failure.contains("expected one warm-pass summary, got [LogEvent"));
+        assert!(failure.contains("...<truncated "));
+        assert!(failure.contains(&format!(
+            "failures:\n    {failed}\ntest result: FAILED. 1448 passed; 1 failed;"
+        )));
+        assert!(!failure.contains("test result: ok."));
+        assert!(context.contains("served: compared 42 rows"));
+        assert!(context.contains("readers shared one load"));
+        assert!(context.contains("route opener panicked"));
+        assert!(context.contains("test result: ok. 143 passed; 0 failed;"));
+        assert!(result
+            .text
+            .contains("cargo test total: 1814 passed, 1 failed, 13 ignored across 3 binaries"));
+        assert!(result
+            .text
+            .ends_with("lib/bin executed=1814 ignored=13 excluded=0 binaries=3"));
+
+        let lines: Vec<_> = result.text.lines().collect();
+        let verdict = test_verdict(&lines).unwrap();
+        let kept: Vec<_> = verdict.required.iter().map(|&index| lines[index]).collect();
+        assert!(kept
+            .iter()
+            .any(|line| line.starts_with("expected one warm-pass summary")));
+        assert!(kept.contains(&"failures:"));
+        assert!(!kept
+            .iter()
+            .any(|line| line.contains("---- account_routing::")
+                || line.contains("panicked at account_routing_transport_tests.rs")));
+    }
+
+    #[test]
     fn cargo_test_reserves_final_line_before_spending_detail_budget() {
         let final_line = format!("warning: final status {}", "x".repeat(1100));
         let raw = format!("{HOST_SUPERVISOR_FAILURES}{final_line}\n");
@@ -1180,19 +1419,26 @@ error: could not compile `demo` (lib test) due to 1 previous error
 
     #[test]
     fn cargo_test_sums_results_even_when_output_is_wrapped() {
-        let output = "runner: cargo test\nrunning 2 tests\ntest result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\nrunning 1 test\ntest result: FAILED. 1 passed; 1 failed; 2 ignored; 0 measured; 0 filtered out\n";
+        // libtest's `running N tests` counts every test it lists, ignored ones included.
+        let output = "runner: cargo test\nrunning 3 tests\ntest result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\nrunning 4 tests\ntest result: FAILED. 1 passed; 1 failed; 2 ignored; 0 measured; 0 filtered out\n";
 
         assert!(CargoCompressor.matches_output(output));
         let result = compress_test(output, Some(101));
 
-        assert!(result
-            .text
-            .contains("cargo test total: 3 passed, 1 failed, 3 ignored across 2 binaries"));
+        assert!(
+            result
+                .text
+                .lines()
+                .any(|line| line
+                    == "cargo test total: 3 passed, 1 failed, 3 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
     }
 
     #[test]
     fn cargo_test_total_marks_binaries_that_failed_to_compile() {
-        let output = "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\nrunning 2 tests\ntest result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\nerror: could not compile `broken` (bin test) due to 1 previous error\n";
+        let output = "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\nrunning 3 tests\ntest result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\nerror: could not compile `broken` (bin test) due to 1 previous error\n";
 
         let result = compress_test(output, Some(101));
 
@@ -1202,6 +1448,7 @@ error: could not compile `demo` (lib test) due to 1 previous error
         assert!(result
             .text
             .contains("incomplete: one or more test binaries failed to compile"));
+        assert!(!result.text.contains("cut off"), "{}", result.text);
     }
 
     #[test]
@@ -1216,6 +1463,247 @@ error: could not compile `demo` (lib test) due to 1 previous error
         assert!(result
             .text
             .contains("incomplete: 1 test binary was cut off before reporting a result"));
+    }
+
+    #[test]
+    fn cargo_test_total_keeps_finished_binaries_after_abort() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/example-123)\n",
+            "\nrunning 20 tests\n",
+            "     Running tests/foo.rs (target/debug/deps/foo-456)\n",
+            "\nrunning 3 tests\n",
+            "\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "error: 1 target failed:\n    `--lib`\n",
+        );
+
+        let result = compress_test(output, Some(101));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 3 passed, 0 failed, 0 ignored across 1 binary (incomplete: 1 test binary was cut off before reporting a result)"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_keeps_finished_binaries_around_abort() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/example-123)\n",
+            "\nrunning 2 tests\n",
+            "\ntest result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n",
+            "     Running tests/foo.rs (target/debug/deps/foo-456)\n",
+            "\nrunning 20 tests\n",
+            "   Doc-tests example\n",
+            "\nrunning 3 tests\n",
+            "\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "error: 1 target failed:\n    `--test foo`\n",
+        );
+
+        let result = compress_test(output, Some(101));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 4 passed, 0 failed, 1 ignored across 2 binaries (incomplete: 1 test binary was cut off before reporting a result)"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_marks_nested_test_without_a_result_as_cut_off() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/aft_shell-123)\n",
+            "\nrunning 354 tests\n",
+            "\nrunning 1 test\n",
+            "test launch::tests::parent_death_before_release_kills_the_suspended_target ... ok\n",
+            "\ntest result: ok. 339 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out\n",
+            "     Running tests/probe_release_isolation.rs (target/debug/deps/probe_release_isolation-456)\n",
+            "\nrunning 2 tests\n",
+            "\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+        );
+
+        let result = compress_test(output, Some(0));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 341 passed, 0 failed, 15 ignored across 2 binaries (incomplete: 1 test binary was cut off before reporting a result)"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_does_not_count_nested_test_result() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/aft_shell-123)\n",
+            "\nrunning 354 tests\n",
+            "\nrunning 1 test\n",
+            "test launch::tests::parent_death_before_release_kills_the_suspended_target ... ok\n",
+            "\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "\ntest result: ok. 339 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out\n",
+            "     Running tests/probe_release_isolation.rs (target/debug/deps/probe_release_isolation-456)\n",
+            "\nrunning 2 tests\n",
+            "\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+        );
+
+        let result = compress_test(output, Some(0));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 341 passed, 0 failed, 15 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_excludes_child_cargo_result_when_parent_finishes() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/example-123)\n",
+            "\nrunning 3 tests\n",
+            "     Running tests/child.rs (target/debug/deps/child-456)\n",
+            "\nrunning 1 test\n",
+            "\ntest result: ok. 1 passed; 0 failed; 0 ignored\n",
+            "\ntest result: ok. 2 passed; 0 failed; 1 ignored\n",
+            "   Doc-tests example\n",
+            "\nrunning 2 tests\n",
+            "\ntest result: ok. 2 passed; 0 failed; 0 ignored\n",
+        );
+
+        let result = compress_test(output, Some(0));
+
+        assert!(
+            result
+                .text
+                .lines()
+                .any(|line| line
+                    == "cargo test total: 4 passed, 0 failed, 1 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_keeps_child_cargo_result_when_parent_aborts() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/example-123)\n",
+            "\nrunning 3 tests\n",
+            "\nrunning 1 test\n",
+            "     Running tests/child.rs (target/debug/deps/child-456)\n",
+            "\ntest result: ok. 1 passed; 0 failed; 0 ignored\n",
+            "error: test failed, to rerun pass `--lib`\n",
+        );
+
+        let result = compress_test(output, Some(101));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 1 passed, 0 failed, 0 ignored across 1 binary (incomplete: 1 test binary was cut off before reporting a result)"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_uses_outer_result_when_child_runs_the_same_number_of_tests() {
+        let output = concat!(
+            "running 1 test\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+            "running 1 test\n",
+            "running 1 test\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+            "test result: ok. 0 passed; 0 failed; 1 ignored\n",
+        );
+
+        assert!(compress_test(output, Some(0)).text.lines().any(
+            |line| line == "cargo test total: 1 passed, 0 failed, 1 ignored across 2 binaries"
+        ));
+    }
+
+    #[test]
+    fn cargo_test_total_leaves_later_start_open_when_earlier_start_matches() {
+        let output = concat!(
+            "running 3 tests\n",
+            "running 2 tests\n",
+            "test result: ok. 3 passed; 0 failed; 0 ignored\n",
+            "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+            "running 1 test\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+        );
+
+        let result = compress_test(output, Some(0));
+
+        assert!(
+            result
+                .text
+                .lines()
+                .any(|line| line
+                    == "cargo test total: 3 passed, 0 failed, 0 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_marks_outer_run_without_its_own_result_as_cut_off() {
+        let output = concat!(
+            "running 1 test\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+            "running 2 tests\n",
+            "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+            "running 20 tests\n",
+            "running 1 test\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+        );
+
+        assert!(compress_test(output, Some(101)).text.lines().any(|line| line
+            == "cargo test total: 4 passed, 0 failed, 0 ignored across 3 binaries (incomplete: 1 test binary was cut off before reporting a result)"));
+    }
+
+    #[test]
+    fn cargo_test_total_ignores_cargo_runner_line_arriving_after_result() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/aft_shell-123)\n",
+            "\nrunning 354 tests\n",
+            "\ntest result: ok. 339 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out\n",
+            "\nrunning 2 tests\n",
+            "\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "     Running tests/probe_release_isolation.rs (target/debug/deps/probe_release_isolation-456)\n",
+        );
+
+        let result = compress_test(output, Some(0));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 341 passed, 0 failed, 15 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_ignores_launcher_between_its_start_and_result() {
+        let output = concat!(
+            "running 3 tests\n",
+            "     Running unittests src/lib.rs (target/debug/deps/example-123)\n",
+            "test result: ok. 3 passed; 0 failed; 0 ignored\n",
+            "     Running tests/foo.rs (target/debug/deps/foo-456)\n",
+            "running 2 tests\n",
+            "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+        );
+
+        let result = compress_test(output, Some(0));
+
+        assert!(
+            result
+                .text
+                .lines()
+                .any(|line| line
+                    == "cargo test total: 5 passed, 0 failed, 0 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
     }
 
     #[test]

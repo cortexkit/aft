@@ -43,12 +43,12 @@ async fn bash_status_and_watch_show_the_persisted_remote_phase_after_a_restart()
             );
             assert!(status.starts_with(&header), "{status}");
             assert!(
-                status.lines().next().unwrap().ends_with(" s, position 1)"),
+                status.lines().next().unwrap().ends_with(" s)"),
                 "{status}"
             );
             let last = watch.lines().last().unwrap();
             assert!(
-                last.starts_with("Queued on the runner (") && last.ends_with(" s, position 1)."),
+                last.starts_with("Queued on the runner (") && last.ends_with(" s)."),
                 "{watch}"
             );
         }
@@ -137,19 +137,19 @@ async fn runon_capture_recovered_terminal_status_omits_in_flight_warning() {
 
 #[tokio::test]
 async fn runon_explicit_timeout_prevents_a_hinted_retry_at_the_queue_deadline() {
-    let daemon = daemon(retry_backoff_script(true, 30_000), "exec-remote/v1").await;
+    let daemon = daemon(retry_backoff_script(true, 300_000), "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let mut clock = PausedDrainingClock::new(dir.path());
     let registry = registry();
     let task = start_runon_retry(&registry, dir.path(), daemon.connection().clone());
     let first = clock.now();
-    clock.expect_sleep(first, first + 30_000).await;
+    clock.expect_sleep(first, first + 300_000).await;
     let runs = exec_runs(&daemon);
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0]["timeout"], 30);
-    assert_eq!(runs[0]["queue_wait_limit_s"], 30);
+    assert_eq!(runs[0]["queue_wait_limit_s"], 300);
 
-    clock.advance(29_999);
+    clock.advance(299_999);
     assert_eq!(exec_runs(&daemon).len(), 1, "must honour the runner's hint");
     clock.advance(1);
     let done = terminal(&registry, &task).await;
@@ -819,7 +819,7 @@ async fn capped_promotion_reports_queued_remote_job() {
         reply.data["output"]
             .as_str()
             .unwrap()
-            .contains("Phase: queued at position 9"),
+            .contains("Phase: queued on ck-motor (no output yet)"),
         "{reply:?}"
     );
     assert_eq!(runner_cancels(&daemon), 0);
@@ -1092,6 +1092,9 @@ async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
     })
     .await;
     assert_completion(replayed);
+    let mut replayed_watch = restarted.observed_status(task_id, "session", 4096).unwrap();
+    restarted.apply_terminal_watch_preview("session", &mut replayed_watch);
+    assert_one_refusal("replayed watch preview", &replayed_watch.output_preview);
     assert!(!marker.exists(), "a refused runon must never spawn locally");
     assert!(
         exec_runs(&background_daemon).is_empty() && exec_runs(&foreground_daemon).is_empty(),

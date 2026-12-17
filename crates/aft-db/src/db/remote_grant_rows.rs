@@ -121,13 +121,27 @@ pub fn save(
     label: &str,
     card_ref: &str,
 ) -> rusqlite::Result<String> {
+    super::grant_ids::write(conn, |conn| {
+        save_in_transaction(conn, key, folder, mode, label, card_ref)
+    })
+}
+
+fn save_in_transaction(
+    conn: &Connection,
+    key: &Key,
+    folder: &str,
+    mode: Mode,
+    label: &str,
+    card_ref: &str,
+) -> rusqlite::Result<String> {
     conn.execute_batch(DDL)?;
+    let id = super::grant_ids::remote(conn)?;
     // A relocated folder inherits neither the authority nor the id of the old
     // grant. At the same path, refresh the row only for an actual upgrade.
     conn.query_row(
         "INSERT INTO remote_folder_grants AS saved
          (id, pairing_id, caller_id, project_id, root_kind, root_key, folder, mode, label, granted_at_ms, card_ref)
-         VALUES ('aftrg_' || lower(hex(randomblob(16))), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+          VALUES (?11, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT (pairing_id, caller_id, project_id, root_kind, root_key) DO UPDATE SET
              id=CASE WHEN saved.folder=excluded.folder THEN saved.id ELSE excluded.id END,
              folder=excluded.folder,
@@ -138,7 +152,7 @@ pub fn save(
          WHERE saved.folder<>excluded.folder OR (saved.mode='read' AND excluded.mode='read_write')
          RETURNING id",
         params![key.pairing_id, key.caller_id, key.project_id, key.root_kind, key.root_key,
-            folder, mode.as_str(), label, crate::db::call_ledger::now_ms(), card_ref],
+             folder, mode.as_str(), label, crate::db::call_ledger::now_ms(), card_ref, id],
         |row| row.get(0),
     ).optional()?.map_or_else(|| {
         conn.query_row(
@@ -197,9 +211,32 @@ pub fn folder(conn: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
 }
 
 pub fn revoke(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    Ok(matches!(
+        revoke_through(conn, id, None)?,
+        super::access_grant_rows::Revoke::Revoked(())
+    ))
+}
+
+pub fn revoke_through(
+    conn: &Connection,
+    id: &str,
+    requested_at_ms: Option<i64>,
+) -> rusqlite::Result<super::access_grant_rows::Revoke<()>> {
     if !id.starts_with("aftrg_") || !present(conn)? {
-        return Ok(false);
+        return Ok(super::access_grant_rows::Revoke::NotFound);
     }
-    conn.execute("DELETE FROM remote_folder_grants WHERE id=?1", [id])
-        .map(|count| count != 0)
+    let timestamp = if requested_at_ms.is_some() {
+        conn.query_row(
+            "SELECT granted_at_ms FROM remote_folder_grants WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    super::access_grant_rows::revoke_through(timestamp, requested_at_ms, || {
+        conn.execute("DELETE FROM remote_folder_grants WHERE id=?1", [id])
+            .map(|count| count != 0)
+    })
 }

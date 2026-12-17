@@ -4,13 +4,14 @@ use std::path::{Path, PathBuf};
 use crate::access_policy::{
     self, AccessDecision, AccessDenial, AccessOperation, AccessPolicy, GrantKind, OutsideRoots,
 };
+use crate::config::SandboxMode;
 use crate::policy_path::{
     canonicalize_with_link_budget, is_link_loop, resolve_read_path, try_policy_path,
     ReadPathResolution,
 };
 use crate::protocol::Response;
 
-use super::{AppContext, ReadPathPurpose};
+use super::{revoke_policy::StoredPolicy, AppContext, ReadPathPurpose};
 
 impl AppContext {
     /// Validate a read path. Saved tool results, registered bash output and a task's
@@ -193,12 +194,12 @@ impl super::AppContext {
         local_shell: bool,
     ) -> Result<(), Response> {
         use crate::access_policy::AskRoute;
-        use crate::bash_permissions::PermissionKind::ExternalDirectory;
+        use crate::bash_permissions::{PermissionAsk, PermissionKind::ExternalDirectory};
 
-        let has_targets = asks
+        let has_external_targets = asks
             .iter()
             .any(|ask| ask.kind == ExternalDirectory && !ask.targets.is_empty());
-        if !has_targets {
+        if !has_external_targets && !asks.iter().any(PermissionAsk::has_refusal_only_targets) {
             return Ok(());
         }
         let config = self.config();
@@ -212,7 +213,7 @@ impl super::AppContext {
         if rule == OutsideRoots::Ask || (!local_shell && rule != OutsideRoots::Deny) {
             return Ok(());
         }
-        if rule == OutsideRoots::Deny && !has_targets {
+        if rule != OutsideRoots::Deny && !has_external_targets {
             return Ok(());
         }
         if rule == OutsideRoots::Allow
@@ -234,7 +235,7 @@ impl super::AppContext {
         if rule == OutsideRoots::Deny {
             for target in asks
                 .iter()
-                .filter(|ask| ask.kind == ExternalDirectory)
+                .filter(|ask| ask.kind == ExternalDirectory || ask.has_refusal_only_targets())
                 .flat_map(|ask| &ask.targets)
             {
                 if policy.decide_capability(
@@ -281,6 +282,7 @@ impl super::AppContext {
         let policy = self.access_policy(req_id)?;
         let named = asks
             .iter()
+            .filter(|ask| !ask.has_refusal_only_targets())
             .flat_map(|ask| &ask.targets)
             .map(|target| (target, false));
         for (target, captured) in named.chain(omitted.iter().map(|target| (target, true))) {
@@ -334,6 +336,15 @@ impl super::AppContext {
         &self,
         req_id: &str,
     ) -> Result<crate::access_policy::AccessPolicy, crate::protocol::Response> {
+        self.build_access_policy_snapshot(req_id, None)
+            .map(|(policy, _)| policy)
+    }
+
+    pub(super) fn build_access_policy_snapshot(
+        &self,
+        req_id: &str,
+        requested: Option<&access_policy::AccessGrant>,
+    ) -> Result<(AccessPolicy, bool), Response> {
         #[cfg(any(test, feature = "test-support"))]
         super::policy_load_probe::policy(req_id);
         let config = self.config();
@@ -371,48 +382,12 @@ impl super::AppContext {
             .map(PathBuf::from)
             .unwrap_or_default();
         let storage = self.storage_dir();
-        let (grants, mode, worker) = if let Some(scope) = crate::access_policy::current_scope() {
-            #[cfg(any(test, feature = "test-support"))]
-            super::policy_load_probe::grants(req_id);
-            match self.db() {
-                Some(db) => {
-                    let conn = db.lock().map_err(|_| {
-                        crate::protocol::Response::error(
-                            req_id,
-                            "grants_unavailable",
-                            "grant database lock poisoned",
-                        )
-                    })?;
-                    let grants =
-                        crate::db::access_grants::list(&conn, &scope).map_err(|error| {
-                            crate::protocol::Response::error(
-                                req_id,
-                                "grants_unavailable",
-                                error.to_string(),
-                            )
-                        })?;
-                    let mode = crate::db::access_grants::mode(&conn, &scope).map_err(|error| {
-                        crate::protocol::Response::error(
-                            req_id,
-                            "grants_unavailable",
-                            error.to_string(),
-                        )
-                    })?;
-                    let worker =
-                        crate::db::access_grants::is_worker(&conn, &scope).map_err(|error| {
-                            crate::protocol::Response::error(
-                                req_id,
-                                "grants_unavailable",
-                                error.to_string(),
-                            )
-                        })?;
-                    (grants, mode, worker)
-                }
-                None => (Vec::new(), Default::default(), false),
-            }
-        } else {
-            (Vec::new(), Default::default(), false)
-        };
+        let StoredPolicy {
+            grants,
+            mode,
+            worker,
+            person_could_cover,
+        } = self.stored_policy_for_revoke_gate(req_id, requested)?;
         let elicitation = matches!(
             crate::access_policy::current_ask_route(),
             crate::access_policy::AskRoute::Elicitation { .. }
@@ -457,7 +432,7 @@ impl super::AppContext {
                     policy.outside = AccessDecision::Ask;
                 }
             }
-            policy
+            (policy, person_could_cover)
         };
         if crate::bounded_io::current().is_some() {
             crate::bounded_io::run(Path::new("."), None, move |_| Ok(build())).map_err(|error| {
@@ -498,15 +473,16 @@ pub(super) fn current_call_is_worker(ctx: &super::AppContext) -> bool {
     crate::db::access_grants::is_worker(&conn, &scope).unwrap_or(false)
 }
 
-pub(super) fn worker_control_mode(
-    ctx: &super::AppContext,
-    worker: bool,
-) -> Option<crate::config::SandboxMode> {
+pub(super) fn worker_control_mode(ctx: &super::AppContext, worker: bool) -> Option<SandboxMode> {
     worker.then(|| {
         let principal = crate::sandbox_spawn::current_authenticated_principal();
-        crate::sandbox_spawn::with_worker_jail(true, || {
-            crate::sandbox_spawn::effective_sandbox_mode(ctx, &principal)
-        })
+        if crate::sandbox_spawn::principal_requires_strict(&principal) {
+            SandboxMode::Strict
+        } else {
+            // The native launcher can fall back to Off when its backend is
+            // unavailable. That must not relax in-process file authorization.
+            ctx.config().sandbox.profile.worker
+        }
     })
 }
 
@@ -843,8 +819,10 @@ mod tests {
         let root = dir.path().canonicalize().unwrap().join("project");
         let private = root.join("private");
         let public = root.join("public");
+        let assets = root.join("assets");
         std::fs::create_dir_all(&private).unwrap();
-        std::fs::create_dir_all(&public).unwrap();
+        std::fs::create_dir_all(public.join("assets")).unwrap();
+        std::fs::create_dir(&assets).unwrap();
         let blocked = private.join("denied.txt");
         std::fs::File::create(&blocked).unwrap();
         let ctx = super::super::AppContext::new(
@@ -863,6 +841,16 @@ mod tests {
         let denied = ctx
             .check_shell_escape_targets("escape", &asks, &omitted)
             .expect_err("the recursive source contains a protected descendant");
+        assert_eq!(denied.data["code"], "path_access_denied");
+
+        let protected_landing = public.join("assets/denied.txt");
+        std::fs::File::create(&protected_landing).unwrap();
+        ctx.update_config(|cfg| cfg.sandbox.read_deny.push(protected_landing));
+        let (asks, omitted) =
+            capture_omitted_targets(|| scan_with_project_root("cp -r assets public", &root, &root));
+        let denied = ctx
+            .check_shell_escape_targets("escape", &asks, &omitted)
+            .expect_err("the landing tree contains a protected descendant");
         assert_eq!(denied.data["code"], "path_access_denied");
     }
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::helpers::inspect_retrying_once_if;
 
 fn write_rust_workspace(outside: &Path) -> PathBuf {
     write_file(
@@ -103,20 +104,26 @@ fn saved_external_rust_errors_stay_in_the_approved_scope() {
     let (_temp, root) = fixture_project();
     let approved = root.with_file_name("external-rust-workspace");
     let file = write_rust_workspace(&approved);
-    std::fs::write(&file, "pub fn side() -> u32 { \"not a number\" }\n").unwrap();
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    assert!(std::process::Command::new(&cargo)
-        .current_dir(&approved)
-        .args(["generate-lockfile", "--offline"])
-        .status()
-        .unwrap()
-        .success());
+    write_file(
+        &approved,
+        "Cargo.lock",
+        "version = 4\n[[package]]\nname = \"side\"\nversion = \"0.1.0\"\n",
+    );
 
     let ctx = configured_context(&root);
-    ctx.lsp()
-        .override_binary(ServerKind::Rust, fake_server_path());
-    ctx.lsp().set_extra_env("AFT_FAKE_LSP_PULL", "1");
-    ctx.lsp().set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
+    {
+        let fake = fake_server_path();
+        let mut lsp = ctx.lsp();
+        lsp.override_binary(ServerKind::Rust, fake.clone());
+        lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
+        lsp.set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
+        // Inspect runs Cargo itself. Script that report and the version probe so
+        // the saved-check assertion does not depend on toolchain startup time.
+        lsp.set_extra_env("CARGO", fake.to_str().unwrap());
+        lsp.set_extra_env("RUSTC", fake.to_str().unwrap());
+        lsp.set_extra_env("AFT_FAKE_CARGO_CHECK", "1");
+        lsp.set_extra_env("AFT_FAKE_CARGO_CHECK_ERROR_FILE", "crates/side/src/lib.rs");
+    }
 
     let session = "chat-with-saved-external-rust-check";
     let request = |id, scoped| {
@@ -143,11 +150,16 @@ fn saved_external_rust_errors_stay_in_the_approved_scope() {
 
     let scoped = request("scoped-saved-error", true);
     let file_display = diagnostic_path(&crate::helpers::canonicalize_like_product(&file));
+    assert_eq!(scoped["inspect_terminal"], "fresh", "{scoped:#}");
     assert!(
-        diagnostic_messages_for(&scoped, &file_display)
-            .iter()
-            .any(|message| message.contains("mismatched types")),
-        "approved scoped inspect must see the compiler diagnostic: {scoped:#}"
+        scoped["details"]["diagnostics"]
+            .as_array()
+            .is_some_and(|diagnostics| diagnostics.iter().any(|row| {
+                row["file"] == file_display
+                    && row["message"] == "mismatched types"
+                    && row["source"] == "cargo check (aft_inspect)"
+            })),
+        "approved scoped inspect must see the explicit Cargo diagnostic: {scoped:#}"
     );
     assert!(
         rust_readiness::has_saved_compiler_check(&scoped["summary"]["diagnostics"]),
@@ -290,6 +302,212 @@ fn scoped_diagnostics_explains_external_python_workspace() {
         "{text}"
     );
     assert!(!text.contains("no project file"), "{text}");
+}
+
+const SWIFT_TESTS_SCOPE: &str = "../sibling-checkout/DerivedData/WatchReplay/Tests";
+const SWIFT_FILE_SCOPE: &str = "../sibling-checkout/DerivedData/WatchReplay/Tests/Mutex.swift";
+
+fn ignored_sibling_swift_package() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let (temp, root) = fixture_project();
+    write_file(&root, "README.md", "# Session project\n");
+    let sibling = root.with_file_name("sibling-checkout");
+    write_file(&sibling, ".gitignore", "/DerivedData/\n");
+    let package = sibling.join("DerivedData/WatchReplay");
+    write_file(
+        &package,
+        "Package.swift",
+        "// swift-tools-version: 5.9\nimport PackageDescription\n\
+         let package = Package(name: \"WatchReplay\", targets: [\n\
+         .testTarget(name: \"WatchReplayTests\", path: \"Tests\")])\n",
+    );
+    let swift = write_file(
+        &package,
+        "Tests/Mutex.swift",
+        "import XCTest\nfinal class MutexTests: XCTestCase { func testMutex() {} }\n",
+    );
+    for args in [
+        &["init", "--quiet"][..],
+        &[
+            "check-ignore",
+            "--quiet",
+            "DerivedData/WatchReplay/Tests/Mutex.swift",
+        ],
+    ] {
+        let mut git = std::process::Command::new("git");
+        crate::test_helpers::apply_hermetic_git_env(git.current_dir(&sibling));
+        let output = git.args(args).output().expect("run fixture git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+    let swift = crate::helpers::canonicalize_like_product(&swift);
+    (temp, root, swift)
+}
+
+fn swift_report_missed_budget(response: &Value, swift: &str) -> bool {
+    response["success"] == true
+        && response["inspect_terminal"] == "partial"
+        && response["complete"] == false
+        && response["gaps"].as_array().is_some_and(|gaps| {
+            matches!(gaps.as_slice(), [gap] if gap["kind"] == "uncovered_file"
+                && gap["file"] == swift
+                && gap["cause"]["producer"] == "sourcekit-lsp"
+                && gap["cause"]["reason"]
+                    == "no diagnostics for the current file content arrived in time; retry aft_inspect")
+        })
+}
+
+#[test]
+fn scoped_diagnostics_retries_a_late_swift_report_in_ignored_sibling_directory() {
+    use lsp_types::request::HoverRequest;
+    use lsp_types::{HoverParams, Position, TextDocumentIdentifier, TextDocumentPositionParams};
+
+    let (_temp, root, swift) = ignored_sibling_swift_package();
+    let ready = root.join("held-swift-publish");
+    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
+    {
+        let mut lsp = ctx.lsp();
+        lsp.override_binary(ServerKind::SourceKit, fake_server_path());
+        lsp.set_extra_env("AFT_FAKE_LSP_OPEN_BURST_READY", ready.to_str().unwrap());
+        lsp.set_extra_env("AFT_FAKE_LSP_OPEN_BURST_COUNT", "1");
+    }
+
+    let mut attempts = 0;
+    let (response, retried) = inspect_retrying_once_if(
+        || {
+            attempts += 1;
+            if attempts == 2 {
+                // The fake withholds didOpen's report until a hover releases it.
+                // Release it only after the first inspect returns the budget gap.
+                assert!(ready.is_file(), "the fake must have received didOpen");
+                let config = ctx.config().clone();
+                ctx.lsp()
+                    .client_for_file_mut(&swift, &config)
+                    .expect("running Swift checker")
+                    .send_request::<HoverRequest>(HoverParams {
+                        text_document_position_params: TextDocumentPositionParams::new(
+                            TextDocumentIdentifier::new(file_uri(&swift).parse().unwrap()),
+                            Position::new(0, 0),
+                        ),
+                        work_done_progress_params: Default::default(),
+                    })
+                    .expect("release the held Swift report");
+            }
+            inspect_tool_call_outside(
+                &ctx,
+                json!({
+                    "id": format!("inspect-swift-directory-{attempts}"),
+                    "command": "inspect",
+                    "sections": "diagnostics",
+                    "scope": SWIFT_TESTS_SCOPE,
+                }),
+            )
+        },
+        |first| {
+            assert_eq!(first["scope_files"], 1, "{first:#}");
+            assert_eq!(
+                first["text"].as_str().and_then(|text| text.lines().next()),
+                Some("PARTIAL: Diagnostics: couldn't confirm the files are current. Retry."),
+                "{first:#}"
+            );
+            swift_report_missed_budget(first, &diagnostic_path(&swift))
+        },
+    );
+    assert!(retried, "expected the exact Swift budget gap: {response:#}");
+    assert_eq!(attempts, 2);
+    assert_eq!(response["inspect_terminal"], "fresh", "{response:#}");
+    assert_eq!(response["scope_files"], 1, "{response:#}");
+    assert!(
+        diagnostic_messages_for(&response, &diagnostic_path(&swift))
+            .iter()
+            .any(|message| message == "test diagnostic error"),
+        "{response:#}"
+    );
+}
+
+#[test]
+fn scoped_diagnostics_names_swift_in_ignored_sibling_package() {
+    if aft::lsp::registry::resolve_lsp_binary("sourcekit-lsp", None, &[]).is_none() {
+        eprintln!("SKIP scoped_diagnostics_names_swift_in_ignored_sibling_package: SourceKit-LSP is unavailable");
+        return;
+    }
+    let (_temp, root, swift) = ignored_sibling_swift_package();
+    let swift = diagnostic_path(&swift);
+    let mut aft = crate::helpers::AftProcess::spawn();
+    let configured = aft.send(
+        &json!({
+            "id": "configure-swift-sibling",
+            "command": "configure",
+            "harness": "opencode",
+            "project_root": root,
+            "config": crate::helpers::user_config(json!({
+                "indexes": {"trigram": false, "semantic": false, "callgraph": false},
+            })),
+        })
+        .to_string(),
+    );
+    assert_eq!(configured["success"], true, "{configured:#}");
+
+    let replies = [
+        ("swift-tests-directory", SWIFT_TESTS_SCOPE),
+        ("swift-test-file", SWIFT_FILE_SCOPE),
+    ]
+    .map(|(id, scope)| {
+        let (response, _) = inspect_retrying_once_if(
+            || {
+                let response = aft.send(
+                    &json!({
+                        "id": id,
+                        "command": "tool_call",
+                        "name": "aft_inspect",
+                        "arguments": {"scope": scope, "sections": "diagnostics", "topK": 1},
+                    })
+                    .to_string(),
+                );
+                println!("{id}: {}", response["text"].as_str().unwrap_or_default());
+                response
+            },
+            |response| swift_report_missed_budget(response, &swift),
+        );
+        response
+    });
+    for response in replies {
+        assert_eq!(response["success"], true, "{response:#}");
+        assert_eq!(response["scope_files"], 1, "{response:#}");
+        let text = response["text"].as_str().expect("rendered diagnostics");
+        match response["inspect_terminal"].as_str() {
+            Some("partial") => {
+                assert_eq!(response["complete"], false, "{response:#}");
+                // An unchecked file must read as unknown, never as zero errors.
+                assert!(
+                    response["summary"]["diagnostics"]["errors"].is_null(),
+                    "{response:#}"
+                );
+                assert!(
+                    text.starts_with("PARTIAL: Swift wasn't checked for errors"),
+                    "{text}\n{response:#}"
+                );
+                assert!(
+                    response["gaps"].as_array().unwrap().iter().any(|gap| {
+                        gap["kind"] == "uncovered_file"
+                            && gap["file"] == swift
+                            && gap["cause"]["producer"] == "sourcekit-lsp"
+                            && gap["cause"]["reason"]
+                                .as_str()
+                                .is_some_and(|reason| !reason.is_empty())
+                    }),
+                    "{response:#}"
+                );
+            }
+            Some("fresh") => {
+                assert_eq!(response["complete"], true, "{response:#}");
+                assert!(
+                    text.contains("Diagnostics: checked 1 of 1 scoped file"),
+                    "{text}"
+                );
+            }
+            _ => panic!("expected Swift diagnostics or a named gap: {response:#}"),
+        }
+    }
+    assert!(aft.shutdown().success());
 }
 
 #[test]

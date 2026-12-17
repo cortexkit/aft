@@ -94,7 +94,7 @@ test("the long-running reminder shows remote time without changing local bullets
   ]);
   expect(text.split("\n").slice(2, 5)).toEqual([
     "- bash-local still running after 60m 2s: cargo test",
-    "- bash-queued still running after 50m 2s (queued the whole time, position 3): cargo test",
+    "- bash-queued still running after 50m 2s (queued the whole time): cargo test",
     "- bash-remote still running after 60m 2s (queued 58m 45s, then running 1m 17s): cargo test",
   ]);
 });

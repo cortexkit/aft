@@ -19,7 +19,12 @@ const SHELLS_STREAM_OPERATIONS: &[&str] = &["shells.watch", "shells.output"];
 /// without a person granting each one by hand. The daemon publishes them for
 /// device grants only alongside `hosts_third_party_code(false)` on a
 /// spawn-bound module.
-const PHONE_OPERATIONS: &[&str] = &["shells.list", "shells.output", "shells.watch"];
+const PHONE_OPERATIONS: &[&str] = &[
+    "shells.list",
+    "shells.output",
+    "shells.watch",
+    "shells.stop",
+];
 
 /// Builds the provider declarations AFT's HELLO carries. Panics when a
 /// Callosum phone operation is not a management operation AFT declares, so
@@ -330,6 +335,19 @@ pub(super) fn build_manifest_without(disabled: &[String]) -> ModuleManifest {
     filter_manifest_tools(build_manifest(), disabled)
 }
 
+pub(super) fn declare_grant_revokes(
+    manifest: &mut ModuleManifest,
+    revokes: &crate::late_result_bus::grant_revokes::Gate,
+) {
+    if revokes.running() {
+        if let Some(capabilities) = &mut manifest.capabilities {
+            capabilities
+                .provides
+                .push(crate::late_result_bus::grant_revokes::CAPABILITY.to_owned());
+        }
+    }
+}
+
 /// Attach the provenance AFT declares on its HELLO. `None` (no launch nonce)
 /// leaves the manifest without a provenance block, as before.
 pub(super) fn declare_provenance(
@@ -436,6 +454,9 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
         .expect("AFT's display name is valid display text")
         .module_name(Some("AFT".to_string()))
         .expect("AFT's module name is valid display text")
+        // A Lucide icon name; apps draw a generic icon without one.
+        .icon("wrench")
+        .expect("AFT's icon is a valid Lucide name")
         .protocol_ver(PROTOCOL_VERSION)
         .trust_tier(Some(TrustTier::FirstParty))
         .ready(false)
@@ -650,7 +671,7 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                     ManagementOperation {
                         name: "shells.stop".into(),
                         kind: ManagementOperationKind::Mutate,
-                        description: Some("Stops a running command when a person presses Stop in the trusted desktop app.".into()),
+                        description: Some("Stops a running command on this computer when a person presses Stop in Desktop or on a paired phone.".into()),
                     },
                     ManagementOperation {
                         name: "aft.status".into(),
@@ -903,6 +924,12 @@ mod tests {
         assert!(!by_name.contains_key("apply_patch"));
     }
 
+    /// The desktop's Settings list draws AFT's row with this Lucide icon.
+    #[test]
+    fn manifest_names_its_icon() {
+        assert_eq!(build_manifest().icon.as_deref(), Some("wrench"));
+    }
+
     /// A consumer may select `write` without `edit`, so the manifest's write
     /// description cannot send it to the `edit` tool; nor may grep's send it to
     /// `read`. The rest of each description stays.
@@ -1044,7 +1071,7 @@ mod tests {
         (
             "shells.stop",
             "Stop a running command",
-            "Stops a running command when a person presses Stop in the trusted desktop app.",
+            "Stops a running command on this computer when a person presses Stop in Desktop or on a paired phone.",
         ),
         (
             "aft.status",
@@ -1553,6 +1580,7 @@ mod tests {
             None
         );
         assert_eq!(top.insert("module_name".to_owned(), json!("AFT")), None);
+        assert_eq!(top.insert("icon".to_owned(), json!("wrench")), None);
         // The daemon needs `hosts_third_party_code: false` alongside the
         // Callosum declaration in the fixture to publish paired-device grants.
         assert_eq!(
@@ -1592,7 +1620,7 @@ mod tests {
     /// phone operations, so a paired release iPhone gets them with no person
     /// granting them by hand.
     #[test]
-    fn hello_manifest_declares_phone_operations_for_paired_iphone() {
+    fn shells_hello_manifest_declares_phone_operations_for_paired_iphone() {
         let manifest = build_manifest_for_host(true);
         assert_eq!(manifest.hosts_third_party_code, Some(false));
         let wire = serde_json::to_value(&manifest).expect("serialize manifest");
@@ -1605,6 +1633,7 @@ mod tests {
                     {"surface": "management", "name": "shells.list", "audience": ["app", "phone"]},
                     {"surface": "management", "name": "shells.output", "audience": ["app", "phone"]},
                     {"surface": "management", "name": "shells.watch", "audience": ["app", "phone"]},
+                    {"surface": "management", "name": "shells.stop", "audience": ["app", "phone"]},
                 ],
             })
         );

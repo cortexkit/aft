@@ -15,14 +15,26 @@ fn configure(
     command: Vec<String>,
     watch: &[&str],
 ) {
+    configure_level(aft, project, storage, command, watch, "strict", true);
+}
+
+fn configure_level(
+    aft: &mut AftProcess,
+    project: &Path,
+    storage: &Path,
+    command: Vec<String>,
+    watch: &[&str],
+    level: &str,
+    bash_permissions: bool,
+) {
     let result = aft.send(
         &json!({
             "id":"provider-config", "command":"configure", "harness":"opencode",
-            "project_root":project, "storage_dir":storage, "bash_permissions":true,
+            "project_root":project, "storage_dir":storage, "bash_permissions":bash_permissions,
             "config":user_config(json!({
                 "git":{"co_author":"off"},
                 "bash":{"background":true},
-                "sandbox":{"profile":{"head":"strict", "worker":"strict"}},
+                "sandbox":{"profile":{"head":level, "worker":level}},
                 "shell":{"env_provider":{"kind":"custom", "command":command, "watch":watch}}
             }))
         })
@@ -87,27 +99,40 @@ fn shell_env_provider_native_shell_sees_path_and_removes_variables() {
 
 #[test]
 fn shell_env_provider_native_cache_ignores_temp_keys_but_never_replays_temp_values() {
-    for echo_temp in [false, true] {
+    for (export, expected_runs, check) in [
+        (
+            "printf '{\"GIT_AUTHOR_NAME\":\"Stable Author\"}'",
+            1,
+            "test \"$GIT_AUTHOR_NAME\" = 'Stable Author'",
+        ),
+        (
+            "printf '{\"PROJECT_TEMP\":\"%s\"}' \"$TMPDIR\"",
+            2,
+            "test -n \"$PROJECT_TEMP\" && test \"$PROJECT_TEMP\" = \"$TMPDIR\"",
+        ),
+        (
+            "printf '{\"PROJECT_GRADLE_HOME\":\"%s\"}' \"$GRADLE_USER_HOME\"",
+            2,
+            "test \"$GRADLE_USER_HOME\" = \"$TMPDIR/gradle-home\" && test \"$PROJECT_GRADLE_HOME\" = \"$GRADLE_USER_HOME\"",
+        ),
+    ] {
         let (fixture, mut aft) = fixture();
-        let script = if echo_temp {
-            "printf 'run\\n' >> provider-runs; printf '{\"PROJECT_TEMP\":\"%s\"}' \"$TMPDIR\""
-        } else {
-            "printf 'run\\n' >> provider-runs; printf '{\"GIT_AUTHOR_NAME\":\"Stable Author\"}'"
-        };
+        let script = format!("printf 'run\\n' >> provider-runs; {export}");
         configure(
             &mut aft,
             &fixture.path().join("project"),
             &fixture.path().join("storage"),
-            vec!["/bin/sh".into(), "-c".into(), script.into()],
+            vec!["/bin/sh".into(), "-c".into(), script],
             &["project.env"],
         );
         for id in ["provider-cache-first", "provider-cache-second"] {
             let result = call(
                 &mut aft,
                 id,
-                json!({"command":"printf '%s' \"${PROJECT_TEMP-$GIT_AUTHOR_NAME}\"", "foreground_orchestrate":true, "compressed":false}),
+                json!({"command":format!("{check} && printf 'current task environment'") , "foreground_orchestrate":true, "compressed":false}),
             );
             assert_eq!(result["status"], "completed", "{result}");
+            assert!(result["output"].as_str().unwrap().contains("current task environment"), "{result}");
         }
         let runs = std::fs::read_to_string(fixture.path().join("project/provider-runs"))
             .unwrap()
@@ -115,11 +140,61 @@ fn shell_env_provider_native_cache_ignores_temp_keys_but_never_replays_temp_valu
             .count();
         assert_eq!(
             runs,
-            if echo_temp { 2 } else { 1 },
-            "private temp values must not survive into a subsequent call"
+            expected_runs,
+            "the provider must cache stable exports without replaying task-private paths: {export}"
         );
         assert!(aft.shutdown().success());
     }
+}
+
+#[test]
+fn shell_env_provider_cache_distinguishes_private_gradle_home_from_unset() {
+    let (fixture, mut aft) = fixture();
+    let project = fixture.path().join("project");
+    let storage = fixture.path().join("storage");
+    let provider = "printf 'run\\n' >> provider-runs; case ${GRADLE_USER_HOME+x} in \
+                    x) printf '{\"GRADLE_HOME_KIND\":\"private\"}';; \
+                    *) printf '{\"GRADLE_HOME_KIND\":\"unset\"}';; esac";
+    for (phase, (level, expected)) in [
+        ("credentials", "unset"),
+        ("strict", "private"),
+        ("credentials", "unset"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        configure_level(
+            &mut aft,
+            &project,
+            &storage,
+            vec!["/bin/sh".into(), "-c".into(), provider.into()],
+            &["project.env"],
+            level,
+            false,
+        );
+        for call_number in 0..2 {
+            let result = call(
+                &mut aft,
+                &format!("provider-gradle-{phase}-{call_number}"),
+                json!({"command":"printf 'provider selected %s' \"$GRADLE_HOME_KIND\"", "foreground_orchestrate":true, "compressed":false}),
+            );
+            assert_eq!(result["status"], "completed", "{level}: {result}");
+            assert!(
+                result["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("provider selected {expected}")),
+                "{level}: {result}"
+            );
+        }
+    }
+    let runs = std::fs::read_to_string(project.join("provider-runs")).unwrap();
+    assert_eq!(
+        runs.lines().count(),
+        2,
+        "one provider run per Gradle home kind"
+    );
+    assert!(aft.shutdown().success());
 }
 
 #[test]

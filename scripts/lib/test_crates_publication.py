@@ -28,9 +28,9 @@ class CratesPublicationTests(unittest.TestCase):
 
     def test_github_and_npm_keep_all_gates_without_waiting_on_crates(self):
         jobs = self.workflow("release.yml")["jobs"]
-        prerequisites = {"gate", "build-js-packages"} | {
+        prerequisites = {"gate", "build-js-packages", "build-macos"} | {
             f"build-{platform}" for platform in
-            ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-arm64", "win32-x64")
+            ("linux-arm64", "linux-x64", "win32-arm64", "win32-x64")
         } | {"e2e-darwin-arm64", "e2e-win32-x64", "e2e-linux-x64"}
         for name in ("publish-crates", "github-release", "publish-npm"):
             with self.subTest(job=name):

@@ -2179,6 +2179,45 @@ describe("bash tool adapter", () => {
     expect(toolText(result)).toContain(reason);
   });
 
+  test("bash_status renders the engine's optional timeout cleanup warning", async () => {
+    const warning = "timeout-cleanup-warning-test-payload";
+    for (const withWarning of [true, false]) {
+      const { bridge } = makeTrackableMockBridge({
+        status: "timed_out",
+        exit_code: 124,
+        output_preview: "captured output",
+        output_page_text: "captured page",
+        output_next_offset: 13,
+        output_has_more: false,
+        ...(withWarning ? { timeout_cleanup_warning: warning } : {}),
+      });
+      const tools = new Map<string, MockToolDef>();
+      registerBashTool(makeMockApi(tools), makeMockContext(bridge));
+      const status = tools.get("bash_status")!;
+      const suffix = withWarning ? `\n${warning}` : "";
+      const result = await status.execute(
+        "call",
+        { task_id: "bash-timeout" },
+        undefined,
+        undefined,
+        { cwd: projectRoot },
+      );
+      expect(toolText(result)).toBe(
+        `Task bash-timeout: timed_out (exit 124)\ncaptured output${suffix}`,
+      );
+      const paged = await status.execute(
+        "call",
+        { task_id: "bash-timeout", output_offset: 0 },
+        undefined,
+        undefined,
+        { cwd: projectRoot },
+      );
+      expect(toolText(paged)).toBe(
+        `output page (next output_offset: 13, has_more: false):\ncaptured page${suffix}`,
+      );
+    }
+  });
+
   test("PTY lost exit status uses the approved line and real kills stay killed", async () => {
     for (const [status, exitCode, reason, expected] of [
       [

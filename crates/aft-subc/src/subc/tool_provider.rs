@@ -13,9 +13,8 @@ use cortexkit_role_tool_provider::call::SchemaPin;
 use cortexkit_role_tool_provider::{
     call::check_versioned_call,
     catalog::{
-        composition_digest, schema_digest, select_direct, select_tools, session_capabilities,
-        system_text_digest, CatalogAnswer, CatalogRequest, CatalogTextOverride, CatalogTool, Reply,
-        SystemTextAnswer,
+        composition_digest, schema_digest, select_direct, select_tools, system_text_digest,
+        CatalogAnswer, CatalogRequest, CatalogTextOverride, CatalogTool, Reply, SystemTextAnswer,
     },
     errors,
 };
@@ -26,12 +25,16 @@ use super::manifest;
 use crate::hashline::integration::RegistrationRequest;
 
 mod admission_close;
+mod late_results;
+pub(super) use late_results::project_free_custody;
+use late_results::{late_custody_request, run_late_custody};
 mod attach;
 mod catalog_contract;
 #[cfg(test)]
 pub(super) use catalog_contract::describe;
 pub(super) use catalog_contract::{
-    describe_with_overrides, validate_catalog_request, validate_catalog_request_with_default,
+    describe_with_overrides, supports_reply_custody, validate_catalog_request,
+    validate_catalog_request_with_default,
 };
 mod catalog_guides;
 mod offered_schemas;
@@ -39,6 +42,7 @@ pub(super) use offered_schemas::tools_for_session;
 use offered_schemas::tools_for_session_with_escape;
 mod guidance;
 mod ledger_admission;
+pub(super) use ledger_admission::LedgerPrerequisites;
 mod ledger_stop;
 mod route_order;
 mod shell_detaches;
@@ -60,7 +64,7 @@ thread_local! {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RouteRole {
+pub enum RouteRole {
     Legacy,
     ToolProviderV1,
 }
@@ -160,7 +164,7 @@ pub(super) fn begin_approved_call(
     }
 }
 
-pub(super) fn check_program_scope(
+pub fn check_program_scope(
     ctx: &crate::context::AppContext,
     request_id: &str,
     identity: &super::RouteIdentity,
@@ -757,7 +761,7 @@ pub(super) fn catalog_for_request(
         powershell_available,
         (runon, revision_reads),
         worker_wait_max_ms,
-        false,
+        (false, false),
         HeadSettings::from_config(&crate::config::Config::default()),
         None,
     )
@@ -811,7 +815,7 @@ pub(super) fn catalog_for_route(
         powershell_available,
         offers,
         worker_wait_max_ms,
-        confined,
+        (confined, false),
         head,
         None,
     )
@@ -828,7 +832,7 @@ pub(super) fn catalog_for_route_with_override(
     powershell_available: bool,
     offers: (bool, bool),
     worker_wait_max_ms: u64,
-    confined: bool,
+    (confined, custody): (bool, bool),
     head: HeadSettings,
     text_override: Option<&text_overrides::Selection>,
 ) -> Result<RenderedCatalog, ErrorBody> {
@@ -842,6 +846,7 @@ pub(super) fn catalog_for_route_with_override(
         RenderOptions {
             confined,
             rich_ui: false,
+            custody,
             head,
         },
         text_override,
@@ -868,6 +873,7 @@ pub(super) fn catalog_for_rich_ui_request(
         RenderOptions {
             confined,
             rich_ui: true,
+            custody: false,
             head,
         },
         text_override,
@@ -1209,6 +1215,7 @@ fn render_tool_reference_names(text: &str, references: Vec<ToolReference>) -> St
 struct RenderOptions {
     confined: bool,
     rich_ui: bool,
+    custody: bool,
     /// What a runner head's catalog follows; unused for every other catalog.
     head: HeadSettings,
 }
@@ -1441,17 +1448,26 @@ fn render_catalog_answer(
         }
     }
     versions::prepare_catalog(&mut answer.tools);
+    use cortexkit_role_tool_provider::reply_custody::ExecutionMode;
     for tool in &mut answer.tools {
         tool.remote = super::remote_calls::catalog_serves_remotely(preset, tool);
+        tool.execution_mode = Some(
+            match crate::host_tool_names::tool_execution_mode(&tool.name) {
+                subc_protocol::manifest::ExecutionMode::Pure => ExecutionMode::Pure,
+                subc_protocol::manifest::ExecutionMode::Mutating => ExecutionMode::Mutating,
+                subc_protocol::manifest::ExecutionMode::Unfenceable => ExecutionMode::Unfenceable,
+            },
+        );
+        #[cfg(feature = "test-hooks")]
+        if tool.name == "write"
+            && std::env::var_os("AFT_TEST_CONFORMANCE_CUSTODY_PURE")
+                .is_some_and(|path| std::path::Path::new(&path).is_file())
+        {
+            tool.execution_mode = Some(ExecutionMode::Pure);
+        }
     }
     declare_result_format(&mut answer.tools, super::result_body::DECLARE_RESULT_FORMAT);
-    // Every preset can settle a keyed call after its reply (a held shell
-    // call, or a scoped call whose end was never observed), so every catalog
-    // declares the session capability that lets a custodian pull those
-    // results.
-    answer
-        .capabilities
-        .insert(session_capabilities::LATE_RESULTS.into(), json!(true));
+    catalog_contract::declare_session_capabilities(&mut answer, options.custody);
     if matches!(preset, CatalogPreset::Head | CatalogPreset::Worker) {
         match worker_wait_max_ms.checked_add(WORKER_REPLY_MARGIN_MS)
             .filter(|max_ms| *max_ms <= MAX_DECLARED_REPLY_MS)
@@ -1905,7 +1921,7 @@ pub(super) fn shell_capability_refusal(name: &str, trusted: bool) -> Option<Erro
     })
 }
 
-pub(super) fn ledger_scope(
+pub fn ledger_scope(
     scope: &subc_protocol::scope::ScopeStamp,
 ) -> crate::db::call_ledger::ScopeIdentity {
     crate::db::call_ledger::ScopeIdentity {
@@ -1949,7 +1965,7 @@ pub(super) fn note_native_outcome(
 /// waits up to this long for the call to become live before it is answered.
 const YIELD_ADMISSION_WAIT: Duration = Duration::from_secs(1);
 
-pub(super) struct LedgerEdge {
+pub struct LedgerEdge {
     calls: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), LedgerCall>>,
     received: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), ReceivedCall>>,
     waiting: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), LedgerWait>>,
@@ -2077,6 +2093,7 @@ struct LedgerWait {
     /// the tool did not run.
     attached_repeat: bool,
     stop_report: Option<tokio::sync::oneshot::Sender<LedgerStopOutcome>>,
+    custody_identity: Option<super::RouteIdentity>,
 }
 
 pub(super) enum LedgerStopOutcome {
@@ -2104,6 +2121,7 @@ struct LedgerCall {
     /// A `tool.yield` was accepted for this call; a repeat answers
     /// `unknown_call`, as the contract asks.
     yielded: bool,
+    custody_identity: Option<super::RouteIdentity>,
 }
 
 /// Test-only gate between a keyed call's durable admission and the frame
@@ -2111,8 +2129,8 @@ struct LedgerCall {
 /// permission question). Lets a real-process test withdraw the call in that
 /// window. With `AFT_TEST_LEDGER_ADMISSION_GATE` naming a path and a file at
 /// that path, the admission writes `<path>.held` and waits, at most 60 s,
-/// until the file is removed. Compiled only with `test-timing-hooks`.
-#[cfg(feature = "test-timing-hooks")]
+/// until the file is removed.
+#[cfg(any(feature = "test-timing-hooks", feature = "test-hooks"))]
 async fn admission_gate() {
     let Some(gate) = std::env::var_os("AFT_TEST_LEDGER_ADMISSION_GATE") else {
         return;
@@ -2131,7 +2149,7 @@ async fn admission_gate() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
-#[cfg(not(feature = "test-timing-hooks"))]
+#[cfg(not(any(feature = "test-timing-hooks", feature = "test-hooks")))]
 async fn admission_gate() {}
 
 /// The role operations that read or change the call ledger.
@@ -2216,130 +2234,6 @@ fn custody_request(
         }
         _ => late_custody_request(op, arguments()).map(Custody::Late),
     }
-}
-
-fn late_custody_request(op: &str, arguments: Value) -> Result<LateCustody, ErrorBody> {
-    use cortexkit_role_tool_provider::late_results::{AckRequest, LateResultsRequest};
-    match op {
-        "late_results" => {
-            serde_json::from_value::<LateResultsRequest>(arguments).map(LateCustody::Read)
-        }
-        _ => serde_json::from_value::<AckRequest>(arguments).map(LateCustody::Ack),
-    }
-    .map_err(|error| errors::invalid_request("arguments", error.to_string()))
-}
-
-fn run_late_custody(
-    conn: &rusqlite::Connection,
-    request: LateCustody,
-    custodian: &str,
-    held_updates: bool,
-) -> Result<Vec<u8>, ErrorBody> {
-    use crate::db::call_ledger as ledger;
-    let unavailable = |error: rusqlite::Error| {
-        ErrorBody::new("database_unavailable", error.to_string())
-            .with_detail(json!({"retryable":false}))
-    };
-    match request {
-        LateCustody::Read(request) => ledger::late_results_for_consumer(
-            conn,
-            custodian,
-            ledger::provider_incarnation(),
-            request.since.as_ref(),
-            request.limit,
-            ledger::now_ms(),
-            ROLE_REPLY_BODY_LIMIT,
-            held_updates,
-        )
-        .map_err(unavailable)?,
-        LateCustody::Ack(request) => ledger::ack_through(
-            conn,
-            custodian,
-            ledger::provider_incarnation(),
-            &request.through,
-        )
-        .map_err(unavailable)?
-        .map(|_| b"{}".to_vec()),
-    }
-}
-
-/// A project-free feed uses the same ledger and rules about which callers
-/// receive structured result data as a project route. Database work stays off
-/// the frame loop.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn project_free_custody(
-    writer: &super::WriterSender,
-    frame: &subc_protocol::Frame,
-    metrics: &std::sync::Arc<super::DispatchPathMetrics>,
-    app: std::sync::Arc<crate::context::App>,
-    database: std::path::PathBuf,
-    op: &str,
-    arguments: Value,
-    custodian: String,
-    model_only: bool,
-    held_updates: bool,
-) {
-    let request = frame.clone();
-    let writer = writer.clone();
-    let metrics = metrics.clone();
-    let decoded = late_custody_request(op, arguments);
-    let op = op.to_owned();
-    tokio::spawn(async move {
-        let result = match decoded {
-            Err(error) => Err(error),
-            Ok(decoded) => tokio::task::spawn_blocking(move || {
-                let unavailable = |message: String| {
-                    ErrorBody::new("database_unavailable", message)
-                        .with_detail(json!({"retryable":false}))
-                };
-                let db = app
-                    .open_db(&database)
-                    .map_err(|error| unavailable(error.to_string()))?;
-                let conn = db
-                    .lock()
-                    .map_err(|_| unavailable("call ledger database mutex is poisoned".into()))?;
-                run_late_custody(&conn, decoded, &custodian, held_updates)
-            })
-            .await
-            .unwrap_or_else(|_| {
-                Err(ErrorBody::new(
-                    "executor_failure",
-                    format!("{op} did not complete"),
-                ))
-            }),
-        };
-        let result = result.and_then(|body| {
-            let mut policy = super::wire::ToolResponsePolicy::for_retention();
-            policy.model_only = model_only;
-            policy.project_custody_body(body).map_err(|_| {
-                ErrorBody::new("internal_error", "retained tool reply could not be decoded")
-            })
-        });
-        match result {
-            Err(error) => {
-                let _ = super::send_provider_error(&writer, &metrics, &request, error).await;
-            }
-            Ok(body) => {
-                if let Ok(frame) = subc_protocol::Frame::build_with_version(
-                    request.header.ver,
-                    subc_protocol::FrameType::Response,
-                    request.header.flags,
-                    request.header.channel,
-                    request.header.epoch,
-                    request.header.corr,
-                    body,
-                ) {
-                    let _ = super::send_reliable_writer_frame(
-                        &writer,
-                        &metrics,
-                        frame,
-                        "custody reply",
-                    )
-                    .await;
-                }
-            }
-        }
-    });
 }
 
 /// What a custody executor job produced: the reply body, and whether a held
@@ -2598,10 +2492,11 @@ impl LedgerEdge {
                 withdrawn: None,
                 yieldable: None,
                 yielded: false,
+                custody_identity: None,
             },
         );
     }
-    pub(super) fn new() -> (
+    pub fn new() -> (
         std::sync::Arc<Self>,
         tokio::sync::mpsc::UnboundedReceiver<super::DecodedFrame>,
     ) {
@@ -2662,10 +2557,7 @@ impl LedgerEdge {
         true
     }
 
-    pub(super) fn key(
-        identity: &super::RouteIdentity,
-        call_key: &str,
-    ) -> crate::db::call_ledger::Key {
+    pub fn key(identity: &super::RouteIdentity, call_key: &str) -> crate::db::call_ledger::Key {
         // A codemode call runs with its head agent's principal, but its
         // ledger rows belong to the run route that sent it.
         let principal = identity
@@ -2766,8 +2658,8 @@ impl LedgerEdge {
 
     /// Returns the frame unchanged for keyless, legacy and refused calls.
     /// A refused admission never consumes a key or writes a row.
-    #[cfg(test)]
-    pub(super) fn defer(
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn defer(
         self: &std::sync::Arc<Self>,
         decoded: super::DecodedFrame,
         routes: &std::collections::HashMap<super::RouteChannel, super::RouteIdentity>,
@@ -2775,7 +2667,14 @@ impl LedgerEdge {
         writer: &super::WriterSender,
         metrics: &std::sync::Arc<super::DispatchPathMetrics>,
     ) -> Result<(), super::DecodedFrame> {
-        self.defer_after_step(decoded, routes, executor, writer, metrics, None)
+        self.defer_after_step(
+            decoded,
+            routes,
+            executor,
+            writer,
+            metrics,
+            Default::default(),
+        )
     }
 
     pub(super) fn defer_after_step(
@@ -2785,7 +2684,7 @@ impl LedgerEdge {
         executor: &std::sync::Arc<crate::context::Executor>,
         writer: &super::WriterSender,
         metrics: &std::sync::Arc<super::DispatchPathMetrics>,
-        resume: Option<super::step_order::Resume>,
+        mut prerequisites: LedgerPrerequisites<'_>,
     ) -> Result<(), super::DecodedFrame> {
         use super::*;
         use crate::db::call_ledger::{self as ledger, Admission, State};
@@ -2874,15 +2773,21 @@ impl LedgerEdge {
                     .unwrap()
                     .insert("shell".into(), json!("powershell"));
             }
-            if bash::prepare_bash_elicitation_plan(&plan_args, &identity.project_root).is_err() {
+            if bash::prepare_bash_elicitation_plan(&plan_args, &identity.project_root, true)
+                .is_err()
+            {
                 return Err(decoded);
             };
         }
-        let key = Self::key(&identity, call_key);
-        if let Some(response) = executor
-            .actor_context(&identity.root)
-            .and_then(|ctx| ctx.database_runtime_refusal("ledger-admission", "bash"))
-        {
+        let has_step = body.get("step").is_some();
+        if let Some((ctx, response)) = executor.actor_context(&identity.root).and_then(|ctx| {
+            ctx.database_runtime_refusal("ledger-admission", "bash")
+                .map(|response| (ctx, response))
+        }) {
+            let decoded = match prerequisites.defer_open(decoded, &ctx, &call.name, &response) {
+                Ok(()) => return Ok(()),
+                Err(frame) => frame,
+            };
             let writer = writer.clone();
             let metrics = metrics.clone();
             tokio::spawn(async move {
@@ -2912,6 +2817,7 @@ impl LedgerEdge {
             });
             return Ok(());
         }
+        let key = Self::key(&identity, call_key);
         // Carrier observations must not enter the scope owner's ack sequence,
         // late-results feed or retention accounting.
         let scope = if super::occipital_route(&identity) {
@@ -2931,12 +2837,13 @@ impl LedgerEdge {
             digest,
             scope,
         };
+        let resume = prerequisites.step_resume;
         let gate_checked = matches!(&resume, Some(step_order::Resume::Allowed));
         let replay = match resume {
             Some(step_order::Resume::Replay(result)) => Some(*result),
             _ => None,
         };
-        let mut decoded = if !gate_checked && replay.is_none() && body.get("step").is_some() {
+        let mut decoded = if !gate_checked && replay.is_none() && has_step {
             self.note_received(&decoded, routes);
             match self.check_step_key(
                 decoded,
@@ -2972,6 +2879,7 @@ impl LedgerEdge {
                 undispatched: None,
                 attached_repeat: false,
                 stop_report: None,
+                custody_identity: identity.reply_custody().then(|| identity.clone()),
             },
         );
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
@@ -3054,6 +2962,7 @@ impl LedgerEdge {
                                     yielded: false,
                                     detached: false,
                                     detach_ready: None,
+                                    custody_identity: wait.custody_identity.clone(),
                                 },
                             );
                             if let Some(received) = edge
@@ -4010,6 +3919,34 @@ impl LedgerEdge {
             })
     }
 
+    /// Only a new call the ledger is handing back can use its saved identity
+    /// after route removal. Traffic from the retired route cannot use it.
+    pub(super) fn custody_handoff(
+        &self,
+        route: super::RouteChannel,
+        corr: u64,
+    ) -> Option<super::RouteIdentity> {
+        self.waiting
+            .lock()
+            .unwrap()
+            .get(&(route, corr))
+            .filter(|wait| wait.undispatched.is_some())?
+            .custody_identity
+            .clone()
+    }
+
+    pub(super) fn custody_reply_identity(
+        &self,
+        request: (super::RouteChannel, u64),
+    ) -> Option<super::RouteIdentity> {
+        self.calls
+            .lock()
+            .unwrap()
+            .get(&request)?
+            .custody_identity
+            .clone()
+    }
+
     fn cancelled_frame(
         request: &subc_protocol::Frame,
     ) -> Result<subc_protocol::Frame, super::SubcError> {
@@ -4135,7 +4072,7 @@ impl LedgerEdge {
         Ok(())
     }
 
-    pub(super) fn proxy(
+    pub fn proxy(
         self: &std::sync::Arc<Self>,
         actual: super::WriterSender,
         executor: std::sync::Arc<crate::context::Executor>,
@@ -4156,6 +4093,46 @@ impl LedgerEdge {
                 );
                 if terminal {
                     edge.received.lock().unwrap().remove(&(route, corr));
+                }
+                if outgoing.bash_drain_detach {
+                    let call = {
+                        let mut calls = edge.calls.lock().unwrap();
+                        let correlation = (route, corr);
+                        match calls.get(&correlation) {
+                            Some(call) if call.detached => {
+                                Some((call.root.clone(), call.key.clone(), true))
+                            }
+                            _ => calls
+                                .remove(&correlation)
+                                .map(|call| (call.root, call.key, false)),
+                        }
+                    };
+                    if let Some((root, key, already_detached)) = call {
+                        if !already_detached {
+                            metrics.step_order.terminal_reply(route, corr);
+                        }
+                        // The shell still owns the durable result. For a call
+                        // that already got a held reply, its task write must
+                        // still settle the ledger, but no frame goes out again.
+                        let ticket = order.reserve(route);
+                        let rx = executor.submit_async(
+                            root,
+                            Lane::Mutating,
+                            "ledger-detach".into(),
+                            Box::new(move |ctx| {
+                                detach_shell_row(ctx, &key);
+                                Response::success("ledger-detach", json!({}))
+                            }),
+                        );
+                        let (actual, order) = (actual.clone(), order.clone());
+                        tokio::spawn(async move {
+                            let _ = await_executor_response(rx, "ledger-detach".into()).await;
+                            order
+                                .complete(ticket, (!already_detached).then_some(outgoing), &actual)
+                                .await;
+                        });
+                        continue;
+                    }
                 }
                 // Each body is parsed at most once, and only when needed.
                 let mut parsed = None;
@@ -4197,30 +4174,6 @@ impl LedgerEdge {
                     }
                     continue;
                 };
-                if outgoing.header.ty == FrameType::Error
-                    && proxy_body(&mut parsed, &outgoing.body)["code"] == "detached"
-                {
-                    // ERROR detached ends the waiting request, not the running
-                    // command. A terminal task write will record its real result.
-                    // The job is a writer, so it waits for the root's reads: it
-                    // runs off this loop, and the frame follows once it is done.
-                    let ticket = order.reserve(route);
-                    let rx = executor.submit_async(
-                        call.root,
-                        Lane::Mutating,
-                        "ledger-detach".into(),
-                        Box::new(move |ctx| {
-                            detach_shell_row(ctx, &call.key);
-                            Response::success("ledger-detach", json!({}))
-                        }),
-                    );
-                    let (actual, order) = (actual.clone(), order.clone());
-                    tokio::spawn(async move {
-                        let _ = await_executor_response(rx, "ledger-detach".into()).await;
-                        order.complete(ticket, Some(outgoing), &actual).await;
-                    });
-                    continue;
-                }
                 let display_result = proxy_body(&mut parsed, &outgoing.body);
                 publish_call_display(
                     outgoing.bash_display_handoff.take(),
@@ -4263,6 +4216,7 @@ impl LedgerEdge {
                 // call-ledger lane it does not wait for the root's reads,
                 // maintenance or a running writer.
                 let detach_ready = call.detach_ready.take();
+                let custody = call.custody_identity.take();
                 let executor = executor.clone();
                 let submit =
                     move || {
@@ -4389,7 +4343,11 @@ impl LedgerEdge {
                         outgoing.frame = uncertain_settlement_frame(&outgoing);
                     }
                     if let Some(ticket) = ticket {
-                        order.complete(ticket, Some(outgoing), &actual).await;
+                        let reply = (!custody
+                            .as_ref()
+                            .is_some_and(RouteIdentity::custody_route_closed))
+                        .then_some(outgoing);
+                        order.complete(ticket, reply, &actual).await;
                     }
                 });
             }
@@ -4794,7 +4752,7 @@ fn admit_arguments_for(
 /// preset the runner fetched its catalog with. Neither the scope's kind nor
 /// the call's arguments ever decide it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum CallerRole {
+pub enum CallerRole {
     #[default]
     Head,
     Worker,
@@ -6081,7 +6039,7 @@ mod tests {
                 available,
                 (runon, false),
                 crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
-                false,
+                (false, false),
                 head_settings(fixture),
                 selected.as_ref(),
             )
@@ -12131,66 +12089,6 @@ pub(in crate::subc) mod route_tests {
         assert_eq!(call.name, "status");
     }
 
-    #[test]
-    fn legacy_decoding_preserves_base_commit_identity() {
-        // Legacy decoding uses op/params only after the untagged request fails.
-        // A legacy schema_pin is an opaque token, not a parsed v1 schema pin.
-        let health = crate::commands::health_digest::HEALTH_DIGEST_OPERATION;
-        let cases = [
-            (
-                json!({"name":"status","arguments":{"extra":"雪"},"preview":true,"worker_session":true,"edit_slot_survives":true}),
-                "status",
-                json!({"extra":"雪"}),
-                true,
-            ),
-            (
-                json!({"op":health,"params":{"limit":3}}),
-                health,
-                json!({"limit":3}),
-                false,
-            ),
-            (
-                json!({"name":"status","arguments":{},"call_key":"legacy-key","schema_pin":"opaque-pin"}),
-                "status",
-                json!({}),
-                false,
-            ),
-        ];
-        for (body, name, arguments, flags) in cases {
-            let decoded = decode_legacy_route_request(body.clone()).unwrap();
-            let RouteRequest::ToolCall(call) = decoded else {
-                panic!("expected tool call")
-            };
-            assert_eq!(call.name, name);
-            assert_eq!(call.arguments, arguments);
-            assert_eq!(call.preview, flags);
-            assert_eq!(call.worker_session, flags);
-            assert_eq!(call.edit_slot_survives, flags.then_some(true));
-            assert_eq!(
-                call.call_key.as_deref(),
-                body.get("call_key").and_then(Value::as_str)
-            );
-            assert_eq!(
-                call.schema_pin.as_deref(),
-                body.get("schema_pin").and_then(Value::as_str)
-            );
-            if let Ok(base) =
-                serde_json::from_slice::<RouteRequest>(&serde_json::to_vec(&body).unwrap())
-            {
-                assert_eq!(
-                    format!("{base:?}"),
-                    format!("{:?}", RouteRequest::ToolCall(call))
-                );
-            } else {
-                assert_eq!(name, health);
-            }
-        }
-        assert!(matches!(
-            decode_legacy_route_request(json!({"op":"bg_events", "name":"status"})).unwrap(),
-            RouteRequest::BgEvents(_)
-        ));
-    }
-
     #[tokio::test]
     async fn unknown_operations_on_tool_provider_route_return_protocol_errors() {
         let _guard = EXCHANGE_LOCK.lock().await;
@@ -13355,6 +13253,7 @@ mod ledger_terminal_tests {
                 undispatched: None,
                 attached_repeat: false,
                 stop_report: None,
+                custody_identity: None,
             },
         );
         let census = crate::subc::drain::held_request_census(
@@ -13402,6 +13301,7 @@ mod ledger_terminal_tests {
                 undispatched: None,
                 attached_repeat: false,
                 stop_report: None,
+                custody_identity: None,
             },
         );
         let frame = edge
@@ -13514,6 +13414,7 @@ mod settlement_failure_tests {
                 yieldable: None,
                 yielded: false,
                 expires_at: Instant::now() + Duration::from_secs(60),
+                custody_identity: None,
             },
         );
         let metrics = Arc::new(DispatchPathMetrics::new());
@@ -13695,6 +13596,7 @@ mod authorization_failure_tests {
         let identity =
             test_support::route_identity_with_trust(root, "authorization", BindTrust::Untrusted);
         PendingBashAsk {
+            custody_identity: None,
             handles_progress: false,
             route: route_key(42, 3),
             tool_corr: 78,
@@ -13776,6 +13678,7 @@ mod authorization_failure_tests {
                 yieldable: None,
                 yielded: false,
                 expires_at: Instant::now() + Duration::from_secs(60),
+                custody_identity: None,
             },
         );
         let reverse = ReverseCorrKey { route, corr: 100 };
@@ -14087,6 +13990,81 @@ mod metadata_lane_tests {
     }
 
     #[tokio::test]
+    async fn worker_catalog_survives_two_seconds_of_provider_contention_beside_a_writer() {
+        let (_dir, root) = test_support::test_root("worker-catalog-contention");
+        let executor = Arc::new(Executor::new());
+        executor.register_actor(root.clone(), test_support::test_ctx());
+
+        let hold_lane = |lane, name: &str| {
+            let (entered, running) = oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel();
+            let blocker = executor.submit_async(
+                root.clone(),
+                lane,
+                name.into(),
+                Box::new(move |_| {
+                    let _ = entered.send(());
+                    let _ = held.recv_timeout(Duration::from_secs(30));
+                    Response::success("held", json!({}))
+                }),
+            );
+            (running, release, blocker)
+        };
+        let (writing, release_writer, mut writer_job) = hold_lane(Lane::Mutating, "held-writer");
+        tokio::time::timeout(Duration::from_secs(5), writing)
+            .await
+            .expect("writer started")
+            .unwrap();
+        let (serving_metadata, release_metadata, metadata_job) =
+            hold_lane(Lane::ProviderMetadata, "held-metadata");
+        tokio::time::timeout(Duration::from_secs(5), serving_metadata)
+            .await
+            .expect("provider work can start while the writer holds the actor epoch")
+            .unwrap();
+
+        let (writer, mut replies) = mpsc::channel(8);
+        let frame = Frame::build(FrameType::Request, control_flags(), 41, 1, 7, vec![]).unwrap();
+        // Model three seconds of admission contention without sleeping.
+        tokio::time::pause();
+        submit_provider_read(
+            &writer,
+            &frame,
+            test_support::route_identity(&root, "worker-preflight"),
+            &executor,
+            &Arc::default(),
+            &Arc::new(DispatchPathMetrics::new()),
+            "tool.catalog",
+            json!({"preset":"worker"}),
+            PhaseTrace::new(Instant::now() - Duration::from_secs(3)),
+            test_support::test_request_meta(),
+        )
+        .await
+        .unwrap();
+        let premature = tokio::time::timeout(Duration::from_millis(100), replies.recv()).await;
+        tokio::time::resume();
+        if let Ok(reply) = premature {
+            let reply = reply.expect("catalog reply sender should remain open");
+            panic!(
+                "catalog replied while the provider lane was held: {}",
+                String::from_utf8_lossy(&reply.body)
+            );
+        }
+
+        release_metadata.send(()).unwrap();
+        assert!(metadata_job.await.unwrap().success);
+        let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+            .await
+            .expect("catalog should complete while the writer is still held")
+            .unwrap();
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply.header.ty, FrameType::Response, "{body}");
+        assert!(!body["tools"].as_array().unwrap().is_empty());
+        assert!(writer_job.try_recv().is_err());
+        release_writer.send(()).unwrap();
+        assert!(writer_job.await.unwrap().success);
+    }
+
+    #[tokio::test]
     async fn queued_metadata_admission_budget_sends_a_terminal_without_waiting_for_the_lane() {
         let (_dir, root) = test_support::test_root("metadata-admission-timeout");
         let executor = Arc::new(Executor::new());
@@ -14099,40 +14077,55 @@ mod metadata_lane_tests {
             "held-metadata".into(),
             Box::new(move |_| {
                 let _ = entered.send(());
-                let _ = held.recv_timeout(Duration::from_secs(5));
+                let _ = held.recv_timeout(Duration::from_secs(30));
                 Response::success("held", json!({}))
             }),
         );
         running.await.unwrap();
-        let (writer, mut replies) = mpsc::channel(8);
-        let frame = Frame::build(FrameType::Request, control_flags(), 41, 1, 7, vec![]).unwrap();
         let active = Arc::default();
-        submit_provider_read(
-            &writer,
-            &frame,
-            test_support::route_identity(&root, "preflight"),
-            &executor,
-            &active,
-            &Arc::new(DispatchPathMetrics::new()),
-            "tool.catalog",
-            json!({}),
-            PhaseTrace::new(Instant::now() - Duration::from_secs(2)),
-            test_support::test_request_meta(),
-        )
-        .await
-        .unwrap();
-        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv()).await;
+        for (operation, age, caller_expired, expected) in [
+            ("role.describe", 2, false, "provider_busy"),
+            ("tool.catalog", 5, false, "provider_busy"),
+            ("tool.catalog", 0, true, "deadline_exceeded"),
+        ] {
+            let (writer, mut replies) = mpsc::channel(8);
+            let frame =
+                Frame::build(FrameType::Request, control_flags(), 41, 1, 7, vec![]).unwrap();
+            let received_at = Instant::now() - Duration::from_secs(age);
+            let mut request = test_support::test_request_meta();
+            if caller_expired {
+                request.deadline =
+                    queued_call::Deadline::from_envelope(received_at, &json!({"deadline_ms":1}));
+            }
+            tokio::time::pause();
+            submit_provider_read(
+                &writer,
+                &frame,
+                test_support::route_identity(&root, "preflight"),
+                &executor,
+                &active,
+                &Arc::new(DispatchPathMetrics::new()),
+                operation,
+                json!({}),
+                PhaseTrace::new(received_at),
+                request,
+            )
+            .await
+            .unwrap();
+            let reply = tokio::time::timeout(Duration::from_millis(100), replies.recv()).await;
+            tokio::time::resume();
+            let reply = reply
+                .expect("queued metadata must refuse at its own admission deadline")
+                .unwrap();
+            assert_eq!(reply.header.ty, FrameType::Error, "{operation}");
+            let body: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(body["code"], expected, "{operation}: {body}");
+            tokio::task::yield_now().await;
+            assert!(active.lock().unwrap().is_empty());
+            assert!(replies.try_recv().is_err());
+        }
         release.send(()).unwrap();
         assert!(blocker.await.unwrap().success);
-        let reply = reply
-            .expect("queued metadata must refuse before the held operation finishes")
-            .unwrap();
-        assert_eq!(reply.header.ty, FrameType::Error);
-        let body: Value = serde_json::from_slice(&reply.body).unwrap();
-        assert_eq!(body["code"], "provider_busy", "{body}");
-        tokio::task::yield_now().await;
-        assert!(active.lock().unwrap().is_empty());
-        assert!(replies.try_recv().is_err());
     }
 
     #[cfg(test)]

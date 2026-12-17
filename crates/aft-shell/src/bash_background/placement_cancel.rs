@@ -8,8 +8,8 @@ const UNCONFIRMED: &str = "cancelled before start; runner did not confirm cancel
 const KILL_UNCONFIRMED: &str = "killed; the runner did not confirm cancellation within 2 minutes, so the job may still run on the build server; don't rerun it unless you have checked";
 const ADMISSION_EXPIRED: &str =
     "runner never admitted the job within its queue limit; it did not run";
-// `start` requests a 30-second queue limit. Admission gets five minutes of grace.
-const ADMISSION_WAIT: Duration = Duration::from_secs(30 + 300);
+// `start` gets the 300-second queue floor and another five minutes of grace.
+const ADMISSION_WAIT: Duration = Duration::from_secs(300 + 300);
 
 #[tokio::test]
 async fn remote_admission_stall_ends_at_queue_limit_plus_grace() {

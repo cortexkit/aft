@@ -14,7 +14,7 @@ pub(super) const RELIABLE_WRITER_RETRY_MAX_BACKOFF: Duration = Duration::from_mi
 pub(super) const COMPLETED_TASK_SUPPRESSION_MAX: usize = 4096;
 
 pub(super) type PushEnvelope = (ProjectRootId, PushFrame);
-pub(super) type LossyPushEnvelope = (u64, ProjectRootId, PushFrame);
+pub type LossyPushEnvelope = (u64, ProjectRootId, PushFrame);
 pub(super) type RetryBuffer = HashMap<RouteChannel, VecDeque<(push::ReplayKey, PushFrame)>>;
 
 #[derive(Clone)]
@@ -26,7 +26,7 @@ pub(super) struct PushSenders {
 }
 
 #[derive(Clone)]
-pub(super) struct BgSub {
+pub struct BgSub {
     pub(super) corr: u64,
     pub(super) ver: u8,
     pub(super) flags: Flags,

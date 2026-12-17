@@ -186,9 +186,9 @@ describe("taskKillDeadlineText", () => {
   });
 
   test("a remote task names its build-server phase instead of a missing deadline", () => {
-    const queued = { ...running(), remote_phase_note: "queued on the runner (12 s, position 3)" };
+    const queued = { ...running(), remote_phase_note: "queued on the runner (12 s)" };
     expect(taskKillDeadlineText(queued, "worker", defaultNowMs)).toBe(
-      "Queued on the runner (12 s, position 3).",
+      "Queued on the runner (12 s).",
     );
     const started = {
       ...running(),

@@ -77,6 +77,331 @@ fn revoke(db: &Mutex<crate::db::TrackedConnection>, id: &str, stopped: usize) ->
     .unwrap()
 }
 
+#[test]
+fn grant_revoke_bus_obeys_timestamps_and_replays_for_every_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(dir.path());
+    let folder = crate::policy_path::policy_path(dir.path());
+    {
+        let conn = db.lock().unwrap();
+        for kind in [GrantKind::Subtree, GrantKind::File] {
+            store::insert_with_source(
+                &conn,
+                &head(),
+                &grant(&folder, kind, AccessOperation::Read),
+                Some("el_path"),
+                Some(access_grant_rows::GrantSource::Person),
+            )
+            .unwrap();
+        }
+        program_grants::insert(
+            &conn,
+            &program_grants::NewGrant {
+                project_root: &folder,
+                worktrees: &[],
+                programs: &[folder.join("tool")],
+                card_ref: "el_escape",
+                scope: &head(),
+                holder: &GrantHolder::Agent {
+                    agent_id: Some("agent-alf".into()),
+                },
+            },
+        )
+        .unwrap();
+        remote_grant_rows::save(
+            &conn,
+            &remote_grant_rows::Key {
+                pairing_id: "pair".into(),
+                caller_id: "caller".into(),
+                project_id: "project".into(),
+                root_kind: "main",
+                root_key: "root".into(),
+            },
+            &folder.to_string_lossy(),
+            remote_grant_rows::Mode::Read,
+            "read",
+            "el_remote",
+        )
+        .unwrap();
+        for table in ["access_grants", "remote_folder_grants", "program_grants"] {
+            conn.execute(&format!("UPDATE {table} SET granted_at_ms=2000"), [])
+                .unwrap();
+        }
+    }
+    let rows = list_all(&db);
+    assert_eq!(rows.len(), 4);
+    for row in rows {
+        let id = row["id"].as_str().unwrap();
+        let scope = row["scope"].as_str().unwrap();
+        let no_stop = |_: RevokedGrant<'_>| panic!("a kept or absent row never stops work");
+        if scope == PROGRAM_SCOPE {
+            // Program grant revokes ignore the request time (see
+            // program_grants::revoke_through).
+            assert_eq!(
+                apply_revoke(&db, id, Some(1999), no_stop).unwrap(),
+                (Outcome::Revoked, 0)
+            );
+            assert_eq!(
+                apply_revoke(&db, id, Some(1999), no_stop).unwrap(),
+                (Outcome::NotFound, 0)
+            );
+            continue;
+        }
+        assert_eq!(
+            apply_revoke(&db, id, Some(1999), no_stop).unwrap(),
+            (Outcome::KeptRegranted, 0)
+        );
+        assert_eq!(
+            apply_revoke(&db, id, Some(1999), no_stop).unwrap(),
+            (Outcome::KeptRegranted, 0)
+        );
+        let stop = |grant: RevokedGrant<'_>| {
+            assert!(
+                db.try_lock().is_ok(),
+                "stop must run after releasing the DB lock"
+            );
+            match grant {
+                RevokedGrant::Local(local) => {
+                    assert_eq!(local.path, folder);
+                    assert_eq!(local.scope, head());
+                    assert_eq!(scope, scope_token(local));
+                }
+                RevokedGrant::Remote(remote) => assert_eq!(remote, id),
+            }
+            assert_ne!(scope, PROGRAM_SCOPE, "a program grant stops nothing");
+            1
+        };
+        assert_eq!(
+            apply_revoke(&db, id, Some(2000), stop).unwrap(),
+            (Outcome::Revoked, 1)
+        );
+        assert_eq!(
+            apply_revoke(&db, id, Some(2000), no_stop).unwrap(),
+            (Outcome::NotFound, 0)
+        );
+    }
+    assert!(list_all(&db).is_empty());
+}
+
+#[test]
+fn grant_revoke_pending_snapshot_omits_person_but_keeps_all_other_sources() {
+    use super::super::access_grants::policy_snapshot;
+    use access_grant_rows::GrantSource;
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(dir.path());
+    let folder = crate::policy_path::policy_path(dir.path());
+    let person = grant(
+        &folder.join("person"),
+        GrantKind::Subtree,
+        AccessOperation::Read,
+    );
+    let conn = db.lock().unwrap();
+    for (name, source) in [
+        ("head-grant", Some(GrantSource::HeadGrant)),
+        ("head-policy", Some(GrantSource::HeadPolicy)),
+        ("unknown", Some(GrantSource::Unknown)),
+        ("legacy", None),
+    ] {
+        store::insert_with_source(
+            &conn,
+            &head(),
+            &grant(
+                &folder.join(name),
+                GrantKind::Subtree,
+                AccessOperation::Read,
+            ),
+            None,
+            source,
+        )
+        .unwrap();
+    }
+    store::insert_with_source(
+        &conn,
+        &head(),
+        &person,
+        Some("el_path"),
+        Some(GrantSource::Person),
+    )
+    .unwrap();
+    let file = grant(
+        &person.path.join("file"),
+        GrantKind::File,
+        AccessOperation::Read,
+    );
+    let snapshot = policy_snapshot(&conn, &head(), true, Some(&file))
+        .unwrap()
+        .unwrap();
+    assert!(snapshot.person_could_cover);
+    let snapshot_no_cover = policy_snapshot(
+        &conn,
+        &head(),
+        true,
+        Some(&grant(
+            &folder.join("other"),
+            GrantKind::File,
+            AccessOperation::Read,
+        )),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!snapshot_no_cover.person_could_cover);
+    let storage = folder.join("store");
+    drop(conn);
+    let policy = snapshot.resolve(&storage);
+    assert!(!policy.grants.contains(&person));
+    assert_eq!(policy.grants.len(), 4);
+}
+
+#[test]
+fn grant_revoke_capability_requires_a_running_reader() {
+    let gate = Arc::new(grant_revokes::Gate::default());
+    let declared = || {
+        let mut manifest = super::super::manifest::build_manifest();
+        super::super::manifest::declare_grant_revokes(&mut manifest, &gate);
+        manifest
+            .capabilities
+            .unwrap()
+            .provides
+            .iter()
+            .any(|token| token == grant_revokes::CAPABILITY)
+    };
+    assert!(!declared());
+    let running = gate.start_for_test();
+    assert!(declared());
+    assert!(!gate.programs_ready());
+    drop(running);
+    assert!(!declared());
+}
+
+#[test]
+fn permissions_program_rows_have_card_provenance_and_revoke_without_stopping() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(dir.path());
+    let root = dir.path().join("project");
+    let tree = dir.path().join("worktree");
+    let tool = dir.path().join("tool");
+    let (id, granted_at_ms) = {
+        let conn = db.lock().unwrap();
+        let holder = crate::db::access_grant_rows::holder_for_scope(&conn, &worker())
+            .unwrap()
+            .unwrap();
+        let id = program_grants::insert(
+            &conn,
+            &program_grants::NewGrant {
+                project_root: &root,
+                worktrees: std::slice::from_ref(&tree),
+                programs: std::slice::from_ref(&tool),
+                card_ref: "el_escape",
+                scope: &worker(),
+                holder: &holder,
+            },
+        )
+        .unwrap();
+        let at = program_grants::list(&conn, None).unwrap()[0].granted_at_ms;
+        store::end_scope_grants(&conn, &worker()).unwrap();
+        (id, at)
+    };
+    let hex = id.strip_prefix("aftg_").unwrap();
+    assert_eq!(hex.len(), 24);
+    assert!(hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let expected = json!({
+        "id": id,
+        "holder": {"kind": "project", "project_root": root},
+        "module": "aft",
+        "subject_label": "project",
+        "scope": "programs",
+        "scope_label": format!("Can run outside the sandbox: {}. Also in these checkouts: {}", tool.display(), tree.display()),
+        "granted_at_ms": granted_at_ms,
+        "card_ref": "el_escape",
+        "source": "person"
+    });
+    assert_eq!(list_all(&db), [expected]);
+    let filtered = |agent_id| {
+        answer(
+            Some(&db),
+            &request(LIST_OPERATION, json!({"agent_id": agent_id})),
+            |_| unreachable!(),
+        )
+        .unwrap()
+    };
+    assert_eq!(filtered("agent-alf"), json!({"grants": []}));
+    assert_eq!(filtered("agent-other"), json!({"grants": []}));
+
+    let direct = confirmation_summary(Some(&db), &id).unwrap_err();
+    assert_eq!(direct.code, "permissions_confirm_unavailable");
+    assert_eq!(
+        direct.message,
+        "Couldn't confirm the removal. No access was removed."
+    );
+    assert_eq!(list_all(&db).len(), 1);
+    let revoke = admit(
+        &cingulate(),
+        &json!({"method": REVOKE_OPERATION, "params": {"id": id}}),
+    )
+    .unwrap();
+    let revoke_once = || {
+        answer(Some(&db), &revoke, |_| {
+            panic!("a program revoke must not stop work")
+        })
+        .unwrap()
+    };
+    assert_eq!(revoke_once(), json!({"outcome": "revoked"}));
+    assert_eq!(revoke_once(), json!({"outcome": "not_found"}));
+    assert!(list_all(&db).is_empty());
+}
+
+#[test]
+fn permissions_program_table_is_optional_for_readonly_listing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let db = database(dir.path());
+    let conn = db.into_inner().unwrap();
+    for (name, kind) in [("folder", GrantKind::Subtree), ("file", GrantKind::File)] {
+        store::insert(
+            &conn,
+            &head(),
+            &grant(&dir.path().join(name), kind, AccessOperation::Read),
+        )
+        .unwrap();
+    }
+    conn.execute_batch("DROP TABLE program_grants").unwrap();
+    let expected = list(&conn, None, &[]).unwrap();
+    assert_eq!(expected["grants"].as_array().unwrap().len(), 2);
+    drop(conn);
+
+    let read = crate::db::open_readonly(&path).unwrap();
+    assert_eq!(list(&read, None, &[]).unwrap(), expected);
+    drop(read);
+
+    let conn = crate::db::open(&path).unwrap();
+    let id = program_grants::insert(
+        &conn,
+        &program_grants::NewGrant {
+            project_root: dir.path(),
+            worktrees: &[],
+            programs: &[dir.path().join("tool")],
+            card_ref: "el_head",
+            scope: &head(),
+            holder: &GrantHolder::Agent {
+                agent_id: Some("agent-alf".into()),
+            },
+        },
+    )
+    .unwrap();
+    drop(conn);
+    let read = crate::db::open_readonly(&path).unwrap();
+    let found = list(&read, None, &[]).unwrap();
+    let found = found["grants"].as_array().unwrap();
+    assert_eq!(&found[..2], expected["grants"].as_array().unwrap());
+    assert_eq!(found[2]["id"], id);
+    assert_eq!(
+        found[2]["holder"],
+        json!({"kind": "project", "project_root": dir.path()})
+    );
+    assert!(found[2].get("agent_id").is_none());
+    assert!(found[2].get("ends_with_holder").is_none());
+}
+
 /// The fields a `permissions/v1` row may carry, and those it must.
 const ROW_FIELDS: [&str; 15] = [
     "id",
@@ -121,6 +446,14 @@ fn assert_contract_row(row: &Value) {
     // Saved answers last until revoked or until their scope ends.
     assert!(row.get("expires_at_ms").is_none(), "{row}");
     assert!(row.get("group").is_none() && row.get("methods").is_none());
+    if row["scope"] == "programs" {
+        assert_eq!(row["holder"]["kind"], "project");
+        assert!(row["holder"]["project_root"].is_string());
+        assert_eq!(row["holder"].as_object().unwrap().len(), 2);
+        assert!(row.get("agent_id").is_none());
+        assert!(row.get("ends_with_holder").is_none());
+        return;
+    }
     assert!(["read", "read_write", "file_read", "file_read_write"]
         .contains(&row["scope"].as_str().unwrap()));
     // The row is listed under the holder's agent (a worker's owning head).
@@ -494,9 +827,8 @@ fn permissions_subject_labels_show_home_as_tilde() {
 
 /// The published sample of AFT's `permissions/v1` rows
 /// (`test-vectors/permissions-v1/aft-provider-list.json`): `permissions.list`
-/// from this handler for an agent grant and three worker grants, covering all
-/// recorded sources and a legacy grant with an upper-bound time. Ids and times
-/// are pinned in the database so the reply is reproducible.
+/// from this handler for agent, worker, and project grants. Ids and times are
+/// pinned in the database so the reply is reproducible.
 #[cfg(unix)]
 #[test]
 fn permissions_list_matches_the_published_sample() {
@@ -563,6 +895,39 @@ fn permissions_list_matches_the_published_sample() {
                     format!("aftg_{:024}", index + 1),
                     home.join(path).to_string_lossy()
                 ],
+            )
+            .unwrap();
+        }
+        let project_root = home.join("Work/site");
+        let worktrees = [
+            home.join("Work/site winter"),
+            home.join(r#"Work/site "summer""#),
+        ];
+        let programs = [
+            PathBuf::from("/opt/my tools/report"),
+            PathBuf::from(r"/opt/my tools/show\raw"),
+        ];
+        for (index, checkouts, card_ref) in [
+            (5, &[][..], "el_project"),
+            (6, &worktrees[..], "el_project_and_worktrees"),
+        ] {
+            let id = program_grants::insert(
+                &conn,
+                &program_grants::NewGrant {
+                    project_root: &project_root,
+                    worktrees: checkouts,
+                    programs: &programs,
+                    card_ref,
+                    scope: &head(),
+                    holder: &GrantHolder::Agent {
+                        agent_id: Some("agent-alf".into()),
+                    },
+                },
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE program_grants SET id=?1, granted_at_ms=1000000 WHERE id=?2",
+                rusqlite::params![format!("aftg_{index:024}"), id],
             )
             .unwrap();
         }

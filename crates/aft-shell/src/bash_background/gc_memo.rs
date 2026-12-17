@@ -15,9 +15,10 @@
 //! file itself. Metadata is always written by atomic replacement,
 //! so any rewrite gives the file a new identity and a new modification time.
 //! A rate-limited validation cursor checks those stamps, including changes
-//! made by foreign writers. An ordered deadline index also selects tasks at
-//! the end of the modification grace or the abandonment age without walking
-//! unrelated history. Conditions that can change without any file in the
+//! made by foreign writers. Between deep audits, it can skip unchanged
+//! listings that contain only time-based keep verdicts. An ordered deadline
+//! index selects tasks at the end of the modification grace or the abandonment
+//! age without walking unrelated history. Conditions that can change without any file in the
 //! store changing are evaluated again on validation visits: the age of an
 //! undelivered completion, whether a recorded process is still alive, and whether a registry in
 //! this process still owns a finished task whose scratch folder it is
@@ -268,10 +269,16 @@ struct RootState {
     sessions: HashMap<PathBuf, HashMap<String, Remembered>>,
     deadlines: BTreeSet<(SystemTime, PathBuf, String)>,
     validation_after: Option<Instant>,
-    validation_lap_started: Option<Instant>,
+    validation_lap: Option<(Instant, Validation)>,
+    deep_audit_after: Option<Instant>,
     write_generation: u64,
     /// Sessions whose task listings were read during the current store walk.
     read_sessions: HashSet<PathBuf>,
+    skipped_sessions: HashSet<PathBuf>,
+    /// Only complete, unchanged directory listings with no dynamic work can
+    /// be skipped. Candidates accumulate evidence across cursor slices.
+    quiet_sessions: HashMap<PathBuf, Stamp>,
+    quiet_candidates: HashSet<PathBuf>,
     /// Sessions whose task listings were incomplete during the current store walk.
     unreadable_sessions: HashSet<PathBuf>,
     /// Whether any root-directory entry could not be read during this store walk.
@@ -392,6 +399,24 @@ pub(crate) struct Evidence {
     pub write_generation: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Validation {
+    Deep,
+    Shallow,
+}
+
+pub(crate) struct ValidationSlice {
+    pub mode: Validation,
+    pub restart: bool,
+}
+
+impl ValidationSlice {
+    pub(crate) const EXPLICIT: Self = Self {
+        mode: Validation::Deep,
+        restart: false,
+    };
+}
+
 impl GcMemo {
     pub(crate) fn new(root: PathBuf) -> Self {
         Self { root }
@@ -407,15 +432,63 @@ impl GcMemo {
     /// Scheduled requests may arrive from many roots or replays. Validation
     /// advances at most once a minute, and a small store starts no more than
     /// one full lap per ten minutes. Deadline work is independent of this gate.
-    pub(crate) fn validation_due(&self, now: Instant) -> bool {
+    pub(crate) fn validation_due(&self, now: Instant) -> Option<ValidationSlice> {
         with_root(&self.root, |state| {
             if state.validation_after.is_some_and(|after| now < after) {
-                return false;
+                return None;
             }
-            state.validation_lap_started.get_or_insert(now);
             state.validation_after = Some(now + Duration::from_secs(60));
-            true
+            let deep = state.deep_audit_after.is_none_or(|after| now >= after);
+            let restart = deep && matches!(state.validation_lap, Some((_, Validation::Shallow)));
+            if restart {
+                // A deep audit must also visit sessions the shallow cursor has
+                // passed. Discard its partial listing evidence without pruning
+                // memoized tasks based on an incomplete walk.
+                state.validation_lap = None;
+                state.lap = state.lap.saturating_add(1);
+                state.read_sessions.clear();
+                state.skipped_sessions.clear();
+                state.quiet_candidates.clear();
+                state.unreadable_sessions.clear();
+                state.root_directory_unreadable = false;
+            }
+            let mode = state
+                .validation_lap
+                .get_or_insert((
+                    now,
+                    if deep {
+                        Validation::Deep
+                    } else {
+                        Validation::Shallow
+                    },
+                ))
+                .1;
+            Some(ValidationSlice { mode, restart })
         })
+    }
+
+    pub(crate) fn inspect_listing(
+        &self,
+        session: &Path,
+        mode: Validation,
+    ) -> super::gc_cursor::Listing {
+        use super::gc_cursor::Listing;
+        let stamp = Stamp::of(session).ok();
+        if mode == Validation::Shallow
+            && stamp.is_some_and(|stamp| {
+                with_root(&self.root, |state| {
+                    if state.quiet_sessions.get(session) != Some(&stamp) {
+                        return false;
+                    }
+                    state.skipped_sessions.insert(session.to_path_buf());
+                    true
+                })
+            })
+        {
+            Listing::Skip
+        } else {
+            Listing::Read(stamp)
+        }
     }
 
     /// Select directly from the ordered deadline prefix, not by filtering the
@@ -460,6 +533,9 @@ impl GcMemo {
                         ids: vec![id],
                         invalid: Vec::new(),
                         names: Vec::new(),
+                        listing_stamp: None,
+                        listing_started: false,
+                        listing_finished: false,
                     });
                 }
             }
@@ -467,9 +543,8 @@ impl GcMemo {
         })
     }
 
-    /// True when the task was judged not deletable earlier and nothing it was
-    /// judged on has changed. Independently checks the startup image unless
-    /// its absence was confirmed recently for this unchanged terminal record.
+    /// Returns whether a still-valid keep verdict needs only deadline or
+    /// writer wakeups between deep audits. `None` means judge the task again.
     pub(crate) fn still_waiting(
         &self,
         session_dir: &Path,
@@ -478,10 +553,10 @@ impl GcMemo {
         grace: Duration,
         now: SystemTime,
         check_image: impl FnOnce() -> bool,
-    ) -> bool {
+    ) -> Option<bool> {
         let Some(session) = session else {
             check_image();
-            return false;
+            return None;
         };
         let verdict = with_root(&self.root, |state| {
             let lap = state.lap;
@@ -491,22 +566,24 @@ impl GcMemo {
         });
         let Some((verdict, generation)) = verdict else {
             check_image();
-            return false;
+            return None;
         };
         // The stats run without the lock held: other roots' sweeps share it.
         let waiting = verdict.still_waiting(session_dir, session, task_id, grace, now);
         if !waiting {
             self.forget(session_dir, task_id);
             check_image();
+            None
         } else {
             // A running launch can still install its image. Only a terminal
             // record can remember absence, and periodic probes still discover
             // images placed under its IO directory without a metadata change.
             const IMAGE_RECHECK: Duration = Duration::from_secs(60 * 60);
+            let image_absent;
             let image_absent_until = if verdict.image_absent_until.is_none_or(|until| now >= until)
             {
-                let absent = check_image();
-                if absent
+                image_absent = check_image();
+                if image_absent
                     && matches!(
                         verdict.wait,
                         Wait::Abandonment { .. } | Wait::ScratchOwner { .. }
@@ -517,6 +594,7 @@ impl GcMemo {
                     None
                 }
             } else {
+                image_absent = true;
                 None
             };
             // A still-valid verdict goes back to its natural deadline, or to
@@ -553,12 +631,17 @@ impl GcMemo {
                     }
                 }
             });
+            Some(image_absent && verdict.layout == TaskLayout::Directory && next.is_some())
         }
-        waiting
     }
 
-    pub(crate) fn remember_grace(&self, session_dir: &Path, task_id: &str, evidence: Evidence) {
-        self.remember(session_dir, task_id, evidence, |_| Wait::Grace);
+    pub(crate) fn remember_grace(
+        &self,
+        session_dir: &Path,
+        task_id: &str,
+        evidence: Evidence,
+    ) -> bool {
+        self.remember(session_dir, task_id, evidence, Wait::Grace)
     }
 
     pub(crate) fn remember_undelivered(
@@ -567,10 +650,13 @@ impl GcMemo {
         task_id: &str,
         evidence: Evidence,
         finished_at: Option<u64>,
-    ) {
-        self.remember(session_dir, task_id, evidence, |_| Wait::Abandonment {
-            finished_at,
-        });
+    ) -> bool {
+        self.remember(
+            session_dir,
+            task_id,
+            evidence,
+            Wait::Abandonment { finished_at },
+        )
     }
 
     /// Remembers a running task whose recorded process was alive.
@@ -582,10 +668,12 @@ impl GcMemo {
         pids: Vec<u32>,
         started_at: u64,
     ) {
-        self.remember(session_dir, task_id, evidence, |_| Wait::RecordedProcess {
-            pids,
-            started_at,
-        });
+        self.remember(
+            session_dir,
+            task_id,
+            evidence,
+            Wait::RecordedProcess { pids, started_at },
+        );
     }
 
     /// Remembers a finished task kept while a registry owns its scratch removal.
@@ -596,22 +684,21 @@ impl GcMemo {
         evidence: Evidence,
         session_id: &str,
     ) {
-        self.remember(session_dir, task_id, evidence, |_| Wait::ScratchOwner {
-            session_id: Arc::from(session_id),
-        });
+        self.remember(
+            session_dir,
+            task_id,
+            evidence,
+            Wait::ScratchOwner {
+                session_id: Arc::from(session_id),
+            },
+        );
     }
 
-    fn remember(
-        &self,
-        session_dir: &Path,
-        task_id: &str,
-        evidence: Evidence,
-        wait: impl FnOnce(&mut RootState) -> Wait,
-    ) {
+    fn remember(&self, session_dir: &Path, task_id: &str, evidence: Evidence, wait: Wait) -> bool {
         with_root(&self.root, |state| {
-            let wait = wait(state);
             let lap = state.lap;
             let deadline = wait.deadline(&evidence.metadata, SystemTime::now());
+            let quiet = evidence.layout == TaskLayout::Directory && deadline.is_some();
             // A writer can replace metadata between evidence capture and
             // remembering it. Recheck that verdict promptly instead of
             // replacing the writer's invalidation with an old deadline.
@@ -655,24 +742,66 @@ impl GcMemo {
                         seen_lap: lap,
                     },
                 );
-        });
+            quiet
+        })
     }
 
-    /// Marks a session whose task listing was successfully read in this walk.
-    pub(crate) fn session_read(&self, session_dir: &Path) {
+    /// Certify only a complete listing, even when it spanned several passes.
+    /// The next shallow pass compares the stamp taken before the listing was
+    /// opened, so a concurrent sibling addition cannot be missed.
+    pub(crate) fn session_batch(
+        &self,
+        session_dir: &Path,
+        stamp: Option<Stamp>,
+        started: bool,
+        finished: bool,
+        quiet: bool,
+    ) {
         with_root(&self.root, |state| {
             if state.sessions.contains_key(session_dir) {
                 state.read_sessions.insert(session_dir.to_path_buf());
             }
+            let stamp = stamp.filter(|stamp| {
+                matches!(
+                    stamp.identity,
+                    crate::file_identity::FileIdentity::Known { .. }
+                )
+            });
+            if started || !quiet {
+                state.quiet_sessions.remove(session_dir);
+                state.quiet_candidates.remove(session_dir);
+            }
+            if let Some(stamp) = stamp.filter(|_| {
+                quiet
+                    && !state.unreadable_sessions.contains(session_dir)
+                    && state.sessions.contains_key(session_dir)
+            }) {
+                if started {
+                    state.quiet_candidates.insert(session_dir.to_path_buf());
+                }
+                if finished && state.quiet_candidates.remove(session_dir) {
+                    state
+                        .quiet_sessions
+                        .insert(session_dir.to_path_buf(), stamp);
+                }
+            }
+        });
+    }
+
+    /// Deadline work can find a dynamic task inside a previously quiet session.
+    pub(crate) fn session_needs_validation(&self, session_dir: &Path) {
+        with_root(&self.root, |state| {
+            state.quiet_sessions.remove(session_dir);
+            state.quiet_candidates.remove(session_dir);
         });
     }
 
     /// Keeps memo entries for sessions whose task listing was incomplete.
     pub(crate) fn session_unreadable(&self, session_dir: &Path) {
         with_root(&self.root, |state| {
-            if state.sessions.contains_key(session_dir) {
-                state.unreadable_sessions.insert(session_dir.to_path_buf());
-            }
+            state.quiet_sessions.remove(session_dir);
+            state.quiet_candidates.remove(session_dir);
+            state.unreadable_sessions.insert(session_dir.to_path_buf());
         });
     }
 
@@ -716,19 +845,30 @@ impl GcMemo {
         with_root(&self.root, |state| {
             state.last_pass_seq = seq;
             if pass.walk_finished {
-                if let Some(started) = state.validation_lap_started.take() {
+                if let Some((started, mode)) = state.validation_lap.take() {
                     let after = started + Duration::from_secs(10 * 60);
                     state.validation_after =
                         Some(state.validation_after.map_or(after, |next| next.max(after)));
+                    // A large audit may itself take more than an hour. Start
+                    // the interval after the audit, not at each session visit.
+                    if let Some(now) = pass
+                        .scheduled_at
+                        .filter(|_| mode == Validation::Deep && pass.error.is_none())
+                    {
+                        state.deep_audit_after = Some(now + Duration::from_secs(60 * 60));
+                    }
                 }
                 let lap = state.lap;
                 let read_sessions = std::mem::take(&mut state.read_sessions);
+                let skipped_sessions = std::mem::take(&mut state.skipped_sessions);
                 let unreadable_sessions = std::mem::take(&mut state.unreadable_sessions);
                 let root_directory_unreadable =
                     std::mem::replace(&mut state.root_directory_unreadable, false);
                 let deadlines = &mut state.deadlines;
                 state.sessions.retain(|session_dir, tasks| {
-                    if unreadable_sessions.contains(session_dir) {
+                    if skipped_sessions.contains(session_dir)
+                        || unreadable_sessions.contains(session_dir)
+                    {
                         // A partial listing cannot prove which remembered tasks
                         // disappeared, so preserve the session's verdicts.
                     } else if read_sessions.contains(session_dir) {
@@ -751,6 +891,10 @@ impl GcMemo {
                     }
                     !tasks.is_empty()
                 });
+                state.quiet_candidates.clear();
+                state
+                    .quiet_sessions
+                    .retain(|session, _| state.sessions.contains_key(session));
                 state.lap = lap.saturating_add(1);
                 if pass.error.is_none() {
                     state.health.laps_completed = state.health.laps_completed.saturating_add(1);
@@ -780,6 +924,7 @@ impl GcMemo {
 pub(crate) struct PassReport {
     pub walk_finished: bool,
     pub validation_skipped: bool,
+    pub scheduled_at: Option<Instant>,
     /// The `bash-tasks` folder does not exist, so there is nothing to sweep
     /// or remember.
     pub root_missing: bool,
@@ -956,14 +1101,16 @@ mod tests {
         let due = UNIX_EPOCH + Duration::from_millis(finished + 7 * 24 * 60 * 60 * 1000);
         assert!(memo.due_batches(due - Duration::from_millis(1)).is_empty());
         assert_eq!(memo.due_batches(due).len(), 1);
-        assert!(!memo.still_waiting(
-            &session,
-            Some(&session_stamp),
-            "bash-0000000000000001",
-            super::super::registry::PERSISTED_GC_GRACE,
-            due,
-            || false,
-        ));
+        assert!(memo
+            .still_waiting(
+                &session,
+                Some(&session_stamp),
+                "bash-0000000000000001",
+                super::super::registry::PERSISTED_GC_GRACE,
+                due,
+                || false,
+            )
+            .is_none());
         assert!(memo.due_batches(due + Duration::from_secs(60)).is_empty());
     }
 
@@ -992,14 +1139,16 @@ mod tests {
         let batches = memo.due_batches(now);
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].ids, ["bash-0000000000000001"]);
-        assert!(memo.still_waiting(
-            &session,
-            Some(&Stamp::of(&session).unwrap()),
-            "bash-0000000000000001",
-            super::super::registry::PERSISTED_GC_GRACE,
-            now + Duration::from_secs(1),
-            || false,
-        ));
+        assert!(memo
+            .still_waiting(
+                &session,
+                Some(&Stamp::of(&session).unwrap()),
+                "bash-0000000000000001",
+                super::super::registry::PERSISTED_GC_GRACE,
+                now + Duration::from_secs(1),
+                || false,
+            )
+            .is_some());
         assert!(
             memo.due_batches(now + Duration::from_secs(60)).is_empty(),
             "an unchanged grace verdict became minute polling"
@@ -1039,14 +1188,29 @@ mod tests {
         let storage = tempfile::tempdir().unwrap();
         let memo = GcMemo::new(storage.path().to_path_buf());
         let now = Instant::now();
-        assert!(memo.validation_due(now));
-        assert!(!memo.validation_due(now + Duration::from_secs(59)));
-        assert!(memo.validation_due(now + Duration::from_secs(60)));
+        let mode_due = |at| memo.validation_due(at).map(|slice| slice.mode);
+        assert_eq!(mode_due(now), Some(Validation::Deep));
+        assert_eq!(mode_due(now + Duration::from_secs(59)), None);
+        let last = now + Duration::from_secs(60);
+        assert_eq!(mode_due(last), Some(Validation::Deep));
         memo.finish_pass(PassReport {
             walk_finished: true,
+            scheduled_at: Some(last),
             ..PassReport::default()
         });
-        assert!(!memo.validation_due(now + Duration::from_secs(599)));
-        assert!(memo.validation_due(now + Duration::from_secs(600)));
+        assert_eq!(mode_due(now + Duration::from_secs(599)), None);
+        assert_eq!(
+            mode_due(now + Duration::from_secs(600)),
+            Some(Validation::Shallow)
+        );
+        memo.finish_pass(PassReport {
+            walk_finished: true,
+            scheduled_at: Some(now + Duration::from_secs(600)),
+            ..PassReport::default()
+        });
+        assert_eq!(
+            mode_due(last + Duration::from_secs(3600)),
+            Some(Validation::Deep)
+        );
     }
 }

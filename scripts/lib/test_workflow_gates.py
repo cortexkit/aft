@@ -380,12 +380,26 @@ class ReleaseMacMiniWindowTests(unittest.TestCase):
                     ))
                     self.assertIn("macOS E2E and the full packaging rehearsal", line)
 
-    def test_both_mac_mini_builds_need_the_window_result(self) -> None:
-        for name in ("build-darwin-arm64", "build-darwin-x64"):
+    def test_mac_mini_call_needs_the_window_result_and_uses_the_allowlisted_ref(self) -> None:
+        call = self.jobs["build-macos"]
+        self.assertEqual(call["needs"], "mac-mini-window")
+        self.assertEqual(call["if"], "needs.mac-mini-window.outputs.allowed == 'true'")
+        self.assertEqual(call["uses"], "cortexkit/aft/.github/workflows/_release-macos.yml@main")
+        self.assertNotIn("secrets", call)
+
+    def test_all_reusable_jobs_reject_other_repositories_and_non_release_events(self) -> None:
+        path = Path(__file__).resolve().parents[2] / ".github/workflows/_release-macos.yml"
+        workflow = workflow_gates.parse_workflow(str(path))
+        self.assertEqual(set(workflow["on"]), {"workflow_call"})
+        self.assertEqual(set(workflow["jobs"]), {"build-darwin-arm64", "build-darwin-x64"})
+        for name, job in workflow["jobs"].items():
             with self.subTest(job=name):
-                job = self.jobs[name]
-                self.assertEqual(job["needs"], "mac-mini-window")
-                self.assertEqual(job["if"], "needs.mac-mini-window.outputs.allowed == 'true'")
+                self.assertEqual(
+                    job["if"],
+                    "github.repository == 'cortexkit/aft' && "
+                    "((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || "
+                    "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')",
+                )
 
 
 class ReleaseWindowsRunnerTests(unittest.TestCase):
@@ -459,7 +473,15 @@ class ReleaseDebugArtifactWorkflowTests(unittest.TestCase):
         for arch, target in (("x64", "x86_64"), ("arm64", "aarch64")):
             with self.subTest(arch=arch):
                 steps = self.jobs[f"build-win32-{arch}"]["steps"]
-                builds = [step for step in steps if re.search(r"cargo (build|rustc) --release", step.get("run", ""))]
+                # The PDB must match the shipped aft.exe, so every release build of the
+                # aft package keeps its symbols. Other binaries built in the job (the MXC
+                # launcher) ship without a PDB and are not checked here.
+                builds = [
+                    step
+                    for step in steps
+                    if re.search(r"cargo (build|rustc) --release", step.get("run", ""))
+                    and "-p agent-file-tools" in step["run"]
+                ]
                 self.assertTrue(builds)
                 self.assertTrue(all("profile.release.strip=false" in step["run"] for step in builds))
                 verify_index = next(i for i, step in enumerate(steps) if step.get("name") == "Verify and package Windows PDB")
@@ -537,6 +559,43 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         expected = subprocess.check_output([binary, "--version"], text=True).rstrip("\n")
         self.assertEqual(manifest["binaries"], {"ck-aft": {"reports": expected}})
 
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("zip", "shasum", "sha256sum")), "requires release host ZIP and checksum tools")
+    def test_release_workflow_publishes_each_windows_launcher_and_checksum(self) -> None:
+        steps = workflow_gates.parse_workflow(str(self.root / ".github/workflows/release.yml"))["jobs"]["github-release"]["steps"]
+        scripts = {step.get("name"): step.get("run") for step in steps}
+        for target in self.TARGETS:
+            if target.startswith("windows-"):
+                platform = target.replace("windows-", "win32-")
+                path = self.workdir / "artifacts" / platform
+                path.mkdir(parents=True)
+                (path / "aft.exe").write_bytes(f"{target} binary".encode())
+                (path / "aft-mxc-launch.exe").write_bytes(f"{target} launcher".encode())
+            elif target in ("darwin-x64", "linux-arm64"):
+                path = self.workdir / "artifacts" / target
+                path.mkdir(parents=True)
+                (path / "aft").write_bytes(b"fixture binary")
+            else:
+                (self.output / f"aft-{target}").write_bytes(b"fixture binary")
+        dsym = self.workdir / "artifacts/darwin-x64-dsym"
+        dsym.mkdir()
+        (dsym / "aft-darwin-x64-dsym.zip").touch()
+
+        for step in ("Prepare release assets", "Package alpha distribution zips", "Generate checksums"):
+            result = subprocess.run(["bash", "-e", "-c", scripts[step]], cwd=self.workdir, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        checksums = set((self.output / "checksums.sha256").read_text().splitlines())
+        for arch in ("x64", "arm64"):
+            target = f"windows-{arch}"
+            with self.subTest(target=target), zipfile.ZipFile(self.stage / f"ck-aft-{target}.zip") as archive:
+                self.assertCountEqual(archive.namelist(), ["ck-aft.exe", "aft-mxc-launch.exe"])
+                self.assertEqual(archive.read("ck-aft.exe"), f"{target} binary".encode())
+                launcher = f"{target} launcher".encode()
+                self.assertEqual(archive.read("aft-mxc-launch.exe"), launcher)
+                name = f"aft-mxc-launch-win32-{arch}.exe"
+                self.assertEqual((self.output / name).read_bytes(), launcher)
+                self.assertIn(f"{hashlib.sha256(launcher).hexdigest()}  {name}", checksums)
+
     def write_sidecar(self, path: Path) -> None:
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         path.with_suffix(".zip.sha256").write_text(f"{digest}  {path.name}\n")
@@ -549,6 +608,8 @@ class InstallerReleaseAssetTests(unittest.TestCase):
             member.external_attr = 0o100755 << 16
             with zipfile.ZipFile(path, "w") as archive:
                 archive.writestr(member, linux_x64_payload if target == "linux-x64" else b"fixture binary bytes")
+                if target.startswith("windows-"):
+                    archive.writestr("aft-mxc-launch.exe", b"fixture launcher bytes")
             self.write_sidecar(path)
         return self.stage / "ck-aft-darwin-x64.zip"
 
@@ -588,7 +649,15 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         with zipfile.ZipFile(path, "a") as archive:
             archive.writestr("extra", b"unexpected bytes")
         self.write_sidecar(path)
-        self.assert_assembly_refused("expected only a nonempty ck-aft at the ZIP root")
+        self.assert_assembly_refused("expected only nonempty files at the ZIP root: ck-aft")
+
+    def test_assembly_rejects_windows_zip_missing_the_launcher_with_matching_digest(self) -> None:
+        self.stage_assets()
+        path = self.stage / "ck-aft-windows-x64.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("ck-aft.exe", b"fixture binary bytes")
+        self.write_sidecar(path)
+        self.assert_assembly_refused("expected only nonempty files at the ZIP root: aft-mxc-launch.exe and ck-aft.exe")
 
     def test_assembly_rejects_corrupt_zip_with_matching_digest(self) -> None:
         path = self.stage_assets()
@@ -838,9 +907,9 @@ class LightPREventGateTests(unittest.TestCase):
         for job, step in wrappers:
             platform, shard = step["with"]["platform"], step["with"]["shard"]
             label, runner, timeout = {
-                "linux": ("Linux", "ubuntu-22.04", "20"),
+                "linux": ("Linux", "ubuntu-22.04", "45"),
                 "macos": ("macOS", "macos-26", "70"),
-                "windows": ("Windows", WINDOWS_UNIT_RUNNER, "25"),
+                "windows": ("Windows", WINDOWS_UNIT_RUNNER, "30"),
             }[platform]
             with self.subTest(platform=platform, shard=shard):
                 self.assertEqual(job["name"], f"Cargo integration shard {shard}/3 ({label})")
@@ -859,7 +928,17 @@ class LightPREventGateTests(unittest.TestCase):
                     self.assertEqual(work[2]["uses"], "./.github/actions/setup-bun")
                     self.assertEqual(work[3]["uses"], "actions/setup-node@v5")
                     setup = [{"uses": WINDOWS_PAGEFILE_ACTION}] if platform == "windows" else []
-                    self.assertEqual(work[4:], [*setup, step])
+                    # Hosted macOS shards save filtered system logs when they fail.
+                    diagnostics = [{
+                        "uses": "./.github/actions/macos-failure-diagnostics",
+                        "if": "${{ failure() && runner.environment == 'github-hosted' && steps.integration-shard.outcome == 'failure' }}",
+                        "timeout-minutes": "5",
+                        "with": {
+                            "gate-log": f"${{{{ runner.temp }}}}/macos-integration-shard-{shard}.log",
+                            "artifact-name": f"macos-integration-shard-{shard}-kernel-log",
+                        },
+                    }] if platform == "macos" else []
+                    self.assertEqual(work[4:], [*setup, step, *diagnostics])
         action = workflow_gates.parse_workflow(str(root / ".github/actions/integration-shard/action.yml"))
         self.assertEqual(action["runs"]["using"], "composite")
         steps = action["runs"]["steps"]
@@ -1880,6 +1959,20 @@ class UnitShardPartitionCountTests(unittest.TestCase):
                 )
                 self.assertEqual(proof["env"].get("AFT_UNIT_PARTITION_COUNT"), str(count))
 
+    def test_split_subc_targets_share_a_lane_with_the_windows_inventory_proof(self) -> None:
+        key = "AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS"
+        for job, marker in (
+            ("unit-windows-libtest-shard", "AFT_NEXTEST_PARTITION"),
+            ("unit-windows-native-inputs", "AFT_PROOF_CAPTURE_INVENTORY"),
+            ("unit-windows-inventory-proof", "AFT_PROOF_VERIFY_INVENTORY"),
+        ):
+            env = next(step["env"] for step in self.jobs[job]["steps"] if marker in step.get("env", {}))
+            self.assertEqual(env.get(key), "1", job)
+        action = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/actions/integration-shard/action.yml"))
+        steps = {step["if"]: step for step in action["runs"]["steps"] if "./scripts/rust-test-gate.sh" in step.get("run", "")}
+        self.assertEqual(steps["inputs.platform == 'windows'"]["env"].get(key), "1")
+        self.assertNotIn(key, steps["inputs.platform != 'windows'"]["env"])
+
     def test_combined_archive_requires_its_source_capture_and_stamp(self) -> None:
         for platform, python in (("linux", "python3"), ("windows", "python")):
             with self.subTest(platform=platform):
@@ -2248,13 +2341,15 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
 
     def test_release_builds_and_nightly_cost_gate_stay_on_the_mac_mini(self) -> None:
         release = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/release.yml"))
+        macos = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_release-macos.yml"))
         cost = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/cost-gate.yml"))
         for arch, name in (("arm64", "Build macOS ARM64"), ("x64", "Build macOS x64")):
-            job = release["jobs"][f"build-darwin-{arch}"]
+            job = macos["jobs"][f"build-darwin-{arch}"]
             self.assertEqual(job["name"], name)
             self.assertEqual(job["runs-on"], ["self-hosted", "mac-mini"], name)
         self.assertEqual(release["jobs"]["e2e-darwin-arm64"]["runs-on"], "macos-26")
         self.assertEqual(cost["jobs"]["cost-gate"]["runs-on"], ["self-hosted", "mac-mini"])
+        self.assertEqual(set(cost["on"]), {"schedule", "workflow_dispatch"})
         self.assertFalse(any("blacksmith" in str(job.get("runs-on", "")).lower() for job in release["jobs"].values()))
 
     def test_macos_libtest_timing_summaries_survive_success_and_failure(self) -> None:
@@ -2291,7 +2386,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         cleanup_margin_minutes = 5  # GitHub's cancellation grace period
         self.assertLessEqual(lease_minutes, 180)
 
-        jobs = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/release.yml"))["jobs"]
+        jobs = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_release-macos.yml"))["jobs"]
         held_jobs = {name: job for name, job in jobs.items() if job.get("runs-on") == ["self-hosted", "mac-mini"]}
         self.assertEqual(held_jobs.keys(), work_budgets.keys())
 
@@ -3335,7 +3430,7 @@ while [[ "$1" != --output ]]; do shift; done
 
     def test_self_hosted_workflows_validate_system_python_instead_of_running_its_installer(self) -> None:
         suites = self.suites + [workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows" / name))
-                                for name in ("tests.yml", "release.yml")]
+                                for name in ("tests.yml", "release.yml", "_release-macos.yml")]
         checked = 0
         for suite in suites:
             for name, job in suite["jobs"].items():
@@ -3656,10 +3751,7 @@ class CortexkitTrackingGateTests(unittest.TestCase):
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UPLOAD_RETRY = "./.github/actions/upload-artifact-retry"
 DOWNLOAD_RETRY = "./.github/actions/download-artifact-retry"
-RETRY_ACTIONS = {
-    UPLOAD_RETRY: "actions/upload-artifact@v4",
-    DOWNLOAD_RETRY: "actions/download-artifact@v4",
-}
+RETRY_ACTIONS = (UPLOAD_RETRY, DOWNLOAD_RETRY)
 DIRECT_ARTIFACT_PREFIXES = ("actions/upload-artifact@", "actions/download-artifact@")
 
 # Direct, single-attempt artifact steps that a required check may still run,
@@ -3758,65 +3850,30 @@ class ArtifactRetryTests(unittest.TestCase):
         ):
             self.assertIn(expected, files)
 
-    def test_download_verification_checks_producer_size_and_zstd_frame(self) -> None:
+    def test_download_action_delegates_to_the_bounded_downloader(self) -> None:
         document = workflow_gates.parse_workflow(str(_local_target(DOWNLOAD_RETRY)))
-        steps = document["runs"]["steps"]
-        verifications = [step for step in steps if str(step.get("id", "")).startswith("verify-")]
-        self.assertEqual(len(verifications), 3)
-        self.assertEqual([step.get("continue-on-error") for step in verifications], ["true", "true", None])
-        scratch = REPO_ROOT / "target/scratch"
-        scratch.mkdir(parents=True, exist_ok=True)
-        compressed = subprocess.run(["zstd", "-q", "-c"], input=b"nextest test executable" * 1000,
-                                    capture_output=True, check=True).stdout
-        runner_os = {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "Linux")
-        for index, verify in enumerate(verifications, 1):
-            with self.subTest(attempt=index):
-                self.assertEqual(verify["id"], f"verify-{index}")
-                self.assertIn(f"steps.attempt-{index}.outcome == 'success'", verify["if"])
-                self.assertIn("inputs.verify-zstd != ''", verify["if"])
-                self.assertEqual(verify["env"]["ARCHIVE_PATH"], "${{ inputs.path }}/${{ inputs.verify-zstd }}")
-                self.assertLess(steps.index(next(step for step in steps if step.get("id") == f"attempt-{index}")),
-                                steps.index(verify))
-                with tempfile.TemporaryDirectory(dir=scratch) as temp:
-                    archive = Path(temp) / "archive with spaces.tar.zst"
-                    sidecar = archive.with_suffix(".zst.size")
-                    env = dict(os.environ, ARCHIVE_PATH=str(archive), RUNNER_OS=runner_os)
-                    for payload, size, error in (
-                        (compressed, None, "Missing archive or producer size record"),
-                        (compressed, len(compressed), None),
-                        (compressed, len(compressed) + 1, "Archive size mismatch"),
-                        (compressed[:-1], len(compressed) - 1, "premature end"),
-                    ):
-                        archive.write_bytes(payload)
-                        if size is not None:
-                            sidecar.write_text(str(size), encoding="ascii")
-                        result = subprocess.run(["bash", "-c", verify["run"]], env=env, cwd=REPO_ROOT,
-                                                text=True, capture_output=True, check=False)
-                        self.assertEqual(result.returncode == 0, error is None, result.stdout + result.stderr)
-                        if error is not None:
-                            self.assertIn(error, result.stderr)
+        self.assertEqual(document["runs"]["using"], "composite")
+        step, = document["runs"]["steps"]
+        self.assertEqual(step["if"], "${{ !cancelled() }}")
+        self.assertNotIn("continue-on-error", step)
+        self.assertNotIn("uses", step)
+        self.assertIn("scripts/ci-download-artifact.py", step["run"])
+        self.assertEqual(step["env"], {
+            "GITHUB_TOKEN": "${{ github.token }}",
+            "ARTIFACT_NAME": f"{ARTIFACT_PREFIX}${{{{ inputs.name }}}}",
+            "ARTIFACT_DEST": "${{ inputs.path }}",
+            "ARTIFACT_ZSTD": "${{ inputs.verify-zstd }}",
+        })
 
-    def test_download_retries_remove_partial_archive_and_size_only(self) -> None:
-        steps = workflow_gates.parse_workflow(str(_local_target(DOWNLOAD_RETRY)))["runs"]["steps"]
-        waits = [step for step in steps if step.get("name", "").startswith("Wait ")]
-        self.assertEqual(len(waits), 2)
-        scratch = REPO_ROOT / "target/scratch"
-        scratch.mkdir(parents=True, exist_ok=True)
-        for wait in waits:
-            with self.subTest(wait=wait["name"]), tempfile.TemporaryDirectory(dir=scratch) as temp:
-                archive = Path(temp) / "archive with spaces.tar.zst"
-                sidecar = archive.with_suffix(".zst.size")
-                archive.write_bytes(b"partial archive")
-                sidecar.write_text("100", encoding="ascii")
-                other = Path(temp) / "unrelated-artifact.json"
-                other.touch()
-                env = dict(os.environ, ARCHIVE_NAME=archive.name, ARCHIVE_PATH=str(archive))
-                subprocess.run(["bash", "-ec", "sleep() { :; }\n" + wait["run"]], env=env, check=True)
-                self.assertFalse(archive.exists())
-                self.assertFalse(sidecar.exists())
-                self.assertTrue(other.is_file())
-                self.assertEqual(wait["env"]["ARCHIVE_NAME"], "${{ inputs.verify-zstd }}")
-                self.assertEqual(wait["env"]["ARCHIVE_PATH"], "${{ inputs.path }}/${{ inputs.verify-zstd }}")
+    def test_artifact_consumers_get_actions_read_through_reusable_workflows(self) -> None:
+        unit = "./.github/workflows/_unit-suite.yml"
+        e2e = "./.github/workflows/_e2e-suite.yml"
+        for path in ("tests.yml", "rust-pr-advisory.yml"):
+            workflow = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows" / path))
+            for name, job in workflow["jobs"].items():
+                if job.get("uses") in (unit, e2e):
+                    with self.subTest(workflow=path, job=name):
+                        self.assertEqual(job["permissions"]["actions"], "read")
 
     def test_nextest_archive_uploads_include_the_producer_size(self) -> None:
         archives = set()
@@ -3872,49 +3929,33 @@ class ArtifactRetryTests(unittest.TestCase):
                 self.assertIn(name, by_name)
                 self.assertEqual(by_name[name]["with"].get("if-no-files-found"), "error")
 
-    def test_retry_actions_try_three_times_with_growing_pauses(self) -> None:
-        for action, inner in RETRY_ACTIONS.items():
-            with self.subTest(action=action):
-                document = workflow_gates.parse_workflow(str(_local_target(action)))
-                self.assertEqual(document["runs"]["using"], "composite")
-                steps = document["runs"]["steps"]
-                transfer_steps = [step for step in steps if not str(step.get("id", "")).startswith("verify-")]
-                kinds = ["attempt" if step.get("uses") == inner else step["run"].splitlines()[0]
-                         for step in transfer_steps]
-                self.assertEqual(kinds, ["attempt", "sleep 60", "attempt", "sleep 120", "attempt"])
-                attempts = [step for step in steps if step.get("uses") == inner]
-                self.assertEqual([step["id"] for step in attempts], ["attempt-1", "attempt-2", "attempt-3"])
-                self.assertEqual(attempts[0]["if"], "${{ !cancelled() }}")
-                for index in (1, 2):
-                    failure = f"steps.attempt-{index}.outcome == 'failure'"
-                    wait = transfer_steps[2 * index - 1]
-                    if action == DOWNLOAD_RETRY:
-                        failure = f"({failure} || steps.verify-{index}.outcome == 'failure')"
-                        self.assertEqual(wait["id"], f"wait-{index + 1}")
-                        self.assertNotIn("continue-on-error", wait)
-                    retry_if = f"${{{{ !cancelled() && {failure} }}}}"
-                    self.assertEqual(wait["if"], retry_if)
-                    self.assertEqual(wait["shell"], "bash")
-                    download_after_cleanup = f"${{{{ !cancelled() && steps.wait-{index + 1}.outcome == 'success' }}}}"
-                    self.assertEqual(attempts[index]["if"], download_after_cleanup if action == DOWNLOAD_RETRY else retry_if)
-                # Only the last attempt may fail the action: that is what keeps
-                # a missing artifact failing the job.
-                self.assertEqual([step.get("continue-on-error") for step in attempts], ["true", "true", None])
-                inputs = document["inputs"]
-                for step in attempts:
-                    for name in inputs:
-                        if name == "verify-zstd":
-                            continue
-                        prefix = ARTIFACT_PREFIX if name == "name" else ""
-                        self.assertEqual(step["with"][name], f"{prefix}${{{{ inputs.{name} }}}}")
-                if action == UPLOAD_RETRY:
-                    self.assertEqual(inputs["if-no-files-found"]["default"], "warn")
-                    self.assertNotIn("overwrite", attempts[0]["with"])
-                    self.assertEqual([step["with"].get("overwrite") for step in attempts[1:]], ["true", "true"])
+    def test_upload_action_tries_three_times_with_growing_pauses(self) -> None:
+        document = workflow_gates.parse_workflow(str(_local_target(UPLOAD_RETRY)))
+        self.assertEqual(document["runs"]["using"], "composite")
+        steps = document["runs"]["steps"]
+        a1, w2, a2, w3, a3 = steps
+        attempts = [a1, a2, a3]
+        self.assertEqual([step.get("uses") for step in attempts], ["actions/upload-artifact@v4"] * 3)
+        self.assertEqual([step["id"] for step in attempts], ["attempt-1", "attempt-2", "attempt-3"])
+        self.assertEqual(a1["if"], "${{ !cancelled() }}")
+        for index, wait, pause in ((1, w2, 60), (2, w3, 120)):
+            retry_if = f"${{{{ !cancelled() && steps.attempt-{index}.outcome == 'failure' }}}}"
+            self.assertEqual(wait["if"], retry_if)
+            self.assertEqual(wait["shell"], "bash")
+            self.assertEqual(wait["run"].splitlines()[0], f"sleep {pause}")
+            self.assertEqual(attempts[index]["if"], retry_if)
+        self.assertEqual([step.get("continue-on-error") for step in attempts], ["true", "true", None])
+        inputs = document["inputs"]
+        for step in attempts:
+            for name in inputs:
+                prefix = ARTIFACT_PREFIX if name == "name" else ""
+                self.assertEqual(step["with"][name], f"{prefix}${{{{ inputs.{name} }}}}")
+        self.assertEqual(inputs["if-no-files-found"]["default"], "warn")
+        self.assertNotIn("overwrite", a1["with"])
+        self.assertEqual([step["with"].get("overwrite") for step in attempts[1:]], ["true", "true"])
 
 
-# Time a job must keep after its inner caps for a retrying artifact transfer:
-# the retry actions pause 60 s + 120 s and make up to three attempts.
+# Leave time outside the known caps for a retrying upload or other job steps.
 RETRY_MARGIN_MINUTES = 5.0
 
 # The word `timeout` followed by a duration, as the coreutils command is
@@ -3967,9 +4008,9 @@ def expanded_steps(steps: list) -> list[dict]:
 
 
 def retry_job_budgets() -> list[tuple[str, str, float, float]]:
-    """(file, job, job timeout, inner caps before the job's last retrying
-    artifact step) for every job that uses a retry action, in tests.yml and
-    the reusable workflows it calls."""
+    """Collect job timeouts, including capped steps before the last artifact
+    transfer and the full download retry budgets."""
+    downloader = runpy.run_path(str(REPO_ROOT / "scripts/ci-download-artifact.py"))
     files = sorted({
         relative for relative, _, _ in required_check_steps()
         if relative.startswith(".github/workflows/")
@@ -3985,6 +4026,15 @@ def retry_job_budgets() -> list[tuple[str, str, float, float]]:
             if not retries:
                 continue
             caps = sum(step_cap_minutes(step) for step in steps[: retries[-1]])
+            runner = str(job.get("runs-on", ""))
+            archive_cap = "LINUX_ARCHIVE_SECONDS"
+            if "ubuntu-" not in runner and ("macos-" in runner or "windows-" in runner):
+                archive_cap = "OTHER_ARCHIVE_SECONDS"
+            pauses = downloader["RETRY_PAUSES"]
+            for step in steps:
+                if step.get("uses") == DOWNLOAD_RETRY:
+                    cap = archive_cap if step["with"].get("verify-zstd") else "SMALL_ARTIFACT_SECONDS"
+                    caps += (len(pauses) + 1) * downloader[cap] / 60 + sum(pauses) / 60
             # GitHub's default job timeout is 360 minutes.
             raw_timeout = job.get("timeout-minutes", "360")
             arm64_switch = re.fullmatch(r"\$\{\{ inputs\.windows_arm64_only && (\d+) \|\| (\d+) \}\}", raw_timeout)
@@ -4011,9 +4061,10 @@ class ArtifactRetryTimeBudgetTests(unittest.TestCase):
     def test_budget_scan_sees_the_capped_opencode2_matrix(self) -> None:
         budgets = {(relative, job_id): caps for relative, job_id, _, caps in retry_job_budgets()}
         self.assertGreaterEqual(len(budgets), 15)
-        self.assertAlmostEqual(budgets[(".github/workflows/_e2e-suite.yml", "e2e-opencode2-linux")], 22.5)
-        # The integration-shard action's download is found through the composite.
-        self.assertIn((".github/workflows/_unit-suite.yml", "unit-macos-nextest"), budgets)
+        self.assertAlmostEqual(budgets[(".github/workflows/_e2e-suite.yml", "e2e-opencode2-linux")], 28.5)
+        # A nested download and a job with multiple sequential downloads both count.
+        self.assertEqual(budgets[(".github/workflows/_unit-suite.yml", "unit-macos-nextest")], 15)
+        self.assertEqual(budgets[(".github/workflows/_unit-suite.yml", "unit-macos-inventory-proof")], 51)
 
     def test_step_caps_read_timeout_commands_and_step_limits(self) -> None:
         for step, minutes in (

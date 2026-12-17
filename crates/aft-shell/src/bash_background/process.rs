@@ -78,8 +78,8 @@ macro_rules! fd_is_regular_file_at_fn {
 fd_is_regular_file_at() {
   [ ! -L "$1" ] && [ -f "/dev/fd/$2" ] || return
   [ "$1" -ef "/dev/fd/$2" ] && return
-  fd_inode=$(ls -diL -- "/dev/fd/$2" 2>/dev/null) &&
-    path_inode=$(ls -di -- "$1" 2>/dev/null) || return
+  fd_inode=$("$ls_tool" -diL -- "/dev/fd/$2" 2>/dev/null) &&
+    path_inode=$("$ls_tool" -di -- "$1" 2>/dev/null) || return
   fd_inode=${fd_inode#"${fd_inode%%[0-9]*}"}
   path_inode=${path_inode#"${path_inode%%[0-9]*}"}
   fd_inode=${fd_inode%%[!0-9]*}
@@ -168,6 +168,13 @@ pipeline_shell=$5
   fi
   exec </dev/null
 fi
+# The wrapper's own helpers are named by absolute path. PATH here is the
+# command's launch PATH, which can list folders the agent writes.
+mktemp_tool=/usr/bin/mktemp; [ -x "$mktemp_tool" ] || mktemp_tool=/bin/mktemp
+od_tool=/usr/bin/od; [ -x "$od_tool" ] || od_tool=/bin/od
+rm_tool=/bin/rm; [ -x "$rm_tool" ] || rm_tool=/usr/bin/rm
+mv_tool=/bin/mv; [ -x "$mv_tool" ] || mv_tool=/usr/bin/mv
+ls_tool=/bin/ls; [ -x "$ls_tool" ] || ls_tool=/usr/bin/ls
 pipeline_path_is_safe() {
   [ -d "$pipeline_dir" ] && [ ! -L "$pipeline_dir" ] &&
     [ ! -L "$pipeline_status_path" ] &&
@@ -183,7 +190,7 @@ pipeline_path_is_safe() {
   pipeline_path_is_safe || return
   # Read bytes so command substitution cannot silently strip untrusted NULs.
   # One extra byte lets us detect an oversized snapshot without reading it all.
-  octets=$(od -An -v -tu1 -N 4097 <&6) || return
+  octets=$("$od_tool" -An -v -tu1 -N 4097 <&6) || return
   bytes=0
   text= line=
   for octet in $octets; do
@@ -201,12 +208,12 @@ pipeline_path_is_safe() {
     esac
   done
   [ -n "$text" ] && [ -z "$line" ] || return
-  publish_tmp=$(mktemp "$pipeline_dir/.pipeline-publish.XXXXXXXXXX") || return
+  publish_tmp=$("$mktemp_tool" "$pipeline_dir/.pipeline-publish.XXXXXXXXXX") || return
   if { fd_is_regular_file_at "$publish_tmp" 7 && printf '%s' "$text" >&7; } 7<>"$publish_tmp" &&
     pipeline_path_is_safe; then
-    mv -f -- "$publish_tmp" "$pipeline_status_path" && return
+    "$mv_tool" -f -- "$publish_tmp" "$pipeline_status_path" && return
   fi
-  rm -f -- "$publish_tmp"
+  "$rm_tool" -f -- "$publish_tmp"
 }
 run_captured_pipeline() {
   # The payload shell runs the user's command, which can rewrite any variable
@@ -221,7 +228,7 @@ run_captured_pipeline() {
   # own EXIT trap, or execs another program, simply publishes nothing.
   # In bash 3.2, a command that reopens descriptor 19 without closing it first
   # can still write to the capture file instead of its own file.
-  rm -f -- "$capture_path" || return
+  "$rm_tool" -f -- "$capture_path" || return
   ran_payload=yes
   "$shell" -c "$capture_prefix$command" "$shell" 3>&- 4>&- 6<&-
   code=$?
@@ -265,7 +272,7 @@ ran_payload=no
 if [ -n "$capture_prefix" ] && [ -n "$pipeline_status_path" ]; then
   pipeline_dir=${pipeline_status_path%/*}
   if pipeline_path_is_safe &&
-    capture_path=$(mktemp "$pipeline_dir/.pipeline-capture.XXXXXXXXXX" 2>/dev/null); then
+    capture_path=$("$mktemp_tool" "$pipeline_dir/.pipeline-capture.XXXXXXXXXX" 2>/dev/null); then
     # Descriptor 5 is the payload's write end; 6 is a separate open with its
     # own offset, so the validator reads from the start.
     {
@@ -274,7 +281,7 @@ if [ -n "$capture_prefix" ] && [ -n "$pipeline_status_path" ]; then
         run_captured_pipeline
     } 5<>"$capture_path" 6<>"$capture_path"
     if [ "$ran_payload" = no ]; then
-      rm -f -- "$capture_path"
+      "$rm_tool" -f -- "$capture_path"
     fi
   fi
 fi

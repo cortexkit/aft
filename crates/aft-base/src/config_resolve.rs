@@ -5,7 +5,7 @@
 //! flat [`Config`]. It intentionally performs no IO; callers supply the already
 //! read config documents.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::de;
@@ -1046,6 +1046,58 @@ pub fn resolve_config_for_harness(
     harness: Option<&Harness>,
 ) -> ResolveResult {
     resolve_config_for_mode(tiers, harness, ConfigMode::Standalone)
+}
+
+/// Resolve sandbox settings for every harness that can have different
+/// settings in these tiers. An unreadable tier or any diagnostic makes the
+/// complete set unusable as a bound on sandbox authority.
+pub fn resolve_sandbox_for_all_harnesses(
+    tiers: &[ConfigTier],
+    mode: ConfigMode<'_>,
+) -> Result<Vec<(Option<Harness>, crate::config::SandboxConfig)>, String> {
+    let mut labels = BTreeSet::new();
+    for tier in tiers {
+        let document = parsed::parse_config_object(tier)?;
+        if let Some(harnesses) = document.get("harnesses").filter(|value| !value.is_null()) {
+            let harnesses = harnesses
+                .as_object()
+                .ok_or_else(|| format!("{}: harnesses is not an object", tier.source))?;
+            labels.extend(
+                harnesses
+                    .keys()
+                    .filter(|label| label.starts_with("mcp:") || label.starts_with("fed:"))
+                    .cloned(),
+            );
+        }
+    }
+    let mut harnesses = vec![
+        None,
+        Some(Harness::Opencode),
+        Some(Harness::Pi),
+        Some(Harness::Runner),
+    ];
+    for label in labels {
+        let harness = label
+            .parse::<Harness>()
+            .map_err(|error| error.to_string())?;
+        if harness.wire_label() != label {
+            return Err(format!("noncanonical harness label: {label}"));
+        }
+        harnesses.push(Some(harness));
+    }
+    harnesses
+        .into_iter()
+        .map(|harness| {
+            let resolved = resolve_config_for_mode(tiers, harness.as_ref(), mode);
+            if let Some(error) = resolved.errors.into_iter().next() {
+                return Err(error);
+            }
+            if let Some(warning) = resolved.warnings.into_iter().next() {
+                return Err(warning.message);
+            }
+            Ok((harness, resolved.config.sandbox))
+        })
+        .collect()
 }
 
 /// Runtime mode is independent of the harness and cannot be set by config tiers.
@@ -4023,6 +4075,16 @@ fn resolve_sandbox_config(raw: Option<&RawSandbox>) -> SandboxConfig {
                 .as_ref()
                 .and_then(|profile| profile.head)
                 .unwrap_or(defaults.head),
+        },
+        profile_explicit: crate::config::SandboxProfileExplicit {
+            worker: raw
+                .profile
+                .as_ref()
+                .is_some_and(|profile| profile.worker.is_some()),
+            head: raw
+                .profile
+                .as_ref()
+                .is_some_and(|profile| profile.head.is_some()),
         },
         write_allow: raw.write_allow.clone().unwrap_or_default(),
         read_deny: raw.read_deny.clone().unwrap_or_default(),

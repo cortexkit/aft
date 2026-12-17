@@ -77,6 +77,18 @@ runs:
         path: ${{ env.AFT_CI_ARCHIVE_DIR || runner.temp }}
         verify-zstd: ${{ inputs.platform }}-nextest.tar.zst
 
+    - name: Prepare the archived fake LSP server
+      if: runner.environment == 'github-hosted'
+      shell: bash
+      env:
+        ARCHIVE_DIR: ${{ env.AFT_CI_ARCHIVE_DIR || runner.temp }}
+      run: |
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          python scripts/ci-fake-lsp-helper.py prepare "$ARCHIVE_DIR"
+        else
+          python3 scripts/ci-fake-lsp-helper.py prepare "$ARCHIVE_DIR"
+        fi
+
     - name: Require the installed rust-analyzer
       if: inputs.platform == 'linux' || inputs.platform == 'macos' || inputs.platform == 'windows'
       shell: bash
@@ -110,6 +122,7 @@ runs:
         ./scripts/rust-test-gate.sh
       env:
         AFT_TEST_DIAG: "1"
+        AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS: "1"
         NEXTEST_TEST_THREADS: "4"
         AFT_GATE_PHASES: nextest
         AFT_NEXTEST_ARCHIVE_FILE: ${{ env.AFT_CI_ARCHIVE_DIR || runner.temp }}/windows-nextest.tar.zst

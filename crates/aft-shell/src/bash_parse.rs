@@ -331,7 +331,7 @@ fn tokenize_literal_word(
 
     while let Some((idx, ch)) = chars.next() {
         if top_level && quote == Quote::None {
-            if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '>') {
+            if matches!(ch, ' ' | '\t' | '\n' | ';' | '&' | '|' | '>') {
                 consumed = idx;
                 break;
             }
@@ -364,7 +364,7 @@ fn tokenize_literal_word(
                 _ => token.push(ch),
             },
             Quote::None => match ch {
-                c if c.is_whitespace() => {
+                ' ' | '\t' | '\n' => {
                     consumed = idx;
                     break;
                 }

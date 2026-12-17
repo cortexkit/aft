@@ -127,15 +127,16 @@ fn script(source: &str) -> Known<()> {
     parse(source, &mut Vec::new())
 }
 
-/// The files the `w` and `W` commands of the sed script `source` write,
-/// or `None` when the script can't be read (the command is then
-/// unreadable). GNU sed writes `/dev/stdout` and `/dev/stderr` to its own
-/// output, so those names are left out.
-pub(in crate::bash_permissions) fn written_files(source: &str) -> Option<Vec<String>> {
+/// The files named by `w` and `W`. An unreadable script can still name files
+/// before its first unknown instruction; only refusal uses those partial results.
+/// GNU sed writes `/dev/stdout` and `/dev/stderr` to its own output.
+pub(in crate::bash_permissions) fn written_files(source: &str, keep_prefix: bool) -> Vec<String> {
     let mut files = Vec::new();
-    parse(source, &mut files).ok()?;
+    if parse(source, &mut files).is_err() && !keep_prefix {
+        return Vec::new();
+    }
     files.retain(|file| !matches!(file.as_str(), "/dev/stdout" | "/dev/stderr"));
-    Some(files)
+    files
 }
 
 /// Reads the sed script `source`, adding the file each `w` or `W` command
@@ -176,6 +177,19 @@ fn parse(source: &str, files: &mut Vec<String>) -> Known<()> {
                 input.delimited(delim, false)?;
                 if substitute {
                     input.substitute_flags();
+                    let executes = input.eat(b'e');
+                    if executes {
+                        input.substitute_flags();
+                    }
+                    if input.eat(b'w') {
+                        input.line_operand(Some(files))?;
+                        // Keep the command unreadable; only refusal uses the
+                        // file name that was recovered from the flag.
+                        return Err(());
+                    }
+                    if executes {
+                        return Err(());
+                    }
                 }
             }
             b'd' | b'D' | b'p' | b'P' | b'n' | b'N' | b'h' | b'H' | b'g' | b'G' | b'x' | b'F'
@@ -189,23 +203,7 @@ fn parse(source: &str, files: &mut Vec<String>) -> Known<()> {
                 input.skip(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'.' | b'_' | b'-'));
             }
             op @ (b'a' | b'c' | b'i' | b'r' | b'R' | b'w' | b'W') => {
-                // Simple text and file operands run to the end of the line.
-                // Leave escapes and possible command separators to approval.
-                let operand = input.0;
-                input.skip(|ch| !matches!(ch, b'\n' | b'\\' | b';' | b'}'));
-                if input.peek().is_some_and(|ch| ch != b'\n') {
-                    return Err(());
-                }
-                if matches!(op, b'w' | b'W') {
-                    // sed skips the blanks before the file name and opens
-                    // the file while it reads the script.
-                    let name = &operand[..operand.len() - input.0.len()];
-                    let name = String::from_utf8_lossy(name);
-                    let name = name.trim_start_matches([' ', '\t']);
-                    if !name.is_empty() {
-                        files.push(name.to_owned());
-                    }
-                }
+                input.line_operand(matches!(op, b'w' | b'W').then_some(&mut *files))?;
             }
             _ => return Err(()),
         }
@@ -255,6 +253,32 @@ impl Script<'_> {
 
     fn digits(&mut self) {
         self.skip(|ch| ch.is_ascii_digit());
+    }
+
+    fn line_operand(&mut self, files: Option<&mut Vec<String>>) -> Known<()> {
+        // GNU sed includes semicolons and braces in `w` file names. Recover
+        // the full name for outside-path refusal, but still return Err so
+        // these scripts keep their generic approval ask otherwise.
+        let operand = self.0;
+        self.skip(|ch| {
+            !matches!(ch, b'\n' | b'\\') && (files.is_some() || !matches!(ch, b';' | b'}'))
+        });
+        if self.peek().is_some_and(|ch| ch != b'\n') {
+            return Err(());
+        }
+        if let Some(files) = files {
+            // sed skips blanks before the file name and opens the file
+            // while it reads the script.
+            let name = String::from_utf8_lossy(&operand[..operand.len() - self.0.len()]);
+            let name = name.trim_start_matches([' ', '\t']);
+            if !name.is_empty() {
+                files.push(name.to_owned());
+            }
+            if name.contains([';', '}']) {
+                return Err(());
+            }
+        }
+        Ok(())
     }
 
     fn substitute_flags(&mut self) {

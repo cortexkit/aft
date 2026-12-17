@@ -4,7 +4,7 @@ use super::*;
 
 /// The I/O budget one plain tool-call run gets.
 pub(super) fn plain_run_io_budget(corr: u64) -> Duration {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(budget) = PLAIN_RUN_IO_BUDGET_FOR_TEST
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -18,10 +18,34 @@ pub(super) fn plain_run_io_budget(corr: u64) -> Duration {
 
 /// Per-call (by correlation id) I/O budgets for tests that need a run's
 /// budget to run out quickly.
-#[cfg(test)]
-pub(crate) static PLAIN_RUN_IO_BUDGET_FOR_TEST: std::sync::LazyLock<
+#[cfg(any(test, feature = "test-hooks"))]
+pub static PLAIN_RUN_IO_BUDGET_FOR_TEST: std::sync::LazyLock<
     std::sync::Mutex<HashMap<u64, Duration>>,
 > = std::sync::LazyLock::new(Default::default);
+
+#[cfg(feature = "test-hooks")]
+tokio::task_local! {
+    static TOOL_ACCESS_BUDGET_FOR_TEST: Duration;
+}
+
+/// Set the OS-access cap for tool calls submitted by this fixture future.
+/// Each executor job captures the cap in its budget before leaving the task.
+#[cfg(feature = "test-hooks")]
+pub fn with_tool_access_budget_for_test<T>(
+    cap: Duration,
+    call: impl std::future::Future<Output = T>,
+) -> impl std::future::Future<Output = T> {
+    TOOL_ACCESS_BUDGET_FOR_TEST.scope(cap, call)
+}
+
+pub(super) fn tool_call_io_budget(window: Duration) -> crate::bounded_io::Budget {
+    let budget = crate::bounded_io::Budget::after(window);
+    #[cfg(feature = "test-hooks")]
+    if let Ok(cap) = TOOL_ACCESS_BUDGET_FOR_TEST.try_with(|cap| *cap) {
+        return budget.with_access_budget(cap);
+    }
+    budget
+}
 
 /// Everything one plain (non-deferred) tool-call run needs, kept so a call
 /// held for a consent answer can run again with the approved capabilities.
@@ -119,7 +143,9 @@ impl PlainToolRun {
             };
             let io_budget = if let Some(window) = approved_io_window {
                 let budget = crate::bounded_io::Budget::after(window).capped(reply_deadline);
-                #[cfg(test)]
+                #[cfg(feature = "test-hooks")]
+                let budget = budget.with_access_budget(io_budget.access_budget_for_test());
+                #[cfg(any(test, feature = "test-hooks"))]
                 standalone::note_rerun_budget_for_test(budget.deadline);
                 budget
             } else {
@@ -157,6 +183,10 @@ impl PlainToolRun {
             let _task_identity =
                 crate::bash_background::task_identity_scope(Some(identity_for_run.task_identity()));
             let observation_only = carrier_read_only::restricted(&identity_for_run);
+            let run_id = identity_for_run
+                .run_owner
+                .as_ref()
+                .map(|owner| owner.run_id.as_str());
             phase_trace.mark_job_admitted();
             log_ctx::with_session(Some(identity_for_run.session.clone()), || {
                 // Both the tool's run and the reply's finishing use the trace.
@@ -219,6 +249,7 @@ impl PlainToolRun {
                                         &dispatch,
                                         Some(&finalizer),
                                         trace.as_mut(),
+                                        run_id,
                                     )
                                 },
                             )
@@ -295,12 +326,8 @@ impl PlainToolRun {
                 // not to whichever harness configured this shared root last.
                 let harness = identity_for_run.harness.clone();
                 // A codemode program's edits are tagged with its run.
-                let run_id = identity_for_run
-                    .run_owner
-                    .as_ref()
-                    .map(|owner| owner.run_id.clone());
                 crate::backup::with_request_harness(&harness, || {
-                    crate::backup::with_request_run(run_id.as_deref(), || {
+                    crate::backup::with_request_run(run_id, || {
                         call_policy::with_tool_call_policy(
                             ctx,
                             &identity_for_run,
@@ -461,9 +488,9 @@ async fn hold_for_consent(
 
 // Direct decoder fixtures use the build's default HELLO capabilities. The live
 // loop passes the snapshot of the actual HELLO sent on that connection instead.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_tool_call(
+pub async fn handle_tool_call(
     tx: &WriterSender,
     frame: &Frame,
     parsed_body: Option<Result<Value, serde_json::Error>>,
@@ -654,9 +681,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
         )
         .await;
     }
-    let restore_watcher = live_roots
-        .get(&identity.root)
-        .is_some_and(|meta| meta.idle_artifacts_evicted);
+    let route_closed = identity.custody_route_closed();
+    let restore_watcher = !route_closed
+        && live_roots
+            .get(&identity.root)
+            .is_some_and(|meta| meta.idle_artifacts_evicted);
     if let Some(ctx) = executor.actor_context(&identity.root) {
         identity.output_scope.get_or_init(|| {
             Arc::new(crate::output_store::OutputScope::new(
@@ -667,7 +696,13 @@ pub(super) async fn handle_tool_call_with_capabilities(
         });
     }
     if let Some(meta) = live_roots.get_mut(&identity.root) {
-        meta.reactivate_bound();
+        if route_closed {
+            // Dispatch after route close is not a rebind. Keep the root's
+            // quiescence deadline if this was the last route.
+            meta.note_activity();
+        } else {
+            meta.reactivate_bound();
+        }
     }
     if restore_watcher {
         if let Some(ctx) = executor.actor_context(&identity.root) {
@@ -1041,6 +1076,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         .as_deref()
         .filter(|_| identity.role == tool_provider::RouteRole::ToolProviderV1)
         .map(|key| tool_provider::LedgerEdge::key(&identity, key));
+    let reply_custody = ledger_key.is_some() && identity.reply_custody();
     let bare_name = call.name;
     metrics.mark_frame_loop_tool(&bare_name, frame.header.corr);
     codemode::audit_call(&identity, &bare_name, frame.header.corr);
@@ -1294,6 +1330,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             let plan = match bash::prepare_bash_elicitation_plan(
                 &arguments,
                 identity.project_root.as_path(),
+                true,
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -1338,7 +1375,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
                 .entry(identity.root.clone())
                 .or_insert_with(|| RootMeta::new(Instant::now()));
             meta.active_bash_waits = meta.active_bash_waits.saturating_add(1);
-            meta.reactivate_bound();
+            if !route_closed {
+                meta.reactivate_bound();
+            }
 
             let route_cancel =
                 route_bash_cancels
@@ -1361,7 +1400,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                     .as_ref()
                     .map(|owner| owner.ledger_carrier()),
                 connection: connection_cancel.clone(),
-                route: route_cancel.token.clone(),
+                route: route_cancel.wait_signal(reply_custody),
                 drain: module_drain.clone(),
             };
             pending_bash_asks.insert(
@@ -1370,6 +1409,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                     corr: reverse_corr,
                 },
                 PendingBashAsk {
+                    custody_identity: reply_custody.then(|| identity.clone()),
                     handles_progress: call.handles_progress,
                     route: route_id,
                     tool_corr: frame.header.corr,
@@ -1402,7 +1442,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
             .entry(identity.root.clone())
             .or_insert_with(|| RootMeta::new(Instant::now()));
         meta.active_bash_waits = meta.active_bash_waits.saturating_add(1);
-        meta.reactivate_bound();
+        if !route_closed {
+            meta.reactivate_bound();
+        }
 
         let route_cancel =
             route_bash_cancels
@@ -1425,7 +1467,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                 .as_ref()
                 .map(|owner| owner.ledger_carrier()),
             connection: connection_cancel.clone(),
-            route: route_cancel.token.clone(),
+            route: route_cancel.wait_signal(reply_custody),
             drain: module_drain.clone(),
         };
 
@@ -1560,7 +1602,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             bind_trust,
             request_id: request_id.clone(),
             ledger_key: ledger_key.clone(),
-            io_budget: crate::bounded_io::Budget::after(plain_run_io_budget(frame.header.corr)),
+            io_budget: tool_call_io_budget(plain_run_io_budget(frame.header.corr)),
             approved_io_window: None,
             reply_deadline: reply_budget.deadline,
         });
@@ -1570,7 +1612,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         let io_budget = consent_run
             .as_ref()
             .map(|run| run.io_budget.clone())
-            .unwrap_or_else(|| crate::bounded_io::Budget::after(Duration::from_secs(25)));
+            .unwrap_or_else(|| tool_call_io_budget(Duration::from_secs(25)));
         phase_trace.mark_executor_submitted();
         // The vault scopes are read once per submitted call, outside the job,
         // from the same identity the job runs with. A launch inside the job
@@ -1808,7 +1850,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
             identity.root.clone(),
             lane,
             request_id.clone(),
-            RouteDetachPolicy::CancelOnDetach,
+            if reply_custody {
+                RouteDetachPolicy::ReplyCustody
+            } else {
+                RouteDetachPolicy::CancelOnDetach
+            },
             &bare_name,
             request_meta,
             job,
@@ -1853,6 +1899,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                         bind_trust,
                         pending,
                         ledger_key,
+                        custody_identity: reply_custody.then(|| identity.clone()),
                         surface_downgraded,
                         phase_trace,
                         held_since: Instant::now(),
@@ -2006,7 +2053,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         bind_trust,
         request_id: request_id.clone(),
         ledger_key,
-        io_budget: crate::bounded_io::Budget::after(plain_run_io_budget(frame.header.corr)),
+        io_budget: tool_call_io_budget(plain_run_io_budget(frame.header.corr)),
         approved_io_window: None,
         reply_deadline: reply_budget.deadline,
     };
@@ -2026,7 +2073,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
         identity.root.clone(),
         lane,
         request_id.clone(),
-        RouteDetachPolicy::RetainForReplay,
+        if reply_custody {
+            RouteDetachPolicy::ReplyCustody
+        } else {
+            RouteDetachPolicy::RetainForReplay
+        },
         &bare_name_for_frame,
         request_meta,
         job,

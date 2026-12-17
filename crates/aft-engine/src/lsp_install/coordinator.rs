@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use aft_lsp_install::{
 };
 use chrono::TimeDelta;
 use parking_lot::Mutex;
-use tokio::{sync::mpsc, task::JoinSet};
+use tokio::{sync::mpsc, task::JoinSet, time::Instant};
 
 use super::cancel::Cancel;
 use super::schedule::{ordered, At, Attempts, Outcome, Publication, Server, Settings};
@@ -29,6 +29,10 @@ mod coordinator_tests;
 
 const LOCK_POLL: TimeDelta = TimeDelta::seconds(1);
 const LOCK_WAIT: TimeDelta = TimeDelta::minutes(10);
+// Cover bursts of short-lived routes. A new language can be missed until the
+// first bind after expiry; rebinding does not extend the freshness deadline.
+const DISCOVERY_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_IDLE_DISCOVERIES: usize = 128;
 
 pub(super) async fn run(
     writer: Arc<InstallerStateWriter>,
@@ -43,6 +47,11 @@ pub(super) async fn run(
     let mut timer = tokio::time::interval(Duration::from_secs(1));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        let expiry = coordinator
+            .idle_discoveries
+            .values()
+            .map(|entry| entry.expires)
+            .min();
         tokio::select! {
             request = rx.recv() => match request {
                 Some(Request::Bind(root, ticket)) => coordinator.bind(root, ticket),
@@ -57,7 +66,7 @@ pub(super) async fn run(
             },
             found = coordinator.discoveries.join_next(), if !coordinator.discoveries.is_empty() => {
                 match found.expect("pending relevance walk") {
-                    Ok((path, request, discovery)) => coordinator.discovered(path, request, discovery),
+                    Ok((path, discovery)) => coordinator.discovered(path, discovery),
                     Err(error) => {
                         log::warn!("[lsp] relevance walk failed: {error}");
                         break;
@@ -73,6 +82,11 @@ pub(super) async fn run(
                     }
                 }
             },
+            _ = async { tokio::time::sleep_until(expiry.expect("idle discovery expiry")).await }, if expiry.is_some() => {
+                let now = Instant::now();
+                coordinator.idle_discoveries.retain(|_, entry| entry.expires > now);
+                continue;
+            }
             _ = timer.tick(), if coordinator.has_waiters() => {},
         }
         coordinator.drive();
@@ -82,11 +96,15 @@ pub(super) async fn run(
 
 #[derive(Default)]
 struct Root {
-    request: u64,
-    discovery_pending: bool,
+    discovery: Option<RecentDiscovery>,
     relevant: HashSet<Server>,
     ticket: Option<BindTicket>,
     warnings: Warnings,
+}
+
+struct RecentDiscovery {
+    discovery: Discovery,
+    expires: Instant,
 }
 
 impl Root {
@@ -160,8 +178,11 @@ struct Coordinator {
     // change cannot race a probe from the previous generation.
     generation: Arc<Mutex<u64>>,
     roots: HashMap<PathBuf, Root>,
-    next_request: u64,
-    discoveries: JoinSet<(PathBuf, u64, Discovery)>,
+    idle_discoveries: HashMap<PathBuf, RecentDiscovery>,
+    // At most one walk per path, even if its last route leaves. An unbound
+    // root records a deadline so a late result cannot extend idle retention.
+    pending_discoveries: HashMap<PathBuf, Option<Instant>>,
+    discoveries: JoinSet<(PathBuf, Discovery)>,
     tasks: JoinSet<Event>,
     pass: Option<Pass>,
     #[cfg(all(test, unix))]
@@ -199,7 +220,8 @@ impl Coordinator {
             read_sequence: 0,
             generation: Arc::default(),
             roots: HashMap::new(),
-            next_request: 0,
+            idle_discoveries: HashMap::new(),
+            pending_discoveries: HashMap::new(),
             discoveries: JoinSet::new(),
             tasks: JoinSet::new(),
             pass: None,
@@ -243,6 +265,7 @@ impl Coordinator {
             *generation += 1;
         }
         self.settings = settings;
+        // Settings change policy, not the filesystem evidence for relevance.
         for (path, root) in &mut self.roots {
             root.log_policy_skips(path, &self.settings, &self.installers);
         }
@@ -262,22 +285,39 @@ impl Coordinator {
     }
 
     fn bind(&mut self, path: PathBuf, ticket: BindTicket) {
-        self.next_request += 1;
-        let request = self.next_request;
         let root = self.roots.entry(path.clone()).or_default();
-        root.request = request;
-        root.discovery_pending = true;
         root.ticket = Some(ticket);
-        let host = self.host;
-        self.discoveries.spawn_blocking(move || {
-            let discovery = relevance::discover(&path, host);
-            (path, request, discovery)
-        });
+        let cached = root
+            .discovery
+            .take()
+            .or_else(|| self.idle_discoveries.remove(&path))
+            .filter(|entry| entry.expires > Instant::now());
         self.scan(false);
+        if let Some(cached) = cached {
+            self.apply_discovery(path, cached);
+            return;
+        }
+        match self.pending_discoveries.entry(path.clone()) {
+            Entry::Occupied(mut pending) => *pending.get_mut() = None,
+            Entry::Vacant(pending) => {
+                pending.insert(None);
+                let host = self.host;
+                self.discoveries.spawn_blocking(move || {
+                    let discovery = relevance::discover(&path, host);
+                    (path, discovery)
+                });
+            }
+        }
     }
 
     fn unbind(&mut self, root: PathBuf) {
-        self.roots.remove(&root);
+        if let Some(bound) = self.roots.remove(&root) {
+            if let Some(entry) = bound.discovery {
+                self.remember_discovery(root.clone(), entry);
+            } else if let Some(expiry) = self.pending_discoveries.get_mut(&root) {
+                *expiry = Some(Instant::now() + DISCOVERY_TTL);
+            }
+        }
         if let Some(retry) = &mut self.lease_retry {
             retry.roots.remove(&root);
             if retry.roots.is_empty() {
@@ -295,8 +335,24 @@ impl Coordinator {
         }
     }
 
+    fn remember_discovery(&mut self, path: PathBuf, entry: RecentDiscovery) {
+        if entry.expires <= Instant::now() {
+            return;
+        }
+        self.idle_discoveries.insert(path, entry);
+        if self.idle_discoveries.len() > MAX_IDLE_DISCOVERIES {
+            let oldest = self
+                .idle_discoveries
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires)
+                .map(|(path, _)| path.clone())
+                .expect("idle discoveries exceed the cap");
+            self.idle_discoveries.remove(&oldest);
+        }
+    }
+
     fn cancel_unneeded(&self) {
-        if self.roots.values().any(|root| root.discovery_pending) {
+        if self.roots.values().any(|root| root.discovery.is_none()) {
             // Until the walk returns this root may still need a running job.
             return;
         }
@@ -358,15 +414,25 @@ impl Coordinator {
         });
     }
 
-    fn discovered(&mut self, path: PathBuf, request: u64, discovery: Discovery) {
-        let Some(root) = self
-            .roots
-            .get_mut(&path)
-            .filter(|root| root.request == request)
-        else {
-            return;
+    fn discovered(&mut self, path: PathBuf, discovery: Discovery) {
+        let idle_expiry = self
+            .pending_discoveries
+            .remove(&path)
+            .expect("pending relevance walk");
+        let entry = RecentDiscovery {
+            discovery,
+            expires: idle_expiry.unwrap_or_else(|| Instant::now() + DISCOVERY_TTL),
         };
-        root.discovery_pending = false;
+        if idle_expiry.is_some() {
+            self.remember_discovery(path, entry);
+        } else {
+            self.apply_discovery(path, entry);
+        }
+    }
+
+    fn apply_discovery(&mut self, path: PathBuf, entry: RecentDiscovery) {
+        let root = self.roots.get_mut(&path).expect("bound discovery root");
+        let discovery = &entry.discovery;
         root.relevant = discovery.supported.iter().map(|spec| spec.id).collect();
         self.attempted
             .retain(|server| !root.relevant.contains(server));
@@ -374,7 +440,7 @@ impl Coordinator {
             root.relevant.contains(server)
                 || discovery.unsupported.iter().any(|spec| spec.id == server)
         });
-        for spec in discovery.unsupported {
+        for spec in &discovery.unsupported {
             root.warnings
                 .policy(&path, spec.id, Some("unsupported installer platform"));
         }
@@ -384,6 +450,7 @@ impl Coordinator {
                 install.roots.insert(path.clone());
             }
         }
+        root.discovery = Some(entry);
         self.cancel_unneeded();
     }
 
@@ -512,7 +579,7 @@ impl Coordinator {
             && self
                 .roots
                 .values()
-                .any(|root| !root.discovery_pending && root.relevant.contains(spec.id))
+                .any(|root| root.discovery.is_some() && root.relevant.contains(spec.id))
     }
 
     fn due(&self, spec: &ServerSpec, now: At) -> bool {
@@ -531,7 +598,7 @@ impl Coordinator {
         self.roots
             .iter()
             .filter(|(_, root)| {
-                !root.discovery_pending
+                root.discovery.is_some()
                     && ordered().any(|spec| root.relevant.contains(spec.id) && self.due(spec, now))
             })
             .map(|(path, _)| path.clone())
@@ -622,7 +689,7 @@ impl Coordinator {
                     }
                 }
             }
-        } else if !self.roots.values().any(|root| root.discovery_pending) {
+        } else if !self.roots.values().any(|root| root.discovery.is_none()) {
             self.lease_retry = None;
             self.finishing
                 .retain(|_, finish| matches!(finish, Finishing::Validate));
@@ -639,7 +706,7 @@ impl Coordinator {
             for root in self
                 .roots
                 .values_mut()
-                .filter(|root| !root.discovery_pending)
+                .filter(|root| root.discovery.is_some())
             {
                 if let Some(ticket) = root.ticket.take() {
                     self.writer.settle(&ticket);

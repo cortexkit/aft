@@ -6,14 +6,6 @@ use super::*;
 const POSITIVE_WAIT: Duration = Duration::from_secs(30);
 
 static JOBS: LazyLock<std::sync::Mutex<HashMap<u64, TestJob>>> = LazyLock::new(Default::default);
-pub(super) static CLOCKS: LazyLock<std::sync::Mutex<HashMap<u64, Arc<AtomicU64>>>> =
-    LazyLock::new(Default::default);
-pub(super) static NEXT: AtomicU64 = AtomicU64::new(800_000);
-
-pub(super) fn clock(corr: u64) -> Option<Arc<AtomicU64>> {
-    CLOCKS.lock().unwrap().get(&corr).cloned()
-}
-
 struct TestJob {
     steps: std::sync::mpsc::Receiver<(u64, bool)>,
     ack: mpsc::UnboundedSender<()>,

@@ -210,6 +210,70 @@ def check_pr_messages(repo, pr, head, ci_gate, merge_method):
         check_message(commit["commit"]["message"], f"commit {commit['sha']} on PR #{pr}")
 
 
+def _head_identity_matches(repo, pr, head, run):
+    # The fork-head proof already used for pull_request_target fork runs:
+    # the run must report the pinned head SHA on the PR head repository
+    # and branch. A SHA alone can be shared across forks and branches, so all
+    # three are required. pull() also ties the PR number to the pinned head.
+    pr_head = pull(repo, pr, head)["head"]
+    head_repo = (pr_head.get("repo") or {}).get("full_name")
+    head_ref = pr_head.get("ref")
+    return bool(head_repo and head_ref and run.get("head_sha") == head
+                and (run.get("head_repository") or {}).get("full_name") == head_repo
+                and run.get("head_branch") == head_ref)
+
+
+def _review_rerun_target(repo, pr, head, pr_number, ordered, skip_index):
+    # Find the newest older pull_request_target run tied to this PR, so a
+    # refusal can name a concrete run to rerun. Returns its id or None.
+    for older in ordered[skip_index + 1:]:
+        suite = (older.get("check_suite") or {}).get("id")
+        if type(suite) is not int or suite <= 0:
+            continue
+        try:
+            runs = [run for page in api(f"repos/{repo}/actions/runs?check_suite_id={suite}&per_page=100",
+                                        "--paginate", "--slurp") for run in page["workflow_runs"]
+                    if run.get("check_suite_id") == suite]
+        except (ValueError, KeyError, TypeError, OSError):
+            continue
+        if len(runs) != 1:
+            continue
+        candidate = runs[0]
+        candidate_id = candidate.get("id")
+        if type(candidate_id) is not int or candidate_id <= 0:
+            continue
+        if candidate.get("event") != "pull_request_target":
+            continue
+        links = candidate.get("pull_requests")
+        if not isinstance(links, list) or not all(isinstance(link, dict) for link in links):
+            continue
+        if not links:
+            try:
+                if not _head_identity_matches(repo, pr, head, candidate):
+                    continue
+            except ValueError:
+                continue
+            return candidate_id
+        if any(link.get("number") == pr_number
+               and (link.get("head") or {}).get("sha") == head for link in links):
+            return candidate_id
+    return None
+
+
+def _review_unproven(repo, pr, head, name, run_id, ordered, skip_index):
+    # Name the cause (the review run cannot be tied to the PR) and a remedy
+    # (rerun the tied pull_request_target run) with real ids.
+    pr_number = int(pr)
+    target = _review_rerun_target(repo, pr, head, pr_number, ordered, skip_index)
+    if target is not None:
+        return (f"the newest '{name}' run on this head is a pull_request_review run "
+                f"(id {run_id}) that can't be tied to PR #{pr}; "
+                f"rerun the pull_request_target run (id {target})")
+    return (f"the newest '{name}' run on this head is a pull_request_review run "
+            f"(id {run_id}) that can't be tied to PR #{pr}; "
+            "no tied pull_request_target run on this head, inspect and rerun it by hand")
+
+
 def findings_check(repo, pr, head, name, already_reran, timeout, poll):
     endpoint = f"repos/{repo}/commits/{head}/check-runs?per_page=100"
     matches = [check for page in api(endpoint, "--paginate", "--slurp") for check in page["check_runs"]
@@ -233,7 +297,7 @@ def findings_check(repo, pr, head, name, already_reran, timeout, poll):
     # be resolved refuses instead of falling back to an older run.
     pr_number = int(pr)
     skipped_run_id = None
-    for check in ordered:
+    for index, check in enumerate(ordered):
         suite = (check.get("check_suite") or {}).get("id")
         if type(suite) is not int or suite <= 0:
             raise ValueError(f"could not identify the check suite for '{name}' on PR #{pr}")
@@ -245,22 +309,40 @@ def findings_check(repo, pr, head, name, already_reran, timeout, poll):
             raise ValueError(f"could not identify one '{name}' run in check suite {suite} (run IDs: {ids})")
         run = runs[0]
         run_id = run.get("id")
+        event = run.get("event")
         unproven = f"cannot prove '{name}' run {run_id} belongs to PR #{pr} at {head}; inspect and rerun it by hand"
-        if (type(run_id) is not int or run_id <= 0
-                or run.get("event") not in ("pull_request", "pull_request_target")):
+        if type(run_id) is not int or run_id <= 0:
             raise ValueError(unproven)
         links = run.get("pull_requests")
+        if event == "pull_request_review":
+            # A review reply (for example to a Greptile thread) can schedule
+            # a run on the same head. Accept it only with the same fork-head
+            # proof used for pull_request_target fork runs: the pinned head
+            # SHA on the PR head repository and branch.
+            if not isinstance(links, list) or not all(isinstance(link, dict) for link in links):
+                raise ValueError(_review_unproven(repo, pr, head, name, run_id, ordered, index))
+            if links:
+                linked_numbers = [link.get("number") for link in links]
+                if all(type(number) is int and number > 0 and number != pr_number
+                       for number in linked_numbers):
+                    if skipped_run_id is None:
+                        skipped_run_id = run_id
+                    continue
+            if not _head_identity_matches(repo, pr, head, run):
+                raise ValueError(_review_unproven(repo, pr, head, name, run_id, ordered, index))
+            if links and not any(link.get("number") == pr_number
+                                 and (link.get("head") or {}).get("sha") == head
+                                 for link in links):
+                raise ValueError(_review_unproven(repo, pr, head, name, run_id, ordered, index))
+            break
+        if event not in ("pull_request", "pull_request_target"):
+            raise ValueError(unproven)
         if not isinstance(links, list) or not all(isinstance(link, dict) for link in links):
             raise ValueError(unproven)
         if not links:
             # GitHub can omit PR links for fork runs. Require the full head
             # identity: a SHA alone can be shared across forks and branches.
-            pr_head = pull(repo, pr, head)["head"]
-            head_repo = (pr_head.get("repo") or {}).get("full_name")
-            head_ref = pr_head.get("ref")
-            if (not head_repo or not head_ref or run.get("head_sha") != head
-                    or (run.get("head_repository") or {}).get("full_name") != head_repo
-                    or run.get("head_branch") != head_ref):
+            if not _head_identity_matches(repo, pr, head, run):
                 raise ValueError(unproven)
         elif not any(link.get("number") == pr_number
                      and (link.get("head") or {}).get("sha") == head

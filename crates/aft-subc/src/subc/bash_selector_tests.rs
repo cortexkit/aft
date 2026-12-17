@@ -1,12 +1,6 @@
 use super::*;
 
-pub(super) fn shell_fixture_arguments(name: &str, mut arguments: Value) -> Value {
-    if let Some(args) = arguments.as_object_mut().filter(|_| name == "bash") {
-        args.entry("description")
-            .or_insert_with(|| json!("Run the shell fixture"));
-    }
-    arguments
-}
+pub(super) use super::consent_fixtures::shell_fixture_arguments;
 
 #[tokio::test]
 async fn exec_remote_v1_bash_runs_through_real_route_without_invalid_selector() {

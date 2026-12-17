@@ -172,6 +172,15 @@ impl Daemon {
     }
 
     async fn spawn_with_scope_poll(root: &Path, ops: &[&str], poll_ms: Option<&str>) -> Self {
+        Self::spawn_with_binary(root, ops, poll_ms, &aft_binary::aft_binary()).await
+    }
+
+    async fn spawn_with_binary(
+        root: &Path,
+        ops: &[&str],
+        poll_ms: Option<&str>,
+        binary: &Path,
+    ) -> Self {
         let config = root.join("project/.cortexkit");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(
@@ -197,7 +206,7 @@ impl Daemon {
         };
         let connection_path = root.join("connection.json");
         connection_file::write_atomic(&connection_path, &connection).unwrap();
-        let mut command = Command::new(aft_binary::aft_binary());
+        let mut command = Command::new(binary);
         let stderr_path = root.join("daemon.stderr");
         #[cfg(feature = "test-timing-hooks")]
         let describe_clock = tempfile::Builder::new()
@@ -558,7 +567,7 @@ impl Daemon {
         assert_eq!(
             body(&reply),
             json!({
-                "content":[{"type":"text","text":"This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."}],
+                "content":[{"type":"text","text":"The Windows sandbox launcher (aft-mxc-launch.exe) is missing next to aft.exe. Sandboxing is off. Install AFT from a release package to use it."}],
                 "isError":true
             })
         );
@@ -731,31 +740,41 @@ async fn drain_detaches_keyed_and_keyless_calls_and_retains_only_real_exit() {
         .bind(1, 1, "broca", Some(stamp("broca", 1)), false)
         .await;
     daemon.bind(2, 1, "direct", None, false).await;
-    let keyed = daemon
-        .start(1, 1, gated_shell(&root, Some("drained")))
-        .await;
+    let mut keyed_call = gated_shell(&root, Some("drained"));
+    let gate = keyed_call["arguments"]["command"].as_str().unwrap();
+    keyed_call["arguments"]["command"] = json!(format!("{gate}; printf 'command finished'"));
+    let keyed = daemon.start(1, 1, keyed_call).await;
     let plain = daemon.start(2, 1, gated_shell(&root, None)).await;
-    running_task(&mut daemon, 1, keyed).await;
-    running_task(&mut daemon, 2, plain).await;
+    let (_, keyed_task) = running_task(&mut daemon, 1, keyed).await;
+    let (_, plain_task) = running_task(&mut daemon, 2, plain).await;
+    let tasks = [
+        keyed_task["task_id"].as_str().unwrap(),
+        plain_task["task_id"].as_str().unwrap(),
+    ];
     daemon.drain().await;
-    let mut tasks = vec![];
-    for (channel, corr, late) in [(1, keyed, true), (2, plain, false)] {
+    for ((channel, corr), task) in [(1, keyed), (2, plain)].into_iter().zip(tasks) {
         let reply = daemon.reply(channel, corr).await;
-        assert_eq!(reply.header.ty, FrameType::Error, "{}", body(&reply));
         let response = body(&reply);
-        assert_eq!(response["code"], "detached", "{response}");
-        // The runner shows only the code and message, so the message itself
-        // names the task that keeps running across the restart.
-        let task = response["detail"]["task_id"].as_str().unwrap();
-        let message = response["message"].as_str().unwrap();
+        assert_eq!(reply.header.ty, FrameType::Response, "{response}");
+        assert_eq!(response["isError"], false, "{response}");
+        assert!(response.get("held").is_none(), "{response}");
+        assert_eq!(response["content"][0]["type"], "text", "{response}");
+        let message = response["content"][0]["text"].as_str().unwrap();
         assert!(
             message.starts_with(&format!(
                 "call detached; command still running in the background as {task}. "
-            )) && message.contains(&format!("bash_status({{ taskId: \"{task}\" }})")),
+            )) && message.contains(&format!("bash_status({{ taskId: \"{task}\" }})"))
+                && message.contains("\nDetached because AFT is restarting."),
             "{response}"
         );
-        assert_eq!(response["detail"]["late_results"], late);
-        tasks.push(response["detail"]["task_id"].as_str().unwrap().to_owned());
+        // A direct route keeps the structured launch result; Broca gets text only.
+        if channel == 2 {
+            let launch = &response["structuredContent"];
+            assert_eq!(launch["task_id"], task, "{response}");
+            assert_eq!(launch["status"], "running", "{response}");
+            assert_eq!(launch["output"], message, "{response}");
+            assert_eq!(launch["mode"], "pipes", "{response}");
+        }
     }
     for (index, task) in tasks.iter().enumerate() {
         let records = task_metadata(&root);
@@ -824,7 +843,9 @@ async fn drain_detaches_keyed_and_keyless_calls_and_retains_only_real_exit() {
     assert_eq!(page["entries"][0]["call_key"], "drained");
     assert_eq!(page["entries"][0]["kind"], "result");
     assert!(
-        !page.to_string().contains("\"code\":\"detached\""),
+        page["entries"][0]["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("command finished")),
         "{page}"
     );
     daemon
@@ -933,20 +954,26 @@ async fn refused_untrusted_shell_start_fails_fast_with_the_text_error() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn first_party_worker_bash_runs_with_default_relaxed_and_reports_unenforced_denies() {
+async fn first_party_worker_bash_defaults_to_off_without_a_windows_launcher() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("module");
-    let mut daemon = Daemon::spawn(&root, &[]).await;
+    // AFT looks beside its executable for the Windows sandbox launcher. Use a
+    // private copy so a launcher in the build directory cannot change the default.
+    let binary = directory.path().join("aft.exe");
+    std::fs::copy(aft_binary::aft_binary(), &binary).unwrap();
+    let mut daemon = Daemon::spawn_with_binary(&root, &[], Some("500"), &binary).await;
     std::fs::write(
         root.join("project/.cortexkit/aft.jsonc"),
         serde_json::to_vec(&json!({
             "indexes":{"callgraph":false,"trigram":false,"semantic":false},
-            "bash":{"rewrite":true}
+            // With no sandbox, AFT may answer `cat` with its own read tool;
+            // turn rewrites off so both commands reach the shell.
+            "bash":{"rewrite":false}
         }))
         .unwrap(),
     )
     .unwrap();
-    std::fs::write(root.join("project/worker-proof.txt"), "relaxed-worker-ran").unwrap();
+    std::fs::write(root.join("project/worker-proof.txt"), "worker-ran").unwrap();
     let scope = serde_json::from_value(json!({
         "owner": {"kind":"reserved","module_id":"prefrontal"},
         "ref":"worker-scope", "scope_epoch":1, "kind":"worker",
@@ -954,17 +981,18 @@ async fn first_party_worker_bash_runs_with_default_relaxed_and_reports_unenforce
         "owner_authorized":true
     })).unwrap();
     daemon.bind(1, 1, "broca", Some(scope), false).await;
-    for command in ["echo relaxed-worker-ran", "cat worker-proof.txt"] {
+    for command in ["echo worker-ran", "cat worker-proof.txt"] {
         let reply = daemon
             .call(1, json!({"name":"bash","preset":"worker","arguments":{"command":command,"description":"Check the worker shell policy","compressed":false,"timeout":10000}}))
             .await;
         assert_eq!(reply.header.ty, FrameType::Response, "{}", body(&reply));
-        let output = body(&reply).to_string();
-        assert!(output.contains("relaxed-worker-ran"), "{output}");
-        assert!(
-            output.contains(
-                "Windows cannot enforce the requested shell protections here, so this command ran with the user's full rights. Use an environment that can enforce them, or ask the person how to proceed."
-            ),
+        let output = body(&reply);
+        assert_eq!(output["isError"], false, "{output}");
+        let text = output["content"][0]["text"].as_str().unwrap();
+        assert!(text.lines().any(|line| line == "worker-ran"), "{output}");
+        assert_eq!(
+            text.lines().find(|line| line.starts_with("sandbox:")),
+            Some("sandbox: profile=off unenforced=[operator gh fence: unenforced (no OS sandbox)]"),
             "{output}"
         );
     }

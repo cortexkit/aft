@@ -14,6 +14,28 @@ const WORKER_ANCESTOR_CARGO_CONFIG_FILES: &[&str] = &[".cargo/config.toml", ".ca
 pub(super) const WORKER_CONTAINER_FILES: &[&str] = &[".cargo/alfonso-test-threads"];
 pub(super) const WORKER_CONTAINER_DIRS: &[&str] = &[".rust-build-seeds"];
 
+pub(super) fn default_cache_roots(home: &Path) -> Vec<PathBuf> {
+    let paths = [
+        ".cargo/registry",
+        ".cargo/git",
+        ".rustup/downloads",
+        ".npm",
+        ".bun/install/cache",
+        ".cache/pip",
+        ".cache/uv",
+        ".cache/go-build",
+        ".gradle/caches",
+        ".m2/repository",
+        #[cfg(target_os = "macos")]
+        "Library/Caches/pip",
+        #[cfg(target_os = "macos")]
+        "Library/Caches/uv",
+        #[cfg(target_os = "macos")]
+        "Library/Caches/go-build",
+    ];
+    paths.into_iter().map(|path| home.join(path)).collect()
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub(super) fn worker_pool_read_files(home: &Path, roots: &[PathBuf]) -> Vec<PathBuf> {
     // Missing Cargo probes keep exact-file intent rather than becoming a
@@ -66,9 +88,24 @@ pub(super) fn worker_cargo_configs(
     home: &Path,
     project_roots: &[PathBuf],
 ) -> Vec<(PathBuf, Option<PathBuf>)> {
+    let cargo_home = absolute_env_path("CARGO_HOME").unwrap_or_else(|| home.join(".cargo"));
+    worker_cargo_config_candidates(&cargo_home, project_roots)
+        .into_iter()
+        .filter_map(|(path, base)| {
+            let path = canonicalize_profile_candidate(&path).ok()?;
+            (profile_candidate_is_file(&path)
+                && !project_roots.iter().any(|root| path.starts_with(root)))
+            .then_some((path, base))
+        })
+        .collect()
+}
+
+pub(super) fn worker_cargo_config_candidates(
+    cargo_home: &Path,
+    project_roots: &[PathBuf],
+) -> Vec<(PathBuf, Option<PathBuf>)> {
     // Cargo walks every ancestor, but only configurations outside the worker's
     // own checkout may authorize shared build locations.
-    let cargo_home = absolute_env_path("CARGO_HOME").unwrap_or_else(|| home.join(".cargo"));
     let mut configs = vec![
         (
             cargo_home.join("config.toml"),
@@ -89,15 +126,7 @@ pub(super) fn worker_cargo_configs(
     let mut seen = std::collections::BTreeSet::new();
     configs
         .into_iter()
-        .filter_map(|(path, base)| {
-            if !seen.insert(path.clone()) {
-                return None;
-            }
-            let path = canonicalize_profile_candidate(&path).ok()?;
-            (profile_candidate_is_file(&path)
-                && !project_roots.iter().any(|root| path.starts_with(root)))
-            .then_some((path, base))
-        })
+        .filter(|(path, _)| seen.insert(path.clone()))
         .collect()
 }
 

@@ -42,15 +42,17 @@ def check_archives(directory: Path) -> list[Path]:
         if sidecar.read_bytes() != f"{digest.hexdigest()}  {path.name}\n".encode("ascii"):
             raise ValueError(f"{sidecar}: checksum does not match the ZIP")
         windows = target.startswith("windows-")
-        member = f"{binary}.exe" if windows else binary
+        members = {f"{binary}.exe", "aft-mxc-launch.exe"} if windows else {binary}
         with ZipFile(path) as archive:
             entries = archive.infolist()
-            if len(entries) != 1 or entries[0].filename != member or not entries[0].file_size:
-                raise ValueError(f"{path}: expected only a nonempty {member} at the ZIP root")
+            if (len(entries) != len(members) or {entry.filename for entry in entries} != members
+                    or any(not entry.file_size or stat.S_ISLNK(entry.external_attr >> 16) for entry in entries)):
+                names = " and ".join(sorted(members))
+                raise ValueError(f"{path}: expected only nonempty files at the ZIP root: {names}")
             if not windows:
                 mode = entries[0].external_attr >> 16
                 if not stat.S_ISREG(mode) or not mode & stat.S_IXUSR:
-                    raise ValueError(f"{path}: {member} must be a regular executable")
+                    raise ValueError(f"{path}: {binary} must be a regular executable")
             if archive.testzip() is not None:
                 raise ValueError(f"{path}: ZIP integrity check failed")
     return [*archives, *sidecars.values()]

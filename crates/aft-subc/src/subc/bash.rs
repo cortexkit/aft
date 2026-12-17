@@ -3,16 +3,12 @@
 use crate::bash_background::TaskIdentityAuth;
 
 mod admission;
-pub(super) use admission::submit_deferred_bash;
+pub use admission::submit_deferred_bash;
 
 #[cfg(all(test, unix))]
 #[path = "bash_keepalive_tests.rs"]
 mod keepalive_wait_tests;
-mod program_approval;
-#[cfg(all(test, unix))]
-pub(super) use program_approval::{
-    DenialHandoffGate, ProgramReplyWindowForTest, TEST_DENIAL_HANDOFF,
-};
+pub(super) mod program_approval;
 
 #[path = "bash_handoff.rs"]
 mod retained_handoff;
@@ -24,27 +20,27 @@ pub(super) use retained_handoff::{
 use super::awaited_work::Promotion as AwaitedPromotion;
 use super::*;
 mod handoff;
-use self::handoff::build_detached_frame;
+use self::handoff::build_drain_detach_reply;
 #[cfg(all(test, unix))]
 mod step_order_tests;
 
 #[derive(Clone)]
-pub(super) struct BashWaitCancel {
-    pub(super) keepalive: Option<crate::tool_progress::Progress>,
-    pub(super) speech_seed: Option<super::speech_startup::Launch>,
-    pub(super) run_scope: Option<Arc<super::run_scope::RunScope>>,
-    pub(super) scope: Option<subc_protocol::scope::ScopeStamp>,
-    pub(super) late_results: bool,
+pub struct BashWaitCancel {
+    pub keepalive: Option<crate::tool_progress::Progress>,
+    pub speech_seed: Option<super::speech_startup::Launch>,
+    pub run_scope: Option<Arc<super::run_scope::RunScope>>,
+    pub scope: Option<subc_protocol::scope::ScopeStamp>,
+    pub late_results: bool,
     /// The call-ledger carrier to record this call under when it is not the
     /// spawn principal's own id: a codemode program's call runs with its head
     /// agent's principal, but its ledger rows belong to the run route that sent
     /// it, so `late_results` and `tool.withdraw` on that route find them.
-    pub(super) ledger_carrier: Option<String>,
-    pub(super) connection: PersistentCancelSignal,
-    pub(super) route: PersistentCancelSignal,
+    pub ledger_carrier: Option<String>,
+    pub connection: PersistentCancelSignal,
+    pub route: PersistentCancelSignal,
     /// Open while the daemon drains this module; a foreground wait that sees it
     /// detaches its command into a background task and answers at once.
-    pub(super) drain: drain::ModuleDrainWindow,
+    pub drain: drain::ModuleDrainWindow,
 }
 
 impl BashWaitCancel {
@@ -56,9 +52,22 @@ impl BashWaitCancel {
     }
 }
 
-pub(super) struct RouteBashCancel {
+pub struct RouteBashCancel {
     pub(super) token: PersistentCancelSignal,
     pub(super) active_waits: usize,
+}
+
+impl RouteBashCancel {
+    pub(super) fn wait_signal(&self, reply_custody: bool) -> PersistentCancelSignal {
+        if reply_custody {
+            // Losing the route must not stop observation of the command's
+            // exit and output for the late-results feed.
+            // Explicit stops and scope end still act on the call or task.
+            PersistentCancelSignal::new()
+        } else {
+            self.token.clone()
+        }
+    }
 }
 
 pub(super) struct BashElicitationPlan {
@@ -67,7 +76,7 @@ pub(super) struct BashElicitationPlan {
     pub(super) grants: Vec<String>,
 }
 
-pub(super) struct BashDeferredCompletion {
+pub struct BashDeferredCompletion {
     route: RouteChannel,
     corr: u64,
     flags: Flags,
@@ -84,9 +93,15 @@ pub(super) struct BashDeferredCompletion {
     settles_hold: bool,
 }
 
-#[cfg(test)]
 impl BashDeferredCompletion {
-    pub(super) fn response_for_test(&self) -> &Response {
+    pub(super) fn request(&self) -> (RouteChannel, u64) {
+        (self.route, self.corr)
+    }
+}
+
+#[cfg(any(test, all(unix, feature = "test-hooks")))]
+impl BashDeferredCompletion {
+    pub fn response_for_test(&self) -> &Response {
         &self
             .result
             .as_ref()
@@ -96,11 +111,11 @@ impl BashDeferredCompletion {
 
     /// The text the caller sees, or `None` for a completion that carries no
     /// result (the call was already answered elsewhere, or cancelled).
-    pub(super) fn text_for_test(&self) -> Option<&str> {
+    pub fn text_for_test(&self) -> Option<&str> {
         self.result.as_ref().map(|result| result.text.as_str())
     }
 
-    #[cfg(unix)]
+    #[cfg(all(test, unix))]
     pub(super) fn reply_frame_for_test(
         &self,
         policy: super::wire::ToolResponsePolicy,
@@ -1119,7 +1134,7 @@ fn detach_held_bash_sync(target: drain::BashDetachTarget, cancelled: bool) -> bo
 /// gets the usual `cancelled` error and stops its server-completion command;
 /// older timed waits instead hand the command to the background for later
 /// completion delivery. Returns how many calls were answered.
-pub(super) async fn answer_held_bash_calls_from_module_loop(
+pub async fn answer_held_bash_calls_from_module_loop(
     tx: &WriterSender,
     routes: &HashMap<RouteChannel, RouteIdentity>,
     metrics: &DispatchPathMetrics,
@@ -1147,8 +1162,8 @@ pub(super) async fn answer_held_bash_calls_from_module_loop(
                 )
                 .await?
             }
-            (drain::BashLoopAnswer::Drain, Some(_)) if target.server_completion => {
-                Some(build_detached_frame(&target, route.channel, route.epoch, corr)?.into())
+            (drain::BashLoopAnswer::Drain, Some(identity)) if target.server_completion => {
+                Some(build_drain_detach_reply(&target, identity, route, corr)?)
             }
             (drain::BashLoopAnswer::Drain, Some(identity)) => Some(background_handoff_frame(
                 &target,
@@ -1366,6 +1381,7 @@ pub(super) fn provider_shell_selector(name: &str, args: &mut serde_json::Map<Str
 pub(super) fn prepare_bash_elicitation_plan(
     arguments: &Value,
     project_root: &Path,
+    sandboxed: bool,
 ) -> Result<BashElicitationPlan, crate::subc_translate::TranslateError> {
     let translated = crate::subc_translate::subc_translate("bash", arguments, project_root)?;
     let command = translated
@@ -1392,6 +1408,12 @@ pub(super) fn prepare_bash_elicitation_plan(
             copy_budget_only: false,
             targets: Vec::new(),
         }]
+    } else if sandboxed && !translated.args.contains_key("runon") {
+        crate::bash_permissions::scan::scan_with_project_root_for_sandbox(
+            &command,
+            project_root,
+            &workdir,
+        )
     } else {
         crate::bash_permissions::scan::scan_with_project_root(&command, project_root, &workdir)
     };
@@ -1403,9 +1425,7 @@ pub(super) fn prepare_bash_elicitation_plan(
     })
 }
 
-pub(super) fn permission_grants_for_retry(
-    asks: &[crate::bash_permissions::PermissionAsk],
-) -> Vec<String> {
+pub fn permission_grants_for_retry(asks: &[crate::bash_permissions::PermissionAsk]) -> Vec<String> {
     asks.iter()
         .flat_map(|ask| {
             if ask.always.is_empty() {
@@ -1529,12 +1549,9 @@ use crate::commands::bash_orchestrate::{
     with_capture_warning, WaitLimitCaller, REMOTE_INPUT_CAPTURE_WARNING,
 };
 
-/// The message of the `detached` error that a call the server completes
-/// (a tool-provider v1 route) gets when AFT restarts while the call is held.
-/// The runner shows the agent only that error's code and message, not its
-/// structured detail, so the message itself must name the task, and for a
-/// build-server task its job, or the caller has no ID to pass to
-/// bash_watch, bash_status or bash_kill.
+/// Restart handoff text for a foreground call whose command keeps running.
+/// Name the task and any build-server job in the text, since not all callers
+/// receive structured fields.
 pub(crate) fn format_detached_call_message(
     task_id: &str,
     remote: Option<&crate::bash_background::registry::remote::RemoteProgress>,
@@ -2104,10 +2121,12 @@ fn submit_admitted_bash(
     startup_started_at: Instant,
     spawn_ctx: Arc<AppContext>,
     retry: Option<(Arc<drain::BashCallClaim>, JobCancellation)>,
-    #[cfg(test)] timing_for_test: Option<Arc<BashTimingForTest>>,
+    #[cfg(any(test, all(unix, feature = "test-hooks")))] timing_for_test: Option<
+        Arc<BashTimingForTest>,
+    >,
 ) {
     let received_at = reply_budget.received_at;
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, feature = "test-hooks")))]
     let spawn_timing_for_test = timing_for_test.clone();
     let run_scope = cancel.run_scope.clone();
     let scope_stamp = cancel.scope.clone();
@@ -2322,7 +2341,7 @@ fn submit_admitted_bash(
                             .unwrap_or(REMOTE_INPUT_CAPTURE_WAIT),
                     )
         });
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, feature = "test-hooks")))]
     let capture_deadline = capture_deadline.map(|deadline| {
         timing_for_test
             .as_ref()
@@ -2727,11 +2746,11 @@ fn submit_admitted_bash(
                                                                            })
                                                                       })
                                                                   };
-                                                                   let run_dispatch = || crate::bash_permissions::with_no_shell_permission_responder(no_shell_permission_responder, run_dispatch);
-                                                                   #[cfg(not(test))]
+                                                                    let run_dispatch = || crate::bash_permissions::with_no_shell_permission_responder(no_shell_permission_responder, run_dispatch);
+                                                                   #[cfg(not(any(test, all(unix, feature = "test-hooks"))))]
                                                                    let response = crate::bash_background::with_schema_pin(schema_pin, run_dispatch);
-                                                                  #[cfg(test)]
-                                                                  let response = with_bash_timing_for_test(spawn_timing_for_test.clone(), || crate::bash_background::with_schema_pin(schema_pin, run_dispatch));
+                                                                   #[cfg(any(test, all(unix, feature = "test-hooks")))]
+                                                                   let response = with_bash_timing_for_test(spawn_timing_for_test.clone(), || crate::bash_background::with_schema_pin(schema_pin, run_dispatch));
                                                                    let response = refuse_run_permission_ask(response, ask_unavailable);
                                                                    if runon_requested {
                                                                        log_runon_refusal(route, &session_for_spawn, &response);
@@ -2984,7 +3003,7 @@ fn submit_admitted_bash(
                     probe.bash_foreground_wait(route, corr, capture_phase.label());
                 }
             }
-            #[cfg(test)]
+            #[cfg(any(test, all(unix, feature = "test-hooks")))]
             if let Some(timing) = &timing_for_test {
                 timing.capture_registered.notify_one();
             }
@@ -3008,7 +3027,7 @@ fn submit_admitted_bash(
             biased;
             response = &mut spawn_future => response,
             _ = async {
-                #[cfg(test)]
+                #[cfg(any(test, all(unix, feature = "test-hooks")))]
                 if let Some(timing) = &timing_for_test {
                     return timing.startup.wait().await;
                 }
@@ -3036,7 +3055,7 @@ fn submit_admitted_bash(
                 // reply is the only way to learn what it did. It is normally a
                 // file read or a small edit; give it a short bounded wait.
                 let settled = if outcome == crate::bash_background::StartupOutcome::Inline {
-                    #[cfg(test)]
+                    #[cfg(any(test, all(unix, feature = "test-hooks")))]
                     if let Some(timing) = &timing_for_test {
                         tokio::select! {
                             biased;
@@ -3046,7 +3065,7 @@ fn submit_admitted_bash(
                     } else {
                         reply_budget.timeout_at(reply_budget.cap(reply_budget.now() + INLINE_STARTUP_SETTLE), &mut spawn_future).await.ok()
                     }
-                    #[cfg(not(test))]
+                    #[cfg(not(any(test, all(unix, feature = "test-hooks"))))]
                     reply_budget.timeout_at(reply_budget.cap(reply_budget.now() + INLINE_STARTUP_SETTLE), &mut spawn_future).await.ok()
                 } else if !owns_command && matches!(outcome, crate::bash_background::StartupOutcome::Task(_)) && blocking_cap_ms.is_some() {
                     let wait_deadline = reply_budget.cap(received_at + Duration::from_millis(blocking_cap_ms.unwrap()));
@@ -3440,7 +3459,7 @@ fn submit_admitted_bash(
                     biased;
                     _ = &mut wait_task => {}
                     _ = async {
-                        #[cfg(test)]
+                        #[cfg(any(test, all(unix, feature = "test-hooks")))]
                         if let Some(timing) = &timing_for_test {
                             timing.reply.wait().await;
                             if !timing.reply_uses_clock {
@@ -3477,7 +3496,15 @@ fn submit_admitted_bash(
                                 repeat.observe(&spawn_ctx, &mut result.response, &mut result.text);
                             }
                             let result = finalize_timed_promotion_reply(result, &deadline_target.registry, awaited_promotion.as_ref(), None, reply_budget).await;
-                            detach_held_bash_in_background(deadline_target, false);
+                            #[cfg(test)]
+                            let detached = timing_for_test.clone();
+                            tokio::task::spawn_blocking(move || {
+                                detach_held_bash_sync(deadline_target, false);
+                                #[cfg(test)]
+                                if let Some(timing) = detached {
+                                    timing.deadline_detached.notify_one();
+                                }
+                            });
                             send_bash_fast_handoff(&completion_tx, &task_metrics, route, corr, flags, ver, root_for_task, request_id, Some(result), spawn_ctx.bash_background()).await;
                         }
                     }
@@ -4943,10 +4970,13 @@ async fn send_bash_fast_handoff(
     .await;
 }
 
-pub(super) async fn handle_bash_deferred_completion(
+pub async fn handle_bash_deferred_completion(
     tx: &WriterSender,
     done: BashDeferredCompletion,
-    routes: &HashMap<RouteChannel, RouteIdentity>,
+    (routes, custody_identity): (
+        &HashMap<RouteChannel, RouteIdentity>,
+        Option<&RouteIdentity>,
+    ),
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     route_bash_cancels: &mut HashMap<RouteChannel, RouteBashCancel>,
     shutdown: &Arc<Notify>,
@@ -4976,7 +5006,7 @@ pub(super) async fn handle_bash_deferred_completion(
         return send_reliable_writer_frame(tx, metrics, frame, "running hold").await;
     }
     if let Some(result) = done.result {
-        if let Some(identity) = routes.get(&route_id) {
+        if let Some(identity) = routes.get(&route_id).or(custody_identity) {
             let mut frame = build_tool_response_frame(
                 done.ver,
                 done.route,
@@ -5129,66 +5159,12 @@ pub(super) fn bash_denied_untrusted_response(request_id: impl Into<String>) -> R
     )
 }
 
-// These gates belong to one call, not the process: parallel tests cannot move
-// another startup's clock or release its deadline.
-#[cfg(test)]
-#[derive(Default)]
-pub(super) struct BashTestDeadline {
-    pub(super) armed: tokio::sync::Notify,
-    pub(super) fire: tokio::sync::Notify,
-}
-
-#[cfg(test)]
-impl BashTestDeadline {
-    async fn wait(&self) {
-        self.armed.notify_one();
-        self.fire.notified().await;
-    }
-}
-
-#[cfg(test)]
-pub(super) struct BashTimingForTest {
-    commit_time: Instant,
-    capture_wait: Option<Duration>,
-    capture_registered: tokio::sync::Notify,
-    startup: BashTestDeadline,
-    inline_settle: BashTestDeadline,
-    pub(super) reply: BashTestDeadline,
-    reply_uses_clock: bool,
-    committed: tokio::sync::Notify,
-    task_id: std::sync::Mutex<Option<String>>,
-    admission: (std::sync::Mutex<bool>, std::sync::Condvar),
-    result: (std::sync::Mutex<bool>, std::sync::Condvar),
-    dispatch: Option<DispatchFn>,
-    checkpoint: tokio::sync::Notify,
-    finished: tokio::sync::Notify,
-}
-
-#[cfg(test)]
-thread_local! {
-    static BASH_TIMING_FOR_TEST: std::cell::RefCell<Option<Arc<BashTimingForTest>>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub(super) fn with_bash_timing_for_test<T>(
-    timing: Option<Arc<BashTimingForTest>>,
-    run: impl FnOnce() -> T,
-) -> T {
-    struct Restore(Option<Arc<BashTimingForTest>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            BASH_TIMING_FOR_TEST.with(|slot| *slot.borrow_mut() = self.0.take());
-        }
-    }
-    let commit_time = timing.as_ref().map(|timing| timing.commit_time);
-    let _restore = Restore(BASH_TIMING_FOR_TEST.with(|slot| slot.replace(timing)));
-    match commit_time {
-        Some(now) => {
-            aft_engine::test_bridge::bash_remote::with_spawn_commit_time_for_test(now, run)
-        }
-        None => run(),
-    }
-}
+#[cfg(any(test, all(unix, feature = "test-hooks")))]
+mod timing_hooks;
+#[cfg(any(test, all(unix, feature = "test-hooks")))]
+use timing_hooks::BASH_TIMING_FOR_TEST;
+#[cfg(any(test, all(unix, feature = "test-hooks")))]
+pub(super) use timing_hooks::{with_bash_timing_for_test, BashTimingForTest};
 
 #[cfg(all(test, unix))]
 pub(super) async fn assert_deferred_wait_entrypoint_for_test(
@@ -5949,7 +5925,7 @@ mod grant_path_tests {
         handle_bash_deferred_completion(
             &tx,
             done,
-            &HashMap::new(),
+            (&HashMap::new(), None),
             &mut roots,
             &mut cancels,
             &shutdown,
@@ -6336,12 +6312,10 @@ mod grant_path_tests {
             flags: Flags::new(false, Priority::Interactive, false),
             format_context: Default::default(),
         };
-        let detached = build_detached_frame(&target, 1, 1, 1).unwrap();
+        let detached = handoff::build_detached_frame(&target, 1, 1, 1).unwrap();
         assert_eq!(detached.header.ty, FrameType::Error);
         let detached: Value = serde_json::from_slice(&detached.body).unwrap();
         assert_eq!(detached["code"], "detached");
-        // The runner shows only the code and message, so the message names
-        // the task the command became and how to reach it.
         assert_eq!(
             detached["message"],
             "call detached; command still running in the background as bash-00000000000000aa. A completion reminder will be delivered automatically; use bash_status({ taskId: \"bash-00000000000000aa\" }) to inspect output or bash_kill({ taskId: \"bash-00000000000000aa\" }) to terminate.\nDetached because AFT is restarting.\nThis task has no kill deadline."
@@ -10431,12 +10405,10 @@ mod grant_path_tests {
     }
 
     async fn deadline_queue_case(saturation: bool) {
+        let watchdog = Duration::from_secs(30);
         let (_dir, root) = super::super::test_support::test_root("bash-deadline");
         let ctx = super::super::test_support::test_ctx();
-        ctx.update_config(|config| {
-            config.foreground_wait_window_ms = 80;
-            config.project_root = Some(root.as_path().into());
-        });
+        ctx.update_config(|config| config.project_root = Some(root.as_path().into()));
         let executor = Arc::new(Executor::with_config(crate::executor::ExecutorConfig {
             pool_size: 1,
             read_cap: 1,
@@ -10466,43 +10438,72 @@ mod grant_path_tests {
                 "long-writer".into(),
                 Box::new(move |_| {
                     started_tx.send(()).unwrap();
-                    let _ = release_rx.recv_timeout(Duration::from_secs(30));
+                    let _ = release_rx.recv_timeout(watchdog);
                     Response::success("long-writer", json!({}))
                 }),
             );
-            started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            started_rx.recv_timeout(watchdog).unwrap();
             holders.push((release_tx, holder));
         }
-        let mut rx = deadline_test_call(
-            &executor,
-            &root,
-            running_bash_stub,
-            json!({"command":"printf ran > late-command", "timeout":60000}),
-        );
-        let done = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await;
+        let timing = BashTimingForTest::new(Instant::now());
+        let mut rx = with_bash_timing_for_test(Some(timing.clone()), || {
+            deadline_test_call(
+                &executor,
+                &root,
+                |req, ctx| {
+                    let path = ctx
+                        .config()
+                        .project_root
+                        .as_ref()
+                        .unwrap()
+                        .join("late-command");
+                    std::fs::write(path, b"dispatched").unwrap();
+                    Response::success(req.id, json!({}))
+                },
+                json!({"command":"printf ran"}),
+            )
+        });
+        // Expire startup only after the scheduler has queued Bash behind the
+        // holders, rather than racing the thread that submits the job.
+        tokio::time::timeout(watchdog, async {
+            while executor.queued_lane_for_test(&root, "deadline-call") != Some(Lane::Mutating) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("bash must queue behind the holders");
+        timing.startup.fire.notify_one();
+        let done = tokio::time::timeout(watchdog, rx.recv()).await;
         for (release_tx, holder) in holders {
             release_tx.send(()).unwrap();
             holder.await.unwrap();
         }
-        let response = done
+        let done = done
             .expect("bash must refuse before the transport deadline")
             .unwrap();
-        assert_eq!(
-            response.response_for_test().data["code"],
-            "bash_start_deadline"
-        );
-        let message = response.response_for_test().data["message"]
-            .as_str()
-            .unwrap();
+        let response = done.response_for_test();
+        assert!(!response.success, "{response:?}");
+        assert_eq!(response.data["code"], "bash_start_deadline");
+        let message = response.data["message"].as_str().unwrap();
         assert!(
-            message.contains(if saturation {
-                "workers saturated"
-            } else {
-                "root Mutating job long-writer"
-            }),
+            message.ends_with("slow startup step: executor admission; command was not started"),
             "{message}"
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Naming the root writer is best effort: the refusal must not wait
+        // for the scheduler lock just to include the writer's identity.
+        assert!(
+            if saturation {
+                message.contains("executor workers saturated")
+            } else {
+                message.contains("queued behind root Mutating job long-writer")
+                    || message.contains("queued for executor admission or scheduler lock")
+            },
+            "{message}"
+        );
+        assert!(tokio::time::timeout(watchdog, rx.recv())
+            .await
+            .expect("the refused startup job must settle once the holders leave")
+            .is_none());
         assert!(
             !root.as_path().join("late-command").exists(),
             "a refused bash must never start later"
@@ -10985,6 +10986,7 @@ mod grant_path_tests {
         let mut pending = HashMap::from([(
             ReverseCorrKey { route, corr: 2 },
             PendingBashAsk {
+                custody_identity: None,
                 handles_progress: false,
                 route,
                 tool_corr: 1,
@@ -11717,40 +11719,6 @@ mod grant_path_tests {
     }
 
     impl BashTimingForTest {
-        pub(in crate::subc) fn new(commit_time: Instant) -> Arc<Self> {
-            Arc::new(Self {
-                commit_time,
-                capture_wait: None,
-                capture_registered: tokio::sync::Notify::new(),
-                startup: BashTestDeadline::default(),
-                inline_settle: BashTestDeadline::default(),
-                reply: BashTestDeadline::default(),
-                reply_uses_clock: false,
-                committed: tokio::sync::Notify::new(),
-                task_id: Default::default(),
-                admission: Default::default(),
-                result: Default::default(),
-                dispatch: None,
-                checkpoint: tokio::sync::Notify::new(),
-                finished: tokio::sync::Notify::new(),
-            })
-        }
-
-        pub(super) fn release(gate: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
-            *gate.0.lock().unwrap() = true;
-            gate.1.notify_all();
-        }
-
-        pub(super) fn wait(gate: &(std::sync::Mutex<bool>, std::sync::Condvar), label: &str) {
-            let (open, _) = gate
-                .1
-                .wait_timeout_while(gate.0.lock().unwrap(), Duration::from_secs(30), |open| {
-                    !*open
-                })
-                .unwrap();
-            assert!(*open, "{label} gate was not released");
-        }
-
         async fn event(event: &tokio::sync::Notify, label: &str) {
             tokio::time::timeout(Duration::from_secs(30), event.notified())
                 .await

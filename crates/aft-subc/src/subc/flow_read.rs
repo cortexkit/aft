@@ -8,7 +8,7 @@ use subc_protocol::{
 
 const BASAL_PRINCIPAL: &str = "reserved:basal";
 
-fn bind_principal_id(principal: &AuthenticatedPrincipal) -> Option<&str> {
+pub(super) fn bind_principal_id(principal: &AuthenticatedPrincipal) -> Option<&str> {
     match principal {
         AuthenticatedPrincipal::RouteBind { principal_id, .. } => principal_id.as_deref(),
         _ => None,
@@ -631,7 +631,7 @@ fn parent_policy_snapshot(
 ) -> Result<access_grants::PolicySnapshot, Refusal> {
     let db = ctx.db().ok_or(Refusal::IoError)?;
     let conn = lock_by(&db, deadline)?;
-    access_grants::policy_snapshot(&conn, key)
+    access_grants::policy_snapshot(&conn, key, ctx.grant_revoke_gate().hold_person(), None)
         .map_err(|_| Refusal::IoError)?
         .ok_or(Refusal::AccessDenied)
 }

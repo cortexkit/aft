@@ -45,6 +45,40 @@ fn shells_v1_person_stop_row_keeps_killed_and_lost_distinct() {
 #[cfg(unix)]
 #[tokio::test]
 async fn shells_v1_stop_ends_a_different_sessions_task_and_publishes_the_reply_row() {
+    assert_person_stop(ManagementIdentity {
+        principal: Some(subc_protocol::Principal::Direct),
+        operator_app: Some(subc_protocol::peer::OperatorApp::new("alfonso-desktop", 42)),
+        ..Default::default()
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shells_v1_attested_phone_stops_a_shell() {
+    assert_person_stop(paired_stop_identity("fed-phone:person")).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shells_v1_attested_paired_desktop_stops_a_shell() {
+    assert_person_stop(paired_stop_identity("fed-app:person")).await;
+}
+
+#[cfg(unix)]
+fn paired_stop_identity(harness: &str) -> ManagementIdentity {
+    ManagementIdentity {
+        principal: Some(subc_protocol::Principal::Reserved {
+            module_id: "callosum".into(),
+        }),
+        harness: Some(harness.into()),
+        admission: crate::subc::ManagementAdmission::ShellsOnly,
+        ..Default::default()
+    }
+}
+
+#[cfg(unix)]
+async fn assert_person_stop(identity: ManagementIdentity) {
     use crate::bash_background::{BashShell, HardKill, TaskSlot};
     use crate::subc::wire::WriterFrame;
 
@@ -86,11 +120,6 @@ async fn shells_v1_stop_ends_a_different_sessions_task_and_publishes_the_reply_r
     let initial = service.state.read().await.rows[&task_id].clone();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<WriterFrame>(4);
     let metrics = Arc::new(DispatchPathMetrics::new());
-    let identity = ManagementIdentity {
-        principal: Some(subc_protocol::Principal::Direct),
-        operator_app: Some(subc_protocol::peer::OperatorApp::new("alfonso-desktop", 42)),
-        ..Default::default()
-    };
     let frame = Frame::build(
         FrameType::Request,
         subc_protocol::Flags(0),
@@ -118,6 +147,7 @@ async fn shells_v1_stop_ends_a_different_sessions_task_and_publishes_the_reply_r
     let reply: Value = serde_json::from_slice(reply.body()).unwrap();
     let row: Row = serde_json::from_value(reply["result"]["row"].clone()).unwrap();
     assert_eq!(reply["result"]["result"], "stopped");
+    assert_eq!(row.task_id, task_id);
     assert_eq!(row.state, "ended");
     assert_eq!(row.end_reason.as_deref(), Some("killed"));
     assert_eq!(row.stopped_by.as_deref(), Some("person"));
@@ -1619,12 +1649,13 @@ fn desktop_operator_refusal_vectors(vectors: &[(String, Vec<u8>)]) {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn shells_v1_real_route_refusals_unknown_agent_watch_cancel_and_drain() {
+async fn shells_v1_real_routes_cover_stop_refusals_unknown_agent_watch_cancel_and_drain() {
     use super::super::super::{
         control_flags, read_frame, run_module_loop, write_frame, ModuleControlCommand,
         ModuleControlRequest, QuiescedLsp, RouteTarget, HELLO_CORR,
     };
     use subc_protocol::peer::{encode_route_bind, OperatorApp, RouteBindPeer};
+    use subc_protocol::scope::{ScopeKind, ScopeStamp};
 
     async fn receive(daemon: &mut tokio::io::DuplexStream, channel: u16, corr: u64) -> Frame {
         tokio::time::timeout(Duration::from_secs(15), async {
@@ -1768,6 +1799,43 @@ async fn shells_v1_real_route_refusals_unknown_agent_watch_cancel_and_drain() {
             );
         }
     }
+    let task_id = "bash-0123456789abcdef";
+    let stop = json!({"method":"shells.stop","params":{"task_id":task_id}});
+    for channel in [41, 48] {
+        // The task doesn't exist on this computer, but the attested route
+        // must reach the same lookup as local Desktop.
+        let reply = request(&mut daemon, channel, 8, stop.clone()).await;
+        assert_eq!(reply.header.ty, FrameType::Response);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reply.body).unwrap(),
+            json!({"result":{"result":"not_found","task_id":task_id}})
+        );
+    }
+    let forged_phone = bind(
+        51,
+        "fed-phone:person",
+        subc_protocol::Principal::Direct,
+        None,
+    );
+    let bound = request(&mut daemon, 0, 51, forged_phone).await;
+    assert_eq!(bound.header.ty, FrameType::Response);
+    let refused = request(&mut daemon, 51, 1, stop).await;
+    assert_eq!(refused.header.ty, FrameType::Error);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refused.body).unwrap()["code"],
+        "operator_carrier_required"
+    );
+
+    let mut scoped = bind(52, "fed-app:person", callosum(), None);
+    scoped["scope"] =
+        serde_json::to_value(ScopeStamp::new(callosum(), "agent", 1, ScopeKind::Head)).unwrap();
+    let refused = request(&mut daemon, 0, 52, scoped).await;
+    assert_eq!(refused.header.ty, FrameType::Error);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refused.body).unwrap()["code"],
+        "shells_operator_required"
+    );
+
     let bound = request(
         &mut daemon,
         0,

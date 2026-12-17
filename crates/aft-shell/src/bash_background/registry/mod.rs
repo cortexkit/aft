@@ -725,6 +725,20 @@ pub struct BgTaskSnapshot {
     pub remote_phase_note: Option<String>,
 }
 
+impl BgTaskSnapshot {
+    pub fn timeout_cleanup_warning(&self) -> Option<&'static str> {
+        timeout_cleanup_warning(&self.info.status, self.timeout_cleanup)
+    }
+}
+
+fn timeout_cleanup_warning(
+    status: &BgTaskStatus,
+    cleanup: Option<super::process::TimeoutCleanup>,
+) -> Option<&'static str> {
+    (*status == BgTaskStatus::TimedOut && cleanup.is_some_and(|cleanup| cleanup.is_unconfirmed()))
+        .then_some("The command timed out. AFT could not confirm that all child processes stopped; some may still be running.")
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct PatternMatchAckResult {
     pub watch_removed: bool,
@@ -1357,6 +1371,7 @@ pub struct BashDrainReplyState {
     pub(crate) runner_completion_offers: usize,
     pub execution_note: Option<String>,
     pub deadline: Option<(HardKillDeadline, u64)>,
+    pub mode: BgMode,
     pub inputs_captured: Option<bool>,
     /// A remote task's job ID and phase, so a reply formatted on the module
     /// loop can name the build-server job without reading task state.
@@ -1399,6 +1414,7 @@ impl BashDrainReplyCache {
             .runner_completion_offers
             .max(metadata.runner_completion_offers);
         published.deadline = deadline;
+        published.mode = metadata.mode.clone();
         published.inputs_captured = inputs_captured;
         published.remote = metadata.remote.as_ref().map(remote::RemoteProgress::of);
         published.uncaptured_terminal_facts = terminal_facts;
@@ -1887,6 +1903,10 @@ mod watch_scan;
 
 #[path = "../verified_kill.rs"]
 mod verified_kill;
+#[cfg(windows)]
+pub(super) use launch::UncommittedLayout as ProviderTaskCleanup;
+#[cfg(windows)]
+pub(crate) use verified_kill::mxc_stop_confirmed;
 #[cfg(all(test, windows))]
 #[path = "../windows_job_tests.rs"]
 mod windows_job_tests;

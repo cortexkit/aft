@@ -1,13 +1,10 @@
 name: Download artifact with retry
 description: >-
-  actions/download-artifact@v4 for one named artifact, tried up to three times
-  with a 60 s and then a 120 s pause between attempts, so a few minutes of
-  GitHub artifact-service outage does not fail a job that needs the artifact.
-# Failure stays fail-closed: only the first two attempts may fail without
-# failing this action. If the third attempt fails (the service is still down,
-# or the producing job never uploaded the artifact), the calling step fails.
-# Callers must not mark this step continue-on-error when a required check
-# needs the downloaded data.
+  Download one artifact from the current workflow run, with a wall-clock limit
+  on each attempt (including ZIP extraction and optional zstd verification).
+  Failures wait 60 s and then 120 s before retrying; the third failure fails
+  the calling step. The caller must grant actions: read to GITHUB_TOKEN.
+# Callers must not use continue-on-error when the artifact is required.
 inputs:
   name:
     description: Artifact name
@@ -16,94 +13,23 @@ inputs:
     description: Destination directory
     required: true
   verify-zstd:
-    description: Optional zstd archive filename under path; verify its producer .size sidecar and zstd frame before accepting each download
+    description: Optional zstd archive filename; verify its producer .size sidecar and zstd frame before publishing any files
     required: false
     default: ""
 runs:
   using: composite
   steps:
-    # Every condition names !cancelled() explicitly: the download and its
-    # retries still run after an earlier step in the job failed, and stop
-    # only when the job is cancelled.
-    - name: Download artifact (attempt 1 of 3)
-      id: attempt-1
+    - name: Download and verify with bounded retries
+      # Still run after an earlier step failed, but not after job cancellation.
       if: ${{ !cancelled() }}
-      continue-on-error: true
-      uses: actions/download-artifact@v4
-      with:
-        name: ${{ env.AFT_CI_ARTIFACT_PREFIX }}${{ inputs.name }}
-        path: ${{ inputs.path }}
-
-    # A successful artifact transfer can still leave a truncated zstd frame.
-    # Validation belongs to the attempt so corruption triggers another download.
-    - name: Verify zstd archive (attempt 1 of 3)
-      id: verify-1
-      if: ${{ !cancelled() && steps.attempt-1.outcome == 'success' && inputs.verify-zstd != '' }}
-      continue-on-error: true
       shell: bash
       env:
-        ARCHIVE_PATH: ${{ inputs.path }}/${{ inputs.verify-zstd }}
-      run: bash scripts/ci-verify-nextest-download.sh "$ARCHIVE_PATH"
-
-    # For verified archives, delete the partial zstd file and its size record
-    # before retrying. Other artifacts can share the destination directory.
-    - name: Wait 60 s before retrying the download
-      id: wait-2
-      if: ${{ !cancelled() && (steps.attempt-1.outcome == 'failure' || steps.verify-1.outcome == 'failure') }}
-      shell: bash
-      env:
-        ARCHIVE_NAME: ${{ inputs.verify-zstd }}
-        ARCHIVE_PATH: ${{ inputs.path }}/${{ inputs.verify-zstd }}
+        GITHUB_TOKEN: ${{ github.token }}
+        ARTIFACT_NAME: ${{ env.AFT_CI_ARTIFACT_PREFIX }}${{ inputs.name }}
+        ARTIFACT_DEST: ${{ inputs.path }}
+        ARTIFACT_ZSTD: ${{ inputs.verify-zstd }}
       run: |
-        sleep 60
-        if [[ -n "$ARCHIVE_NAME" ]]; then
-          rm -f -- "$ARCHIVE_PATH" "$ARCHIVE_PATH.size"
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          exec python "$GITHUB_ACTION_PATH/../../../scripts/ci-download-artifact.py"
         fi
-
-    - name: Download artifact (attempt 2 of 3)
-      id: attempt-2
-      if: ${{ !cancelled() && steps.wait-2.outcome == 'success' }}
-      continue-on-error: true
-      uses: actions/download-artifact@v4
-      with:
-        name: ${{ env.AFT_CI_ARTIFACT_PREFIX }}${{ inputs.name }}
-        path: ${{ inputs.path }}
-
-    - name: Verify zstd archive (attempt 2 of 3)
-      id: verify-2
-      if: ${{ !cancelled() && steps.attempt-2.outcome == 'success' && inputs.verify-zstd != '' }}
-      continue-on-error: true
-      shell: bash
-      env:
-        ARCHIVE_PATH: ${{ inputs.path }}/${{ inputs.verify-zstd }}
-      run: bash scripts/ci-verify-nextest-download.sh "$ARCHIVE_PATH"
-
-    - name: Wait 120 s before the last download attempt
-      id: wait-3
-      if: ${{ !cancelled() && (steps.attempt-2.outcome == 'failure' || steps.verify-2.outcome == 'failure') }}
-      shell: bash
-      env:
-        ARCHIVE_NAME: ${{ inputs.verify-zstd }}
-        ARCHIVE_PATH: ${{ inputs.path }}/${{ inputs.verify-zstd }}
-      run: |
-        sleep 120
-        if [[ -n "$ARCHIVE_NAME" ]]; then
-          rm -f -- "$ARCHIVE_PATH" "$ARCHIVE_PATH.size"
-        fi
-
-    # No continue-on-error here: if the last attempt fails, the job fails.
-    - name: Download artifact (attempt 3 of 3)
-      id: attempt-3
-      if: ${{ !cancelled() && steps.wait-3.outcome == 'success' }}
-      uses: actions/download-artifact@v4
-      with:
-        name: ${{ env.AFT_CI_ARTIFACT_PREFIX }}${{ inputs.name }}
-        path: ${{ inputs.path }}
-
-    - name: Verify zstd archive (attempt 3 of 3)
-      id: verify-3
-      if: ${{ !cancelled() && steps.attempt-3.outcome == 'success' && inputs.verify-zstd != '' }}
-      shell: bash
-      env:
-        ARCHIVE_PATH: ${{ inputs.path }}/${{ inputs.verify-zstd }}
-      run: bash scripts/ci-verify-nextest-download.sh "$ARCHIVE_PATH"
+        exec python3 "$GITHUB_ACTION_PATH/../../../scripts/ci-download-artifact.py"

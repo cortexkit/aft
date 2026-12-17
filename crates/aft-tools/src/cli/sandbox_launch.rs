@@ -21,10 +21,27 @@ use std::process::Command;
 mod bubblewrap;
 #[cfg(target_os = "linux")]
 mod landlock_backend;
+#[cfg(any(windows, test))]
+mod mxc_policy;
 #[cfg(any(target_os = "macos", test))]
 mod seatbelt;
+#[cfg(windows)]
+mod windows;
 
 pub const SANDBOX_UNAVAILABLE_EXIT_CODE: i32 = 78;
+
+#[cfg(unix)]
+pub(crate) fn managed_path_backend(
+) -> Option<aft::bash_permissions::host_lane_analyzer::ManagedPathBackend> {
+    use aft::bash_permissions::host_lane_analyzer::ManagedPathBackend;
+    #[cfg(target_os = "macos")]
+    // The launcher applies Seatbelt for every non-Off mode and fails closed on error.
+    return Some(ManagedPathBackend::Seatbelt);
+    #[cfg(target_os = "linux")]
+    return bubblewrap::available().then_some(ManagedPathBackend::Bubblewrap);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    return None;
+}
 
 #[derive(Debug)]
 pub struct SandboxLaunchError {
@@ -50,8 +67,11 @@ impl SandboxLaunchError {
     }
 
     fn unavailable(message: impl Into<String>) -> Self {
+        let message = message.into();
+        #[cfg(not(windows))]
+        let message = format!("sandbox_unavailable: {message}");
         Self {
-            message: format!("sandbox_unavailable: {}", message.into()),
+            message,
             exit_code: SANDBOX_UNAVAILABLE_EXIT_CODE,
         }
     }
@@ -71,10 +91,8 @@ impl std::error::Error for SandboxLaunchError {}
 
 pub fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
     #[cfg(windows)]
-    if args == [OsString::from("--support")] {
-        return print_support();
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    return windows::run(args);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = args;
         return Err(SandboxLaunchError::unavailable(
@@ -767,16 +785,6 @@ fn landlock_support_status(applied: landlock_backend::AppliedLandlock) -> serde_
         "signal_scope_profile": "worker",
         "unenforced": unenforced
     })
-}
-
-#[cfg(windows)]
-fn print_support() -> Result<(), SandboxLaunchError> {
-    print_json(serde_json::json!({
-        "platform": "windows",
-        "supported": false,
-        "backend": null,
-        "unenforced": ["sccache_server_unblockable_without_native_sandbox", "operator_gh_fence_unenforced"]
-    }))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]

@@ -632,6 +632,7 @@ impl ExecRemoteClient {
         Ok(RemoteStream {
             subscription,
             consumer,
+            lookahead: None,
             finished: false,
             received_frame: false,
             attached,
@@ -745,6 +746,7 @@ type PendingReturnRetry =
 pub struct RemoteStream {
     subscription: Subscription,
     consumer: StreamConsumer,
+    lookahead: Option<Vec<u8>>,
     finished: bool,
     received_frame: bool,
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -789,6 +791,22 @@ impl RemoteStream {
     /// There is no response deadline here: request timeout bounds remote run
     /// time only, and the executor owns queue waiting and reconnects to runner.
     pub async fn next<S: OutputSink>(&mut self, sink: &mut S) -> Result<StreamProgress, Error> {
+        self.next_inner(sink, false).await
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn next_output_pass<S: OutputSink>(
+        &mut self,
+        sink: &mut S,
+    ) -> Result<StreamProgress, Error> {
+        self.next_inner(sink, true).await
+    }
+
+    async fn next_inner<S: OutputSink>(
+        &mut self,
+        sink: &mut S,
+        batch_output: bool,
+    ) -> Result<StreamProgress, Error> {
         loop {
             if let Some(retry) = self.pending_return_retry.as_mut() {
                 // `next` can be dropped while waiting. Keep the one permitted
@@ -806,8 +824,25 @@ impl RemoteStream {
             if self.finished {
                 return self.consumer.finish().map(StreamProgress::Complete);
             }
-            if let Some(bytes) = self.subscription.events().recv().await {
-                match self.consumer.consume_frame(&bytes, sink) {
+            let bytes = match self.lookahead.take() {
+                Some(bytes) => Some(bytes),
+                None => self.subscription.events().recv().await,
+            };
+            if let Some(bytes) = bytes {
+                let result = if batch_output {
+                    // Never wait to fill an output pass. A lone record must be
+                    // visible even if the runner has nothing else to send.
+                    let events = self.subscription.events();
+                    self.consumer.consume_frame_pass(
+                        bytes,
+                        || events.try_recv().ok(),
+                        &mut self.lookahead,
+                        sink,
+                    )
+                } else {
+                    self.consumer.consume_frame(&bytes, sink)
+                };
+                match result {
                     Ok(false) => return Ok(StreamProgress::AdmissionProgress),
                     Ok(true) => self.received_frame = true,
                     Err(error) => {

@@ -34,6 +34,8 @@ use crate::db::call_ledger::{Key, LATE_RESULTS_PAGE_MAX, UNACKED_RESULTS_MAX};
 
 mod connection_health;
 mod database;
+#[doc(hidden)]
+pub mod grant_revokes;
 
 pub use connection_health::ConnectionHealth;
 
@@ -66,6 +68,9 @@ pub struct Hooks {
     pub publish_awaited: for<'a> fn(AwaitedDisplayWake<'a>) -> AwaitedDisplayPublish<'a>,
     pub announce: for<'a> fn(String, Vec<u8>, DisplayPublish<'a>) -> DisplayPublish<'a>,
     pub bus_snapshot: fn() -> &'static [(String, Vec<u8>)],
+    /// Observe the raw catalog, or `None` when the watch is lost. A returned
+    /// delay requests a fresh snapshot even if no watch event arrives.
+    pub observe_catalog: fn(Option<&[subc_client_rs::CatalogEntry]>) -> Option<Duration>,
 }
 
 static HOOKS: OnceLock<Hooks> = OnceLock::new();

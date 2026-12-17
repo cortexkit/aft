@@ -6,7 +6,7 @@ use subc_transport::read_frame;
 /// control failure.
 const FIRST_VIEW_RETRY_MIN: Duration = Duration::from_secs(1);
 const FIRST_VIEW_RETRY_MAX: Duration = Duration::from_secs(30);
-pub(in crate::subc) const PROJECT_SETTINGS_CAPABILITY: &str = "config.settings.projects/v1";
+pub const PROJECT_SETTINGS_CAPABILITY: &str = "config.settings.projects/v1";
 
 pub(super) enum FirstViewError {
     Waiting(&'static str),
@@ -136,6 +136,7 @@ pub(in crate::subc) async fn negotiate<R: AsyncRead + Unpin, W: AsyncWrite + Unp
     user_path: Option<&Path>,
     manage_settings: bool,
     using_registration: bool,
+    revokes: &crate::late_result_bus::grant_revokes::Gate,
 ) -> Result<Hello, SubcError> {
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     if let Some(marker) = std::env::var_os("AFT_TEST_SETTINGS_HELLO_MARKER") {
@@ -158,6 +159,7 @@ pub(in crate::subc) async fn negotiate<R: AsyncRead + Unpin, W: AsyncWrite + Unp
     tool_provider::prepare_admission();
     let mut manifest = build_manifest_without(&disabled);
     manifest::declare_provenance(&mut manifest, crate::launch_nonce::provenance());
+    manifest::declare_grant_revokes(&mut manifest, revokes);
     let rich_ui = rich_ui::session::ProofCapabilities::from_manifest(&manifest);
     let provides = manifest.provides.clone();
     let at = tokio::time::Instant::now();

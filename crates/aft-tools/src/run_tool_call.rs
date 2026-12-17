@@ -16,6 +16,8 @@ mod concurrent_change_tests;
 mod outline_wait_probe;
 #[cfg(test)]
 mod pipeline_path_tests;
+#[cfg(test)]
+mod repeat_observation_tests;
 use crate::clock::ThreadCpuSample;
 #[allow(unused_imports)]
 pub(crate) use crate::tool_progress as progress;
@@ -991,16 +993,32 @@ impl RepeatObservation {
         text: &mut String,
         now: Instant,
     ) {
+        self.observe_with_run_at(app_ctx, response, text, None, now);
+    }
+
+    fn observe_with_run_at(
+        self,
+        app_ctx: &AppContext,
+        response: &mut Response,
+        text: &mut String,
+        codemode_run_id: Option<&str>,
+        now: Instant,
+    ) {
         let output = if self.call.is_reset_only() {
             Default::default()
         } else {
             crate::response_finalize::repeat_breaker::output_fingerprint(text, &response.data)
         };
-        if let Some(intervention) =
-            app_ctx
-                .repeat_breaker()
-                .observe_output_at(&self.session_id, &self.call, output, now)
-        {
+        // Finished snapshots can be read once by many programs; only reads
+        // within one program should accumulate. Live polls still share history.
+        let run_scope = codemode_run_id.filter(|_| self.call.is_terminal_status(response));
+        if let Some(intervention) = app_ctx.repeat_breaker().observe_output_at(
+            &self.session_id,
+            &self.call,
+            output,
+            run_scope,
+            now,
+        ) {
             let mut standalone = String::new();
             crate::response_finalize::append_repeat_breaker_reminder(
                 &mut standalone,
@@ -1060,9 +1078,11 @@ pub fn run_tool_call(
         dispatch,
         finalizer.map(|_| &finalize as &AgentFinalizeFn<'_>),
         phase_trace,
+        None,
     )
 }
 
+/// `codemode_run_id` comes from the authenticated run owner, not the tool arguments.
 pub fn run_tool_call_with_reply_visibility(
     bare_name: &str,
     args: Value,
@@ -1072,6 +1092,7 @@ pub fn run_tool_call_with_reply_visibility(
     dispatch: &DispatchFn<'_>,
     finalizer: Option<&AgentFinalizeFn<'_>>,
     phase_trace: Option<&mut PhaseTrace>,
+    codemode_run_id: Option<&str>,
 ) -> ToolCallOutcome {
     run_tool_call_with_origin(
         bare_name,
@@ -1082,7 +1103,7 @@ pub fn run_tool_call_with_reply_visibility(
         dispatch,
         finalizer,
         phase_trace,
-        CallOrigin::Agent,
+        CallOrigin::Agent { codemode_run_id },
     )
 }
 
@@ -1108,8 +1129,8 @@ pub fn run_carrier_tool_call(
     )
 }
 
-enum CallOrigin {
-    Agent,
+enum CallOrigin<'a> {
+    Agent { codemode_run_id: Option<&'a str> },
     Carrier,
 }
 
@@ -1122,7 +1143,7 @@ fn run_tool_call_with_origin(
     dispatch: &DispatchFn<'_>,
     finalizer: Option<&AgentFinalizeFn<'_>>,
     mut phase_trace: Option<&mut PhaseTrace>,
-    origin: CallOrigin,
+    origin: CallOrigin<'_>,
 ) -> ToolCallOutcome {
     // The allocation tracer attributes what the call allocates, including
     // pool work that carries the label, to the tool.
@@ -1145,7 +1166,7 @@ fn run_tool_call_with_origin(
         ctx,
         app_ctx,
         phase_trace.as_deref_mut(),
-        matches!(origin, CallOrigin::Agent).then_some(&mut repeat),
+        matches!(origin, CallOrigin::Agent { .. }).then_some(&mut repeat),
     ) {
         Err(result) => result,
         Ok(prepared) => {
@@ -1272,8 +1293,14 @@ fn run_tool_call_with_origin(
         }
     };
 
-    if let Some(repeat) = repeat {
-        repeat.observe(app_ctx, &mut result.response, &mut result.text);
+    if let (Some(repeat), CallOrigin::Agent { codemode_run_id }) = (repeat, origin) {
+        repeat.observe_with_run_at(
+            app_ctx,
+            &mut result.response,
+            &mut result.text,
+            codemode_run_id,
+            Instant::now(),
+        );
     }
     // Finalize after hashing: the status bar the finalizer may append carries moving counts.
     if let Some(agent_visible) = finalize_after_breaker {

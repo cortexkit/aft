@@ -21,6 +21,7 @@ import { getActiveLogger } from "../active-logger.js";
 import { identitySidecarPath, writeBinaryIdentitySidecar } from "../binary-identity.js";
 import { DOWNLOAD_LOCK_NAME, tryAcquireDownloadLock } from "../download-lock.js";
 import { getBinaryName } from "../downloader.js";
+import { MXC_LAUNCHER_NAME, PLATFORM_ARCH_MAP } from "../platform.js";
 import { BridgePool } from "../pool.js";
 import {
   __setEnsureBinaryForTests,
@@ -50,13 +51,23 @@ describe("binary cache pruning", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  function cacheBinary(tag: string): string {
-    const dir = join(cacheDir, tag);
+  function cacheBinary(tag: string, legacyFlat = false): string {
+    const arch =
+      process.platform === "win32" && !legacyFlat
+        ? PLATFORM_ARCH_MAP.win32?.[process.arch]
+        : undefined;
+    const dir = join(cacheDir, tag, arch ?? "");
     mkdirSync(dir, { recursive: true });
     const path = join(dir, getBinaryName());
     writeFileSync(path, tag);
     utimesSync(path, OLD, OLD);
-    writeBinaryIdentitySidecar(path, tag, createHash("sha256").update(tag).digest("hex"));
+    const hash = createHash("sha256").update(tag).digest("hex");
+    writeBinaryIdentitySidecar(path, tag, hash);
+    if (arch) {
+      const launcher = join(dir, MXC_LAUNCHER_NAME);
+      writeFileSync(launcher, tag);
+      writeBinaryIdentitySidecar(launcher, tag, hash);
+    }
     return path;
   }
 
@@ -138,20 +149,20 @@ describe("binary cache pruning", () => {
     expect(result.error).toBeUndefined();
     expect(result.status).toBe(0);
     expect(result.stdout.trim()).toBe(selected);
-    expect(statSync(join(dirname(selected), ".last-used")).mtimeMs).toBeGreaterThan(OLD.getTime());
+    expect(statSync(join(cacheDir, "v4.0.0", ".last-used")).mtimeMs).toBeGreaterThan(OLD.getTime());
     expect(readdirSync(cacheDir).sort()).toEqual(["v2.0.0", "v3.0.0", "v4.0.0"]);
   });
 
   test("a recent resolve keeps an older version available to another host", async () => {
     const held = cacheBinary("v1.0.0");
-    const stamp = join(dirname(held), ".last-used");
+    const stamp = join(cacheDir, "v1.0.0", ".last-used");
     writeFileSync(stamp, "");
     utimesSync(stamp, OLD, OLD);
     await expect(findBinary("1.0.0")).resolves.toBe(held);
     const stale = cacheBinary("v1.1.0");
     const now = new Date();
     utimesSync(stale, now, now);
-    const staleStamp = join(dirname(stale), ".last-used");
+    const staleStamp = join(cacheDir, "v1.1.0", ".last-used");
     writeFileSync(staleStamp, "");
     utimesSync(staleStamp, OLD, OLD);
     for (const tag of ["v2.0.0", "v3.0.0", "v4.0.0"]) cacheBinary(tag);
@@ -165,14 +176,16 @@ describe("binary cache pruning", () => {
   test("pruning skips an npm writer and reclaims a stale download lock", async () => {
     const beingReplaced = cacheBinary("v1.0.0");
     rmSync(identitySidecarPath(beingReplaced));
-    const stale = cacheBinary("v1.1.0");
-    const abandonedLock = join(dirname(stale), DOWNLOAD_LOCK_NAME);
+    cacheBinary("v1.1.0");
+    const staleDir = join(cacheDir, "v1.1.0");
+    const abandonedLock = join(staleDir, DOWNLOAD_LOCK_NAME);
     writeFileSync(abandonedLock, "abandoned owner");
     utimesSync(abandonedLock, OLD, OLD);
     for (const tag of ["v2.0.0", "v3.0.0", "v4.0.0"]) cacheBinary(tag);
 
     const source = join(root, "npm-aft");
     writeFileSync(source, "replacement");
+    if (process.platform === "win32") writeFileSync(join(root, MXC_LAUNCHER_NAME), "launcher");
     __setNpmPlatformPackageForTests(() => ({ binaryPath: source, version: "1.0.0" }));
     const copying = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<void>();
@@ -185,7 +198,7 @@ describe("binary cache pruning", () => {
     let pruneHeldLock = false;
     const renameDirectory = fs.rename;
     const rename = spyOn(fs, "rename").mockImplementation(async (from, to) => {
-      if (from === dirname(stale)) {
+      if (from === staleDir) {
         const competing = tryAcquireDownloadLock(abandonedLock);
         pruneHeldLock = competing === null;
         competing?.();
@@ -200,7 +213,7 @@ describe("binary cache pruning", () => {
           throw new Error("npm resolution finished without copying the binary");
         }),
       ]);
-      const competing = tryAcquireDownloadLock(join(dirname(beingReplaced), DOWNLOAD_LOCK_NAME));
+      const competing = tryAcquireDownloadLock(join(cacheDir, "v1.0.0", DOWNLOAD_LOCK_NAME));
       competing?.();
       expect(competing).toBeNull();
 
@@ -257,7 +270,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
       for (const tag of ["v5.0.0", "v4.0.0", "v3.0.0", "v1.0.0"]) cacheBinary(tag);
       const lock = join(cacheDir, "v3.0.0", ".download.lock");
       writeFileSync(lock, "active download");
-      const busy = cacheBinary("v2.0.0");
+      const busy = cacheBinary("v2.0.0", true);
       remove.mockImplementation(async (path) => {
         if (path === busy) throw Object.assign(new Error("sharing violation"), { code: "EPERM" });
         return unlink(path);

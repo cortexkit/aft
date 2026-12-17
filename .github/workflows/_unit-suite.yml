@@ -121,6 +121,9 @@ jobs:
       - name: Verify the Cargo archive build's freshness
         run: python3 scripts/ci-workspace-cache.py verify --log "$RUNNER_TEMP/workspace-cache-cargo.jsonl"
 
+      - name: Stage the fake LSP server for archive shards
+        run: python3 scripts/ci-fake-lsp-helper.py stage "$RUNNER_TEMP"
+
       - name: Stamp the archive for the independent inventory proof
         run: python3 scripts/rust-test-inventory-proof.py
         env:
@@ -143,6 +146,7 @@ jobs:
             ${{ runner.temp }}/linux-nextest.tar.zst
             ${{ runner.temp }}/linux-nextest.tar.zst.size
             ${{ runner.temp }}/linux-nextest.tar.json
+            ${{ runner.temp }}/fake-lsp-server
           compression-level: 0
           if-no-files-found: error
 
@@ -244,7 +248,8 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
-    timeout-minutes: 25
+    # Three bounded archive attempts can take 30 minutes including backoff.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -325,10 +330,9 @@ jobs:
     needs: unit-linux-nextest-archive
     # Spawned ck-subc release binaries need glibc 2.39 (Ubuntu 24.04).
     runs-on: ubuntu-24.04
-    # Setup and the archive download alone took 9 to 15 minutes on a slow
-    # hosted runner (main, 4 Dec), and the checkout resume tests run for minutes
-    # each, so 20 minutes cut two healthy shards off mid-run.
-    timeout-minutes: 30
+    # Allow up to 30 minutes to recover the archive and still leave time for
+    # the libtest partition, including the slow checkout resume tests.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       max-parallel: 3
@@ -348,9 +352,30 @@ jobs:
           name: linux-nextest-archive
           path: ${{ runner.temp }}
           verify-zstd: linux-nextest.tar.zst
+      - name: Prepare the archived fake LSP server
+        run: python3 scripts/ci-fake-lsp-helper.py prepare "$RUNNER_TEMP"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          package-manager-cache: ${{ runner.environment == 'github-hosted' && env.AFT_CI_CACHE_READ_ONLY != 'true' }}
+      - uses: ./.github/actions/setup-bun
+        with:
+          bun-version-file: .bun-version
+          token: ${{ github.token }}
+          no-cache: ${{ runner.environment == 'self-hosted' || env.AFT_CI_CACHE_READ_ONLY == 'true' }}
+      # Use the integration shards' cache and pins for the real-server libtest.
+      - uses: actions/cache/restore@v4
+        if: runner.environment == 'github-hosted'
+        with:
+          path: ${{ runner.temp }}/typescript-test-servers
+          key: typescript-test-servers-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-typescript-test-servers.sh') }}
+      - name: Install TypeScript test servers (pinned)
+        shell: bash
+        run: ./scripts/install-typescript-test-servers.sh "${{ runner.temp }}/typescript-test-servers"
       - name: Run Linux unit archive partition
         run: ./scripts/rust-test-gate.sh
         env:
+          AFT_TEST_REQUIRE_TS5: "1"
           AFT_GATE_PHASES: lib-shard
           AFT_UNIT_TEST_RUNNER: nextest
           AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/3
@@ -425,9 +450,11 @@ jobs:
         run: |
           bash scripts/test-ci-sccache-start.sh
           python3 -m unittest discover -s scripts/lib -p test_workflow_gates.py -v
+          python3 -m unittest scripts.lib.test_ci_download_artifact -v
           python3 -m unittest discover -s scripts/lib -p test_ci_rustc_cache.py -v
           python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_macos_integration_archive.py -v
+          python3 -m unittest discover -s scripts/lib -p test_macos_failure_diagnostics.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_windows_probes.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_storm_inventory.py -v
           python3 -m unittest discover -s scripts/lib -p test_cache_write_policy.py -v
@@ -443,6 +470,7 @@ jobs:
           python3 --version
           python3 -m unittest discover -s scripts/lib -p test_merge_queue_workflow.py -v
           python3 -m unittest discover -s scripts/lib -p test_landing_policy.py -v
+          python3 -m unittest discover -s scripts/lib -p test_docker_ci_images.py -v
           bash scripts/land-pr.test.sh
           bash scripts/release-ci-gate.test.sh
 
@@ -665,7 +693,8 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    # Allow up to 30 minutes to recover the archive before running the shard.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/integration-shard
@@ -678,7 +707,7 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/integration-shard
@@ -691,7 +720,7 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/integration-shard
@@ -1016,6 +1045,10 @@ jobs:
       - name: Capture integration source inventory
         run: python3 scripts/ci-macos-integration-archive.py list --output "$AFT_CI_ARCHIVE_DIR/macos-integration-inventory.json"
 
+      - name: Stage the fake LSP server for archive shards
+        if: runner.environment == 'github-hosted'
+        run: python3 scripts/ci-fake-lsp-helper.py stage "$AFT_CI_ARCHIVE_DIR"
+
       - name: Capture doctest inventory
         run: |
           inventory="$AFT_CI_ARCHIVE_DIR/macos-doctest-inventory.txt"
@@ -1044,6 +1077,7 @@ jobs:
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-integration-inventory.json
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-doctest-inventory.txt
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-doctest-inventory.txt.stderr
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/fake-lsp-server
           compression-level: 0
           if-no-files-found: error
 
@@ -1137,6 +1171,10 @@ jobs:
       - name: Capture lib source inventory
         run: cargo nextest list --features wasm-grammars --workspace --lib --features test-hooks --profile gate -T json --cargo-quiet --config "$LIBTEST_CARGO_CONFIG" > "$AFT_CI_ARCHIVE_DIR/macos-libtest-inventory.json"
 
+      - name: Stage the fake LSP server for archive shards
+        if: runner.environment == 'github-hosted'
+        run: python3 scripts/ci-fake-lsp-helper.py stage "$AFT_CI_ARCHIVE_DIR"
+
       - name: Report macOS libtest archive size
         run: |
           bytes=$(stat -f %z "$MACOS_LIBTEST_ARCHIVE")
@@ -1153,6 +1191,7 @@ jobs:
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-nextest.tar.zst
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-nextest.tar.zst.size
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-inventory.json
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/fake-lsp-server
           compression-level: 0
           if-no-files-found: error
 
@@ -1451,9 +1490,18 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - uses: ./.github/actions/integration-shard
+        id: integration-shard
+        env:
+          AFT_GATE_LOG: ${{ runner.temp }}/macos-integration-shard-1.log
         with:
           platform: macos
           shard: "1"
+      - uses: ./.github/actions/macos-failure-diagnostics
+        if: ${{ failure() && runner.environment == 'github-hosted' && steps.integration-shard.outcome == 'failure' }}
+        timeout-minutes: 5
+        with:
+          gate-log: ${{ runner.temp }}/macos-integration-shard-1.log
+          artifact-name: macos-integration-shard-1-kernel-log
 
   unit-macos-nextest-2:
     name: Cargo integration shard 2/3 (macOS)
@@ -1481,9 +1529,18 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - uses: ./.github/actions/integration-shard
+        id: integration-shard
+        env:
+          AFT_GATE_LOG: ${{ runner.temp }}/macos-integration-shard-2.log
         with:
           platform: macos
           shard: "2"
+      - uses: ./.github/actions/macos-failure-diagnostics
+        if: ${{ failure() && runner.environment == 'github-hosted' && steps.integration-shard.outcome == 'failure' }}
+        timeout-minutes: 5
+        with:
+          gate-log: ${{ runner.temp }}/macos-integration-shard-2.log
+          artifact-name: macos-integration-shard-2-kernel-log
 
   unit-macos-nextest-3:
     name: Cargo integration shard 3/3 (macOS)
@@ -1511,9 +1568,18 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - uses: ./.github/actions/integration-shard
+        id: integration-shard
+        env:
+          AFT_GATE_LOG: ${{ runner.temp }}/macos-integration-shard-3.log
         with:
           platform: macos
           shard: "3"
+      - uses: ./.github/actions/macos-failure-diagnostics
+        if: ${{ failure() && runner.environment == 'github-hosted' && steps.integration-shard.outcome == 'failure' }}
+        timeout-minutes: 5
+        with:
+          gate-log: ${{ runner.temp }}/macos-integration-shard-3.log
+          artifact-name: macos-integration-shard-3-kernel-log
 
   unit-macos-libtest-shard:
     name: Cargo libtest shard ${{ matrix.shard }}/8 (macOS)
@@ -1582,7 +1648,12 @@ jobs:
           path: ${{ env.AFT_CI_ARCHIVE_DIR }}
           verify-zstd: macos-bin-nextest.tar.zst
 
+      - name: Prepare the archived fake LSP server
+        if: runner.environment == 'github-hosted'
+        run: python3 scripts/ci-fake-lsp-helper.py prepare "$AFT_CI_ARCHIVE_DIR"
+
       - name: Rust libtest shard (nextest archive)
+        id: libtest-shard
         run: |
           unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
           started=$SECONDS
@@ -1604,6 +1675,13 @@ jobs:
           AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/8
           AFT_GATE_SKIP_RELEASE_STORM: "1"
           NEXTEST_TEST_THREADS: "num-cpus"
+
+      - uses: ./.github/actions/macos-failure-diagnostics
+        if: ${{ failure() && runner.environment == 'github-hosted' && steps.libtest-shard.outcome == 'failure' }}
+        timeout-minutes: 5
+        with:
+          gate-log: ${{ runner.temp }}/macos-libtest-shard-${{ matrix.shard }}.log
+          artifact-name: macos-libtest-shard-${{ matrix.shard }}-kernel-log
 
       - name: Upload macOS libtest shard output
         if: ${{ runner.environment == 'github-hosted' && (always()) }}
@@ -1950,6 +2028,11 @@ jobs:
       - name: Verify the Cargo archive build's freshness
         run: python scripts/ci-workspace-cache.py verify --log "$env:RUNNER_TEMP/workspace-cache-cargo.jsonl"
 
+      - name: Stage the fake LSP server for archive shards
+        if: runner.environment == 'github-hosted'
+        run: python scripts/ci-fake-lsp-helper.py stage "$env:AFT_CI_ARCHIVE_DIR"
+        shell: pwsh
+
       # Run the exact archive-built harness while its local PDB still exists.
       # A package-scoped cargo test --features wasm-grammars changes workspace feature unification and
       # recompiles it; direct execution preserves both symbols and build reuse.
@@ -1987,6 +2070,7 @@ jobs:
           path: |
             ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
             ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst.size
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/fake-lsp-server.exe
             ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.json
           compression-level: 0
           if-no-files-found: error
@@ -2053,6 +2137,7 @@ jobs:
         env:
           AFT_PROOF_CAPTURE_INVENTORY: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-source-inventory.json
           AFT_UNIT_PARTITION_COUNT: "9"
+          AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS: "1"
       - uses: ./.github/actions/upload-artifact-retry
         with:
           name: ${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-source-inventory
@@ -2105,6 +2190,7 @@ jobs:
           AFT_PROOF_VERIFY_INVENTORY: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-source-inventory.json
           # Must equal the unit-windows-libtest-shard matrix size.
           AFT_UNIT_PARTITION_COUNT: "9"
+          AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS: "1"
 
   unit-windows-libtest-shard:
     name: Cargo libtest shard ${{ matrix.shard }}/9 (Windows)
@@ -2171,6 +2257,11 @@ jobs:
           path: ${{ env.AFT_CI_ARCHIVE_DIR }}
           verify-zstd: windows-nextest.tar.zst
 
+      - name: Prepare the archived fake LSP server
+        if: runner.environment == 'github-hosted'
+        run: python scripts/ci-fake-lsp-helper.py prepare "$env:AFT_CI_ARCHIVE_DIR"
+        shell: pwsh
+
       - name: Rust libtest shard (nextest archive)
         # The gate writes AFT_GATE_LOG itself; do not pipe it through `tee`.
         # On Windows a process a test leaks inherits the write end of every
@@ -2186,6 +2277,7 @@ jobs:
           AFT_UNIT_TEST_RUNNER: nextest
           AFT_GATE_PHASES: lib-shard
           AFT_NEXTEST_ARCHIVE_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
+          AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS: "1"
           AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/9
           AFT_GATE_SKIP_RELEASE_STORM: "1"
           NEXTEST_TEST_THREADS: "4"
@@ -2305,7 +2397,8 @@ jobs:
     if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
-    timeout-minutes: 25
+    # Allow up to 15 minutes to recover the archive before running the shard.
+    timeout-minutes: 30
     env:
       CARGO_BUILD_JOBS: "2"
     steps:
@@ -2337,7 +2430,7 @@ jobs:
     if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       CARGO_BUILD_JOBS: "2"
     steps:
@@ -2369,7 +2462,7 @@ jobs:
     if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       CARGO_BUILD_JOBS: "2"
     steps:

@@ -23,9 +23,11 @@ use crate::lsp::manager::checker_crash_restart::{
     start_replacement_unlocked, RESTARTED_WHILE_PULLING_REASON,
 };
 use crate::lsp::manager::{PullFileOutcome, START_IN_PROGRESS_REASON};
-use crate::lsp::registry::{servers_for_file, ServerKind};
+use crate::lsp::registry::{servers_for_file, ServerDef, ServerKind};
 use crate::lsp::roots::{RootPathMode, ServerKey};
 use crate::lsp::tsconfig_membership::TsconfigMembershipCache;
+
+mod pyright;
 
 /// The maximum number of scoped files one inspect opens for analysis. Opening a document
 /// makes the server hold and analyze it, so a scope over a whole large tree
@@ -67,18 +69,28 @@ pub(crate) fn producer_keys_for_file(
     servers_for_file(file, config)
         .into_iter()
         .filter_map(|def| {
-            let root = def.workspace_root_with_approved_folders(
-                file,
-                config.project_root.as_deref().or(Some(project_root)),
-                approved_folders,
-                RootPathMode::Resolve,
-            )?;
-            Some(ServerKey {
-                kind: def.kind.clone(),
-                root,
-            })
+            producer_key_for_server(file, config, project_root, approved_folders, def)
         })
         .collect()
+}
+
+pub(super) fn producer_key_for_server(
+    file: &Path,
+    config: &Config,
+    project_root: &Path,
+    approved_folders: &[PathBuf],
+    def: ServerDef,
+) -> Option<ServerKey> {
+    let root = def.workspace_root_with_approved_folders(
+        file,
+        config.project_root.as_deref().or(Some(project_root)),
+        approved_folders,
+        RootPathMode::Resolve,
+    )?;
+    Some(ServerKey {
+        kind: def.kind,
+        root,
+    })
 }
 
 /// What the sweep did, so uncovered scoped files can be given the right
@@ -86,6 +98,7 @@ pub(crate) fn producer_keys_for_file(
 #[derive(Debug, Default)]
 pub(crate) struct ScopedSweep {
     requested_content: HashMap<(PathBuf, ServerKey), [u8; 32]>,
+    pyright_expected_pulls: HashMap<ServerKey, usize>,
     /// Explicit per-file results take precedence over that server's previously
     /// published diagnostics, even if the request failed. TypeScript results
     /// are used only for this sweep; Python pulls also update the diagnostics
@@ -116,6 +129,19 @@ pub(crate) struct ScopedSweep {
 }
 
 impl ScopedSweep {
+    pub(crate) fn pyright_pull_covers_scope(&self, key: &ServerKey) -> bool {
+        self.pyright_expected_pulls
+            .get(key)
+            .is_some_and(|expected| {
+                *expected
+                    == self
+                        .requested_reports
+                        .iter()
+                        .filter(|((_, producer), result)| producer == key && result.is_ok())
+                        .count()
+            })
+    }
+
     pub(crate) fn revalidate_requested_reports(&mut self) {
         for (key, result) in &mut self.requested_reports {
             if result.is_ok()
@@ -365,8 +391,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
             .filter(|key| {
                 producers.contains(key)
                     && (!covered_by_saved_check(key, file) || rust_ready.contains(key))
-                    && (!matches!(key.kind, ServerKind::TypeScript(_))
-                        || !tsconfig_membership.should_skip_diagnostics(file))
+                    && !tsconfig_membership.excludes_producer(file, key)
             })
             .collect::<Vec<_>>();
         (!keys.is_empty()).then(|| (file.clone(), keys))
@@ -437,6 +462,15 @@ pub(crate) fn sweep_scoped_files_in_pass(
     // another program, say) have not reached the servers, which would
     // otherwise be read as if they had analyzed the files as they are now.
     ctx.forward_queued_watcher_changes();
+    let pyright_refresh = pyright::Refreshes::prepare(
+        &manager,
+        &selected,
+        project_root,
+        approved_folders,
+        deadline,
+    );
+    // Keep the original deadline in the sweep for Pyright's final input check.
+    let deadline = pyright_refresh.work_deadline(deadline);
     // A check an earlier request expected and that never began is asked for
     // again now, so it can run while the files are opened.
     let mut push_reports = {
@@ -488,6 +522,9 @@ pub(crate) fn sweep_scoped_files_in_pass(
         let keys = keys
             .iter()
             .filter(|key| {
+                if pyright_refresh.failed(key) {
+                    return false;
+                }
                 if lsp
                     .resync_drifted_document(file, std::slice::from_ref(*key))
                     .is_ok()
@@ -781,7 +818,10 @@ pub(crate) fn sweep_scoped_files_in_pass(
             let analysis_pending = involved
                 .iter()
                 .filter(|key| {
+                    // A current pull answers its file even when Pyright is
+                    // still analyzing files outside the scope.
                     lsp.analysis_progress_authority(key) == Some("analysis_progress_pending")
+                        && !pyright_refresh.pulls_answered(key, &pulled)
                 })
                 .cloned()
                 .collect::<HashSet<_>>();
@@ -961,6 +1001,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
             }
         }
     }
+    pyright_refresh.finish(&manager, &selected, &mut sweep);
     for ((file, key), result) in &mut sweep.requested_reports {
         if result.is_err() {
             if let Some((_, reason)) = sweep

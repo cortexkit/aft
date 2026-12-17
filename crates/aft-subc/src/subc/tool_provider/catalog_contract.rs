@@ -1,7 +1,9 @@
 //! Provider role metadata and request validation, before catalog rendering.
 
 use cortexkit_role_tool_provider::{
-    catalog::{check_direct_param, check_model_param, CatalogRequest},
+    catalog::{
+        check_direct_param, check_model_param, session_capabilities, CatalogAnswer, CatalogRequest,
+    },
     describe::{Major, RoleDescribe},
     errors, SystemTextFacts, CATALOG_TEXT_OVERRIDE,
 };
@@ -10,6 +12,35 @@ use subc_protocol::ErrorBody;
 
 use super::{text_overrides, CatalogPreset, SESSION_NOTICES};
 use crate::subc::call_yield;
+
+pub(in crate::subc) fn supports_reply_custody(
+    principal: Option<&str>,
+    scope: Option<&subc_protocol::scope::ScopeStamp>,
+) -> bool {
+    use crate::subc::flow_read;
+
+    scope.is_some()
+        && principal.is_some_and(|id| id != "unverified")
+        && principal != Some("reserved:occipital")
+        && !flow_read::is_head_read_carrier(principal, scope)
+}
+
+pub(super) fn declare_session_capabilities(answer: &mut CatalogAnswer, scoped: bool) {
+    answer
+        .capabilities
+        .insert(session_capabilities::LATE_RESULTS.into(), Value::Bool(true));
+    answer
+        .capabilities
+        .insert(session_capabilities::CALL_KEY.into(), Value::Bool(true));
+    // The daemon's scope stamp supplies the owner, reference and epoch of the
+    // durable late-result entry.
+    if scoped {
+        answer.capabilities.insert(
+            session_capabilities::REPLY_CUSTODY.into(),
+            Value::Bool(true),
+        );
+    }
+}
 
 #[cfg(test)]
 pub(in crate::subc) fn describe() -> Value {

@@ -42,20 +42,53 @@ pub(super) fn to_native(text: &str) -> Native {
 /// `usr\bin` below the folder that holds `usr\bin\msys-2.0.dll`.
 #[cfg(windows)]
 fn msys_root() -> Option<std::path::PathBuf> {
+    if let Some(root) = LAUNCH_ROOT.with_borrow(Clone::clone) {
+        return root;
+    }
     static ROOT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
         let candidates =
             crate::windows_shell::bash_tool_candidates(crate::bash_background::BashShell::Bash);
-        let crate::windows_shell::WindowsShell::Posix(bash) = candidates.first()? else {
-            return None;
-        };
-        bash.ancestors()
-            .skip(1)
-            .take(3)
-            .find(|root| root.join("usr").join("bin").join("msys-2.0.dll").is_file())
-            .map(Path::to_path_buf)
+        root_for_shell(candidates.first())
     })
     .clone()
+}
+
+#[cfg(windows)]
+thread_local! {
+    static LAUNCH_ROOT: std::cell::RefCell<Option<Option<std::path::PathBuf>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A scan for the Windows sandbox must map POSIX paths using the installed
+/// shell it will actually launch. A shell with no MSYS root must not inherit
+/// a different shell's root.
+#[cfg(windows)]
+pub(super) fn with_launch_shell<T>(
+    shell: Option<&crate::windows_shell::WindowsShell>,
+    scan: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<Option<std::path::PathBuf>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LAUNCH_ROOT.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(LAUNCH_ROOT.replace(Some(root_for_shell(shell))));
+    scan()
+}
+
+#[cfg(any(windows, test))]
+fn root_for_shell(
+    shell: Option<&crate::windows_shell::WindowsShell>,
+) -> Option<std::path::PathBuf> {
+    let crate::windows_shell::WindowsShell::Posix(bash) = shell? else {
+        return None;
+    };
+    bash.ancestors()
+        .skip(1)
+        .take(3)
+        .find(|root| root.join("usr").join("bin").join("msys-2.0.dll").is_file())
+        .map(Path::to_path_buf)
 }
 
 /// How an MSYS2 shell whose install folder is `root` (`None`: unknown) and
@@ -241,6 +274,39 @@ fn climbs_above_root(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mxc_path_mapping_uses_the_selected_git_installation() {
+        use crate::windows_shell::WindowsShell;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let installed = |name| {
+            let root = fixture.path().join(name);
+            let runtime = root.join("usr/bin");
+            std::fs::create_dir_all(&runtime).unwrap();
+            std::fs::write(runtime.join("msys-2.0.dll"), []).unwrap();
+            WindowsShell::Posix(root.join("bin/bash.exe"))
+        };
+        let host_shell = installed("host-git");
+        let mxc_shell = installed("mxc-git");
+        assert_eq!(
+            super::root_for_shell(Some(&host_shell)),
+            Some(fixture.path().join("host-git"))
+        );
+        assert_eq!(
+            super::root_for_shell(Some(&mxc_shell)),
+            Some(fixture.path().join("mxc-git"))
+        );
+        assert_eq!(super::root_for_shell(Some(&WindowsShell::Pwsh)), None);
+
+        #[cfg(windows)]
+        super::with_launch_shell(Some(&host_shell), || {
+            super::with_launch_shell(Some(&mxc_shell), || {
+                assert_eq!(super::msys_root(), Some(fixture.path().join("mxc-git")));
+            });
+            assert_eq!(super::msys_root(), Some(fixture.path().join("host-git")));
+        });
+    }
+
     use super::{climbs_above_root, map, Native};
     use std::path::Path;
 

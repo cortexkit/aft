@@ -21,7 +21,7 @@ import {
 import { getAftBinaryCacheDir } from "./cache-paths.js";
 import { acquireDownloadLock, DOWNLOAD_LOCK_NAME } from "./download-lock.js";
 import { ensureBinary, readBinaryVersion } from "./downloader.js";
-import { PLATFORM_ARCH_MAP } from "./platform.js";
+import { MXC_LAUNCHER_NAME, PLATFORM_ARCH_MAP } from "./platform.js";
 import { probeBinaryVersionWithStamp } from "./version-probe.js";
 
 type EnsureBinary = typeof ensureBinary;
@@ -49,16 +49,24 @@ export { readBinaryVersion };
 /** Copies into the versioned cache that are still running, keyed by destination. */
 const cacheCopiesInFlight = new Map<string, Promise<string | null>>();
 
+function mxcLauncherBeside(binaryPath: string): string {
+  return join(dirname(binaryPath), MXC_LAUNCHER_NAME);
+}
+
+function isTrustedVersionedBinary(binaryPath: string, version: string, needsLauncher = false) {
+  return (
+    isTrustedCachedBinary(binaryPath, version) &&
+    (!needsLauncher || isTrustedCachedBinary(mxcLauncherBeside(binaryPath), version))
+  );
+}
+
 /**
- * Copy an npm platform binary into the versioned cache so we never run from
- * node_modules directly. This prevents corruption when npm updates the
- * package while a bridge process is running the binary.
+ * Copy an npm platform binary and, on Windows, its sandbox launcher into the
+ * versioned cache. This avoids running files npm may replace during an update.
  *
  * `version` comes from the platform package's own package.json, so nothing is
- * executed. An existing cache entry is reused only when its identity sidecar
- * vouches for it; an entry without one, or whose sidecar no longer matches
- * (for example a copy another process finished but has not recorded yet), is
- * replaced from the npm package rather than run to learn its version.
+ * executed. An existing cache entry is reused only when matching identity
+ * sidecars vouch for all of its executables.
  *
  * The copy itself (~85 MB) runs asynchronously so the host thread never waits
  * on it. Until it lands, callers use the npm package's own binary, whose
@@ -67,17 +75,14 @@ const cacheCopiesInFlight = new Map<string, Promise<string | null>>();
 function copyToVersionedCache(
   npmBinaryPath: string,
   version: string,
+  cachedPath: string,
+  npmLauncherPath: string | null,
 ): { cachedPath: string } | { pendingCopy: Promise<string | null> } {
-  const tag = version.startsWith("v") ? version : `v${version}`;
-  const ext = process.platform === "win32" ? ".exe" : "";
-  const versionedDir = join(getAftBinaryCacheDir(), tag);
-  const cachedPath = join(versionedDir, `aft${ext}`);
-
-  if (existsSync(cachedPath) && isTrustedCachedBinary(cachedPath, version)) return { cachedPath };
+  if (isTrustedVersionedBinary(cachedPath, version, !!npmLauncherPath)) return { cachedPath };
 
   const existing = cacheCopiesInFlight.get(cachedPath);
   if (existing) return { pendingCopy: existing };
-  const task = copyIntoCache(npmBinaryPath, version, versionedDir, cachedPath).finally(() => {
+  const task = copyIntoCache(npmBinaryPath, version, cachedPath, npmLauncherPath).finally(() => {
     cacheCopiesInFlight.delete(cachedPath);
   });
   cacheCopiesInFlight.set(cachedPath, task);
@@ -87,25 +92,48 @@ function copyToVersionedCache(
 async function copyIntoCache(
   npmBinaryPath: string,
   version: string,
-  versionedDir: string,
   cachedPath: string,
+  npmLauncherPath: string | null,
 ): Promise<string | null> {
-  const tmpPath = `${cachedPath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
+  const binaryDir = dirname(cachedPath);
+  // Pruning and downloads lock the whole version, not its Windows architecture subdirectory.
+  const versionedDir = npmLauncherPath ? dirname(binaryDir) : binaryDir;
+  const suffix = `.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
+  const launcherPath = npmLauncherPath ? mxcLauncherBeside(cachedPath) : null;
+  const tmpLauncherPath = launcherPath ? `${launcherPath}${suffix}` : null;
+  const tmpPath = `${cachedPath}${suffix}`;
   let releaseLock: (() => void) | undefined;
   try {
     releaseLock = await acquireDownloadLock(join(versionedDir, DOWNLOAD_LOCK_NAME), {
       createDirectory: true,
     });
-    if (isTrustedCachedBinary(cachedPath, version)) {
+    if (isTrustedVersionedBinary(cachedPath, version, !!npmLauncherPath)) {
       await touchBinaryCacheEntry(versionedDir);
       return cachedPath;
     }
+    const binaryStamp = npmLauncherPath ? binaryStampKey(npmBinaryPath) : null;
+    const launcherStamp = npmLauncherPath ? binaryStampKey(npmLauncherPath) : null;
+    if (npmLauncherPath) await fsPromises.mkdir(binaryDir, { recursive: true });
     await fsPromises.copyFile(npmBinaryPath, tmpPath);
-    if (process.platform !== "win32") {
+    if (!npmLauncherPath) {
       await fsPromises.chmod(tmpPath, 0o755);
     }
     // Hash the private copy so the identity describes the bytes we publish.
     const sha256 = await sha256File(tmpPath);
+    let launcherSha256: string | null = null;
+    if (npmLauncherPath && tmpLauncherPath && launcherPath) {
+      await fsPromises.copyFile(npmLauncherPath, tmpLauncherPath);
+      launcherSha256 = await sha256File(tmpLauncherPath);
+      if (
+        !binaryStamp ||
+        !launcherStamp ||
+        binaryStamp !== binaryStampKey(npmBinaryPath) ||
+        launcherStamp !== binaryStampKey(npmLauncherPath)
+      ) {
+        throw new Error("npm package changed while copying the Windows executables");
+      }
+      await fsPromises.rename(tmpLauncherPath, launcherPath);
+    }
     // Do not unlink the public path first: a refused rename must leave the
     // previous executable available to concurrent readers.
     await fsPromises.rename(tmpPath, cachedPath);
@@ -114,15 +142,22 @@ async function copyIntoCache(
     // describes the bytes that were just hashed.
     try {
       writeBinaryIdentitySidecar(cachedPath, version, sha256);
+      // Record the launcher only after both executables are in place.
+      if (launcherPath && launcherSha256) {
+        writeBinaryIdentitySidecar(launcherPath, version, launcherSha256);
+      }
     } catch (err) {
       warn(
         `Could not record identity for ${cachedPath}: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
     await touchBinaryCacheEntry(versionedDir);
-    return cachedPath;
+    return !npmLauncherPath || isTrustedVersionedBinary(cachedPath, version, true)
+      ? cachedPath
+      : null;
   } catch (err) {
     await fsPromises.unlink(tmpPath).catch(() => {});
+    if (tmpLauncherPath) await fsPromises.unlink(tmpLauncherPath).catch(() => {});
     warn(`Failed to copy binary to cache: ${err instanceof Error ? err.message : String(err)}`);
     return null;
   } finally {
@@ -145,9 +180,14 @@ function homeDirFromEnv(env: ResolverEnv): string {
   return (process.platform === "win32" ? env.USERPROFILE || env.HOME : env.HOME) || homedir();
 }
 
-function cachedBinaryPathFromEnv(version: string, env: ResolverEnv, ext: string): string | null {
-  const binaryPath = join(getAftBinaryCacheDir(env), version, `aft${ext}`);
-  return existsSync(binaryPath) ? binaryPath : null;
+function versionedBinaryPath(
+  version: string,
+  env: ResolverEnv,
+  ext: string,
+  platform = "",
+): string {
+  const tag = version.startsWith("v") ? version : `v${version}`;
+  return join(getAftBinaryCacheDir(env), tag, platform, `aft${ext}`);
 }
 
 /**
@@ -345,8 +385,9 @@ function npmPlatformPackage(ext: string): NpmPlatformPackage | null {
  * safe on a plugin host's only JavaScript thread. Checks, in order:
  * 0. `AFT_BINARY_PATH` (must be a native executable; its version is checked
  *    by {@link findBinary} and by the bridge handshake, not here)
- * 1. The versioned cache (`~/.cache/aft/bin/v<version>/aft`), accepted only
- *    when its identity sidecar still matches the file (stat only)
+ * 1. The versioned cache, accepted only when identity sidecars still match
+ *    the files (stat only). Windows npm entries are scoped by architecture
+ *    and require `aft-mxc-launch.exe` beside `aft.exe` for the MXC sandbox.
  * 2. The npm platform package `@cortexkit/aft-<platform>`, whose version is
  *    read from its package.json. It is copied into the versioned cache in the
  *    background; until that copy is in place (and recorded), the package's
@@ -384,6 +425,7 @@ function findTrustedBinarySync(
   env: ResolverEnv,
 ): BinaryResolution | null {
   const ext = process.platform === "win32" ? ".exe" : "";
+  const windowsPlatform = ext ? PLATFORM_ARCH_MAP.win32?.[process.arch] : undefined;
 
   const explicitBinary = explicitBinaryOverride(env);
   if (explicitBinary) return { path: explicitBinary, source: "AFT_BINARY_PATH" };
@@ -391,10 +433,9 @@ function findTrustedBinarySync(
   const pluginVersion = expectedVersion ?? ownPackageVersion();
 
   // 1. Versioned cache, vouched for by its identity sidecar.
-  if (pluginVersion) {
-    const tag = pluginVersion.startsWith("v") ? pluginVersion : `v${pluginVersion}`;
-    const cached = cachedBinaryPathFromEnv(tag, env, ext);
-    if (cached && isTrustedCachedBinary(cached, pluginVersion)) {
+  if (pluginVersion && (!ext || windowsPlatform)) {
+    const cached = versionedBinaryPath(pluginVersion, env, ext, windowsPlatform);
+    if (isTrustedVersionedBinary(cached, pluginVersion, !!ext)) {
       return { path: cached, source: "versioned cache" };
     }
   }
@@ -414,7 +455,12 @@ function findTrustedBinarySync(
         `npm platform package binary v${npm.version} does not match plugin v${pluginVersion}; skipping`,
       );
     } else {
-      const copy = copyToVersionedCache(npm.binaryPath, npm.version);
+      const launcher = ext ? mxcLauncherBeside(npm.binaryPath) : null;
+      if (launcher && (!windowsPlatform || !existsSync(launcher))) {
+        return { path: npm.binaryPath, source: "npm platform package" };
+      }
+      const cached = versionedBinaryPath(npm.version, env, ext, windowsPlatform);
+      const copy = copyToVersionedCache(npm.binaryPath, npm.version, cached, launcher);
       if ("cachedPath" in copy) return { path: copy.cachedPath, source: "npm platform package" };
       return {
         path: npm.binaryPath,
@@ -443,10 +489,12 @@ async function findProbedBinary(
   // 1. An unvouched versioned-cache entry. Verified by running it off the
   // host thread; once confirmed, a sidecar is recorded in the background so
   // the next lookup is stat-only.
-  if (pluginVersion) {
-    const tag = pluginVersion.startsWith("v") ? pluginVersion : `v${pluginVersion}`;
-    const cached = cachedBinaryPathFromEnv(tag, env, ext);
-    if (cached) {
+  // Windows cache entries must have identities for both executables. The
+  // bridge resolves its own release by default, so old flat entries for releases
+  // that shipped without a launcher are not needed to boot the new bridge offline.
+  if (pluginVersion && !ext) {
+    const cached = versionedBinaryPath(pluginVersion, env, ext);
+    if (existsSync(cached)) {
       const usable = await probeBinaryCandidateOffThread(cached, "Cached", pluginVersion, true);
       if (usable) {
         return { path: usable, source: "versioned cache" };

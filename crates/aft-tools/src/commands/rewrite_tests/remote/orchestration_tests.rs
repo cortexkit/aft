@@ -858,7 +858,13 @@ async fn runon_restart_first_watch_reattaches(
     let fixture_root = root.path().to_path_buf();
     let connection = daemon.connection().clone();
     let child = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        for key in aft_base::test_env::secret_named_environment_keys(
+            aft_base::log_redact::is_secret_environment_key,
+        ) {
+            command.env_remove(key);
+        }
+        command
             .args([
                 "--ignored",
                 "--exact",
@@ -867,6 +873,7 @@ async fn runon_restart_first_watch_reattaches(
             ])
             .env("AFT_RUNON_RESTART_FIXTURE", fixture_root)
             .env("AFT_RUNON_RESTART_CONNECTION", connection)
+            .env("AFT_TEST_RUNON_API_TOKEN", "synthetic-runon-credential")
             .output()
             .unwrap()
     })
@@ -892,6 +899,9 @@ async fn runon_restart_first_watch_reattaches(
         .insert(project.canonicalize().unwrap(), capture.clone());
     let saved = resolve_task_layout(&session_tasks_dir(&storage, "session"), &task_id).unwrap();
     let saved = read_task_at(&saved).unwrap();
+    assert_eq!(saved.completion_has_env_secrets, Some(false));
+    assert_eq!(saved.completion_has_non_ticket_env_secrets, Some(false));
+    assert!(saved.completion_ticket_digest.is_none());
     assert!(saved.scope.is_some());
     assert!(!saved.remote.unwrap().submission.unwrap().reattached());
     if let Some(database) = relaxed_lookup {
@@ -1722,9 +1732,9 @@ async fn runon_queue_wait_limit_follows_only_explicit_timeouts() {
     for background in [false, true] {
         for (timeout_ms, expected_seconds) in [
             (None, None),
-            (Some(5_400_000), Some(5_400)),
-            (Some(5_400_001), Some(5_401)),
-            (Some(30_001), Some(31)),
+            (Some(5_400_000), Some(3600)),
+            (Some(3_300_001), Some(3301)),
+            (Some(30_001), Some(300)),
         ] {
             let daemon = daemon(Script::Plain, "exec-remote/v1").await;
             let dir = tempfile::tempdir().unwrap();
@@ -2460,7 +2470,7 @@ async fn blocking_runon_queued_past_its_timeout_answers_with_task_job_and_queue_
     for expected in [
         task_id.as_str(),
         &id().to_string(),
-        "queued at position 11",
+        "queued on ck-motor (no output yet)",
         "It was not killed",
     ] {
         assert!(output.contains(expected), "missing {expected:?}: {output}");

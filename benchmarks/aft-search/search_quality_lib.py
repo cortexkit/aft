@@ -53,6 +53,11 @@ EXCLUSION_REASONS = {
 }
 STOP_REASONS = {"ten_files", "exhausted", "page_cap"}
 METRICS = ("mrr_at_10", "hit_at_1", "hit_at_5")
+BINARY_FIXTURE_CHECKS: dict[str, Callable[[str, Mapping[str, Any]], bool]] = {
+    "harness-goldens": lambda _profile, _capability: True,
+    "profile-grammar": lambda _profile, _capability: True,
+    "paging": lambda profile, capability: profile != "paged" or capability.get("probe_pages_differ") is True,
+}
 RANKING_FENCE_PREFIXES = (
     "crates/aft/src/commands/semantic_search.rs",
     "crates/aft/src/commands/semantic_search/",
@@ -1052,9 +1057,15 @@ def resolve_descriptor(descriptor: Mapping[str, Any] | None, diff_paths: Sequenc
             raise InputFault("malformed_descriptor:targeted_mechanism")
     elif target != "none" or descriptor.get("kind") not in {"readiness", "paging", "confidence", "harness"}:
         raise InputFault("malformed_descriptor:non_ranking")
-    fixtures = descriptor.get("fixtures", [])
-    if derived == "non_ranking" and (not isinstance(fixtures, list) or not fixtures):
-        raise InputFault("malformed_descriptor:fixtures")
+    # Only non-ranking descriptors use fixtures as binary score checks.
+    if derived == "non_ranking":
+        fixtures = descriptor.get("fixtures")
+        if not isinstance(fixtures, list) or not fixtures:
+            raise InputFault("malformed_descriptor:fixtures")
+        for fixture in fixtures:
+            if not isinstance(fixture, str) or fixture not in BINARY_FIXTURE_CHECKS:
+                valid_names = ", ".join(sorted(BINARY_FIXTURE_CHECKS))
+                raise InputFault(f"malformed_descriptor:fixtures: unknown fixture {fixture!r}; valid names: {valid_names}")
     return dict(descriptor), missing_ranking
 
 

@@ -1,4 +1,5 @@
 use super::*;
+use aft_engine::bash_changed_files::{test_fixture, Capture, Journal};
 use aft_engine::test_bridge::bash_remote::{
     control_test_capture_wait, remote_wire::Daemon, BgTaskRegistryTestExt as _, CaptureWaitGate,
 };
@@ -331,29 +332,76 @@ async fn runon_capture_ignores_background_promoted_other_checkout_and_other_sess
 }
 
 #[tokio::test]
-async fn runon_capture_warns_if_foreground_command_starts_and_finishes_during_copy() {
+async fn runon_capture_warns_if_overlapping_command_edits_a_copied_file() {
+    let command = "printf 'edited during copy\\n' > tracked.txt";
+    let done = run_with_overlap(command, Some("tracked.txt")).await;
+    assert_warning(&done, Some("Copied while another command in this checkout was still running (`printf 'edited during copy\\n' > tracked.txt`); its changes may be missing from the job."));
+}
+
+#[tokio::test]
+async fn runon_capture_does_not_warn_for_read_only_overlap_that_refreshes_the_index() {
+    let done = run_with_overlap("git status --porcelain", Some(".git/index")).await;
+    assert_warning(&done, None);
+}
+
+#[tokio::test]
+async fn runon_capture_warns_if_overlapping_commands_changes_are_unknown() {
+    let done = run_with_overlap("git status --porcelain", None).await;
+    assert_warning(&done, Some("Copied while another command in this checkout was still running (`git status --porcelain`); its changes may be missing from the job."));
+}
+
+async fn run_with_overlap(command: &str, observed_path: Option<&str>) -> BgTaskSnapshot {
     use crate::bash_background::TaskSlot::Foreground;
-    let daemon = daemon(Script::CaptureCheckout { gated: true }, "exec-remote/v1").await;
+    let daemon = daemon(Script::CaptureCheckoutThenGate, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
-    let ctx = remote_test_context(dir.path());
+    let root = dir.path().canonicalize().unwrap();
+    let ctx = remote_test_context(&root);
     let job = start_runon(&ctx, &daemon);
-    daemon.wait_for_requests("exec.run", 1).await;
-    let local = local_command(
-        &ctx,
-        dir.path(),
-        "session",
-        Foreground,
-        "printf 'edited during copy\n' > tracked.txt",
-    );
-    terminal(ctx.bash_background(), &local).await;
+    tokio::time::timeout(Duration::from_secs(30), daemon.output_gate().notified())
+        .await
+        .expect("runner must read the tracked file before acceptance");
+    let capture = observed_path.map(|path| {
+        // Feed the watcher journal directly so the shell and acceptance gates
+        // don't depend on the operating system's event delivery timing.
+        let journal = Arc::new(Journal::default());
+        let capture = Capture::begin(
+            root.clone(),
+            journal.clone(),
+            crate::config::BashChangedFiles::List,
+            true,
+        );
+        test_fixture::event(
+            &journal,
+            &root,
+            path,
+            notify::EventKind::Modify(notify::event::ModifyKind::Data(
+                notify::event::DataChange::Content,
+            )),
+        );
+        capture
+    });
+    let local = test_fixture::with_capture_for_spawn(capture, || {
+        local_command(&ctx, &root, "session", Foreground, command)
+    });
+    let local_done = terminal(ctx.bash_background(), &local).await;
+    assert_eq!(local_done.exit_code, Some(0), "{local_done:?}");
+    assert_eq!(local_done.changed_files.is_some(), observed_path.is_some());
+    if observed_path == Some("tracked.txt") {
+        assert_eq!(
+            fs::read_to_string(root.join("tracked.txt")).unwrap(),
+            "edited during copy\n"
+        );
+    }
     daemon.acceptance_gate().notify_one();
     let done = terminal(ctx.bash_background(), &job).await;
-    assert_warning(&done, Some("Copied while another command in this checkout was still running (`printf 'edited during copy`); its changes may be missing from the job."));
-    assert_saved_overlaps(
-        ctx.bash_background(),
-        &job,
-        &[(&local, "printf 'edited during copy")],
+    assert!(
+        done.output_preview.lines().any(|line| line == "fixture"),
+        "{done:?}"
     );
+    if observed_path != Some(".git/index") {
+        assert_saved_overlaps(ctx.bash_background(), &job, &[(&local, command)]);
+    }
+    done
 }
 
 // Tests run in parallel in one process. Had these fixtures shared the default

@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::{Arc, Condvar};
+use std::sync::{Arc, Condvar, PoisonError};
 use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
 
@@ -103,7 +103,7 @@ impl Daemon {
                             tasks.spawn(async move {
                                 subc_transport::authenticate_server(&mut stream, &key, &daemon_id, FAKE_DAEMON_VERSION, Duration::from_secs(2)).await.unwrap();
                                 let connection = {
-                                    let mut count = counts.0.lock().unwrap();
+                                    let mut count = counts.0.lock().unwrap_or_else(PoisonError::into_inner);
                                     count.connections += 1;
                                     count.live += 1;
                                     count.connections
@@ -142,7 +142,7 @@ impl Daemon {
                                     }
                                     if request.header.ty == FrameType::Goodbye {
                                         active -= 1;
-                                        let mut count = counts.0.lock().unwrap();
+                                        let mut count = counts.0.lock().unwrap_or_else(PoisonError::into_inner);
                                         count.active -= 1;
                                         count.closes += 1;
                                         counts.1.notify_all();
@@ -162,7 +162,7 @@ impl Daemon {
                                         },
                                         Some("route.open") => {
                                             {
-                                                let mut count = counts.0.lock().unwrap();
+                                                let mut count = counts.0.lock().unwrap_or_else(PoisonError::into_inner);
                                                 count.opens += 1;
                                                 generation = count.opens;
                                                 count.active += 1;
@@ -178,7 +178,7 @@ impl Daemon {
                                         },
                                         _ if value["method"] == MODELS_LIST_OPERATION => json!({"models":[{"model":pause_test_support::MODEL,"fingerprint":"pinned","table_epoch":1,"dims":2,"recommended_batch":{"rows":100,"token_budget":8192}}]}),
                                         _ if value["method"] == QUERY_OPERATION || value["method"] == "rerank.score" => {
-                                            counts.0.lock().unwrap().queries += 1;
+                                            counts.0.lock().unwrap_or_else(PoisonError::into_inner).queries += 1;
                                             counts.1.notify_all();
                                             match value["params"]["text"].as_str() {
                                                 Some("timeout") => continue,
@@ -219,12 +219,12 @@ impl Daemon {
                                             continue;
                                         },
                                         _ if value["method"] == "consent.test_timeout" => {
-                                            counts.0.lock().unwrap().queries += 1;
+                                            counts.0.lock().unwrap_or_else(PoisonError::into_inner).queries += 1;
                                             counts.1.notify_all();
                                             continue;
                                         },
                                         _ if value["method"] == "consent.test_held" => {
-                                            counts.0.lock().unwrap().queries += 1;
+                                            counts.0.lock().unwrap_or_else(PoisonError::into_inner).queries += 1;
                                             counts.1.notify_all();
                                             if !*released.borrow() {
                                                 held.push((request, json!({"result":{"ok":true}})));
@@ -241,7 +241,7 @@ impl Daemon {
                                     respond(&mut stream, &request, reply, false).await;
                                 }
                                 {
-                                    let mut count = counts.0.lock().unwrap();
+                                    let mut count = counts.0.lock().unwrap_or_else(PoisonError::into_inner);
                                     count.active -= active;
                                     count.live -= 1;
                                 }
@@ -296,12 +296,14 @@ impl Daemon {
             .counts
             .1
             .wait_timeout_while(
-                self.counts.0.lock().unwrap(),
+                self.counts.0.lock().unwrap_or_else(PoisonError::into_inner),
                 Duration::from_secs(30),
                 |count| count.active != 0,
             )
-            .unwrap();
-        assert_eq!(count.active, 0, "completed clients left routes open");
+            .unwrap_or_else(PoisonError::into_inner);
+        let active = count.active;
+        drop(count);
+        assert_eq!(active, 0, "completed clients left routes open");
     }
 
     /// Wait until the fake holds exactly `live` open connections.
@@ -311,12 +313,14 @@ impl Daemon {
             .counts
             .1
             .wait_timeout_while(
-                self.counts.0.lock().unwrap(),
+                self.counts.0.lock().unwrap_or_else(PoisonError::into_inner),
                 Duration::from_secs(5),
                 |count| count.live != live,
             )
-            .unwrap();
-        assert_eq!(count.live, live, "unexpected open daemon connections");
+            .unwrap_or_else(PoisonError::into_inner);
+        let actual = count.live;
+        drop(count);
+        assert_eq!(actual, live, "unexpected open daemon connections");
     }
 
     #[cfg(test)]
@@ -329,14 +333,17 @@ impl Daemon {
         let (counts, _) = self
             .counts
             .1
-            .wait_timeout_while(self.counts.0.lock().unwrap(), timeout, |counts| {
-                counts.queries < queries
-            })
-            .unwrap();
+            .wait_timeout_while(
+                self.counts.0.lock().unwrap_or_else(PoisonError::into_inner),
+                timeout,
+                |counts| counts.queries < queries,
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        let actual = counts.queries;
+        drop(counts);
         assert!(
-            counts.queries >= queries,
-            "expected {queries} requests on the wire, received {}",
-            counts.queries
+            actual >= queries,
+            "expected {queries} requests on the wire, received {actual}"
         );
     }
 

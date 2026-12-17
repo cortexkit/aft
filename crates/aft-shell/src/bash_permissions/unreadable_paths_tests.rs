@@ -1,0 +1,418 @@
+use super::{indirect::ShellSyntax, scan::scan_with_syntax, PermissionKind};
+use crate::access_policy::{AccessGrant, AccessOperation};
+use std::path::Path;
+
+fn recovered(command: &str, project: &Path) -> Vec<AccessGrant> {
+    recovered_with_syntax(command, project, ShellSyntax::Bash)
+}
+
+fn recovered_with_syntax(command: &str, project: &Path, syntax: ShellSyntax) -> Vec<AccessGrant> {
+    let asks = scan_with_syntax(command, project, project, None, syntax);
+    assert!(asks.iter().any(|ask| ask.unreadable), "{command}: {asks:?}");
+    asks.into_iter().flat_map(|ask| ask.targets).collect()
+}
+
+#[test]
+fn unreadable_paths_follow_known_launchers_and_literal_payloads() {
+    let project = tempfile::tempdir().unwrap();
+    let mut missed = Vec::new();
+    for (command, path) in [
+        ("sudo cp f /usr/aft-out", "/usr/aft-out"),
+        ("sudo -u nobody tee /usr/aft-out < f", "/usr/aft-out"),
+        ("env cp f /usr/aft-out", "/usr/aft-out"),
+        ("env -i cp f /usr/aft-out", "/usr/aft-out"),
+        ("command cp f /usr/aft-out", "/usr/aft-out"),
+        ("exec cp f /usr/aft-out", "/usr/aft-out"),
+        ("nice cp f /usr/aft-out", "/usr/aft-out"),
+        ("nohup cp f /usr/aft-out", "/usr/aft-out"),
+        ("timeout 5 cp f /usr/aft-out", "/usr/aft-out"),
+        ("time cp f /usr/aft-out", "/usr/aft-out"),
+        ("echo f | xargs cp -t /usr/aft-dir", "/usr/aft-dir"),
+        ("xargs -a f cp -t /usr/aft-dir", "/usr/aft-dir"),
+        ("watch touch /usr/aft-out", "/usr/aft-out"),
+        ("bash -c 'cp f /usr/aft-out'", "/usr/aft-out"),
+        ("sh -c 'touch /usr/aft-out'", "/usr/aft-out"),
+        ("trap 'rm /usr/aft-out' EXIT", "/usr/aft-out"),
+    ] {
+        let line = format!("sed -n 'e :' f; {command}");
+        let targets = recovered(&line, project.path());
+        if !targets.iter().any(|target| {
+            target.path == Path::new(path) && target.operation == AccessOperation::Write
+        }) {
+            missed.push((command, targets));
+        }
+    }
+    assert!(missed.is_empty(), "missed literal targets: {missed:?}");
+}
+
+#[test]
+fn unreadable_paths_follow_launchers_with_redirects() {
+    let project = tempfile::tempdir().unwrap();
+    let exec = [
+        "exec touch /usr/aft-out >log",
+        "exec >log touch /usr/aft-out",
+        ">log exec touch /usr/aft-out",
+        "exec touch /usr/aft-out <<<log",
+    ];
+    let other_launchers = [
+        "command >log touch /usr/aft-out",
+        "env >log touch /usr/aft-out",
+        "sudo >log touch /usr/aft-out",
+        "nice >log touch /usr/aft-out",
+        "nohup >log touch /usr/aft-out",
+        "timeout >log 5 touch /usr/aft-out",
+        "time touch /usr/aft-out >log",
+        "xargs >log cp -t /usr/aft-out",
+        "watch >log touch /usr/aft-out",
+        "bash >log -c 'touch /usr/aft-out'",
+        "sh >log -c 'touch /usr/aft-out'",
+        "trap >log 'rm /usr/aft-out' EXIT",
+    ];
+    let mut missed = Vec::new();
+    // The other launchers need an independent unreadable statement to enter recovery.
+    for line in exec.into_iter().map(str::to_owned).chain(
+        other_launchers
+            .into_iter()
+            .map(|command| format!("sed -n 'e :' f; {command}")),
+    ) {
+        let targets = recovered(&line, project.path());
+        if !matches!(targets.as_slice(), [target] if target.path == Path::new("/usr/aft-out")
+            && target.operation == AccessOperation::Write)
+        {
+            missed.push((line, targets));
+        }
+    }
+    assert!(missed.is_empty(), "incorrect launcher targets: {missed:?}");
+}
+
+#[test]
+fn unreadable_paths_do_not_infer_launcher_targets_from_unknown_argv() {
+    let project = tempfile::tempdir().unwrap();
+    for command in [
+        "exec touch ../aft-out >log",
+        r#"exec touch "$PWD/aft-out" >log"#,
+        "exec() { :; }; exec touch /usr/aft-out >log",
+    ] {
+        assert!(recovered(command, project.path()).is_empty(), "{command}");
+    }
+}
+
+#[test]
+fn unreadable_paths_follow_function_definition_order() {
+    let project = tempfile::tempdir().unwrap();
+    let before = "sed -n 'e :' f; cp f /usr/aft-out; cp() { :; }";
+    let after = "sed -n 'e :' f; cp() { :; }; cp f /usr/aft-out";
+    let targets = recovered(before, project.path());
+    assert!(
+        targets
+            .iter()
+            .any(|target| target.path == Path::new("/usr/aft-out")),
+        "{before}: {targets:?}"
+    );
+    assert!(recovered(after, project.path()).is_empty());
+}
+
+#[test]
+fn unreadable_paths_include_link_placements_and_pushd_folders() {
+    let project = tempfile::tempdir().unwrap();
+    for (command, path) in [
+        ("ln -s f /usr/aft-link", "/usr/aft-link"),
+        ("ln f /usr/aft-link", "/usr/aft-link"),
+        ("link f /usr/aft-link", "/usr/aft-link"),
+        ("pushd /usr && touch aft-out", "/usr"),
+    ] {
+        let targets = recovered(&format!("sed -n 'e :' f; {command}"), project.path());
+        assert!(
+            targets.iter().any(|target| target.path == Path::new(path)),
+            "{command}: {targets:?}"
+        );
+    }
+}
+
+#[test]
+fn unreadable_paths_keep_literal_link_targets_next_to_expanded_operands() {
+    let project = tempfile::tempdir().unwrap();
+    for (command, expected) in [
+        (r#"ln -s "$source" /usr/aft-link"#, &["/usr/aft-link"][..]),
+        (r#"ln "$source" /usr/aft-link"#, &["/usr/aft-link"][..]),
+        (r#"link "$source" /usr/aft-link"#, &["/usr/aft-link"][..]),
+        (r#"link "$source" -- /usr/aft-link"#, &["/usr/aft-link"][..]),
+        (r#"ln -s "$source" -t /usr/aft-dir"#, &["/usr/aft-dir"][..]),
+        (
+            r#"link /usr/aft-source "$destination""#,
+            &["/usr/aft-source"][..],
+        ),
+        (r#"ln -s "$source" /"#, &["/"][..]),
+        (r#"ln -s /usr/aft-source "$destination""#, &[][..]),
+    ] {
+        let targets = recovered(&format!("sed -n 'e :' f; {command}"), project.path());
+        let paths: Vec<_> = targets
+            .iter()
+            .map(|target| {
+                assert_eq!(target.operation, AccessOperation::Write, "{command}");
+                target.path.as_path()
+            })
+            .collect();
+        assert_eq!(paths, expected, "{command}: {targets:?}");
+    }
+}
+
+#[test]
+fn unreadable_paths_keep_existing_literal_destinations() {
+    let project = tempfile::tempdir().unwrap();
+    for command in [
+        r#"cp "$source" /usr/aft-out"#,
+        r#"mv "$source" /usr/aft-out"#,
+        r#"install "$source" /usr/aft-out"#,
+        r#"tar -cf /usr/aft-out "$source""#,
+        r#"scp "$source" /usr/aft-out"#,
+        r#"rsync "$source" /usr/aft-out"#,
+        r#"cmake -E create_symlink "$source" /usr/aft-out"#,
+    ] {
+        let targets = recovered(&format!("sed -n 'e :' f; {command}"), project.path());
+        assert!(
+            matches!(targets.as_slice(), [target]
+                if target.path == Path::new("/usr/aft-out")
+                    && target.operation == AccessOperation::Write),
+            "{command}: {targets:?}"
+        );
+    }
+}
+
+#[test]
+fn unreadable_paths_include_sed_substitution_output() {
+    let project = tempfile::tempdir().unwrap();
+    let targets = recovered("sed -n 's/a/b/w /usr/aft-out' f", project.path());
+    assert!(
+        targets
+            .iter()
+            .any(|target| target.path == Path::new("/usr/aft-out")
+                && target.operation == AccessOperation::Write),
+        "{targets:?}"
+    );
+}
+
+#[test]
+fn unreadable_paths_keep_unicode_spaces_in_literal_operands() {
+    let project = tempfile::tempdir().unwrap();
+    let targets = recovered("sed -n 'e :' f; cp f /usr/aft-out\u{a0}x", project.path());
+    assert!(
+        targets
+            .iter()
+            .any(|target| target.path == Path::new("/usr/aft-out\u{a0}x")),
+        "{targets:?}"
+    );
+}
+
+#[test]
+fn unreadable_paths_treat_an_explicit_cd_directory_as_a_read() {
+    let project = tempfile::tempdir().unwrap();
+    for command in ["cd /usr && ls", "cd -P /usr", "cd /usr && ls; cd -"] {
+        let targets = recovered(&format!("sed -n 'e :' f; {command}"), project.path());
+        let [target] = targets.as_slice() else {
+            panic!("{command}: {targets:?}");
+        };
+        assert_eq!(target.path, Path::new("/usr"));
+        assert_eq!(
+            target.operation,
+            AccessOperation::Read,
+            "{command}: {targets:?}"
+        );
+    }
+}
+
+#[test]
+fn unreadable_paths_keep_cd_directory_before_a_later_expansion() {
+    let project = tempfile::tempdir().unwrap();
+    for command in [
+        r#"cd /usr "$later""#,
+        r#"cd -P /usr "$later""#,
+        r#"cd -- /usr "$later""#,
+    ] {
+        let targets = recovered(&format!("sed -n 'e :' f; {command}"), project.path());
+        assert!(
+            matches!(targets.as_slice(), [target]
+                if target.path == Path::new("/usr")
+                    && target.operation == AccessOperation::Read),
+            "{command}: {targets:?}"
+        );
+    }
+    assert!(recovered(r#"sed -n 'e :' f; cd "$first" /usr"#, project.path()).is_empty());
+}
+
+#[test]
+fn unreadable_paths_do_not_place_rsync_receiver_options_on_a_potentially_remote_host() {
+    let project = tempfile::tempdir().unwrap();
+    for command in [
+        r#"rsync --temp-dir /usr/aft-tmp f "$h:/dir""#,
+        r#"rsync --link-dest /usr/aft-link f "$dest""#,
+        r#"rsync --partial-dir=/usr/aft-part f "$dest""#,
+        r#"rsync --backup-dir=/usr/aft-backup f "$dest""#,
+        "rsync --temp-dir /usr/aft-tmp f host:/dir",
+    ] {
+        let targets = recovered(&format!("sed -n 'e :' f; {command}"), project.path());
+        assert!(targets.is_empty(), "{command}: {targets:?}");
+    }
+    for receiver in [r#""$PWD/dest/""#, r#""$HOME/dest/""#, r#""/$dest/""#] {
+        let command = format!("sed -n 'e :' f; rsync --temp-dir /usr/aft-tmp f {receiver}");
+        let targets = recovered(&command, project.path());
+        assert_eq!(targets[0].path, Path::new("/usr/aft-tmp"), "{command}");
+    }
+}
+
+#[test]
+fn unreadable_rsync_receiver_is_unknown_after_shell_directory_changes() {
+    let project = tempfile::tempdir().unwrap();
+    let cases = [
+        r#"HOME=host:; rsync --temp-dir /usr/aft-tmp f "$HOME/dest/""#,
+        r#"PWD=host:; rsync --temp-dir /usr/aft-tmp f "${PWD}/dest/""#,
+        r#"export HOME=host:; rsync --temp-dir /usr/aft-tmp f "${HOME}/dest/""#,
+        r#"command export 'HOME=host:'; rsync --temp-dir /usr/aft-tmp f "$HOME/dest/""#,
+        r#"cd "$dir"; rsync --temp-dir /usr/aft-tmp f "$PWD/dest/""#,
+        r#"builtin cd "$dir"; rsync --temp-dir /usr/aft-tmp f "$PWD/dest/""#,
+        r#"export HOME=host:; bash -c 'rsync --temp-dir /usr/aft-tmp f "$HOME/dest/"'"#,
+    ];
+    let unexpected: Vec<_> = cases
+        .into_iter()
+        .filter_map(|command| {
+            let targets = recovered(command, project.path());
+            (!targets.is_empty()).then_some((command, targets))
+        })
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "unknown receiver targets: {unexpected:?}"
+    );
+}
+
+#[test]
+fn unreadable_rsync_still_checks_local_receiver_and_other_literal_outputs_after_assignment() {
+    let project = tempfile::tempdir().unwrap();
+    for (command, path) in [
+        (
+            r#"HOME=host:; rsync --temp-dir /usr/aft-tmp f "/$dest/""#,
+            "/usr/aft-tmp",
+        ),
+        (
+            r#"HOME=host:; rsync --temp-dir /usr/aft-tmp f dest/"#,
+            "/usr/aft-tmp",
+        ),
+        (
+            r#"HOME=host:; rsync --log-file /usr/aft-log f "$HOME/dest/""#,
+            "/usr/aft-log",
+        ),
+    ] {
+        let targets = recovered(command, project.path());
+        assert!(
+            matches!(targets.as_slice(), [target] if target.path == Path::new(path)
+            && target.operation == AccessOperation::Write),
+            "{command}: {targets:?}"
+        );
+    }
+}
+
+#[test]
+fn unreadable_paths_do_not_trust_active_aliases_or_locale_strings() {
+    let project = tempfile::tempdir().unwrap();
+    for command in [
+        "shopt -s expand_aliases\nalias touch=echo\ntouch /usr/aft-out",
+        r#"cp f $"/usr/aft-out"x"#,
+        r#"cp f $""/usr/aft-out"#,
+    ] {
+        let targets = recovered(command, project.path());
+        assert!(targets.is_empty(), "{command}: {targets:?}");
+    }
+}
+
+#[test]
+fn unreadable_paths_do_not_trust_aliases_in_posix_mode_or_after_eval() {
+    let project = tempfile::tempdir().unwrap();
+    let alias = "alias touch=echo\ntouch /usr/aft-out";
+    let cases = [
+        (format!("set -o posix\n{alias}"), ShellSyntax::Bash),
+        (format!("POSIXLY_CORRECT=1\n{alias}"), ShellSyntax::Bash),
+        (
+            format!("eval 'shopt -s expand_aliases'\n{alias}"),
+            ShellSyntax::Bash,
+        ),
+        (format!("sh -c '{alias}'"), ShellSyntax::Bash),
+        (alias.to_owned(), ShellSyntax::Posix),
+    ];
+    let unexpected: Vec<_> = cases
+        .iter()
+        .filter_map(|(command, syntax)| {
+            let targets = recovered_with_syntax(command, project.path(), *syntax);
+            (!targets.is_empty()).then_some((command, targets))
+        })
+        .collect();
+    assert!(unexpected.is_empty(), "aliased targets: {unexpected:?}");
+}
+
+#[test]
+fn unreadable_paths_keep_targets_in_statements_without_locale_quotes() {
+    let project = tempfile::tempdir().unwrap();
+    for command in [
+        r#"cp f /usr/aft-out; echo $"hi""#,
+        r#"echo $"hi"; cp f /usr/aft-out"#,
+        r#"echo >$"/usr/aft-translated"; echo >/usr/aft-out"#,
+    ] {
+        let targets = recovered(command, project.path());
+        assert_eq!(targets.len(), 1, "{command}: {targets:?}");
+        assert_eq!(targets[0].path, Path::new("/usr/aft-out"), "{command}");
+    }
+}
+
+#[test]
+fn unreadable_paths_keep_targets_after_shopt_queries_and_disables() {
+    let project = tempfile::tempdir().unwrap();
+    for flag in ["-u", "-q"] {
+        let command = format!("shopt {flag} expand_aliases; cp f /usr/aft-out");
+        let targets = recovered(&command, project.path());
+        assert_eq!(targets.len(), 1, "{command}: {targets:?}");
+        assert_eq!(targets[0].path, Path::new("/usr/aft-out"), "{command}");
+    }
+}
+
+#[test]
+fn unreadable_paths_keep_sed_output_names_through_the_newline() {
+    let project = tempfile::tempdir().unwrap();
+    let unexpected: Vec<_> = [
+        ("s/a/b/w /usr/aft-out;p", "/usr/aft-out;p"),
+        ("s/a/b/w /usr/aft-out}\np", "/usr/aft-out}"),
+        ("w /usr/aft-out;p", "/usr/aft-out;p"),
+        ("s/a/b/ew /usr/aft-out", "/usr/aft-out"),
+    ]
+    .into_iter()
+    .filter_map(|(script, path)| {
+        let targets = recovered(&format!("sed -n '{script}' f"), project.path());
+        (!matches!(targets.as_slice(), [target] if target.path == Path::new(path)
+            && target.operation == AccessOperation::Write))
+        .then_some((script, targets))
+    })
+    .collect();
+    assert!(
+        unexpected.is_empty(),
+        "incorrect sed targets: {unexpected:?}"
+    );
+}
+
+#[test]
+fn readable_pushd_follows_the_end_of_options() {
+    let project = tempfile::tempdir().unwrap();
+    for command in ["pushd -- /usr", "pushd '--' /usr"] {
+        let asks = scan_with_syntax(
+            command,
+            project.path(),
+            project.path(),
+            None,
+            ShellSyntax::Bash,
+        );
+        let [ask] = asks.as_slice() else {
+            panic!("expected one outside-directory ask: {command}: {asks:?}");
+        };
+        assert_eq!(ask.kind, PermissionKind::ExternalDirectory);
+        assert!(!ask.unreadable);
+        assert!(matches!(ask.targets.as_slice(), [target]
+            if target.path == Path::new("/usr") && target.operation == AccessOperation::Read));
+    }
+}

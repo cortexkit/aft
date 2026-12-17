@@ -7,7 +7,7 @@ use super::*;
 pub(super) const PENDING_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
-pub(super) struct PendingDeferredSetups {
+pub struct PendingDeferredSetups {
     pub(super) count: AtomicUsize,
     pub(super) changed: Notify,
 }
@@ -42,7 +42,7 @@ pub(super) enum DeferredSetupOutcome {
     },
 }
 
-pub(super) struct PendingSubcResponse {
+pub struct PendingSubcResponse {
     pub(super) io_budget: Option<crate::bounded_io::Budget>,
     pub(super) route: RouteChannel,
     pub(super) corr: u64,
@@ -55,6 +55,7 @@ pub(super) struct PendingSubcResponse {
     pub(super) bind_trust: BindTrust,
     pub(super) pending: PendingResponse,
     pub(super) ledger_key: Option<crate::db::call_ledger::Key>,
+    pub(super) custody_identity: Option<RouteIdentity>,
     pub(super) surface_downgraded: bool,
     pub(super) phase_trace: PhaseTrace,
     /// When the deferred response was handed to the module loop.
@@ -77,9 +78,9 @@ pub(super) struct PendingSubcResponses {
 }
 
 #[derive(Clone)]
-pub(super) struct DeferredResponseSender {
-    pub(super) entries: mpsc::UnboundedSender<PendingSubcResponse>,
-    pub(super) wake: crate::pending_response::DeferredResponseWake,
+pub struct DeferredResponseSender {
+    pub entries: mpsc::UnboundedSender<PendingSubcResponse>,
+    pub wake: crate::pending_response::DeferredResponseWake,
 }
 
 impl DeferredResponseSender {
@@ -223,7 +224,9 @@ impl PendingSubcResponses {
         route: RouteChannel,
         executor: &Executor,
     ) -> Vec<ResolvedSubcResponse> {
-        self.drain_matching(executor, |entry| entry.route == route)
+        self.drain_matching(executor, |entry| {
+            entry.route == route && entry.custody_identity.is_none()
+        })
     }
 
     pub(super) fn drain_on_shutdown(&mut self, executor: &Executor) -> Vec<ResolvedSubcResponse> {

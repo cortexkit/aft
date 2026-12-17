@@ -186,7 +186,7 @@ cortexkit-role-agent-orchestrator = "=0.2.0"
 cortexkit-project-identity = "=0.1.6"
 cortexkit-agent-identity = "=0.1.1"
 cortexkit-bus-client = "=0.5.4"
-cortexkit-bus-naming = "=0.4.6"
+cortexkit-bus-naming = "=0.5.18"
 async-nats = { version = "0.50", default-features = false, features = ["jetstream", "ring"] }
 schemars = "1"
 subc-protocol = "=0.40.0"

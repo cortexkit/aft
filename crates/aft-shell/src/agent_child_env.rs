@@ -14,14 +14,24 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
 
+pub(crate) mod gradle_home;
+pub(crate) use gradle_home::launcher_environment;
 mod launch_names;
 #[cfg(test)]
 pub(crate) use launch_names::bounded_bash_names;
+#[cfg(unix)]
+pub(crate) use launch_names::launch_locale_is_safe;
 #[doc(hidden)]
 pub use launch_names::{bash_launch_environment_names, bash_launch_locale_is_safe};
 
 #[cfg(unix)]
+mod host_path;
+#[cfg(unix)]
 pub(crate) mod worker_shell;
+#[cfg(unix)]
+pub use host_path::HostPathEntries;
+#[cfg(unix)]
+pub(crate) use host_path::ManagedPathEntry;
 
 pub const GIT_HOOKS_DIR_NAME: &str = "git-hooks";
 const ALFONSO_TEST_THREADS_FILE: &str = "alfonso-test-threads";
@@ -654,7 +664,7 @@ pub fn maintain(config: &Config, storage_root: &Path) -> Result<(), String> {
     maintain_with_probe(config, storage_root, probe_gh_shim_binary)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn managed_sandbox_paths(
     config: &Config,
     storage_root: &Path,

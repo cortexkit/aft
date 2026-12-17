@@ -279,7 +279,7 @@ fn write_stderr_line(line: &str) {
 }
 
 #[cfg(test)]
-pub(super) struct FrameLoopTestHooks {
+pub struct FrameLoopTestHooks {
     pub(super) metrics: Arc<DispatchPathMetrics>,
     pub(super) config: Option<StallWatchdogConfig>,
     pub(super) before_speech_open: Option<Box<dyn FnOnce() + Send>>,

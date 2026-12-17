@@ -393,6 +393,81 @@ pub fn canary(root: &Path, relative: &str) -> PathBuf {
     path
 }
 
+#[cfg(all(unix, test))]
+#[test]
+fn cache_location_grammar_publication_refuses_a_foreign_link_target() {
+    use std::os::unix::fs::{symlink, MetadataExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    let target = temp.path().join("offline");
+    fs::create_dir(&cache).unwrap();
+    fs::create_dir(&target).unwrap();
+    symlink("../offline", cache.join("grammars")).unwrap();
+    let owner = fs::metadata(&target).unwrap().uid();
+    let result = crate::pinned_dir::PUBLICATION_EUID_FOR_TEST.with(|uid| {
+        uid.set(Some(owner.wrapping_add(1)));
+        let result = pin_grammar_directory_for_publication(&cache);
+        uid.set(None);
+        result
+    });
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("not owned by the current user"));
+    assert!(fs::read_dir(target).unwrap().next().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_location_inactive_cache_cleanup_skips_linked_grammars() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = unenrolled_cache_config(temp.path());
+    let storage = config.storage_dir.clone().unwrap();
+    let parent = config.cache_dir.clone().unwrap();
+    let _volume = crate::walk_boundary::simulated_volumes::simulate(&parent, u64::MAX - 17);
+    let hooks = OnceLock::from(ReaderFloorHooks {
+        prepare: |_| {},
+        prepare_artifact_root: |_, _| {},
+    });
+    assert!(super::prepare_cache_root_with_floor_hooks(&mut config, &hooks).is_none());
+    let cache = cache_root(&config);
+    drop(config);
+    let offline = temp.path().join("offline");
+    let grammar = canary(&offline, "grammar.wasm");
+    let link = cache.join("grammars");
+    std::os::unix::fs::symlink(&offline, &link).unwrap();
+    let real_cache = canary(&cache, "index/old.index");
+
+    let report = remove_inactive_cache_roots(&storage, &[]);
+    assert!(report.error.is_none(), "{report:?}");
+    assert_eq!(report.removed, vec![cache.join("index")]);
+    assert!(!real_cache.exists());
+    assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+    assert_eq!(fs::read_to_string(grammar).unwrap(), "keep me");
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_location_legacy_cache_cleanup_refuses_linked_grammars() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = temp.path().join("storage");
+    fs::create_dir(&storage).unwrap();
+    let offline = temp.path().join("offline");
+    let grammar = canary(&offline, "grammar.wasm");
+    let link = storage.join("grammars");
+    std::os::unix::fs::symlink(&offline, &link).unwrap();
+
+    let report = remove_legacy_cache_roots(&storage, &[]);
+    let error = report.error.as_deref().unwrap();
+    assert!(
+        error.contains("old cache candidate is not a real directory"),
+        "{report:?}"
+    );
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+    assert_eq!(fs::read_to_string(grammar).unwrap(), "keep me");
+}
+
 #[test]
 fn cache_location_unprepared_config_is_unavailable_even_at_epoch_zero() {
     let temp = tempfile::tempdir().unwrap();

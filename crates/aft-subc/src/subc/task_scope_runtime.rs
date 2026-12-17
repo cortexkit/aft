@@ -106,7 +106,37 @@ pub(super) fn start_publication_services(
     let spend = aft_base::registration::module_consumer_allowed()
         .then(|| aft_base::spend_usage::start(connection.to_path_buf()))
         .flatten();
+    runner_notices::install(connection.to_path_buf());
     (bus, bus_health, spend)
+}
+
+pub(super) fn initial_dispatch_metrics(
+    runtime_metrics: Option<Arc<DispatchPathMetrics>>,
+    executor: &Arc<Executor>,
+    probe: Option<&SubcTestLifecycleProbe>,
+) -> Arc<DispatchPathMetrics> {
+    let metrics = runtime_metrics.unwrap_or_else(|| Arc::new(DispatchPathMetrics::new()));
+    metrics.watch_delivery.install(executor);
+    if let Some(probe) = probe {
+        *metrics
+            .lifecycle_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(probe.clone());
+    }
+    metrics
+}
+
+pub(super) fn start_claim_services(
+    using_registration: bool,
+    control: &Arc<readiness::DaemonControl>,
+    storage_dir: &Path,
+) -> Result<Option<tokio_util::sync::DropGuard>, SubcError> {
+    if !using_registration {
+        return Ok(None);
+    }
+    let minter = registration::install_minter(control)?;
+    crate::agent_commands::enable(storage_dir);
+    Ok(Some(minter))
 }
 
 // A current-thread runtime polls its root future on the thread calling
@@ -167,8 +197,8 @@ pub(super) fn heap_module_future<F: std::future::Future>(
 }
 
 /// Test entry point for the module frame loop.
-#[cfg(test)]
-pub(super) async fn run_module_loop<R, W>(
+#[cfg(any(test, feature = "test-hooks"))]
+pub async fn run_module_loop<R, W>(
     read: R,
     write: W,
     connection_file_path: &Path,
@@ -182,8 +212,8 @@ pub(super) async fn run_module_loop<R, W>(
     storage_dir: &Path,
     connection_end_lsp: QuiescedLsp,
     runtime_metrics: Option<Arc<DispatchPathMetrics>>,
-    standing_actor_override: Option<Arc<standing::StandingActor>>,
-    watchdog_test: Option<stall_watchdog::FrameLoopTestHooks>,
+    #[cfg(test)] standing_actor_override: Option<Arc<standing::StandingActor>>,
+    #[cfg(test)] watchdog_test: Option<stall_watchdog::FrameLoopTestHooks>,
 ) -> Result<ModuleLoopExit, SubcError>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -208,7 +238,9 @@ where
             connection_end_lsp,
             runtime_metrics,
             false,
+            #[cfg(test)]
             standing_actor_override,
+            #[cfg(test)]
             watchdog_test,
         )
     })

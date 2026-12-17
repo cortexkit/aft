@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["bash-watch-terminal-output-and-completion"],
+  "note": "Bash watch replies reuse the terminal completion preview and prevent duplicate completion delivery. Search ranking and routing are unchanged."
+}

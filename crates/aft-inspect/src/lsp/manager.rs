@@ -132,7 +132,7 @@ mod shutdown;
 mod start_signal;
 mod typescript_sdk;
 use typescript_sdk::typescript_runtime_options;
-mod watched_overflow;
+pub(crate) mod watched_freshness;
 mod worker_analyzer;
 mod workspace_pulls;
 pub use worker_analyzer::{start_applicable_server_unlocked, start_inspect_server_ordered};
@@ -919,9 +919,9 @@ impl IntoIterator for DrainedLspEvents {
 pub struct LspShutdownAllOutcome {
     pub graceful: usize,
     pub forced: usize,
-    /// Servers assigned to forced termination whose reap was not observed
-    /// before the budget ran out. Kill dispatch and reaping continue off the
-    /// caller's path; if this process exits first, the system reaps them.
+    /// Servers whose reap could not be verified, either because the budget
+    /// ran out or because only a proxy launcher could be tracked. Pending
+    /// kill dispatch and reaping continue off the caller's path.
     pub unreaped: usize,
     pub elapsed: Duration,
 }
@@ -3952,10 +3952,10 @@ impl LspManager {
         self.diagnostics.filtered_error_warning_counts(keep)
     }
 
-    /// Status-bar counts and readiness for the same set of files.
+    /// Status-bar counts and readiness for the selected producer/file reports.
     pub fn filtered_error_warning_counts_with_readiness(
         &self,
-        keep: impl FnMut(&std::path::Path) -> bool,
+        keep: impl FnMut(&ServerKey, &std::path::Path) -> bool,
     ) -> ((usize, usize), super::diagnostics::CountReadiness) {
         self.diagnostics
             .filtered_error_warning_counts_with_readiness(keep)
@@ -6367,15 +6367,13 @@ impl LspManager {
         }
         let mut initialization_options =
             initialization_options_for_spawn(def, source_file, root, config)?;
-        if let Some(scratch) = super::sourcekit::computed_scratch_for_spawn(
+        let sourcekit_scratch = super::sourcekit::track_computed_scratch(
             def,
             root,
             config,
             initialization_options.as_ref(),
-        ) {
-            let workspace_root = crate::path_identity::canonicalize_normalized(root);
-            self.sourcekit_scratch_paths.insert(workspace_root, scratch);
-        }
+            &mut self.sourcekit_scratch_paths,
+        );
         let has_binary_override = self.binary_overrides.contains_key(&def.kind)
             || (matches!(def.kind, ServerKind::TypeScript(_))
                 && self
@@ -6448,13 +6446,8 @@ impl LspManager {
             }
         }
 
-        // Merge the server-defined env with our test-injected env.
-        // `extra_env` is empty in production; tests use it to drive fake
-        // server variants (AFT_FAKE_LSP_PULL=1, etc.).
         let mut env = def.env.clone();
-        for (key, value) in &self.extra_env {
-            env.insert(key.clone(), value.clone());
-        }
+        env.extend(self.extra_env.clone());
 
         // A server may use a nested language workspace, but the reclaim marker
         // belongs to the configured session project. Only register that broader
@@ -6483,6 +6476,9 @@ impl LspManager {
             binary_name: def.binary.clone(),
             root: root.to_path_buf(),
             args: def.spawn_args_for_binary(&binary),
+            select_sourcekit_toolchain: !has_binary_override
+                && super::sourcekit::uses_apple_launcher(def, config, &binary),
+            sourcekit_scratch,
             binary,
             env,
             event_tx: self.event_tx.clone(),
@@ -7257,6 +7253,8 @@ struct PreparedSpawn {
     binary_name: String,
     root: PathBuf,
     binary: PathBuf,
+    select_sourcekit_toolchain: bool,
+    sourcekit_scratch: Option<super::sourcekit::ScratchPath>,
     args: Vec<String>,
     env: HashMap<String, String>,
     event_tx: EventIngress,
@@ -7388,6 +7386,18 @@ impl PreparedSpawn {
                 .map(Some),
             (false, _) => Ok(None),
         };
+        super::sourcekit::prepare_toolchain_for_spawn(
+            &self.root,
+            &mut self.binary,
+            &mut self.env,
+            self.select_sourcekit_toolchain,
+            self.sourcekit_scratch.as_ref(),
+            &mut self.initialization_options,
+        )
+        .map_err(|error| SpawnFailure::NotStarted {
+            error,
+            exit_log_line: String::new(),
+        })?;
         let mut client = match permit.and_then(|permit| {
             LspClient::spawn_with_worker_permit(
                 self.kind.clone(),
@@ -8660,33 +8670,8 @@ fn prepare_failure(error: LspError) -> StartFailure {
     StartFailure { error, durability }
 }
 
-/// Classify a failure to start the server process itself. A binary that is
-/// missing or that the system refuses to execute stays that way; any other
-/// I/O error may not recur.
-fn process_start_durability(error: &LspError) -> FailureDurability {
-    match error {
-        LspError::Io(io)
-            if io.get_ref().is_some_and(|cause| {
-                cause.is::<super::client::RustAnalyzerCapacityExhausted>()
-            }) =>
-        {
-            FailureDurability::Capacity
-        }
-        LspError::NotFound(_) => FailureDurability::Permanent,
-        LspError::Io(io)
-            if matches!(
-                io.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-            ) =>
-        {
-            FailureDurability::Permanent
-        }
-        _ => FailureDurability::Transient,
-    }
-}
-
 mod spawn_failure;
-use spawn_failure::{log_spawn_failure, typescript_sdk_error};
+use spawn_failure::{log_spawn_failure, process_start_durability, typescript_sdk_error};
 
 /// Classify a server that died or failed during or after `initialize` from
 /// its failure text and stderr. Only configuration errors AFT recognises are

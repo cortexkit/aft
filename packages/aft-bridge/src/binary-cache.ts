@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { warn } from "./active-logger.js";
 import { DOWNLOAD_LOCK_NAME, tryAcquireDownloadLock } from "./download-lock.js";
+import { PLATFORM_ARCH_MAP } from "./platform.js";
 import { compareSemver, parseSemver } from "./semver.js";
 
 const RETAINED_VERSIONS = 3;
@@ -25,7 +26,9 @@ export function versionedCacheTag(cacheDir: string, binaryPath: string): string 
   if (
     tag?.startsWith("v") &&
     parseSemver(tag.slice(1)) &&
-    relative(cacheDir, binaryPath) === join(tag, binaryName())
+    [tag, ...windowsArchitectureDirs(tag)].some(
+      (dir) => relative(cacheDir, binaryPath) === join(dir, binaryName()),
+    )
   ) {
     return tag;
   }
@@ -33,6 +36,12 @@ export function versionedCacheTag(cacheDir: string, binaryPath: string): string 
 
 function binaryName(): string {
   return process.platform === "win32" ? "aft.exe" : "aft";
+}
+
+function windowsArchitectureDirs(dir: string): string[] {
+  return process.platform === "win32"
+    ? Object.values(PLATFORM_ARCH_MAP.win32).map((platform) => join(dir, platform))
+    : [];
 }
 
 export async function touchBinaryCacheEntry(dir: string): Promise<void> {
@@ -103,19 +112,33 @@ export async function maintainBinaryCache(
       try {
         const binary = join(dir, binaryName());
         const old = async () => {
-          const lastUsed =
-            (await fs.lstat(join(dir, LAST_USED_NAME)).catch(ignoreMissing)) ??
-            (await fs.stat(binary).catch(ignoreMissing));
-          return lastUsed && Date.now() - lastUsed.mtimeMs > RETAINED_AGE_MS;
+          const cutoff = Date.now() - RETAINED_AGE_MS;
+          const lastUsed = await fs.lstat(join(dir, LAST_USED_NAME)).catch(ignoreMissing);
+          if (lastUsed) return lastUsed.mtimeMs < cutoff;
+          // Entries copied before usage stamps can contain either layout or both.
+          const binaries = [
+            binary,
+            ...windowsArchitectureDirs(dir).map((arch) => join(arch, binaryName())),
+          ];
+          const stats = await Promise.all(
+            binaries.map((path) => fs.stat(path).catch(ignoreMissing)),
+          );
+          return stats.some(Boolean) && stats.every((stat) => !stat || stat.mtimeMs < cutoff);
         };
         if (!(await old())) continue;
         releaseLock = tryAcquireDownloadLock(join(dir, DOWNLOAD_LOCK_NAME));
         // A writer may have refreshed the entry while we were acquiring the lock.
         if (!releaseLock || !(await old())) continue;
         if (process.platform === "win32") {
-          // A running Windows executable cannot be unlinked. Try it first so
-          // a sharing violation leaves the rest of the cache entry intact.
-          await fs.unlink(binary).catch(ignoreMissing);
+          const archDirs = await Promise.all(
+            windowsArchitectureDirs(dir).map((path) => fs.lstat(path).catch(ignoreMissing)),
+          );
+          // Retire directories containing a binary and launcher as a unit so
+          // a refused rename cannot leave an incomplete pair.
+          if (!archDirs.some(Boolean)) {
+            // Try the flat executable first so a sharing violation leaves the entry intact.
+            await fs.unlink(binary).catch(ignoreMissing);
+          }
         }
         // Detach the directory while its lock is still in place. A recursive rm
         // at the public path could unlink the lock before it removes the other files.

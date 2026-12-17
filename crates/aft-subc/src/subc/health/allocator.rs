@@ -4,14 +4,14 @@ use super::*;
 
 const MIN_REUSE_MS: u64 = 5 * 60 * 1000;
 
-pub(super) struct CachedAllocatorObservation {
+pub struct CachedAllocatorObservation {
     cached_at_ms: u64,
     reuse_ms: u64,
     observation: crate::memory::AllocatorObservation,
 }
 
 impl HealthRollupCache {
-    pub(super) fn allocator_breakdown_due(&self) -> bool {
+    pub fn allocator_breakdown_due(&self) -> bool {
         let Ok(cached) = self.allocator.try_lock() else {
             return true;
         };
@@ -20,7 +20,7 @@ impl HealthRollupCache {
         })
     }
 
-    pub(super) fn allocator_observation(&self) -> crate::memory::AllocatorObservation {
+    pub fn allocator_observation(&self) -> crate::memory::AllocatorObservation {
         let requested = self.allocator_requested.swap(false, Ordering::AcqRel);
         let mut cached = self
             .allocator
@@ -48,7 +48,7 @@ impl HealthRollupCache {
         let walk_started = Instant::now();
         let observation = crate::memory::AllocatorObservation::measure();
         let walk_ms = duration_millis_u64(walk_started.elapsed());
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let walk_ms = match self.allocator_walk_ms_for_test.load(Ordering::Relaxed) {
             u64::MAX => walk_ms,
             stubbed => stubbed,
@@ -62,67 +62,5 @@ impl HealthRollupCache {
             observation: observation.clone(),
         });
         observation
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rollup_timer_never_walks_allocator_even_after_expiry() {
-        let cache = HealthRollupCache::new();
-        let before = crate::memory::allocator_snapshot_calls_for_test();
-        for now in [0, 3_000, 30_000, 300_001, 3_600_000] {
-            cache.clock_ms.store(now, Ordering::Relaxed);
-            cache.refresh_for_test(&Executor::new(), &crate::test_app());
-        }
-        assert_eq!(crate::memory::allocator_snapshot_calls_for_test(), before);
-    }
-
-    #[test]
-    fn rollup_explicit_breakdown_is_reused_on_timer_with_its_age() {
-        let cache = HealthRollupCache::new();
-        cache.clock_ms.store(0, Ordering::Relaxed);
-        cache.request_census();
-        let first = cache.allocator_observation();
-        let before = crate::memory::allocator_snapshot_calls_for_test();
-        cache.clock_ms.store(600_000, Ordering::Relaxed);
-        let old = cache.allocator_observation();
-        assert_eq!(crate::memory::allocator_snapshot_calls_for_test(), before);
-        assert_eq!(old.snapshot, first.snapshot);
-        assert_eq!(old.age_ms, first.age_ms.map(|age| age + 600_000));
-        cache.request_census();
-        cache.allocator_observation();
-        assert_eq!(
-            crate::memory::allocator_snapshot_calls_for_test(),
-            before + 1
-        );
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn rollup_explicit_census_read_gets_allocator_breakdown_from_worker() {
-        let cache = Arc::new(HealthRollupCache::new());
-        let worker = HealthRollupWorker::start(
-            Arc::clone(&cache),
-            Arc::new(Executor::new()),
-            crate::test_app(),
-        );
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let census = runtime.block_on(fresh_memory_census(
-            &cache,
-            Instant::now() + Duration::from_secs(5),
-        ));
-        worker.shutdown();
-        assert_eq!(
-            census["process"]["allocator_slack_measured"], true,
-            "{census}"
-        );
-        assert!(census["process"]["allocator_observation_age_ms"].is_number());
-        assert!(cache.allocator.lock().unwrap().is_some());
     }
 }

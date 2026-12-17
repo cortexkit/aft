@@ -23,6 +23,88 @@ fn outside() -> PathBuf {
 }
 
 #[test]
+fn unreadable_sed_keeps_a_literal_output_for_refusal() {
+    assert_unreadable_target("sed -n 'w /usr/aft-out\ne :' f", "aft-out");
+}
+
+#[test]
+fn unreadable_rsync_keeps_a_literal_temp_dir_for_refusal() {
+    assert_unreadable_target(r#"rsync --temp-dir /usr/aft-tmp f "$PWD/dest/""#, "aft-tmp");
+}
+
+#[test]
+fn unreadable_scan_reuses_operand_and_redirect_readers() {
+    assert_unreadable_target("sed -n 'e :' f; touch /usr/aft-out", "aft-out");
+    assert_unreadable_target("sed -n 'e :' f > /usr/aft-out", "aft-out");
+}
+
+#[test]
+fn unreadable_nested_scan_keeps_the_literal_target_for_refusal() {
+    let project = tempfile::tempdir().unwrap();
+    let command = "bash -c 'sed -n \"e :\" f > /usr/aft-out'";
+    let asks = scan_with_syntax(
+        command,
+        project.path(),
+        project.path(),
+        None,
+        ShellSyntax::Bash,
+    );
+    let unreadable = asks
+        .iter()
+        .find(|ask| ask.unreadable)
+        .expect("nested scan is unreadable");
+    assert_eq!(unreadable.targets.len(), 1, "{asks:?}");
+    assert_eq!(unreadable.targets[0].path, outside().join("aft-out"));
+}
+
+#[test]
+fn unreadable_scan_does_not_infer_paths_from_expansions_or_non_path_arguments() {
+    let project = tempfile::tempdir().unwrap();
+    for command in [
+        "sed -n 'e :' f; printf '%s' /usr/aft-out",
+        "sed -n 'e :' f; touch ../aft-out",
+        r#"sed -n 'e :' f > "$PWD/../aft-out""#,
+        "sed -n 'e :' f > /usr/aft-*",
+        "sed -n 'e :' f > /usr/aft-out; echo 'unclosed",
+    ] {
+        let asks = scan_with_syntax(
+            command,
+            project.path(),
+            project.path(),
+            None,
+            ShellSyntax::Bash,
+        );
+        let [ask] = asks.as_slice() else {
+            panic!("expected one unreadable Bash ask for {command}: {asks:?}");
+        };
+        assert!(
+            ask.unreadable && ask.targets.is_empty(),
+            "{command}: {asks:?}"
+        );
+    }
+}
+
+fn assert_unreadable_target(command: &str, suffix: &str) {
+    let project = tempfile::tempdir().unwrap();
+    let asks = scan_with_syntax(
+        command,
+        project.path(),
+        project.path(),
+        None,
+        ShellSyntax::Bash,
+    );
+    let [ask] = asks.as_slice() else {
+        panic!("expected one unreadable Bash ask, got {asks:?}");
+    };
+    assert!(ask.unreadable, "{asks:?}");
+    let [target] = ask.targets.as_slice() else {
+        panic!("expected one known outside target, got {asks:?}");
+    };
+    assert_eq!(target.path, outside().join(suffix));
+    assert_eq!(target.operation, Write);
+}
+
+#[test]
 fn an_outside_working_folder_is_written_unless_every_command_only_reads() {
     let project = tempfile::tempdir().unwrap();
     let usr = outside();

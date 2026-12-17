@@ -2,12 +2,12 @@ use std::sync::{atomic::Ordering, Arc};
 
 use super::DispatchPathMetrics;
 
-pub(in crate::subc) struct DeferredBashWaitGuard {
+pub struct DeferredBashWaitGuard {
     metrics: Arc<DispatchPathMetrics>,
 }
 
 impl DeferredBashWaitGuard {
-    pub(in crate::subc) fn new(metrics: &Arc<DispatchPathMetrics>) -> Self {
+    pub fn new(metrics: &Arc<DispatchPathMetrics>) -> Self {
         metrics
             .deferred_bash_waits_in_flight
             .fetch_add(1, Ordering::Relaxed);

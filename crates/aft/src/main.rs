@@ -1,4 +1,6 @@
 #[cfg(feature = "test-hooks")]
+mod conformance_custody_gate;
+#[cfg(feature = "test-hooks")]
 mod conformance_read_gate;
 mod doctor;
 mod standalone_input;
@@ -633,6 +635,8 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     } else {
         aft::effective_path::initialize_cli_path();
     }
+    #[cfg(windows)]
+    let _ = aft::sandbox_spawn::windows_mxc::support();
     startup_phase("path_done");
 
     // A server process may itself have been spawned from a governed agent
@@ -1713,7 +1717,10 @@ fn dispatch(req: RawRequest, ctx: &AppContext) -> Response {
 
 fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
     #[cfg(feature = "test-hooks")]
-    conformance_read_gate::wait(&req);
+    {
+        conformance_read_gate::wait(&req);
+        conformance_custody_gate::enter(&req);
+    }
     if req.worker_session() {
         ctx.disable_rust_cargo_for_worker();
     }

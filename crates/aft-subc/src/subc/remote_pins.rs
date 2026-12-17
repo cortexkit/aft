@@ -2,6 +2,7 @@
 
 use super::*;
 use cortexkit_role_tool_provider::call::{ToolCallRequest, VersionedSchemaPin};
+use cortexkit_role_tool_provider::catalog::session_capabilities;
 use std::sync::Arc;
 
 fn spellings(tool: &CatalogTool, name: &str) -> bool {

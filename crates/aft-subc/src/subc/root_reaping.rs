@@ -132,7 +132,7 @@ fn allocator_pressure_relief_after_idle_sweep(
 /// The 16-bit channel space bounds this map, and no root identity or resource
 /// handle is retained. It exists only so late requests receive a typed error.
 #[derive(Debug, Default)]
-pub(super) struct ReclaimedRoutes {
+pub struct ReclaimedRoutes {
     highest_epoch_by_channel: HashMap<u16, u32>,
 }
 

@@ -56,7 +56,7 @@ use std::sync::Condvar;
 
 use std::sync::{Mutex, OnceLock};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::time::{Duration, Instant};
 
 use portable_pty::CommandBuilder;
@@ -86,8 +86,9 @@ pub(crate) mod policy_fixture;
 
 #[cfg(all(test, unix))]
 use crate::sandbox_profile::resolved_env_deny_paths;
-
 use crate::sandbox_profile::SandboxProfile;
+#[cfg(unix)]
+use crate::sandbox_profile::CARGO_HOME_FILES;
 
 pub use host::*;
 
@@ -104,9 +105,9 @@ pub mod checkout_controls;
 use checkout_controls::checkout_control_denies;
 
 pub use checkout_controls::remote_control_denies;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod credential_floor;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use credential_floor::add_credential_floor;
 #[cfg(target_os = "linux")]
 use credential_floor::add_credential_floor_with_account_home;
@@ -115,6 +116,11 @@ use credential_floor::{
     add_relaxed_cargo_credential_denies, credential_floor_paths, relaxed_credential_paths,
 };
 mod launcher_image;
+mod level_policy;
+#[cfg(any(test, feature = "test-support"))]
+pub use level_policy::with_implicit_profile_availability_for_test;
+pub use level_policy::{effective_profile_mode, effective_sandbox_mode};
+
 #[cfg(unix)]
 mod linux_mount_policy;
 #[cfg(unix)]
@@ -141,6 +147,13 @@ pub use remote::run_for_test as run_remote_shell_for_test;
 
 mod tool_launch_policy;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod host_lane_bounds;
+#[cfg(any(test, windows))]
+#[doc(hidden)]
+pub mod windows_host;
+#[cfg(windows)]
+pub mod windows_mxc;
 #[cfg(unix)]
 mod worker_reads;
 
@@ -199,7 +212,7 @@ pub enum RequestedSandboxTier {
 
 pub(crate) type ChildEnvironment = BTreeMap<OsString, OsString>;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const ESCALATION_GRANT_TTL: Duration = Duration::from_secs(120);
 
 #[cfg(unix)]
@@ -211,7 +224,7 @@ const ENVIRONMENT_TAG: &[u8] = b"AFTENV1\0";
 #[cfg(unix)]
 const ESCALATION_TIER: &[u8] = b"host";
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Debug, Clone)]
 struct EscalationGrant {
     principal: AuthenticatedPrincipal,
@@ -222,14 +235,23 @@ struct EscalationGrant {
     escape_card: sandbox_escape::EscapeCardApproval,
     /// The grant was used up by a refused consume attempt, so its payload
     /// bundle was never handed to a task.
+    #[cfg(unix)]
     refused: bool,
     /// Set once the grant can no longer hand its payload bundle to a task
     /// (it expired or was refused) and the bundle has been scheduled for
     /// deletion. The metadata stays so a replay still gets its exact refusal.
+    #[cfg(unix)]
     payload_reclaimed: bool,
+    #[cfg(unix)]
     session_dir: PathBuf,
+    #[cfg(unix)]
     task_id: String,
+    #[cfg(unix)]
     provider_snapshot: Option<ProviderApprovalSnapshot>,
+    #[cfg(unix)]
+    pin_prefix: Arc<str>,
+    #[cfg(windows)]
+    shell: windows_host::PinnedShell,
 }
 
 #[cfg(unix)]
@@ -305,11 +327,10 @@ pub fn frozen_provider_approval(
         .cloned()
 }
 
-#[cfg(unix)]
-#[path = "sandbox_spawn/escalation_grant_type.rs"]
+#[cfg(any(unix, windows))]
 pub(crate) mod escalation_grant_type;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use escalation_grant_type::EscalationGrantState;
 
 #[cfg(unix)]
@@ -317,11 +338,6 @@ pub(crate) use escalation_grant_type::EscalationGrantStore;
 
 #[cfg(unix)]
 impl EscalationGrantStore {
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn len_for_test(&self) -> usize {
-        self.grants.len()
-    }
-
     /// Mark every grant whose payload can no longer be claimed (expired, or
     /// refused on a consume attempt) and return those bundles' locations so
     /// the caller can delete them after releasing the store lock. A grant
@@ -335,6 +351,8 @@ impl EscalationGrantStore {
             }
             grant.payload_reclaimed = true;
             grant.provider_snapshot = None;
+            grant.escape_card.programs = None;
+            grant.escape_card.offer = None;
             payloads.push((grant.session_dir.clone(), grant.task_id.clone()));
         }
         payloads
@@ -365,7 +383,7 @@ pub struct HostEscalationAttempt {
     pub environment: ChildEnvironment,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EscalationRefusal {
     Expired,
@@ -374,7 +392,7 @@ pub(crate) enum EscalationRefusal {
     WrongPrincipal,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl EscalationRefusal {
     pub(crate) fn class(self) -> &'static str {
         match self {
@@ -527,6 +545,8 @@ pub enum SpawnPlan {
         shell_path: PathBuf,
         environment: ChildEnvironment,
     },
+    #[cfg(windows)]
+    WindowsHost(windows_host::VerifiedInvocation),
     Launcher {
         profile: SandboxProfile,
         launcher_path: PathBuf,
@@ -902,21 +922,6 @@ pub fn worker_jail_active() -> bool {
     WORKER_JAIL.with(std::cell::Cell::get)
 }
 
-pub fn effective_sandbox_mode(
-    ctx: &dyn SandboxHost,
-    principal: &AuthenticatedPrincipal,
-) -> SandboxMode {
-    if principal_requires_strict(principal) {
-        return SandboxMode::Strict;
-    }
-    let profiles = &ctx.config().sandbox.profile;
-    if worker_jail_active() {
-        profiles.worker
-    } else {
-        profiles.head
-    }
-}
-
 pub fn principal_requires_strict(principal: &AuthenticatedPrincipal) -> bool {
     // An MCP harness claim can only tighten confinement, including if a facade is
     // mistakenly stamped first-party. It never grants trust or relaxes a profile.
@@ -960,193 +965,11 @@ pub fn approved_payload_environment(
 }
 
 #[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
-pub fn mint_host_escalation_grant(
-    ctx: &dyn SandboxHost,
-    principal: &AuthenticatedPrincipal,
-    command: &[u8],
-    root: &Path,
-    cwd: &Path,
-    shell_path: &Path,
-    environment: &ChildEnvironment,
-    storage_dir: &Path,
-    session_id: &str,
-) -> Result<String, String> {
-    mint_host_escalation_grant_at(
-        ctx,
-        principal,
-        command,
-        root,
-        cwd,
-        shell_path,
-        environment,
-        storage_dir,
-        session_id,
-        Instant::now(),
-    )
-}
-
+use sandbox_escape::consume_host_escalation_grant_at;
 #[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
-fn mint_host_escalation_grant_at(
-    ctx: &dyn SandboxHost,
-    principal: &AuthenticatedPrincipal,
-    command: &[u8],
-    root: &Path,
-    cwd: &Path,
-    shell_path: &Path,
-    environment: &ChildEnvironment,
-    storage_dir: &Path,
-    session_id: &str,
-    now: Instant,
-) -> Result<String, String> {
-    let task = crate::bash_background::persistence::allocate_task_layout(storage_dir, session_id)
-        .map_err(|error| format!("failed to allocate escalation payload bundle: {error}"))?;
-    let prepared = match prepare_task_payload(
-        &task,
-        command,
-        root,
-        cwd,
-        principal,
-        shell_path,
-        environment,
-    ) {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            let _ = crate::bash_background::persistence::delete_resolved_task(&task);
-            return Err(error);
-        }
-    };
-    let mut store = ctx.escalation_grants().inner_lock();
-    let unclaimable = store.take_unclaimable_payloads(now);
-    let grant_id = loop {
-        let mut random = [0_u8; 16];
-        getrandom::fill(&mut random)
-            .map_err(|error| format!("failed to mint sandbox escalation grant: {error}"))?;
-        let candidate = format!("esc_{}", hex_bytes(&random));
-        if !store.grants.contains_key(&candidate) {
-            break candidate;
-        }
-    };
-    let grant = EscalationGrant {
-        principal: principal.clone(),
-        root: root.to_path_buf(),
-        digest: prepared.0.digest,
-        expires_at: now + ESCALATION_GRANT_TTL,
-        consumed: false,
-        escape_card: sandbox_escape::EscapeCardApproval::at_mint(),
-        refused: false,
-        payload_reclaimed: false,
-        session_dir: prepared.0.paths.session_dir.clone(),
-        task_id: prepared.0.paths.task_id.clone(),
-        provider_snapshot: None,
-    };
-    store.grants.insert(grant_id.clone(), grant);
-    drop(store);
-    delete_unclaimable_payloads(unclaimable);
-    Ok(grant_id)
-}
-
-/// Validate one consume attempt and mark the grant used. A refusal that uses
-/// up the grant also marks it refused, so its payload bundle is reclaimed.
-
-#[cfg(unix)]
-fn check_escalation_grant(
-    store: &mut EscalationGrantStore,
-    principal: &AuthenticatedPrincipal,
-    attempt: &HostEscalationAttempt,
-    now: Instant,
-) -> Result<
-    (
-        blake3::Hash,
-        PathBuf,
-        String,
-        Option<Arc<crate::shell_env_provider::PreflightLayout>>,
-    ),
-    EscalationRefusal,
-> {
-    let Some(grant) = store.grants.get_mut(&attempt.grant_id) else {
-        return Err(EscalationRefusal::DigestMismatch);
-    };
-    if grant.escape_card.approval_missing() {
-        return Err(EscalationRefusal::WrongPrincipal);
-    }
-    if grant.consumed {
-        return Err(EscalationRefusal::Consumed);
-    }
-    let refusal = if now >= grant.expires_at {
-        Some(EscalationRefusal::Expired)
-    } else if grant.principal != *principal {
-        Some(EscalationRefusal::WrongPrincipal)
-    } else if grant.root != attempt.root {
-        Some(EscalationRefusal::DigestMismatch)
-    } else {
-        None
-    };
-    grant.consumed = true;
-    let preflight = grant
-        .provider_snapshot
-        .take()
-        .and_then(|snapshot| snapshot.preflight_layout);
-    if let Some(refusal) = refusal {
-        grant.refused = true;
-        return Err(refusal);
-    }
-    Ok((
-        grant.digest,
-        grant.session_dir.clone(),
-        grant.task_id.clone(),
-        preflight,
-    ))
-}
-
-#[cfg(unix)]
-fn consume_host_escalation_grant_at(
-    ctx: &dyn SandboxHost,
-    principal: &AuthenticatedPrincipal,
-    attempt: &HostEscalationAttempt,
-    now: Instant,
-) -> Result<PreparedTask, EscalationRefusal> {
-    let (digest, session_dir, task_id, preflight) = {
-        let mut store = ctx.escalation_grants().inner_lock();
-        let checked = check_escalation_grant(&mut store, principal, attempt, now);
-        let unclaimable = store.take_unclaimable_payloads(now);
-        drop(store);
-        delete_unclaimable_payloads(unclaimable);
-        checked?
-    };
-
-    let task = crate::bash_background::persistence::resolve_uninitialized_task_layout(
-        &session_dir,
-        &task_id,
-    )
-    .map_err(|_| EscalationRefusal::DigestMismatch)?;
-    let mut environment = attempt.environment.clone();
-    crate::pinned_executable::task_environment(
-        &crate::pinned_executable::task_executable(&task.paths.io_dir),
-        &mut environment,
-    );
-    verify_payload(
-        task,
-        &attempt.command,
-        &attempt.root,
-        &attempt.cwd,
-        principal,
-        &attempt.shell_path,
-        &environment,
-        Some(digest),
-        true,
-    )
-    .map(|prepared| {
-        *prepared
-            .0
-            .provider_preflight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = preflight;
-        prepared
-    })
-    .map_err(|_| EscalationRefusal::DigestMismatch)
-}
+pub use sandbox_escape::mint_host_escalation_grant;
+#[cfg(all(unix, test))]
+use sandbox_escape::mint_host_escalation_grant_at;
 
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
@@ -1159,17 +982,14 @@ pub(crate) fn prepare_task_payload(
     shell_path: &Path,
     environment: &ChildEnvironment,
 ) -> Result<PreparedTask, String> {
-    let mut environment = environment.clone();
-    crate::pinned_executable::task_environment(
-        &crate::pinned_executable::task_executable(&task.paths.io_dir),
-        &mut environment,
-    );
+    let environment = task_payload_environment(task, environment);
     materialize_payload(
         crate::bash_background::persistence::ResolvedTask {
             paths: task.paths.clone(),
             dirs: task.dirs.clone(),
         },
         command,
+        b"",
         root,
         cwd,
         principal,
@@ -1179,10 +999,24 @@ pub(crate) fn prepare_task_payload(
 }
 
 #[cfg(unix)]
+fn task_payload_environment(
+    task: &crate::bash_background::persistence::ResolvedTask,
+    base: &ChildEnvironment,
+) -> ChildEnvironment {
+    let mut environment = base.clone();
+    crate::pinned_executable::task_environment(
+        &crate::pinned_executable::task_executable(&task.paths.io_dir),
+        &mut environment,
+    );
+    environment
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn materialize_payload(
     task: crate::bash_background::persistence::ResolvedTask,
     command_bytes: &[u8],
+    pin_prefix: &[u8],
     root: &Path,
     cwd: &Path,
     principal: &AuthenticatedPrincipal,
@@ -1193,6 +1027,7 @@ fn materialize_payload(
     let digest = payload_digest(
         &task.paths.task_id,
         command_bytes,
+        pin_prefix,
         crate::bash_background::process::PAYLOAD_WRAPPER,
         &environment_bytes,
         root,
@@ -1204,7 +1039,7 @@ fn materialize_payload(
     crate::bash_background::persistence::create_control_file(
         &task.dirs,
         crate::bash_background::persistence::COMMAND_FILE,
-        command_bytes,
+        &[pin_prefix, command_bytes].concat(),
     )
     .map_err(|error| format!("failed to materialize command payload: {error}"))?;
     crate::bash_background::persistence::create_control_file(
@@ -1228,6 +1063,7 @@ fn materialize_payload(
     verify_payload(
         task,
         command_bytes,
+        pin_prefix,
         root,
         cwd,
         principal,
@@ -1243,6 +1079,7 @@ fn materialize_payload(
 fn verify_payload(
     task: crate::bash_background::persistence::ResolvedTask,
     expected_command: &[u8],
+    expected_prefix: &[u8],
     root: &Path,
     cwd: &Path,
     principal: &AuthenticatedPrincipal,
@@ -1277,13 +1114,17 @@ fn verify_payload(
     .map_err(|error| format!("failed to open payload manifest: {error}"))?;
 
     let command_bytes = read_held_payload(&mut command)?;
+    let user_bytes = command_bytes
+        .strip_prefix(expected_prefix)
+        .ok_or_else(|| "escalation payload pin prefix mismatch".to_string())?;
     let wrapper_bytes = read_held_payload(&mut wrapper)?;
     let environment_bytes = read_held_payload(&mut environment_file)?;
     let manifest_bytes = read_held_payload(&mut manifest)?;
     let environment = decode_environment(&environment_bytes)?;
     let digest = payload_digest(
         &task.paths.task_id,
-        &command_bytes,
+        user_bytes,
+        expected_prefix,
         &wrapper_bytes,
         &environment_bytes,
         root,
@@ -1292,7 +1133,7 @@ fn verify_payload(
         shell_path,
         expected_environment,
     );
-    if command_bytes != expected_command
+    if user_bytes != expected_command
         || environment != *expected_environment
         || manifest_bytes.as_slice() != digest.as_bytes()
         || expected_digest.is_some_and(|expected| expected != digest)
@@ -1369,6 +1210,7 @@ fn read_held_payload(file: &mut File) -> Result<Vec<u8>, String> {
 fn payload_digest(
     task_id: &str,
     command: &[u8],
+    pin_prefix: &[u8],
     wrapper: &[u8],
     environment_bytes: &[u8],
     root: &Path,
@@ -1380,6 +1222,10 @@ fn payload_digest(
     let mut hasher = blake3::Hasher::new();
     hash_field(&mut hasher, ESCALATION_DIGEST_TAG);
     hash_field(&mut hasher, task_id.as_bytes());
+    if !pin_prefix.is_empty() {
+        hash_field(&mut hasher, b"bash-pins");
+        hash_field(&mut hasher, pin_prefix);
+    }
     for (role, name, bytes) in [
         (
             b"command".as_slice(),
@@ -1517,7 +1363,7 @@ fn hash_principal(hasher: &mut blake3::Hasher, principal: &AuthenticatedPrincipa
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn hash_field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(&(bytes.len() as u64).to_be_bytes());
     hasher.update(bytes);
@@ -1529,7 +1375,7 @@ fn os_bytes(value: &OsStr) -> Vec<u8> {
     value.as_bytes().to_vec()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn hex_bytes(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -1548,8 +1394,13 @@ fn hex_bytes(bytes: &[u8]) -> String {
 /// confinement nor the worker environment can be bypassed by a rewrite.
 
 pub fn native_sandbox_enforced(ctx: &dyn SandboxHost, principal: &AuthenticatedPrincipal) -> bool {
-    cfg!(unix)
-        && (effective_sandbox_mode(ctx, principal) != SandboxMode::Off || worker_jail_active())
+    #[cfg(windows)]
+    return effective_sandbox_mode(ctx, principal) != SandboxMode::Off;
+    #[cfg(not(windows))]
+    {
+        cfg!(unix)
+            && (effective_sandbox_mode(ctx, principal) != SandboxMode::Off || worker_jail_active())
+    }
 }
 
 pub fn unsupported_platform_sandbox_refusal(ctx: &dyn SandboxHost) -> Option<SpawnPlan> {
@@ -1560,40 +1411,17 @@ pub fn unsupported_platform_sandbox_refusal(ctx: &dyn SandboxHost) -> Option<Spa
 }
 
 fn unsupported_profile_sandbox_refusal(mode: SandboxMode) -> Option<SpawnPlan> {
+    #[cfg(windows)]
+    return windows_mxc::admit(mode)
+        .err()
+        .filter(|plan| plan.refusal_code().is_some());
+    #[cfg(not(windows))]
     platform_sandbox_plan(mode, RequestedSandboxTier::Native, cfg!(unix))
         .filter(|plan| plan.refusal_code().is_some())
 }
 
-fn platform_sandbox_plan(
-    mode: SandboxMode,
-    requested_tier: RequestedSandboxTier,
-    native_backend: bool,
-) -> Option<SpawnPlan> {
-    if native_backend {
-        return None;
-    }
-    match mode {
-        SandboxMode::Off => return Some(SpawnPlan::Unsandboxed),
-        SandboxMode::Standard | SandboxMode::Credentials => {
-            return Some(if requested_tier == RequestedSandboxTier::Native {
-                SpawnPlan::Unenforced {
-                    mode,
-                    worker_gh_fence: worker_jail_active(),
-                }
-            } else {
-                worker_jail_refusal(&format!(
-                    "the command asked to leave the configured {mode} profile"
-                ))
-            });
-        }
-        SandboxMode::Strict => {}
-    }
-    Some(SpawnPlan::Refused {
-        code: "sandbox_unavailable",
-        message: "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment.".into(),
-        mismatch_class: None,
-    })
-}
+#[cfg(any(not(windows), test))]
+use plan_access::platform_sandbox_plan;
 
 /// Resolve policy for an agent-command process.
 ///
@@ -1634,120 +1462,44 @@ fn resolve_sandbox_spawn_with_mode(
     #[cfg(not(unix))]
     let _ = requirement;
 
-    // This check must remain ahead of every platform and production-policy
-    // branch. Windows tests use it to avoid entering process paths that cannot
-    // consume native launcher plans.
+    // Test plans bypass platform and production policy, including OS probes.
     #[cfg(any(test, feature = "test-support"))]
     if let Some(plan) = TEST_PLAN_OVERRIDE.with(|slot| slot.borrow().clone()) {
         return plan;
     }
 
-    // Strict must fail closed without a backend. Credentials and Standard
-    // explicitly report their unenforced denies on Windows.
-    if let Some(plan) = platform_sandbox_plan(mode, requested_tier, cfg!(unix)) {
-        return plan;
-    }
-    if requested_tier == RequestedSandboxTier::Host && principal_requires_strict(principal) {
-        return SpawnPlan::Refused {
-            code: "sandbox_escalation_denied",
-            message: "sandbox host escalation is unavailable to untrusted principals".to_string(),
-            mismatch_class: Some("wrong_principal"),
-        };
-    }
-
-    if mode != SandboxMode::Off && (worker_jail_active() || !principal_is_first_party(principal)) {
-        // A worker can leave the sandbox only with a one-shot escape card grant.
-        // The host tier still verifies that grant before returning a spawn plan.
-        let escape_attempt =
-            requested_tier == RequestedSandboxTier::Host && host_escalation.is_some();
-        if requested_tier != RequestedSandboxTier::Native && !escape_attempt {
-            return worker_jail_refusal("the command asked to leave the sandbox");
-        }
-        if !cfg!(unix) {
-            return worker_jail_refusal("the route's principal cannot use the native launcher");
-        }
-    }
-
-    // An off-profile worker still uses the launcher for its private temp and
-    // credential-stripped environment; the launcher installs no OS policy.
-    if mode == SandboxMode::Off && (!cfg!(unix) || !worker_jail_active()) {
-        return SpawnPlan::Unsandboxed;
-    }
-    if requested_tier == RequestedSandboxTier::Disabled && mode != SandboxMode::Off {
-        return worker_jail_refusal("the command asked to disable the configured sandbox profile");
-    }
-
-    if requested_tier == RequestedSandboxTier::Host {
-        if !principal_is_first_party(principal) {
-            return SpawnPlan::Refused {
-                code: "sandbox_escalation_denied",
-                message: "sandbox host escalation is unavailable to untrusted principals"
-                    .to_string(),
-                mismatch_class: Some("wrong_principal"),
-            };
-        }
-
-        #[cfg(windows)]
-        {
-            let _ = (ctx, task_kind, task_bundle_dir, host_escalation);
-            unreachable!("unsupported platforms return before host-tier resolution");
-        }
-
-        #[cfg(unix)]
-        {
-            let Some(attempt) = host_escalation else {
-                return escalation_refused(EscalationRefusal::DigestMismatch);
-            };
-            return match consume_host_escalation_grant_at(ctx, principal, attempt, Instant::now()) {
-                Ok(prepared) => SpawnPlan::Host {
-                    shell_path: attempt.shell_path.clone(),
-                    environment: prepared.environment().clone(),
-                }
-                .with_prepared_task(prepared),
-                Err(refusal) => escalation_refused(refusal),
-            };
-        }
-
-        #[cfg(all(not(unix), not(windows)))]
-        {
-            let _ = (ctx, task_kind, task_bundle_dir, host_escalation);
-            unreachable!("unsupported platforms return before host-tier resolution");
-        }
-    }
-
     #[cfg(windows)]
     {
-        let _ = (ctx, task_kind, task_bundle_dir);
-        unreachable!("unsupported platforms return before native-tier resolution")
+        if task_kind == SandboxTaskKind::BashPty && mode != SandboxMode::Off {
+            return SpawnPlan::Refused {
+                code: "sandbox_unavailable",
+                message: windows_mxc::INTERACTIVE_UNSUPPORTED.to_owned(),
+                mismatch_class: None,
+            };
+        }
+        if requested_tier == RequestedSandboxTier::Host {
+            return windows_host::resolve(ctx, principal, task_kind, host_escalation);
+        }
+        return windows_mxc::resolve(ctx, principal, task_bundle_dir, mode, requested_tier);
     }
 
-    #[cfg(unix)]
-    {
-        let setup_refusal = |cause: String| {
-            requirement.map_or_else(
-                || sandbox_setup_refusal(ctx, principal, &cause),
-                |requirement| {
-                    requirement
-                        .refused(format!("the strict sandbox could not be prepared: {cause}"))
-                },
-            )
-        };
-        native_launch::resolve_native_launch(
-            ctx,
-            principal,
-            task_bundle_dir,
-            task_kind,
-            mode,
-            setup_refusal,
-        )
-    }
-
-    #[cfg(all(not(unix), not(windows)))]
-    {
-        let _ = (ctx, principal, task_kind, task_bundle_dir);
-        unreachable!("unsupported platforms return before native-tier resolution")
-    }
+    #[cfg(not(windows))]
+    resolve_unix_sandbox(
+        ctx,
+        principal,
+        requested_tier,
+        task_kind,
+        task_bundle_dir,
+        host_escalation,
+        mode,
+        requirement,
+    )
 }
+
+#[cfg(not(windows))]
+mod unix_launch;
+#[cfg(not(windows))]
+use unix_launch::resolve_unix_sandbox;
 
 #[cfg(unix)]
 fn sandbox_setup_refusal(
@@ -1766,7 +1518,7 @@ fn sandbox_setup_refusal(
             crate::log_ctx::current_session().unwrap_or_else(|| "<unknown>".to_string())
         }
     };
-    // The health sentinel's `sandbox.refusal` rule matches this log shape.
+    // The health sentinel detects sandbox refusals by matching `sandbox setup for … failed`.
     let root = root.display();
     crate::slog_warn!("sandbox setup for {root} failed: {cause}; root={root} session={session}");
     SpawnPlan::Refused {
@@ -1776,7 +1528,7 @@ fn sandbox_setup_refusal(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn escalation_refused(refusal: EscalationRefusal) -> SpawnPlan {
     let class = refusal.class();
     SpawnPlan::Refused {
@@ -2053,24 +1805,7 @@ fn build_native_profile(
         }
         shell_write_deny.extend(managed_paths);
 
-        let mut cache_roots = vec![
-            home.join(".cargo/registry"),
-            home.join(".cargo/git"),
-            home.join(".rustup/downloads"),
-            home.join(".npm"),
-            home.join(".bun/install/cache"),
-            home.join(".cache/pip"),
-            home.join(".cache/uv"),
-            home.join(".cache/go-build"),
-            home.join(".gradle/caches"),
-            home.join(".m2/repository"),
-        ];
-        #[cfg(target_os = "macos")]
-        cache_roots.extend([
-            home.join("Library/Caches/pip"),
-            home.join("Library/Caches/uv"),
-            home.join("Library/Caches/go-build"),
-        ]);
+        let mut cache_roots = worker_reads::default_cache_roots(&home);
         #[cfg(test)]
         cache_roots.extend(candidate_snapshot::cache_candidates());
         cache_roots.retain(|path| profile_candidate_is_dir(path));
@@ -2555,7 +2290,7 @@ fn relaxed_compile_environment_key(key: &str) -> bool {
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn sccache_server_ports(configured: Option<&str>) -> Vec<u16> {
     let mut ports = vec![4226];
     if let Some(port) = configured.and_then(|value| value.parse::<u16>().ok()) {
@@ -2586,20 +2321,6 @@ struct WorkerJailGrants {
     /// sit in a private store, whose own deny already blocks other writes.
     read_dirs: Vec<PathBuf>,
 }
-
-/// Cargo's lock and global-cache tracking files at the root of CARGO_HOME. The
-/// directory itself also holds `bin` and `config.toml`, which stay read-only:
-/// a shell that could rewrite them could run code outside the sandbox later.
-
-#[cfg(unix)]
-const CARGO_HOME_FILES: &[&str] = &[
-    ".package-cache",
-    ".package-cache-mutate",
-    ".global-cache",
-    ".global-cache-journal",
-    ".global-cache-wal",
-    ".global-cache-shm",
-];
 
 /// What a jailed worker's shell may write outside its worktree. Every entry
 /// comes from operator configuration: the AFT process environment, cargo
@@ -5301,13 +5022,15 @@ fn isolated_environment_for_plan(
     }
     match plan.policy() {
         SpawnPlan::Host { environment, .. } => Some(environment.clone()),
+        #[cfg(windows)]
+        SpawnPlan::WindowsHost(invocation) => Some(invocation.environment().clone()),
         SpawnPlan::Launcher {
             profile,
             launcher_path,
             task_launcher,
         } => {
             let mut environment =
-                sandboxed_child_environment(request_environment, &profile.temp_dir);
+                crate::agent_child_env::launcher_environment(request_environment, profile);
             crate::pinned_executable::task_environment(
                 task_launcher.as_deref().unwrap_or(launcher_path),
                 &mut environment,
@@ -5486,7 +5209,7 @@ pub(crate) fn completion_secrets(
     }
 }
 
-fn sandboxed_child_environment(
+pub(crate) fn sandboxed_child_environment(
     request_environment: &HashMap<String, String>,
     temp_dir: &Path,
 ) -> ChildEnvironment {
@@ -5713,6 +5436,8 @@ fn command_argv_for_plan(
             Ok((program.to_os_string(), args.to_vec(), None))
         }
         SpawnPlan::Refused { code, .. } => Err((*code).to_string()),
+        #[cfg(windows)]
+        SpawnPlan::WindowsHost(_) => Err(windows_mxc::INTERACTIVE_UNSUPPORTED.to_owned()),
         SpawnPlan::Launcher {
             profile,
             launcher_path,
@@ -7337,7 +7062,7 @@ mod policy_tests {
     }
 
     #[test]
-    fn windows_relaxed_profile_runs_unenforced_but_strict_refuses() {
+    fn legacy_platform_plan_without_a_native_backend() {
         assert_eq!(
             platform_sandbox_plan(SandboxMode::Standard, RequestedSandboxTier::Native, false),
             Some(SpawnPlan::Unenforced {
@@ -7694,8 +7419,24 @@ mod policy_tests {
             .contains("host escalation"));
     }
 
+    fn with_default_worker_modes(run: impl Fn(SandboxMode)) {
+        #[cfg(not(windows))]
+        run(SandboxMode::Standard);
+        #[cfg(windows)]
+        for (support, mode) in [
+            (windows_mxc::Support::Available, SandboxMode::Standard),
+            (windows_mxc::Support::LauncherMissing, SandboxMode::Off),
+        ] {
+            windows_mxc::with_test_support(support, || run(mode));
+        }
+    }
+
     #[test]
     fn sandbox_profile_roles_and_unverified_routes_resolve_before_spawning() {
+        with_default_worker_modes(assert_sandbox_profile_roles_and_unverified_routes);
+    }
+
+    fn assert_sandbox_profile_roles_and_unverified_routes(default_worker: SandboxMode) {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path().to_path_buf());
         ctx.update_config(|config| config.sandbox = crate::config::SandboxConfig::default());
@@ -7706,7 +7447,7 @@ mod policy_tests {
         with_worker_jail(true, || {
             assert_eq!(
                 effective_sandbox_mode(&ctx, &AuthenticatedPrincipal::FirstParty),
-                SandboxMode::Standard
+                default_worker
             )
         });
         ctx.update_config(|config| config.sandbox.profile.worker = SandboxMode::Off);
@@ -7748,6 +7489,10 @@ mod policy_tests {
 
     #[test]
     fn trusted_direct_non_mcp_harness_preserves_role_profiles() {
+        with_default_worker_modes(assert_trusted_direct_role_profiles);
+    }
+
+    fn assert_trusted_direct_role_profiles(default_worker: SandboxMode) {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path().to_path_buf());
         ctx.update_config(|config| config.sandbox = crate::config::SandboxConfig::default());
@@ -7762,10 +7507,7 @@ mod policy_tests {
         };
         assert_eq!(effective_sandbox_mode(&ctx, &principal), SandboxMode::Off);
         with_worker_jail(true, || {
-            assert_eq!(
-                effective_sandbox_mode(&ctx, &principal),
-                SandboxMode::Standard
-            );
+            assert_eq!(effective_sandbox_mode(&ctx, &principal), default_worker);
         });
         ctx.update_config(|config| config.sandbox.profile.head = SandboxMode::Strict);
         assert_eq!(
@@ -7851,8 +7593,11 @@ mod policy_tests {
         use std::os::unix::process::ExitStatusExt;
         use std::process::Stdio;
         use std::sync::{Arc, Barrier};
+        use std::time::{SystemTime, UNIX_EPOCH};
 
         const ITERATIONS: usize = 32;
+        // Use the system executable directly so no copied test fixture is involved in exec.
+        const SYSTEM_TRUE: &str = "/usr/bin/true";
         let fixture = tempfile::tempdir().unwrap();
         let project = fixture.path().join("project");
         let task_io = fixture
@@ -7894,6 +7639,13 @@ mod policy_tests {
         let detached = {
             let barrier = Arc::clone(&barrier);
             std::thread::spawn(move || {
+                let test_pid = std::process::id();
+                let unix_ms = || {
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis()
+                };
                 barrier.wait();
                 for iteration in 0..ITERATIONS {
                     let exit = tempfile::tempfile().unwrap();
@@ -7905,20 +7657,39 @@ mod policy_tests {
                         false,
                     )
                     .unwrap();
-                    let mut command = Command::new("/usr/bin/true");
+                    let mut command = Command::new(SYSTEM_TRUE);
                     apply_marker_fd_allowlist(&mut command, exit.as_raw_fd(), failure.as_raw_fd())
                         .unwrap();
-                    let status = command
+                    let mut child = command
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
-                        .status()
-                        .unwrap();
+                        .spawn()
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "marker child iteration {iteration}: {SYSTEM_TRUE} \
+                                 test_pid={test_pid} unix_ms={}: spawn failed: {error}",
+                                unix_ms(),
+                            )
+                        });
+                    let pid = child.id();
+                    let failure_context = || {
+                        format!(
+                            "marker child iteration {iteration}: {SYSTEM_TRUE} \
+                             pid={pid} test_pid={test_pid} unix_ms={}",
+                            unix_ms(),
+                        )
+                    };
+                    let status = child.wait().unwrap_or_else(|error| {
+                        panic!("{}: wait failed: {error}", failure_context())
+                    });
+                    if status.signal() == Some(libc::SIGKILL) {
+                        panic!("{}: killed by SIGKILL (cause unknown)", failure_context());
+                    }
                     assert!(
                         status.success(),
-                        "marker child iteration {iteration}: {status}; code={:?}, signal={:?}",
-                        status.code(),
-                        status.signal(),
+                        "{}: unexpected exit: {status}",
+                        failure_context()
                     );
                 }
             })
@@ -7938,7 +7709,7 @@ mod policy_tests {
                         .unwrap();
                     let mut child = pair
                         .slave
-                        .spawn_command(CommandBuilder::new("/usr/bin/true"))
+                        .spawn_command(CommandBuilder::new(SYSTEM_TRUE))
                         .unwrap();
                     child.wait().unwrap();
                 }
@@ -8319,6 +8090,7 @@ mod policy_tests {
             &project.join(".aft-test-storage"),
             "test-session",
             now,
+            |_| None,
         )
         .unwrap()
     }
@@ -8926,50 +8698,6 @@ mod policy_tests {
         assert!(refuse_store_overlap(&descendant, &canonical_session, &canonical_io).is_err());
         let allowed = profile(base.path(), io);
         assert!(refuse_store_overlap(&allowed, &canonical_session, &canonical_io).is_ok());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn enabled_host_request_is_refused_on_windows_without_a_grant() {
-        let project = tempfile::tempdir().unwrap();
-        let ctx = context(project.path().to_path_buf());
-        let plan = resolve_sandbox_spawn(
-            &ctx,
-            &AuthenticatedPrincipal::FirstParty,
-            RequestedSandboxTier::Host,
-            SandboxTaskKind::BashForeground,
-            project.path(),
-            None,
-        );
-        assert_eq!(plan.refusal_code(), Some("sandbox_unavailable"));
-        assert_eq!(
-            plan.refusal_message(),
-            Some(
-                "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."
-            )
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn enabled_native_tier_is_refused_on_windows() {
-        let project = tempfile::tempdir().unwrap();
-        let ctx = context(project.path().to_path_buf());
-        let plan = resolve_sandbox_spawn(
-            &ctx,
-            &AuthenticatedPrincipal::FirstParty,
-            RequestedSandboxTier::Native,
-            SandboxTaskKind::BashForeground,
-            project.path(),
-            None,
-        );
-        assert_eq!(plan.refusal_code(), Some("sandbox_unavailable"));
-        assert_eq!(
-            plan.refusal_message(),
-            Some(
-                "This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."
-            )
-        );
     }
 }
 

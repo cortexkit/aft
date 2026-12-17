@@ -12,7 +12,7 @@ use subc_protocol::{
 
 use super::health::{
     dependencies::{Condition, BUS_DETAIL, BUS_UNREACHABLE},
-    FINDINGS_SNAPSHOT_MAX_AGE_MS,
+    FINDINGS_SNAPSHOT_MAX_AGE_MS, HEALTH_BUILD_STALL_MS,
 };
 
 pub(super) const OPERATION: &str = "diagnostics.findings";
@@ -51,7 +51,7 @@ enum Severity {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub(super) struct Finding {
+pub struct Finding {
     check: String,
     key: String,
     severity: Severity,
@@ -316,20 +316,20 @@ fn root_key(root: &Value) -> String {
     format!("{:x}", Sha256::digest(label.as_bytes()))
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 #[derive(Clone, Copy)]
 struct RootScanClock {
     elapsed: Duration,
     budget: Option<Duration>,
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 thread_local! {
     static ROOT_SCAN_CLOCK_FOR_TEST: std::cell::Cell<Option<RootScanClock>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
-pub(super) fn with_root_scan_clock_for_test<T>(
+#[cfg(feature = "test-hooks")]
+pub fn with_root_scan_clock_for_test<T>(
     elapsed: Duration,
     budget: Option<Duration>,
     run: impl FnOnce() -> T,
@@ -355,9 +355,9 @@ pub(super) fn from_health(
 ) -> Vec<Finding> {
     let started_at = Instant::now();
     let budget = Duration::from_millis(20);
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     let clock = ROOT_SCAN_CLOCK_FOR_TEST.get();
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     let budget = clock.and_then(|clock| clock.budget).unwrap_or(budget);
     let deadline = started_at + budget;
     from_health_with_budget(
@@ -368,7 +368,7 @@ pub(super) fn from_health(
         index_plane_outages,
         || {
             let now = Instant::now();
-            #[cfg(test)]
+            #[cfg(feature = "test-hooks")]
             let now = clock.map_or(now, |clock| started_at + clock.elapsed);
             now >= deadline
         },
@@ -424,6 +424,7 @@ fn from_health_with_budget(
         None => findings.push(unknown("semantic_backend", "backend_state_unmeasured", now)),
     }
     if let Some(roots) = metrics["roots"].as_array() {
+        let mut roots_in_grace = 0;
         'roots: for (index, root) in roots.iter().enumerate() {
             // Count the current root too if its evidence scan was interrupted.
             let unexamined = roots.len() - index;
@@ -450,12 +451,32 @@ fn from_health_with_budget(
                 }
             }
             let evidence = &root["diagnostics_evidence"];
-            if root["state"] == "busy" || !evidence.is_object() {
-                findings.push(unknown(
-                    "root_health",
-                    &format!("{key}/busy_or_unhosted"),
-                    now,
-                ));
+            let busy = root["state"] == "busy";
+            if busy || !evidence.is_object() {
+                let elapsed = root["diagnostics_unavailable_elapsed_ms"]
+                    .as_u64()
+                    .unwrap_or(0);
+                // Bind and cold index construction can delay health evidence.
+                // Use the same grace period as the callgraph build stall check.
+                if elapsed >= HEALTH_BUILD_STALL_MS {
+                    let reason = if busy { "busy" } else { "unhosted" };
+                    findings.push(condition(
+                        "root_health",
+                        &format!("unavailable/{key}/busy_or_unhosted"),
+                        Severity::Warn,
+                        1,
+                        observed.saturating_sub(elapsed),
+                        now,
+                        &format!(
+                            "A root's health evidence has been unavailable for {} seconds.",
+                            elapsed / 1000
+                        ),
+                        vec![json!({"reason": reason, "elapsed_ms": elapsed})],
+                        "Read AFT health for roots still busy or not hosting evidence.",
+                    ));
+                } else {
+                    roots_in_grace += 1;
+                }
                 continue;
             }
             if root["cache_unavailable_reason"].as_str().is_some() {
@@ -524,6 +545,16 @@ fn from_health_with_budget(
                     now,
                 ));
             }
+        }
+        // If every root was unmeasured but still inside the grace period, no
+        // per-root warning or scan deadline reported the gap.
+        if !roots.is_empty() && roots_in_grace == roots.len() {
+            findings.push(Finding {
+                severity: Severity::Warn,
+                count: roots.len() as u64,
+                summary: "AFT could not measure health evidence for any root.".to_owned(),
+                ..unknown("root_health", "all_roots_unmeasured", now)
+            });
         }
     } else {
         findings.push(unknown("root_health", "roots_unmeasured", now));
@@ -824,6 +855,82 @@ mod tests {
             findings[0].summary,
             "AFT could not determine this check from its recorded evidence."
         );
+    }
+
+    #[test]
+    fn diagnostics_findings_briefly_busy_root_does_not_warn() {
+        let mut metrics = healthy_metrics();
+        let mut busy = metrics["roots"][0].clone();
+        busy["project_root"] = json!("/private/busy");
+        busy["state"] = json!("busy");
+        busy["diagnostics_unavailable_elapsed_ms"] = json!(599_999);
+        metrics["roots"].as_array_mut().unwrap().push(busy);
+        // The age of a cached observation does not add to the measured outage.
+        let findings =
+            from_health_with_budget(&metrics, Some(1_000), None, 1_000_000, &[], || false);
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+    }
+
+    #[test]
+    fn diagnostics_findings_persistently_busy_root_warns_with_observed_duration() {
+        let mut metrics = healthy_metrics();
+        let root = &mut metrics["roots"][0];
+        root["state"] = json!("busy");
+        root["diagnostics_unavailable_elapsed_ms"] = json!(601_000);
+        let expected_key = format!("unavailable/{}/busy_or_unhosted", root_key(root));
+        let findings =
+            from_health_with_budget(&metrics, Some(1_000), None, 1_000_000, &[], || false);
+        let [finding] = findings.as_slice() else {
+            panic!("expected one finding, got {findings:?}");
+        };
+        assert_eq!(
+            (finding.check.as_str(), finding.key.as_str()),
+            ("root_health", expected_key.as_str())
+        );
+        assert_eq!(finding.severity, Severity::Warn);
+        assert_eq!(finding.first_seen_ms, 398_000);
+        assert_eq!(finding.samples[0]["elapsed_ms"], 601_000);
+        assert!(finding.summary.contains("601 seconds"), "{finding:?}");
+    }
+
+    #[test]
+    fn diagnostics_findings_missing_evidence_uses_same_grace_as_busy() {
+        let mut metrics = healthy_metrics();
+        // A standing root without an actor can still have a ready state row.
+        let unhosted = json!({"project_root": "/private/unhosted", "state": "ready",
+            "diagnostics_unavailable_elapsed_ms": 1_000});
+        metrics["roots"].as_array_mut().unwrap().push(unhosted);
+        assert!(snapshot(&metrics).is_empty());
+
+        metrics["roots"][1]["diagnostics_unavailable_elapsed_ms"] = json!(600_000);
+        let findings = snapshot(&metrics);
+        let [finding] = findings.as_slice() else {
+            panic!("expected one finding, got {findings:?}");
+        };
+        assert_eq!(finding.check, "root_health");
+        assert_eq!(finding.severity, Severity::Warn);
+        assert_eq!(finding.samples[0]["reason"], "unhosted");
+        assert_eq!(finding.samples[0]["elapsed_ms"], 600_000);
+    }
+
+    #[test]
+    fn diagnostics_findings_wholly_unmeasured_fleet_still_warns() {
+        let mut metrics = healthy_metrics();
+        metrics["roots"][0]["state"] = json!("busy");
+        let findings = snapshot(&metrics);
+        let [finding] = findings.as_slice() else {
+            panic!("expected one finding, got {findings:?}");
+        };
+        assert_eq!(finding.key, "unavailable/all_roots_unmeasured");
+        assert_eq!(finding.severity, Severity::Warn);
+
+        metrics["roots"] = json!([]);
+        assert!(snapshot(&metrics).is_empty());
+        metrics["roots"] = Value::Null;
+        let findings = snapshot(&metrics);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].key, "unavailable/roots_unmeasured");
+        assert_eq!(findings[0].severity, Severity::Error);
     }
 
     #[test]

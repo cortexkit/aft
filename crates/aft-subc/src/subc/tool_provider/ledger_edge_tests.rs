@@ -6,6 +6,7 @@ use super::*;
 use crate::db::call_ledger::{self as ledger, Key, RecordedFrame, State};
 use crate::executor::Lane;
 use crate::subc::*;
+use aft_engine::test_bridge::display_data::AppContextTestExt as _;
 use std::sync::Arc;
 
 fn ledger_ctx(dir: &tempfile::TempDir) -> Arc<crate::context::AppContext> {
@@ -27,6 +28,7 @@ fn ledger_call(root: &ProjectRootId, key: &Key, shell: bool, detached: bool) -> 
         yieldable: None,
         yielded: false,
         expires_at: Instant::now() + Duration::from_secs(60),
+        custody_identity: None,
     }
 }
 
@@ -141,8 +143,7 @@ struct Attaching {
     key: Key,
 }
 
-/// Admits keyed call corr 7, so later requests with the same key attach to it.
-async fn admitted_call(name: &str) -> Attaching {
+fn ledger_edge_fixture(name: &str) -> Attaching {
     let (dir, root) = test_support::test_root(name);
     let ctx = ledger_ctx(&dir);
     let executor = Arc::new(crate::context::Executor::new());
@@ -150,17 +151,9 @@ async fn admitted_call(name: &str) -> Attaching {
     let mut identity = test_support::route_identity(&root, "session");
     Arc::get_mut(&mut identity.0).unwrap().role = RouteRole::ToolProviderV1;
     let routes = HashMap::from([(route_key(42, 1), identity)]);
-    let (edge, mut ready) = LedgerEdge::new();
+    let (edge, ready) = LedgerEdge::new();
     let (writer, replies) = tokio::sync::mpsc::channel(64);
     let metrics = Arc::new(DispatchPathMetrics::new());
-    assert!(edge
-        .defer(keyed_read(7, name), &routes, &executor, &writer, &metrics)
-        .is_ok());
-    let admitted = tokio::time::timeout(Duration::from_secs(30), ready.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(admitted.frame.header.corr, 7);
     let key = LedgerEdge::key(routes.get(&route_key(42, 1)).unwrap(), name);
     Attaching {
         _dir: dir,
@@ -174,6 +167,18 @@ async fn admitted_call(name: &str) -> Attaching {
         metrics,
         key,
     }
+}
+
+/// Admits keyed call corr 7, so later requests with the same key attach to it.
+async fn admitted_call(name: &str) -> Attaching {
+    let mut call = ledger_edge_fixture(name);
+    call.attach(7);
+    let admitted = tokio::time::timeout(Duration::from_secs(30), call.ready.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(admitted.frame.header.corr, 7);
+    call
 }
 
 impl Attaching {
@@ -195,6 +200,116 @@ impl Attaching {
         let conn = db.lock().unwrap();
         change(&conn);
     }
+
+    fn admit_with_database_wait(
+        &self,
+        frame: DecodedFrame,
+        waits: &mut persistence::DatabaseWaits,
+    ) {
+        assert!(self
+            .edge
+            .defer_after_step(
+                frame,
+                &self.routes,
+                &self.executor,
+                &self.writer,
+                &self.metrics,
+                LedgerPrerequisites {
+                    step_resume: None,
+                    database_waits: Some(waits),
+                },
+            )
+            .is_ok());
+    }
+}
+
+#[tokio::test]
+async fn keyed_read_waits_for_database_notification_before_durable_admission() {
+    let mut call = ledger_edge_fixture("read-during-open");
+    // Nothing is scheduled to finish the open until the test publishes readiness.
+    call.ctx.mark_database_runtime_initializing_for_test();
+    let mut waits = persistence::DatabaseWaits::default();
+    call.admit_with_database_wait(keyed_read(7, &call.key.call_key), &mut waits);
+    assert!(
+        !waits.is_empty(),
+        "the read must park while persistence opens"
+    );
+    assert!(row(&call.ctx, &call.key).is_none());
+    assert!(call.ready.try_recv().is_err());
+    assert!(call.replies.try_recv().is_err());
+
+    call.ctx.finish_database_runtime(Ok(()));
+    let frame = tokio::time::timeout(Duration::from_secs(2), waits.next())
+        .await
+        .expect("readiness must wake the call before the three-second budget");
+    call.admit_with_database_wait(frame, &mut waits);
+    let admitted = tokio::time::timeout(Duration::from_secs(30), call.ready.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(admitted.frame.header.corr, 7);
+    assert_eq!(
+        row(&call.ctx, &call.key).unwrap().state,
+        State::DispatchStarted
+    );
+    assert!(waits.is_empty());
+    assert!(call.replies.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn keyed_read_database_open_budget_expires_before_admission() {
+    let mut call = ledger_edge_fixture("read-open-deadline");
+    call.ctx.mark_database_runtime_initializing_for_test();
+    let mut waits = persistence::DatabaseWaits::default();
+    let mut frame = keyed_read(7, &call.key.call_key);
+    frame.phase_trace = PhaseTrace::new(tokio::time::Instant::now().into_std());
+    call.admit_with_database_wait(frame, &mut waits);
+    assert!(!waits.is_empty());
+    assert!(tokio::time::timeout(Duration::from_secs(2), waits.next())
+        .await
+        .is_err());
+    let frame = tokio::time::timeout(Duration::from_secs(2), waits.next())
+        .await
+        .expect("the read must resume after three seconds even if the store never opens");
+    call.admit_with_database_wait(frame, &mut waits);
+    assert!(waits.is_empty(), "an expired wait must not park again");
+
+    let reply = next_frame(&mut call.replies).await;
+    assert_eq!(reply.frame.header.corr, 7);
+    let result: Value = serde_json::from_slice(&reply.frame.body).unwrap();
+    let refusal = &result["structuredContent"];
+    assert_eq!(refusal["code"], "database_initializing");
+    assert_eq!(refusal["retryable"], true);
+    assert_eq!(refusal["message"], "Project persistence is still initializing after route bind; retry the tool shortly. No tool operation was performed.");
+    assert!(call.ready.try_recv().is_err());
+    assert!(row(&call.ctx, &call.key).is_none());
+}
+
+#[tokio::test]
+async fn keyed_read_database_waits_are_owned_by_stop_and_drain() {
+    let mut call = ledger_edge_fixture("read-open-stop-drain");
+    call.ctx.mark_database_runtime_initializing_for_test();
+    let mut waits = persistence::DatabaseWaits::default();
+    let owner =
+        cortexkit_role_tool_provider::stop_session::SessionKey::new("direct", "runner", "session");
+    let frame = |corr| {
+        let mut frame = keyed_read(corr, &call.key.call_key);
+        frame.phase_trace.set_stop_owner(Some(owner.clone()));
+        frame
+    };
+    call.admit_with_database_wait(frame(7), &mut waits);
+    let stopped = waits.stop_for_owner(&owner);
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(stopped[0].1, 7);
+
+    call.admit_with_database_wait(frame(8), &mut waits);
+    let drained = waits.drain_for_module_drain().unwrap();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].header.corr, 8);
+    assert!(waits.held_since().is_empty());
+    assert!(row(&call.ctx, &call.key).is_none());
+    assert!(call.ready.try_recv().is_err());
+    assert!(call.replies.try_recv().is_err());
 }
 
 fn recorded(text: &str) -> RecordedFrame {
@@ -271,7 +386,7 @@ async fn detached_terminal_whose_projection_fails_still_settles_its_row() {
 }
 
 #[tokio::test]
-async fn detached_terminal_does_not_hold_other_routes_behind_a_running_read() {
+async fn bash_drain_detaches_ledger_before_reply_and_goodbye() {
     let (dir, root) = test_support::test_root("detach-behind-read");
     let ctx = ledger_ctx(&dir);
     let executor = Arc::new(crate::context::Executor::new());
@@ -287,17 +402,14 @@ async fn detached_terminal_does_not_hold_other_routes_behind_a_running_read() {
     let metrics = Arc::new(DispatchPathMetrics::new());
     let (actual, mut socket) = tokio::sync::mpsc::channel(8);
     let (writer, proxy) = edge.proxy(actual, executor.clone(), metrics.clone());
-    let detached = build_error_frame(
-        PROTOCOL_VERSION,
-        42,
-        3,
-        7,
-        control_flags(),
-        "detached",
-        "request detached",
-    )
-    .unwrap();
-    send_reliable_writer_frame(&writer, &metrics, detached, "test")
+    let route = route_key(42, 3);
+    let mut identity = test_support::route_identity(&root, "session");
+    let bind = Arc::get_mut(&mut identity.0).unwrap();
+    bind.role = RouteRole::ToolProviderV1;
+    bind.tool_result_body = true;
+    drain_bash(&ctx, &metrics, &writer, route, identity).await;
+    let goodbye = build_goodbye_frame(PROTOCOL_VERSION, 42, 3, 0).unwrap();
+    send_reliable_writer_frame(&writer, &metrics, goodbye, "test")
         .await
         .unwrap();
     send_reliable_writer_frame(&writer, &metrics, response(50, 1, 9, json!({})), "test")
@@ -308,13 +420,209 @@ async fn detached_terminal_does_not_hold_other_routes_behind_a_running_read() {
     assert_eq!((first.header.channel, first.header.corr), (50, 9));
     release.send(()).unwrap();
     read.await.unwrap();
-    let second = next_frame(&mut socket).await;
+    let mut second = next_frame(&mut socket).await;
     assert_eq!(
         (second.header.channel, second.header.corr, second.header.ty),
-        (42, 7, FrameType::Error)
+        (42, 7, FrameType::Response)
+    );
+    second.prepare_client_delivery().unwrap();
+    let result: Value = serde_json::from_slice(second.body()).unwrap();
+    assert!(result.get("held").is_none(), "{result}");
+    assert_ne!(result["isError"], true, "{result}");
+    let message = result["content"][0]["text"].as_str().unwrap();
+    assert_eq!(message, DRAIN_MESSAGE);
+    assert_eq!(result["structuredContent"]["task_id"], DRAIN_TASK);
+    assert_eq!(result["structuredContent"]["status"], "running");
+    assert_eq!(result["structuredContent"]["output"], message);
+    assert_eq!(result["structuredContent"]["mode"], "pipes");
+    let row = row(&ctx, &key).unwrap();
+    assert_eq!(row.state, State::DispatchStarted);
+    let db = ctx.db().unwrap();
+    assert!(db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT recovered FROM call_ledger WHERE carrier=?1 AND call_key=?2",
+            rusqlite::params![key.carrier, key.call_key],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap());
+    assert_eq!(next_frame(&mut socket).await.header.ty, FrameType::Goodbye);
+    drop(writer);
+    proxy.await.unwrap();
+}
+
+const DRAIN_TASK: &str = "bash-00000000000000aa";
+const DRAIN_MESSAGE: &str = "call detached; command still running in the background as bash-00000000000000aa. A completion reminder will be delivered automatically; use bash_status({ taskId: \"bash-00000000000000aa\" }) to inspect output or bash_kill({ taskId: \"bash-00000000000000aa\" }) to terminate.\nDetached because AFT is restarting.\nThis task has no kill deadline.";
+
+async fn drain_bash(
+    ctx: &crate::context::AppContext,
+    metrics: &DispatchPathMetrics,
+    writer: &WriterSender,
+    route: RouteChannel,
+    identity: RouteIdentity,
+) {
+    let registry = ctx.bash_background();
+    metrics.held_bash_calls.insert(route, 7);
+    metrics
+        .held_bash_calls
+        .set_phase(route, 7, drain::BashHoldPhase::Foreground);
+    metrics.held_bash_calls.set_detach_target(
+        route,
+        7,
+        drain::BashDetachTarget {
+            reply_cache: registry.drain_reply_cache(DRAIN_TASK, &identity.session),
+            run_scoped: false,
+            task_id: DRAIN_TASK.into(),
+            session_id: identity.session.clone(),
+            wait_mode: false,
+            worker_session: false,
+            server_completion: true,
+            late_results: identity.held_reply,
+            registry: registry.clone(),
+            request_id: "bash-at-restart".into(),
+            ver: PROTOCOL_VERSION,
+            flags: control_flags(),
+            format_context: Default::default(),
+        },
+    );
+    assert_eq!(
+        bash::answer_held_bash_calls_from_module_loop(
+            writer,
+            &HashMap::from([(route, identity)]),
+            metrics,
+            true,
+        )
+        .await
+        .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn bash_drain_preserves_the_bridge_detached_error() {
+    let (_dir, root) = test_support::test_root("bridge-drain-detach");
+    let ctx = test_support::test_ctx();
+    let metrics = DispatchPathMetrics::new();
+    let (writer, mut socket) = tokio::sync::mpsc::channel(8);
+    drain_bash(
+        &ctx,
+        &metrics,
+        &writer,
+        route_key(42, 3),
+        test_support::route_identity(&root, "session"),
+    )
+    .await;
+    let reply = next_frame(&mut socket).await;
+    assert_eq!(reply.header.ty, FrameType::Error);
+    assert_eq!(
+        serde_json::from_slice::<Value>(reply.body()).unwrap(),
+        json!({
+            "code": "detached", "message": DRAIN_MESSAGE,
+            "detail": {"task_id": DRAIN_TASK, "late_results": false},
+        })
+    );
+}
+
+#[tokio::test]
+async fn bash_drain_after_held_reply_preserves_the_one_late_result() {
+    crate::subc::lower_hooks::register();
+    let (dir, root) = test_support::test_root("bash-drain-after-held");
+    let ctx = ledger_ctx(&dir);
+    let executor = Arc::new(crate::context::Executor::new());
+    executor.register_actor(root.clone(), ctx.clone());
+    let key = fixture_key("already-held");
+    let route = route_key(42, 3);
+    let held = consent::held_frame(PROTOCOL_VERSION, route, 7, control_flags()).unwrap();
+    {
+        let db = ctx.db().unwrap();
+        let conn = db.lock().unwrap();
+        let scope = ledger::ScopeIdentity {
+            owner: key.carrier.clone(),
+            scope_ref: "session".into(),
+            scope_epoch: 1,
+        };
+        ledger::admit(&conn, &key, "digest", Some(&scope), State::Prepared).unwrap();
+        assert!(ledger::hold_permission(&conn, &key, &held.body, false).unwrap());
+        assert!(ledger::transition(&conn, &key, State::Prepared, State::Authorized).unwrap());
+        assert!(
+            ledger::transition(&conn, &key, State::Authorized, State::DispatchStarted).unwrap()
+        );
+        ledger::link_task(&conn, &key, DRAIN_TASK).unwrap();
+    }
+    let (edge, _) = LedgerEdge::new();
+    edge.calls
+        .lock()
+        .unwrap()
+        .insert((route, 7), ledger_call(&root, &key, true, false));
+    let metrics = Arc::new(DispatchPathMetrics::new());
+    let (out, mut socket) = tokio::sync::mpsc::channel(8);
+    let (writer, proxy) = edge.proxy(out, executor, metrics.clone());
+    send_reliable_writer_frame(&writer, &metrics, held, "test")
+        .await
+        .unwrap();
+    assert!(next_frame(&mut socket).await.held_reply);
+
+    let mut identity = test_support::route_identity(&root, "session");
+    let bind = Arc::get_mut(&mut identity.0).unwrap();
+    bind.role = RouteRole::ToolProviderV1;
+    bind.held_reply = true;
+    drain_bash(&ctx, &metrics, &writer, route, identity).await;
+    let goodbye = build_goodbye_frame(PROTOCOL_VERSION, 42, 3, 0).unwrap();
+    send_reliable_writer_frame(&writer, &metrics, goodbye, "test")
+        .await
+        .unwrap();
+    assert_eq!(
+        next_frame(&mut socket).await.header.ty,
+        FrameType::Goodbye,
+        "the route already saw its final held reply"
     );
     drop(writer);
     proxy.await.unwrap();
+    assert!(socket.recv().await.is_none());
+
+    let db = ctx.db().unwrap();
+    let conn = db.lock().unwrap();
+    let finished = recorded("command finished");
+    // The permission hold leaves settlement to the attached caller. Drain
+    // must switch settlement to the terminal task write without replying again.
+    let write = ledger::observe_task_with_tool_result_source(
+        &conn,
+        &key.carrier,
+        &key.call_key,
+        DRAIN_TASK,
+        Some(&finished),
+        "ok",
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        write.delivered_held_result,
+        "the already-held call must settle through its task"
+    );
+    let page: Value = serde_json::from_slice(
+        &ledger::late_results(
+            &conn,
+            &key.carrier,
+            "restart",
+            None,
+            None,
+            ledger::now_ms(),
+            1_000_000,
+        )
+        .unwrap()
+        .unwrap(),
+    )
+    .unwrap();
+    let entries = page["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{page}");
+    assert_eq!(entries[0]["kind"], "result");
+    assert_eq!(
+        entries[0]["result"]["content"][0]["text"],
+        "command finished"
+    );
+    assert!(entries[0]["result"].get("held").is_none());
 }
 
 #[tokio::test]
@@ -553,6 +861,7 @@ fn route_close_tells_attached_repeats_the_call_keeps_running() {
                 undispatched: None,
                 attached_repeat: attached,
                 stop_report: None,
+                custody_identity: None,
             },
         );
     }

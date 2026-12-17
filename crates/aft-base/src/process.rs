@@ -870,7 +870,9 @@ fn macos_group_walk(pgid: i32, describe: bool) -> Result<GroupWalk, LiveDescenda
 #[cfg(target_os = "macos")]
 use crate::fs_lock::macos_kinfo;
 #[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
-use crate::fs_lock::{MacosKinfo, P_WEXIT, SZOMB};
+use crate::fs_lock::SZOMB;
+#[cfg(all(test, target_os = "macos"))]
+use crate::fs_lock::{MacosKinfo, P_WEXIT};
 
 #[cfg(target_os = "macos")]
 fn macos_argv(pid: u32) -> Option<Vec<String>> {

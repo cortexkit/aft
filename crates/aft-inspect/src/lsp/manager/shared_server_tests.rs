@@ -168,6 +168,18 @@ fn ready_shared_proxy_disconnects_without_a_protocol_shutdown() {
 }
 
 #[test]
+fn ready_shared_proxy_exits_on_stdin_eof() {
+    let mut f = Fixture::new(ServerKind::Biome);
+    // On Unix the fake proxy will only exit on EOF, not the SIGTERM that
+    // ordinary process group shutdown sends before escalating to SIGKILL.
+    f.manager.set_extra_env("AFT_FAKE_LSP_IGNORE_SIGTERM", "1");
+    let mut client = f.start_ready();
+    client.shutdown().unwrap();
+    let status = client.child_exit_status().expect("proxy was not reaped");
+    assert!(status.success(), "proxy did not exit on EOF: {status}");
+}
+
+#[test]
 fn ready_normal_server_still_receives_shutdown_then_exit() {
     let mut f = Fixture::new(ServerKind::Go);
     let mut client = f.start_ready();

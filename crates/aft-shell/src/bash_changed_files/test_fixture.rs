@@ -33,6 +33,12 @@ pub fn event(journal: &Journal, root: &Path, name: &str, kind: notify::EventKind
     journal.event(&notify::Event::new(kind).add_path(root.join(name)));
 }
 
+#[cfg(all(unix, feature = "test-support"))]
+pub fn with_capture_for_spawn<T>(capture: Option<Arc<Capture>>, spawn: impl FnOnce() -> T) -> T {
+    let _capture = scope(capture);
+    spawn()
+}
+
 pub const OVERFLOW_TEXT: &str = OVERFLOW;
 pub const NOT_SHOWN_TEXT: &str = NOT_SHOWN;
 

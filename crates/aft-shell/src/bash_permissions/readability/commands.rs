@@ -19,6 +19,11 @@ pub(super) enum Assignment {
     Export,
 }
 
+pub(super) enum CommandCheck {
+    Full,
+    RecoverPaths,
+}
+
 impl Checker<'_> {
     pub(super) fn assignment(
         &mut self,
@@ -135,7 +140,12 @@ impl Checker<'_> {
         Some(())
     }
 
-    pub(super) fn command(&mut self, node: Node<'_>, local: bool) -> Option<()> {
+    pub(super) fn command(
+        &mut self,
+        node: Node<'_>,
+        local: bool,
+        mode: CommandCheck,
+    ) -> Option<()> {
         let head_node = node.child_by_field_name("name")?;
         let raw_head = text(head_node, self.source);
         // A whole `[` is literal; unlike a bracket pattern, it has no `]`.
@@ -254,11 +264,15 @@ impl Checker<'_> {
                     if !redirected {
                         return None;
                     }
-                } else if redirected || self.functions.contains("exec") {
-                    // Keep the redirect-only builtin model separate from an
-                    // argv launch. A shadowing function is not the builtin.
-                    return None;
                 } else {
+                    // The full check cannot model exec with both arguments and
+                    // redirects. When looking for literal outside paths, the
+                    // scanner checks redirect targets separately from argv.
+                    if (redirected && matches!(mode, CommandCheck::Full))
+                        || self.functions.contains("exec")
+                    {
+                        return None;
+                    }
                     // Exec can use a prefix PATH assignment for its program
                     // lookup. The delegated scan does not receive that PATH
                     // from the special builtin's prefix.

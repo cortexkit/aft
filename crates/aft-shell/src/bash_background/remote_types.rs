@@ -74,6 +74,7 @@ pub struct TaskSink {
     pub(super) stderr: fs::File,
     pub(super) unknown: Option<fs::File>,
     pub(super) dirty: DirtyOutput,
+    pub(super) written: output_progress::WrittenOutput,
     // Keep newly received byte counts and sequence numbers out of shared task
     // metadata until the files are synced. Cancellation also saves that metadata.
     pub(super) output_progress: OutputProgress,

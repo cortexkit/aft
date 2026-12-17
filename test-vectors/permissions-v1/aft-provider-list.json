@@ -67,6 +67,34 @@
         "scope_label": "read files in ~/Work/tools",
         "source": "head_policy",
         "subject_label": "~/Work/tools"
+      },
+      {
+        "card_ref": "el_project",
+        "granted_at_ms": 1000000,
+        "holder": {
+          "kind": "project",
+          "project_root": "/Users/person/Work/site"
+        },
+        "id": "aftg_000000000000000000000005",
+        "module": "aft",
+        "scope": "programs",
+        "scope_label": "Can run outside the sandbox: /opt/my tools/report, /opt/my tools/show\\raw",
+        "source": "person",
+        "subject_label": "site"
+      },
+      {
+        "card_ref": "el_project_and_worktrees",
+        "granted_at_ms": 1000000,
+        "holder": {
+          "kind": "project",
+          "project_root": "/Users/person/Work/site"
+        },
+        "id": "aftg_000000000000000000000006",
+        "module": "aft",
+        "scope": "programs",
+        "scope_label": "Can run outside the sandbox: /opt/my tools/report, /opt/my tools/show\\raw. Also in these checkouts: /Users/person/Work/site \"summer\", /Users/person/Work/site winter",
+        "source": "person",
+        "subject_label": "site"
       }
     ]
   },

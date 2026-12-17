@@ -1264,9 +1264,44 @@ fn fetch(plan: &Value) -> Value {
     request
 }
 
+fn catalog_before_runon_diagnostics(
+    body: Value,
+    route: &RouteIdentity,
+    ctx: &AppContext,
+    runon: bool,
+    confined: bool,
+) -> Value {
+    let (request, preset) = tool_provider::validate_catalog_request(body).unwrap();
+    // Reply custody contributes to the digest separately from whether the
+    // bash schema exposes `runon`, so the baseline must match the route.
+    let custody = route.role == tool_provider::RouteRole::ToolProviderV1
+        && tool_provider::supports_reply_custody(
+            flow_read::bind_principal_id(&route.spawn_principal),
+            route.scope.as_ref(),
+        );
+    let config = ctx.config();
+    tool_provider::catalog_for_route_with_override(
+        request,
+        preset,
+        &route.disabled_tools,
+        crate::bash_background::powershell_available(),
+        (runon, config.revision_reads),
+        config.bash.worker_wait_max_ms,
+        (confined, custody),
+        tool_provider::HeadSettings::from_config(&crate::config::Config::default()),
+        None,
+    )
+    .unwrap()
+    .answer
+}
+
 #[cfg(unix)]
 mod catalog_runon_log_tests {
     use super::*;
+    use crate::subc::remote_builds_presence::{with_test_presence, Presence, REMOVAL_GRACE};
+    use cortexkit_role_tool_provider::{call::ToolCallRequest, catalog::CatalogTool};
+    use std::time::{Duration, Instant};
+    use subc_client_rs::CatalogEntry;
 
     struct Case {
         _root: tempfile::TempDir,
@@ -1317,22 +1352,13 @@ mod catalog_runon_log_tests {
                 params.remove("remote_exec");
                 params.remove("confine");
             }
-            let (request, preset) = tool_provider::validate_catalog_request(request).unwrap();
-            let render = if confined(&self.ctx, &self.route).unwrap() {
-                tool_provider::catalog_for_confined_request
-            } else {
-                tool_provider::catalog_for_request
-            };
-            render(
+            catalog_before_runon_diagnostics(
                 request,
-                preset,
-                &self.route.disabled_tools,
-                crate::bash_background::powershell_available(),
+                &self.route,
+                &self.ctx,
                 offered,
-                self.ctx.config().revision_reads,
-                self.ctx.config().bash.worker_wait_max_ms,
+                confined(&self.ctx, &self.route).unwrap(),
             )
-            .unwrap()
         }
 
         fn check(
@@ -1550,6 +1576,181 @@ mod catalog_runon_log_tests {
         case.check("none", "absent", "complete", true);
     }
 
+    fn catalog_entry(id: &str, state: &str, provides: &[&str]) -> CatalogEntry {
+        serde_json::from_value(json!({
+            "module_id": id,
+            "state": state,
+            "roles": [],
+            "control_ops": [],
+            "capabilities": {
+                "provides": provides,
+                "requires": [{"capability": "exec-remote/v1", "need": "optional"}]
+            }
+        }))
+        .unwrap()
+    }
+
+    fn listed_provider(state: &str) -> CatalogEntry {
+        catalog_entry("alternate-runner", state, &["exec-remote/v1"])
+    }
+
+    fn restarting_without_declarations() -> CatalogEntry {
+        serde_json::from_value(json!({
+            "module_id": "alternate-runner",
+            "state": "restarting",
+            "roles": [],
+            "control_ops": []
+        }))
+        .unwrap()
+    }
+
+    fn fetch_with_presence(case: &Case, presence: &Presence) -> (Value, Vec<String>) {
+        with_test_presence(presence, || {
+            crate::logging::capture_log_lines(|| {
+                catalog(json!({"preset":"worker"}), &case.route, &case.ctx).unwrap()
+            })
+        })
+    }
+
+    fn offers_runon(answer: &Value) -> bool {
+        bash_catalog_entry(answer)["input_schema"]["properties"]
+            .get("runon")
+            .is_some()
+    }
+
+    #[test]
+    fn listed_provider_offers_runon_regardless_of_state() {
+        let case = Case::enabled();
+        for state in ["running", "restarting", "stopped"] {
+            let mut presence = Presence::default();
+            assert_eq!(
+                presence.observe(Some(&[listed_provider(state)]), Instant::now()),
+                None
+            );
+            assert!(
+                offers_runon(&fetch_with_presence(&case, &presence).0),
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn never_listed_withholds_runon_but_unknown_offers_it() {
+        let case = Case::enabled();
+        let mut presence = Presence::default();
+        let now = Instant::now();
+        assert!(offers_runon(&fetch_with_presence(&case, &presence).0));
+
+        let non_provider = catalog_entry("ck-motor", "running", &["exec-remote-submission-key/v1"]);
+        assert_eq!(presence.observe(Some(&[non_provider]), now), None);
+        let (absent, lines) = fetch_with_presence(&case, &presence);
+        assert!(!offers_runon(&absent));
+        assert!(
+            lines.iter().any(|line| line.contains("catalog runon:")
+                && line.contains("offered=false first_failed=remote_builds_absent")),
+            "{lines:?}"
+        );
+
+        assert_eq!(presence.observe(None, now), None);
+        assert!(offers_runon(&fetch_with_presence(&case, &presence).0));
+    }
+
+    #[test]
+    fn omitted_claims_are_unknown_without_a_known_provider() {
+        let case = Case::enabled();
+        let mut presence = Presence::default();
+        let now = Instant::now();
+        let incomplete = [
+            catalog_entry("other-module", "running", &[]),
+            restarting_without_declarations(),
+        ];
+        assert_eq!(presence.observe(Some(&incomplete), now), None);
+        assert!(offers_runon(&fetch_with_presence(&case, &presence).0));
+
+        assert_eq!(presence.observe(Some(&incomplete[..1]), now), None);
+        assert!(!offers_runon(&fetch_with_presence(&case, &presence).0));
+
+        assert_eq!(presence.observe(Some(&incomplete), now), None);
+        assert!(offers_runon(&fetch_with_presence(&case, &presence).0));
+    }
+
+    #[test]
+    fn listed_id_survives_omitted_claims_but_not_explicit_withdrawal() {
+        let case = Case::enabled();
+        let mut presence = Presence::default();
+        let now = Instant::now();
+        let undeclared = [restarting_without_declarations()];
+        assert_eq!(
+            presence.observe(Some(&[listed_provider("running")]), now),
+            None
+        );
+        assert_eq!(presence.observe(Some(&undeclared), now), None);
+        let later = now + REMOVAL_GRACE;
+        assert_eq!(presence.observe(Some(&undeclared), later), None);
+        assert!(offers_runon(&fetch_with_presence(&case, &presence).0));
+
+        let withdrawn = [catalog_entry("alternate-runner", "running", &[])];
+        assert_eq!(
+            presence.observe(Some(&withdrawn), later),
+            Some(REMOVAL_GRACE)
+        );
+        assert_eq!(
+            presence.observe(Some(&undeclared), later + REMOVAL_GRACE),
+            None
+        );
+        assert!(!offers_runon(&fetch_with_presence(&case, &presence).0));
+    }
+
+    #[test]
+    fn restart_and_reconnect_gaps_keep_runon_until_removal_is_confirmed() {
+        let case = Case::enabled();
+        let mut presence = Presence::default();
+        let start = Instant::now();
+        let provider = [listed_provider("running")];
+        assert_eq!(presence.observe(Some(&provider), start), None);
+        let (served, _) = fetch_with_presence(&case, &presence);
+        let served_bytes = serde_json::to_vec(&served).unwrap();
+        assert!(offers_runon(&served));
+
+        assert_eq!(presence.observe(Some(&[]), start), Some(REMOVAL_GRACE));
+        let before_grace = start + REMOVAL_GRACE - Duration::from_secs(1);
+        assert_eq!(
+            presence.observe(Some(&[]), before_grace),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(fetch_with_presence(&case, &presence).0, served);
+        assert_eq!(presence.observe(Some(&provider), before_grace), None);
+        assert_eq!(
+            presence.observe(Some(&[]), before_grace),
+            Some(REMOVAL_GRACE)
+        );
+
+        let reconnected = before_grace + REMOVAL_GRACE;
+        assert_eq!(presence.observe(None, before_grace), None);
+        assert_eq!(
+            presence.observe(Some(&[]), reconnected),
+            Some(REMOVAL_GRACE)
+        );
+        assert_eq!(fetch_with_presence(&case, &presence).0, served);
+        assert_eq!(
+            presence.observe(Some(&[]), reconnected + REMOVAL_GRACE),
+            None
+        );
+
+        let (refetched, _) = fetch_with_presence(&case, &presence);
+        assert!(!offers_runon(&refetched));
+        assert_ne!(refetched["catalog_digest"], served["catalog_digest"]);
+        assert_eq!(serde_json::to_vec(&served).unwrap(), served_bytes);
+
+        let bash: CatalogTool =
+            serde_json::from_value(bash_catalog_entry(&served).clone()).unwrap();
+        let mut call = ToolCallRequest::new("bash", json!({"command":"true", "runon":"linux"}));
+        call.schema_pin = Some(bash.schema_pin().encode().unwrap());
+        with_test_presence(&presence, || {
+            tool_provider::admit_arguments(&call, tool_provider::CallerRole::Worker, true).unwrap();
+        });
+    }
+
     #[test]
     fn head_uses_user_policy_not_worker_key_or_params() {
         let mut case = Case::enabled();
@@ -1602,18 +1803,8 @@ fn catalog_runon_log_platform_gate() {
     let storage = tempfile::tempdir().unwrap();
     let ctx = context(root.path(), storage.path(), None);
     let route = identity(root.path(), "catalog-diagnostic", 7, true);
-    let (request, preset) =
-        tool_provider::validate_catalog_request(json!({"preset":"worker"})).unwrap();
-    let before = tool_provider::catalog_for_request(
-        request,
-        preset,
-        &route.disabled_tools,
-        crate::bash_background::powershell_available(),
-        false,
-        ctx.config().revision_reads,
-        ctx.config().bash.worker_wait_max_ms,
-    )
-    .unwrap();
+    let before =
+        catalog_before_runon_diagnostics(json!({"preset":"worker"}), &route, &ctx, false, false);
     let (answer, lines) = crate::logging::capture_log_lines(|| {
         catalog(
             json!({"preset":"worker","params":{"remote_exec":{"enabled":true}}}),
@@ -2634,8 +2825,8 @@ async fn exec_remote_scope_drain_detaches_but_explicit_cancel_kills() {
     }
 }
 
-/// Answers one held server-completed call on `task` the way the module loop
-/// does once a drain's backstop is due, and returns the error body it sent.
+/// Returns the reply sent by the module loop when a drain can no longer wait
+/// for a foreground call to finish.
 #[cfg(unix)]
 async fn drained_detached_body(
     registry: &crate::bash_background::BgTaskRegistry,
@@ -2676,15 +2867,15 @@ async fn drained_detached_body(
             .unwrap(),
         1
     );
-    let frame = frames.recv().await.unwrap();
-    assert_eq!(frame.header.ty, FrameType::Error);
-    serde_json::from_slice(&frame.body).unwrap()
+    let mut frame = frames.recv().await.unwrap();
+    assert_eq!(frame.header.ty, FrameType::Response);
+    frame.prepare_client_delivery().unwrap();
+    serde_json::from_slice(frame.body()).unwrap()
 }
 
-/// A build-server call held when AFT restarts is answered `detached`. The
-/// runner shows the agent only that error's code and message, so the message
-/// names the task and its remote job: before the runner accepts the job, that
-/// its inputs are still being captured; after, the job ID and phase.
+/// The result on drain names the continuing build-server task: before the
+/// runner accepts the job, its inputs are still being captured; after, the
+/// result names the job ID and phase.
 #[cfg(unix)]
 #[tokio::test]
 async fn drained_remote_call_names_its_task_and_remote_job() {
@@ -2731,8 +2922,13 @@ async fn drained_remote_call_names_its_task_and_remote_job() {
     let capture_warning = crate::commands::bash_orchestrate::REMOTE_INPUT_CAPTURE_WARNING;
 
     let submitting = drained_detached_body(&registry, dir.path(), &task, 1).await;
-    assert_eq!(submitting["code"], "detached", "{submitting}");
-    let message = submitting["message"].as_str().unwrap();
+    assert_ne!(submitting["isError"], true, "{submitting}");
+    assert!(submitting.get("held").is_none(), "{submitting}");
+    assert!(
+        submitting.get("structuredContent").is_none(),
+        "{submitting}"
+    );
+    let message = submitting["content"][0]["text"].as_str().unwrap();
     assert!(
         message.starts_with(&format!(
             "call detached; command still running in the background as {task}. "
@@ -2762,7 +2958,7 @@ async fn drained_remote_call_names_its_task_and_remote_job() {
     .await
     .expect("the runner's Accepted record assigns a job ID");
     let accepted = drained_detached_body(&registry, dir.path(), &task, 2).await;
-    let message = accepted["message"].as_str().unwrap();
+    let message = accepted["content"][0]["text"].as_str().unwrap();
     assert!(
         message.contains(&format!(
             "\nDetached because AFT is restarting. Remote job: {}. Phase: {}.",

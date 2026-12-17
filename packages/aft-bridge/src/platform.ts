@@ -36,3 +36,5 @@ export const PLATFORM_ASSET_MAP: Record<string, string> = {
   "win32-arm64": "aft-win32-arm64.exe",
   "win32-x64": "aft-win32-x64.exe",
 };
+
+export const MXC_LAUNCHER_NAME = "aft-mxc-launch.exe";

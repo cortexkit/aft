@@ -170,3 +170,95 @@ fn bash_task_store_sweeps_count_opens_at_fleet_shape() {
     registry.cleanup_finished(Duration::from_secs(86_400));
     assert_eq!(open_attempts(work_counts::get()), 0);
 }
+
+/// Run alone with --ignored --nocapture. The synthetic store has the sampled
+/// session and task counts, with most metadata less than 24 hours old (and
+/// therefore ineligible for deletion). The older results are undelivered.
+/// Setup and teardown are untimed.
+#[cfg(unix)]
+#[test]
+#[ignore = "measurement: 26,220 saved task directories in 726 sessions"]
+fn scheduled_gc_fleet_cost_measurement() {
+    const TASKS: usize = 26_220;
+    const SESSIONS: usize = 726;
+    const RECENT: usize = 25_157;
+    let storage = tempfile::tempdir().unwrap();
+    let root = storage.path().join("bash-tasks");
+    let now = SystemTime::now();
+    for index in 0..TASKS {
+        let session = format!("fleet-{}", index % SESSIONS);
+        let id = format!("bash-{index:016x}");
+        let dir = session_tasks_dir(storage.path(), &session).join(&id);
+        let control = dir.join("control");
+        fs::create_dir_all(&control).unwrap();
+        fs::create_dir(dir.join("io")).unwrap();
+        let age_hours = if index < RECENT { 2 } else { 48 };
+        let time = now - Duration::from_secs(age_hours * 3600);
+        let mut metadata = PersistedTask::starting(
+            id,
+            session,
+            "true".into(),
+            storage.path().into(),
+            Some(storage.path().into()),
+            None,
+            false,
+            false,
+        );
+        metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
+        metadata.completion_delivered = false;
+        metadata.finished_at = Some(time.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64);
+        let json = control.join("metadata.json");
+        fs::write(&json, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        filetime::set_file_mtime(json, filetime::FileTime::from_system_time(time)).unwrap();
+    }
+    let root = canonicalized_path(&root);
+    let registry = BgTaskRegistry::default();
+    let tick = Instant::now();
+    let mut minute = 0;
+    for (lap, name) in [(1, "cold"), (2, "warm"), (3, "deep audit")] {
+        if lap == 3 {
+            // Move past the shallow interval without aging the fixtures.
+            minute += 60;
+        }
+        let first = minute;
+        let mut totals = [0; 5];
+        let mut cpu_ns = 0;
+        let mut wall_ns = 0;
+        loop {
+            work_counts::reset();
+            let wall = Instant::now();
+            let cpu = cleanup_phase_timing::cleanup_cpu_ns();
+            assert_eq!(
+                registry.scheduled_gc_persisted(
+                    storage.path(),
+                    tick + Duration::from_secs(minute * 60),
+                    || now
+                ),
+                Ok(0)
+            );
+            cpu_ns += cleanup_phase_timing::cleanup_cpu_ns() - cpu;
+            wall_ns += wall.elapsed().as_nanos();
+            minute += 1;
+            let counts = work_counts::get();
+            for (total, count) in totals.iter_mut().zip([
+                counts.gc_entries,
+                open_attempts(counts),
+                counts.stats,
+                counts.metadata_opens,
+                counts.metadata_reads,
+            ]) {
+                *total += count;
+            }
+            if gc_memo::persisted_gc_health_for(&root)
+                .unwrap()
+                .laps_completed
+                >= lap
+            {
+                break;
+            }
+            assert!(minute - first < 300, "did not finish {name} lap");
+        }
+        let passes = minute - first;
+        eprintln!("fleet GC {name}: {passes} passes, {:.1} µs CPU per pass, {:.1} µs wall per pass, lap totals [dir entries, open attempts, stats, metadata opens, metadata reads]={totals:?}", cpu_ns as f64 / (1000. * passes as f64), wall_ns as f64 / (1000. * passes as f64));
+    }
+}

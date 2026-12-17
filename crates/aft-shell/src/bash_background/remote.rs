@@ -60,7 +60,9 @@ pub(super) use source_cancel::unknown_remote_cancel_job;
 #[cfg(unix)]
 use std::ffi::OsStr;
 #[cfg(unix)]
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io;
+#[cfg(all(unix, test))]
+use std::io::Write;
 use std::path::PathBuf;
 #[cfg(unix)]
 pub(super) use terminal_proof::{
@@ -1076,9 +1078,7 @@ impl RemotePhase {
                 "waiting on the runner (ck-motor has not reported a queue position or any output yet)"
                     .to_string()
             }
-            Self::Queued { position } => format!(
-                "queued at position {position} on ck-motor (the position when the job was accepted; no output yet)"
-            ),
+            Self::Queued { .. } => "queued on ck-motor (no output yet)".to_string(),
             Self::QueueWait { elapsed_ms } => {
                 format!("queued on the runner ({} s)", elapsed_ms / 1000)
             }
@@ -1366,6 +1366,11 @@ impl TaskSink {
                 stdout: stdout_dirty,
                 stderr: stderr_dirty,
                 unknown: unknown_dirty,
+            },
+            written: output_progress::WrittenOutput {
+                stdout: Some(stdout_len),
+                stderr: Some(stderr_len),
+                unknown: Some(unknown_len),
             },
             output_progress: OutputProgress {
                 stdout_len,
@@ -1877,31 +1882,10 @@ impl OutputSink for TaskSink {
         Ok(())
     }
     fn output(&mut self, seq: u64, stream: OutputStream, bytes: &[u8]) -> io::Result<()> {
-        let stdout = stream == OutputStream::Stdout;
-        let offset = if stdout {
-            self.output_progress.stdout_len
-        } else {
-            self.output_progress.stderr_len
-        };
-        if self.drop_output_over_limit(seq, Some(&stream), offset, bytes.len() as u64)? {
-            return Ok(());
-        }
-        let file = if stdout {
-            &mut self.stdout
-        } else {
-            &mut self.stderr
-        };
-        file.seek(SeekFrom::Start(offset))?;
-        if stdout {
-            self.dirty.stdout = true;
-        } else {
-            self.dirty.stderr = true;
-        }
-        file.write_all(bytes)?;
-        file.set_len(offset + bytes.len() as u64)?;
-        self.progress(seq, Some(stream), offset + bytes.len() as u64)?;
-        let _ = self.registry.inner.wake_tx.try_send(());
-        Ok(())
+        self.write_single_output(seq, stream, bytes)
+    }
+    fn output_pass(&mut self, records: &[Output]) -> io::Result<usize> {
+        self.write_output_pass(records)
     }
     fn truncated(&mut self, before_seq: u64) -> io::Result<()> {
         self.truncate_output(before_seq, MissingRecords::NoLongerRetained)
@@ -1927,23 +1911,7 @@ impl OutputSink for TaskSink {
             return Ok(());
         }
         if !bytes.is_empty() {
-            if self.unknown.is_none() {
-                let layout = resolve_task_layout(&self.task.paths.session_dir, &self.task.task_id)?;
-                let name = OsStr::new("remote-unknown-output");
-                let file = match layout.dirs.io.open_new_file(name) {
-                    Ok(file) => file,
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        layout.dirs.io.open_file(name, true)?
-                    }
-                    Err(error) => return Err(error),
-                };
-                self.unknown = Some(file);
-            }
-            let file = self.unknown.as_mut().unwrap();
-            file.seek(SeekFrom::Start(offset))?;
-            self.dirty.unknown = true;
-            file.write_all(bytes)?;
-            file.set_len(offset + bytes.len() as u64)?;
+            self.write_unknown_output(offset, bytes)?;
         }
         self.progress(seq, None, offset + bytes.len() as u64)
     }
@@ -2299,8 +2267,8 @@ fn runon_write_refusal(command: &str, request: &RunRequest) -> Option<String> {
             if returned.contains(&target.path) {
                 return false;
             }
-            // Other formatter outputs remain protected by the server's read-only checkout.
-            if target.formatter_directory
+            // Other directory outputs remain protected by the server's read-only checkout.
+            if target.allows_returned_descendants
                 && returned
                     .iter()
                     .any(|path| path != &target.path && path.starts_with(&target.path))
@@ -2781,15 +2749,6 @@ impl BgTaskRegistry {
         let explicit_runon = launch.explicit_runon;
         timings.enter("workdir_repository_git");
         let request = environment.and_then(|environment| {
-            *task
-                .completion_secrets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(crate::log_redact::SecretValues::from_environment(
-                    environment.iter().map(|(key, value)| {
-                        (std::ffi::OsStr::new(key), std::ffi::OsStr::new(value))
-                    }),
-                ));
             let limit = hard_kill.limit();
             let timeout_seconds = limit
                 .as_secs()
@@ -2806,7 +2765,7 @@ impl BgTaskRegistry {
                     weight_hint: requested_vcpus,
                     memory_mib: launch.requested_memory_mib,
                     queue_wait_limit_s: matches!(hard_kill, super::super::HardKill::After(_))
-                        .then_some(timeout_seconds),
+                        .then_some(admission::queue_wait_limit_s(timeout_seconds)),
                     network: launch.requested_network.then_some(Network::Outbound),
                     return_paths: launch.return_paths,
                     ..Default::default()
@@ -2836,6 +2795,7 @@ impl BgTaskRegistry {
             append_environment_disclosure(&mut state.metadata);
             // Preflight checks all requested sibling paths, but Windows runners cannot mount them.
             if let Ok(request) = &mut request {
+                task.set_remote_completion_environment(&mut state.metadata, &request.env);
                 if request.platform == Some(Platform::Windows) {
                     state.metadata.omitted_windows_siblings = std::mem::take(&mut request.siblings);
                 }
@@ -2897,10 +2857,10 @@ impl BgTaskRegistry {
                 None => save_retry_request(task, &request)?,
             };
             Some(KeyedSubmission {
-                key: if previous.submission.is_some() {
-                    new_submission_key(&task.task_id)?
-                } else {
+                key: if previous.submission.is_none() && previous.terminal.is_none() {
                     format!("aft:{}", task.task_id)
+                } else {
+                    new_submission_key(&task.task_id)?
                 },
                 created_at_ms: unix_millis(),
                 request_digest: digest,
@@ -3644,7 +3604,7 @@ impl BgTaskRegistry {
             sink.sent_at = stream.sent_at();
             let first_attach_record = stream.is_attach() && !stream.received_frame();
             let result = tokio::select! {
-                result=stream.next(sink)=>result,
+                result=stream.next_output_pass(sink)=>result,
                 _=tokio::time::sleep(Duration::from_millis(50))=>{
                     continue;
                 }
@@ -3825,7 +3785,7 @@ impl BgTaskRegistry {
                         return Ok(());
                     }
                     if !platform_ok {
-                        return Err("remote outcome unknown: Windows platform was not acknowledged; result not trusted".into());
+                        return self.finish_unacknowledged_platform_terminal(&task);
                     }
                     if verdict == Verdict::OutcomeUnknown
                         && task.state.lock().is_ok_and(|state| {

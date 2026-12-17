@@ -14,9 +14,9 @@ use crate::bash_parse::decode_literal_word;
 
 /// The files and folders `head words…` (its words as written) writes that
 /// this module reads.
-pub(super) fn written_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
+pub(super) fn written_paths(head: &str, words: &[&str], keep_sed_prefix: bool) -> Vec<FolderWord> {
     match head {
-        "sed" | "gsed" => sed(words),
+        "sed" | "gsed" => sed(words, keep_sed_prefix),
         "perl" => perl(words),
         "find" | "gfind" => find(words),
         "dd" => dd(words),
@@ -180,7 +180,7 @@ fn raw_words(words: &[&str]) -> Vec<FolderWord> {
 /// other reading, so such a word counts as in-place too. The files a
 /// script's `w` and `W` commands name are written too; a script the scan
 /// can't read makes the command unreadable elsewhere.
-fn sed(words: &[&str]) -> Vec<FolderWord> {
+fn sed(words: &[&str], keep_prefix: bool) -> Vec<FolderWord> {
     let mut out = Vec::new();
     for bsd in [false, true] {
         let mut in_place = false;
@@ -260,7 +260,7 @@ fn sed(words: &[&str]) -> Vec<FolderWord> {
             scripts.push(operands.first().and_then(|raw| decode_literal_word(raw)));
         }
         for text in scripts.into_iter().flatten() {
-            for file in super::super::indirect::sed_written_files(&text).unwrap_or_default() {
+            for file in super::super::indirect::sed_written_files(&text, keep_prefix) {
                 out.push(FolderWord::Raw(super::super::indirect::quote(&file)));
             }
         }

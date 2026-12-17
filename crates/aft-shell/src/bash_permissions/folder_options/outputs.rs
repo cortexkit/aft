@@ -9,15 +9,15 @@
 
 use super::{
     join, literal_start, option_words, read_word, tar_letters, write_options, FolderWord, Found,
-    Spec,
+    OutputScan, Spec,
 };
 use crate::bash_parse::decode_literal_word;
 
 /// The files and folders `head words…` (its words as written) writes
 /// through an operand or an output option.
-pub(super) fn output_paths(head: &str, words: &[&str]) -> Vec<FolderWord> {
+pub(super) fn output_paths(head: &str, words: &[&str], scan: OutputScan) -> Vec<FolderWord> {
     match head {
-        "rsync" => rsync(words),
+        "rsync" => rsync(words, scan),
         "tar" | "bsdtar" | "gtar" => tar_archive(words),
         // Check the archive and files, plus any separately named output archive.
         "zip" => operands(
@@ -133,7 +133,7 @@ enum RsyncReceiver<'a> {
 
 /// Where `rsync` may write, in every way it may read the words. Only a
 /// known remote receiver rules out local receiver-side writes.
-fn rsync(words: &[&str]) -> Vec<FolderWord> {
+fn rsync(words: &[&str], scan: OutputScan) -> Vec<FolderWord> {
     let decoded: Vec<Option<String>> = words.iter().map(|word| decode_literal_word(word)).collect();
     let Some(readings) = super::super::copy_options::readings("rsync", &decoded) else {
         return vec![FolderWord::Unknown];
@@ -160,9 +160,22 @@ fn rsync(words: &[&str]) -> Vec<FolderWord> {
             }
             RsyncReceiver::Remote | RsyncReceiver::Unknown => None,
         };
+        let check_receiver = match (&receiver, scan) {
+            (RsyncReceiver::Remote, _) => false,
+            (RsyncReceiver::Local(_), _) | (_, OutputScan::Full) => true,
+            (
+                RsyncReceiver::Unknown,
+                OutputScan::Refusal {
+                    trust_directory_vars,
+                },
+            ) => reading
+                .rsync_last_operand
+                .filter(|_| reading.operands.len() > 1)
+                .is_some_and(|index| known_local_expansion(words[index], trust_directory_vars)),
+        };
         for (option, value) in &reading.auxiliary_outputs {
             let receiver_side = matches!(*option, "backup-dir" | "partial-dir" | "temp-dir");
-            if receiver_side && matches!(receiver, RsyncReceiver::Remote) {
+            if receiver_side && !check_receiver {
                 continue;
             }
             let Some(path) = value.as_deref() else {
@@ -179,7 +192,7 @@ fn rsync(words: &[&str]) -> Vec<FolderWord> {
             }
             out.push(FolderWord::Raw(raw));
         }
-        if !matches!(receiver, RsyncReceiver::Remote) {
+        if check_receiver {
             // A relative link-dest is based at the destination. If that base
             // is unknown, keep the named directory and ask about the command.
             for dir in &reading.link_destinations {
@@ -198,6 +211,25 @@ fn rsync(words: &[&str]) -> Vec<FolderWord> {
         out.extend(base);
     }
     out
+}
+
+/// A quoted scalar starting with `/` cannot become rsync's `host:path`
+/// spelling. HOME and PWD are only useful as prefixes while we can still
+/// trust the shell's starting values for them.
+/// An unquoted expansion could split into several arguments.
+fn known_local_expansion(raw: &str, trust_directory_vars: bool) -> bool {
+    let Some(quoted) = raw
+        .strip_prefix('"')
+        .and_then(|tail| tail.strip_suffix('"'))
+    else {
+        return false;
+    };
+    !quoted.contains(['"', '@'])
+        && (quoted.starts_with('/')
+            || trust_directory_vars
+                && ["$PWD/", "${PWD}/", "$HOME/", "${HOME}/"]
+                    .iter()
+                    .any(|prefix| quoted.starts_with(prefix)))
 }
 
 /// The archive file (`-f`, `--file`) a `tar` that creates or changes an
@@ -665,11 +697,10 @@ fn python_module(words: &[&str]) -> Vec<FolderWord> {
 
 #[cfg(test)]
 mod tests {
-    use super::output_paths;
-    use super::FolderWord;
+    use super::{output_paths, FolderWord, OutputScan};
 
     fn paths(head: &str, words: &[&str]) -> Vec<String> {
-        output_paths(head, words)
+        output_paths(head, words, OutputScan::Full)
             .into_iter()
             .map(|folder| match folder {
                 FolderWord::Raw(raw) => raw,

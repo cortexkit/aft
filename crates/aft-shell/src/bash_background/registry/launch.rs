@@ -2,17 +2,17 @@
 
 use super::*;
 
-pub(super) struct UncommittedLayout<'a> {
+pub(in crate::bash_background) struct UncommittedLayout<'a> {
     task: &'a ResolvedTask,
     armed: bool,
 }
 
 impl<'a> UncommittedLayout<'a> {
-    pub(super) fn new(task: &'a ResolvedTask) -> Self {
+    pub(in crate::bash_background) fn new(task: &'a ResolvedTask) -> Self {
         Self { task, armed: true }
     }
 
-    pub(super) fn disarm(mut self) {
+    pub(in crate::bash_background) fn disarm(mut self) {
         // Once a receipt/record commits, status must retain even a failed
         // launch. Later failure handling owns that record, not this guard.
         self.armed = false;
@@ -417,7 +417,10 @@ impl BgTaskRegistry {
             (spawn_plan.with_prepared_task(prepared), task)
         };
         let layout_cleanup = UncommittedLayout::new(&task_layout);
-        if !spawn_plan.is_native_launcher() {
+        // A verified host escape already retained its image during grant handling.
+        if !spawn_plan.is_native_launcher()
+            && !matches!(spawn_plan.policy(), SpawnPlan::Host { .. })
+        {
             crate::pinned_executable::retain_task_environment(&task_layout.paths.io_dir, &mut env)
                 .map_err(|error| format!("failed to retain task startup image: {error}"))?;
         }
@@ -1001,7 +1004,9 @@ impl BgTaskRegistry {
         let task_layout = allocate_task_layout(&storage_dir, &session_id)
             .map_err(|error| format!("failed to create PTY task layout: {error}"))?;
         let layout_cleanup = UncommittedLayout::new(&task_layout);
-        if !spawn_plan.is_native_launcher() {
+        if !spawn_plan.is_native_launcher()
+            && !matches!(spawn_plan.policy(), SpawnPlan::Host { .. })
+        {
             crate::pinned_executable::retain_task_environment(&task_layout.paths.io_dir, &mut env)
                 .map_err(|error| format!("failed to retain task startup image: {error}"))?;
         }

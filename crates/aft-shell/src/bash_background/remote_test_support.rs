@@ -132,17 +132,8 @@ pub(super) fn capture_remote_launch_logs<R>(task: &BgTask, run: impl FnOnce() ->
     }
 }
 
-pub(super) fn exited_remote_workers() -> &'static Mutex<HashSet<String>> {
-    static TASKS: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
-    TASKS.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
 /// Called by a remote task's worker thread as its last step.
 pub(super) fn note_remote_worker_exit(task: &str) {
-    exited_remote_workers()
-        .lock()
-        .unwrap()
-        .insert(task.to_owned());
     remote_worker_counts()
         .lock()
         .unwrap()
@@ -303,6 +294,9 @@ pub enum DrainingGate {
     /// After the startup pass claimed a saved task's owed runner cancel,
     /// before it sends it. Keyed by the pass's storage root.
     OwedCancelClaimed,
+    /// Before the remote worker releases ownership of the task.
+    #[cfg(test)]
+    BeforeWorkerExit,
     #[cfg(test)]
     PlatformCancelBeforeWrite,
     #[cfg(test)]

@@ -19,6 +19,7 @@ fn register_pending_call(
     )
     .with_cancellation(cancellation.clone());
     registry.register(PendingSubcResponse {
+        custody_identity: None,
         io_budget: None,
         ledger_key: None,
         route,

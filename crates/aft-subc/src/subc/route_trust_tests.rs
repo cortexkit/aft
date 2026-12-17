@@ -200,6 +200,35 @@ fn thalamus_harness_on_claude_code_is_first_party_and_no_lookalike_is() {
 }
 
 #[test]
+fn thalamus_harness_on_antigravity_is_first_party_and_no_lookalike_is() {
+    let principal = reserved("thalamus-harness");
+    assert_eq!(
+        trust_for_bind("antigravity", &principal),
+        BindTrust::FirstParty
+    );
+    for harness in [
+        "Antigravity",
+        "antigravity ",
+        " antigravity",
+        "anti-gravity",
+        "fed:antigravity",
+    ] {
+        assert_eq!(
+            trust_for_bind(harness, &principal),
+            BindTrust::Untrusted,
+            "thalamus-harness must stay untrusted on harness {harness:?}"
+        );
+    }
+    for module in ["thalamus-pi", "some-other-module"] {
+        assert_eq!(
+            trust_for_bind("antigravity", &reserved(module)),
+            BindTrust::Untrusted,
+            "{module} must stay untrusted on antigravity"
+        );
+    }
+}
+
+#[test]
 fn thalamus_pi_on_pi_is_first_party_and_nowhere_else() {
     let principal = reserved("thalamus-pi");
     assert_eq!(trust_for_bind("pi", &principal), BindTrust::FirstParty);

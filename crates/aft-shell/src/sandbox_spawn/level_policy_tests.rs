@@ -34,9 +34,52 @@ fn resolve(ctx: &SandboxFixture, principal: &AuthenticatedPrincipal, task_io: &P
 
 #[cfg(windows)]
 #[test]
-fn sandbox_level_policy_windows_selects_real_roles_and_refuses_forced_strict() {
+fn mxc_worker_route_uses_the_worker_level_when_supported() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
+    let route = AuthenticatedPrincipal::RouteBind {
+        trust: PrincipalTrust::FirstParty,
+        route_channel: 7,
+        route_epoch: 1,
+        project_root: dir.path().to_path_buf(),
+        harness: "opencode".into(),
+        session_id: "worker".into(),
+        principal_id: Some("reserved:prefrontal-core".into()),
+    };
+    windows_mxc::with_test_support(windows_mxc::Support::Available, || {
+        assert_eq!(effective_sandbox_mode(&ctx, &route), SandboxMode::Off);
+        with_worker_jail(true, || {
+            assert_eq!(effective_sandbox_mode(&ctx, &route), SandboxMode::Standard);
+            assert!(native_sandbox_enforced(&ctx, &route));
+        });
+        ctx.update_config(|config| config.sandbox.profile.worker = SandboxMode::Strict);
+        with_worker_jail(true, || {
+            assert_eq!(effective_sandbox_mode(&ctx, &route), SandboxMode::Strict);
+        });
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn mxc_missing_launcher_refuses_active_native_profiles() {
+    windows_mxc::with_test_support(windows_mxc::Support::LauncherMissing, || {
+        assert_mxc_missing_launcher_policy();
+    });
+}
+
+#[cfg(windows)]
+fn assert_mxc_missing_launcher_policy() {
+    const MISSING: &str = "The Windows sandbox launcher (aft-mxc-launch.exe) is missing next to aft.exe. Sandboxing is off. Install AFT from a release package to use it.";
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    assert_eq!(
+        with_worker_jail(true, || effective_sandbox_mode(
+            &ctx,
+            &AuthenticatedPrincipal::FirstParty
+        )),
+        SandboxMode::Off
+    );
+    ctx.update_config(|config| config.sandbox.profile_explicit.worker = true);
     for worker in [false, true] {
         with_worker_jail(worker, || {
             for mode in [
@@ -49,14 +92,9 @@ fn sandbox_level_policy_windows_selects_real_roles_and_refuses_forced_strict() {
                 let plan = resolve(&ctx, &AuthenticatedPrincipal::FirstParty, dir.path());
                 match mode {
                     SandboxMode::Off => assert_eq!(plan, SpawnPlan::Unsandboxed),
-                    SandboxMode::Credentials | SandboxMode::Standard => {
-                        assert_eq!(
-                            plan,
-                            SpawnPlan::Unenforced {
-                                mode,
-                                worker_gh_fence: worker
-                            }
-                        );
+                    SandboxMode::Credentials | SandboxMode::Standard | SandboxMode::Strict => {
+                        assert_eq!(plan.refusal_code(), Some("sandbox_unavailable"));
+                        assert_eq!(plan.refusal_message(), Some(MISSING));
                         for tier in [RequestedSandboxTier::Disabled, RequestedSandboxTier::Host] {
                             let bypass = resolve_sandbox_spawn(
                                 &ctx,
@@ -66,11 +104,21 @@ fn sandbox_level_policy_windows_selects_real_roles_and_refuses_forced_strict() {
                                 dir.path(),
                                 None,
                             );
-                            assert_eq!(bypass.refusal_code(), Some("sandbox_unavailable"));
+                            if tier == RequestedSandboxTier::Host && !worker {
+                                // Host launch does not need the native launcher,
+                                // but still needs a grant for this invocation.
+                                assert_eq!(
+                                    bypass.refusal_code(),
+                                    Some("sandbox_escalation_denied")
+                                );
+                                assert_eq!(
+                                    bypass.refusal_message(),
+                                    Some("sandbox host escalation grant refused: digest_mismatch")
+                                );
+                            } else {
+                                assert_eq!(bypass.refusal_code(), Some("sandbox_unavailable"));
+                            }
                         }
-                    }
-                    SandboxMode::Strict => {
-                        assert_eq!(plan.refusal_code(), Some("sandbox_unavailable"))
                     }
                 }
             }
@@ -84,10 +132,10 @@ fn sandbox_level_policy_windows_selects_real_roles_and_refuses_forced_strict() {
                 session_id: "forced-strict".into(),
                 principal_id: Some("unverified".into()),
             };
-            for tier in [
-                RequestedSandboxTier::Native,
-                RequestedSandboxTier::Disabled,
-                RequestedSandboxTier::Host,
+            for (tier, code, message) in [
+                (RequestedSandboxTier::Native, "sandbox_unavailable", MISSING),
+                (RequestedSandboxTier::Disabled, "sandbox_unavailable", "worker shells must run in the native sandbox, which cannot be enforced here: the command asked to leave the sandbox"),
+                (RequestedSandboxTier::Host, "sandbox_escalation_denied", "sandbox host escalation is unavailable to untrusted principals"),
             ] {
                 let plan = resolve_sandbox_spawn(
                     &ctx,
@@ -97,11 +145,57 @@ fn sandbox_level_policy_windows_selects_real_roles_and_refuses_forced_strict() {
                     dir.path(),
                     None,
                 );
-                assert_eq!(plan.refusal_code(), Some("sandbox_unavailable"));
-                assert_eq!(plan.refusal_message(), Some("This sandbox cannot run on Windows. Use a Linux or macOS runner, or ask the person to authorize another environment."));
+                assert_eq!(plan.refusal_code(), Some(code));
+                assert_eq!(plan.refusal_message(), Some(message));
             }
         });
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn mxc_host_request_without_an_approved_grant_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    set_role_modes(&ctx, SandboxMode::Strict, false);
+    let plan = resolve_sandbox_spawn(
+        &ctx,
+        &AuthenticatedPrincipal::FirstParty,
+        RequestedSandboxTier::Host,
+        SandboxTaskKind::BashForeground,
+        dir.path(),
+        None,
+    );
+    assert_eq!(plan.refusal_code(), Some("sandbox_escalation_denied"));
+    assert_eq!(
+        plan.refusal_message(),
+        Some("sandbox host escalation grant refused: digest_mismatch")
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn mxc_host_request_cannot_relax_a_strict_required_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let plan = resolve_sandbox_spawn(
+        &ctx,
+        &AuthenticatedPrincipal::RouteBind {
+            trust: PrincipalTrust::FirstParty,
+            harness: "mcp:test".into(),
+            route_channel: 7,
+            route_epoch: 1,
+            project_root: dir.path().to_path_buf(),
+            session_id: "mcp-escape".into(),
+            principal_id: Some("direct".into()),
+        },
+        RequestedSandboxTier::Host,
+        SandboxTaskKind::BashForeground,
+        dir.path(),
+        None,
+    );
+    assert_eq!(plan.refusal_code(), Some("sandbox_escalation_denied"));
+    assert_eq!(plan.refusal_mismatch_class(), Some("wrong_principal"));
 }
 
 #[cfg(unix)]

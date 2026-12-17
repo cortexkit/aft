@@ -113,6 +113,46 @@ async fn assert_unacknowledged_platform_cancel(
 }
 
 #[tokio::test]
+async fn runon_windows_kill_while_queued_confirms_no_start() {
+    let daemon = crate::exec_remote::wire_fixture::daemon_with_capabilities(
+        Script::PlacementWait { job_id: true },
+        &[
+            "exec-remote/v1",
+            "exec-remote-windows/v1",
+            exec::types::PROGRESS_CAPABILITY,
+        ],
+        1,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let registry = registry();
+    let task_id = start_windows(&registry, dir.path(), daemon.connection.clone());
+    let task = registry.task(&task_id).unwrap();
+    wait_for("queued job id must be available to kill", || {
+        let state = task.state.lock().unwrap();
+        let remote = state.metadata.remote.as_ref().unwrap();
+        (remote.job_id == Some(id()) && !remote.accepted).then_some(())
+    })
+    .await;
+
+    let killing = registry.clone();
+    let killed_id = task_id.clone();
+    let done = tokio::task::spawn_blocking(move || killing.kill(&killed_id, "session").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(done.info.status, BgTaskStatus::Killed, "{done:?}");
+    assert!(done.output_preview.contains(NEVER_STARTED), "{done:?}");
+    assert!(!done.output_preview.contains("outcome unknown"), "{done:?}");
+    assert_eq!(exec_cancels(&daemon)[0]["job_id"], id().to_string());
+    daemon.wait_for_requests("exec.attach", 1).await;
+
+    let remote = read_task(&task.paths.json).unwrap().remote.unwrap();
+    assert!(!remote.accepted);
+    assert_eq!(remote.accepted_platform, None);
+    assert_eq!(remote.terminal.unwrap().ran, Some(Ran::None));
+}
+
+#[tokio::test]
 async fn runon_windows_cancelled_before_start() {
     assert_unacknowledged_platform_cancel(Some(cancelled), BgTaskStatus::Killed, false).await;
 }

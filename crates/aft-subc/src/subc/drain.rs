@@ -88,7 +88,7 @@ pub(super) fn draining_window_end(deadline_ms: u64) -> Instant {
 /// The window opened by the daemon's `module.draining` notice, shared between
 /// the module loop and the detached bash wait tasks.
 #[derive(Clone, Default)]
-pub(super) struct ModuleDrainWindow {
+pub struct ModuleDrainWindow {
     until: Arc<StdMutex<Option<Instant>>>,
 }
 
@@ -159,7 +159,7 @@ const CLAIM_DEADLINE: u8 = 3;
 /// task's wait registration; the other side must neither send a frame nor touch
 /// that registration.
 #[derive(Default)]
-pub(super) struct BashCallClaim {
+pub struct BashCallClaim {
     state: AtomicU8,
     cancel_requested: AtomicBool,
     changed: Notify,
@@ -360,7 +360,7 @@ impl Drop for ProgressLifetimeGuard {
 /// Entries are added when the call is submitted and removed when its completion
 /// reaches the module loop, or when the module loop answers the call itself.
 #[derive(Default)]
-pub(super) struct HeldBashCalls {
+pub struct HeldBashCalls {
     calls: StdMutex<HashMap<(RouteChannel, u64), HeldBashCall>>,
     approvals: StdMutex<HashMap<(RouteChannel, u64), std::sync::Weak<ProgramBashApproval>>>,
     /// Calls held across a runner restart, by task ID. A person's message can
@@ -505,7 +505,7 @@ impl HeldBashCalls {
         approval
     }
 
-    pub(super) fn stop_approvals(
+    pub fn stop_approvals(
         &self,
         session: &cortexkit_role_tool_provider::stop_session::SessionKey,
     ) -> Vec<(RouteChannel, u64, RequestFrameMeta)> {

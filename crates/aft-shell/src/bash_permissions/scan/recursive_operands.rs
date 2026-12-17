@@ -13,9 +13,11 @@ use crate::bash_parse::decode_literal_word;
 use std::path::Path;
 
 use super::super::copied_links::{follow_links, Budget, Unknown};
+use super::super::created_links::Settled;
 use super::super::working_directory::TreeReads;
 use super::super::{copy_options, folder_options};
 
+pub(super) mod copy_landing;
 mod zip_names;
 
 pub(super) fn copy_recurses(head: &str, reading: &copy_options::Reading) -> bool {
@@ -60,6 +62,7 @@ pub(super) fn collect(
     words: &[&str],
     readers: &Result<Option<TreeReads>, ()>,
     cwd: Option<&Path>,
+    settled: Settled<'_>,
     budget: &mut Budget,
 ) -> Result<(), Unknown> {
     use AccessOperation::{Read, Write};
@@ -180,7 +183,10 @@ pub(super) fn collect(
                     report(literal_path_target(source, cwd), Read, follows, budget)?;
                 }
                 if let Some(destination) = destination.as_deref().filter(|path| !remote(path)) {
-                    report(literal_path_target(destination, cwd), Write, false, budget)?;
+                    let target = literal_path_target(destination, cwd);
+                    if !copy_landing::rsync(&reading, sources, destination, &target, cwd, settled) {
+                        report(target, Write, false, budget)?;
+                    }
                 }
             }
         }
@@ -191,14 +197,23 @@ pub(super) fn collect(
             // `scp -r` follows every link it meets, and `zip -r` does too
             // unless given `-y`. The scan doesn't look for `-y`, so zip
             // counts as following either way.
-            for (word, operation) in folder_options::recursive_copy_paths(head, words) {
-                let follows = operation == Read;
-                report(
-                    folder_options::target(&word, cwd),
-                    operation,
-                    follows,
-                    budget,
-                )?;
+            let Some((sources, destination)) = folder_options::recursive_copy_operands(head, words)
+            else {
+                return Ok(());
+            };
+            let local = |word| !decode_literal_word(word).is_some_and(|path| remote(&path));
+            for source in sources
+                .iter()
+                .copied()
+                .filter(|word| head == "zip" || local(word))
+            {
+                report(path_arg_target(source, cwd), Read, true, budget)?;
+            }
+            if let Some(destination) = destination.filter(|word| local(word)) {
+                let target = path_arg_target(destination, cwd);
+                if !copy_landing::scp(&sources, destination, &target, cwd, settled) {
+                    report(target, Write, false, budget)?;
+                }
             }
         }
         _ => {}
@@ -231,7 +246,7 @@ fn report(
     }
 }
 
-pub(in super::super) fn remote(path: &str) -> bool {
+fn remote(path: &str) -> bool {
     if cfg!(windows) && Path::new(path).has_root() {
         return false;
     }
@@ -294,6 +309,66 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn recursive_copy_captures_the_landing_trees_not_the_container() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        for folder in ["assets", "other", "dest"] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+        }
+        for (command, expected) in [
+            ("cp -r assets .", &["assets"][..]),
+            ("cp -r assets newname", &["newname"]),
+            ("cp -r assets fresh/", &["fresh"]),
+            ("cp -r assets other dest", &["dest/assets", "dest/other"]),
+            ("cp -r -t dest assets", &["dest/assets"]),
+            ("cp -rT assets dest", &["dest"]),
+            ("cp -r assets/ dest", &["dest"]),
+            ("cp -r \"$source\" dest", &["dest"]),
+            ("cp -r --parents assets dest", &["dest"]),
+            ("chmod u+w dest && cp -r assets dest", &["dest"]),
+            ("rsync -a assets dest/", &["dest/assets"]),
+            ("rsync -a assets/ dest/", &["dest"]),
+            ("rsync -a --partial-dir stash assets dest/", &["dest"]),
+            ("scp -r assets dest", &["dest/assets"]),
+            ("ditto assets dest", &["dest"]),
+        ] {
+            let (_, targets) =
+                capture_omitted_targets(|| scan_with_project_root(command, &root, &root));
+            let mut writes: Vec<_> = targets
+                .iter()
+                .filter(|target| target.kind == GrantKind::Subtree && target.operation == Write)
+                .map(|target| target.path.clone())
+                .collect();
+            writes.sort();
+            writes.dedup();
+            assert_eq!(
+                writes,
+                expected
+                    .iter()
+                    .map(|path| root.join(path))
+                    .collect::<Vec<_>>(),
+                "{command}: {targets:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn recursive_copy_with_glob_keeps_the_whole_destination() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let destination = root.join("dest");
+        std::fs::create_dir_all(root.join("assets/source")).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        let (_, targets) =
+            capture_omitted_targets(|| scan_with_project_root("cp -r assets/* dest", &root, &root));
+        assert!(targets.iter().any(|target| {
+            target.path == destination
+                && target.operation == Write
+                && target.kind == GrantKind::Subtree
+        }));
     }
 
     #[test]
@@ -433,6 +508,8 @@ mod tests {
             "ls -R \"$d\"",
             "du --files0-from=list",
             "find \"$d\" -name x",
+            "cp -r \"$source\" dest",
+            "cp -r assets/* dest",
             "scp \"$o\" assets dest",
             "rsync \"$o\" assets dest",
             "zip \"$o\" out.zip assets",

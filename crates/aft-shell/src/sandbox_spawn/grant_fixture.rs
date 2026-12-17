@@ -55,6 +55,7 @@ pub(crate) fn create(ctx: &dyn SandboxHost, ttl: Duration) -> (String, PathBuf) 
             session_dir: path.join("nonexistent-session"),
             task_id: "nonexistent-task".into(),
             provider_snapshot: None,
+            pin_prefix: "".into(),
         },
     );
     save_provider_approval(

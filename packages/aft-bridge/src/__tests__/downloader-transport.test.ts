@@ -24,7 +24,7 @@ import {
   writeBinaryIdentitySidecar,
 } from "../binary-identity.js";
 import { enableNodeEnvProxy, formatFetchError } from "../fetch-proxy.js";
-import { PLATFORM_ARCH_MAP, PLATFORM_ASSET_MAP } from "../platform.js";
+import { MXC_LAUNCHER_NAME, PLATFORM_ARCH_MAP, PLATFORM_ASSET_MAP } from "../platform.js";
 import { __setOffThreadVersionProbeForTests } from "../version-probe.js";
 import { linkCachedExecutable } from "./test-utils/cached-executable.js";
 import { acquireEnv } from "./test-utils/env-guard.js";
@@ -95,6 +95,17 @@ describe("downloadBinary hardened transport", () => {
     if (!assetName)
       throw new Error(`unsupported test platform ${process.platform}-${process.arch}`);
     return assetName;
+  }
+
+  function cacheArch(): string {
+    return process.platform === "win32" ? (PLATFORM_ARCH_MAP.win32?.[process.arch] ?? "") : "";
+  }
+
+  function checksumsForCurrentTarget(hash: string): string {
+    return (
+      `${hash}  ${currentAssetName()}\n` +
+      (cacheArch() ? `${hash}  aft-mxc-launch-${cacheArch()}.exe\n` : "")
+    );
   }
 
   test("download interruption does not re-signal a host with its own SIGINT policy", async () => {
@@ -182,13 +193,12 @@ describe("downloadBinary hardened transport", () => {
     const { ensureBinary, getBinaryName } = await import(
       `../downloader.js?sidecar-reuse-${Date.now()}`
     );
-    const assetName = currentAssetName();
     const payload = Buffer.from("release bytes 1.2.6");
     const sha256 = createHash("sha256").update(payload).digest("hex");
     let binaryFetches = 0;
     globalThis.fetch = (async (url: string | URL | Request) => {
       if (String(url).endsWith("checksums.sha256")) {
-        return new Response(`${sha256}  ${assetName}\n`, { status: 200 });
+        return new Response(checksumsForCurrentTarget(sha256), { status: 200 });
       }
       binaryFetches += 1;
       return new Response(payload, { status: 200 });
@@ -199,10 +209,10 @@ describe("downloadBinary hardened transport", () => {
       return null;
     });
     try {
-      const expectedPath = join(tmpDir, "aft", "bin", "v1.2.6", getBinaryName());
+      const expectedPath = join(tmpDir, "aft", "bin", "v1.2.6", cacheArch(), getBinaryName());
       await expect(ensureBinary("v1.2.6")).resolves.toBe(expectedPath);
       await expect(ensureBinary("1.2.6")).resolves.toBe(expectedPath);
-      expect(binaryFetches).toBe(1);
+      expect(binaryFetches).toBe(cacheArch() ? 2 : 1);
       expect(probes).toEqual([]);
     } finally {
       __setOffThreadVersionProbeForTests(null);
@@ -239,27 +249,31 @@ describe("downloadBinary hardened transport", () => {
     test(`Windows cache download ${refuse ? "keeps the original when replace is refused" : "only publishes verified bytes by rename"}`, async () => {
       const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
       Object.defineProperty(process, "platform", { ...descriptor, value: "win32" });
-      const cached = join(tmpDir, "aft", "bin", "v1.2.9", "aft.exe");
+      const archDir = join(tmpDir, "aft", "bin", "v1.2.9", cacheArch());
+      const cached = join(archDir, "aft.exe");
       const original = "old binary";
       const payload = "verified replacement binary";
       const sha256 = createHash("sha256").update(payload).digest("hex");
-      mkdirSync(join(cached, ".."), { recursive: true });
+      mkdirSync(archDir, { recursive: true });
       writeFileSync(cached, original);
       writeBinaryIdentitySidecar(
         cached,
         "0.1.0",
         createHash("sha256").update(original).digest("hex"),
       );
-      __setOffThreadVersionProbeForTests(async () => "0.1.0");
       globalThis.fetch = (async (url: string | URL | Request) =>
         new Response(
-          String(url).endsWith("checksums.sha256") ? `${sha256}  ${currentAssetName()}\n` : payload,
+          String(url).endsWith("checksums.sha256") ? checksumsForCurrentTarget(sha256) : payload,
         )) as typeof fetch;
       const rename = fs.renameSync;
       const atPublish: string[][] = [];
       const replacement = spyOn(fs, "renameSync").mockImplementation((from, to) => {
-        if (to !== cached) return rename(from, to);
-        atPublish.push([readFileSync(to, "utf8"), readFileSync(from, "utf8")]);
+        if (to !== archDir || String(from).endsWith(".old")) return rename(from, to);
+        expect(existsSync(archDir)).toBe(false);
+        atPublish.push([
+          readFileSync(join(String(from), "aft.exe"), "utf8"),
+          readFileSync(join(String(from), MXC_LAUNCHER_NAME), "utf8"),
+        ]);
         if (refuse) throw new Error("EPERM: sharing violation");
         rename(from, to);
       });
@@ -269,14 +283,14 @@ describe("downloadBinary hardened transport", () => {
         const errors = await captureBridgeErrors(async () => {
           result = await downloadBinary("1.2.9");
         });
-        expect(atPublish).toEqual([[original, payload]]);
+        expect(atPublish).toEqual([[payload, payload]]);
         expect(result).toBe(refuse ? null : cached);
         expect(readFileSync(cached, "utf8")).toBe(refuse ? original : payload);
         expect(isTrustedCachedBinary(cached, refuse ? "0.1.0" : "1.2.9")).toBe(true);
+        expect(existsSync(join(archDir, MXC_LAUNCHER_NAME))).toBe(!refuse);
         if (refuse) expect(errors.join("\n")).toContain("sharing violation");
       } finally {
         replacement.mockRestore();
-        __setOffThreadVersionProbeForTests(null);
         Object.defineProperty(process, "platform", descriptor);
       }
     });
@@ -326,7 +340,6 @@ describe("downloadBinary hardened transport", () => {
     const { downloadBinary, getBinaryName } = await import(
       `../downloader.js?stale-temp-sweep-${Date.now()}`
     );
-    const assetName = currentAssetName();
     const payload = Buffer.from("partial artifact sweep");
     const sha256 = createHash("sha256").update(payload).digest("hex");
     const versionedDir = join(tmpDir, "aft", "bin", "v1.2.4");
@@ -340,12 +353,14 @@ describe("downloadBinary hardened transport", () => {
 
     globalThis.fetch = (async (url: string | URL | Request) => {
       if (String(url).endsWith("checksums.sha256")) {
-        return new Response(`${sha256}  ${assetName}\n`, { status: 200 });
+        return new Response(checksumsForCurrentTarget(sha256), { status: 200 });
       }
       return new Response(payload, { status: 200 });
     }) as typeof fetch;
 
-    await expect(downloadBinary("v1.2.4")).resolves.toBe(join(versionedDir, getBinaryName()));
+    await expect(downloadBinary("v1.2.4")).resolves.toBe(
+      join(versionedDir, cacheArch(), getBinaryName()),
+    );
     expect(existsSync(staleTemp)).toBe(false);
     expect(existsSync(freshTemp)).toBe(true);
   });
@@ -354,20 +369,19 @@ describe("downloadBinary hardened transport", () => {
     const { downloadBinary, getBinaryName } = await import(
       `../downloader.js?checksum-promotion-${Date.now()}`
     );
-    const assetName = currentAssetName();
     const payload = Buffer.from("untrusted partial artifact");
     const mismatchedHash = createHash("sha256").update("different bytes").digest("hex");
     const versionedDir = join(tmpDir, "aft", "bin", "v1.2.5");
 
     globalThis.fetch = (async (url: string | URL | Request) => {
       if (String(url).endsWith("checksums.sha256")) {
-        return new Response(`${mismatchedHash}  ${assetName}\n`, { status: 200 });
+        return new Response(checksumsForCurrentTarget(mismatchedHash), { status: 200 });
       }
       return new Response(payload, { status: 200 });
     }) as typeof fetch;
 
     await expect(downloadBinary("v1.2.5")).resolves.toBeNull();
-    expect(existsSync(join(versionedDir, getBinaryName()))).toBe(false);
+    expect(existsSync(join(versionedDir, cacheArch(), getBinaryName()))).toBe(false);
     expect(readdirSync(versionedDir).filter((name) => name.endsWith(".tmp"))).toEqual([]);
   });
 

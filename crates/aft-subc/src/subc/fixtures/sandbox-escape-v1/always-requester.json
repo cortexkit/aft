@@ -1,0 +1,1036 @@
+{
+  "always-with-checkbox": {
+    "method": "consent.answer",
+    "params": {
+      "choiceId": "always_programs",
+      "clientFeatures": [
+        "sandbox-escape-approval",
+        "sandbox-escape-always"
+      ],
+      "elicitationId": "el_1",
+      "includeWorktrees": true
+    },
+    "reply": {
+      "result": {
+        "alreadyAnswered": false,
+        "elicitation": {
+          "answeredAtMs": 1800000000000,
+          "answeredChoiceId": "always_programs",
+          "answeredDevice": "48ec112eb467c1045fbd00e05cc64f67",
+          "createdAtMs": 1800000000000,
+          "default": "decline",
+          "elicitationId": "el_1",
+          "expiresAtMs": 1800000600000,
+          "facts": [],
+          "includeWorktrees": true,
+          "kind": "sandbox_escape",
+          "lateExecution": "notify_only",
+          "materialDamage": false,
+          "onExpiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "run_once",
+              "label": "Run once"
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Don't run"
+            },
+            {
+              "effect": "grant",
+              "id": "always_programs",
+              "label": "Always allow these programs for this project"
+            }
+          ],
+          "prompt": "Runs outside the Standard sandbox, with full access to your logins and files.",
+          "requesterLabel": "reserved:aft",
+          "requesterName": "AFT",
+          "sandboxEscape": {
+            "always_programs": {
+              "programs": [
+                "/example/bin/inventory",
+                "/example/bin/report"
+              ],
+              "project_root": "/example/orchard",
+              "worktrees": [
+                "/example/orchard-spring",
+                "/example/orchard-autumn"
+              ]
+            },
+            "background": true,
+            "call_key": "with-worktrees",
+            "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+            "cwd": "/example/orchard",
+            "escapes_level": "standard",
+            "expires_in_ms": 600000,
+            "reason": "Show the inventory report in the example folder.",
+            "shell": "/example/bin/sh"
+          },
+          "scope": {},
+          "state": "answered",
+          "subject": {
+            "agentId": "agent-lark",
+            "headAgentId": "agent-lark",
+            "label": "Lark"
+          },
+          "target": {
+            "kind": "sandbox_escape",
+            "label": "Shell command"
+          },
+          "title": "Run one command outside the sandbox?",
+          "urgency": "normal"
+        },
+        "ok": true
+      }
+    }
+  },
+  "always-without-checkbox": {
+    "method": "consent.answer",
+    "params": {
+      "choiceId": "always_programs",
+      "clientFeatures": [
+        "sandbox-escape-approval",
+        "sandbox-escape-always"
+      ],
+      "elicitationId": "el_2"
+    },
+    "reply": {
+      "result": {
+        "alreadyAnswered": false,
+        "elicitation": {
+          "answeredAtMs": 1800000000000,
+          "answeredChoiceId": "always_programs",
+          "answeredDevice": "48ec112eb467c1045fbd00e05cc64f67",
+          "createdAtMs": 1800000000000,
+          "default": "decline",
+          "elicitationId": "el_2",
+          "expiresAtMs": 1800000600000,
+          "facts": [],
+          "kind": "sandbox_escape",
+          "lateExecution": "notify_only",
+          "materialDamage": false,
+          "onExpiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "run_once",
+              "label": "Run once"
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Don't run"
+            },
+            {
+              "effect": "grant",
+              "id": "always_programs",
+              "label": "Always allow these programs for this project"
+            }
+          ],
+          "prompt": "Runs outside the Standard sandbox, with full access to your logins and files.",
+          "requesterLabel": "reserved:aft",
+          "requesterName": "AFT",
+          "sandboxEscape": {
+            "always_programs": {
+              "programs": [
+                "/example/bin/inventory",
+                "/example/bin/report"
+              ],
+              "project_root": "/example/orchard"
+            },
+            "background": true,
+            "call_key": "without-worktrees",
+            "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+            "cwd": "/example/orchard",
+            "escapes_level": "standard",
+            "expires_in_ms": 600000,
+            "reason": "Show the inventory report in the example folder.",
+            "shell": "/example/bin/sh"
+          },
+          "scope": {},
+          "state": "answered",
+          "subject": {
+            "agentId": "agent-lark",
+            "headAgentId": "agent-lark",
+            "label": "Lark"
+          },
+          "target": {
+            "kind": "sandbox_escape",
+            "label": "Shell command"
+          },
+          "title": "Run one command outside the sandbox?",
+          "urgency": "normal"
+        },
+        "ok": true
+      }
+    }
+  },
+  "duplicate-programs": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [
+            "/bin/a",
+            "/bin/a"
+          ],
+          "project_root": "/example/orchard"
+        },
+        "background": true,
+        "call_key": "duplicate-programs",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "invalid sandbox_escape always_programs.programs"
+      }
+    }
+  },
+  "duplicate-worktrees": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [
+            "/example/bin/inventory",
+            "/example/bin/report"
+          ],
+          "project_root": "/example/orchard",
+          "worktrees": [
+            "/tree",
+            "/tree"
+          ]
+        },
+        "background": true,
+        "call_key": "duplicate-worktrees",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "invalid sandbox_escape always_programs.worktrees"
+      }
+    }
+  },
+  "empty-programs": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [],
+          "project_root": "/example/orchard"
+        },
+        "background": true,
+        "call_key": "empty-programs",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "invalid sandbox_escape always_programs.programs"
+      }
+    }
+  },
+  "empty-worktrees": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [
+            "/example/bin/inventory",
+            "/example/bin/report"
+          ],
+          "project_root": "/example/orchard",
+          "worktrees": []
+        },
+        "background": true,
+        "call_key": "empty-worktrees",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "invalid sandbox_escape always_programs.worktrees"
+      }
+    }
+  },
+  "file-with-worktrees": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [
+            "/example/bin/inventory",
+            "/example/bin/report"
+          ],
+          "project_root": "/example/orchard",
+          "worktrees": [
+            "/example/orchard-spring",
+            "/example/orchard-autumn"
+          ]
+        },
+        "background": true,
+        "call_key": "with-worktrees",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "result": {
+        "elicitation_id": "el_1"
+      }
+    }
+  },
+  "file-without-worktrees": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [
+            "/example/bin/inventory",
+            "/example/bin/report"
+          ],
+          "project_root": "/example/orchard"
+        },
+        "background": true,
+        "call_key": "without-worktrees",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "result": {
+        "elicitation_id": "el_2"
+      }
+    }
+  },
+  "long-program": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [
+            "/éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+          ],
+          "project_root": "/example/orchard"
+        },
+        "background": true,
+        "call_key": "long-program",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "invalid sandbox_escape always_programs.programs"
+      }
+    }
+  },
+  "non-string-program": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [
+            1
+          ],
+          "project_root": "/example/orchard"
+        },
+        "background": true,
+        "call_key": "non-string-program",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "invalid sandbox_escape always_programs.programs"
+      }
+    }
+  },
+  "nul-program": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [
+            "/bin/\u0000tool"
+          ],
+          "project_root": "/example/orchard"
+        },
+        "background": true,
+        "call_key": "nul-program",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "invalid sandbox_escape always_programs.programs"
+      }
+    }
+  },
+  "nul-project-root": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [
+            "/example/bin/inventory",
+            "/example/bin/report"
+          ],
+          "project_root": "/example/\u0000orchard"
+        },
+        "background": true,
+        "call_key": "nul-project-root",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "invalid sandbox_escape always_programs.project_root"
+      }
+    }
+  },
+  "nul-worktree": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [
+            "/example/bin/inventory",
+            "/example/bin/report"
+          ],
+          "project_root": "/example/orchard",
+          "worktrees": [
+            "/tr\u0000ee"
+          ]
+        },
+        "background": true,
+        "call_key": "nul-worktree",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "invalid sandbox_escape always_programs.worktrees"
+      }
+    }
+  },
+  "null-always-programs": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": null,
+        "background": true,
+        "call_key": "invalid-example",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "invalid sandbox_escape always_programs"
+      }
+    }
+  },
+  "null-worktrees": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [
+            "/example/bin/inventory",
+            "/example/bin/report"
+          ],
+          "project_root": "/example/orchard",
+          "worktrees": null
+        },
+        "background": true,
+        "call_key": "null-worktrees",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "invalid sandbox_escape always_programs.worktrees"
+      }
+    }
+  },
+  "relative-program": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [
+            "bin/tool"
+          ],
+          "project_root": "/example/orchard"
+        },
+        "background": true,
+        "call_key": "relative-program",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "invalid sandbox_escape always_programs.programs"
+      }
+    }
+  },
+  "relative-project-root": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [
+            "/example/bin/inventory",
+            "/example/bin/report"
+          ],
+          "project_root": "example/orchard"
+        },
+        "background": true,
+        "call_key": "relative-project-root",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "invalid sandbox_escape always_programs.project_root"
+      }
+    }
+  },
+  "relative-worktree": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [
+            "/example/bin/inventory",
+            "/example/bin/report"
+          ],
+          "project_root": "/example/orchard",
+          "worktrees": [
+            "tree"
+          ]
+        },
+        "background": true,
+        "call_key": "relative-worktree",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "invalid sandbox_escape always_programs.worktrees"
+      }
+    }
+  },
+  "requester-answers": {
+    "method": "consent.answers",
+    "params": {
+      "since": 0
+    },
+    "reply": {
+      "result": {
+        "cursor": 1,
+        "records": [
+          {
+            "answered_at_ms": 1800000000000,
+            "answered_choice_id": "always_programs",
+            "answered_device": "48ec112eb467c1045fbd00e05cc64f67",
+            "created_at_ms": 1800000000000,
+            "default": "decline",
+            "elicitation_id": "el_1",
+            "expires_at_ms": 1800000600000,
+            "facts": [],
+            "include_worktrees": true,
+            "kind": "sandbox_escape",
+            "late_execution": "notify_only",
+            "material_damage": false,
+            "on_expiry": "deny",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "run_once",
+                "label": "Run once"
+              },
+              {
+                "effect": "decline",
+                "id": "decline",
+                "label": "Don't run"
+              },
+              {
+                "effect": "grant",
+                "id": "always_programs",
+                "label": "Always allow these programs for this project"
+              }
+            ],
+            "prompt": "Runs outside the Standard sandbox, with full access to your logins and files.",
+            "requester_label": "reserved:aft",
+            "sandbox_escape": {
+              "always_programs": {
+                "programs": [
+                  "/example/bin/inventory",
+                  "/example/bin/report"
+                ],
+                "project_root": "/example/orchard",
+                "worktrees": [
+                  "/example/orchard-spring",
+                  "/example/orchard-autumn"
+                ]
+              },
+              "background": true,
+              "call_key": "with-worktrees",
+              "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+              "cwd": "/example/orchard",
+              "escapes_level": "standard",
+              "expires_in_ms": 600000,
+              "reason": "Show the inventory report in the example folder.",
+              "shell": "/example/bin/sh"
+            },
+            "scope": {},
+            "state": "answered",
+            "subject": {
+              "agent_id": "agent-lark",
+              "head_agent_id": "agent-lark",
+              "label": "Lark"
+            },
+            "target": {
+              "kind": "sandbox_escape",
+              "label": "Shell command"
+            },
+            "title": "Run one command outside the sandbox?",
+            "urgency": "normal"
+          }
+        ]
+      }
+    }
+  },
+  "requester-get": {
+    "method": "consent.get",
+    "params": {
+      "elicitation_id": "el_1"
+    },
+    "reply": {
+      "result": {
+        "answered_at_ms": 1800000000000,
+        "answered_choice_id": "always_programs",
+        "answered_device": "48ec112eb467c1045fbd00e05cc64f67",
+        "created_at_ms": 1800000000000,
+        "default": "decline",
+        "elicitation_id": "el_1",
+        "expires_at_ms": 1800000600000,
+        "facts": [],
+        "include_worktrees": true,
+        "kind": "sandbox_escape",
+        "late_execution": "notify_only",
+        "material_damage": false,
+        "on_expiry": "deny",
+        "options": [
+          {
+            "effect": "grant",
+            "id": "run_once",
+            "label": "Run once"
+          },
+          {
+            "effect": "decline",
+            "id": "decline",
+            "label": "Don't run"
+          },
+          {
+            "effect": "grant",
+            "id": "always_programs",
+            "label": "Always allow these programs for this project"
+          }
+        ],
+        "prompt": "Runs outside the Standard sandbox, with full access to your logins and files.",
+        "requester_label": "reserved:aft",
+        "sandbox_escape": {
+          "always_programs": {
+            "programs": [
+              "/example/bin/inventory",
+              "/example/bin/report"
+            ],
+            "project_root": "/example/orchard",
+            "worktrees": [
+              "/example/orchard-spring",
+              "/example/orchard-autumn"
+            ]
+          },
+          "background": true,
+          "call_key": "with-worktrees",
+          "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+          "cwd": "/example/orchard",
+          "escapes_level": "standard",
+          "expires_in_ms": 600000,
+          "reason": "Show the inventory report in the example folder.",
+          "shell": "/example/bin/sh"
+        },
+        "scope": {},
+        "state": "answered",
+        "subject": {
+          "agent_id": "agent-lark",
+          "head_agent_id": "agent-lark",
+          "label": "Lark"
+        },
+        "target": {
+          "kind": "sandbox_escape",
+          "label": "Shell command"
+        },
+        "title": "Run one command outside the sandbox?",
+        "urgency": "normal"
+      }
+    }
+  },
+  "root-as-worktree": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [
+            "/example/bin/inventory",
+            "/example/bin/report"
+          ],
+          "project_root": "/example/orchard",
+          "worktrees": [
+            "/example/orchard"
+          ]
+        },
+        "background": true,
+        "call_key": "root-as-worktree",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "invalid sandbox_escape always_programs.worktrees"
+      }
+    }
+  },
+  "too-many-programs": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [
+            "/bin/tool-00",
+            "/bin/tool-01",
+            "/bin/tool-02",
+            "/bin/tool-03",
+            "/bin/tool-04",
+            "/bin/tool-05",
+            "/bin/tool-06",
+            "/bin/tool-07",
+            "/bin/tool-08",
+            "/bin/tool-09",
+            "/bin/tool-10",
+            "/bin/tool-11",
+            "/bin/tool-12",
+            "/bin/tool-13",
+            "/bin/tool-14",
+            "/bin/tool-15",
+            "/bin/tool-16",
+            "/bin/tool-17",
+            "/bin/tool-18",
+            "/bin/tool-19",
+            "/bin/tool-20",
+            "/bin/tool-21",
+            "/bin/tool-22",
+            "/bin/tool-23",
+            "/bin/tool-24",
+            "/bin/tool-25",
+            "/bin/tool-26",
+            "/bin/tool-27",
+            "/bin/tool-28",
+            "/bin/tool-29",
+            "/bin/tool-30",
+            "/bin/tool-31",
+            "/bin/tool-32"
+          ],
+          "project_root": "/example/orchard"
+        },
+        "background": true,
+        "call_key": "too-many-programs",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "invalid sandbox_escape always_programs.programs"
+      }
+    }
+  },
+  "too-many-worktrees": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [
+            "/example/bin/inventory",
+            "/example/bin/report"
+          ],
+          "project_root": "/example/orchard",
+          "worktrees": [
+            "/trees/tree-00",
+            "/trees/tree-01",
+            "/trees/tree-02",
+            "/trees/tree-03",
+            "/trees/tree-04",
+            "/trees/tree-05",
+            "/trees/tree-06",
+            "/trees/tree-07",
+            "/trees/tree-08",
+            "/trees/tree-09",
+            "/trees/tree-10",
+            "/trees/tree-11",
+            "/trees/tree-12",
+            "/trees/tree-13",
+            "/trees/tree-14",
+            "/trees/tree-15",
+            "/trees/tree-16",
+            "/trees/tree-17",
+            "/trees/tree-18",
+            "/trees/tree-19",
+            "/trees/tree-20",
+            "/trees/tree-21",
+            "/trees/tree-22",
+            "/trees/tree-23",
+            "/trees/tree-24",
+            "/trees/tree-25",
+            "/trees/tree-26",
+            "/trees/tree-27",
+            "/trees/tree-28",
+            "/trees/tree-29",
+            "/trees/tree-30",
+            "/trees/tree-31",
+            "/trees/tree-32"
+          ]
+        },
+        "background": true,
+        "call_key": "too-many-worktrees",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "invalid sandbox_escape always_programs.worktrees"
+      }
+    }
+  },
+  "unknown-always-field": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "extra": true,
+          "programs": [
+            "/example/bin/inventory",
+            "/example/bin/report"
+          ],
+          "project_root": "/example/orchard"
+        },
+        "background": true,
+        "call_key": "unknown-always-field",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "invalid sandbox_escape always_programs fields"
+      }
+    }
+  },
+  "unsorted-programs": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [
+            "/bin/b",
+            "/bin/a"
+          ],
+          "project_root": "/example/orchard"
+        },
+        "background": true,
+        "call_key": "unsorted-programs",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "invalid sandbox_escape always_programs.programs"
+      }
+    }
+  },
+  "wrong-project-root-type": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [
+            "/example/bin/inventory",
+            "/example/bin/report"
+          ],
+          "project_root": false
+        },
+        "background": true,
+        "call_key": "wrong-project-root-type",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "invalid sandbox_escape always_programs.project_root"
+      }
+    }
+  }
+}

@@ -767,15 +767,25 @@ export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
           })
         : await bashStatusSnapshot(ctx, context, taskId, outputMode);
       if (data.success === false) throw new Error(String(data.message ?? "bash_status failed"));
-      if (paging) return formatBashOutputPages(data, true);
-      const isSubagent = await resolveIsSubagent(ctx.client, context.sessionID, context.directory);
-      return await formatBashStatusText(
-        context,
-        taskId,
-        data,
-        outputMode,
-        isSubagent ? "worker" : "primary",
-      );
+      let text: string;
+      if (paging) {
+        text = formatBashOutputPages(data, true);
+      } else {
+        const isSubagent = await resolveIsSubagent(
+          ctx.client,
+          context.sessionID,
+          context.directory,
+        );
+        text = await formatBashStatusText(
+          context,
+          taskId,
+          data,
+          outputMode,
+          isSubagent ? "worker" : "primary",
+        );
+      }
+      const warning = data.timeout_cleanup_warning;
+      return typeof warning === "string" ? [text, warning].filter(Boolean).join("\n") : text;
     },
   };
 }

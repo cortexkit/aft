@@ -1868,6 +1868,30 @@ describe("bash_status tool", () => {
     }
   });
 
+  test("bash_status renders the engine's optional timeout cleanup warning", async () => {
+    const warning = "timeout-cleanup-warning-test-payload";
+    for (const withWarning of [true, false]) {
+      const { statusTool } = makeCtx(() => ({
+        success: true,
+        status: "timed_out",
+        exit_code: 124,
+        output_preview: "captured output",
+        output_page_text: "captured page",
+        output_next_offset: 13,
+        output_has_more: false,
+        ...(withWarning ? { timeout_cleanup_warning: warning } : {}),
+      }));
+      const suffix = withWarning ? `\n${warning}` : "";
+      const runtime = createMockSdkContext();
+      expect(await statusTool.execute({ taskId: "bash-timeout" }, runtime)).toBe(
+        `Task bash-timeout: timed_out (exit 124)\ncaptured output${suffix}`,
+      );
+      expect(await statusTool.execute({ taskId: "bash-timeout", outputOffset: 0 }, runtime)).toBe(
+        `output page (next outputOffset: 13, has_more: false):\ncaptured page${suffix}`,
+      );
+    }
+  });
+
   test("PTY lost exit status uses the approved line and real kills stay killed", async () => {
     for (const [status, exitCode, reason, expected] of [
       [

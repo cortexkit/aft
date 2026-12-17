@@ -25,11 +25,11 @@ pub(super) fn key(principal: Option<String>, harness: &str, session: &str) -> Op
         .then(|| SessionKey::new(principal, harness, session))
 }
 
-pub(super) fn key_for_route(identity: &RouteIdentity) -> Option<SessionKey> {
+pub fn key_for_route(identity: &RouteIdentity) -> Option<SessionKey> {
     key_for_principal(&identity.spawn_principal)
 }
 
-pub(super) fn key_for_principal(principal: &AuthenticatedPrincipal) -> Option<SessionKey> {
+pub fn key_for_principal(principal: &AuthenticatedPrincipal) -> Option<SessionKey> {
     if let AuthenticatedPrincipal::RouteBind {
         principal_id,
         harness,
@@ -888,7 +888,7 @@ pub(super) async fn end_withdrawn_bash_ask(
             pending.root,
             pending.request_id,
         ),
-        routes,
+        (routes, pending.custody_identity.as_ref()),
         live_roots,
         route_bash_cancels,
         shutdown,
@@ -951,7 +951,7 @@ fn stop_active_executor_call(
 /// Stops tracking a call and cancels its executor job. A returned frame means
 /// the caller now owns the terminal reply. Directory deletes that remove entries
 /// in batches stay tracked so their reply can report what was already removed.
-pub(super) fn cancel_active_tool_call(
+pub fn cancel_active_tool_call(
     active: &ActiveToolCalls,
     executor: &Executor,
     route: RouteChannel,

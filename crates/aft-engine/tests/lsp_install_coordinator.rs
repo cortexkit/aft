@@ -54,6 +54,151 @@ fn project(file: &str) -> (tempfile::TempDir, PathBuf) {
     (temp, root)
 }
 
+#[test]
+#[ignore = "manual rebind timing"]
+fn measure_100_lsp_rebinds() {
+    let (_project, root) = project("main.py");
+    for entry in 0..199 {
+        let dir = root.join(format!("dir-{entry}"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("fixture.txt"), "fixture\n").unwrap();
+    }
+    let installer =
+        InstallCoordinator::start(None, Installers::default, PASS_WINDOW, Arc::new(now));
+    let state = installer.handle();
+    let rebind = || {
+        let ticket = installer.bind(root.clone()).unwrap();
+        snapshot(&state, &ticket);
+        installer.unbind(root.clone());
+    };
+    rebind();
+    let start = Instant::now();
+    for _ in 0..100 {
+        rebind();
+    }
+    eprintln!(
+        "100 settled rebinds of a 200-directory fixture: {:?}",
+        start.elapsed()
+    );
+}
+
+fn discovery_coordinator() -> Coordinator {
+    Coordinator::new(
+        Arc::new(InstallerStateWriter::new()),
+        None,
+        Installers::default(),
+        PASS_WINDOW,
+        Arc::new(now),
+    )
+}
+
+fn bind_root(coordinator: &mut Coordinator, root: &Path) {
+    let ticket = coordinator.writer.bind(root.to_owned()).unwrap();
+    coordinator.bind(root.to_owned(), ticket);
+}
+
+fn unbind_root(coordinator: &mut Coordinator, root: &Path) {
+    coordinator.writer.unbind(root);
+    coordinator.unbind(root.to_owned());
+}
+
+async fn finish_discovery(coordinator: &mut Coordinator) {
+    assert_eq!(coordinator.discoveries.len(), 1);
+    let (path, result) = coordinator.discoveries.join_next().await.unwrap().unwrap();
+    coordinator.discovered(path, result);
+    coordinator.drive();
+}
+
+#[tokio::test(start_paused = true)]
+async fn lsp_install_rebinds_reuse_discovery_until_it_expires() {
+    let (_project, root) = project("main.py");
+    let mut coordinator = discovery_coordinator();
+    bind_root(&mut coordinator, &root);
+    finish_discovery(&mut coordinator).await;
+    fs::remove_file(root.join("main.py")).unwrap();
+    fs::write(root.join("main.ts"), "fixture\n").unwrap();
+
+    for sequence in 1..=5 {
+        unbind_root(&mut coordinator, &root);
+        let config = Config {
+            lsp_auto_install: sequence % 2 == 0,
+            ..Config::default()
+        };
+        coordinator.change_settings(sequence, Settings::from(&config));
+        bind_root(&mut coordinator, &root);
+        assert!(coordinator.discoveries.is_empty(), "rebind walked the root");
+        assert_eq!(coordinator.roots[&root].relevant, HashSet::from(["python"]));
+    }
+
+    let tick = Duration::from_secs(1);
+    tokio::time::advance(DISCOVERY_TTL - tick).await;
+    unbind_root(&mut coordinator, &root);
+    bind_root(&mut coordinator, &root);
+    assert!(coordinator.discoveries.is_empty());
+    unbind_root(&mut coordinator, &root);
+
+    tokio::time::advance(tick).await;
+    bind_root(&mut coordinator, &root);
+    finish_discovery(&mut coordinator).await;
+    let relevant = &coordinator.roots[&root].relevant;
+    assert!(relevant.contains("typescript"));
+    assert!(!relevant.contains("python"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn lsp_install_concurrent_binds_share_one_discovery() {
+    let (_project, root) = project("main.py");
+    let mut coordinator = discovery_coordinator();
+    let state = coordinator.writer.handle();
+
+    bind_root(&mut coordinator, &root);
+    bind_root(&mut coordinator, &root);
+    unbind_root(&mut coordinator, &root);
+    bind_root(&mut coordinator, &root);
+    coordinator.drive();
+    assert!(!state.wait_root_validated(&root, Instant::now()));
+
+    finish_discovery(&mut coordinator).await;
+    assert!(state.wait_root_validated(&root, Instant::now()));
+    assert_eq!(coordinator.roots[&root].relevant, HashSet::from(["python"]));
+
+    tokio::time::advance(DISCOVERY_TTL).await;
+    bind_root(&mut coordinator, &root);
+    finish_discovery(&mut coordinator).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn lsp_install_discovery_completing_after_unbind_can_be_reused() {
+    let (_project, root) = project("main.py");
+    let mut coordinator = discovery_coordinator();
+    bind_root(&mut coordinator, &root);
+    unbind_root(&mut coordinator, &root);
+    finish_discovery(&mut coordinator).await;
+    assert!(coordinator.roots.is_empty());
+
+    bind_root(&mut coordinator, &root);
+    assert!(coordinator.discoveries.is_empty());
+    assert_eq!(coordinator.roots[&root].relevant, HashSet::from(["python"]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn lsp_install_idle_discovery_evicts_earliest_expiry_at_cap() {
+    let mut coordinator = discovery_coordinator();
+    let deadline = tokio::time::Instant::now() + DISCOVERY_TTL;
+    for i in 0..=MAX_IDLE_DISCOVERIES {
+        coordinator.remember_discovery(
+            PathBuf::from(i.to_string()),
+            RecentDiscovery {
+                discovery: Discovery::default(),
+                expires: deadline + Duration::from_secs(i as u64),
+            },
+        );
+    }
+    assert_eq!(coordinator.idle_discoveries.len(), MAX_IDLE_DISCOVERIES);
+    assert!(!coordinator.idle_discoveries.contains_key(Path::new("0")));
+    assert!(coordinator.idle_discoveries.contains_key(Path::new("1")));
+}
+
 fn client() -> reqwest::Client {
     aft_base::platform_tls::install_default_provider();
     http::client_builder().no_proxy().build().unwrap()
@@ -390,9 +535,8 @@ mod unix {
         );
         coordinator.change_settings(1, Settings::from(&config(&[(NPM, "1.0.0")])));
         coordinator.bind(root.clone(), writer.bind(root.clone()).unwrap());
-        let (path, request, discovery) =
-            coordinator.discoveries.join_next().await.unwrap().unwrap();
-        coordinator.discovered(path, request, discovery);
+        let (path, discovery) = coordinator.discoveries.join_next().await.unwrap().unwrap();
+        coordinator.discovered(path, discovery);
         coordinator.drive();
         assert!(coordinator.pass.is_some());
         while !coordinator.tasks.is_empty() {

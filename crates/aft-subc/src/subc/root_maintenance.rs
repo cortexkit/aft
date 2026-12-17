@@ -61,7 +61,7 @@ pub(super) const INITIAL_MAINTENANCE_JOB_COUNT: usize = INITIAL_MAINTENANCE_DRAI
 /// Any future logic that evicts roots based on idle time must not evict a root
 /// while this count is greater than zero, because a foreground bash response may
 /// still arrive later.
-pub(super) struct RootMeta {
+pub struct RootMeta {
     pub(super) maintenance_pending: bool,
     pub(super) maintenance_jobs_in_flight: usize,
     pub(super) maintenance_queued_kinds: VecDeque<MaintenanceDrainKind>,

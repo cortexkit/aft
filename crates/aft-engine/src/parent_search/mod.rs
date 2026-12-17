@@ -408,6 +408,20 @@ pub fn prepare_with_budget(root: &Path, planes: RequestedPlanes, budget: Duratio
     true
 }
 
+/// Prepare a parent fixture without configure's wall-clock budget when the
+/// test is about the activated session, not how quickly discovery runs.
+#[cfg(test)]
+pub(crate) fn prepare_for_test(root: &Path, planes: RequestedPlanes) -> bool {
+    let Some(discovery) = discover(root, 1) else {
+        return false;
+    };
+    if discovery.children.is_empty() {
+        return false;
+    }
+    lock(registry()).prepared.insert(discovery.root, planes);
+    true
+}
+
 /// Who holds a session: one bound context, tracked without a reference that
 /// would keep it alive.
 struct Holder {

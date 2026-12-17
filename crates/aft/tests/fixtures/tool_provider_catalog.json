@@ -16,8 +16,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "8c8d9522a7197dcd7f09ff13a85eefa0b3da4ed1676a16a464fd3552c3fa91e8",
-      "catalog_digest": "8c8d9522a7197dcd7f09ff13a85eefa0b3da4ed1676a16a464fd3552c3fa91e8",
+      "generation": "9a9ac941061ba83ffd04e0a2aa9ff9f4a1e040fe1f71ad52b31d73a4a07cf280",
+      "catalog_digest": "9a9ac941061ba83ffd04e0a2aa9ff9f4a1e040fe1f71ad52b31d73a4a07cf280",
       "tools": [
         {
           "remote": true,
@@ -33,6 +33,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
             "call.yield/v1"
@@ -114,6 +115,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.read/v1"
           ],
@@ -166,6 +168,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -199,6 +202,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -283,6 +287,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -313,6 +318,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -355,6 +361,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.files/v1"
           ],
@@ -387,6 +394,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -438,6 +446,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -486,6 +495,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -551,6 +561,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.diagnostics/v1"
           ],
@@ -614,6 +625,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.callgraph/v1"
           ],
@@ -686,6 +698,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:git.conflicts/v1"
           ],
@@ -712,6 +725,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
@@ -779,6 +793,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -849,6 +864,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -885,6 +901,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -917,6 +934,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -967,6 +985,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -1015,6 +1034,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -1042,6 +1062,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -1121,7 +1142,8 @@
         ]
       },
       "capabilities": {
-        "late_results": true
+        "late_results": true,
+        "call_key": true
       },
       "presets": [
         "head",
@@ -1147,8 +1169,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "26bf8a9937f3f1630cf436cddacf4edc6d63e3a6a3505f6c09795d3da07d5e58",
-      "catalog_digest": "26bf8a9937f3f1630cf436cddacf4edc6d63e3a6a3505f6c09795d3da07d5e58",
+      "generation": "979b252bf2de8072ee677095cbfd7fad6c1354e86a5f4e19d0c0b59fe0b4c239",
+      "catalog_digest": "979b252bf2de8072ee677095cbfd7fad6c1354e86a5f4e19d0c0b59fe0b4c239",
       "tools": [
         {
           "remote": true,
@@ -1164,6 +1186,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
             "call.yield/v1"
@@ -1245,6 +1268,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.read/v1"
           ],
@@ -1297,6 +1321,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -1330,6 +1355,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -1414,6 +1440,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -1444,6 +1471,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -1486,6 +1514,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.files/v1"
           ],
@@ -1518,6 +1547,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -1569,6 +1599,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -1617,6 +1648,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -1682,6 +1714,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.diagnostics/v1"
           ],
@@ -1745,6 +1778,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.callgraph/v1"
           ],
@@ -1817,6 +1851,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:git.conflicts/v1"
           ],
@@ -1843,6 +1878,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
@@ -1910,6 +1946,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -1980,6 +2017,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -2016,6 +2054,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -2048,6 +2087,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -2098,6 +2138,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -2146,6 +2187,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -2173,6 +2215,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -2252,7 +2295,8 @@
         ]
       },
       "capabilities": {
-        "late_results": true
+        "late_results": true,
+        "call_key": true
       },
       "presets": [
         "head",
@@ -2280,8 +2324,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "186f07dcec06233ae051ff36cdb4deda888716926feb896c2bef2540681dab05",
-      "catalog_digest": "186f07dcec06233ae051ff36cdb4deda888716926feb896c2bef2540681dab05",
+      "generation": "072985dfb2f15a7d6764ef3dc3e1959a866f331968bb067893024d512307e74f",
+      "catalog_digest": "072985dfb2f15a7d6764ef3dc3e1959a866f331968bb067893024d512307e74f",
       "tools": [
         {
           "read_only": true,
@@ -2299,6 +2343,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.read/v1"
           ],
@@ -2351,6 +2396,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -2384,6 +2430,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -2468,6 +2515,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -2498,6 +2546,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -2540,6 +2589,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.files/v1"
           ],
@@ -2572,6 +2622,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -2623,6 +2674,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -2671,6 +2723,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -2736,6 +2789,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.diagnostics/v1"
           ],
@@ -2799,6 +2853,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.callgraph/v1"
           ],
@@ -2871,6 +2926,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:git.conflicts/v1"
           ],
@@ -2897,6 +2953,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
@@ -2964,6 +3021,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -3034,6 +3092,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -3070,6 +3129,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -3102,6 +3162,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -3152,6 +3213,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -3200,6 +3262,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -3227,6 +3290,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -3305,7 +3369,8 @@
         ]
       },
       "capabilities": {
-        "late_results": true
+        "late_results": true,
+        "call_key": true
       },
       "presets": [
         "head",
@@ -3333,8 +3398,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "2600c94cc51ec76e30036d93c455a36924e4f3a4e282e30dc5de6ccbdeabfe7f",
-      "catalog_digest": "2600c94cc51ec76e30036d93c455a36924e4f3a4e282e30dc5de6ccbdeabfe7f",
+      "generation": "f8eb7a49b5c51f7e447709b1206d3a067786d304fffc408a526a62caaadf0531",
+      "catalog_digest": "f8eb7a49b5c51f7e447709b1206d3a067786d304fffc408a526a62caaadf0531",
       "tools": [
         {
           "remote": true,
@@ -3350,6 +3415,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
             "call.yield/v1"
@@ -3431,6 +3497,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.read/v1"
           ],
@@ -3483,6 +3550,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -3516,6 +3584,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -3600,6 +3669,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -3630,6 +3700,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -3672,6 +3743,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.files/v1"
           ],
@@ -3704,6 +3776,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -3755,6 +3828,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -3820,6 +3894,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.diagnostics/v1"
           ],
@@ -3883,6 +3958,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.callgraph/v1"
           ],
@@ -3955,6 +4031,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:git.conflicts/v1"
           ],
@@ -3981,6 +4058,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
@@ -4048,6 +4126,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -4118,6 +4197,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -4154,6 +4234,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -4186,6 +4267,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -4236,6 +4318,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -4284,6 +4367,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -4311,6 +4395,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -4389,7 +4474,8 @@
         ]
       },
       "capabilities": {
-        "late_results": true
+        "late_results": true,
+        "call_key": true
       },
       "presets": [
         "head",
@@ -4417,8 +4503,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "723d861d6774c244a3e92744d270ed3ab25eb75f55b3abd7337c42bf7de2fc1e",
-      "catalog_digest": "723d861d6774c244a3e92744d270ed3ab25eb75f55b3abd7337c42bf7de2fc1e",
+      "generation": "63c68ddadcd69fd4b44445c21fccedf16834eec246e115bc16cc05044a241339",
+      "catalog_digest": "63c68ddadcd69fd4b44445c21fccedf16834eec246e115bc16cc05044a241339",
       "tools": [
         {
           "remote": true,
@@ -4434,6 +4520,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
             "call.yield/v1"
@@ -4515,6 +4602,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.read/v1"
           ],
@@ -4567,6 +4655,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -4600,6 +4689,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -4684,6 +4774,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -4714,6 +4805,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -4756,6 +4848,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.files/v1"
           ],
@@ -4788,6 +4881,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -4836,6 +4930,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -4901,6 +4996,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.diagnostics/v1"
           ],
@@ -4964,6 +5060,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.callgraph/v1"
           ],
@@ -5036,6 +5133,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:git.conflicts/v1"
           ],
@@ -5062,6 +5160,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
@@ -5129,6 +5228,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -5199,6 +5299,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -5235,6 +5336,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -5267,6 +5369,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -5317,6 +5420,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -5365,6 +5469,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -5392,6 +5497,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -5470,7 +5576,8 @@
         ]
       },
       "capabilities": {
-        "late_results": true
+        "late_results": true,
+        "call_key": true
       },
       "presets": [
         "head",
@@ -5499,8 +5606,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "eb8a0dc05d013b395532dba9d768e3e4f4c197e842e4da9bed500ce17b832721",
-      "catalog_digest": "eb8a0dc05d013b395532dba9d768e3e4f4c197e842e4da9bed500ce17b832721",
+      "generation": "2f62f26f29effbec6ed600fb57c456e2acd40918fc757a9de47bd8079ac859e8",
+      "catalog_digest": "2f62f26f29effbec6ed600fb57c456e2acd40918fc757a9de47bd8079ac859e8",
       "tools": [
         {
           "remote": true,
@@ -5516,6 +5623,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
             "call.yield/v1"
@@ -5597,6 +5705,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.read/v1"
           ],
@@ -5649,6 +5758,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -5682,6 +5792,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -5766,6 +5877,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -5796,6 +5908,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -5838,6 +5951,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.files/v1"
           ],
@@ -5870,6 +5984,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -5921,6 +6036,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -5989,6 +6105,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.callgraph/v1"
           ],
@@ -6061,6 +6178,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:git.conflicts/v1"
           ],
@@ -6087,6 +6205,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
@@ -6154,6 +6273,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -6224,6 +6344,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -6260,6 +6381,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -6292,6 +6414,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -6342,6 +6465,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -6390,6 +6514,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -6417,6 +6542,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -6494,7 +6620,8 @@
         ]
       },
       "capabilities": {
-        "late_results": true
+        "late_results": true,
+        "call_key": true
       },
       "presets": [
         "head",
@@ -6523,8 +6650,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "a0f8895773154f4cd5a8eb0bafcf547b12af9cb97d80f41334478b93a69c7d67",
-      "catalog_digest": "a0f8895773154f4cd5a8eb0bafcf547b12af9cb97d80f41334478b93a69c7d67",
+      "generation": "39315767946e450139715f685e93a2eabb5f7f9bf1513d5b56c1114b6699538d",
+      "catalog_digest": "39315767946e450139715f685e93a2eabb5f7f9bf1513d5b56c1114b6699538d",
       "tools": [
         {
           "remote": true,
@@ -6540,6 +6667,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
             "call.yield/v1"
@@ -6621,6 +6749,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.read/v1"
           ],
@@ -6673,6 +6802,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -6706,6 +6836,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -6790,6 +6921,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -6820,6 +6952,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -6862,6 +6995,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.files/v1"
           ],
@@ -6894,6 +7028,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -6942,6 +7077,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -7010,6 +7146,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.callgraph/v1"
           ],
@@ -7082,6 +7219,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:git.conflicts/v1"
           ],
@@ -7108,6 +7246,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
@@ -7175,6 +7314,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -7245,6 +7385,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -7281,6 +7422,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -7313,6 +7455,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -7363,6 +7506,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -7411,6 +7555,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -7438,6 +7583,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -7515,7 +7661,8 @@
         ]
       },
       "capabilities": {
-        "late_results": true
+        "late_results": true,
+        "call_key": true
       },
       "presets": [
         "head",
@@ -7544,8 +7691,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "9db900ffd0b7e187797e5f1c9ca00f5530cf003831bf5d69386a62480e63c416",
-      "catalog_digest": "9db900ffd0b7e187797e5f1c9ca00f5530cf003831bf5d69386a62480e63c416",
+      "generation": "6b733573c2c7921142c6ea812b0a80e9cdbcc0716931c4393c34fbb0cd50250c",
+      "catalog_digest": "6b733573c2c7921142c6ea812b0a80e9cdbcc0716931c4393c34fbb0cd50250c",
       "tools": [
         {
           "remote": true,
@@ -7561,6 +7708,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
             "call.yield/v1"
@@ -7642,6 +7790,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.read/v1"
           ],
@@ -7694,6 +7843,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -7727,6 +7877,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -7811,6 +7962,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -7841,6 +7993,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -7883,6 +8036,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.files/v1"
           ],
@@ -7915,6 +8069,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -7963,6 +8118,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.diagnostics/v1"
           ],
@@ -8026,6 +8182,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.callgraph/v1"
           ],
@@ -8098,6 +8255,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:git.conflicts/v1"
           ],
@@ -8124,6 +8282,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
@@ -8191,6 +8350,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -8261,6 +8421,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -8297,6 +8458,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -8329,6 +8491,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -8379,6 +8542,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -8427,6 +8591,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -8454,6 +8619,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -8531,7 +8697,8 @@
         ]
       },
       "capabilities": {
-        "late_results": true
+        "late_results": true,
+        "call_key": true
       },
       "presets": [
         "head",
@@ -8560,8 +8727,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "d978a9ca10a38333cfa8f03f1ff77b63236a5834325f074eb90e812af59b8906",
-      "catalog_digest": "d978a9ca10a38333cfa8f03f1ff77b63236a5834325f074eb90e812af59b8906",
+      "generation": "08d873245910b29eae711d31a302a79b64c443a28c5caef78b564fae840e785f",
+      "catalog_digest": "08d873245910b29eae711d31a302a79b64c443a28c5caef78b564fae840e785f",
       "tools": [
         {
           "remote": true,
@@ -8577,6 +8744,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
             "call.yield/v1"
@@ -8658,6 +8826,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.read/v1"
           ],
@@ -8710,6 +8879,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -8743,6 +8913,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -8827,6 +8998,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -8857,6 +9029,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -8899,6 +9072,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.files/v1"
           ],
@@ -8931,6 +9105,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -8976,6 +9151,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.diagnostics/v1"
           ],
@@ -9039,6 +9215,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.callgraph/v1"
           ],
@@ -9111,6 +9288,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:git.conflicts/v1"
           ],
@@ -9137,6 +9315,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
@@ -9204,6 +9383,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -9274,6 +9454,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -9310,6 +9491,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -9342,6 +9524,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -9392,6 +9575,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -9440,6 +9624,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -9467,6 +9652,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -9544,7 +9730,8 @@
         ]
       },
       "capabilities": {
-        "late_results": true
+        "late_results": true,
+        "call_key": true
       },
       "presets": [
         "head",
@@ -9570,8 +9757,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "4ebb39530d7713aabebe5f51033074ac919cc4c81d15feff0f22d589660dd5b3",
-      "catalog_digest": "4ebb39530d7713aabebe5f51033074ac919cc4c81d15feff0f22d589660dd5b3",
+      "generation": "265a0269fb78b8b9e6e3368d7a6d3e7c87af6b6d5ad9d6a1ea7ba7711b2be6f3",
+      "catalog_digest": "265a0269fb78b8b9e6e3368d7a6d3e7c87af6b6d5ad9d6a1ea7ba7711b2be6f3",
       "tools": [
         {
           "remote": true,
@@ -9587,6 +9774,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
             "call.yield/v1"
@@ -9661,6 +9849,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -9737,6 +9926,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.read/v1"
           ],
@@ -9789,6 +9979,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -9822,6 +10013,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -9906,6 +10098,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -9936,6 +10129,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -9978,6 +10172,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.files/v1"
           ],
@@ -10010,6 +10205,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -10061,6 +10257,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -10109,6 +10306,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -10174,6 +10372,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.diagnostics/v1"
           ],
@@ -10237,6 +10436,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.callgraph/v1"
           ],
@@ -10309,6 +10509,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:git.conflicts/v1"
           ],
@@ -10335,6 +10536,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
@@ -10402,6 +10604,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -10472,6 +10675,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -10508,6 +10712,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -10540,6 +10745,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -10590,6 +10796,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -10638,6 +10845,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -10665,6 +10873,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -10745,7 +10954,8 @@
         ]
       },
       "capabilities": {
-        "late_results": true
+        "late_results": true,
+        "call_key": true
       },
       "presets": [
         "head",
@@ -10771,8 +10981,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "6bda4607fea68cbb7fb11a8c178b65b7515286fcbc8bd3c8ec2900053fe90561",
-      "catalog_digest": "6bda4607fea68cbb7fb11a8c178b65b7515286fcbc8bd3c8ec2900053fe90561",
+      "generation": "7fe12f35c3b3ec827ae3addf6c189364b29227ed21cf4f1c2943ec4d3b52bc68",
+      "catalog_digest": "7fe12f35c3b3ec827ae3addf6c189364b29227ed21cf4f1c2943ec4d3b52bc68",
       "tools": [
         {
           "remote": true,
@@ -10788,6 +10998,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
             "call.yield/v1"
@@ -10862,6 +11073,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -10938,6 +11150,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.read/v1"
           ],
@@ -10990,6 +11203,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -11023,6 +11237,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -11107,6 +11322,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -11137,6 +11353,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -11179,6 +11396,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.files/v1"
           ],
@@ -11211,6 +11429,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -11262,6 +11481,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -11310,6 +11530,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -11375,6 +11596,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.diagnostics/v1"
           ],
@@ -11438,6 +11660,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.callgraph/v1"
           ],
@@ -11510,6 +11733,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:git.conflicts/v1"
           ],
@@ -11536,6 +11760,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
@@ -11603,6 +11828,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -11673,6 +11899,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -11709,6 +11936,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -11741,6 +11969,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -11791,6 +12020,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -11839,6 +12069,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -11866,6 +12097,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -11946,7 +12178,8 @@
         ]
       },
       "capabilities": {
-        "late_results": true
+        "late_results": true,
+        "call_key": true
       },
       "presets": [
         "head",
@@ -11974,8 +12207,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "350b04a6ca29d9baea5f2dc889f725885a41a1ca52d8714098a9ca981a648f15",
-      "catalog_digest": "350b04a6ca29d9baea5f2dc889f725885a41a1ca52d8714098a9ca981a648f15",
+      "generation": "5ecc3fe1a77bcc003eeac68b26e632b5eaa2dedee8f92153e833eda3b15ac801",
+      "catalog_digest": "5ecc3fe1a77bcc003eeac68b26e632b5eaa2dedee8f92153e833eda3b15ac801",
       "tools": [
         {
           "name": "powershell",
@@ -11986,6 +12219,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -12062,6 +12296,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.read/v1"
           ],
@@ -12114,6 +12349,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -12147,6 +12383,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -12231,6 +12468,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -12261,6 +12499,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -12303,6 +12542,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.files/v1"
           ],
@@ -12335,6 +12575,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -12386,6 +12627,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -12434,6 +12676,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -12499,6 +12742,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.diagnostics/v1"
           ],
@@ -12562,6 +12806,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.callgraph/v1"
           ],
@@ -12634,6 +12879,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:git.conflicts/v1"
           ],
@@ -12660,6 +12906,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
@@ -12727,6 +12974,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -12797,6 +13045,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -12833,6 +13082,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -12865,6 +13115,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -12915,6 +13166,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -12963,6 +13215,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -12990,6 +13243,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -13069,7 +13323,8 @@
         ]
       },
       "capabilities": {
-        "late_results": true
+        "late_results": true,
+        "call_key": true
       },
       "presets": [
         "head",
@@ -13097,8 +13352,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "8be25b3f56a60b549e91e2b0003da4b78ae5c3cd162c216ad1e6aefc3842604a",
-      "catalog_digest": "8be25b3f56a60b549e91e2b0003da4b78ae5c3cd162c216ad1e6aefc3842604a",
+      "generation": "927ed72d91c7c4c9e223b6585908930879df976257bd4e5a611078bcc5ac2283",
+      "catalog_digest": "927ed72d91c7c4c9e223b6585908930879df976257bd4e5a611078bcc5ac2283",
       "tools": [
         {
           "remote": true,
@@ -13114,6 +13369,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
             "call.yield/v1"
@@ -13188,6 +13444,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -13264,6 +13521,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.read/v1"
           ],
@@ -13316,6 +13574,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -13349,6 +13608,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -13433,6 +13693,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -13463,6 +13724,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -13505,6 +13767,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.files/v1"
           ],
@@ -13537,6 +13800,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -13588,6 +13852,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -13653,6 +13918,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.diagnostics/v1"
           ],
@@ -13716,6 +13982,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.callgraph/v1"
           ],
@@ -13788,6 +14055,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:git.conflicts/v1"
           ],
@@ -13814,6 +14082,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
@@ -13881,6 +14150,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -13951,6 +14221,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -13987,6 +14258,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -14019,6 +14291,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -14069,6 +14342,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -14117,6 +14391,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -14144,6 +14419,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -14223,7 +14499,8 @@
         ]
       },
       "capabilities": {
-        "late_results": true
+        "late_results": true,
+        "call_key": true
       },
       "presets": [
         "head",
@@ -14251,8 +14528,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "fb99be5234f65a114e76a0a7851452d45787c1edaeb7b04db328e493eec007b2",
-      "catalog_digest": "fb99be5234f65a114e76a0a7851452d45787c1edaeb7b04db328e493eec007b2",
+      "generation": "be0ae3c0274c26ccbdb99bcf6b3eea77074768a7c307fe73ffad6238ef08c8e7",
+      "catalog_digest": "be0ae3c0274c26ccbdb99bcf6b3eea77074768a7c307fe73ffad6238ef08c8e7",
       "tools": [
         {
           "remote": true,
@@ -14268,6 +14545,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
             "call.yield/v1"
@@ -14342,6 +14620,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -14418,6 +14697,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.read/v1"
           ],
@@ -14470,6 +14750,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -14503,6 +14784,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -14587,6 +14869,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -14617,6 +14900,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -14659,6 +14943,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.files/v1"
           ],
@@ -14691,6 +14976,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -14739,6 +15025,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -14804,6 +15091,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.diagnostics/v1"
           ],
@@ -14867,6 +15155,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.callgraph/v1"
           ],
@@ -14939,6 +15228,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:git.conflicts/v1"
           ],
@@ -14965,6 +15255,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
@@ -15032,6 +15323,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -15102,6 +15394,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -15138,6 +15431,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -15170,6 +15464,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -15220,6 +15515,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -15268,6 +15564,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -15295,6 +15592,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -15374,7 +15672,8 @@
         ]
       },
       "capabilities": {
-        "late_results": true
+        "late_results": true,
+        "call_key": true
       },
       "presets": [
         "head",
@@ -15403,8 +15702,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "d46e25dbd72e6a5ed7452221e56d02b957ba4b6c4f66a12ee1c1b9ff08e4cd6e",
-      "catalog_digest": "d46e25dbd72e6a5ed7452221e56d02b957ba4b6c4f66a12ee1c1b9ff08e4cd6e",
+      "generation": "61e308198c76a32461d3924d7f6b200f478928ebc34e7909aacfcbd81b8ac1ae",
+      "catalog_digest": "61e308198c76a32461d3924d7f6b200f478928ebc34e7909aacfcbd81b8ac1ae",
       "tools": [
         {
           "remote": true,
@@ -15420,6 +15719,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
             "call.yield/v1"
@@ -15494,6 +15794,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -15570,6 +15871,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.read/v1"
           ],
@@ -15622,6 +15924,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -15655,6 +15958,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -15739,6 +16043,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -15769,6 +16074,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -15811,6 +16117,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.files/v1"
           ],
@@ -15843,6 +16150,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -15894,6 +16202,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -15962,6 +16271,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.callgraph/v1"
           ],
@@ -16034,6 +16344,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:git.conflicts/v1"
           ],
@@ -16060,6 +16371,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
@@ -16127,6 +16439,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -16197,6 +16510,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -16233,6 +16547,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -16265,6 +16580,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -16315,6 +16631,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -16363,6 +16680,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -16390,6 +16708,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -16468,7 +16787,8 @@
         ]
       },
       "capabilities": {
-        "late_results": true
+        "late_results": true,
+        "call_key": true
       },
       "presets": [
         "head",
@@ -16497,8 +16817,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "9368e42b582871aacd0bc373f18e18de6b36bb3da0e751dcc8bcbfa7b5d98944",
-      "catalog_digest": "9368e42b582871aacd0bc373f18e18de6b36bb3da0e751dcc8bcbfa7b5d98944",
+      "generation": "fd691c156bf32a547109017851dec8a904e39ac6993c84c588e028a9bef397e2",
+      "catalog_digest": "fd691c156bf32a547109017851dec8a904e39ac6993c84c588e028a9bef397e2",
       "tools": [
         {
           "remote": true,
@@ -16514,6 +16834,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
             "call.yield/v1"
@@ -16588,6 +16909,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -16664,6 +16986,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.read/v1"
           ],
@@ -16716,6 +17039,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -16749,6 +17073,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -16833,6 +17158,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -16863,6 +17189,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -16905,6 +17232,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.files/v1"
           ],
@@ -16937,6 +17265,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -16985,6 +17314,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -17053,6 +17383,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.callgraph/v1"
           ],
@@ -17125,6 +17456,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:git.conflicts/v1"
           ],
@@ -17151,6 +17483,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
@@ -17218,6 +17551,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -17288,6 +17622,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -17324,6 +17659,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -17356,6 +17692,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -17406,6 +17743,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -17454,6 +17792,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -17481,6 +17820,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -17559,7 +17899,8 @@
         ]
       },
       "capabilities": {
-        "late_results": true
+        "late_results": true,
+        "call_key": true
       },
       "presets": [
         "head",
@@ -17588,8 +17929,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "44a0e0f7306c153cf64b8118ce1eb72d37ffd2b0092fd2c66c5616a2f9b8b459",
-      "catalog_digest": "44a0e0f7306c153cf64b8118ce1eb72d37ffd2b0092fd2c66c5616a2f9b8b459",
+      "generation": "e4af266b8b64ab3c906cb0acbc704e37b28ff804eef0b24dc5bd6392a720f4f0",
+      "catalog_digest": "e4af266b8b64ab3c906cb0acbc704e37b28ff804eef0b24dc5bd6392a720f4f0",
       "tools": [
         {
           "remote": true,
@@ -17605,6 +17946,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
             "call.yield/v1"
@@ -17679,6 +18021,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -17755,6 +18098,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.read/v1"
           ],
@@ -17807,6 +18151,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -17840,6 +18185,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -17924,6 +18270,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -17954,6 +18301,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -17996,6 +18344,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.files/v1"
           ],
@@ -18028,6 +18377,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -18076,6 +18426,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.diagnostics/v1"
           ],
@@ -18139,6 +18490,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.callgraph/v1"
           ],
@@ -18211,6 +18563,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:git.conflicts/v1"
           ],
@@ -18237,6 +18590,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
@@ -18304,6 +18658,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -18374,6 +18729,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -18410,6 +18766,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -18442,6 +18799,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -18492,6 +18850,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -18540,6 +18899,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -18567,6 +18927,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -18645,7 +19006,8 @@
         ]
       },
       "capabilities": {
-        "late_results": true
+        "late_results": true,
+        "call_key": true
       },
       "presets": [
         "head",
@@ -18674,8 +19036,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "a615e8453d453ec1e6beaad06d8597a290ceefe1c788665cb0b48919c930bb66",
-      "catalog_digest": "a615e8453d453ec1e6beaad06d8597a290ceefe1c788665cb0b48919c930bb66",
+      "generation": "f156a6daea9975a370ea994ec89f2e5cc1a346ba7858ee91cf663cc9e2e55879",
+      "catalog_digest": "f156a6daea9975a370ea994ec89f2e5cc1a346ba7858ee91cf663cc9e2e55879",
       "tools": [
         {
           "remote": true,
@@ -18691,6 +19053,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
             "call.yield/v1"
@@ -18765,6 +19128,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -18841,6 +19205,7 @@
             "append"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.read/v1"
           ],
@@ -18893,6 +19258,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -18926,6 +19292,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -19010,6 +19377,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -19040,6 +19408,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.search/v1"
           ],
@@ -19082,6 +19451,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.files/v1"
           ],
@@ -19114,6 +19484,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.outline/v1"
           ],
@@ -19159,6 +19530,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.diagnostics/v1"
           ],
@@ -19222,6 +19594,7 @@
             "flow"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "code.callgraph/v1"
           ],
@@ -19294,6 +19667,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:git.conflicts/v1"
           ],
@@ -19320,6 +19694,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
@@ -19387,6 +19762,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -19457,6 +19833,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -19493,6 +19870,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -19525,6 +19903,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "code.edit/v1"
           ],
@@ -19575,6 +19954,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "pure",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -19623,6 +20003,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -19650,6 +20031,7 @@
             "codemode"
           ],
           "result_format": "tool-result/v1",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
@@ -19728,7 +20110,8 @@
         ]
       },
       "capabilities": {
-        "late_results": true
+        "late_results": true,
+        "call_key": true
       },
       "presets": [
         "head",

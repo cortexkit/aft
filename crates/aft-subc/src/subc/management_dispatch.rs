@@ -9,7 +9,8 @@ pub(super) enum ManagementAdmission {
     FlowOnly,
     /// Cingulate's route: the `permissions/v1` operations and nothing else.
     PermissionsOnly,
-    /// Phone and simulator operator routes have read-only shell authority only.
+    /// Callosum-attested operator routes serve shells/v1 only. Phones and
+    /// paired Desktop can stop tasks; simulators can only observe them.
     ShellsOnly,
     /// The catalog's display module may request display reads;
     /// each read still checks the caller against the catalog's single module
@@ -782,11 +783,18 @@ pub(super) async fn submit_provider_read(
     let job_id = request_id.clone();
     let provider_root = identity.root.clone();
     let received_at = phase_trace.received_at();
-    let admission_deadline = request
-        .deadline
-        .map_or(received_at + Duration::from_secs(2), |deadline| {
-            deadline.at().min(received_at + Duration::from_secs(2))
-        });
+    // A worker launch needs its catalog before it can start. Give that fetch
+    // more time to share the reserved provider workers with other requests,
+    // but do not extend the caller's deadline or wait indefinitely for admission.
+    let admission_budget = if operation == "tool.catalog" {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_secs(2)
+    };
+    let admission_limit = received_at + admission_budget;
+    let admission_deadline = request.deadline.map_or(admission_limit, |deadline| {
+        deadline.at().min(admission_limit)
+    });
     phase_trace.mark_executor_submitted();
     let (trace_tx, trace_rx) = oneshot::channel();
     let grant_executor = Arc::clone(executor);
@@ -879,8 +887,13 @@ pub(super) async fn submit_provider_read(
                         if let Some(deadline) = request.deadline {
                             deadline.log_drop(&operation, "provider_admission_timeout");
                         } else {
-                            log::warn!("queued tool_call dropped name={operation:?} reason=provider_admission_timeout queue_ms={} deadline_ms=none admission_budget_ms=2000",
-                            received_at.elapsed().as_millis());
+                            log::warn!(
+                                "queued tool_call dropped name={operation:?} reason=provider_admission_timeout queue_ms={} deadline_ms=none admission_budget_ms={} session={session:?} channel={} epoch={} corr={corr}",
+                                received_at.elapsed().as_millis(),
+                                admission_budget.as_millis(),
+                                route.channel,
+                                route.epoch,
+                            );
                         }
                         let code = if request
                             .deadline

@@ -670,14 +670,12 @@ mod bash_background {
     fn start_deadline_promotion(
         f: &Fixture,
         service: Arc<Service>,
+        budget: ReplyBudget,
     ) -> (
         Arc<bash::BashTimingForTest>,
         mpsc::Receiver<bash::BashDeferredCompletion>,
         mpsc::UnboundedReceiver<PushFrame>,
     ) {
-        // Drive the deadline explicitly before the foreground poll can promote.
-        f.ctx
-            .update_config(|config| config.foreground_wait_window_ms = 8_000);
         let (legacy, legacy_rx) = mpsc::unbounded_channel();
         f.ctx
             .set_progress_sender(Some(Arc::new(Box::new(move |frame| {
@@ -685,9 +683,9 @@ mod bash_background {
                     let _ = legacy.send(frame);
                 }
             }))));
-        let timing = bash::BashTimingForTest::new(Instant::now());
+        let timing = bash::BashTimingForTest::new(budget.received_at);
         let rx = bash::with_bash_timing_for_test(Some(timing.clone()), || {
-            f.start_with_args(Some(service), true, json!({}))
+            f.start_with_budget(Some(service), true, json!({}), budget)
         });
         (timing, rx, legacy_rx)
     }
@@ -698,10 +696,11 @@ mod bash_background {
         key: &str,
     ) {
         f.release();
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(30), legacy.recv()).await,
-            Ok(Some(PushFrame::BashCompleted(completion))) if completion.task_id == key
-        ));
+        let received = tokio::time::timeout(Duration::from_secs(30), legacy.recv()).await;
+        assert!(
+            matches!(&received, Ok(Some(PushFrame::BashCompleted(completion))) if completion.task_id == key),
+            "expected legacy BashCompleted for {key}, received {received:?}"
+        );
         assert!(!f.ctx.bash_background().has_awaited_open_pending(key));
     }
 
@@ -709,7 +708,15 @@ mod bash_background {
     async fn subc_bash_worker_promotion_deadline_bypasses_locked_task() {
         let f = Fixture::new();
         let (service, _fake, mut calls) = fake(Answer::Open, Vec::new());
-        let (timing, mut rx, mut legacy) = start_deadline_promotion(&f, service.clone());
+        const REPLY_DEADLINE_MS: u64 = 1_000;
+        let received_at = Instant::now();
+        let elapsed_ms = Box::leak(Box::new(AtomicU64::new(0)));
+        let budget = ReplyBudget::with_deadline(
+            received_at,
+            received_at + Duration::from_millis(REPLY_DEADLINE_MS),
+        )
+        .with_manual_clock(elapsed_ms);
+        let (timing, mut rx, mut legacy) = start_deadline_promotion(&f, service, budget);
         tokio::time::timeout(Duration::from_secs(5), timing.reply.armed.notified())
             .await
             .expect("foreground reply timer did not arm");
@@ -724,6 +731,9 @@ mod bash_background {
             let _ = unlock_rx.blocking_recv();
         });
         locked_rx.await.unwrap();
+        // Keep the foreground window from expiring until the state is locked.
+        // At the reply cutoff there is no grace left to try the provider Open.
+        elapsed_ms.store(REPLY_DEADLINE_MS, Ordering::SeqCst);
         timing.reply.fire.notify_one();
         let promotion = tokio::time::timeout(Duration::from_millis(750), rx.recv()).await;
         drop(unlock_tx);
@@ -734,6 +744,11 @@ mod bash_background {
         let response = promotion.response_for_test();
         assert_eq!(response.data["task_id"], key);
         assert_eq!(response.data["status"], "running");
+        // The reply bypasses the lock, so it can arrive before promotion has
+        // enabled background notice delivery. Wait for that handoff before exit.
+        tokio::time::timeout(Duration::from_secs(5), timing.deadline_detached.notified())
+            .await
+            .expect("background promotion did not finish");
         assert_legacy_promotion_completion(&f, &mut legacy, &key).await;
         no_more(&mut calls).await;
         assert!(legacy.try_recv().is_err(), "duplicate legacy completion");
@@ -745,7 +760,11 @@ mod bash_background {
         let f = Fixture::new();
         let (service, fake, mut calls) = fake(Answer::Open, Vec::new());
         fake.replay_offline.store(true, Ordering::SeqCst);
-        let (timing, mut rx, mut legacy) = start_deadline_promotion(&f, service.clone());
+        // Drive the deadline explicitly while leaving reply grace for the Open.
+        f.ctx
+            .update_config(|config| config.foreground_wait_window_ms = 8_000);
+        let (timing, mut rx, mut legacy) =
+            start_deadline_promotion(&f, service.clone(), Instant::now().into());
         tokio::time::timeout(Duration::from_secs(5), timing.reply.armed.notified())
             .await
             .expect("foreground reply timer did not arm");
@@ -990,10 +1009,7 @@ mod bash_background {
                 let _ = legacy.send(frame);
             }
         }))));
-        restarted
-            .bash_background()
-            .replay_session_for_project(f.dir.path(), "shell-session", f.root.as_path())
-            .unwrap();
+        replay_startup_task(&f, &restarted, &key);
         let executor = Arc::new(Executor::new());
         executor.register_actor(f.root.clone(), restarted);
         let (service, wire, mut calls) =
@@ -1001,9 +1017,10 @@ mod bash_background {
         *service.wire.write() = None;
         reconcile(&service, wire, &executor).await.unwrap();
         assert!(matches!(call(&mut calls).await, (Request::List(_), None)));
-        assert!(
-            matches!(call(&mut calls).await, (Request::Sync(sync), None) if sync.open == [key.clone()])
-        );
+        let (Request::Sync(sync), None) = call(&mut calls).await else {
+            panic!("expected unscoped Sync after List");
+        };
+        assert_eq!(sync.open, [key.clone()], "Sync.open");
         let result = call(&mut calls).await;
         if cancel {
             assert!(matches!(result, (Request::Cancel(cancel), None) if cancel.key == key));
@@ -1193,6 +1210,13 @@ mod bash_background {
                 ..Default::default()
             },
         ));
+        replay_startup_task(f, &restarted, key);
+        let executor = Arc::new(Executor::new());
+        executor.register_actor(f.root.clone(), restarted.clone());
+        (executor, restarted)
+    }
+
+    fn replay_startup_task(f: &Fixture, restarted: &AppContext, key: &str) {
         let registry = restarted.bash_background();
         let storage = f.dir.path();
         let root = f.root.as_path();
@@ -1203,7 +1227,7 @@ mod bash_background {
             .unwrap();
         assert!(registry.project_replay_pending(storage, root));
         assert!(!registry.task_registration_exists(key));
-        // The provider recovers known tasks by ID before reconciling awaited
+        // Daemon startup recovers tracked tasks by ID before reconciling awaited
         // work, even when the bounded project scan did not reach them.
         registry
             .recover_watch_task(storage, "shell-session", key, Some(root), None)
@@ -1212,9 +1236,6 @@ mod bash_background {
             registry.task_registration_exists(key),
             "fixture task was not replayed"
         );
-        let executor = Arc::new(Executor::new());
-        executor.register_actor(f.root.clone(), restarted.clone());
-        (executor, restarted)
     }
 
     async fn unlisted_mark_is_retired(opening: bool) {

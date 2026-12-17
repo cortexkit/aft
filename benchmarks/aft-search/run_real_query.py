@@ -24,6 +24,7 @@ from ndjson_stream import NdjsonStream
 from provision_evidence import evidence_root
 from run import strip_verbatim_prefix
 from search_quality_lib import (
+    BINARY_FIXTURE_CHECKS,
     EVIDENCE_SHA,
     INVARIANCE_DEPTH,
     METRICS,
@@ -721,7 +722,7 @@ def assemble_score(
         "shapes": real["shapes"],
         "mechanisms": real["mechanisms"],
         "census_weighted_mrr_report_only": real["census_weighted_mrr_report_only"],
-        "fixture_results": {"harness-goldens": True, "profile-grammar": True, "paging": profile != "paged" or capability.get("probe_pages_differ") is True},
+        "fixture_results": {name: check(profile, capability) for name, check in BINARY_FIXTURE_CHECKS.items()},
         "rows": [dict(row) for row in rows],
     }
     # Say which split rows the gate will not judge on this engine, and why,

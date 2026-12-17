@@ -940,6 +940,60 @@ fn grammar_configured_cache_uses_flat_artifact_domain_without_durable_fallback()
     assert!(aft_db::root_cache::CACHE_DOMAINS.contains(&"grammars"));
 }
 
+#[cfg(unix)]
+#[test]
+fn grammar_download_publishes_to_and_loads_from_linked_configured_cache() {
+    use std::os::unix::fs::{symlink, DirBuilderExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("cache-volume");
+    let durable = temp.path().join("durable");
+    let offline = temp.path().join("offline");
+    std::fs::create_dir(&parent).unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&offline)
+        .unwrap();
+    let mut config = crate::config::Config {
+        storage_dir: Some(durable.clone()),
+        cache_dir: Some(parent),
+        ..Default::default()
+    };
+    assert!(aft_db::root_cache::prepare_cache_root_for_test(&mut config).is_none());
+    let cache = aft_db::root_cache::cache_root(&config);
+    symlink(offline.canonicalize().unwrap(), cache.join("grammars")).unwrap();
+    let registry = |transport| {
+        GrammarRegistry::with_test_options(TestOptions {
+            manifest: luau_manifest().clone(),
+            storage_root: cache.clone(),
+            clock: Arc::new(FakeClock::default()),
+            transport,
+            queries: vec!["(chunk) @root".into()],
+            fault: StorageFault::None,
+        })
+    };
+    let transport = Script::new([success()]);
+    let downloading = registry(transport.clone());
+
+    assert_eq!(
+        downloading.request().unwrap_err().state,
+        GrammarState::Downloading
+    );
+    settled(&downloading);
+    downloading.stored().unwrap();
+    assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+    let dest = format!("{}.wasm", luau_manifest().sha256);
+    assert_eq!(std::fs::read(offline.join(dest)).unwrap(), WASM);
+    assert_eq!(std::fs::read_dir(offline).unwrap().count(), 1);
+    assert!(!durable.join("grammars").exists());
+
+    let offline_transport = Script::new([]);
+    let reloaded = registry(offline_transport.clone());
+    reloaded.stored().unwrap();
+    assert_eq!(reloaded.compile_count(), 1);
+    assert_eq!(offline_transport.calls.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn grammar_storage_exhaustion_reports_last_storage_cause() {
     let (_directory, registry, clock, transport) = setup((0..5).map(|_| success()));

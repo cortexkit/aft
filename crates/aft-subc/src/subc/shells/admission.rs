@@ -82,8 +82,19 @@ fn admit_operator(identity: &ManagementIdentity, method: &'static str) -> Result
         scoped,
     );
     if method == STOP {
-        if paired || identity.admission == ManagementAdmission::ShellsOnly {
-            return Err(shells_read_only());
+        // ShellsOnly is assigned at bind from the daemon-stamped Callosum
+        // principal. The harness selects the device kind, not its authority.
+        if identity.admission == ManagementAdmission::ShellsOnly {
+            return if paired
+                && identity
+                    .harness
+                    .as_deref()
+                    .is_some_and(|h| h.starts_with("fed-phone:") || h.starts_with("fed-app:"))
+            {
+                Ok(())
+            } else {
+                Err(shells_read_only())
+            };
         }
         return identity.require_desktop_operator(STOP);
     }
@@ -302,28 +313,39 @@ mod tests {
     }
 
     #[test]
-    fn shells_v1_stop_requires_a_trusted_desktop() {
+    fn shells_v1_stop_requires_an_attested_person_route() {
         let request = serde_json::json!({"op":"shells.stop","task_id":"bash-0123456789abcdef"});
         assert!(is_request(&request));
         assert!(admit(&desktop(), &request).is_ok());
 
-        for harness in ["fed-phone:person", "fed-sim:person", "fed-app:person"] {
-            let identity = ManagementIdentity {
-                principal: Some(Principal::Reserved {
-                    module_id: "callosum".into(),
-                }),
-                harness: Some(harness.into()),
-                admission: ManagementAdmission::ShellsOnly,
-                ..Default::default()
-            };
-            assert_eq!(
-                admit(&identity, &request).err().unwrap().code,
-                "shells_read_only"
-            );
-        }
+        let callosum = Principal::Reserved {
+            module_id: "callosum".into(),
+        };
+        let simulator = ManagementIdentity {
+            principal: Some(callosum.clone()),
+            harness: Some("fed-sim:person".into()),
+            admission: ManagementAdmission::ShellsOnly,
+            ..Default::default()
+        };
+        assert_eq!(
+            admit(&simulator, &request).err().unwrap().code,
+            "shells_read_only"
+        );
+
         for identity in [
             ManagementIdentity {
                 operator_app: None,
+                harness: Some("fed-phone:person".into()),
+                principal: Some(Principal::Direct),
+                ..Default::default()
+            },
+            ManagementIdentity {
+                principal: Some(Principal::Unverified),
+                harness: Some("fed-app:person".into()),
+                ..Default::default()
+            },
+            ManagementIdentity {
+                harness: Some("fed:facade".into()),
                 ..desktop()
             },
             ManagementIdentity {
@@ -334,6 +356,28 @@ mod tests {
                     ScopeKind::Head,
                 )),
                 ..desktop()
+            },
+            ManagementIdentity {
+                principal: Some(callosum.clone()),
+                harness: Some("fed-phone:person".into()),
+                scope: Some(ScopeStamp::new(
+                    callosum.clone(),
+                    "test",
+                    1,
+                    ScopeKind::Head,
+                )),
+                ..Default::default()
+            },
+            ManagementIdentity {
+                principal: Some(callosum),
+                harness: Some("fed-app:person".into()),
+                admission: ManagementAdmission::ProjectFree {
+                    workdir: None,
+                    legacy_root: None,
+                    model_only: false,
+                    held_updates: false,
+                },
+                ..Default::default()
             },
         ] {
             assert_eq!(

@@ -1072,14 +1072,13 @@ fn daemon_and_plexus_refusals_decode_with_their_stage() {
 }
 
 #[test]
-fn vendored_reply_contract_decodes_every_native_plexus_outcome() {
+fn vendored_reply_contract_handles_every_native_plexus_outcome() {
     let vectors = super::super::plexus_contract_judge::load_reply_vectors();
-    assert_eq!(vectors.len(), 27);
+    assert_eq!(vectors.len(), 29);
     for vector in vectors {
         let name = vector["name"].as_str().unwrap();
         let reply = &vector["reply"];
         let result = &reply["result"];
-        let parsed = parse_reply(&ok_envelope(reply.clone()));
         let generation = reply["repo_binding_generation"].as_u64();
         let expected = match result["status"].as_str().unwrap() {
             "refused" => Reply::Refused {
@@ -1105,8 +1104,23 @@ fn vendored_reply_contract_decodes_every_native_plexus_outcome() {
                 generation,
                 result: result["result"].clone(),
             },
+            "outcome_unknown" => {
+                let live = crate::gh_shim_ticket::ScopedTicket::issue("ses-outcome-pr", name, "/p");
+                let harness = harness(ticket_gated(vec![
+                    json!({"op": BOT_REQUEST_OPERATION, "status": "ok", "data": reply}),
+                    plexus_completed(),
+                ]));
+                assert_eq!(
+                    dispatch_pr_create(&harness, live.value()),
+                    (87, false),
+                    "{name}"
+                );
+                assert_eq!(nonces(&harness).len(), 1, "{name}: resent the bot write");
+                continue;
+            }
             status => panic!("{name}: untested reply status {status}"),
         };
+        let parsed = parse_reply(&ok_envelope(reply.clone()));
         assert_eq!(parsed, expected, "{name}");
         if let Reply::Refused {
             code, stage, facts, ..

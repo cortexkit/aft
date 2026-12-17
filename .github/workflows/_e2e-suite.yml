@@ -250,21 +250,18 @@ jobs:
   # ---------------------------------------------------------------------------
   # OpenCode 2 Linux Docker e2e. The same local runner builds the image and
   # executes every applicable matrix row, under the 22-minute cap on the
-  # "Run OpenCode 2 matrix" step. The job allows 32 minutes, 10 beyond that
-  # cap, so a matrix that uses its whole cap still leaves time to pack and
-  # upload its forensics. Those 10 minutes cover finding the check run (up to
-  # 2 minutes) plus one retrying artifact transfer waiting out an
-  # artifact-service outage (about 5 minutes); an outage that hits both the
-  # binary download before the matrix and the upload after it can still run
-  # out the job. The shared binary producer this job depends on is not
-  # counted.
+  # "Run OpenCode 2 matrix" step (plus a 30-second kill grace). The 37-minute
+  # job budget also leaves time for the bounded binary download (up to 6
+  # minutes with retries), finding the check run (about 2 minutes), and
+  # packing and uploading the scenario logs and diagnostics (about 5 minutes
+  # with retries).
   # ---------------------------------------------------------------------------
   e2e-opencode2-linux:
     name: OpenCode 2 (Linux Docker)
     if: ${{ github.event_name != 'pull_request' }}
     needs: e2e-opencode2-binary
     runs-on: ubuntu-22.04
-    timeout-minutes: 32
+    timeout-minutes: 37
     permissions:
       actions: read
       contents: read
