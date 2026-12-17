@@ -1206,6 +1206,7 @@ mod tests {
             )),
             "running jobs get reminders with the remote timing split"
         );
+        assert!(!registry.reminder_task_is_terminal("session", &id));
         frames.lock().unwrap().clear();
 
         make_due();
@@ -1231,6 +1232,8 @@ mod tests {
         fixture::remote_worker_exited(&id).await;
         let result = registry.status(&id, "session", None, None, 8192).unwrap();
         assert_eq!(result.info.status, BgTaskStatus::Completed);
+        assert!(registry.reminder_task_is_terminal("session", &id));
+        assert!(!registry.reminder_task_is_terminal("other-session", &id));
         assert!(result.output_preview.contains("started"));
         resume.send(()).unwrap();
         pass.await.unwrap();

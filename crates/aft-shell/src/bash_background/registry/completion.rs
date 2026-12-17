@@ -578,6 +578,19 @@ impl BgTaskRegistry {
         Some(metadata)
     }
 
+    /// Check reminder freshness without polling the process or reading its output.
+    pub fn reminder_task_is_terminal(&self, session_id: &str, task_id: &str) -> bool {
+        if let Some(task) = self.task_for_session(task_id, session_id) {
+            return task.terminal_published.load(Ordering::Acquire)
+                || task.drain_reply.snapshot().completion_delivered
+                || task.lock_state().is_ok_and(|state| {
+                    state.metadata.is_terminal() || state.metadata.completion_delivered
+                });
+        }
+        self.task_identity_allows_current(session_id, task_id)
+            && self.persisted_task_is_terminal(session_id, task_id) == Some(true)
+    }
+
     /// Resolve a terminal hold even when no persistence callback reaches it,
     /// then keep the delivery decision fenced through the actual notice send.
     pub fn send_runner_completion<T>(&self, task_id: &str, send: impl FnOnce() -> T) -> Option<T> {

@@ -170,7 +170,7 @@ pub(super) fn warning(
                     &request.send_id,
                     attempt,
                     false,
-                    runtime.block_on(send(&path, &address, &request, false)),
+                     runtime.block_on(send(&path, &address, &request, false)),
                     &mut retry_logged,
                 );
                 attempt += 1;
@@ -1591,8 +1591,19 @@ async fn send(
     request: &SendRequest,
     delivery_order: bool,
 ) -> Outcome {
-    let outcome = match call(path, address, envelope(request)).await {
+    send_if_current(path, address, request, delivery_order, || true).await
+}
+
+async fn send_if_current(
+    path: &Path,
+    address: &Address,
+    request: &SendRequest,
+    delivery_order: bool,
+    still_current: impl Fn() -> bool,
+) -> Outcome {
+    let outcome = match call_if_current(path, address, envelope(request), still_current).await {
         Ok(bytes) => decode_send_reply(&bytes, tracks_delivery_receipt(request, delivery_order)),
+        Err(Outcome::Accepted) => return Outcome::Accepted,
         Err(outcome) => outcome,
     };
     if matches!(outcome, Outcome::Accepted) {
@@ -1877,6 +1888,18 @@ fn log_route_refusal(address: &Address, failure: &Failure) {
 }
 
 async fn call(path: &Path, address: &Address, body: Vec<u8>) -> Result<Vec<u8>, Outcome> {
+    call_if_current(path, address, body, || true).await
+}
+
+async fn call_if_current(
+    path: &Path,
+    address: &Address,
+    body: Vec<u8>,
+    still_current: impl Fn() -> bool,
+) -> Result<Vec<u8>, Outcome> {
+    if !still_current() {
+        return Err(Outcome::Accepted);
+    }
     #[cfg(test)]
     if let Some(result) = test_endpoint::call(address, &body).await {
         return result;
@@ -1900,6 +1923,12 @@ async fn call(path: &Path, address: &Address, body: Vec<u8>) -> Result<Vec<u8>, 
     let route = open_notice_route(&consumer, address).await;
     let result = match route {
         Ok(route) => {
+            // Opening the runner route can wait. Recheck before handing off
+            // a reminder that might have become stale during that wait.
+            if !still_current() {
+                let _ = consumer.close().await;
+                return Err(Outcome::Accepted);
+            }
             let result = consumer
                 .request(
                     &route,
@@ -2246,7 +2275,7 @@ fn offer(
                                     return Outcome::Accepted;
                                 }
                             }
-                            send(&path, &address, request, delivery_order).await
+                            send_if_current(&path, &address, request, delivery_order, || !stale_reminder()).await
                         });
                         if completion {
                             registry.send_runner_completion(&task_id, send).unwrap_or(Outcome::Accepted)
