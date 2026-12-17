@@ -1049,9 +1049,7 @@ impl RemotePhase {
                 "waiting on the runner (ck-motor has not reported a queue position or any output yet)"
                     .to_string()
             }
-            Self::Queued { position } => format!(
-                "queued at position {position} on ck-motor (the position when the job was accepted; no output yet)"
-            ),
+            Self::Queued { .. } => "queued on ck-motor (no output yet)".to_string(),
             Self::QueueWait { elapsed_ms } => {
                 format!("queued on the runner ({} s)", elapsed_ms / 1000)
             }

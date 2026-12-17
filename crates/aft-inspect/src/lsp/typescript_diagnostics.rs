@@ -287,9 +287,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn typescript_sync_real_server_matches_push_for_the_same_file() {
-        use super::super::manager::LspManager;
+        use super::super::manager::{expected_server_keys_for_file, settled_lsp, LspManager};
+        use crate::config::Config;
+        use std::io::Write;
+
         let Some(modules) = std::env::var_os("AFT_TEST_TS5_NODE_MODULES").map(PathBuf::from) else {
-            eprintln!("skipping real TLS parity: AFT_TEST_TS5_NODE_MODULES unset");
+            assert!(
+                std::env::var_os("AFT_TEST_REQUIRE_TS5").is_none(),
+                "AFT_TEST_REQUIRE_TS5 is set but AFT_TEST_TS5_NODE_MODULES is missing; run scripts/install-typescript-test-servers.sh"
+            );
+            // Write directly to stderr so libtest doesn't hide the skip as a pass.
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "SKIP typescript_sync_real_server_matches_push_for_the_same_file: set AFT_TEST_TS5_NODE_MODULES to the pinned ts5/node_modules directory"
+            );
             return;
         };
         let temp = tempfile::tempdir().unwrap();
@@ -312,23 +323,27 @@ mod tests {
             "export const broken: number = \"wrong\";\nfunction unused() { const value = 1; }\n",
         )
         .unwrap();
+        let config = Config::default();
+        let key = expected_server_keys_for_file(&file, &config)
+            .into_iter()
+            .find(|key| matches!(key.kind, ServerKind::TypeScript(_)))
+            .expect("the fixture must select typescript-language-server");
         let mut manager = LspManager::new();
         manager.override_binary(
-            ServerKind::TypeScript(None),
+            key.kind.clone(),
             modules.join(".bin/typescript-language-server"),
         );
-        let opened = crate::lsp::manager::settled_lsp(&mut manager, |startup_manager| {
-            startup_manager.ensure_file_open_default(&file)
+        let opened = settled_lsp(&mut manager, |startup_manager| {
+            startup_manager.ensure_file_open(&file, &config)
         })
         .unwrap();
-        let key = opened
-            .server_keys
-            .iter()
-            .find(|key| key.kind == ServerKind::TypeScript(None))
-            .unwrap();
+        assert!(
+            opened.server_keys.contains(&key),
+            "the selected TypeScript server must open the fixture: {opened:?}"
+        );
         let request = manager
             .begin_scoped_typescript_diagnostics(
-                key,
+                &key,
                 &file,
                 Instant::now() + Duration::from_secs(15),
             )
@@ -352,8 +367,9 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut pushed;
         loop {
-            pushed = manager.wait_for_diagnostics_default(
+            pushed = manager.wait_for_diagnostics(
                 &file,
+                &config,
                 deadline.saturating_duration_since(Instant::now()),
             );
             pushed.sort_by_key(|d| (d.line, d.column, d.code.clone()));

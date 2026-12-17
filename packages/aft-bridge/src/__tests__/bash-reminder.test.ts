@@ -5,7 +5,7 @@ test("formats remote reminder timing and omits the suffix for older frames", () 
   const duration = (ms: number) => `${ms}ms`;
   expect(formatBashRemoteTiming(undefined, duration)).toBe("");
   expect(formatBashRemoteTiming({ phase: "queued", position: 0 }, duration)).toBe(
-    " (queued the whole time, position 0)",
+    " (queued the whole time)",
   );
   expect(formatBashRemoteTiming({ phase: "queued" }, duration)).toBe(" (queued the whole time)");
   expect(

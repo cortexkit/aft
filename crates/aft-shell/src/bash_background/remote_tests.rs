@@ -5097,7 +5097,7 @@ fn remote_phase_note_says_submitting_then_queued_until_started() {
     remote.queue_position = Some(7);
     assert_eq!(
         remote_phase_note(&metadata, now).as_deref(),
-        Some("queued on the runner (42 s, position 7)")
+        Some("queued on the runner (42 s)")
     );
     assert!(matches!(
         remote_reminder_timing(&metadata, now),
