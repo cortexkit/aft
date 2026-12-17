@@ -685,6 +685,13 @@ impl<N> DerefMut for NoticeQueue<N> {
 }
 
 impl<N: QueuedNotice> NoticeQueue<N> {
+    pub(crate) fn pending_session_ids(&self) -> impl Iterator<Item = &str> {
+        self.queued
+            .iter()
+            .map(QueuedNotice::session_id)
+            .chain(self.overflowed.iter().map(|(session, _)| session.as_str()))
+    }
+
     fn queued_for(&self, session: &str) -> usize {
         self.queued
             .iter()

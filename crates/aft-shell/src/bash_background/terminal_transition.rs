@@ -101,7 +101,7 @@ impl BgTaskRegistry {
         if metadata.status.is_terminal()
             && !metadata.completion_delivered
             && metadata.launching_identity.is_none()
-            && self.should_retire_foreign_delivery(&metadata.session_id, binding_session_id)
+            && self.should_retire_foreign_completion(&metadata.session_id, binding_session_id)
         {
             metadata.completion_delivered = true;
             self.persist_task(paths, metadata).map_err(|error| {
