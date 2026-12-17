@@ -730,6 +730,7 @@ fn drain_project_replay_fixture(
     storage: &Path,
     project: &Path,
     session: &str,
+    cold: bool,
 ) -> (Vec<String>, Vec<String>, usize) {
     let mut merged = Vec::new();
     let mut reads = Vec::new();
@@ -741,7 +742,7 @@ fn drain_project_replay_fixture(
             &HashSet::new(),
             false,
         );
-        if pass == 1 {
+        if cold && pass == 1 {
             assert!(
                 batch.tasks.is_empty(),
                 "live tasks must be beyond the first budget"
@@ -770,7 +771,7 @@ fn project_replay_history_reads_only_unknown_bundles_and_records_them() {
     // own. A duration limit could stop it before reaching their session.
     registry.set_project_replay_scan_budget_for_test(64, Duration::from_secs(60));
     let (mut merged, reads, passes) =
-        drain_project_replay_fixture(&registry, storage.path(), project.path(), &session);
+        drain_project_replay_fixture(&registry, storage.path(), project.path(), &session, true);
     let unique = reads.iter().collect::<HashSet<_>>().len();
     eprintln!("fixture: 4000 finished / 170 projects + 3 live; DB owns 3993; passes={passes}, bundle_reads={}, unique={unique}, rescans={}, merged={}", reads.len(), reads.len() - unique, merged.len());
     merged.sort();
@@ -791,7 +792,7 @@ fn project_replay_history_reads_only_unknown_bundles_and_records_them() {
     );
 
     let (_, second_reads, second_passes) =
-        drain_project_replay_fixture(&registry, storage.path(), project.path(), &session);
+        drain_project_replay_fixture(&registry, storage.path(), project.path(), &session, false);
     eprintln!(
         "second replay: passes={second_passes}, bundle_reads={}",
         second_reads.len()
@@ -815,6 +816,145 @@ fn project_replay_history_reads_only_unknown_bundles_and_records_them() {
         "delivered and foreign bundles must not be resurrected"
     );
     assert!(registry.drain_completions().is_empty());
+    registry.detach();
+}
+
+#[test]
+fn project_replay_examined_across_new_binds() {
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let (registry, db, _) = registry_with_db_and_frames(storage.path());
+    registry.inner.persisted_gc_started.store(true, Ordering::SeqCst);
+    registry.set_project_replay_scan_budget_for_test(
+        PROJECT_REPLAY_SCAN_ENTRY_BUDGET,
+        Duration::from_secs(60),
+    );
+
+    let conn = db.lock().unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    for owner in 0..4 {
+        let session = format!("replay-history-{owner}");
+        for index in 0..600 {
+            let task_id = format!("bash-{:016x}", owner * 600 + index);
+            let layout = create_task_layout(storage.path(), &session, &task_id).unwrap();
+            let mut metadata = PersistedTask::starting(
+                task_id,
+                session.clone(),
+                "fixture".to_string(),
+                project.path().to_path_buf(),
+                Some(project.path().to_path_buf()),
+                None,
+                true,
+                true,
+            );
+            if index == 0 {
+                metadata.status = BgTaskStatus::Running;
+                // This replay-only fixture does not signal the recorded PID.
+                metadata.child_pid = Some(std::process::id());
+                fs::write(&layout.paths.stdout, "still running\n").unwrap();
+                fs::write(&layout.paths.stderr, "").unwrap();
+            } else {
+                metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
+                metadata.completion_delivered = true;
+            }
+            write_task_at(&layout, &metadata).unwrap();
+            let row = metadata.to_bash_task_row("opencode", &layout.paths).unwrap();
+            crate::db::bash_tasks::upsert_bash_task(&tx, &row).unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    drop(conn);
+
+    // Measure stable history, not directories still in their timestamp window.
+    std::thread::sleep(replay_memo::DIRECTORY_SETTLE_TIME);
+    let mut measurements = Vec::new();
+    for index in 0..5 {
+        let session = format!("ses_basal:codemode:fixture-{index}");
+        let before = registry.inner.project_replay_examined.load(Ordering::Relaxed);
+        registry
+            .replay_session_for_project(storage.path(), &session, project.path())
+            .unwrap();
+        let initial = registry.inner.project_replay_examined.load(Ordering::Relaxed) - before;
+        let mut continuations = 0;
+        while registry.project_replay_pending(storage.path(), project.path()) {
+            assert!(continuations < 8, "the fixture must finish within its scan budget");
+            registry
+                .continue_project_replay(storage.path(), &session, project.path(), false)
+                .unwrap();
+            continuations += 1;
+        }
+        let total = registry.inner.project_replay_examined.load(Ordering::Relaxed) - before;
+        measurements.push((initial, total, continuations));
+    }
+    eprintln!("2400 task folders; (initial examined, total examined, continuations) per bind: {measurements:?}");
+    assert_eq!(measurements[0], (512, 2409, 4));
+    assert_eq!(measurements[1..], [(5, 5, 0); 4]);
+    registry.detach();
+}
+
+#[test]
+fn project_replay_recovers_disk_only_bundle_added_after_a_completed_scan() {
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let (registry, db, _) = registry_with_db_and_frames(storage.path());
+    registry.inner.persisted_gc_started.store(true, Ordering::SeqCst);
+    registry.set_project_replay_scan_budget_for_test(64, Duration::from_secs(60));
+
+    let owner = "__default__";
+    let anchor = "bash-0000000000000001";
+    write_running_project_task(storage.path(), project.path(), owner, anchor);
+    let paths = task_paths(storage.path(), owner, anchor).unwrap();
+    let row = read_task(&paths.json)
+        .unwrap()
+        .to_bash_task_row("opencode", &paths)
+        .unwrap();
+    crate::db::bash_tasks::upsert_bash_task(&db.lock().unwrap(), &row).unwrap();
+
+    std::thread::sleep(replay_memo::DIRECTORY_SETTLE_TIME);
+    let scan = || {
+        registry.replay_session_from_disk_for_project(
+            storage.path(),
+            project.path(),
+            [owner.to_string()],
+            &HashSet::new(),
+            false,
+        )
+    };
+    assert!(scan().examined > 1, "the first scan must examine the directory");
+    assert_eq!(scan().examined, 1, "the next scan must use the memo");
+
+    crate::db::bash_tasks::delete_bash_task(&db.lock().unwrap(), "opencode", owner, anchor)
+        .unwrap();
+    assert_eq!(scan().bundle_reads, [anchor], "a memo cannot hide a missing row");
+    assert_eq!(scan().examined, 1, "the repaired row covers the memo again");
+
+    let late = "bash-0000000000000002";
+    let layout = create_task_layout(storage.path(), owner, late).unwrap();
+    let mut metadata = PersistedTask::starting(
+        late.to_string(),
+        owner.to_string(),
+        "finished before the database opened".to_string(),
+        project.path().to_path_buf(),
+        Some(project.path().to_path_buf()),
+        None,
+        true,
+        true,
+    );
+    metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
+    let writer_without_db = BgTaskRegistry::default();
+    write_task_at(&layout, &metadata).unwrap();
+    writer_without_db.dual_write_task(&layout.paths, &metadata);
+    assert!(crate::db::bash_tasks::get_bash_task(&db.lock().unwrap(), "opencode", owner, late)
+        .unwrap()
+        .is_none());
+
+    registry
+        .replay_session_for_project(storage.path(), "new-project-session", project.path())
+        .unwrap();
+    assert!(registry.task_for_session(late, owner).is_some());
+    assert!(crate::db::bash_tasks::get_bash_task(&db.lock().unwrap(), "opencode", owner, late)
+        .unwrap()
+        .is_some());
     registry.detach();
 }
 
