@@ -439,7 +439,7 @@ pub fn handle_with_task_scopes(
                         Err(error) => return timeout_extension_error(req, &task_id, error),
                     };
                     data["timeout_extension"] = json!(format!(
-                        "Timeout extended: the task's kill limit is now {total} from launch."
+                        "Timeout extended: the task stops at {total} after launch if it is still running."
                     ));
                 }
                 let mut response = Response::success(&req.id, data);
@@ -742,7 +742,10 @@ mod tests {
             false,
         );
         let extended = crate::subc_format::format_response("bash_status", &response, false);
-        assert_eq!(extended, format!("{ordinary}\nTimeout extended: the task's kill limit is now 31 minutes from launch."));
+        assert_eq!(
+            extended,
+            format!("{ordinary}\nTimeout extended: the task stops at 31 minutes after launch if it is still running.")
+        );
         assert_eq!(
             read_task(&fixture.running.json).unwrap().timeout_ms,
             Some(1_860_000)

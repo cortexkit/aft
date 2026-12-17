@@ -1893,7 +1893,8 @@ describe("bash_status tool", () => {
   });
 
   test("bash_status forwards extend_timeout and appends the confirmation once", async () => {
-    const line = "Timeout extended: the task's kill limit is now 31 minutes from launch.";
+    const line =
+      "Timeout extended: the task stops at 31 minutes after launch if it is still running.";
     const { statusTool, calls } = makeCtx(() => ({
       success: true,
       status: "running",

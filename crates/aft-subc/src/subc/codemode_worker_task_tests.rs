@@ -246,7 +246,7 @@ fn extend_timeout_on_unstamped_plugin_route_uses_task_scope_not_grant_scope() {
     assert!(extension.success, "{extension:?}");
     assert_eq!(
         extension.data["timeout_extension"],
-        "Timeout extended: the task's kill limit is now 61s from launch."
+        "Timeout extended: the task stops at 61s after launch if it is still running."
     );
 }
 
@@ -360,7 +360,7 @@ async fn codemode_worker_background_task_is_visible_only_to_catalog_binding_and_
     assert!(extension.success, "{extension:?}");
     assert_eq!(
         extension.data["timeout_extension"],
-        "Timeout extended: the task's kill limit is now 61s from launch."
+        "Timeout extended: the task stops at 61s after launch if it is still running."
     );
     let capture = super::super::runner_notices::test_endpoint::capture(&task_id, false);
     completion_gate.release();

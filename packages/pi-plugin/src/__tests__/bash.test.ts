@@ -2219,7 +2219,8 @@ describe("bash tool adapter", () => {
   });
 
   test("bash_status forwards extend_timeout with paging and appends the confirmation once", async () => {
-    const line = "Timeout extended: the task's kill limit is now 31 minutes from launch.";
+    const line =
+      "Timeout extended: the task stops at 31 minutes after launch if it is still running.";
     const { bridge, calls } = makeTrackableMockBridge({
       status: "running",
       output_page_text: "captured page",
