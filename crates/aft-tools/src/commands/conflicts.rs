@@ -247,7 +247,16 @@ fn find_conflict_regions(content: &str) -> Vec<ConflictRegion> {
         let line_num = idx + 1; // 1-based
         let marker_width = |marker| line.len() - line.trim_start_matches(marker).len();
         let opening_width = marker_width('<');
-        if opening_width >= MIN_MARKER_WIDTH {
+        // Inside an open region, only the opening marker's width is structural:
+        // `<<<<<<<< example` inside a seven-wide conflict is side content, and
+        // replacing the region with it would leave the real closer unmatched.
+        // A same-width opener restarts, so an unclosed block does not swallow
+        // the conflict that follows it.
+        let starts_region = opening_width >= MIN_MARKER_WIDTH
+            && current
+                .as_ref()
+                .is_none_or(|(width, _)| *width == opening_width);
+        if starts_region {
             current = Some((
                 opening_width,
                 ConflictRegion {
@@ -670,6 +679,48 @@ after
         assert_eq!(regions[0].separator, Some(11));
         let output = format_file_conflicts("diff3.txt", content, &regions, 0);
         assert!(output.contains("── Lines 1-13 (ours: 7 lines, theirs: 1 line, base: 1 line) ──"));
+    }
+
+    #[test]
+    fn test_find_conflict_regions_wider_opener_inside_ours_is_content() {
+        let content = concat!(
+            "before\n",
+            "<<<<<<< HEAD\n",
+            "<<<<<<<< example\n",
+            "ours\n",
+            "=======\n",
+            "theirs\n",
+            ">>>>>>> branch\n",
+            "after\n",
+        );
+        let regions = find_conflict_regions(content);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].start_line, 2);
+        assert_eq!(regions[0].separator, Some(5));
+        assert_eq!(regions[0].end_line, 7);
+        let output = format_file_conflicts("example.txt", content, &regions, 0);
+        assert!(output.contains("── Lines 2-7 (ours: 2 lines, theirs: 1 line) ──"));
+        assert!(output.contains("   3: <<<<<<<< example\n"));
+    }
+
+    #[test]
+    fn test_find_conflict_regions_wider_markers_inside_theirs_are_content() {
+        let content = concat!(
+            "<<<<<<< HEAD\n",
+            "ours\n",
+            "=======\n",
+            "<<<<<<<<< nested example\n",
+            "theirs\n",
+            ">>>>>>>>> nested example\n",
+            ">>>>>>> branch\n",
+        );
+        let regions = find_conflict_regions(content);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].start_line, 1);
+        assert_eq!(regions[0].separator, Some(3));
+        assert_eq!(regions[0].end_line, 7);
+        let output = format_file_conflicts("example.txt", content, &regions, 0);
+        assert!(output.contains("── Lines 1-7 (ours: 1 line, theirs: 3 lines) ──"));
     }
 
     #[test]
