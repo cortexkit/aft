@@ -151,12 +151,18 @@ impl Started {
         &self,
         connection_cancel: Option<PersistentCancelSignal>,
     ) -> (Running, RouteChannel) {
+        self.run_with_call(|call| {
+            if let Some(signal) = connection_cancel {
+                call.connection_cancel = signal;
+            }
+        })
+    }
+
+    fn run_with_call(&self, configure: impl FnOnce(&mut HeldCall)) -> (Running, RouteChannel) {
         let root = self.f.ctx.config().project_root.clone().unwrap();
         let (first, _) = request_plan("head-escape", "printf head", &root);
         let mut call = held_call(&self.f, &self.worker, self.arguments.clone());
-        if let Some(signal) = connection_cancel {
-            call.connection_cancel = signal;
-        }
+        configure(&mut call);
         let route = call.route;
         let running = tokio::spawn(run_with_consent(
             call,
@@ -418,6 +424,38 @@ async fn head_route_does_not_resend_lost_admission_after_withdrawal() {
     assert!(saved_asks(&s).is_empty());
 }
 
+#[tokio::test]
+async fn head_route_lost_admission_cancel_preserves_reply_deadline_expiry() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case::default());
+    let (key, response) = expire_lost_admission(&s).await;
+    assert_expired(&s, &key, &response);
+    assert!(saved_asks(&s).is_empty());
+}
+
+async fn expire_lost_admission(s: &Started) -> (String, Response) {
+    let (lose_reply, gate) = tokio::sync::oneshot::channel();
+    s.fake.0.lock().unwrap().lose_admission_reply = Some(gate);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (running, _) = s.run_with_call(|call| call.reply_deadline = deadline + RERUN_MARGIN);
+    s.wait_for_method("worker.escape_request", 1).await;
+    tokio::time::sleep_until(deadline.into()).await;
+    lose_reply.send(()).unwrap();
+
+    let (response, _) = settle(running).await.unwrap();
+    (cancelled_request_key(s), response)
+}
+
+fn assert_expired(s: &Started, key: &str, response: &Response) {
+    use aft_engine::sandbox_spawn::sandbox_escape::{EXPIRED, EXPIRED_CODE};
+
+    assert_eq!(
+        (&response.data["code"], s.record(key).decision.as_str()),
+        (&json!(EXPIRED_CODE), "expired")
+    );
+    assert_eq!(response.data["message"], EXPIRED);
+}
+
 fn saved_asks(s: &Started) -> Vec<asks::AskRecord> {
     let db = s.f.ctx.db().unwrap();
     let conn = db.lock().unwrap();
@@ -433,6 +471,10 @@ async fn withdraw_lost_admission(s: &Started) -> (String, Option<(Response, Opti
     lose_reply.send(()).unwrap();
 
     let result = settle(running).await;
+    (cancelled_request_key(s), result)
+}
+
+fn cancelled_request_key(s: &Started) -> String {
     let calls = s.fake.calls();
     assert_eq!(calls.len(), 2);
     let (request_route, request) = &calls[0];
@@ -444,7 +486,7 @@ async fn withdraw_lost_admission(s: &Started) -> (String, Option<(Response, Opti
         json!({"method": "worker.escape_cancel", "params": {"request_key": key}})
     );
     assert!(s.f.fake.calls("consent.request").is_empty());
-    (key.to_owned(), result)
+    key.to_owned()
 }
 
 #[tokio::test]
