@@ -25,6 +25,21 @@ impl InspectFiles {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl ApplicabilityWalk {
+    pub(in crate::lsp) fn into_heap_probe_parts(
+        self,
+    ) -> (Arc<HashMap<PathBuf, Vec<ServerKey>>>, impl FnOnce()) {
+        let Self {
+            inspect_files: InspectFiles(files),
+            candidates,
+            markers,
+            ..
+        } = self;
+        (files, move || drop((candidates, markers)))
+    }
+}
+
 impl ApplicableServerSnapshot {
     /// Attempt the largest in-scope producers first; ties keep the stable
     /// kind and workspace ordering used by discovery.
