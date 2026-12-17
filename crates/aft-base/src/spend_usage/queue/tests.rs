@@ -27,7 +27,7 @@ fn spend_usage_wire_body_matches_golden_and_omits_unknown_quantity() {
     let mut event = spend_usage_event();
     event.measurements[0].quantity_units = Some(12);
     event.measurements[0].quantity_exponent = Some(0);
-    assert_eq!(request_body(&event), br#"{"method":"spend.event.ingest","params":{"account_ref":"key-entry","charge_basis":"metered_api","measurements":[{"kind":"billed","quantity_exponent":0,"quantity_units":12,"role":"input","source":"provider","unit":"token"}],"model":"configured-model","occurred_at_ms":1767268928000,"owner":{"agent_id":"head-a","project_id":"project-b"},"producer":"aft","producer_ref":"aft:recorded-ref","provider":"openai","work_class":"embedding"}}"#);
+    assert_eq!(request_body(&event), br#"{"method":"spend.event.ingest","params":{"account_ref":"key-entry","measurements":[{"kind":"billed","quantity_exponent":0,"quantity_units":12,"role":"input","source":"provider","unit":"token"}],"model":"configured-model","occurred_at_ms":1767268928000,"owner":{"agent_id":"head-a","project_id":"project-b"},"producer":"aft","producer_ref":"aft:recorded-ref","provider":"openai","work_class":"embedding"}}"#);
 
     event.measurements[0].quantity_units = None;
     event.measurements[0].quantity_exponent = None;
@@ -42,6 +42,9 @@ fn spend_usage_wire_body_matches_golden_and_omits_unknown_quantity() {
     );
     assert!(request["params"].get("owner").is_none());
     assert!(request["params"].get("account_ref").is_none());
+    // The Spending Tracker values each call from the vault's record for the
+    // paying sign-in, so the producer must not claim a charge basis at all.
+    assert!(request["params"].get("charge_basis").is_none());
 }
 
 #[test]
