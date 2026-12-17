@@ -17,6 +17,7 @@ use render::{render_conflicts, FileSection};
 
 /// Number of context lines to show before and after each conflict block.
 const CONTEXT_LINES: usize = 3;
+const MIN_MARKER_WIDTH: usize = 7;
 
 /// A single parsed conflict region within a file.
 struct ConflictRegion {
@@ -237,30 +238,38 @@ fn discover_conflicted_files(
 }
 
 /// Parse a file's content and find all conflict regions and their side boundaries.
+/// A marker-like line of a different width can be ordinary content inside a side.
 fn find_conflict_regions(content: &str) -> Vec<ConflictRegion> {
     let mut regions = Vec::new();
-    let mut current: Option<ConflictRegion> = None;
+    let mut current: Option<(usize, ConflictRegion)> = None;
 
     for (idx, line) in content.lines().enumerate() {
         let line_num = idx + 1; // 1-based
-        if line.starts_with("<<<<<<<") {
-            current = Some(ConflictRegion {
-                start_line: line_num,
-                end_line: line_num,
-                base_marker: None,
-                separator: None,
-            });
-        } else if line.starts_with(">>>>>>>") {
-            if let Some(mut region) = current {
+        let marker_width = |marker| line.len() - line.trim_start_matches(marker).len();
+        let opening_width = marker_width('<');
+        if opening_width >= MIN_MARKER_WIDTH {
+            current = Some((
+                opening_width,
+                ConflictRegion {
+                    start_line: line_num,
+                    end_line: line_num,
+                    base_marker: None,
+                    separator: None,
+                },
+            ));
+        } else if let Some((width, region)) = current.as_mut() {
+            if marker_width('>') == *width {
                 region.end_line = line_num;
-                regions.push(region);
-            }
-            current = None;
-        } else if let Some(region) = current.as_mut().filter(|region| region.separator.is_none()) {
-            if region.base_marker.is_none() && line.starts_with("|||||||") {
-                region.base_marker = Some(line_num);
-            } else if line.len() >= 7 && line.bytes().all(|byte| byte == b'=') {
-                region.separator = Some(line_num);
+                if let Some((_, region)) = current {
+                    regions.push(region);
+                }
+                current = None;
+            } else if region.separator.is_none() {
+                if region.base_marker.is_none() && marker_width('|') == *width {
+                    region.base_marker = Some(line_num);
+                } else if line.len() == *width && marker_width('=') == *width {
+                    region.separator = Some(line_num);
+                }
             }
         }
     }
@@ -620,6 +629,47 @@ after
         assert_eq!(regions.len(), 1);
         assert_eq!(regions[0].start_line, 2);
         assert_eq!(regions[0].end_line, 8);
+    }
+
+    #[test]
+    fn test_find_conflict_regions_exact_marker_width_preserves_ours_underline() {
+        let content = format!(
+            "<<<<<<< HEAD\nTitle\n========\n{}=======\nreplacement\n>>>>>>> branch\n",
+            "old text\n".repeat(45)
+        );
+        let regions = find_conflict_regions(&content);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].separator, Some(49));
+        let output = format_file_conflicts("page.txt", &content, &regions, 0);
+        assert!(output.contains("── Lines 1-51 (ours: 47 lines, theirs: 1 line) ──"));
+        assert!(output.contains("   3: ========\n"));
+        assert!(output.contains("  49: =======\n  50: replacement\n"));
+    }
+
+    #[test]
+    fn test_find_conflict_regions_exact_marker_width_matches_diff3() {
+        let content = concat!(
+            "<<<<<<<<< HEAD\n",
+            "ours\n",
+            "========\n",
+            "==========\n",
+            "||||||| not the base\n",
+            "|||||||||| not the base\n",
+            ">>>>>>> not the end\n",
+            ">>>>>>>>>> not the end\n",
+            "||||||||| base\n",
+            "ancestor\n",
+            "=========\n",
+            "theirs\n",
+            ">>>>>>>>> branch\n",
+        );
+        let regions = find_conflict_regions(content);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].end_line, 13);
+        assert_eq!(regions[0].base_marker, Some(9));
+        assert_eq!(regions[0].separator, Some(11));
+        let output = format_file_conflicts("diff3.txt", content, &regions, 0);
+        assert!(output.contains("── Lines 1-13 (ours: 7 lines, theirs: 1 line, base: 1 line) ──"));
     }
 
     #[test]
