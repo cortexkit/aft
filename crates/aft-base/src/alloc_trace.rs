@@ -251,8 +251,8 @@ struct ThreadState {
     /// nothing done there is traced again.
     busy: Cell<bool>,
     root: Cell<RootName>,
-    /// The meter new allocations count toward; 0 for none (see `meter`).
-    meter: Cell<u8>,
+    /// The meter new allocations count toward (see `meter`).
+    meter: Cell<meter::MeterId>,
     /// Net bytes not yet added to `meter`'s shared count.
     meter_pending: Cell<isize>,
 }
@@ -265,7 +265,7 @@ thread_local! {
             pending: Cell::new(0),
             busy: Cell::new(false),
             root: Cell::new(RootName::EMPTY),
-            meter: Cell::new(0),
+            meter: Cell::new(meter::MeterId::NONE),
             meter_pending: Cell::new(0),
         }
     };
@@ -327,7 +327,7 @@ fn on_alloc(size: usize) {
 #[inline(always)]
 fn account_traced(delta: isize) {
     THREAD.with(|thread| {
-        if thread.meter.get() != 0 {
+        if !thread.meter.get().is_none() {
             meter::account(thread, delta);
         }
         account_label(thread, delta);
@@ -339,7 +339,7 @@ fn account_traced(delta: isize) {
 #[inline(always)]
 pub(crate) fn account_meter(delta: isize) {
     THREAD.with(|thread| {
-        if thread.meter.get() != 0 {
+        if !thread.meter.get().is_none() {
             meter::account(thread, delta);
         }
     });
@@ -489,7 +489,7 @@ pub struct ScopeGuard {
     /// scope in a pool task does not.
     owner: bool,
     /// The meter to restore, when the scope entered a carried one.
-    previous_meter: Option<u8>,
+    previous_meter: Option<meter::MeterId>,
     _not_send: PhantomData<*const ()>,
 }
 
@@ -502,7 +502,12 @@ pub fn scope(label: Label, root: Option<&Path>) -> ScopeGuard {
 }
 
 /// Enters `label` (and `meter`, when given) on this thread.
-fn enter(label: u8, root: Option<RootName>, owner: bool, meter: Option<u8>) -> ScopeGuard {
+fn enter(
+    label: u8,
+    root: Option<RootName>,
+    owner: bool,
+    meter: Option<meter::MeterId>,
+) -> ScopeGuard {
     if owner && label != 0 {
         LABELS[usize::from(label)]
             .active
@@ -557,7 +562,7 @@ impl Drop for ScopeGuard {
 pub struct Carry {
     label: u8,
     root: RootName,
-    meter: u8,
+    meter: meter::MeterId,
 }
 
 /// Captures the current label, root and meter for a pool task; see
