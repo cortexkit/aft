@@ -942,7 +942,8 @@ fn project_replay_recovers_disk_only_bundle_added_after_a_completed_scan() {
     );
     metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
     let writer_without_db = BgTaskRegistry::default();
-    writer_without_db.persist_task(&layout.paths, &metadata).unwrap();
+    write_task_at(&layout, &metadata).unwrap();
+    writer_without_db.dual_write_task(&layout.paths, &metadata);
     assert!(crate::db::bash_tasks::get_bash_task(&db.lock().unwrap(), "opencode", owner, late)
         .unwrap()
         .is_none());
