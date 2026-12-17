@@ -22,7 +22,7 @@ enum Shape {
 
 pub(crate) struct LiteralWriteTarget {
     pub path: PathBuf,
-    pub formatter_directory: bool,
+    pub allows_returned_descendants: bool,
 }
 
 // All command-shape classification lives here. Commands not listed, and
@@ -614,7 +614,7 @@ fn command_writes(
             .filter_map(|p| resolve(p, cwd))
             .map(|path| LiteralWriteTarget {
                 path,
-                formatter_directory: false,
+                allows_returned_descendants: false,
             })
             .collect();
     };
@@ -623,6 +623,7 @@ fn command_writes(
         .iter()
         .find(|(name, _)| *name == head)
         .map(|(_, shape)| *shape);
+    let mut copy_or_move_directory = false;
     let targets: Vec<String> = match shape {
         Some(Shape::Tee) => operands(args, &[]).into_iter().map(str::to_owned).collect(),
         Some(Shape::Remove) => operands(
@@ -674,6 +675,12 @@ fn command_writes(
                         })
                         .collect()
                 } else {
+                    // A directory created by the job might not exist here yet.
+                    // A lone destination without directory syntax could be a file.
+                    copy_or_move_directory = matches!(head, "cp" | "mv")
+                        && (destination.ends_with('/')
+                            || target_dir.is_some()
+                            || operands.len() > 2);
                     vec![destination.to_owned()]
                 }
             } else {
@@ -799,18 +806,16 @@ fn command_writes(
         }
         _ => Vec::new(),
     };
+    let descendant_eligible = copy_or_move_directory || matches!(shape, Some(Shape::Formatter));
     paths
         .iter()
         .map(|path| (path, false))
-        .chain(
-            targets
-                .iter()
-                .map(|path| (path, matches!(shape, Some(Shape::Formatter)))),
-        )
-        .filter_map(|(path, formatter)| {
+        .chain(targets.iter().map(|path| (path, descendant_eligible)))
+        .filter_map(|(path, descendant_eligible)| {
             let path = literal(path).and_then(|path| resolve(&path, cwd))?;
             Some(LiteralWriteTarget {
-                formatter_directory: formatter && path.is_dir(),
+                allows_returned_descendants: descendant_eligible
+                    && (copy_or_move_directory || path.is_dir()),
                 path,
             })
         })
@@ -826,8 +831,8 @@ pub(crate) fn literal_write_targets(
     let mut add = |targets: Vec<LiteralWriteTarget>| {
         for target in targets {
             if let Some(existing) = paths.iter_mut().find(|entry| entry.path == target.path) {
-                // A formatter must not loosen another command's write to the same path.
-                existing.formatter_directory &= target.formatter_directory;
+                // Every write to a path must qualify for the directory exemption.
+                existing.allows_returned_descendants &= target.allows_returned_descendants;
             } else {
                 paths.push(target);
             }
@@ -868,7 +873,7 @@ pub(crate) fn literal_write_targets(
             .filter_map(|path| resolve(path, call_cwd))
             .map(|path| LiteralWriteTarget {
                 path,
-                formatter_directory: false,
+                allows_returned_descendants: false,
             })
             .collect());
     }
@@ -892,7 +897,7 @@ fn compound_writes(source: &str, node: Node<'_>, cwd: Option<&Path>) -> Vec<Lite
         .filter_map(|path| resolve(path, cwd))
         .map(|path| LiteralWriteTarget {
             path,
-            formatter_directory: false,
+            allows_returned_descendants: false,
         })
         .collect()
 }

@@ -102,3 +102,44 @@ fn runon_write_guard_refuses_copy_into_sibling_of_return_directory() {
         Some(expected)
     );
 }
+
+#[test]
+fn runon_write_guard_recognizes_new_copy_and_move_directories() {
+    let (_dir, mut request) = runon_cd_snapshot_fixture();
+    request.return_paths = vec!["out/catalog/tools.json".into(), "out/catalog/SHA256SUMS".into()];
+    for command in [
+        "mkdir -p out/catalog; mv tools.json out/catalog/",
+        "mkdir -p out/catalog; cp tools.json SHA256SUMS out/catalog",
+        "mkdir -p out/catalog; cp -t out/catalog tools.json",
+        "mkdir -p out/catalog; mv --target-directory=out/catalog tools.json",
+        "echo catalog > out/catalog/tools.json",
+        "cp x $DESTINATION",
+    ] {
+        assert_eq!(runon_write_refusal(command, &request), None, "{command}");
+    }
+    for command in [
+        "cp tools.json out/catalog",
+        "mv tools.json out/catalog",
+        "cp tools.json out/catalog-extra/",
+        "echo catalog > out/catalog/",
+        "cp tools.json out/catalog/; echo catalog > out/catalog",
+    ] {
+        assert!(runon_write_refusal(command, &request).is_some(), "{command}");
+    }
+}
+
+#[test]
+fn runon_write_guard_checks_exact_files_when_copy_directory_exists() {
+    let (_dir, mut request) = runon_cd_snapshot_fixture();
+    let root = Path::new(&request.workspace_key);
+    fs::create_dir(root.join("return-v2")).unwrap();
+    request.return_paths = vec!["return-v2/tools.json".into()];
+
+    assert_eq!(runon_write_refusal("mv tools.json return-v2", &request), None);
+    let unexpected = root.join("return-v2/other.json");
+    let expected = RUNON_EDITS_CHECKOUT_MESSAGE.replace("<path>", &unexpected.display().to_string());
+    assert_eq!(
+        runon_write_refusal("cp tools.json other.json return-v2/", &request),
+        Some(expected)
+    );
+}
