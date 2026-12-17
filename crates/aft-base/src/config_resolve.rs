@@ -1082,7 +1082,12 @@ pub fn resolve_sandbox_for_all_harnesses(
             if let Some(error) = resolved.errors.into_iter().next() {
                 return Err(error);
             }
-            if let Some(warning) = resolved.warnings.into_iter().next() {
+            // An unset provider setting cannot change the sandbox's write bound.
+            if let Some(warning) = resolved
+                .warnings
+                .into_iter()
+                .find(|warning| warning.code != provider_env::MISSING_WARNING)
+            {
                 return Err(warning.message);
             }
             Ok((harness, resolved.config.sandbox))

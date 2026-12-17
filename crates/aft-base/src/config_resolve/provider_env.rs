@@ -1,6 +1,8 @@
 use super::ConfigWarning;
 use crate::config::{valid_env_name, ApiKeyReference, Config};
 
+pub(super) const MISSING_WARNING: &str = "missing_config_env";
+
 pub(super) fn resolve(config: &mut Config, warnings: &mut Vec<ConfigWarning>) {
     let lookup = |name: &str| std::env::var(name).ok();
     resolve_with(config, warnings, lookup);
@@ -63,7 +65,7 @@ fn resolve_with(
 
 fn warn_missing(key: &'static str, name: &str, warnings: &mut Vec<ConfigWarning>) {
     warnings.push(ConfigWarning {
-        code: "missing_config_env",
+        code: MISSING_WARNING,
         key,
         tier: "user".into(),
         value: name.into(),
@@ -185,18 +187,24 @@ mod tests {
         let _lock = crate::test_env::process_env_lock();
         std::env::set_var("AFT_CONFIG_TEST_EMPTY", "");
         std::env::remove_var("AFT_CONFIG_TEST_MISSING");
-        let result = resolve_config_for_mode(
-            &[user(
-                r#"{
+        let tier = user(
+            r#"{
             "semantic": {"base_url": "{env:AFT_CONFIG_TEST_MISSING}/v1", "api_key": "{env:AFT_CONFIG_TEST_EMPTY}"},
             "search": {"rerank": {"endpoint": "{env:AFT_CONFIG_TEST_EMPTY}", "api_key": "{env:AFT_CONFIG_TEST_MISSING}"}}
         }"#,
-            )],
-            None,
+        );
+        let result =
+            resolve_config_for_mode(std::slice::from_ref(&tier), None, ConfigMode::Standalone);
+        let sandbox = crate::config_resolve::resolve_sandbox_for_all_harnesses(
+            &[tier],
             ConfigMode::Standalone,
         );
         std::env::remove_var("AFT_CONFIG_TEST_EMPTY");
 
+        assert!(
+            sandbox.is_ok(),
+            "a missing provider variable must not affect sandbox bounds"
+        );
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         assert!(result.config.semantic.base_url.is_none());
         assert!(result.config.semantic.api_key.is_none());
