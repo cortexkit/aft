@@ -92,9 +92,7 @@ fn handle_on_route(req: &RawRequest, ctx: &AppContext, dispatch: &DispatchFn<'_>
         }
         None => None,
     };
-    if ctx.claim_database_runtime_retry(name) {
-        ctx.retry_database_runtime();
-    }
+    ctx.retry_database_runtime_inline(name);
     let report_registration_downgrade = edit_slot_survives.is_some();
     let config = ctx.config();
     let project_root = config
