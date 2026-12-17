@@ -1,11 +1,12 @@
 use crate::bash_background::output::RUNNING_OUTPUT_PREVIEW_BYTES;
 use crate::bash_background::persistence::BgMode;
-use crate::bash_background::registry::BgTaskSnapshot;
+use crate::bash_background::registry::{BgTaskSnapshot, ExtendHardKillError};
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::json;
+use std::num::NonZeroU64;
 
 const PREVIEW_BYTES: usize = RUNNING_OUTPUT_PREVIEW_BYTES;
 // Reserve the same delivery space as list bodies for page headers, task
@@ -65,6 +66,8 @@ struct BashStatusParams {
     /// The stderr page has independent stderr_next_offset/stderr_has_more fields.
     #[serde(default)]
     stderr_offset: Option<u64>,
+    #[serde(default)]
+    extend_timeout: Option<NonZeroU64>,
     /// Also return a finished task's structured result (see
     /// `bash_orchestrate::attach_structured_output`).
     #[serde(default)]
@@ -104,6 +107,14 @@ pub fn handle_with_observation_only(
     let Some(task_id) = params.task_id else {
         return Response::error(&req.id, "invalid_request", "bash_status: missing task_id");
     };
+    let extend_timeout = params.extend_timeout;
+    if observation_only && extend_timeout.is_some() {
+        return Response::error(
+            &req.id,
+            "timeout_extension_refused",
+            "Cannot extend a timeout from a read-only status call.",
+        );
+    }
 
     if let Some(output_mode) = output_mode.as_deref() {
         if !matches!(output_mode, "screen" | "raw" | "both") {
@@ -125,7 +136,11 @@ pub fn handle_with_observation_only(
     // A delegated worker reading a task's status is waiting on it (its
     // `bash_watch` polls this): keep the task's default hard kill at least one
     // worker wait limit away. See `BgTaskRegistry::renew_hard_kill`.
-    if !observation_only && req.worker_session() && store_unavailable.is_none() {
+    if extend_timeout.is_none()
+        && !observation_only
+        && req.worker_session()
+        && store_unavailable.is_none()
+    {
         ctx.bash_background().renew_hard_kill(
             &task_id,
             req.session(),
@@ -184,7 +199,7 @@ pub fn handle_with_observation_only(
         .or_else(|| {
             // An observation-only read is restricted to the request's session;
             // ordinary reads may also resolve a delegated worker's task.
-            if observation_only {
+            if observation_only || extend_timeout.is_some() {
                 return None;
             }
             worker_owner = ctx
@@ -219,6 +234,7 @@ pub fn handle_with_observation_only(
             // Standalone unstamped tasks retain their existing same-project fallback.
             // Scoped calls must not search other sessions after an exact miss.
             if !observation_only
+                && extend_timeout.is_none()
                 && crate::access_policy::current_scope().is_none()
                 && store_unavailable.is_none()
             {
@@ -236,6 +252,9 @@ pub fn handle_with_observation_only(
     let task_session = worker_owner.as_deref().unwrap_or(req.session());
     match snapshot {
         Some(mut snapshot) => {
+            if extend_timeout.is_some() && snapshot.info.status.is_terminal() {
+                return timeout_extension_error(req, &task_id, ExtendHardKillError::NotRunning);
+            }
             let inputs_captured = snapshot.remote_inputs_captured;
             // The capture warning asks the caller to wait for queued or running,
             // so it is added only while the task is not terminal; a terminal
@@ -267,6 +286,9 @@ pub fn handle_with_observation_only(
                     .append_db_hint(&task_id, &mut snapshot.output_preview);
             }
             let response = if let Some(refusal) = &snapshot.remote_refusal {
+                if extend_timeout.is_some() {
+                    return timeout_extension_error(req, &task_id, ExtendHardKillError::Remote);
+                }
                 let extra = json!(snapshot);
                 Response::error_with_data(&req.id, refusal.code, &refusal.message, extra)
             } else if snapshot.sandbox_native
@@ -380,6 +402,18 @@ pub fn handle_with_observation_only(
                         }
                     }
                 }
+                if let Some(extra) = extend_timeout {
+                    let result =
+                        ctx.bash_background()
+                            .extend_hard_kill(&task_id, req.session(), extra);
+                    let total = match result {
+                        Ok(limit) => crate::shell_format::format_wait_limit(limit),
+                        Err(error) => return timeout_extension_error(req, &task_id, error),
+                    };
+                    data["timeout_extension"] = json!(format!(
+                        "Timeout extended: the task's kill limit is now {total} from launch."
+                    ));
+                }
                 let mut response = Response::success(&req.id, data);
                 if structured_output && !in_flight {
                     super::bash_orchestrate::attach_structured_output(
@@ -449,6 +483,31 @@ pub fn handle_with_observation_only(
             }
         }
     }
+}
+
+fn timeout_extension_error(
+    req: &RawRequest,
+    task_id: &str,
+    error: ExtendHardKillError,
+) -> Response {
+    let message = match error {
+        ExtendHardKillError::NotFound => {
+            return Response::error(
+                &req.id,
+                "task_not_found",
+                format_unknown_polled_task_message(task_id, req.host_tool_names().shell()),
+            );
+        }
+        ExtendHardKillError::NotRunning => {
+            "Cannot extend the timeout: the task is no longer running."
+        }
+        ExtendHardKillError::Remote => "Cannot extend the timeout of a remote task.",
+        ExtendHardKillError::TooLarge => "Cannot extend the timeout: the new limit is too large.",
+        ExtendHardKillError::SaveFailed => {
+            "Could not save the new timeout. The limit did not change."
+        }
+    };
+    Response::error(&req.id, "timeout_extension_refused", message)
 }
 
 fn maybe_render_pty_screen(

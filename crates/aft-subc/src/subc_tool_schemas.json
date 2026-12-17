@@ -777,6 +777,12 @@
         "minimum": 0,
         "maximum": 9007199254740991
       },
+      "extend_timeout": {
+        "description": "Add this many milliseconds to the running task's kill limit.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+      },
       "outputMode": {
         "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
         "type": "string",
@@ -790,7 +796,7 @@
     "required": [
       "taskId"
     ],
-    "description": "Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits."
+    "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits."
   },
   "bash_kill": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",

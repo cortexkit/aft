@@ -85,13 +85,19 @@
   },
   "bash_status": {
     "label": "bash_status",
-    "description": "Read-only snapshot of a background bash task; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion. To wait, use bash_watch.",
+    "description": "Snapshot of a background bash task; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion. To wait, use bash_watch.",
     "parameters": {
       "type": "object",
       "required": [
         "task_id"
       ],
       "properties": {
+        "extend_timeout": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Add this many milliseconds to the running task's kill limit."
+        },
         "output_offset": {
           "type": "integer",
           "minimum": 0,

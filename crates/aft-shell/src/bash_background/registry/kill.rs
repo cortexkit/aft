@@ -270,7 +270,7 @@ impl BgTaskRegistry {
     /// watching would otherwise hit the 30-minute default kill, a timer the
     /// worker cannot see. Each wait therefore grants another window; once the
     /// worker stops waiting the task is killed at most `window` later, so
-    /// nothing runs unbounded. An explicit timeout is never extended, and the
+    /// nothing runs unbounded. Waits only renew the default timeout, and the
     /// limit only ever grows.
     ///
     /// The new limit is written to the task's record through the normal
@@ -322,6 +322,55 @@ impl BgTaskRegistry {
             }
         }
         Some(wanted)
+    }
+
+    /// Adds time to a task owned by this session and scope, and saves the new
+    /// limit before the watchdog can observe it.
+    pub fn extend_hard_kill(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        extra: std::num::NonZeroU64,
+    ) -> Result<u64, ExtendHardKillError> {
+        let task = self
+            .task_for_session(task_id, session_id)
+            .filter(|task| crate::access_policy::scope_matches(&task.scope_key))
+            .ok_or(ExtendHardKillError::NotFound)?;
+        let mut db = DeferredDbWrites::new(self, &task);
+        let mut state = task
+            .lock_state()
+            .map_err(|_| ExtendHardKillError::SaveFailed)?;
+        if state.metadata.remote.is_some() {
+            return Err(ExtendHardKillError::Remote);
+        }
+        if state.metadata.status != BgTaskStatus::Running
+            || state.kill_in_flight
+            || task.timeout_kill_queued.load(Ordering::Acquire)
+        {
+            return Err(ExtendHardKillError::NotRunning);
+        }
+        let current = state
+            .metadata
+            .timeout_ms
+            .ok_or(ExtendHardKillError::SaveFailed)?;
+        // The SQLite mirror stores this limit as a signed integer.
+        let wanted = current
+            .checked_add(extra.get())
+            .filter(|&value| i64::try_from(value).is_ok())
+            .ok_or(ExtendHardKillError::TooLarge)?;
+        let mut metadata = state.metadata.clone();
+        metadata.timeout_ms = Some(wanted);
+        if let Err(error) = self.persist_task_locked(&task, &metadata, &mut db) {
+            task.drain_reply
+                .publish_metadata(&state.metadata, task.hard_kill_renewable);
+            crate::slog_warn!(
+                "failed to save timeout extension for background task {task_id}: {error}"
+            );
+            return Err(ExtendHardKillError::SaveFailed);
+        }
+        state.metadata = metadata;
+        task.persisted_hard_kill_ms.store(wanted, Ordering::Relaxed);
+        Ok(wanted)
     }
 
     /// Kills a task whose hard kill has come due, recording which limit

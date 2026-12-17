@@ -339,6 +339,7 @@ fn trim_tool_argument_keys(
                 | "output_offset"
                 | "stderrOffset"
                 | "stderr_offset"
+                | "extend_timeout"
                 | "structured_output"
         ),
         "bash_kill" => matches!(key, "taskId" | "task_id" | "params"),

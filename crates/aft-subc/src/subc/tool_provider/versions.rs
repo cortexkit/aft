@@ -23,7 +23,7 @@ const VERSIONS: &[(&str, ToolVersion)] = &[
     // Bash briefly served major 2 and rolled it back. Do not revive its pins.
     ("bash", ToolVersion::new(3, 0, 0)),
     ("bash_kill", INITIAL),
-    ("bash_status", INITIAL),
+    ("bash_status", ToolVersion::new(1, 1, 0)),
     ("bash_watch", ToolVersion::new(1, 1, 0)),
     ("bash_write", INITIAL),
     ("callgraph", INITIAL),

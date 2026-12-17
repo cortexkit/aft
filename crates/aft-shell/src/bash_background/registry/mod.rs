@@ -567,6 +567,15 @@ pub struct HardKillDeadline {
     pub source: HardKillSource,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExtendHardKillError {
+    NotFound,
+    NotRunning,
+    Remote,
+    TooLarge,
+    SaveFailed,
+}
+
 /// A task killed by its hard kill, named by the limit that killed it.
 pub(crate) fn hard_kill_reason(deadline: HardKillDeadline) -> String {
     let limit = crate::shell_format::format_wait_limit(deadline.limit_ms);
