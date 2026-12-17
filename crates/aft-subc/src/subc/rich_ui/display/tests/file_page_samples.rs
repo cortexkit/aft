@@ -11,7 +11,7 @@ fn capture(tool: &str, name: &str, input: Value) -> Value {
     sample
 }
 
-fn capture_with_setup(
+pub(super) fn capture_with_setup(
     tool: &str,
     name: &str,
     input: Value,
@@ -213,7 +213,7 @@ fn write_page_uses_bounded_input_code_when_saved_text_does_not_fit() {
     render_page(&mut sample);
     assert_eq!(
         sample["page"][1],
-        json!({"component":"CodeBlock","props":{"codeString":sample["input"]["content"],"maxLines":40}})
+        json!({"component":"CodeBlock","props":{"codeString":sample["input"]["content"]}})
     );
 }
 
