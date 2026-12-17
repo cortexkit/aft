@@ -90,6 +90,12 @@ pub enum WorkClass {
 pub struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     account_ref: Option<String>,
+    /// The vault credential id of the key that paid for the call. The
+    /// Spending Tracker prices the call from this credential (the part before
+    /// the first `:` names the sign-in method). Absent when the key did not
+    /// come from the vault, such as a key read from an environment variable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_selection: Option<String>,
     measurements: [Measurement; 1],
     model: String,
     occurred_at_ms: u64,
@@ -178,6 +184,8 @@ fn is_local_host(host: Host<&str>) -> bool {
 }
 
 impl Provider {
+    /// `account_ref` is the vault credential id of the key the provider is
+    /// called with, or `None` when the key does not come from the vault.
     pub fn from_endpoint(
         endpoint: &url::Url,
         model: &str,
@@ -226,6 +234,9 @@ impl Provider {
             provider: self.name.clone(),
             model: self.model.clone(),
             account_ref: self.account_ref.clone(),
+            // The account reference is the vault credential id of the
+            // configured key, which is exactly what the auth selection names.
+            auth_selection: self.account_ref.clone(),
             work_class: self.work_class,
             owner,
             measurements: [Measurement {
