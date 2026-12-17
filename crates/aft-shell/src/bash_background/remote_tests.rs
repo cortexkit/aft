@@ -4414,10 +4414,9 @@ async fn exec_remote_bash_durable_cancel_before_refusal_suppresses_fallback() {
     let restarted = registry();
     restarted.replay_session(dir.path(), "session").unwrap();
     let done = terminal(&restarted, &task_id).await;
-    assert_eq!(done.info.status, BgTaskStatus::Failed);
-    assert!(done
-        .output_preview
-        .contains("local fallback skipped because cancellation was requested"));
+    assert_eq!(cancel_requests(&daemon).len(), 1);
+    assert_eq!(done.info.status, BgTaskStatus::Killed);
+    assert_eq!(done.info.status_reason.as_deref(), Some("remote cancel"));
     assert!(fs::read(&paths.stdout).unwrap().is_empty());
     let task = restarted.task(&task_id).unwrap();
     let state = task.state.lock().unwrap();
