@@ -20,16 +20,19 @@ fn compact_applicability_snapshot_matches_legacy_indexes_for_real_fixture() {
     let temp = tempfile::tempdir().unwrap();
     let parent = crate::path_identity::canonicalize_normalized(temp.path());
     let root = parent.join("rust_bin_targets");
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo package directory");
     copy_tree(
-        &Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../aft/tests/fixtures/callgraph/rust_bin_targets"),
+        &Path::new(&manifest_dir).join("../aft/tests/fixtures/callgraph/rust_bin_targets"),
         &root,
     );
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
         let name = std::ffi::OsStr::from_bytes(b"nonutf8-\xff.rs");
-        std::fs::write(root.join("src").join(name), "fn f() {}\n").unwrap();
+        if let Err(error) = std::fs::write(root.join("src").join(name), "fn f() {}\n") {
+            // Some filesystems reject non-UTF-8 names. Keep the rest of the fixture.
+            assert_eq!(error.raw_os_error(), Some(libc::EILSEQ), "{error}");
+        }
     }
     let external = parent.join(".gitignore");
     std::fs::write(&external, "# external dependency\n").unwrap();
