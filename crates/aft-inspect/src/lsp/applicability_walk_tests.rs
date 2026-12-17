@@ -24,6 +24,49 @@ fn scan(root: &Path, config: &Config) -> ApplicabilityWalk {
     .unwrap()
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "set AFT_APPLICABILITY_MEASURE_ROOTS and run alone for a live heap measurement"]
+fn applicability_snapshot_retained_bytes() {
+    let paths = std::env::var_os("AFT_APPLICABILITY_MEASURE_ROOTS").unwrap();
+    let live_bytes = crate::test_allocations::live_bytes;
+    let mut samples = Vec::new();
+    for path in std::env::split_paths(&paths) {
+        let root = path.canonicalize().unwrap();
+        let config = config(&root);
+        let cache = ApplicabilityCache::default();
+        let deadline = || Instant::now() + Duration::from_secs(60);
+        let walk = cache
+            .walk(&root, &config, deadline(), || Ok(scan(&root, &config)))
+            .unwrap();
+        let entries = walk.entries();
+        drop(walk);
+        drop(
+            cache
+                .walk(&root, &config, deadline(), || panic!("expected a snapshot"))
+                .unwrap(),
+        );
+        let dependencies = cache.metrics(&root).dependency_count;
+        // The returned walk is gone. Dropping just this cache isolates its
+        // requested heap bytes from process-wide tables initialized by the walk.
+        let live_with_snapshot = live_bytes();
+        drop(cache);
+        let bytes = live_with_snapshot.checked_sub(live_bytes()).unwrap();
+        assert!(bytes > 0);
+        samples.push(bytes);
+        println!(
+            "applicability_snapshot root={} entries={entries} dependencies={dependencies} retained_bytes={bytes}",
+            root.display()
+        );
+    }
+    assert!(!samples.is_empty());
+    samples.sort_unstable();
+    let n = samples.len();
+    let p50 = samples[(n * 50).div_ceil(100) - 1];
+    let p95 = samples[(n * 95).div_ceil(100) - 1];
+    println!("applicability_snapshot samples={n} p50_bytes={p50} p95_bytes={p95}");
+}
+
 fn signature(walk: &ApplicabilityWalk) -> Vec<String> {
     let mut result: Vec<_> = walk
         .candidates
