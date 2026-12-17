@@ -120,11 +120,13 @@ fn handle_on_route(req: &RawRequest, ctx: &AppContext, dispatch: &DispatchFn<'_>
     };
 
     let sanitized_arguments = strip_agent_preview_arg_owned(arguments);
-    let format_context = crate::subc_format::FormatContext::from_tool_call(
+    let mut format_context = crate::subc_format::FormatContext::from_tool_call(
         name,
         &sanitized_arguments,
         tool_ctx.project_root.as_path(),
     );
+    format_context.bash_hint_names =
+        crate::bash_background::BashHintNames::for_call(|| ctx.harness_opt());
     let finalizer = |response: &mut Response, text: &mut String, agent_visible| {
         if agent_visible {
             crate::response_finalize::append_cancelled_call_notices(

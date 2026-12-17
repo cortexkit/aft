@@ -129,5 +129,6 @@ pub(in crate::subc) fn person_detach_message(target: &drain::BashDetachTarget) -
             .format_context
             .bash_watch_available
             .unwrap_or(target.worker_session),
+        target.format_context.bash_hint_names,
     )
 }

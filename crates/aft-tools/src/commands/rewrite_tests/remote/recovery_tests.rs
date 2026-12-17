@@ -809,6 +809,7 @@ async fn capped_promotion_reports_queued_remote_job() {
         WaitLimitCaller::Primary,
         false,
         true,
+        crate::bash_background::BashHintNames::CATALOG,
     );
     assert!(reply.success, "{reply:?}");
     assert_eq!(reply.data["status"], "running", "{reply:?}");
