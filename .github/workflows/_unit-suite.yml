@@ -354,9 +354,28 @@ jobs:
           verify-zstd: linux-nextest.tar.zst
       - name: Prepare the archived fake LSP server
         run: python3 scripts/ci-fake-lsp-helper.py prepare "$RUNNER_TEMP"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          package-manager-cache: ${{ runner.environment == 'github-hosted' && env.AFT_CI_CACHE_READ_ONLY != 'true' }}
+      - uses: ./.github/actions/setup-bun
+        with:
+          bun-version-file: .bun-version
+          token: ${{ github.token }}
+          no-cache: ${{ runner.environment == 'self-hosted' || env.AFT_CI_CACHE_READ_ONLY == 'true' }}
+      # Use the integration shards' cache and pins for the real-server libtest.
+      - uses: actions/cache/restore@v4
+        if: runner.environment == 'github-hosted'
+        with:
+          path: ${{ runner.temp }}/typescript-test-servers
+          key: typescript-test-servers-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-typescript-test-servers.sh') }}
+      - name: Install TypeScript test servers (pinned)
+        shell: bash
+        run: ./scripts/install-typescript-test-servers.sh "${{ runner.temp }}/typescript-test-servers"
       - name: Run Linux unit archive partition
         run: ./scripts/rust-test-gate.sh
         env:
+          AFT_TEST_REQUIRE_TS5: "1"
           AFT_GATE_PHASES: lib-shard
           AFT_UNIT_TEST_RUNNER: nextest
           AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/3
