@@ -2751,15 +2751,6 @@ impl BgTaskRegistry {
         let explicit_runon = launch.explicit_runon;
         timings.enter("workdir_repository_git");
         let request = environment.and_then(|environment| {
-            *task
-                .completion_secrets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(crate::log_redact::SecretValues::from_environment(
-                    environment.iter().map(|(key, value)| {
-                        (std::ffi::OsStr::new(key), std::ffi::OsStr::new(value))
-                    }),
-                ));
             let limit = hard_kill.limit();
             let timeout_seconds = limit
                 .as_secs()
@@ -2806,6 +2797,7 @@ impl BgTaskRegistry {
             append_environment_disclosure(&mut state.metadata);
             // Preflight checks all requested sibling paths, but Windows runners cannot mount them.
             if let Ok(request) = &mut request {
+                task.set_remote_completion_environment(&mut state.metadata, &request.env);
                 if request.platform == Some(Platform::Windows) {
                     state.metadata.omitted_windows_siblings = std::mem::take(&mut request.siblings);
                 }
