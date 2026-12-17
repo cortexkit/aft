@@ -184,10 +184,18 @@ fn cycles_match_scoped_bytes_after_a_contribution_is_removed() {
         json!([target])
     );
     let stamp = fixture.stamp();
+    let removed = Path::new(removed);
+    let key = stored_contribution_key(&fixture.cache, fixture.category, removed)
+        .expect("fixture row exists");
     fixture.update(Tier2ContributionUpdates {
-        deletes: vec![PathBuf::from(removed)],
+        deletes: vec![key],
         ..Default::default()
     });
+    assert_eq!(
+        stored_contribution_key(&fixture.cache, fixture.category, removed),
+        None,
+        "contribution deletion must remove the row"
+    );
     assert!(!stamp.is_current());
     let (after, _) = fixture.assert_scopes(target, [0, 0, 0]);
     assert!(!Arc::ptr_eq(&before, &after));

@@ -115,6 +115,21 @@ fn rollups() -> usize {
     ANALYZE_FILE_FACTS_CALLS.with(std::cell::Cell::get)
 }
 
+fn stored_contribution_key(
+    cache: &InspectCache,
+    category: InspectCategory,
+    relative: &Path,
+) -> Option<PathBuf> {
+    // Path equality finds the row regardless of separator spelling. SQLite
+    // deletes by exact text, so pass back the stored spelling as reuse does.
+    cache
+        .contribution_freshness(category)
+        .unwrap()
+        .into_iter()
+        .map(|(key, _)| key)
+        .find(|key| key.as_path() == relative)
+}
+
 #[test]
 fn stale_rollup_scope_bytes_match_and_invalidate_on_contribution_or_aggregate_write() {
     let fixture = Fixture::new(3, false);
@@ -136,7 +151,7 @@ fn stale_rollup_scope_bytes_match_and_invalidate_on_contribution_or_aggregate_wr
         assert_eq!(
             rollups() - start,
             1,
-            "one shared project rollup fits all scopes"
+            "one shared project rollup fits all scopes at age {age}"
         );
         for (actual, scope) in cached.iter().zip(&fixture.scopes) {
             let old = fixture.call(&baseline, scope, generated + age);
@@ -169,10 +184,17 @@ fn stale_rollup_scope_bytes_match_and_invalidate_on_contribution_or_aggregate_wr
     assert_eq!(rollups(), start);
 
     // The aggregate and its timestamp stay unchanged when only a contribution changes.
+    let file = Path::new("packages/right/file-0.ts");
+    let key = stored_contribution_key(&fixture.cache, CATEGORY, file).expect("fixture row exists");
     fixture
         .cache
-        .delete_tier2_contribution(CATEGORY, Path::new("packages/right/file-0.ts"))
+        .delete_tier2_contribution(CATEGORY, &key)
         .unwrap();
+    assert_eq!(
+        stored_contribution_key(&fixture.cache, CATEGORY, file),
+        None,
+        "contribution deletion must remove the row"
+    );
     assert_eq!(
         fixture.cache.last_full_run(CATEGORY).unwrap(),
         Some(generated as i64)
