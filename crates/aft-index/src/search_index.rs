@@ -6965,9 +6965,9 @@ mod streamed_scan_tests {
             "a|ab",
             "z?",
         ] {
-            let CompiledPattern::Regex {
+            let CompileResult::Ok(CompiledPattern::Regex {
                 compiled: regex, ..
-            } = compile_grep_pattern(pattern, true, false)
+            }) = pattern_compile::compile(pattern, CompileOpts::default())
             else {
                 panic!("expected a regex: {pattern}");
             };
