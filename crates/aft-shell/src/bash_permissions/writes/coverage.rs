@@ -257,6 +257,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn runon_capture_write_coverage_leaves_parent_after_symlink_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let checkout = base.join("checkout");
+        let subdir = checkout.join("subdir");
+        let outside = base.join("out");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&subdir, outside.join("link")).unwrap();
+        assert_eq!(
+            complete_write_paths("printf hi > ../out/link/../new.txt", &checkout),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn runon_capture_write_coverage_leaves_a_dangling_symlink_target_unknown() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
