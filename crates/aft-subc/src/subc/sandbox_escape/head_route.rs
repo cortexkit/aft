@@ -191,6 +191,7 @@ enum Answer {
     Ran(String),
     Declined(Option<String>),
     Forward,
+    Withdrawn,
 }
 
 fn final_answer(reply: &Value) -> Option<Answer> {
@@ -241,6 +242,7 @@ pub(in crate::subc) enum RequestOrigin {
 fn decode_request(reply: Result<Value, WireFailure>) -> Option<Answer> {
     match reply {
         Ok(body) => decode(&body, None),
+        Err(WireFailure::Refused(code)) if code == "request_withdrawn" => Some(Answer::Withdrawn),
         // A module error with an explicit code means no head accepted the request.
         Err(WireFailure::Refused(code)) if !code.trim().is_empty() => Some(Answer::Forward),
         Err(_) => None,
@@ -312,22 +314,36 @@ async fn request_head(
     let mut delays = REQUEST_RETRY_DELAYS.into_iter();
     let mut sent = false;
     loop {
-        if let Some((_, hold)) = stop(call, route_hold, deadline) {
-            if !sent && matches!(prep.head_request, Some(RequestOrigin::New)) {
-                discard(call, prep).await;
-            }
-            // A lost reply leaves no request id to cancel. Keep the saved ask
-            // head-owned so a retried call can recover it by the same key.
-            return Err(hold);
-        }
-        if sent {
+        let stopping = stop(call, route_hold, deadline);
+        let stopping = if stopping.is_none() && sent {
             let Some(delay) = delays.next() else {
                 return Err(still_pending(call));
             };
             tokio::time::sleep(delay.min(deadline.saturating_duration_since(Instant::now()))).await;
-            if let Some((_, hold)) = stop(call, route_hold, deadline) {
-                return Err(hold);
+            stop(call, route_hold, deadline)
+        } else {
+            stopping
+        };
+        if let Some((cancels, hold)) = stopping {
+            if !sent && matches!(prep.head_request, Some(RequestOrigin::New)) {
+                discard(call, prep).await;
+            } else if cancels {
+                // The head may own the request even though we have no id.
+                match cancel(wire, route, CancelTarget::Key(&prep.call_key)).await {
+                    Cancel::Cancelled if !matches!(hold, Hold::Abandoned) => {
+                        return Ok(Answer::Withdrawn);
+                    }
+                    Cancel::Cancelled | Cancel::Answered(Answer::Forward) => {
+                        // A forward cannot file a card once the call has stopped.
+                        discard(call, prep).await;
+                    }
+                    Cancel::Answered(answer @ (Answer::Ran(_) | Answer::Declined(_))) => {
+                        return Ok(answer);
+                    }
+                    _ => {}
+                }
             }
+            return Err(hold);
         }
         // A lost reply can follow an accepted request. Resend the same key on
         // the same worker route to recover the request id or final answer.
@@ -367,6 +383,10 @@ pub(in crate::subc) async fn ask(
         let id = match answer {
             Answer::Pending(id) => id,
             Answer::Forward => return forward(call, prep).await,
+            Answer::Withdrawn => {
+                discard(call, prep).await;
+                return Some(Hold::Answer(refused_answer(call, "access_withdrawn")));
+            }
             Answer::Ran(output) => {
                 let text = format!("{RAN_LINE}\n\n{output}");
                 let response = Response::success(
@@ -426,7 +446,7 @@ pub(in crate::subc) async fn ask(
             Some(answer) => answer,
             // Until the head has answered or cancellation is confirmed,
             // filing a card could let the worker and head run the same command.
-            None => match cancel(&*wire, &route, &id).await {
+            None => match cancel(&*wire, &route, CancelTarget::Id(&id)).await {
                 Cancel::Cancelled => Answer::Forward,
                 Cancel::Answered(answer) => answer,
                 Cancel::Unconfirmed => return Some(still_pending(call)),
@@ -497,14 +517,20 @@ fn decode_cancel(reply: Result<Value, WireFailure>) -> Cancel {
     }
 }
 
-async fn cancel(wire: &dyn HeadWire, route: &HeadRoute, id: &RequestId) -> Cancel {
-    let body = envelope(CANCEL, json!({"request_id": id}));
+enum CancelTarget<'a> {
+    Id(&'a RequestId),
+    Key(&'a str),
+}
+
+async fn cancel(wire: &dyn HeadWire, route: &HeadRoute, target: CancelTarget<'_>) -> Cancel {
+    let (params, identifier) = match target {
+        CancelTarget::Id(id) => (json!({"request_id": id}), id.0.as_str()),
+        CancelTarget::Key(key) => (json!({"request_key": key}), key),
+    };
+    let body = envelope(CANCEL, params);
     let result = decode_cancel(wire.call(route.clone(), body, UNARY_TIMEOUT).await);
     if matches!(result, Cancel::Unconfirmed) {
-        log::warn!(
-            "worker sandbox escape cancel was not accepted: request={}",
-            id.0
-        );
+        log::warn!("worker sandbox escape cancel was not accepted: request={identifier}");
     }
     result
 }
@@ -518,7 +544,10 @@ async fn cancel_stopped_call(
 ) {
     // A stopped call cannot file a card or deliver the head's reply. If it
     // may still have a head reply, keep its key for a retry.
-    if matches!(cancel(wire, route, id).await, Cancel::Cancelled) {
+    if matches!(
+        cancel(wire, route, CancelTarget::Id(id)).await,
+        Cancel::Cancelled
+    ) {
         discard(call, prep).await;
     }
 }

@@ -411,10 +411,20 @@ async fn head_route_recovers_when_prefrontal_accepts_but_the_first_reply_is_lost
 #[tokio::test]
 async fn head_route_does_not_resend_lost_admission_after_withdrawal() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    let s = start(Case {
-        replies: vec![pending("wer_recovered")],
-        ..Case::default()
-    });
+    let s = start(Case::default());
+    let (key, result) = withdraw_lost_admission(&s).await;
+    assert!(result.is_none());
+    assert_eq!(s.record(&key).decision, "withdrawn");
+    assert!(saved_asks(&s).is_empty());
+}
+
+fn saved_asks(s: &Started) -> Vec<asks::AskRecord> {
+    let db = s.f.ctx.db().unwrap();
+    let conn = db.lock().unwrap();
+    asks::for_scope(&conn, &access_grants::scope_key(&s.worker)).unwrap()
+}
+
+async fn withdraw_lost_admission(s: &Started) -> (String, Option<(Response, Option<String>)>) {
     let (lose_reply, gate) = tokio::sync::oneshot::channel();
     s.fake.0.lock().unwrap().lose_admission_reply = Some(gate);
     let (running, route) = s.run_with(None);
@@ -422,24 +432,72 @@ async fn head_route_does_not_resend_lost_admission_after_withdrawal() {
     aft_subc::testing::consent::note_route_closed(route);
     lose_reply.send(()).unwrap();
 
-    assert!(settle(running).await.is_none());
-    assert_eq!(s.fake.methods(), ["worker.escape_request"]);
+    let result = settle(running).await;
+    let calls = s.fake.calls();
+    assert_eq!(calls.len(), 2);
+    let (request_route, request) = &calls[0];
+    assert_eq!(request["method"], "worker.escape_request");
+    let key = request["params"]["request_key"].as_str().unwrap();
+    assert_eq!(&calls[1].0, request_route);
+    assert_eq!(
+        calls[1].1,
+        json!({"method": "worker.escape_cancel", "params": {"request_key": key}})
+    );
     assert!(s.f.fake.calls("consent.request").is_empty());
+    (key.to_owned(), result)
+}
 
-    // The lost reply may have come from an accepted request. An explicit retry
-    // recovers it with the original key instead of opening a new request.
-    s.fake.0.lock().unwrap().replies.push_back(Some(json!({
-        "decision": "declined", "note": "Recovered head answer."
+#[tokio::test]
+async fn head_route_reports_a_run_that_raced_with_cancel_by_key() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case::default());
+    s.fake.0.lock().unwrap().cancels.push_back(Some(json!({
+        "cancelled": false, "decision": "ran", "output": "finished before cancellation"
     })));
+    let (key, result) = withdraw_lost_admission(&s).await;
+    let (response, text) = result.unwrap();
+    assert!(response.success, "{response:?}");
+    assert_eq!(response.data["head_reply"], "finished before cancellation");
+    assert!(text.unwrap().ends_with("\n\nfinished before cancellation"));
+    assert_eq!(s.record(&key).decision, "head_ran");
+    assert!(saved_asks(&s).is_empty());
+}
+
+#[tokio::test]
+async fn head_route_does_not_file_a_forward_that_raced_with_cancel_by_key() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case::default());
+    s.fake.0.lock().unwrap().cancels.push_back(Some(json!({
+        "cancelled": false, "decision": "forward"
+    })));
+    let (key, result) = withdraw_lost_admission(&s).await;
+    assert!(result.is_none());
+    assert_eq!(s.record(&key).decision, "withdrawn");
+    assert!(saved_asks(&s).is_empty());
+}
+
+#[tokio::test]
+async fn head_route_retry_settles_a_tombstoned_key_as_withdrawn() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case::default());
+    // The cancel reached the head, but AFT never received its confirmation.
+    s.fake.0.lock().unwrap().cancels.push_back(None);
+    let (key, result) = withdraw_lost_admission(&s).await;
+    assert!(result.is_none());
+    assert_eq!(saved_asks(&s).len(), 1);
+
+    s.fake.0.lock().unwrap().admission_refusal = Some("request_withdrawn".into());
     let (response, _) = settle(s.run()).await.unwrap();
     assert_eq!(
         response.data["code"],
-        aft_engine::sandbox_spawn::sandbox_escape::DECLINED_CODE
+        aft_engine::sandbox_spawn::sandbox_escape::WITHDRAWN_CODE
     );
     let calls = s.fake.calls();
-    assert_eq!(calls[0], calls[1]);
     assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0], calls[2]);
     assert!(s.f.fake.calls("consent.request").is_empty());
+    assert_eq!(s.record(&key).decision, "withdrawn");
+    assert!(saved_asks(&s).is_empty());
 }
 
 #[tokio::test]

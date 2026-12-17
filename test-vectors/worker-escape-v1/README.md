@@ -9,8 +9,8 @@ serves them.
 Each sample records the request body, the route it was bound on
 (`reserved:aft` carrying the worker's own core-issued scope, management
 surface), the reply frame (`response` or `error`) and the reply body. Replies
-are plain JSON objects; refusals are module errors with `code`, `message` and,
-for `invalid_params`, `detail.field` naming the parameter.
+are plain JSON objects; refusals are module errors with `code` and `message`.
+An `invalid_params` refusal may include `detail.field` naming the parameter.
 
 | Sample | Shape |
 | --- | --- |
@@ -27,7 +27,18 @@ for `invalid_params`, `detail.field` naming the parameter.
 | `cancel-after-ran.json` | cancelled after the head ran it: `{cancelled: false, decision: "ran", output}` |
 | `cancel-after-declined.json` | cancelled after a decline: `{cancelled: false, decision: "declined", note?}` |
 | `cancel-after-forward.json` | cancelled after a forward: `{cancelled: false, decision: "forward"}` |
+| `cancel-key-pending.json` | cancelled a pending request by key: `{cancelled: true}` |
+| `cancel-key-unseen.json` | cancelled an unseen key: `{cancelled: true}`; the key cannot be reused in this worker scope |
+| `cancel-key-after-declined.json` | cancelled by key after a decline: `{cancelled: false, decision: "declined", note?}` |
+| `cancel-key-both-fields.json` | providing both `request_id` and `request_key` is refused: `invalid_params` |
+| `request-withdrawn.json` | a request with a previously cancelled key is refused: `request_withdrawn` |
 | `invalid-shell.json` | `shell` other than `bash` or `powershell`: `invalid_params` |
+
+The four `cancel-key-*.json` samples and `request-withdrawn.json` were captured
+from the real handler at Prefrontal commit `97e36ff7fd` (capture source
+`land-1217a`). The SHA-256
+of the five captures' original `SHA256SUMS` is
+`351de7a60a63294bb0fa19a5c8b518b996d85f494db091a645074326d28f7b9f`.
 
 Request ids are random; the generator numbers them in order of first
 appearance (`esc_0000000000000001`, ...). Nothing else is normalized. The head's

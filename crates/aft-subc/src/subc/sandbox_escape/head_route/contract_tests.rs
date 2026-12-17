@@ -54,18 +54,24 @@ fn recorded_worker_escape_replies_decode_to_the_expected_outcomes() {
             | "wait-forward.json"
             | "wait-head-gone.json"
             | "invalid-shell.json" => forward(),
+            "request-withdrawn.json" => Reply(Some(Answer::Withdrawn)),
             "wait-ran.json" => Reply(Some(ran())),
             "wait-declined.json" => Reply(Some(declined())),
-            "cancel-pending.json" | "cancel-again.json" | "cancel-unknown.json" => {
-                Cancellation(Cancel::Cancelled)
-            }
+            "cancel-pending.json"
+            | "cancel-again.json"
+            | "cancel-unknown.json"
+            | "cancel-key-pending.json"
+            | "cancel-key-unseen.json" => Cancellation(Cancel::Cancelled),
+            "cancel-key-both-fields.json" => Cancellation(Cancel::Unconfirmed),
             "cancel-after-ran.json" => Cancellation(Cancel::Answered(ran())),
-            "cancel-after-declined.json" => Cancellation(Cancel::Answered(declined())),
+            "cancel-after-declined.json" | "cancel-key-after-declined.json" => {
+                Cancellation(Cancel::Answered(declined()))
+            }
             "cancel-after-forward.json" => Cancellation(Cancel::Answered(Answer::Forward)),
             _ => panic!("{name}: no expected outcome for this wire capture"),
         };
         assert_eq!(outcome, expected, "{name}");
         checked += 1;
     }
-    assert_eq!(checked, 14);
+    assert_eq!(checked, 19);
 }
