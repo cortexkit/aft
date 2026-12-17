@@ -45,6 +45,19 @@ fn applicability_snapshot_retained_bytes() {
                 .walk(&root, &config, deadline(), || panic!("expected a snapshot"))
                 .unwrap(),
         );
+        let mut hits = [Duration::ZERO; 101];
+        for sample in &mut hits {
+            let deadline = deadline();
+            let start = Instant::now();
+            let hit = cache
+                .walk(&root, &config, deadline, || panic!("expected a snapshot"))
+                .unwrap();
+            *sample = start.elapsed();
+            drop(hit);
+        }
+        hits.sort_unstable();
+        let hit_p50_ns = hits[50].as_nanos();
+        let hit_p95_ns = hits[95].as_nanos();
         let dependencies = cache.metrics(&root).dependency_count;
         // The returned walk is gone, so the cache is the sole owner of its
         // file index and watcher bookkeeping.
@@ -53,7 +66,7 @@ fn applicability_snapshot_retained_bytes() {
         assert!(bytes > 0);
         samples.push(bytes);
         println!(
-            "applicability_snapshot root={} entries={entries} dependencies={dependencies} retained_bytes={bytes}",
+            "applicability_snapshot root={} entries={entries} dependencies={dependencies} retained_bytes={bytes} hit_p50_ns={hit_p50_ns} hit_p95_ns={hit_p95_ns}",
             root.display()
         );
     }
