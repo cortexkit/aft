@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Makes the file-event LSP handshake retry test stall every first-attempt fake server instead of only the first one to read initialize. Only the test changes; search ranking and routing are unchanged."
+}
