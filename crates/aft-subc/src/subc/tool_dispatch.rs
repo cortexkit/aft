@@ -7,7 +7,7 @@ pub(super) fn dispatch_bash_status(
     request: &RawRequest,
     ctx: &AppContext,
 ) -> Response {
-    // Code-mode background tasks are registered under the owning route so
+    // Background tasks started by a program belong to its owning route so
     // that ending the program's run doesn't stop them.
     let owner_scope = identity
         .run_owner
