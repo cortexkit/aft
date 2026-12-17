@@ -134,6 +134,7 @@
 /sandbox/profile/worker: raise_only ["off","credentials","standard","strict"]
 /sandbox/read_deny: user
 /sandbox/read_deny/*: user
+/sandbox/worker_escape_route: raise_only ["head","person"]
 /sandbox/write_allow: user
 /sandbox/write_allow/*: user
 /search: all
