@@ -301,6 +301,7 @@ pub(crate) mod tests {
             assert_eq!(params["owner"], json!({"agent_id":"fixture-agent"}));
             assert_eq!(params["measurements"][0]["quantity_units"], 42);
             assert!(params.get("account_ref").is_none());
+            assert!(params.get("auth_selection").is_none());
             remote_http_reorders_indices_and_sends_full_batch();
             remote_tei_http_adapter();
             assert!(recorder.pop_body().is_none());
@@ -392,6 +393,7 @@ pub(crate) mod tests {
             );
             let body: Value = serde_json::from_slice(&recorder.pop_body().unwrap()).unwrap();
             assert_eq!(body["params"]["account_ref"], "apikey:example");
+            assert_eq!(body["params"]["auth_selection"], "apikey:example");
             assert!(!body.to_string().contains(KEY));
         });
         server.join().unwrap();
