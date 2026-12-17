@@ -660,6 +660,55 @@ async fn person_stop_remote_cancel_can_end_unconfirmed_without_claiming_an_exit(
 }
 
 #[tokio::test]
+async fn remote_cancel_during_upload_reports_killed_not_transfer_interrupted() {
+    let daemon = crate::exec_remote::wire_fixture::daemon_with_capabilities(
+        Script::CancelTerminal {
+            terminal: || {
+                TerminalRecord::new(
+                    id(),
+                    Outcome::RefusedBeforeStart {
+                        reason: RefusalReason::TransferInterrupted,
+                    },
+                    0,
+                    0,
+                    0,
+                )
+                .with_ran(Ran::None)
+                .with_refusal_detail("bundle upload stream ended before completion")
+            },
+            stderr: "",
+        },
+        &["exec-remote/v1", exec::types::PROGRESS_CAPABILITY],
+        1,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let registry = registry();
+    let mut launch = launch(daemon.connection.clone());
+    launch.explicit_runon = true;
+    let task_id = start_with_launch(&registry, dir.path(), launch, HardKill::Default);
+    let task = registry.task(&task_id).unwrap();
+    wait_for_accepted_queue(&task).await;
+
+    let stopping = registry.clone();
+    let stopped_id = task_id.clone();
+    let done = tokio::task::spawn_blocking(move || stopping.kill(&stopped_id, "session"))
+        .await
+        .unwrap()
+        .unwrap();
+    let requests = cancel_requests(&daemon);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["params"]["job_id"], id().to_string());
+    assert_eq!(done.info.status, BgTaskStatus::Killed, "{done:?}");
+    assert_eq!(done.exit_code, None);
+    assert_eq!(done.info.status_reason.as_deref(), Some("remote cancel"));
+    assert!(done.remote_refusal.is_none(), "{done:?}");
+    assert!(!done.output_preview.contains("transfer_interrupted"));
+    assert!(!done.output_preview.contains("retry on the same platform"));
+    remote_worker_exited(&task_id).await;
+}
+
+#[tokio::test]
 async fn remote_cancel_accepted_job_confirmed_within_bound_keeps_killed_outcome() {
     let daemon = daemon(Script::Cancel, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
