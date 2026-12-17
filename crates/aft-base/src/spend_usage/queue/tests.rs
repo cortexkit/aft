@@ -48,6 +48,29 @@ fn spend_usage_wire_body_matches_golden_and_omits_unknown_quantity() {
 }
 
 #[test]
+fn spend_usage_rerank_wire_body_matches_golden() {
+    let endpoint = url::Url::parse("https://api.voyageai.com/v1/rerank").unwrap();
+    let owner = Owner {
+        agent_id: Some("fixture-agent".into()),
+        project_id: None,
+    };
+    let mut event = Provider::from_endpoint(
+        &endpoint,
+        "configured-model",
+        Some("apikey:example"),
+        WorkClass::Rerank,
+    )
+    .unwrap()
+    .begin(owner)
+    .unwrap();
+    event.producer_ref = "aft:recorded-ref".into();
+    event.occurred_at_ms = 1767268928000;
+    event.measurements[0].quantity_units = Some(42);
+    event.measurements[0].quantity_exponent = Some(0);
+    assert_eq!(request_body(&event), br#"{"method":"spend.event.ingest","params":{"account_ref":"apikey:example","measurements":[{"kind":"billed","quantity_exponent":0,"quantity_units":42,"role":"input","source":"provider","unit":"token"}],"model":"configured-model","occurred_at_ms":1767268928000,"owner":{"agent_id":"fixture-agent"},"producer":"aft","producer_ref":"aft:recorded-ref","provider":"voyage","work_class":"rerank"}}"#);
+}
+
+#[test]
 fn spend_usage_queue_evicts_oldest_and_counts_failed_inflight_drop() {
     let queue = Queue::new(2);
     for id in ["first", "second", "third"] {
