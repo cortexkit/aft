@@ -57,8 +57,14 @@ fn refusal(error: Error) -> ErrorBody {
             "target_not_empty",
             "The target session already has history.",
         ),
-        Error::Unavailable(_) => {
-            ErrorBody::new("unavailable", "Session history could not be copied.")
+        Error::Unavailable(detail) => {
+            let body = ErrorBody::new("unavailable", "Session history could not be copied.");
+            log::warn!(
+                "agent_data.copy_session: {}: {}: {detail}",
+                body.code,
+                body.message
+            );
+            return body;
         }
     };
     log_refusal(body)
@@ -69,8 +75,21 @@ fn log_refusal(body: ErrorBody) -> ErrorBody {
     body
 }
 
-fn decode_category(error: &serde_json::Error) -> &'static str {
+fn decode_category(error: &serde_json::Error) -> String {
     let message = error.to_string();
+    for (prefix, category) in [
+        ("unknown field `", "unknown field"),
+        ("missing field `", "missing field"),
+        ("duplicate field `", "duplicate field"),
+        ("unknown variant `", "unknown variant"),
+    ] {
+        if let Some(name) = message
+            .strip_prefix(prefix)
+            .and_then(|s| s.split('`').next())
+        {
+            return format!("{category} `{}`", name.escape_default());
+        }
+    }
     for (prefix, category) in [
         ("unknown field ", "unknown field"),
         ("missing field ", "missing field"),
@@ -81,7 +100,7 @@ fn decode_category(error: &serde_json::Error) -> &'static str {
         ("invalid length ", "invalid length"),
     ] {
         if message.starts_with(prefix) {
-            return category;
+            return category.to_owned();
         }
     }
     match error.classify() {
@@ -90,6 +109,7 @@ fn decode_category(error: &serde_json::Error) -> &'static str {
         serde_json::error::Category::Data => "data",
         serde_json::error::Category::Eof => "EOF",
     }
+    .to_owned()
 }
 
 pub(in crate::subc) fn spawn(
