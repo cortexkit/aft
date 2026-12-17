@@ -1054,7 +1054,6 @@ impl ApplicabilityCache {
                 let generation = state.generation;
                 let absorbed_triggers = std::mem::take(&mut state.pending_triggers);
                 let invalidation = state.cause.take();
-                let cause = invalidation.map_or("cold_or_config", InvalidationCause::label);
                 let retry_incomplete = state.incomplete.is_some();
                 let first_flight_scan = !std::mem::replace(&mut state.has_scanned, true);
                 let trigger_path = serde_json::to_string(
@@ -1098,6 +1097,7 @@ impl ApplicabilityCache {
                     }
                     _ => None,
                 });
+                let cause = invalidation.map_or("cold_or_config", InvalidationCause::label);
                 let miss_reason = match invalidation {
                     Some(InvalidationCause::DependencyValidation) => "dependency_validation",
                     Some(_) => "watcher_invalidated",
