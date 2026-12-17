@@ -555,6 +555,19 @@ async fn head_route_refusal_or_lost_wait_falls_back_to_the_card() {
 }
 
 #[tokio::test]
+async fn head_route_invalid_params_files_todays_card_without_retrying() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case::default());
+    s.fake.0.lock().unwrap().admission_refusal = Some("invalid_params".into());
+    let card = s.decline_card(s.run()).await;
+    assert_eq!(s.fake.methods(), ["worker.escape_request"]);
+    assert_eq!(
+        card["sandbox_escape"]["call_key"],
+        s.fake.calls()[0].1["params"]["request_key"]
+    );
+}
+
+#[tokio::test]
 async fn head_route_unconfirmed_cancel_keeps_the_request_for_retry() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     for (wait, cancel) in [

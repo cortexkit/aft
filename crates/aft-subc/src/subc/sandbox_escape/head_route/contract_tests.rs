@@ -50,8 +50,10 @@ fn recorded_worker_escape_replies_decode_to_the_expected_outcomes() {
         };
         let expected = match name {
             "request-pending.json" | "wait-pending.json" => Reply(Some(pending())),
-            "request-forward.json" | "wait-forward.json" | "wait-head-gone.json" => forward(),
-            "invalid-shell.json" => Reply(None),
+            "request-forward.json"
+            | "wait-forward.json"
+            | "wait-head-gone.json"
+            | "invalid-shell.json" => forward(),
             "wait-ran.json" => Reply(Some(ran())),
             "wait-declined.json" => Reply(Some(declined())),
             "cancel-pending.json" | "cancel-again.json" | "cancel-unknown.json" => {

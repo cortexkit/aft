@@ -240,7 +240,8 @@ pub(in crate::subc) enum RequestOrigin {
 fn decode_request(reply: Result<Value, WireFailure>) -> Option<Answer> {
     match reply {
         Ok(body) => decode(&body, None),
-        Err(WireFailure::Refused(code)) if code == "not_permitted" => Some(Answer::Forward),
+        // A module error with an explicit code means no head accepted the request.
+        Err(WireFailure::Refused(code)) if !code.trim().is_empty() => Some(Answer::Forward),
         Err(_) => None,
     }
 }
@@ -568,14 +569,16 @@ mod tests {
     }
 
     #[test]
-    fn only_a_definitive_admission_refusal_or_forward_can_file_a_card() {
-        assert_eq!(
-            decode_request(Err(WireFailure::Refused("not_permitted".into()))),
-            Some(Answer::Forward)
-        );
+    fn module_errors_forward_but_undecodable_replies_do_not() {
+        for code in ["not_permitted", "invalid_params", "unknown_operation"] {
+            assert_eq!(
+                decode_request(Err(WireFailure::Refused(code.into()))),
+                Some(Answer::Forward)
+            );
+        }
         for reply in [
             Err(WireFailure::Unavailable),
-            Err(WireFailure::Refused("unknown_operation".into())),
+            Err(WireFailure::Refused(String::new())),
             Ok(json!({"code": "not_permitted"})),
             Ok(json!({"decision": "forward", "extra": true})),
         ] {
