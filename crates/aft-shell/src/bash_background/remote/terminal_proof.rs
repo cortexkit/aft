@@ -182,6 +182,59 @@ pub(super) fn saved_proof(metadata: &PersistedTask) -> Option<&TerminalRecord> {
         .filter(|record| has_terminal_proof(record))
 }
 
+pub(super) fn confirmed_caller_cancel(metadata: &PersistedTask) -> bool {
+    let Some(remote) = metadata.remote.as_ref() else {
+        return false;
+    };
+    // A cancel request alone is not proof: the terminal must show that the
+    // same job we sent exec.cancel for has ended.
+    let Some(remote_types::CallerCancel::Sent(job_id)) = remote.caller_cancel else {
+        return false;
+    };
+    saved_proof(metadata).is_some_and(|record| {
+        record.job_id == job_id
+            && (platform_acknowledged(remote) || source_cancel::proves_no_start(record))
+    })
+}
+
+impl BgTaskRegistry {
+    pub(super) fn finish_caller_cancel(&self, task: &Arc<BgTask>) -> bool {
+        if !task.state.lock().is_ok_and(|state| {
+            !state.metadata.is_terminal() && confirmed_caller_cancel(&state.metadata)
+        }) {
+            return false;
+        }
+        self.remote_terminal(task, Verdict::Cancelled, None);
+        true
+    }
+}
+
+pub(in crate::bash_background) fn terminal_metadata_from_proof(
+    metadata: &mut PersistedTask,
+) -> Option<()> {
+    let record = metadata.remote.as_ref()?.terminal.as_ref()?;
+    let caller_cancelled = confirmed_caller_cancel(metadata);
+    let verdict = if caller_cancelled {
+        Verdict::Cancelled
+    } else {
+        exec::grade(record)
+    };
+    // A refusal to start can still trigger a draining retry or local fallback;
+    // it is not a completed run that the read-only disk fallback may settle.
+    if matches!(verdict, Verdict::RunLocally { .. }) {
+        return None;
+    }
+    let (status, code, reason) = terminal_outcome(verdict, None);
+    let reason = if caller_cancelled {
+        source_cancel::terminal_note_reason(metadata, &status, reason, false)
+    } else {
+        reason
+    };
+    let reason = source_cancel::terminal_proof_reason(metadata, &status, reason);
+    metadata.mark_terminal(status, code, reason);
+    Some(())
+}
+
 async fn connect(task: &BgTask) -> Option<ExecRemoteClient> {
     let (path, identity) = {
         let state = task.state.lock().ok()?;

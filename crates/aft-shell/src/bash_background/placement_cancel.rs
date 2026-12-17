@@ -660,6 +660,16 @@ async fn person_stop_remote_cancel_can_end_unconfirmed_without_claiming_an_exit(
 }
 
 #[tokio::test]
+async fn exec_remote_cancel_before_start_is_killed_without_unknown_warning() {
+    assert_cancel_terminal(
+        || cancel_terminal(Outcome::Cancelled, None, Ran::None),
+        "",
+        BgTaskStatus::Killed,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn remote_cancel_during_upload_reports_killed_not_transfer_interrupted() {
     let daemon = crate::exec_remote::wire_fixture::daemon_with_capabilities(
         Script::CancelTerminal {
@@ -703,9 +713,43 @@ async fn remote_cancel_during_upload_reports_killed_not_transfer_interrupted() {
     assert_eq!(done.exit_code, None);
     assert_eq!(done.info.status_reason.as_deref(), Some("remote cancel"));
     assert!(done.remote_refusal.is_none(), "{done:?}");
+    assert!(done
+        .output_preview
+        .contains("command never started on ck-motor"));
     assert!(!done.output_preview.contains("transfer_interrupted"));
     assert!(!done.output_preview.contains("retry on the same platform"));
     remote_worker_exited(&task_id).await;
+
+    let mut saved = read_task(&task.paths.json).unwrap();
+    assert_eq!(saved.status, BgTaskStatus::Killed);
+    // The disk fallback can see the proof before finalization saves the status.
+    saved.status = BgTaskStatus::Running;
+    terminal_metadata_from_proof(&mut saved).unwrap();
+    assert_eq!(saved.status, BgTaskStatus::Killed);
+}
+
+#[tokio::test]
+async fn remote_upload_interruption_without_cancel_still_reports_refusal() {
+    let daemon = daemon(
+        Script::GatedPreStartRefusal {
+            reason: "transfer_interrupted",
+            detail: Some("bundle upload stream ended before completion"),
+        },
+        "exec-remote/v1",
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let registry = registry();
+    let mut launch = launch(daemon.connection.clone());
+    launch.explicit_runon = true;
+    let task_id = start_with_launch(&registry, dir.path(), launch, HardKill::Default);
+    daemon.acceptance_gate.notify_one();
+    let done = terminal(&registry, &task_id).await;
+    assert_eq!(done.info.status, BgTaskStatus::Failed);
+    let refusal = done.remote_refusal.unwrap();
+    assert!(refusal.message.contains("transfer_interrupted"));
+    assert!(refusal.message.contains("retry on the same platform"));
+    assert!(cancel_requests(&daemon).is_empty());
 }
 
 #[tokio::test]

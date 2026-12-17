@@ -757,6 +757,7 @@ fn remote_execution_header_without_a_job_id_keeps_its_existing_text() {
         cancel_requested: false,
         admission_deadline_ms: None,
         kill_deadline_ms: None,
+        caller_cancel: None,
         host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
@@ -2173,16 +2174,6 @@ async fn assert_cancel_terminal(
 }
 
 #[tokio::test]
-async fn exec_remote_cancel_before_start_is_killed_without_unknown_warning() {
-    assert_cancel_terminal(
-        || cancel_terminal(Outcome::Cancelled, None, Ran::None),
-        "",
-        BgTaskStatus::Killed,
-    )
-    .await;
-}
-
-#[tokio::test]
 async fn exec_remote_cancelled_exit_is_killed_without_unknown_warning() {
     for code in [143, 137] {
         assert_cancel_terminal(
@@ -2598,6 +2589,7 @@ async fn restart_uses_persisted_seq_without_duplicates_or_gaps(keyed: bool) {
         cancel_requested: false,
         admission_deadline_ms: None,
         kill_deadline_ms: None,
+        caller_cancel: None,
         host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
@@ -4959,6 +4951,7 @@ fn remote_phase_comes_from_runner_evidence() {
         cancel_requested: false,
         admission_deadline_ms: None,
         kill_deadline_ms: None,
+        caller_cancel: None,
         host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
@@ -5340,6 +5333,7 @@ async fn reattach_limit_counts_from_a_late_draining_resubmission() {
         cancel_requested: false,
         admission_deadline_ms: None,
         kill_deadline_ms: None,
+        caller_cancel: None,
         host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
@@ -8453,6 +8447,7 @@ async fn runon_return_paths_restart_before_the_manifest_replays_chunks_and_place
         cancel_requested: false,
         admission_deadline_ms: None,
         kill_deadline_ms: None,
+        caller_cancel: None,
         host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
