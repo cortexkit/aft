@@ -10,12 +10,17 @@ pub fn is_present(entry: &CatalogEntry) -> bool {
     )
 }
 
+/// A raw declaration, independent of lifecycle state. `None` means the entry
+/// omitted declarations; `Some(false)` means it declared other capabilities or none.
+pub fn capability_claim(entry: &CatalogEntry, capability: &str) -> Option<bool> {
+    entry
+        .capabilities
+        .as_ref()
+        .map(|caps| caps.provides.iter().any(|claim| claim == capability))
+}
+
 pub fn advertises(entry: &CatalogEntry, capability: &str) -> bool {
-    is_present(entry)
-        && entry
-            .capabilities
-            .as_ref()
-            .is_some_and(|caps| caps.provides.iter().any(|claim| claim == capability))
+    is_present(entry) && capability_claim(entry, capability) == Some(true)
 }
 
 /// Last running declarations observed on one daemon connection. Reset on
