@@ -27,3 +27,18 @@ fn sandbox_escape_replays_cingulate_desktop_answers() {
         assert_eq!(escape::decode_record(record).unwrap(), expected, "{name}");
     }
 }
+
+#[test]
+fn sandbox_escape_desktop_marker_does_not_override_an_explicit_nonuser() {
+    let vectors = samples();
+    let confirmed = &vectors["run-once-confirmed"]["requester_get"]["reply"]["body"]["result"];
+    let declined = Settlement::Refused("sandbox_escape_declined".into());
+    for answerer in [json!("head"), json!("automation"), Value::Null] {
+        let mut record = confirmed.clone();
+        record["answered_by"] = answerer;
+        assert_eq!(escape::decode_record(&record).unwrap(), declined);
+    }
+    let mut record = confirmed.clone();
+    record["answered_surface"] = json!("desktop");
+    assert_eq!(escape::decode_record(&record).unwrap(), declined);
+}
