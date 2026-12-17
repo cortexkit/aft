@@ -1,0 +1,12 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "slices": [
+    "opencode-plugin-test-isolation"
+  ],
+  "note": "Train of #2116, #2119, #2115, #2112, #2109, #2117, #2118, #2106; strictest member class, from #2116, #2119, #2115, #2112, #2109, #2117, #2118, #2106."
+}
