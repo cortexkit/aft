@@ -31,7 +31,7 @@ fn handle(
             "invalid_params",
             "Expected request_key, from, to, and folder.",
         );
-        log::warn!(
+        crate::slog_warn!(
             "agent_data.copy_session: {}: {} (decode: {})",
             body.code,
             body.message,
@@ -59,7 +59,7 @@ fn refusal(error: Error) -> ErrorBody {
         ),
         Error::Unavailable(detail) => {
             let body = ErrorBody::new("unavailable", "Session history could not be copied.");
-            log::warn!(
+            crate::slog_warn!(
                 "agent_data.copy_session: {}: {}: {detail}",
                 body.code,
                 body.message
@@ -71,7 +71,7 @@ fn refusal(error: Error) -> ErrorBody {
 }
 
 fn log_refusal(body: ErrorBody) -> ErrorBody {
-    log::warn!("agent_data.copy_session: {}: {}", body.code, body.message);
+    crate::slog_warn!("agent_data.copy_session: {}: {}", body.code, body.message);
     body
 }
 
