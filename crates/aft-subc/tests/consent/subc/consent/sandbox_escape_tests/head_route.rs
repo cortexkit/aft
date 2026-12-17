@@ -14,6 +14,7 @@ struct HeadState {
     replies: VecDeque<Option<Value>>,
     cancels: VecDeque<Option<Value>>,
     admission_refusal: Option<String>,
+    lose_admission_reply: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 /// Prefrontal's worker escape operations. A request or wait with no scripted
@@ -49,6 +50,15 @@ impl HeadWire for FakeHead {
         }
         if let Some(code) = is_request.then(|| state.admission_refusal.take()).flatten() {
             return Box::pin(async move { Err(WireFailure::Refused(code)) });
+        }
+        if let Some(lose_reply) = is_request
+            .then(|| state.lose_admission_reply.take())
+            .flatten()
+        {
+            return Box::pin(async move {
+                lose_reply.await.unwrap();
+                Err(WireFailure::Unavailable)
+            });
         }
         match state.replies.pop_front() {
             Some(reply) => Box::pin(async move { reply.ok_or(WireFailure::Unavailable) }),
@@ -395,6 +405,40 @@ async fn head_route_recovers_when_prefrontal_accepts_but_the_first_reply_is_lost
     let row = s.record(calls[0].1["params"]["request_key"].as_str().unwrap());
     assert_eq!(row.decision, "head_ran");
     assert_eq!(row.elicitation_id, None);
+    assert!(s.f.fake.calls("consent.request").is_empty());
+}
+
+#[tokio::test]
+async fn head_route_does_not_resend_lost_admission_after_withdrawal() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case {
+        replies: vec![pending("wer_recovered")],
+        ..Case::default()
+    });
+    let (lose_reply, gate) = tokio::sync::oneshot::channel();
+    s.fake.0.lock().unwrap().lose_admission_reply = Some(gate);
+    let (running, route) = s.run_with(None);
+    s.wait_for_method("worker.escape_request", 1).await;
+    aft_subc::testing::consent::note_route_closed(route);
+    lose_reply.send(()).unwrap();
+
+    assert!(settle(running).await.is_none());
+    assert_eq!(s.fake.methods(), ["worker.escape_request"]);
+    assert!(s.f.fake.calls("consent.request").is_empty());
+
+    // The lost reply may have come from an accepted request. An explicit retry
+    // recovers it with the original key instead of opening a new request.
+    s.fake.0.lock().unwrap().replies.push_back(Some(json!({
+        "decision": "declined", "note": "Recovered head answer."
+    })));
+    let (response, _) = settle(s.run()).await.unwrap();
+    assert_eq!(
+        response.data["code"],
+        aft_engine::sandbox_spawn::sandbox_escape::DECLINED_CODE
+    );
+    let calls = s.fake.calls();
+    assert_eq!(calls[0], calls[1]);
+    assert_eq!(calls.len(), 3);
     assert!(s.f.fake.calls("consent.request").is_empty());
 }
 
