@@ -397,7 +397,9 @@ mod tests {
         let assert_local_only = |data: serde_json::Value| {
             assert_eq!(data["code"], "symbol_not_found");
             assert_eq!(data["message"], similar_names);
-            assert_eq!(data["content_files"], json!([target]));
+            let files: Vec<PathBuf> =
+                serde_json::from_value(data["content_files"].clone()).unwrap();
+            assert_eq!(files, [target.clone()]);
         };
         assert_local_only(zoom());
 
@@ -415,7 +417,9 @@ mod tests {
         let hint = "symbol 'uin_endpoint' not found in this file. It is defined in src/run.rs:119 (function). Change `target` to that file.";
         assert_eq!(hinted["code"], "symbol_not_found");
         assert_eq!(hinted["message"], format!("{hint}\n{similar_names}"));
-        assert_eq!(hinted["content_files"], json!([target, definition]));
+        let files: Vec<PathBuf> = serde_json::from_value(hinted["content_files"].clone()).unwrap();
+        // PathBuf comparison treats / and \ alike on Windows.
+        assert_eq!(files, [target.clone(), definition.clone()]);
 
         ctx.update_config(|config| config.sandbox.read_deny.push(definition));
         wait_ready_callgraph(&ctx, deadline);
