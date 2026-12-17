@@ -1165,7 +1165,7 @@ fn runner_notices_immediate_turn_receipts_settle_without_resend() {
             .enumerate()
         {
             let task = Completion::new_runner(
-                &format!("bash-00000000002{index:03x}{mode:02x}"),
+                &format!("bash-00000000004{index:03x}{mode:02x}"),
                 0,
                 "reserved:thalamus-harness",
                 "thalamus-harness",
@@ -1199,7 +1199,7 @@ fn runner_notices_immediate_turn_receipts_settle_without_resend() {
             assert!(capture.receiver.try_recv().is_err(), "{name}: no resend");
         }
         let task = Completion::running_runner(
-            &format!("bash-00000000002{index:03x}03"),
+            &format!("bash-00000000004{index:03x}03"),
             "reserved:thalamus-harness",
             "thalamus-harness",
         );
