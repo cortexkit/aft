@@ -578,6 +578,22 @@ impl BgTaskRegistry {
         Some(metadata)
     }
 
+    /// Check reminder freshness without polling the process or reading its output.
+    pub fn reminder_task_is_terminal(&self, session_id: &str, task_id: &str) -> bool {
+        if let Some(task) = self.task_for_session(task_id, session_id) {
+            // Tasks that opted out of completion notices start with the metadata
+            // delivery bit set, even while the command is still running.
+            return task.terminal_published.load(Ordering::Acquire)
+                || task
+                    .db_write_order
+                    .recovered_reply_delivered
+                    .load(Ordering::Acquire)
+                || task.is_terminal();
+        }
+        self.task_identity_allows_current(session_id, task_id)
+            && self.persisted_task_is_terminal(session_id, task_id) == Some(true)
+    }
+
     /// Resolve a terminal hold even when no persistence callback reaches it,
     /// then keep the delivery decision fenced through the actual notice send.
     pub fn send_runner_completion<T>(&self, task_id: &str, send: impl FnOnce() -> T) -> Option<T> {
@@ -595,6 +611,22 @@ impl BgTaskRegistry {
         }
         *delivery = Some(RecoveredDelivery::Notice);
         Some(send())
+    }
+
+    /// Serialize reminder sends with completion withdrawal for the same task.
+    /// A completion must not retract a reminder before the runner has received it.
+    pub fn with_runner_reminders<T>(
+        &self,
+        task_id: &str,
+        work: impl FnOnce(&mut HashMap<String, Option<String>>) -> T,
+    ) -> Option<T> {
+        let task = self.task(task_id)?;
+        let mut reminders = task
+            .db_write_order
+            .runner_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(work(&mut reminders))
     }
 
     /// Records that the call waiting on this still-running task was cancelled
@@ -1110,12 +1142,12 @@ impl BgTaskRegistry {
         Ok(())
     }
 
-    pub fn freeze_runner_notice_policy(
+    pub fn freeze_runner_reminder_policy(
         &self,
         session: &str,
         task_id: &str,
         dedupe: bool,
-        reminder_elapsed_ms: Option<u64>,
+        reminder_elapsed_ms: u64,
     ) -> std::io::Result<super::super::persistence::RunnerNoticePolicy> {
         let task = self
             .task_for_session(task_id, session)
@@ -1126,17 +1158,7 @@ impl BgTaskRegistry {
             .lock_state()
             .map_err(|_| std::io::Error::other("background task lock poisoned"))?;
         state.metadata = self.update_task_metadata_locked(&task, &mut db, |metadata| {
-            let dedupe = metadata
-                .runner_completion_notice
-                .as_ref()
-                .map_or(dedupe, |request| {
-                    request
-                        .delivery_order()
-                        .ok()
-                        .flatten()
-                        .is_some_and(|order| order.dedupe_key.is_some())
-                });
-            metadata.runner_notice_policy.get_or_insert(
+            let policy = metadata.runner_notice_policy.get_or_insert(
                 super::super::persistence::RunnerNoticePolicy {
                     dedupe,
                     reminder_interval_ms: self
@@ -1145,8 +1167,10 @@ impl BgTaskRegistry {
                         .load(Ordering::SeqCst),
                 },
             );
-            metadata.runner_reminder_elapsed_ms =
-                metadata.runner_reminder_elapsed_ms.max(reminder_elapsed_ms);
+            if Some(reminder_elapsed_ms) > metadata.runner_reminder_elapsed_ms {
+                policy.dedupe = dedupe;
+                metadata.runner_reminder_elapsed_ms = Some(reminder_elapsed_ms);
+            }
         })?;
         Ok(state
             .metadata
