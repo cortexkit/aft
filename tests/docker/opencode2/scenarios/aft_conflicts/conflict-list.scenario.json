@@ -34,7 +34,7 @@
       "comparison": {
         "mode": "shape",
         "rules": [
-          { "kind": "field", "field": "summary", "pattern": "^No merge conflicts found\\.\\n[^\\n]*\\n\\n(?<value>Possible leftover conflict markers: 1 file, 1 region)\\n[\\s\\S]+$", "min_lines": 2, "max_lines": 200 }
+          { "kind": "field", "field": "summary", "pattern": "^No merge conflicts found\\.\\n[^\\n]*\\n\\n(?<value>Possible leftover conflict markers: 1 file, 1 region)\\n[\\s\\S]+\\n── Lines 1-5 \\(ours: 1 line, theirs: 1 line\\) ──\\n[\\s\\S]+$", "min_lines": 2, "max_lines": 200 }
         ],
         "expected": { "summary": "Possible leftover conflict markers: 1 file, 1 region" }
       },
@@ -78,7 +78,7 @@
       "comparison": {
         "mode": "shape",
         "rules": [
-          { "kind": "field", "field": "summary", "pattern": "^No merge conflicts found\\.\\n[^\\n]*\\n\\n(?<value>Possible leftover conflict markers: 6 files, 6 regions)\\n[\\s\\S]+$", "min_lines": 2, "max_lines": 200 }
+          { "kind": "field", "field": "summary", "pattern": "^No merge conflicts found\\.\\n[^\\n]*\\n\\n(?<value>Possible leftover conflict markers: 6 files, 6 regions)(?:\\n[\\s\\S]+?\\n── Lines 1-19 \\(ours: 8 lines, theirs: 8 lines\\) ──){6}\\n[\\s\\S]+$", "min_lines": 2, "max_lines": 200 }
         ],
         "expected": { "summary": "Possible leftover conflict markers: 6 files, 6 regions" }
       },

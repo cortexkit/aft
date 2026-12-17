@@ -14,19 +14,26 @@ describe("conflicts renderer", () => {
     expect(output).toContain("conflicts");
   });
 
-  test("renderConflictToolResult formats conflict summary", () => {
+  test("renderConflictToolResult preserves conflict spans and read hints", () => {
     const output = renderToString(
       renderConflictToolResult(
         makeResult(
           [
-            "1 file, 2 conflicts",
+            "1 file, 1 conflict",
             "",
-            "── src/a.ts [2 conflicts] ──",
+            "── src/a.ts [1 conflict] ──",
+            "── Lines 1-1004 (ours: 1000 lines, theirs: 1 line) ──",
             "   1: <<<<<<< HEAD",
             "   2: ours",
-            "   3: =======",
-            "   4: theirs",
-            "   5: >>>>>>> main",
+            "   3: ours",
+            "   4: ours",
+            "   … 994 ours lines omitted; use read on this file with startLine: 5, endLine: 998.",
+            " 999: ours",
+            "1000: ours",
+            "1001: ours",
+            "1002: =======",
+            "1003: theirs",
+            "1004: >>>>>>> main",
           ].join("\n"),
         ),
         mockTheme,
@@ -37,6 +44,8 @@ describe("conflicts renderer", () => {
     expect(output).toContain("1 conflicted file");
     expect(output).toContain("src/a.ts");
     expect(output).toContain("<<<<<<< HEAD");
+    expect(output).toContain("Lines 1-1004 (ours: 1000 lines, theirs: 1 line)");
+    expect(output).toContain("startLine: 5, endLine: 998");
   });
 
   test("renderConflictToolResult handles error and empty text", () => {

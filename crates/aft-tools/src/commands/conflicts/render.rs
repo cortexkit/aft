@@ -1,3 +1,5 @@
+use std::ops::{Range, RangeInclusive};
+
 use crate::hashline::snapshot::{truncate_display_line, MAX_RENDER_LINE_LENGTH};
 use crate::list_envelope::ListEnvelope;
 use crate::list_surfaces::conflicts::build_conflict_lines_envelope;
@@ -5,6 +7,10 @@ use crate::list_surfaces::conflicts::build_conflict_lines_envelope;
 use super::ConflictRegion;
 
 const MAX_DISPLAY_CONFLICT_BYTES: usize = crate::tool_output::LIST_BODY_BYTES;
+const MAX_INLINE_SIDE_LINES: usize = 40;
+const SIDE_EDGE_LINES: usize = 3;
+const REGION_HEADER_PREFIX: &str = "── Lines";
+const OMITTED_LINES_READ_HINT: &str = "use read on this file with";
 
 pub(super) struct FileSection {
     heading: String,
@@ -13,6 +19,7 @@ pub(super) struct FileSection {
 }
 
 struct RegionSection {
+    heading: String,
     lines: Vec<Line>,
     shown: bool,
 }
@@ -55,30 +62,8 @@ impl FileSection {
                     .get(i + 1)
                     .map_or(lines.len(), |next| next.start_line - 1),
             );
-            let mut after_marker = false;
-            let lines = (start..=end)
-                .map(|number| {
-                    let source = lines[number - 1];
-                    let marker = number == region.start_line
-                        || number == region.end_line
-                        || ((region.start_line..region.end_line).contains(&number)
-                            && (source.starts_with("|||||||")
-                                || (source.starts_with("=======")
-                                    && source.bytes().all(|byte| byte == b'='))));
-                    let preview = marker || (after_marker && number < region.end_line);
-                    after_marker = marker;
-                    let (display, _) = truncate_display_line(source, MAX_RENDER_LINE_LENGTH);
-                    Line {
-                        text: format!("{number:>4}: {display}\n"),
-                        preview,
-                        shown: false,
-                    }
-                })
-                .collect();
-            file.regions.push(RegionSection {
-                lines,
-                shown: false,
-            });
+            file.regions
+                .push(RegionSection::new(region, &lines, start..=end));
             next_line = end + 1;
         }
         file
@@ -94,8 +79,14 @@ impl FileSection {
             + self
                 .regions
                 .iter()
-                .flat_map(|region| &region.lines)
-                .map(|line| line.text.len())
+                .map(|region| {
+                    region.heading.len()
+                        + region
+                            .lines
+                            .iter()
+                            .map(|line| line.text.len())
+                            .sum::<usize>()
+                })
                 .sum::<usize>()
     }
 
@@ -109,6 +100,7 @@ impl FileSection {
         let mut total = 0;
         let mut first = true;
         for region in &self.regions {
+            // The budget counts the compact preview rows, not the source lines they replace.
             total += region.lines.len();
             if !(full || region.shown) {
                 continue;
@@ -117,6 +109,7 @@ impl FileSection {
                 output.push('\n');
             }
             first = false;
+            output.push_str(&region.heading);
             for line in &region.lines {
                 if full || line.shown {
                     output.push_str(&line.text);
@@ -137,6 +130,70 @@ impl FileSection {
 }
 
 impl RegionSection {
+    fn new(region: &ConflictRegion, source: &[&str], range: RangeInclusive<usize>) -> Self {
+        let span = region.span();
+        let base = span.base_lines.map_or_else(String::new, |count| {
+            format!(", base: {count} {}", line_word(count))
+        });
+        let heading = format!(
+            "{REGION_HEADER_PREFIX} {}-{} (ours: {} {}, theirs: {} {}{base}) ──\n",
+            span.start_line,
+            span.end_line,
+            span.ours_lines,
+            line_word(span.ours_lines),
+            span.theirs_lines,
+            line_word(span.theirs_lines),
+        );
+        let omissions = [
+            ("ours", omitted_range(region.ours())),
+            ("base", region.base().and_then(omitted_range)),
+            ("theirs", omitted_range(region.theirs())),
+        ];
+        let markers = [
+            Some(region.start_line),
+            region.base_marker,
+            region.separator,
+            Some(region.end_line),
+        ];
+        let mut lines = Vec::new();
+        let mut number = *range.start();
+        while number <= *range.end() {
+            if let Some((side, omitted)) = omissions.iter().find_map(|(side, range)| {
+                range
+                    .as_ref()
+                    .filter(|range| range.start == number)
+                    .map(|range| (side, range))
+            }) {
+                lines.push(Line {
+                    text: format!(
+                        "   … {} {side} lines omitted; {OMITTED_LINES_READ_HINT} startLine: {number}, endLine: {}.\n",
+                        omitted.len(),
+                        omitted.end - 1,
+                    ),
+                    preview: true,
+                    shown: false,
+                });
+                number = omitted.end;
+                continue;
+            }
+            let preview = markers.into_iter().flatten().any(|marker| {
+                number == marker || (number == marker + 1 && number < region.end_line)
+            });
+            let (display, _) = truncate_display_line(source[number - 1], MAX_RENDER_LINE_LENGTH);
+            lines.push(Line {
+                text: format!("{number:>4}: {display}\n"),
+                preview,
+                shown: false,
+            });
+            number += 1;
+        }
+        Self {
+            heading,
+            lines,
+            shown: false,
+        }
+    }
+
     fn preview_bytes(&self) -> usize {
         self.lines
             .iter()
@@ -144,6 +201,19 @@ impl RegionSection {
             .map(|line| line.text.len())
             .sum()
     }
+}
+
+fn line_word(count: usize) -> &'static str {
+    if count == 1 {
+        "line"
+    } else {
+        "lines"
+    }
+}
+
+fn omitted_range(side: Range<usize>) -> Option<Range<usize>> {
+    (side.len() > MAX_INLINE_SIDE_LINES)
+        .then(|| side.start + SIDE_EDGE_LINES..side.end - SIDE_EDGE_LINES)
 }
 
 fn clip_heading(text: &str) -> String {
@@ -167,14 +237,28 @@ fn select_conflict_lines(files: &mut [FileSection], mut bytes_left: usize) {
     for file in &mut *files {
         file.shown = reserve(&mut bytes_left, file.heading_bytes());
     }
+    // Reserve room for block spans before spending any of the budget on previews.
+    for file in files.iter_mut().filter(|file| file.shown) {
+        let mut separator = 0;
+        for region in &mut file.regions {
+            region.shown = reserve(&mut bytes_left, separator + region.heading.len());
+            if region.shown {
+                separator = 1;
+            }
+        }
+    }
     // Short previews use only what they need and return the rest of their share.
     let mut previews: Vec<_> = files
         .iter()
         .enumerate()
-        .filter(|(_, file)| file.shown && !file.regions.is_empty())
-        .map(|(index, file)| {
-            let bytes: usize = file.regions.iter().map(RegionSection::preview_bytes).sum();
-            (bytes, index)
+        .filter_map(|(index, file)| {
+            let bytes: usize = file
+                .regions
+                .iter()
+                .filter(|region| region.shown)
+                .map(RegionSection::preview_bytes)
+                .sum();
+            (bytes > 0).then_some((bytes, index))
         })
         .collect();
     previews.sort_unstable();
@@ -182,14 +266,14 @@ fn select_conflict_lines(files: &mut [FileSection], mut bytes_left: usize) {
     for (served, (_, index)) in previews.into_iter().enumerate() {
         let share = bytes_left / (count - served);
         let mut spare = share;
-        let mut previous_region_shown = false;
-        for region in &mut files[index].regions {
+        for region in files[index]
+            .regions
+            .iter_mut()
+            .filter(|region| region.shown)
+        {
             for line in region.lines.iter_mut().filter(|line| line.preview) {
-                let separator = usize::from(previous_region_shown && !region.shown);
-                line.shown = reserve(&mut spare, line.text.len() + separator);
-                region.shown |= line.shown;
+                line.shown = reserve(&mut spare, line.text.len());
             }
-            previous_region_shown |= region.shown;
         }
         bytes_left -= share - spare;
     }
@@ -274,6 +358,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn diff3_compacts_the_base_between_its_markers() {
+        let content = format!(
+            "<<<<<<< HEAD\nours\n||||||| base\n{}=======\n>>>>>>> branch\n",
+            "ancestor\n".repeat(41)
+        );
+        let regions = super::super::find_conflict_regions(&content);
+        let file = FileSection::from_regions("diff3.txt", &content, &regions, 0, true);
+        let (output, envelope) = render_conflicts("", vec![file], None);
+        assert!(output.contains("── Lines 1-46 (ours: 1 line, theirs: 0 lines, base: 41 lines) ──"));
+        assert!(output.contains("  44: ancestor\n  45: =======\n  46: >>>>>>> branch"));
+        assert!(output.contains(
+            "35 base lines omitted; use read on this file with startLine: 7, endLine: 41."
+        ));
+        assert!(envelope.is_none());
+    }
+
+    #[test]
     fn tight_budget_keeps_every_heading_and_shares_preview_space() {
         let long = "x".repeat(MAX_RENDER_LINE_LENGTH);
         let conflict = format!(
@@ -287,13 +388,19 @@ mod tests {
             .collect();
         // There is enough for one full preview, but not enough for it and the other headings.
         let first = &files[0];
-        let budget = first.heading_bytes() + first.regions[0].preview_bytes();
+        let budget = files
+            .iter()
+            .map(|file| file.heading_bytes() + file.regions[0].heading.len())
+            .sum::<usize>()
+            + first.regions[0].preview_bytes();
         select_conflict_lines(&mut files, budget);
         let mut output = String::new();
         for (i, file) in files.iter().enumerate() {
             let start = output.len();
             let (shown, _) = file.write(&mut output, false);
             assert!(output[start..].contains(&format!("── file-{i}.txt [1 conflict] ──\n")));
+            assert!(output[start..]
+                .contains("── Lines 1-7 (ours: 1 line, theirs: 1 line, base: 1 line) ──"));
             assert!(shown > 0, "missing preview for file-{i}.txt");
         }
         assert!(output.len() <= budget);
