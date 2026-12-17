@@ -3229,6 +3229,9 @@ async fn finish(
                 }
             }
             discard(call, prep).await;
+            if code == aft_engine::sandbox_spawn::sandbox_escape::DECLINED_CODE {
+                sandbox_escape::warn_declined_approval(prep, record, elicitation);
+            }
             Hold::Answer(refused_answer(call, &prep.grant, &code, None))
         }
         Settlement::Allow { scope, by_user } => {
