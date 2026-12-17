@@ -252,8 +252,16 @@ pub fn handle_with_observation_only(
     let task_session = worker_owner.as_deref().unwrap_or(req.session());
     match snapshot {
         Some(mut snapshot) => {
-            if extend_timeout.is_some() && snapshot.info.status.is_terminal() {
-                return timeout_extension_error(req, &task_id, ExtendHardKillError::NotRunning);
+            if extend_timeout.is_some() {
+                if ctx
+                    .bash_background()
+                    .task_is_outside_current_scope(&task_id, req.session())
+                {
+                    return timeout_extension_error(req, &task_id, ExtendHardKillError::NotFound);
+                }
+                if snapshot.info.status.is_terminal() {
+                    return timeout_extension_error(req, &task_id, ExtendHardKillError::NotRunning);
+                }
             }
             let inputs_captured = snapshot.remote_inputs_captured;
             // The capture warning asks the caller to wait for queued or running,
@@ -657,6 +665,71 @@ mod tests {
     const FAILED_TASK: &str = "bash-0000000000000005";
     const SESSION: &str = "restore-session";
     const FUTURE_VERSION: u64 = crate::bash_background::persistence::SCHEMA_VERSION as u64 + 1;
+
+    #[test]
+    fn extend_timeout_validates_input_and_refuses_finished_or_read_only_calls() {
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        let call = |id, milliseconds, observation_only| {
+            let request = serde_json::from_value(serde_json::json!({
+                "id": "extend-status", "command": "bash_status", "session_id": SESSION,
+                "params": { "task_id": id, "extend_timeout": milliseconds },
+            }))
+            .unwrap();
+            super::handle_with_observation_only(&request, &fixture.ctx, observation_only)
+        };
+        for bad in [
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+        ] {
+            assert_eq!(
+                call(RUNNING_TASK, bad, false).error.unwrap().code,
+                "invalid_request"
+            );
+        }
+        let ms = serde_json::json!(1_000);
+        let finished = call(COMPLETED_TASK, ms.clone(), false).error.unwrap();
+        assert_eq!(
+            finished.message,
+            "Cannot extend the timeout: the task is no longer running."
+        );
+        let missing = call("bash-0000000000000010", ms.clone(), false)
+            .error
+            .unwrap();
+        assert_eq!(missing.code, "task_not_found");
+        let observation = call(RUNNING_TASK, ms, true).error.unwrap();
+        assert_eq!(
+            observation.message,
+            "Cannot extend a timeout from a read-only status call."
+        );
+    }
+
+    #[test]
+    fn extend_timeout_appends_one_line_to_the_normal_status() {
+        use crate::bash_background::persistence::{read_task, write_task};
+
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        let mut metadata = read_task(&fixture.running.json).unwrap();
+        metadata.timeout_ms = Some(1_800_000);
+        write_task(&fixture.running.json, &metadata).unwrap();
+        let req = serde_json::from_value(serde_json::json!({
+            "id": "extend-status", "command": "bash_status", "session_id": SESSION,
+            "params": { "task_id": RUNNING_TASK, "extend_timeout": 60_000 },
+        }))
+        .unwrap();
+        let response = super::handle(&req, &fixture.ctx);
+        let ordinary = crate::subc_format::format_response(
+            "bash_status",
+            &fixture.status(RUNNING_TASK, SESSION),
+            false,
+        );
+        let extended = crate::subc_format::format_response("bash_status", &response, false);
+        assert_eq!(extended, format!("{ordinary}\nTimeout extended: the task's kill limit is now 31 minutes from launch."));
+        assert_eq!(
+            read_task(&fixture.running.json).unwrap().timeout_ms,
+            Some(1_860_000)
+        );
+    }
 
     struct RestoreFixture {
         root: tempfile::TempDir,

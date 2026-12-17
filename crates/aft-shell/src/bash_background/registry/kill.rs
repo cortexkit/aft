@@ -360,6 +360,7 @@ impl BgTaskRegistry {
             .ok_or(ExtendHardKillError::TooLarge)?;
         let mut metadata = state.metadata.clone();
         metadata.timeout_ms = Some(wanted);
+        metadata.timeout_explicitly_extended = true;
         if let Err(error) = self.persist_task_locked(&task, &metadata, &mut db) {
             task.drain_reply
                 .publish_metadata(&state.metadata, task.hard_kill_renewable);
@@ -380,16 +381,22 @@ impl BgTaskRegistry {
     pub(crate) fn kill_for_timeout(&self, task_id: &str, session_id: &str) -> Result<(), String> {
         let reason = self.task_for_session(task_id, session_id).and_then(|task| {
             let state = task.lock_state().ok()?;
-            HardKillDeadline::from_metadata(state.metadata.timeout_ms, task.hard_kill_renewable)
+            let deadline = HardKillDeadline::from_metadata(state.metadata.timeout_ms, task.hard_kill_renewable)?;
+            Some(if state.metadata.timeout_explicitly_extended {
+                let limit = crate::shell_format::format_wait_limit(deadline.limit_ms);
+                format!("killed by the extended timeout of {limit} (exit 124); the command itself did not fail")
+            } else {
+                hard_kill_reason(deadline)
+            })
         });
-        self.kill_with_status_reason(
-            task_id,
-            session_id,
-            BgTaskStatus::TimedOut,
-            reason.map(hard_kill_reason),
-        )
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+        self.kill_with_status_reason(task_id, session_id, BgTaskStatus::TimedOut, reason)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn task_is_outside_current_scope(&self, task_id: &str, session_id: &str) -> bool {
+        self.task_for_session(task_id, session_id)
+            .is_some_and(|task| !crate::access_policy::scope_matches(&task.scope_key))
     }
 
     /// The task's own kill deadline, for replies that hand the task back.

@@ -350,13 +350,17 @@ fn timeout_kills() -> Option<crossbeam_channel::Sender<TimeoutKill>> {
     started
 }
 
-fn schedule_timeout_kill(registry: &BgTaskRegistry, task: &std::sync::Arc<BgTask>) -> bool {
+pub(super) fn schedule_timeout_kill(
+    registry: &BgTaskRegistry,
+    task: &std::sync::Arc<BgTask>,
+    elapsed: impl FnOnce(&BgTask, &super::persistence::PersistedTask) -> Duration,
+) -> bool {
     let Ok(state) = task.lock_state() else {
         return false;
     };
     let due = state.metadata.remote.is_none()
         && state.metadata.timeout_ms.is_some_and(|timeout_ms| {
-            task.elapsed_for_metadata(&state.metadata) >= Duration::from_millis(timeout_ms)
+            elapsed(task, &state.metadata) >= Duration::from_millis(timeout_ms)
         });
     if due {
         // Claim the kill under the same lock that protects timeout extensions.
@@ -584,7 +588,7 @@ pub(super) fn run_pass(
             }
             continue;
         }
-        if schedule_timeout_kill(registry, &task) {
+        if schedule_timeout_kill(registry, &task, BgTask::elapsed_for_metadata) {
             continue;
         }
         registry.maybe_emit_long_running_reminder(&task);

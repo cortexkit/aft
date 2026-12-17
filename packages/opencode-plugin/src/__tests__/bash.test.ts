@@ -1892,6 +1892,27 @@ describe("bash_status tool", () => {
     }
   });
 
+  test("bash_status forwards extend_timeout and appends the confirmation once", async () => {
+    const line = "Timeout extended: the task's kill limit is now 31 minutes from launch.";
+    const { statusTool, calls } = makeCtx(() => ({
+      success: true,
+      status: "running",
+      timeout_extension: line,
+    }));
+    const text = await statusTool.execute(
+      { taskId: "bash-running", extend_timeout: 60_000 },
+      createMockSdkContext(),
+    );
+    expect(text).toContain("Task bash-running: running");
+    expect(
+      String(text)
+        .split("\n")
+        .filter((candidate) => candidate === line),
+    ).toHaveLength(1);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.params.extend_timeout).toBe(60_000);
+  });
+
   test("PTY lost exit status uses the approved line and real kills stay killed", async () => {
     for (const [status, exitCode, reason, expected] of [
       [
