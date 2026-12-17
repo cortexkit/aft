@@ -94,6 +94,26 @@ fn sandbox_escape_always_choice_and_checkbox_are_validated_against_the_local_off
     );
 }
 
+#[test]
+fn sandbox_escape_always_accepts_local_desktop_provenance() {
+    let vectors = samples();
+    let mut record = vectors["requester-get"]["reply"]["result"].clone();
+    // The test vectors use a paired device. A confirmed local Desktop
+    // answer instead records its surface without a device ID.
+    record.as_object_mut().unwrap().remove("answered_device");
+    record["answered_surface"] = json!("operator_app");
+    assert_eq!(
+        escape::decode_answer(&record, Some(true)).unwrap(),
+        (
+            Settlement::Allow {
+                scope: false,
+                by_user: true,
+            },
+            Some(true),
+        )
+    );
+}
+
 #[cfg(unix)]
 fn analyzed_plan(f: &Fixture, identity: &RouteIdentity) -> (Response, Value, String) {
     use aft_engine::bash_background::BashShell;
