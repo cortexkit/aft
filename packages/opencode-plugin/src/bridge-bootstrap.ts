@@ -438,7 +438,10 @@ export function createSharedPoolOptions(options: {
   isProjectEnabled(projectRoot: string): boolean;
   notifyForRoot(projectRoot: string, message: string): void;
   dependencies?: BridgeBootstrapDependencies;
-}): Pick<PoolOptions, "errorPrefix" | "minVersion" | "onVersionMismatch" | "projectConfigLoader"> {
+}): Pick<
+  PoolOptions,
+  "errorPrefix" | "minVersion" | "pluginPackageName" | "onVersionMismatch" | "projectConfigLoader"
+> {
   const dependencies = options.dependencies ?? defaultBridgeBootstrapDependencies;
   // Concurrent mismatches for one target version wait for the first
   // download and hot-swap instead of failing while it is still in flight.

@@ -245,6 +245,7 @@ fn detach_persistence_failure_is_not_task_absence() {
                 "typed-detach",
                 false,
                 true,
+                crate::bash_background::BashHintNames::CATALOG,
             )
         });
         assert_eq!(
