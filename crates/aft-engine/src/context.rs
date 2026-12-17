@@ -2695,7 +2695,7 @@ impl AppContext {
         project: String,
         session: String,
     ) {
-        if let Some(db) = self.db() {
+        if let Some(db) = self.try_database_handle().flatten() {
             self.compression_aggregates.refresh_for_status(
                 db,
                 harness,

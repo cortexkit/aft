@@ -6,14 +6,21 @@ use std::time::Instant;
 use super::AppContext;
 
 impl AppContext {
+    /// Outer `None` means a busy slot; `Some(None)` means no handle is installed.
+    pub(crate) fn try_database_handle(
+        &self,
+    ) -> Option<Option<Arc<Mutex<crate::db::TrackedConnection>>>> {
+        let slot = self.app.db.try_lock()?;
+        Some(slot.as_ref().map(|(_, db)| Arc::clone(db)))
+    }
+
     /// Skip optional maintenance rather than queue on an in-progress stdin
     /// reopen. Daemon and library callers keep the blocking handle lookup.
     pub fn database_for_background_observation(
         &self,
     ) -> Option<Arc<Mutex<crate::db::TrackedConnection>>> {
         if self.transport_defers_database_retry.load(Ordering::Acquire) {
-            let slot = self.app.db.try_lock()?;
-            slot.as_ref().map(|(_, db)| Arc::clone(db))
+            self.try_database_handle().flatten()
         } else {
             self.db()
         }

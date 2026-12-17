@@ -602,8 +602,7 @@ where
 
     let root_path = root_path.to_path_buf();
     let watcher_counters = crate::context::watcher_counters_for_root(&root_path);
-    let app = ctx.app();
-    let db = app.db();
+    let db = ctx.database_for_background_observation();
     watcher_filter::load_watcher_observations(&root_path, &watcher_counters, db.as_ref());
     let check_config_on_attach = ctx.config_live().project_config_attach_check();
     let filter_config = WatcherFilterConfig::new(root_path.clone(), ctx.git_common_dir())
