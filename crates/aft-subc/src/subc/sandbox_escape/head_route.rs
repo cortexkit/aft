@@ -5,9 +5,9 @@
 //! request to Prefrontal before filing the person's card. The head can run the
 //! command itself and send back what it saw, decline, or forward the request.
 //! The head can never approve an escape: AFT does not run the worker's command
-//! for it. A forward or an unavailable first request leads to the ordinary
-//! card. Once the head may own the request, only a confirmed handoff lets AFT
-//! file that card.
+//! for it. AFT can file the ordinary card without a handoff only if it never
+//! sent a head request. Once the head may own the request, an unreadable or
+//! lost reply is not a handoff.
 //!
 //! The request key is the escape's call key, which survives an AFT restart in
 //! the saved ask row, so a retried call finds the same request at Prefrontal.
@@ -27,6 +27,7 @@ const WAIT: &str = "worker.escape_wait";
 const CANCEL: &str = "worker.escape_cancel";
 // Stored in the ask row, never sent to either recipient.
 const HEAD_OWNER: &str = "aft_worker_escape_head_owned";
+const REQUEST_ATTEMPTS: usize = 3;
 /// Prefrontal holds one wait for at most this long.
 const WAIT_SLICE: Duration = Duration::from_secs(100);
 
@@ -236,13 +237,12 @@ pub(in crate::subc) enum RequestOrigin {
     Retry,
 }
 
-fn decode_request(reply: Result<Value, WireFailure>, origin: RequestOrigin) -> Option<Answer> {
-    let answer = match reply {
+fn decode_request(reply: Result<Value, WireFailure>) -> Option<Answer> {
+    match reply {
         Ok(body) => decode(&body, None),
         Err(WireFailure::Refused(code)) if code == "not_permitted" => Some(Answer::Forward),
         Err(_) => None,
-    };
-    answer.or_else(|| matches!(origin, RequestOrigin::New).then_some(Answer::Forward))
+    }
 }
 
 fn decode_wait(reply: Result<Value, WireFailure>, id: &RequestId) -> Option<Answer> {
@@ -298,6 +298,20 @@ fn request_params(call: &HeldCall, prep: &Prepared) -> Value {
     })
 }
 
+async fn request_head(wire: &dyn HeadWire, route: &HeadRoute, request: Value) -> Option<Answer> {
+    // Even the first request can be accepted before its reply is lost. Resend
+    // the same key on the same worker route to recover its id or final answer.
+    for _ in 0..REQUEST_ATTEMPTS {
+        let reply = wire
+            .call(route.clone(), request.clone(), UNARY_TIMEOUT)
+            .await;
+        if let Some(answer) = decode_request(reply) {
+            return Some(answer);
+        }
+    }
+    None
+}
+
 /// Ask the head first. `None` means file the person's card as usual.
 pub(in crate::subc) async fn ask(
     call: &HeldCall,
@@ -317,9 +331,7 @@ pub(in crate::subc) async fn ask(
         session: call.identity.session.clone(),
     };
     let request = envelope(REQUEST, request_params(call, prep));
-    // Re-request by the persisted AFT call key to recover Prefrontal's id.
-    let first = wire.call(route.clone(), request, UNARY_TIMEOUT).await;
-    let Some(mut answer) = decode_request(first, origin) else {
+    let Some(mut answer) = request_head(&*wire, &route, request).await else {
         return Some(still_pending(call));
     };
     loop {
@@ -556,20 +568,18 @@ mod tests {
     }
 
     #[test]
-    fn only_a_definitive_admission_refusal_can_forward_a_retry() {
+    fn only_a_definitive_admission_refusal_or_forward_can_file_a_card() {
         assert_eq!(
-            decode_request(
-                Err(WireFailure::Refused("not_permitted".into())),
-                RequestOrigin::Retry
-            ),
+            decode_request(Err(WireFailure::Refused("not_permitted".into()))),
             Some(Answer::Forward)
         );
         for reply in [
             Err(WireFailure::Unavailable),
             Err(WireFailure::Refused("unknown_operation".into())),
             Ok(json!({"code": "not_permitted"})),
+            Ok(json!({"decision": "forward", "extra": true})),
         ] {
-            assert_eq!(decode_request(reply, RequestOrigin::Retry), None);
+            assert_eq!(decode_request(reply), None);
         }
     }
 

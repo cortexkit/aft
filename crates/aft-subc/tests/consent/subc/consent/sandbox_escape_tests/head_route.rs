@@ -13,6 +13,7 @@ struct HeadState {
     calls: Vec<(HeadRoute, Value)>,
     replies: VecDeque<Option<Value>>,
     cancels: VecDeque<Option<Value>>,
+    admission_refusal: Option<String>,
 }
 
 /// Prefrontal's worker escape operations. A request or wait with no scripted
@@ -36,14 +37,18 @@ impl FakeHead {
 impl HeadWire for FakeHead {
     fn call(&self, route: HeadRoute, body: Value, timeout: Duration) -> HeadReply {
         let mut state = self.0.lock().unwrap();
-        let cancel = body["method"] == "worker.escape_cancel";
+        let is_cancel = body["method"] == "worker.escape_cancel";
+        let is_request = body["method"] == "worker.escape_request";
         state.calls.push((route, body));
-        if cancel {
+        if is_cancel {
             let reply = state
                 .cancels
                 .pop_front()
                 .unwrap_or_else(|| Some(json!({"cancelled": true})));
             return Box::pin(async move { reply.ok_or(WireFailure::Unavailable) });
+        }
+        if let Some(code) = is_request.then(|| state.admission_refusal.take()).flatten() {
+            return Box::pin(async move { Err(WireFailure::Refused(code)) });
         }
         match state.replies.pop_front() {
             Some(reply) => Box::pin(async move { reply.ok_or(WireFailure::Unavailable) }),
@@ -394,6 +399,47 @@ async fn head_route_recovers_when_prefrontal_accepts_but_the_first_reply_is_lost
 }
 
 #[tokio::test]
+async fn head_route_exhausted_admission_recovery_keeps_the_request_for_later() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case {
+        replies: vec![
+            Some(json!({"decision": "ran"})),
+            None,
+            Some(json!({"state": "pending"})),
+            Some(json!({"decision": "ran", "output": "recovered later"})),
+        ],
+        ..Case::default()
+    });
+    let running = s.run();
+    let (response, text) = tokio::select! {
+        reply = settle(running) => reply.unwrap(),
+        _ = wait_for_request(&s.f.fake) => panic!("uncertain admission must not file a card"),
+    };
+    let line = "Your Fonso still has this request and may still run the command. Ask again later to get its answer.";
+    assert!(!response.success);
+    assert_eq!(response.data["message"], line);
+    assert_eq!(text.as_deref(), Some(line));
+    let calls = s.fake.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].1["method"], "worker.escape_request");
+    assert!(calls.iter().all(|call| call == &calls[0]));
+    let key = calls[0].1["params"]["request_key"].as_str().unwrap();
+    assert_eq!(s.record(key).elicitation_id, None);
+
+    // The person setting applies to new requests only; this one may still
+    // belong to the head and must be looked up by the same key.
+    s.f.ctx.update_config(|config| {
+        config.sandbox.worker_escape_route = Route::Person;
+    });
+    let (response, text) = settle(s.run()).await.unwrap();
+    assert!(response.success, "{response:?}");
+    assert!(text.unwrap().ends_with("\n\nrecovered later"));
+    assert_eq!(s.fake.calls()[3], calls[0]);
+    assert_eq!(s.record(key).decision, "head_ran");
+    assert!(s.f.fake.calls("consent.request").is_empty());
+}
+
+#[tokio::test]
 async fn head_route_cancels_the_request_when_the_call_ends() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let s = start(Case {
@@ -485,11 +531,9 @@ async fn head_route_survives_a_restart_by_its_request_key() {
 #[tokio::test]
 async fn head_route_refusal_or_lost_wait_falls_back_to_the_card() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    // A refused or unknown operation.
-    let s = start(Case {
-        replies: vec![None],
-        ..Case::default()
-    });
+    // A module refusal confirms that Prefrontal did not take the request.
+    let s = start(Case::default());
+    s.fake.0.lock().unwrap().admission_refusal = Some("not_permitted".into());
     s.decline_card(s.run()).await;
     assert_eq!(s.fake.methods(), ["worker.escape_request"]);
     drop(s);

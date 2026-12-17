@@ -40,7 +40,7 @@ fn recorded_worker_escape_replies_decode_to_the_expected_outcomes() {
         };
         let request = &sample["request"];
         let outcome = match request["method"].as_str().unwrap() {
-            REQUEST => Reply(decode_request(reply, RequestOrigin::New)),
+            REQUEST => Reply(decode_request(reply)),
             WAIT => {
                 let id = RequestId(request["params"]["request_id"].as_str().unwrap().into());
                 Reply(decode_wait(reply, &id))
