@@ -466,66 +466,143 @@ fn audited_read(
         .build()
         .unwrap();
     crate::logging::capture_log_lines(|| {
-        runtime.block_on(async {
-            let frame = Frame::build(
-                FrameType::Request,
-                control_flags(),
-                9,
-                1,
-                77,
-                serde_json::to_vec(&body).unwrap(),
-            )
-            .unwrap();
-            let (writer, mut replies) = mpsc::channel(8);
-            let (bash_tx, _bash_rx) = mpsc::channel(8);
-            let (touch_tx, _touch_rx) = mpsc::channel(8);
-            let (entries, _deferred_rx) = mpsc::unbounded_channel();
-            let deferred_tx = DeferredResponseSender {
-                entries,
-                wake: crate::pending_response::DeferredResponseWake::default(),
-            };
-            handle_tool_call(
-                &writer,
-                &frame,
-                None,
-                None,
-                PhaseTrace::new(Instant::now()),
-                &routes,
-                &HashMap::new(),
-                &ReclaimedRoutes::default(),
-                &mut HashMap::new(),
-                &executor,
-                &ActiveToolCalls::default(),
-                &Arc::new(PendingDeferredSetups::default()),
-                &Arc::new(Notify::new()),
-                &PersistentCancelSignal::new(),
-                &bash_tx,
-                &touch_tx,
-                &Arc::new(DispatchPathMetrics::new()),
-                &mut HashMap::new(),
-                &mut HashMap::new(),
-                &mut 1,
-                &mut HashMap::new(),
-                &mut HashMap::new(),
-                &mut HashMap::new(),
-                &mut HashMap::new(),
-                audit_read,
-                &deferred_tx,
-                false,
-                1024 * 1024,
-                &drain::ModuleDrainWindow::default(),
-                None,
-            )
-            .await
-            .unwrap();
-            let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
-                .await
-                .expect("the audited call terminates")
-                .expect("writer stays open");
-            String::from_utf8_lossy(&reply.body).into_owned()
-        })
+        runtime.block_on(dispatch_read(&routes, channel(9), 77, &executor, &body))
     })
 }
+
+async fn dispatch_read(
+    routes: &HashMap<RouteChannel, RouteIdentity>,
+    route: RouteChannel,
+    corr: u64,
+    executor: &Arc<Executor>,
+    body: &Value,
+) -> String {
+    let frame = Frame::build(
+        FrameType::Request,
+        control_flags(),
+        route.channel,
+        route.epoch,
+        corr,
+        serde_json::to_vec(body).unwrap(),
+    )
+    .unwrap();
+    let (writer, mut replies) = mpsc::channel(8);
+    let (bash_tx, _bash_rx) = mpsc::channel(8);
+    let (touch_tx, _touch_rx) = mpsc::channel(8);
+    let (entries, _deferred_rx) = mpsc::unbounded_channel();
+    let deferred_tx = DeferredResponseSender {
+        entries,
+        wake: crate::pending_response::DeferredResponseWake::default(),
+    };
+    handle_tool_call(
+        &writer,
+        &frame,
+        None,
+        None,
+        PhaseTrace::new(Instant::now()),
+        routes,
+        &HashMap::new(),
+        &ReclaimedRoutes::default(),
+        &mut HashMap::new(),
+        executor,
+        &ActiveToolCalls::default(),
+        &Arc::new(PendingDeferredSetups::default()),
+        &Arc::new(Notify::new()),
+        &PersistentCancelSignal::new(),
+        &bash_tx,
+        &touch_tx,
+        &Arc::new(DispatchPathMetrics::new()),
+        &mut HashMap::new(),
+        &mut HashMap::new(),
+        &mut 1,
+        &mut HashMap::new(),
+        &mut HashMap::new(),
+        &mut HashMap::new(),
+        &mut HashMap::new(),
+        audit_read,
+        &deferred_tx,
+        false,
+        1024 * 1024,
+        &drain::ModuleDrainWindow::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
+        .await
+        .expect("the read terminates")
+        .expect("writer stays open");
+    String::from_utf8_lossy(&reply.body).into_owned()
+}
+
+#[test]
+fn codemode_program_reads_do_not_count_toward_repeat_breaker() {
+    use crate::response_finalize::repeat_breaker::RepeatCall;
+
+    let f = linked_fixture();
+    let ctx = crate::subc::test_support::test_ctx();
+    ctx.update_config(|config| config.project_root = Some(f.head_root.as_path().to_path_buf()));
+    let head = channel(1);
+    let session = &f.routes[&head].session;
+    let seed_time = Instant::now() - Duration::from_secs(40);
+    let reads: Vec<_> = (0..4)
+        .map(|index| {
+            let path = f.head_root.as_path().join(format!("notes-{index}.txt"));
+            let contents = format!("contents of note {index}");
+            std::fs::write(&path, &contents).unwrap();
+            let arguments = json!({"path": path});
+            // Seed one older direct read so the 30-second threshold can be
+            // crossed without sleeping. The real calls supply the rest.
+            assert!(ctx
+                .repeat_breaker()
+                .observe_at(session, &RepeatCall::new("read", &arguments), 0, seed_time)
+                .is_none());
+            (call("read", arguments), contents)
+        })
+        .collect();
+    let executor = Arc::new(Executor::new());
+    assert!(executor.register_actor(f.head_root.clone(), ctx));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let run_reads = |routes: &HashMap<_, _>, route: RouteChannel, first_corr: u64| {
+        runtime.block_on(async {
+            let mut nudges = Vec::new();
+            for (index, (body, contents)) in reads.iter().enumerate() {
+                let reply =
+                    dispatch_read(routes, route, first_corr + index as u64, &executor, body).await;
+                assert!(reply.contains(contents), "read must succeed: {reply}");
+                if reply.contains(crate::response_finalize::IDENTICAL_OBSERVATION)
+                    || reply.contains("The call is being repeated with the same arguments")
+                {
+                    nudges.push(reply);
+                }
+            }
+            nudges
+        })
+    };
+
+    for round in 0..3 {
+        let mut routes = f.routes.clone();
+        let run = channel(9 + round);
+        let mut stamp = run_stamp("agent-a", "head-a", Some("linked"));
+        stamp.scope_ref = format!("run-scope-{round}");
+        stamp.attributes.run_id = Some(format!("run-{round}"));
+        routes.insert(
+            run,
+            route(&f.head_root, "run-session", stamp, CallMode::Codemode),
+        );
+        let effective = owner(admit(&routes, run, Some(&reads[0].0)));
+        let routes = overlay(&routes, run, effective);
+        let nudges = run_reads(&routes, run, 10 + u64::from(round) * 4);
+        assert!(nudges.is_empty(), "program run {round} fired: {nudges:#?}");
+    }
+
+    assert!(run_reads(&f.routes, head, 30).is_empty());
+    assert_eq!(run_reads(&f.routes, head, 34).len(), reads.len());
+}
+
 /// Change the agent-a head route (channel 1) in place.
 fn edit_head(f: &mut Fixture, change: impl FnOnce(&mut RouteIdentityData)) {
     let identity = f.routes.get_mut(&channel(1)).unwrap();
