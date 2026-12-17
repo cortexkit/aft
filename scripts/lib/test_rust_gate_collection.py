@@ -22,7 +22,8 @@ class GateResult(subprocess.CompletedProcess[str]):
 
 class RustGateCollectionTests(unittest.TestCase):
     def run_gate(self, phases, ci=True, fail=False, archives=False, cargo_only=False, leak=False,
-                 log_dir_mode=None, macos=False, native_target=False, unit_runner="nextest"):
+                 log_dir_mode=None, macos=False, native_target=False, unit_runner="nextest",
+                 subc_split_in_unit=False):
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp)
             tools = home / "bin"
@@ -103,7 +104,7 @@ sys.exit(0)
             })
             for name in ("CI", "AFT_NEXTEST_ARCHIVE_FILE", "AFT_NEXTEST_ARCHIVE_BIN_FILE",
                          "AFT_NEXTEST_EXTRACT_TO", "AFT_NEXTEST_PARTITION", "AFT_GATE_SKIP_RELEASE_STORM",
-                         "AFT_CI_TARGET_DIR", "AFT_TEST_AFT_BINARY"):
+                         "AFT_CI_TARGET_DIR", "AFT_TEST_AFT_BINARY", "AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS"):
                 env.pop(name, None)
             if native_target:
                 env.update({"AFT_CI_TARGET_DIR": str(home / "native target"),
@@ -115,6 +116,9 @@ sys.exit(0)
                 env.update({"AFT_NEXTEST_ARCHIVE_FILE": str(home / "lib.tar.zst"),
                             "AFT_NEXTEST_ARCHIVE_BIN_FILE": str(home / "bin.tar.zst"),
                             "AFT_NEXTEST_PARTITION": "hash:1/3"})
+            if subc_split_in_unit:
+                env.pop("AFT_NEXTEST_ARCHIVE_BIN_FILE")
+                env["AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS"] = "1"
             if macos:
                 env["AFT_NEXTEST_EXTRACT_TO"] = str(home / "extracted")
             if log_dir_mode is not None:
@@ -158,6 +162,15 @@ sys.exit(0)
         self.assertTrue(all(call[:2] == ["nextest", "run"] for call in calls), calls)
         self.assertTrue(all("--no-fail-fast" in call for call in calls), calls)
         self.assertIn("GATE PASSED", result.stdout)
+
+    def test_windows_split_subc_targets_run_only_in_the_unit_shard(self):
+        result, calls = self.run_gate("lib-shard,nextest", archives=True, subc_split_in_unit=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        split = "(package(=aft-subc) & kind(test) & (binary(=consent) | binary(=health_status)))"
+        self.assertEqual([call[call.index("-E") + 1] for call in calls], [
+            f"kind(lib) | kind(bin) | {split}",
+            f"kind(test) - binary(=watcher_integration) - {split}",
+        ])
 
     def test_native_builds_use_target_flags_without_exporting_them_to_test_processes(self):
         for phases in ("conformance", "nextest"):

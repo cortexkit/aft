@@ -340,7 +340,7 @@ async fn outline_with_slow_approval(after_reply_deadline: bool) {
     let _secret_lock = aft_engine::secret::consent::TEST_TRANSPORT_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let f = fixture(FakeCingulate::up());
+    let f = fixture(FakeCingulate::up()).with_production_os_access_cap();
     let _restore = Restore;
     let daemon = FakeClaustrum::start();
     {
@@ -461,6 +461,7 @@ async fn held_foreground_fetch_late_allow(expire: bool) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let f = fixture(FakeCingulate::up());
+    let f = if expire { f.with_production_os_access_cap() } else { f };
     let _restore = Restore;
     let daemon = FakeClaustrum::start();
     daemon.state.lock().unwrap().pending_expires_at_ms =
