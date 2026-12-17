@@ -3832,6 +3832,28 @@ mod tests {
     }
 
     #[test]
+    fn zoom_swift_same_line_anchored_selectors_filter_labels_before_qualified_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("owners.swift");
+        let source = "struct Views { func held(using x: Int) {} }; func held(other x: Int) {}\n";
+        std::fs::write(&path, source).unwrap();
+        let ctx = make_ctx();
+        for (selector, declaration) in [
+            ("held(using:)#L1", "func held(using"),
+            ("held(other:)#L1", "func held(other"),
+        ] {
+            let result = zoom_fixture(&ctx, &path, selector);
+            assert_eq!(result["success"], true, "{selector}: {result}");
+            assert_ne!(result["kind"], "ambiguous_symbol", "{selector}: {result}");
+            assert_eq!(
+                result["range"]["start_col"],
+                source.find(declaration).unwrap() + 1,
+                "{selector}: {result}"
+            );
+        }
+    }
+
+    #[test]
     fn zoom_swift_normalizes_pasted_declarations_in_order() {
         let ctx = make_ctx();
         let path = fixture_path("zoom_selectors.swift");
