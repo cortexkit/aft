@@ -138,8 +138,8 @@ async function start(tasks: ReturnType<typeof registry>, lookup?: SessionLookup)
   return { lookups, synthetic, stop: () => Effect.runPromise(Scope.close(scope, Exit.void)) };
 }
 
-async function until(condition: () => boolean) {
-  const deadline = performance.now() + 2000;
+async function until(condition: () => boolean, timeoutMS = 2000) {
+  const deadline = performance.now() + timeoutMS;
   while (!condition()) {
     if (performance.now() > deadline) throw new Error("standalone recovery did not settle");
     await Bun.sleep(5);
@@ -210,8 +210,8 @@ test("OpenCode 2 standalone restart retires a deleted session but leaves foreign
     return Effect.succeed({ location });
   });
   try {
-    await until(() => tasks.acked.includes("local"));
-    expect(tasks.acked).toEqual(["deleted", "local"]);
+    await until(() => tasks.acked.length === 2);
+    expect([...tasks.acked].sort()).toEqual(["deleted", "local"]);
     expect([...tasks.pending.keys()]).toEqual([
       "foreign-root",
       "foreign-workspace",
@@ -220,6 +220,55 @@ test("OpenCode 2 standalone restart retires a deleted session but leaves foreign
     expect(replacement.synthetic.map((wake) => wake.sessionID)).toEqual(["local"]);
   } finally {
     await replacement.stop();
+  }
+});
+
+test("OpenCode 2 standalone recovery wakes a later session despite slow first lookups", async () => {
+  const tasks = registry();
+  for (let i = 0; i < 12; i++) tasks.running.add(`slow-${i}`);
+  await tasks.finish("ready", false);
+
+  const runtime = await start(tasks, (id) =>
+    id.startsWith("slow-") ? Effect.never : Effect.succeed({ location }),
+  );
+  try {
+    await until(() => tasks.acked.includes("ready"), 3000);
+    expect(runtime.synthetic.map((wake) => wake.sessionID)).toEqual(["ready"]);
+  } finally {
+    await runtime.stop();
+  }
+});
+
+test("OpenCode 2 standalone recovery retries timed-out and failed session lookups on the next pass", async () => {
+  const tasks = registry();
+  tasks.running.add("timeout");
+  tasks.running.add("transient-error");
+  const attempts = new Map<string, number>();
+  const runtime = await start(tasks, (id) => {
+    const attempt = (attempts.get(id) ?? 0) + 1;
+    attempts.set(id, attempt);
+    if (attempt === 1) {
+      if (id === "timeout") return Effect.never;
+      return Effect.fail(new Error("host temporarily unavailable"));
+    }
+    return Effect.succeed({ location });
+  });
+  try {
+    await until(() => tasks.drained.length === 2, 3000);
+    expect([...tasks.drained].sort()).toEqual(["timeout", "transient-error"]);
+    expect(attempts.get("timeout")).toBe(2);
+    expect(attempts.get("transient-error")).toBe(2);
+    expect(tasks.inventoryReads).toBe(1);
+
+    await tasks.finish("timeout");
+    await tasks.finish("transient-error");
+    await until(() => tasks.acked.length === 2);
+    expect(runtime.synthetic.map((wake) => wake.sessionID).sort()).toEqual([
+      "timeout",
+      "transient-error",
+    ]);
+  } finally {
+    await runtime.stop();
   }
 });
 
