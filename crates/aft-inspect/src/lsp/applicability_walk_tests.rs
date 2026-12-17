@@ -799,7 +799,10 @@ fn capture_applicability_walk_miss<T>(
     assert_eq!(walks.next(), None, "{lines:?}");
     let (cause, work) = line.split_once(" entries=").unwrap();
     if let Some(watcher_reason) = cause.strip_prefix("watcher_event watcher_reason=") {
-        assert!(info.contains(&format!(" cause={watcher_reason} ")), "{info}");
+        assert!(
+            info.contains(&format!(" cause={watcher_reason} ")),
+            "{info}"
+        );
     }
     let (entries, elapsed) = work.split_once(" elapsed_ms=").unwrap();
     assert!(elapsed.parse::<f64>().unwrap().is_finite());
