@@ -16,6 +16,10 @@ use parking_lot::{Condvar, Mutex};
 use super::manager::{ApplicabilityResolutionError, ApplicabilityWalk};
 use crate::config::Config;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "applicability_heap_probe.rs"]
+mod heap_probe;
+
 type Key = (PathBuf, Arc<DiscoveryKey>);
 
 /// The configuration used to select servers and their workspace roots. Key the
@@ -527,9 +531,14 @@ impl Drop for ScanGuard<'_> {
 #[derive(Default)]
 struct RootMetrics {
     counters: ApplicabilityMetrics,
-    /// The most recent walk and whether its snapshot has since been evicted.
-    /// This outlives the cache entry so a repeated cold miss can be explained.
-    last_walk: Option<(KeyFingerprint, bool)>,
+    /// The most recent walk and why its entry disappeared, if it was removed.
+    last_walk: Option<(KeyFingerprint, Option<RemovedFlight>)>,
+}
+
+#[derive(Clone, Copy)]
+enum RemovedFlight {
+    Evicted,
+    Invalidated(InvalidationCause),
 }
 
 #[derive(Default)]
@@ -591,6 +600,19 @@ impl ApplicabilityCache {
             .or_default() += 1;
     }
 
+    fn record_removal(&self, root: &Path, key: &DiscoveryKey, reason: RemovedFlight) {
+        if let Some((fingerprint, removed)) = self
+            .metrics
+            .lock()
+            .get_mut(root)
+            .and_then(|record| record.last_walk.as_mut())
+        {
+            if *fingerprint == key.fingerprint() {
+                *removed = Some(reason);
+            }
+        }
+    }
+
     pub(super) fn invalidate_batch(
         &self,
         root: &Path,
@@ -623,14 +645,19 @@ impl ApplicabilityCache {
             let mut entries = self.entries.lock();
             // Invalidated snapshots from configurations nobody is using must
             // not keep an otherwise warm configuration from retaining edits.
-            entries.retain(|(cached_root, _), flight| {
+            entries.retain(|(cached_root, key), flight| {
                 if !(cached_root.starts_with(root) || root.starts_with(cached_root))
                     || Arc::strong_count(flight) > 1
                 {
                     return true;
                 }
                 let state = flight.state.lock();
-                state.result.is_some() || state.incomplete.is_some() || state.running.is_some()
+                let keep =
+                    state.result.is_some() || state.incomplete.is_some() || state.running.is_some();
+                if let Some(cause) = state.cause.filter(|_| !keep) {
+                    self.record_removal(cached_root, key, RemovedFlight::Invalidated(cause));
+                }
+                keep
             });
             for ((cached_root, _), flight) in entries.iter() {
                 if cached_root.starts_with(root) || root.starts_with(cached_root) {
@@ -913,13 +940,7 @@ impl ApplicabilityCache {
             let mut entries = self.entries.lock();
             if !entries.contains_key(&key) {
                 evict_least_recently_used(&mut entries, |(root, key)| {
-                    let mut metrics = self.metrics.lock();
-                    if let Some((fingerprint, evicted)) = metrics
-                        .get_mut(root)
-                        .and_then(|record| record.last_walk.as_mut())
-                    {
-                        *evicted |= *fingerprint == key.fingerprint();
-                    }
+                    self.record_removal(root, key, RemovedFlight::Evicted);
                 });
             }
             let root_scan = entries
@@ -1052,7 +1073,7 @@ impl ApplicabilityCache {
                 let (root_walk_number, last_walk) = {
                     let mut by_root = self.metrics.lock();
                     let record = by_root.entry(root.into()).or_default();
-                    let last_walk = record.last_walk.replace((fingerprint, false));
+                    let last_walk = record.last_walk.replace((fingerprint, None));
                     record.counters.misses += 1;
                     record.counters.full_walks += 1;
                     (record.counters.full_walks, last_walk)
@@ -1067,24 +1088,49 @@ impl ApplicabilityCache {
                     metrics.dependency_count = inputs.len();
                     metrics.absorbed_triggers += absorbed_triggers;
                 }
-                crate::slog_info!(
-                "LSP applicability full walk root={} cause={} root_walk_number={} duration_micros={} dependencies={} success={} absorbed_triggers={} trigger_path={} trigger_path_candidates={}",
-                root.display(), cause, root_walk_number, elapsed.as_micros(), inputs.len(), result.is_ok(), absorbed_triggers, trigger_path, trigger_path_candidates
-            );
-                let debug_cause = || match invalidation {
-                    Some(InvalidationCause::DependencyValidation) => "dependency_validation".into(),
-                    Some(reason) => format!("watcher_event watcher_reason={}", reason.label()),
-                    None if retry_incomplete => "incomplete_retry".into(),
-                    None if root_walk_number == 1 => "new_checkout".into(),
+                // Batch processing can prune an already invalidated entry before
+                // the next request. Carry its cause across that cache miss.
+                let invalidation = invalidation.or_else(|| match last_walk {
+                    Some((previous, Some(RemovedFlight::Invalidated(reason))))
+                        if first_flight_scan && previous == fingerprint =>
+                    {
+                        Some(reason)
+                    }
+                    _ => None,
+                });
+                let miss_reason = match invalidation {
+                    Some(InvalidationCause::DependencyValidation) => "dependency_validation",
+                    Some(_) => "watcher_invalidated",
+                    None if retry_incomplete => "incomplete_retry",
+                    None if root_walk_number == 1 => "first_walk",
                     None if first_flight_scan => match last_walk {
-                        Some((previous, _)) if previous != fingerprint => format!(
-                            "config_key_changed fields={}",
-                            fingerprint.changed_fields(previous).join(",")
-                        ),
-                        Some((_, true)) => "evicted".into(),
-                        _ => "cache_entry_missing".into(),
+                        Some((previous, _)) if previous != fingerprint => "config_key_changed",
+                        Some((_, Some(RemovedFlight::Evicted))) => "evicted",
+                        _ => "cache_entry_missing",
                     },
-                    None => "snapshot_not_reusable".into(),
+                    None => "snapshot_not_reusable",
+                };
+                crate::slog_info!(
+                    "LSP applicability full walk root={} cause={} root_walk_number={} duration_micros={} dependencies={} success={} absorbed_triggers={} miss_reason={} trigger_path={} trigger_path_candidates={}",
+                    root.display(), cause, root_walk_number, elapsed.as_micros(), inputs.len(), result.is_ok(), absorbed_triggers, miss_reason, trigger_path, trigger_path_candidates
+                );
+                let debug_cause = || match miss_reason {
+                    "first_walk" => "new_checkout".into(),
+                    "watcher_invalidated" => format!(
+                        "watcher_event watcher_reason={}",
+                        invalidation
+                            .expect("a watcher invalidation has a reason")
+                            .label()
+                    )
+                    .into(),
+                    "config_key_changed" => format!(
+                        "config_key_changed fields={}",
+                        fingerprint
+                            .changed_fields(last_walk.expect("a key change has a previous walk").0)
+                            .join(",")
+                    )
+                    .into(),
+                    reason => std::borrow::Cow::Borrowed(reason),
                 };
                 crate::slog_debug!(
                     "LSP applicability walk miss root={root:?} cause={} entries={} elapsed_ms={:.3}",

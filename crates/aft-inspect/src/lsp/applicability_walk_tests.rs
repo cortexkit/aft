@@ -29,7 +29,6 @@ fn scan(root: &Path, config: &Config) -> ApplicabilityWalk {
 #[ignore = "set AFT_APPLICABILITY_MEASURE_ROOTS and run alone for a live heap measurement"]
 fn applicability_snapshot_retained_bytes() {
     let paths = std::env::var_os("AFT_APPLICABILITY_MEASURE_ROOTS").unwrap();
-    let live_bytes = crate::test_allocations::live_bytes;
     let mut samples = Vec::new();
     for path in std::env::split_paths(&paths) {
         let root = path.canonicalize().unwrap();
@@ -47,11 +46,10 @@ fn applicability_snapshot_retained_bytes() {
                 .unwrap(),
         );
         let dependencies = cache.metrics(&root).dependency_count;
-        // The returned walk is gone. Dropping just this cache isolates its
-        // requested heap bytes from process-wide tables initialized by the walk.
-        let live_with_snapshot = live_bytes();
-        drop(cache);
-        let bytes = live_with_snapshot.checked_sub(live_bytes()).unwrap();
+        // The returned walk is gone, so the cache is the sole owner of its
+        // file index and watcher bookkeeping.
+        println!("applicability_snapshot root={}", root.display());
+        let bytes = cache.measure_retained_heap(&root);
         assert!(bytes > 0);
         samples.push(bytes);
         println!(
@@ -781,8 +779,20 @@ fn applicability_walk_log_names_only_a_matched_trigger_path() {
     );
 }
 
-fn capture_applicability_walk_miss<T>(root: &Path, run: impl FnOnce() -> T) -> (T, String, String) {
+fn capture_applicability_walk_miss<T>(
+    root: &Path,
+    run: impl FnOnce() -> T,
+    expected_reason: &str,
+) -> (T, String, String) {
     let (result, lines) = crate::logging::capture_log_lines(run);
+    let info_prefix = format!("INFO LSP applicability full walk root={} ", root.display());
+    let mut infos = lines.iter().filter(|line| line.starts_with(&info_prefix));
+    let info = infos.next().unwrap_or_else(|| panic!("{lines:?}"));
+    assert!(
+        info.contains(&format!(" miss_reason={expected_reason} ")),
+        "{info}"
+    );
+    assert_eq!(infos.next(), None, "{lines:?}");
     let prefix = format!("DEBUG LSP applicability walk miss root={root:?} cause=");
     let mut walks = lines.iter().filter_map(|line| line.strip_prefix(&prefix));
     let line = walks.next().unwrap_or_else(|| panic!("{lines:?}"));
@@ -821,10 +831,11 @@ fn applicability_walk_reuses_snapshot_when_effective_grammar_storage_is_unchange
 }
 
 #[test]
-fn applicability_walk_debug_names_checkout_config_and_watcher_causes() {
+fn applicability_walk_names_checkout_config_and_watcher_causes() {
     let fixture = WatcherWalkFixture::new();
     let root = &fixture.root;
-    let (first, cause, entries) = capture_applicability_walk_miss(root, || fixture.walk());
+    let (first, cause, entries) =
+        capture_applicability_walk_miss(root, || fixture.walk(), "first_walk");
     assert_eq!(cause, "new_checkout");
     assert_eq!(entries, first.entries().to_string());
 
@@ -832,31 +843,37 @@ fn applicability_walk_debug_names_checkout_config_and_watcher_causes() {
     assert!(
         !lines
             .iter()
-            .any(|line| line.contains("LSP applicability walk miss ")),
+            .any(|line| line.contains("LSP applicability walk miss ")
+                || line.contains("LSP applicability full walk ")),
         "{lines:?}"
     );
 
     let mut changed = fixture.config.clone();
     changed.disabled_lsp.insert("pyright".into());
     changed.experimental_lsp_ty = true;
-    let (_, cause, _) = capture_applicability_walk_miss(root, || {
-        fixture
-            .cache
-            .walk(
-                root,
-                &changed,
-                Instant::now() + Duration::from_secs(10),
-                || Ok(scan(root, &changed)),
-            )
-            .unwrap()
-    });
+    let (_, cause, _) = capture_applicability_walk_miss(
+        root,
+        || {
+            fixture
+                .cache
+                .walk(
+                    root,
+                    &changed,
+                    Instant::now() + Duration::from_secs(10),
+                    || Ok(scan(root, &changed)),
+                )
+                .unwrap()
+        },
+        "config_key_changed",
+    );
     assert_eq!(
         cause,
         "config_key_changed fields=disabled_lsp,experimental_lsp_ty"
     );
 
     fixture.batch(&[root.join("go.mod")], data_modify());
-    let (_, cause, _) = capture_applicability_walk_miss(root, || fixture.walk());
+    let (_, cause, _) =
+        capture_applicability_walk_miss(root, || fixture.walk(), "watcher_invalidated");
     assert_eq!(
         cause,
         "watcher_event watcher_reason=marker_ignore_config_or_ts_install"
@@ -864,7 +881,7 @@ fn applicability_walk_debug_names_checkout_config_and_watcher_causes() {
 }
 
 #[test]
-fn applicability_walk_debug_distinguishes_eviction_from_config_change() {
+fn applicability_walk_distinguishes_eviction_from_config_change() {
     let fixture = WatcherWalkFixture::new();
     fixture.walk();
 
@@ -883,12 +900,13 @@ fn applicability_walk_debug_distinguishes_eviction_from_config_change() {
         ));
     }
 
-    let (_, cause, _) = capture_applicability_walk_miss(&fixture.root, || fixture.walk());
+    let (_, cause, _) =
+        capture_applicability_walk_miss(&fixture.root, || fixture.walk(), "evicted");
     assert_eq!(cause, "evicted");
 }
 
 #[test]
-fn applicability_walk_debug_names_dependency_pruning_and_retry_causes() {
+fn applicability_walk_names_dependency_pruning_and_retry_causes() {
     let temp = tempfile::tempdir().unwrap();
     let parent = crate::path_identity::canonicalize_normalized(temp.path());
     let root = parent.join("checkout");
@@ -900,51 +918,67 @@ fn applicability_walk_debug_names_dependency_pruning_and_retry_causes() {
     walk().unwrap();
 
     std::fs::write(parent.join(".gitignore"), "# new ancestor input\n").unwrap();
-    let (_, cause, _) = capture_applicability_walk_miss(&root, || walk().unwrap());
+    let (_, cause, _) =
+        capture_applicability_walk_miss(&root, || walk().unwrap(), "dependency_validation");
     assert_eq!(cause, "dependency_validation");
 
     cache.invalidate(&root, InvalidationCause::OverflowLostEvents);
     cache.invalidate_batch(&root, &[root.join("missing.py")], false);
-    let (_, cause, _) = capture_applicability_walk_miss(&root, || {
-        cache
-            .walk(&root, &config, deadline(), || {
-                Err(ApplicabilityResolutionError::RequestDeadline { root: root.clone() })
-            })
-            .unwrap_err()
-    });
-    assert_eq!(cause, "cache_entry_missing");
+    let (_, cause, _) = capture_applicability_walk_miss(
+        &root,
+        || {
+            cache
+                .walk(&root, &config, deadline(), || {
+                    Err(ApplicabilityResolutionError::RequestDeadline { root: root.clone() })
+                })
+                .unwrap_err()
+        },
+        "watcher_invalidated",
+    );
+    assert_eq!(
+        cause,
+        "watcher_event watcher_reason=overflow_or_lost_events"
+    );
 
     let clock = Instant::now();
-    let (_, cause, entries) = capture_applicability_walk_miss(&root, || {
-        cache
-            .walk_with_clock(
-                &root,
-                &config,
-                deadline(),
-                || clock,
-                || {
-                    Err(ApplicabilityResolutionError::EntryLimitReached {
-                        root: root.clone(),
-                        entries: 5,
-                    })
-                },
-            )
-            .unwrap_err()
-    });
+    let (_, cause, entries) = capture_applicability_walk_miss(
+        &root,
+        || {
+            cache
+                .walk_with_clock(
+                    &root,
+                    &config,
+                    deadline(),
+                    || clock,
+                    || {
+                        Err(ApplicabilityResolutionError::EntryLimitReached {
+                            root: root.clone(),
+                            entries: 5,
+                        })
+                    },
+                )
+                .unwrap_err()
+        },
+        "snapshot_not_reusable",
+    );
     assert_eq!(cause, "snapshot_not_reusable");
     assert_eq!(entries, "5");
 
-    let (_, cause, _) = capture_applicability_walk_miss(&root, || {
-        cache
-            .walk_with_clock(
-                &root,
-                &config,
-                deadline(),
-                || clock + Duration::from_secs(60),
-                || Ok(scan(&root, &config)),
-            )
-            .unwrap()
-    });
+    let (_, cause, _) = capture_applicability_walk_miss(
+        &root,
+        || {
+            cache
+                .walk_with_clock(
+                    &root,
+                    &config,
+                    deadline(),
+                    || clock + Duration::from_secs(60),
+                    || Ok(scan(&root, &config)),
+                )
+                .unwrap()
+        },
+        "incomplete_retry",
+    );
     assert_eq!(cause, "incomplete_retry");
 }
 
