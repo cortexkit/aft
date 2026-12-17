@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "The PTY kill integration fixture adds failure diagnostics and a child readiness case without changing production behavior or search."
+}
