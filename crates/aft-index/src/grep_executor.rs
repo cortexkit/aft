@@ -5227,6 +5227,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn grep_explicit_log_bounds_negated_regex_prefix_to_each_line() {
+        use std::fmt::Write as _;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("focused-tests.log");
+        let filler = format!("{}\n", "Build output with no test marker. ".repeat(8));
+        let mut content = String::new();
+        for test in 0..194 {
+            for _ in 0..160 {
+                content.push_str(&filler);
+            }
+            if test < 169 {
+                let prefix = if test % 17 == 0 { "\u{200b}" } else { "" };
+                writeln!(
+                    content,
+                    "{prefix}✔ Test name_{test}() passed after 0.005 seconds."
+                )
+                .unwrap();
+            } else {
+                content.push_str("✔ Not a passing test\n");
+            }
+        }
+        std::fs::write(&file, content).expect("write log");
+        let pattern = compiled_regex(r"^[^✘✔↷]*✔ Test .+ passed after");
+
+        let started = Instant::now();
+        let result = grep_explicit_file(&file, &pattern, 200, IndexStatus::Fallback);
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(3), "scan took {elapsed:?}");
+        assert!(!result.scan_deadline_reached);
+        assert_eq!(result.total_matches, 169);
+        assert_eq!(result.matches.len(), 169);
+        assert_eq!(result.matches[0].line, 161);
+        assert_eq!(result.matches[168].line, 169 * 161);
+        assert!(result.matches[0].match_text.starts_with('\u{200b}'));
+    }
+
     fn compiled_regex(pattern: &str) -> CompiledPattern {
         match crate::pattern_compile::compile(
             pattern,
