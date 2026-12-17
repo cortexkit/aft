@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -159,10 +160,50 @@ fn apply_patch_returns_fresh_diagnostics_for_each_final_written_file() {
         &[("AFT_FAKE_LSP_DID_CHANGE_LOG", change_log.as_os_str())],
     );
     let second = write_file(dir.path(), "second.rs", "fn main() {}\n");
+
+    // Wait for the fake server to answer before starting the patch's diagnostics
+    // budget. Use a separate file so neither patch target has been opened yet.
+    let warmup_file = write_file(dir.path(), "warmup.rs", "fn warmup() {}\n");
+    let warmup_request = json!({
+        "id": "patch-diag-warmup",
+        "command": "lsp_diagnostics",
+        "file": warmup_file,
+        "wait_ms": 1_000,
+    })
+    .to_string();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let response = aft.send(&warmup_request);
+        assert_eq!(
+            response["success"], true,
+            "warmup query failed: {response:#}"
+        );
+        if response["complete"] == true
+            && response["diagnostics"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["source"] == "fake-lsp" && item["message"] == "test diagnostic error"
+                })
+            })
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "warmup did not observe the fake server's diagnostics: {response:#}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
     let patch = "*** Begin Patch\n*** Update File: main.rs\n@@\n-fn main() { let value = 1; println!(\"{}\", value); }\n+fn main() { let answer = 1; println!(\"{}\", answer); }\n*** Update File: second.rs\n@@\n-fn main() {}\n+fn main() { let _answer = 2; }\n*** End Patch";
     let response = aft.send(
-        &json!({"id": "patch-diag", "command": "apply_patch", "patch_text": patch, "diagnostics": true})
-            .to_string(),
+        &json!({
+            "id": "patch-diag",
+            "command": "apply_patch",
+            "patch_text": patch,
+            "diagnostics": true,
+            "wait_ms": 10_000,
+        })
+        .to_string(),
     );
     assert_eq!(response["success"], true, "{response:#}");
     assert_eq!(response["lsp_complete"], true, "{response:#}");
