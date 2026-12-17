@@ -183,7 +183,12 @@ fn for_each_grep_line(
     let mut start = 0;
     while !stop() {
         let end = memchr::memchr(b'\n', &content[start..]).map_or(content.len(), |lf| start + lf);
-        if !visit(start, end) || end == content.len() {
+        if !visit(start, end) {
+            break;
+        }
+        if end == content.len() {
+            // The final line may have used up the budget without a match.
+            stop();
             break;
         }
         start = end + 1;

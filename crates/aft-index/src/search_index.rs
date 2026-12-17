@@ -2785,7 +2785,10 @@ fn search_candidate_file_streamed(
     );
     crate::large_read::record(crate::large_read::Site::GrepIndexed, size, read);
     let failure = match scan {
-        Ok(crate::large_read::ScanEnd::Finished | crate::large_read::ScanEnd::Stopped) => {
+        Ok(end @ (crate::large_read::ScanEnd::Finished | crate::large_read::ScanEnd::Stopped)) => {
+            if end == crate::large_read::ScanEnd::Finished && deadline.passed() {
+                engine_capped.store(true, Ordering::Relaxed);
+            }
             bytes_verified.fetch_add(
                 usize::try_from(size).unwrap_or(usize::MAX),
                 Ordering::Relaxed,
@@ -6308,14 +6311,18 @@ mod tests {
     fn grep_scan_stops_at_its_deadline_inside_one_file() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let project = fs::canonicalize(dir.path()).expect("canonicalize temp dir");
-        fs::write(project.join("many.txt"), "needle line\n".repeat(1_000)).expect("write file");
+        fs::write(
+            project.join("many.txt"),
+            format!("needle line\n{}", "unmatched line\n".repeat(32_000)),
+        )
+        .expect("write file");
         let index = SearchIndex::build_with_limit(&project, 8 * 1024 * 1024);
         let pattern = compile_grep_pattern("needle", true, false);
         let budget = Duration::from_secs(60);
         let _clock = GrepScanClockGuard::install();
         // Keep real file reads well inside the budget, even on a slow runner.
-        // Advancing the injected clock while the first line is rendered makes
-        // the next occurrence stop the scan without relying on a real sleep.
+        // Expire the injected clock as the only matching line is rendered;
+        // the iterator must stop even if it would not find another match.
         let mut advanced_clock = false;
         let _probe = install_line_details_probe(move || {
             if !advanced_clock {
