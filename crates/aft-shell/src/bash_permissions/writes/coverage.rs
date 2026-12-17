@@ -3,7 +3,7 @@
 use super::super::{folder_options, path_resolution, redirect_args, scan, working_directory};
 use super::{file_redirect_parts, redirect_writes, resolve, shape, Shape};
 use crate::bash_parse::decode_literal_word;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tree_sitter::Node;
 
 /// Unlike the preflight's best-effort targets, `None` means some part of the
@@ -55,7 +55,16 @@ fn collect(node: Node<'_>, source: &str, cwd: &Path, paths: &mut Vec<PathBuf>) -
             };
             if redirect_writes(operator, target.as_deref())? {
                 let target = target?;
-                if path_resolution::reaches_own_process(&cwd.join(&target)) {
+                let literal = Path::new(&target);
+                // If the file is missing, `resolve` can drop `link/..` before
+                // following `link` to a different directory. Keep the warning
+                // unless `..` only climbs from the canonical working directory.
+                if literal
+                    .components()
+                    .skip_while(|component| !matches!(component, Component::Normal(_)))
+                    .any(|component| component == Component::ParentDir)
+                    || path_resolution::reaches_own_process(&cwd.join(literal))
+                {
                     return None;
                 }
                 let path = resolve(&target, Some(cwd))?;

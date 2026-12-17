@@ -390,6 +390,24 @@ async fn runon_capture_warns_for_a_write_through_an_outside_hard_link() {
     assert_warning(&done, Some(&format!("Copied while another command in this checkout was still running (`{writer}`); its changes may be missing from the job.")));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn runon_capture_warns_for_a_write_after_parent_traversal_through_a_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("checkout");
+    let subdir = root.join("subdir");
+    let outside = base.join("out");
+    fs::create_dir_all(&subdir).unwrap();
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&subdir, outside.join("link")).unwrap();
+
+    let writer = "printf hi > ../out/link/../new.txt";
+    let done = run_overlaps_in(&root, &[(writer, None, true)]).await;
+    assert_eq!(fs::read_to_string(root.join("new.txt")).unwrap(), "hi");
+    assert_warning(&done, Some(&format!("Copied while another command in this checkout was still running (`{writer}`); its changes may be missing from the job.")));
+}
+
 async fn run_with_overlaps(commands: &[(&str, Option<&str>, bool)]) -> BgTaskSnapshot {
     let dir = tempfile::tempdir().unwrap();
     run_overlaps_in(&dir.path().canonicalize().unwrap(), commands).await
