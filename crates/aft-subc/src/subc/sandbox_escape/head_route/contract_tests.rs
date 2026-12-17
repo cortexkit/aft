@@ -54,7 +54,7 @@ fn recorded_worker_escape_replies_decode_to_the_expected_outcomes() {
             | "wait-forward.json"
             | "wait-head-gone.json"
             | "invalid-shell.json" => forward(),
-            "request-withdrawn.json" => Reply(Some(Answer::Withdrawn)),
+            "request-withdrawn.json" => Reply(Some(Answer::Tombstoned)),
             "wait-ran.json" => Reply(Some(ran())),
             "wait-declined.json" => Reply(Some(declined())),
             "cancel-pending.json"
