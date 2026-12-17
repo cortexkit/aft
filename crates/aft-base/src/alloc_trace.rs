@@ -323,26 +323,41 @@ fn on_alloc(size: usize) {
 
 /// The tracing allocator's accounting: the thread's meter, then its label,
 /// in one thread-local access. With no meter open on the thread, the meter
-/// costs one read of a field already loaded and a branch.
+/// costs one read of a field already loaded and a branch. A metered
+/// thread's bytes reach the meter's shared count after the access (see
+/// `meter::account`).
 #[inline(always)]
 fn account_traced(delta: isize) {
-    THREAD.with(|thread| {
-        if !thread.meter.get().is_none() {
-            meter::account(thread, delta);
-        }
+    let (meter, owed) = THREAD.with(|thread| {
+        let meter = thread.meter.get();
+        let owed = if meter.is_none() {
+            0
+        } else {
+            meter::account(thread, delta)
+        };
         account_label(thread, delta);
+        (meter, owed)
     });
+    if owed != 0 {
+        meter::credit(meter, owed);
+    }
 }
 
 /// Counts `delta` toward this thread's meter only. For the test allocator,
 /// which reports labels separately and only while a probe asks it to.
 #[inline(always)]
 pub(crate) fn account_meter(delta: isize) {
-    THREAD.with(|thread| {
-        if !thread.meter.get().is_none() {
-            meter::account(thread, delta);
+    let (meter, owed) = THREAD.with(|thread| {
+        let meter = thread.meter.get();
+        if meter.is_none() {
+            (meter, 0)
+        } else {
+            (meter, meter::account(thread, delta))
         }
     });
+    if owed != 0 {
+        meter::credit(meter, owed);
+    }
 }
 
 /// Adds `delta` to the current label's pending bytes on this thread.

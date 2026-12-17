@@ -101,8 +101,11 @@ fn live_of(word: u64) -> i64 {
 
 /// Adds `delta` to the meter `id` names, unless its slot now belongs to a
 /// later meter: then the bytes belong to no open meter and count nowhere.
+/// Kept out of line: it runs once per [`FLUSH_QUANTUM_BYTES`] of a metered
+/// thread's allocations, not on every allocation.
 #[cold]
-fn credit(id: MeterId, delta: isize) {
+#[inline(never)]
+pub(super) fn credit(id: MeterId, delta: isize) {
     let generation = id.generation();
     let _ = TABLE[id.slot()]
         .word
@@ -114,16 +117,21 @@ fn credit(id: MeterId, delta: isize) {
         });
 }
 
-/// Counts `delta` toward the thread's open meter. The allocator calls it
-/// only when one is open; it never allocates or locks.
-#[inline]
-pub(super) fn account(thread: &ThreadState, delta: isize) {
+/// Counts `delta` toward the thread's open meter and returns the bytes the
+/// caller must hand to it with [`credit`] (0 when there are none yet). The
+/// allocator calls it only when a meter is open; it never allocates or
+/// locks. The caller credits after leaving the thread-local access: a call
+/// inside that access makes it too large for the compiler to inline into
+/// the allocator, which slows every allocation, metered or not.
+#[inline(always)]
+pub(super) fn account(thread: &ThreadState, delta: isize) -> isize {
     let pending = thread.meter_pending.get() + delta;
     if pending >= FLUSH_QUANTUM_BYTES || pending <= -FLUSH_QUANTUM_BYTES {
         thread.meter_pending.set(0);
-        credit(thread.meter.get(), pending);
+        pending
     } else {
         thread.meter_pending.set(pending);
+        0
     }
 }
 
