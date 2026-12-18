@@ -125,11 +125,18 @@ fn bash_tool_views_paint_stops_neutral_but_keep_errors_red() {
 
 #[test]
 fn earlier_bash_pages_keep_the_previous_output_as_the_live_shell_fallback() {
+    let current_bash_pins = current_bash_view_pins();
     for (pin, entry) in SHIPPED
         .iter()
         .filter(|(_, entry)| entry.tool.name == "bash")
     {
-        let [.., previous, _, _, current, _retained_output] = entry.history.as_slice() else {
+        let history = if current_bash_pins.contains_key(pin) {
+            // Argument help has its own revision but leaves the page unchanged.
+            entry.history.split_last().unwrap().1
+        } else {
+            entry.history.as_slice()
+        };
+        let [.., previous, _, _, current, _retained_output] = history else {
             panic!("expected a live shell output revision for {pin}");
         };
         let schema = &current.record_schema;

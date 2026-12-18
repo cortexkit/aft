@@ -22,11 +22,12 @@ use aft_db::path_filters::to_glob_path;
 pub use aft_db::path_filters::{build_path_filters, PathFilters};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
-use regex::bytes::Regex;
 use regex_syntax::hir::{Hir, HirKind};
 
 use crate::cache_freshness;
-use crate::pattern_compile::{self, CompileOpts, CompileResult, CompiledPattern, LiteralSearch};
+use crate::pattern_compile::{
+    self, CompileOpts, CompileResult, CompiledPattern, CompiledRegex, LiteralSearch,
+};
 use crate::root_identity::key::{artifact_cache_key_for_build, canonicalize_or_normalize};
 use crate::search_state::request_files::{Fetched, FileStat, RequestFile, RequestFiles};
 
@@ -1158,7 +1159,7 @@ struct SharedGrepMatch {
 #[derive(Clone, Debug)]
 enum SearchMatcher {
     Literal(LiteralSearch),
-    Regex(Regex),
+    Regex(CompiledRegex),
 }
 
 impl SearchIndex {
@@ -2443,47 +2444,21 @@ impl SearchMatcher {
         }
     }
 
-    /// Run `visit` over every occurrence in `content`, in offset order, the
-    /// way the whole-buffer scans always have: a literal resumes after a
-    /// recorded line, a regex lets the engine pick the next match.
+    /// Visit matches in file order, restricting every search to one line.
     fn scan_whole(
         &self,
         content: &[u8],
         lines: &mut dyn ScanLines,
+        stop: impl FnMut() -> bool,
         mut visit: impl FnMut(&mut dyn ScanLines, usize, usize) -> MatchVisit,
     ) {
+        let visit = |start, end| !matches!(visit(lines, start, end), MatchVisit::Stop);
         match self {
             SearchMatcher::Literal(literal) => {
-                let needle = &literal.needle;
-                if !needle.contains(&b'\n') {
-                    let lowered;
-                    let haystack: &[u8] = if literal.case_insensitive_ascii {
-                        lowered = content.to_ascii_lowercase();
-                        &lowered
-                    } else {
-                        content
-                    };
-                    let finder = memchr::memmem::Finder::new(needle);
-                    let mut start = 0;
-                    while start <= haystack.len() {
-                        let Some(position) = finder.find(&haystack[start..]) else {
-                            break;
-                        };
-                        let offset = start + position;
-                        start = match visit(lines, offset, offset + needle.len()) {
-                            MatchVisit::Stop => break,
-                            MatchVisit::SameLine => offset + 1,
-                            MatchVisit::Recorded { next_line_start } => {
-                                next_line_start.max(offset + 1)
-                            }
-                        };
-                    }
-                }
+                literal.for_each_line_match(content, stop, visit);
             }
             SearchMatcher::Regex(regex) => {
-                pattern_compile::for_each_line_match(regex, content, |start, end| {
-                    !matches!(visit(lines, start, end), MatchVisit::Stop)
-                });
+                regex.for_each_line_match(content, stop, visit);
             }
         }
     }
@@ -2546,7 +2521,7 @@ fn search_candidate_file(
             floor_disclosure.record_matched_source_exclusion(&file.path);
         }
         if error.kind() == std::io::ErrorKind::TimedOut {
-            deadline.reached.store(true, Ordering::Relaxed);
+            deadline.mark_reached();
             engine_capped.store(true, Ordering::Relaxed);
         }
         if io_error_means_missing_on_disk(&error) {
@@ -2604,21 +2579,32 @@ fn search_candidate_file(
 
     let mut state = CandidateScan::new(file);
     let mut lines = crate::large_read::WholeLines::indexed(&content);
-    matcher.scan_whole(&content, &mut lines, |lines, offset, end| {
-        state.visit(
-            lines,
-            offset,
-            end,
-            max_results,
-            stop_after,
-            total_matches,
-            truncated,
-            engine_capped,
-            stop_scan,
-            job_cancellation,
-            deadline,
-        )
-    });
+    matcher.scan_whole(
+        &content,
+        &mut lines,
+        || {
+            let stop = deadline.passed() || cancelled(job_cancellation).is_some();
+            if stop {
+                engine_capped.store(true, Ordering::Relaxed);
+            }
+            stop
+        },
+        |lines, offset, end| {
+            state.visit(
+                lines,
+                offset,
+                end,
+                max_results,
+                stop_after,
+                total_matches,
+                truncated,
+                engine_capped,
+                stop_scan,
+                job_cancellation,
+                deadline,
+            )
+        },
+    );
     state.finish(files_with_matches)
 }
 
@@ -2799,7 +2785,10 @@ fn search_candidate_file_streamed(
     );
     crate::large_read::record(crate::large_read::Site::GrepIndexed, size, read);
     let failure = match scan {
-        Ok(crate::large_read::ScanEnd::Finished | crate::large_read::ScanEnd::Stopped) => {
+        Ok(end @ (crate::large_read::ScanEnd::Finished | crate::large_read::ScanEnd::Stopped)) => {
+            if end == crate::large_read::ScanEnd::Finished && deadline.passed() {
+                engine_capped.store(true, Ordering::Relaxed);
+            }
             bytes_verified.fetch_add(
                 usize::try_from(size).unwrap_or(usize::MAX),
                 Ordering::Relaxed,
@@ -2853,9 +2842,12 @@ fn matching_lines_in_content(
 ) -> (Vec<GrepMatch>, usize) {
     let mut state = LineCollect::default();
     let mut lines = crate::large_read::WholeLines::indexed(content);
-    matcher.scan_whole(content, &mut lines, |lines, start, end| {
-        state.record(lines, path, start, end, max_lines, keep_past_limit)
-    });
+    matcher.scan_whole(
+        content,
+        &mut lines,
+        crate::executor::current_job_cancelled,
+        |lines, start, end| state.record(lines, path, start, end, max_lines, keep_past_limit),
+    );
     (state.matches, state.matched_lines)
 }
 
@@ -2953,22 +2945,30 @@ pub(crate) const INDEXED_GREP_SCAN_BUDGET: Duration = crate::grep_executor::FALL
 
 /// The wall-clock point a grep scan must stop at, and whether the scan
 /// stopped there. The scan loops check it per candidate file and per match
-/// occurrence, so one huge file cannot carry a scan past it.
+/// line, including lines with no matches.
 pub(crate) struct GrepScanDeadline {
     /// `None` when the budget is too large to represent as an instant, which
     /// leaves the scan unbounded in time.
     at: Option<Instant>,
     /// File reads use real time, even when a test injects a scan clock.
-    read_at: Option<Instant>,
+    pub(crate) read_at: Option<Instant>,
     now: fn() -> Instant,
     reached: AtomicBool,
 }
 
 impl GrepScanDeadline {
-    fn after_with_clock(budget: Duration, now: fn() -> Instant) -> Self {
+    pub(crate) fn after(budget: Duration) -> Self {
+        Self::after_with_clock(budget, Instant::now)
+    }
+
+    pub(crate) fn after_with_clock(budget: Duration, now: fn() -> Instant) -> Self {
         let at = now()
             .checked_add(budget)
             .map(|at| crate::bounded_io::current().map_or(at, |budget| at.min(budget.deadline)));
+        Self::at(at, now)
+    }
+
+    pub(crate) fn at(at: Option<Instant>, now: fn() -> Instant) -> Self {
         Self {
             at,
             read_at: at,
@@ -2978,12 +2978,12 @@ impl GrepScanDeadline {
     }
 
     /// True once the deadline has passed; records that the scan hit it.
-    fn passed(&self) -> bool {
+    pub(crate) fn passed(&self) -> bool {
         if self.reached.load(Ordering::Relaxed) {
             return true;
         }
         if self.at.is_some_and(|at| (self.now)() >= at) {
-            self.reached.store(true, Ordering::Relaxed);
+            self.mark_reached();
             return true;
         }
         false
@@ -2992,6 +2992,10 @@ impl GrepScanDeadline {
     /// Whether a scan stopped because of this deadline.
     pub(crate) fn reached(&self) -> bool {
         self.reached.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_reached(&self) {
+        self.reached.store(true, Ordering::Relaxed);
     }
 }
 
@@ -6307,14 +6311,18 @@ mod tests {
     fn grep_scan_stops_at_its_deadline_inside_one_file() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let project = fs::canonicalize(dir.path()).expect("canonicalize temp dir");
-        fs::write(project.join("many.txt"), "needle line\n".repeat(1_000)).expect("write file");
+        fs::write(
+            project.join("many.txt"),
+            format!("needle line\n{}", "unmatched line\n".repeat(32_000)),
+        )
+        .expect("write file");
         let index = SearchIndex::build_with_limit(&project, 8 * 1024 * 1024);
         let pattern = compile_grep_pattern("needle", true, false);
         let budget = Duration::from_secs(60);
         let _clock = GrepScanClockGuard::install();
         // Keep real file reads well inside the budget, even on a slow runner.
-        // Advancing the injected clock while the first line is rendered makes
-        // the next occurrence stop the scan without relying on a real sleep.
+        // Expire the injected clock as the only matching line is rendered;
+        // the iterator must stop even if it would not find another match.
         let mut advanced_clock = false;
         let _probe = install_line_details_probe(move || {
             if !advanced_clock {
@@ -6957,7 +6965,12 @@ mod streamed_scan_tests {
             "a|ab",
             "z?",
         ] {
-            let regex = Regex::new(pattern).unwrap();
+            let CompileResult::Ok(CompiledPattern::Regex {
+                compiled: regex, ..
+            }) = pattern_compile::compile(pattern, CompileOpts::default())
+            else {
+                panic!("expected a regex: {pattern}");
+            };
             assert!(crate::large_read::regex_is_line_local(&regex), "{pattern}");
             matchers.push(SearchMatcher::Regex(regex));
         }

@@ -243,6 +243,7 @@ fn configured_context_with_diagnostics_timeout_and_callgraph(
 mod coverage;
 #[path = "inspect_command_test/external_diagnostics.rs"]
 mod external_diagnostics;
+mod kotlin_diagnostics;
 #[path = "inspect_command_test/phase_timings.rs"]
 mod phase_timings;
 #[path = "inspect_command_test/python_content.rs"]
@@ -2633,55 +2634,6 @@ fn scoped_blocking_inspect_opens_scoped_files_for_a_push_only_server() {
         ctx.lsp().get_diagnostics_for_file(&lib).len(),
         2,
         "the close reply erased the collected diagnostics"
-    );
-}
-
-#[test]
-fn scoped_kotlin_inspect_certifies_unversioned_pushes_after_open_and_edit() {
-    let (_temp, root) = fixture_project();
-    write_file(
-        &root,
-        "settings.gradle",
-        "rootProject.name = 'diagnostics-fixture'\n",
-    );
-    let text = "fun main() { val n = 1 }\n";
-    let file = crate::helpers::canonicalize_like_product(&write_file(&root, "main.kt", text));
-    let ctx = configured_context(&root);
-    ctx.lsp()
-        .override_binary(ServerKind::KotlinLs, fake_server_path());
-    ctx.lsp()
-        .set_extra_env("AFT_FAKE_LSP_UNVERSIONED_PUSH", "1");
-    // kotlin-language-server constructs PublishDiagnosticsParams(uri,
-    // diagnostics) without a version and advertises no diagnostic provider.
-    // Keep the document open so this test isolates text sync, not close replies.
-    open_with_lsp(&ctx, &file, text);
-    let before = scoped_diagnostics_inspect(&ctx, "kotlin-unversioned-open", "main.kt");
-    assert_eq!(before["complete"], true, "{before:#}");
-    assert!(ctx.lsp().has_authoritative_report_for_file(&file));
-
-    edit_match_as_opencode(&ctx, "kotlin-unversioned-edit", &file, "n = 1", "n = 2");
-    let after = scoped_diagnostics_inspect(&ctx, "kotlin-unversioned-after", "main.kt");
-    assert_eq!(after["complete"], true, "{after:#}");
-    assert!(ctx.lsp().has_authoritative_report_for_file(&file));
-    assert!(ctx
-        .lsp()
-        .diagnostics_store_for_test()
-        .entries_for_file(&file)
-        .iter()
-        .any(|(key, entry)| key.kind == ServerKind::KotlinLs
-            && entry.from_receive_order
-            && !entry.from_document_pull));
-    assert!(
-        diagnostic_messages_for(&after, "main.kt")
-            .iter()
-            .any(|message| message == "test diagnostic after change"),
-        "{after:#}"
-    );
-
-    fs::write(&file, "fun main() { val n = 3 }\n").unwrap();
-    assert!(
-        !ctx.lsp().has_authoritative_report_for_file(&file),
-        "a later outside write invalidates even a receive-ordered certificate"
     );
 }
 
@@ -6660,6 +6612,9 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
         "Cargo.lock",
         "version = 4\n[[package]]\nname = \"saved-check\"\nversion = \"0.1.0\"\n",
     );
+    let release = temp.path().join("release-live-check");
+    let _release_on_drop = crate::helpers::ReleaseOnDrop::new(&release);
+    fs::write(&release, []).unwrap();
     let trace = aft::lsp::CompletedRustCheckTrace::start(&root);
     let new_context = || {
         crate::helpers::disable_in_process_file_watcher();
@@ -6687,8 +6642,14 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
             .override_binary(ServerKind::Rust, fake_server_path());
         ctx.lsp()
             .set_extra_env("AFT_FAKE_LSP_PROXY", "rust-analyzer");
+        // Keep launch inputs identical on restart; only the gate file changes.
+        ctx.lsp().set_extra_env(
+            "AFT_FAKE_LSP_PROXY_CHECK_RELEASE_FILE",
+            release.to_str().unwrap(),
+        );
+        // The on-disk fingerprint allows for coarse timestamps at check BEGIN.
         ctx.lsp()
-            .set_extra_env("AFT_FAKE_LSP_PROXY_CHECK_DELAY_MS", "45000");
+            .set_extra_env("AFT_FAKE_LSP_PROXY_CHECK_DELAY_MS", "3000");
         enable_automatic_rust_checks(&ctx);
         ctx
     };
@@ -6707,44 +6668,27 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
         .unwrap_or_else(|error| panic!("{error}\nRust check timeline:\n{trace}"));
     let file = root.join("src/lib.rs");
     drop(ctx);
+    fs::remove_file(&release).unwrap();
     let ctx = new_context();
-    rust_readiness::wait_for_rust_server_startup(&ctx, &file);
-    let started = std::time::Instant::now();
+    // Let indexing settle, but hold the live check so only saved evidence can answer.
+    rust_readiness::wait_for_rust_server_quiescence(&ctx, &file);
     let cold = scoped_diagnostics_inspect(&ctx, "saved-cold", "src");
     assert!(
         rust_readiness::has_saved_compiler_check(&cold["summary"]["diagnostics"]),
-        "{cold:#}"
+        "{cold:#}\nRust check timeline:\n{trace}"
     );
-    // A clean saved check adds no rows; rust-analyzer may still be indexing.
+    // A clean saved check adds no compiler rows.
     assert!(
         cold["details"]["diagnostics"]
             .as_array()
             .is_some_and(Vec::is_empty),
         "{cold:#}"
     );
-    assert!(started.elapsed() < Duration::from_secs(30));
     // A cold request after an edit cannot reuse the previous clean check.
     drop(ctx);
     write_file(&root, "src/lib.rs", "pub fn answer() -> u8 { unknown }\n");
     let ctx = new_context();
-    let config = ctx.config();
-    rust_readiness::wait_for_rust_server_startup(&ctx, &file);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-    loop {
-        ctx.lsp().drain_events();
-        if ctx
-            .lsp()
-            .client_for_file(&file, &config)
-            .is_some_and(|client| !client.diagnostics_are_provisional())
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "real analyzer did not finish indexing"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    rust_readiness::wait_for_rust_server_quiescence(&ctx, &file);
     let changed = scoped_diagnostics_inspect(&ctx, "saved-changed", "src");
     assert!(
         !changed["summary"]["diagnostics"]["notes"]
@@ -6753,9 +6697,11 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
         "{changed:#}"
     );
     assert!(reported_check_still_running(&changed), "{changed:#}");
+    fs::write(&release, []).unwrap();
     // The unresolved name produces one compiler error, independent of native analysis.
     let expected_errors = 1;
     // This context has no daemon maintenance loop to drain the remaining Rust check events.
+    let deadline = Instant::now() + Duration::from_secs(180);
     while completed_rust_check_record(&storage, expected_errors).is_none() {
         assert!(
             Instant::now() < deadline,
@@ -6766,14 +6712,13 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
         thread::sleep(Duration::from_millis(50));
     }
     drop(ctx);
+    fs::remove_file(&release).unwrap();
     let ctx = new_context();
-    rust_readiness::wait_for_rust_server_startup(&ctx, &file);
-    let started = std::time::Instant::now();
+    rust_readiness::wait_for_rust_server_quiescence(&ctx, &file);
     let restored_errors = scoped_diagnostics_inspect(&ctx, "saved-errors-cold", "src");
-    let restored_elapsed = started.elapsed();
     assert!(
         rust_readiness::has_saved_compiler_check(&restored_errors["summary"]["diagnostics"]),
-        "{restored_errors:#}"
+        "{restored_errors:#}\nRust check timeline:\n{trace}"
     );
     assert_eq!(
         restored_errors["details"]["diagnostics"]
@@ -6785,7 +6730,6 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
         expected_errors,
         "{restored_errors:#}"
     );
-    assert!(restored_elapsed < std::time::Duration::from_secs(30)); // not the 45 s live check
 }
 
 #[path = "inspect_command_test/rust_readiness.rs"]

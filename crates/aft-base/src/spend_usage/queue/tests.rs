@@ -11,7 +11,7 @@ fn spend_usage_event() -> Event {
     let mut event = Provider::from_endpoint(
         &endpoint,
         "configured-model",
-        Some("key-entry"),
+        Some("apikey:openai"),
         WorkClass::Embedding,
     )
     .unwrap()
@@ -27,12 +27,11 @@ fn spend_usage_wire_body_matches_golden_and_omits_unknown_quantity() {
     let mut event = spend_usage_event();
     event.measurements[0].quantity_units = Some(12);
     event.measurements[0].quantity_exponent = Some(0);
-    assert_eq!(request_body(&event), br#"{"method":"spend.event.ingest","params":{"account_ref":"key-entry","charge_basis":"metered_api","measurements":[{"kind":"billed","quantity_exponent":0,"quantity_units":12,"role":"input","source":"provider","unit":"token"}],"model":"configured-model","occurred_at_ms":1767268928000,"owner":{"agent_id":"head-a","project_id":"project-b"},"producer":"aft","producer_ref":"aft:recorded-ref","provider":"openai","work_class":"embedding"}}"#);
+    assert_eq!(request_body(&event), br#"{"method":"spend.event.ingest","params":{"account_ref":"apikey:openai","auth_selection":"apikey:openai","measurements":[{"kind":"billed","quantity_exponent":0,"quantity_units":12,"role":"input","source":"provider","unit":"token"}],"model":"configured-model","occurred_at_ms":1767268928000,"owner":{"agent_id":"head-a","project_id":"project-b"},"producer":"aft","producer_ref":"aft:recorded-ref","provider":"openai","work_class":"embedding"}}"#);
 
     event.measurements[0].quantity_units = None;
     event.measurements[0].quantity_exponent = None;
     event.owner = Owner::default();
-    event.account_ref = None;
     let request: Value = serde_json::from_slice(&request_body(&event)).unwrap();
     assert_eq!(
         request["params"]["measurements"][0],
@@ -41,7 +40,44 @@ fn spend_usage_wire_body_matches_golden_and_omits_unknown_quantity() {
         })
     );
     assert!(request["params"].get("owner").is_none());
+    // The Spending Tracker values each call from the vault's record for the
+    // paying sign-in, so the producer must not claim a charge basis at all.
+    assert!(request["params"].get("charge_basis").is_none());
+}
+
+#[test]
+fn spend_usage_key_outside_the_vault_sends_no_credential_fields() {
+    let endpoint = url::Url::parse("https://api.openai.com/v1/embeddings").unwrap();
+    let event = Provider::from_endpoint(&endpoint, "model", None, WorkClass::Embedding)
+        .unwrap()
+        .begin(Owner::default())
+        .unwrap();
+    let request: Value = serde_json::from_slice(&request_body(&event)).unwrap();
     assert!(request["params"].get("account_ref").is_none());
+    assert!(request["params"].get("auth_selection").is_none());
+}
+
+#[test]
+fn spend_usage_rerank_wire_body_matches_golden() {
+    let endpoint = url::Url::parse("https://api.voyageai.com/v1/rerank").unwrap();
+    let owner = Owner {
+        agent_id: Some("fixture-agent".into()),
+        project_id: None,
+    };
+    let mut event = Provider::from_endpoint(
+        &endpoint,
+        "configured-model",
+        Some("apikey:voyage"),
+        WorkClass::Rerank,
+    )
+    .unwrap()
+    .begin(owner)
+    .unwrap();
+    event.producer_ref = "aft:recorded-ref".into();
+    event.occurred_at_ms = 1767268928000;
+    event.measurements[0].quantity_units = Some(42);
+    event.measurements[0].quantity_exponent = Some(0);
+    assert_eq!(request_body(&event), br#"{"method":"spend.event.ingest","params":{"account_ref":"apikey:voyage","auth_selection":"apikey:voyage","measurements":[{"kind":"billed","quantity_exponent":0,"quantity_units":42,"role":"input","source":"provider","unit":"token"}],"model":"configured-model","occurred_at_ms":1767268928000,"owner":{"agent_id":"fixture-agent"},"producer":"aft","producer_ref":"aft:recorded-ref","provider":"voyage","work_class":"rerank"}}"#);
 }
 
 #[test]

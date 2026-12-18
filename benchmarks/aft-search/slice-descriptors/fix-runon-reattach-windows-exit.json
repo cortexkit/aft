@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "readiness",
+  "fixtures": ["harness-goldens"],
+  "note": "Preserves a Windows exit code when a remote task reattaches without an acceptance record. No search routing or ranking changes."
+}

@@ -18,30 +18,30 @@ use super::{legacy_file_path_digests, served_tools, CallerRole, CatalogPreset, S
 const PUBLISH_TOOL_VERSIONS: bool = true;
 const INITIAL: ToolVersion = ToolVersion::new(1, 0, 0);
 const VERSIONS: &[(&str, ToolVersion)] = &[
-    ("ast_replace", INITIAL),
-    ("ast_search", INITIAL),
+    ("ast_replace", ToolVersion::new(1, 1, 0)),
+    ("ast_search", ToolVersion::new(1, 1, 0)),
     // Bash briefly served major 2 and rolled it back. Do not revive its pins.
-    ("bash", ToolVersion::new(3, 0, 0)),
+    ("bash", ToolVersion::new(3, 1, 0)),
     ("bash_kill", INITIAL),
     ("bash_status", INITIAL),
     ("bash_watch", ToolVersion::new(1, 1, 0)),
     ("bash_write", INITIAL),
-    ("callgraph", INITIAL),
-    ("conflicts", ToolVersion::new(1, 1, 0)),
-    ("delete", INITIAL),
+    ("callgraph", ToolVersion::new(1, 1, 0)),
+    ("conflicts", ToolVersion::new(1, 2, 0)),
+    ("delete", ToolVersion::new(1, 1, 0)),
     ("edit", ToolVersion::new(1, 1, 0)),
     ("glob", ToolVersion::new(1, 1, 0)),
     ("grep", ToolVersion::new(1, 1, 0)),
-    ("inspect", ToolVersion::new(1, 2, 0)),
-    ("move", INITIAL),
-    ("outline", ToolVersion::new(1, 1, 0)),
+    ("inspect", ToolVersion::new(1, 3, 0)),
+    ("move", ToolVersion::new(1, 1, 0)),
+    ("outline", ToolVersion::new(1, 2, 0)),
     ("patch", ToolVersion::new(1, 2, 0)),
     ("powershell", ToolVersion::new(2, 0, 0)),
     ("read", INITIAL),
-    ("safety", INITIAL),
-    ("search", ToolVersion::new(1, 2, 0)),
+    ("safety", ToolVersion::new(1, 1, 0)),
+    ("search", ToolVersion::new(1, 4, 0)),
     ("write", INITIAL),
-    ("zoom", INITIAL),
+    ("zoom", ToolVersion::new(1, 1, 0)),
 ];
 
 // This history is frozen independently of today's schemas and version table.

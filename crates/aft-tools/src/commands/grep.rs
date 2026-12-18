@@ -315,6 +315,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     let walk_incomplete = result.walk_truncated
         || result.skipped_foreign_mounts > 0
         || !result.index_read_gaps.is_empty();
+    let scan_incomplete = result.scan_deadline_reached;
     let scope_presence = phases
         .indexed_scope_has_files
         .or_else(|| {
@@ -323,9 +324,13 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             })
         })
         .or_else(|| {
-            // A stopped walk cannot prove absence. Probing again can consume
-            // the reply budget and replace the results it already found.
-            (!walk_incomplete)
+            // A stopped walk or scan cannot prove absence. Probing again can
+            // consume the reply budget and replace the results already found.
+            (scan_incomplete && (!file_roots.is_empty() || result.files_searched > 0))
+                .then_some(true)
+        })
+        .or_else(|| {
+            (!walk_incomplete && !scan_incomplete)
                 .then(|| grep_executor::scope_has_files(&scope, &filters))
                 .flatten()
         });
@@ -745,7 +750,11 @@ pub(crate) fn grep_footer_tags(result: &GrepResult) -> String {
 /// "no match anywhere" or "the walk never got there".
 fn grep_tool_footer(result: &GrepResult, display_status: IndexStatus) -> String {
     let found = found_matches_phrase(result.total_matches, result.files_with_matches);
-    let cap_note = if result.truncated { " (capped)" } else { "" };
+    let cap_note = if result.truncated || result.scan_deadline_reached {
+        " (capped)"
+    } else {
+        ""
+    };
     if display_status == IndexStatus::Ready {
         return format!("{found}{cap_note}");
     }
@@ -2320,6 +2329,20 @@ mod tests {
 
     fn root() -> PathBuf {
         PathBuf::from("/project")
+    }
+
+    #[test]
+    fn grep_deadline_marks_a_zero_match_footer_as_capped() {
+        let mut result = grep_result(Vec::new(), 0, 1, 0, IndexStatus::Fallback, false);
+        result.scan_deadline_reached = true;
+        assert_eq!(
+            grep_tool_footer(&result, IndexStatus::Fallback),
+            "Found 0 matches in 0 files (capped) [index: fallback; incomplete: stopped at the 10-second time budget]"
+        );
+        assert_eq!(
+            grep_tool_footer(&result, IndexStatus::Ready),
+            "Found 0 matches in 0 files (capped)"
+        );
     }
 
     #[test]

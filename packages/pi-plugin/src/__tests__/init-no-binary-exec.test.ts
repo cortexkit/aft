@@ -184,6 +184,28 @@ describe.serial.skipIf(process.platform === "win32")(
       expect(existsSync(execLog)).toBe(false);
     });
 
+    test("missing binary instructions tell Pi users to install aft-pi", async () => {
+      rmSync(cachedAft, { force: true });
+      spyOn(globalThis, "fetch").mockImplementation(async () => {
+        return new Response(null, { status: 404 });
+      });
+      const pi = makePi();
+      let read: Parameters<typeof pi.registerTool>[0] | undefined;
+      pi.registerTool = (tool) => {
+        if (tool.name === "read") read = tool;
+      };
+      await (await loadPlugin())(pi);
+      if (!read) throw new Error("Pi did not register read");
+      await expect(
+        read.execute("call", { path: "file.txt" }, undefined, undefined, {
+          cwd: process.cwd(),
+          hasUI: false,
+        } as Parameters<typeof read.execute>[4]),
+      ).rejects.toThrow(
+        "  npm install @cortexkit/aft-pi        # installs platform-specific binary via npm",
+      );
+    });
+
     test("a cold-cache factory registers tools without binary resolution, downloads or migration", async () => {
       rmSync(join(tempDir, "cache", "aft", "bin"), { recursive: true, force: true });
       const started: string[] = [];

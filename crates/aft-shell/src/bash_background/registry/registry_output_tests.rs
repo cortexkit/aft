@@ -385,13 +385,17 @@ fn recovery_marker_pages_stdout_when_artifacts_are_unreadable() {
 
 #[test]
 fn recovery_marker_pages_both_streams_as_retained_when_prefix_is_lost() {
-    let recovery = unreadable_recovery(true, 4096);
-    let marker = recovery_marker(&recovery).expect("disk truncation must emit marker");
-    assert_eq!(
-        marker,
-        r#"[truncated output, truncated 4096 bytes from saved output prefix; retained output: use bash_status({taskId: "bash-test", outputOffset: 0, stderrOffset: 0})]"#
-    );
-    assert!(is_recovery_marker(&marker));
+    for (harness, expected) in [
+        ("opencode", r#"bash_status({taskId: "bash-test", outputOffset: 0, stderrOffset: 0})"#),
+        ("pi", r#"bash_status({task_id: "bash-test", output_offset: 0, stderr_offset: 0})"#),
+        ("runner", r#"bash_status({taskId: "bash-test", outputOffset: 0, stderrOffset: 0})"#),
+    ] {
+        let mut recovery = unreadable_recovery(true, 4096);
+        recovery.artifact_access.hint_names = BashHintNames::for_harness_label(harness);
+        let marker = recovery_marker(&recovery).expect("disk truncation must emit marker");
+        assert_eq!(marker, format!("[truncated output, truncated 4096 bytes from saved output prefix; retained output: use {expected}]"));
+        assert!(is_recovery_marker(&marker));
+    }
 }
 
 fn unreadable_recovery(include_stderr_path: bool, prefix_bytes: u64) -> RecoveryContext {
@@ -409,6 +413,7 @@ fn unreadable_recovery(include_stderr_path: bool, prefix_bytes: u64) -> Recovery
         artifact_access: ArtifactRecoveryAccess {
             task_id: "bash-test".to_string(),
             readable: false,
+            hint_names: BashHintNames::CATALOG,
         },
         failed_exit: false,
     }
@@ -430,6 +435,7 @@ fn recovery_marker_reports_disk_prefix_truncation_as_retained_output() {
         artifact_access: ArtifactRecoveryAccess {
             task_id: "bash-test".to_string(),
             readable: true,
+            hint_names: BashHintNames::CATALOG,
         },
         failed_exit: false,
     };

@@ -180,6 +180,8 @@ function createVersionMismatchHandler(
   };
 }
 
+const PLUGIN_PACKAGE_NAME = "@cortexkit/aft-pi";
+
 /** Plugin version from package.json. */
 const PLUGIN_VERSION: string = (() => {
   try {
@@ -465,6 +467,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     ...resolveBridgePoolTransportOptions(config),
     errorPrefix: "[aft-pi]",
     minVersion: PLUGIN_VERSION,
+    pluginPackageName: PLUGIN_PACKAGE_NAME,
     onVersionMismatch: createVersionMismatchHandler(() => pool),
     onConfigureWarnings: ({ projectRoot, sessionId, client, warnings, configDroppedKeys }) => {
       const bridge = pool.getActiveBridgeForRoot(projectRoot);
@@ -537,7 +540,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         binaryPath =
           replacementBinaryPath ??
           (!explicitBinary ? findBinarySync(PLUGIN_VERSION) : null) ??
-          (await findBinary(PLUGIN_VERSION));
+          (await findBinary(PLUGIN_VERSION, PLUGIN_PACKAGE_NAME));
       }
       return createAftTransportPool({
         harness: "pi",

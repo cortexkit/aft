@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["callgraph-refresh-memory"],
+  "note": "The call-graph refresh memory guard measures the refresh's own heap allocations instead of the whole process footprint. Search ranking and routing are unchanged."
+}

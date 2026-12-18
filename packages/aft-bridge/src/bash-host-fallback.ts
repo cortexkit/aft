@@ -12,7 +12,8 @@ export const BASH_HOST_FALLBACK_MAX_TIMEOUT_MS = 10 * 60 * 1000;
 export const BASH_HOST_FALLBACK_REFUSAL = "AFT module connection is down";
 
 /** The Bash `description` prompt shared by the OpenCode and Pi plugins and the generated catalog. */
-export const BASH_DESCRIPTION = "Human-readable description shown in UI (5-10 words)";
+export const BASH_DESCRIPTION =
+  'What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example "Running the search tests".';
 
 // Agent-visible text, approved by Ufuk; change it only with his approval.
 const BASH_RUNON_MEMORY_DESCRIPTION =

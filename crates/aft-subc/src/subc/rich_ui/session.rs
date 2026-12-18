@@ -368,6 +368,7 @@ pub(in crate::subc) async fn submit(
                 &args,
                 &identity.project_root,
             );
+            format.reply_tool_names = crate::host_tool_names::ReplyToolNames::Bare;
             format.worker_session = false;
             let tool_ctx = ToolCallContext {
                 project_root: identity.project_root.clone(),

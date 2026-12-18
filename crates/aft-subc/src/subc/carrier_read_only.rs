@@ -133,8 +133,8 @@ fn blocked_target_kind(name: &str, arguments: &Value) -> Option<&'static str> {
     })
 }
 
-/// The public catalog spells navigation tools with `aft_`; the command core
-/// and v1 schema validators use the corresponding bare names.
+/// Accept navigation names from older catalogs alongside the bare
+/// names used by current catalogs and v1 schema validators.
 pub(super) fn internal_name(name: &str) -> &str {
     match name {
         "aft_outline" => "outline",

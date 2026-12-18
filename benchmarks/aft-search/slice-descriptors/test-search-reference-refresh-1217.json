@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens", "profile-grammar"],
+  "note": "Re-records the unchanged main binary's search output after #1925 put declarations before mentions and limited exact labels to literal matches. No search code or benchmark inputs change."
+}

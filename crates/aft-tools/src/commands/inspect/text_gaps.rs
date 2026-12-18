@@ -89,9 +89,25 @@ pub(in crate::commands) fn joined(values: &[impl AsRef<str>], conjunction: &str)
 
 pub(super) fn scoped_skip_line(categories: &[&str]) -> String {
     format!(
-        "{}: not checked for this scope; run aft_inspect without scope.",
-        joined(categories, "and")
+        "{}: not checked for this scope; run {inspect} without scope.",
+        joined(categories, "and"),
+        inspect = aft_base::host_tool_names::reply_tool_name("aft_inspect")
     )
+}
+
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_scoped_inspect_advice() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let inspect = if bare { "inspect" } else { "aft_inspect" };
+            assert_eq!(
+                super::scoped_skip_line(&["Complexity"]),
+                format!("Complexity: not checked for this scope; run {inspect} without scope."),
+                "{catalog}"
+            );
+        });
+    }
 }
 
 fn ranked(gaps: &[Gap]) -> Option<&Gap> {

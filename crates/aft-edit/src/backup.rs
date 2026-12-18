@@ -30,6 +30,7 @@ mod status_inventory_tests;
 use capture_reads::read_captured_content;
 #[cfg(any(test, feature = "test-support"))]
 pub use capture_reads::{capture_read_count, reset_capture_read_count};
+pub use post_state::external_change_warning;
 use post_state::PostStateDurability;
 #[doc(hidden)]
 pub use status_inventory::StatusInventory;
@@ -884,13 +885,6 @@ fn refuse_external_change(paths: &[PathBuf]) -> Result<String, AftError> {
                 .join(", ")
         ),
     })
-}
-
-pub fn external_change_warning(checkpoint: &str) -> String {
-    format!(
-        "The file had changed outside AFT; its content was saved as checkpoint '{checkpoint}' \
-         (aft_safety restore name={checkpoint}) before undoing."
-    )
 }
 
 /// True when undoing `top` would overwrite content AFT did not leave there:

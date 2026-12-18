@@ -32,8 +32,8 @@ use crate::read_policy::ReadPolicy;
 use crate::search_index::{
     build_path_filters, decompose_grep_pattern, resolve_search_scope,
     sort_grep_matches_by_mtime_desc, sort_walked_paths_by_mtime_desc, GrepMatch, GrepPathExclusion,
-    GrepQueryPhaseTimings, GrepResult, GrepScanOrder, IndexStatus, PathFilters, RegexQuery,
-    WalkBound,
+    GrepQueryPhaseTimings, GrepResult, GrepScanDeadline, GrepScanOrder, IndexStatus, PathFilters,
+    RegexQuery, WalkBound,
 };
 
 /// Maximum files enumerated during filesystem search fallback walks.
@@ -1605,6 +1605,26 @@ fn grep_explicit_file_with_output(
     authorized_task_artifact: bool,
 ) -> GrepResult {
     let _io_scope = crate::bounded_io::enter_if_absent(FALLBACK_WALK_BUDGET);
+    // A named file uses the request's remaining time, not a fresh walk budget.
+    let deadline = GrepScanDeadline::after(FALLBACK_WALK_BUDGET);
+    grep_explicit_file_until(
+        file,
+        pattern,
+        max_results,
+        index_status,
+        authorized_task_artifact,
+        &deadline,
+    )
+}
+
+fn grep_explicit_file_until(
+    file: &Path,
+    pattern: &CompiledPattern,
+    max_results: usize,
+    index_status: IndexStatus,
+    authorized_task_artifact: bool,
+    deadline: &GrepScanDeadline,
+) -> GrepResult {
     let total_matches = AtomicUsize::new(0);
     let files_searched = AtomicUsize::new(0);
     let files_with_matches = AtomicUsize::new(0);
@@ -1612,10 +1632,6 @@ fn grep_explicit_file_with_output(
     let engine_capped = AtomicBool::new(false);
     let stop_after = max_results.saturating_mul(2);
     let job_cancellation = crate::executor::current_job_cancellation();
-    // A single named file gets the walk's time budget too: one huge file
-    // with a slow pattern must not hold the request open indefinitely.
-    let deadline = Instant::now() + FALLBACK_WALK_BUDGET;
-
     let matches = fallback_search_file(
         &file.to_path_buf(),
         pattern,
@@ -1627,7 +1643,7 @@ fn grep_explicit_file_with_output(
         &truncated,
         &engine_capped,
         job_cancellation.as_ref(),
-        Some(deadline),
+        deadline,
         authorized_task_artifact,
     );
     let engine_capped = engine_capped.load(Ordering::Relaxed);
@@ -1647,7 +1663,7 @@ fn grep_explicit_file_with_output(
         walk_truncated: false,
         skipped_foreign_mounts: 0,
         missing_on_disk: 0,
-        scan_deadline_reached: engine_capped && Instant::now() >= deadline,
+        scan_deadline_reached: deadline.reached(),
         files_read_directly: files_searched,
         walk_bound: None,
     }
@@ -3046,7 +3062,7 @@ fn fallback_grep_with_limits_counted(
     let engine_capped = AtomicBool::new(false);
     let stop_after = max_results.saturating_mul(2);
     let stop_scan = Arc::new(AtomicBool::new(false));
-    let scan_deadline = Instant::now() + budget;
+    let scan_deadline = GrepScanDeadline::after(budget);
     let job_cancellation = crate::executor::current_job_cancellation();
 
     let mut matches = Vec::new();
@@ -3080,7 +3096,7 @@ fn fallback_grep_with_limits_counted(
                             "grep scan worker lost the confinement fence"
                         );
                         if stop_scan.load(Ordering::Relaxed)
-                            || Instant::now() >= scan_deadline
+                            || scan_deadline.passed()
                             || job_cancellation
                                 .as_ref()
                                 .is_some_and(|token| token.cancel_requested_before_commit())
@@ -3098,7 +3114,7 @@ fn fallback_grep_with_limits_counted(
                             &truncated,
                             &engine_capped,
                             job_cancellation.as_ref(),
-                            Some(scan_deadline),
+                            &scan_deadline,
                             false,
                         );
                         if let Some(token) = &job_cancellation {
@@ -3129,7 +3145,7 @@ fn fallback_grep_with_limits_counted(
         budget,
         &mut |path: &PathBuf, single_name| {
             if stop_scan.load(Ordering::Relaxed)
-                || (can_read.is_some() && Instant::now() >= scan_deadline)
+                || (can_read.is_some() && scan_deadline.passed())
                 || can_read.is_some_and(|check| !check(path, single_name))
             {
                 return;
@@ -3160,7 +3176,7 @@ fn fallback_grep_with_limits_counted(
     let batches = ordered.chunks(crate::search_index::PATH_ORDER_BATCH_FILES);
     let batch_count = batches.len();
     for (batch_index, batch) in batches.enumerate() {
-        if Instant::now() >= scan_deadline
+        if scan_deadline.passed()
             || job_cancellation
                 .as_ref()
                 .is_some_and(|token| token.cancel_requested_before_commit())
@@ -3188,7 +3204,7 @@ fn fallback_grep_with_limits_counted(
                 &file_truncated,
                 &engine_capped,
                 job_cancellation.as_ref(),
-                Some(scan_deadline),
+                &scan_deadline,
                 false,
             );
             total_matches.fetch_add(file_matches.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -3242,7 +3258,7 @@ fn fallback_grep_with_limits_counted(
                 &file_truncated,
                 &engine_capped,
                 job_cancellation.as_ref(),
-                Some(scan_deadline),
+                &scan_deadline,
                 false,
             );
             // The batch counted `allowance + 1` matches for it.
@@ -3276,7 +3292,7 @@ fn fallback_grep_with_limits_counted(
     }
     *counts = progress.counts;
     let mut walk_bound = progress.bound;
-    if Instant::now() >= scan_deadline {
+    if scan_deadline.passed() {
         // Files handed to the search after the deadline were skipped, so the
         // walk is incomplete even when its own loop finished.
         walk_bound = walk_bound.or(Some(WalkBound::TimeBudget));
@@ -3318,10 +3334,10 @@ fn fallback_search_file(
     truncated: &AtomicBool,
     engine_capped: &AtomicBool,
     job_cancellation: Option<&crate::executor::JobCancellation>,
-    deadline: Option<Instant>,
+    deadline: &GrepScanDeadline,
     authorized_task_artifact: bool,
 ) -> Vec<GrepMatch> {
-    if deadline.is_some_and(|deadline| Instant::now() >= deadline)
+    if deadline.passed()
         || should_stop_fallback_search(truncated, total_matches, stop_after, job_cancellation)
     {
         engine_capped.store(true, Ordering::Relaxed);
@@ -3330,7 +3346,7 @@ fn fallback_search_file(
 
     let opened = match crate::search_index::open_grep_file(
         file,
-        deadline,
+        deadline.read_at,
         authorized_task_artifact,
         crate::large_read::Site::GrepFallback,
         || fallback_line_matcher(pattern).is_some(),
@@ -3338,6 +3354,7 @@ fn fallback_search_file(
         Ok(opened) => opened,
         Err(error) => {
             if error.kind() == std::io::ErrorKind::TimedOut {
+                deadline.mark_reached();
                 engine_capped.store(true, Ordering::Relaxed);
             }
             if !crate::large_read::is_ceiling_error(&error)
@@ -3376,54 +3393,38 @@ fn fallback_search_file(
 
     let mut state = FallbackScan::default();
     let mut lines = crate::large_read::WholeLines::fallback(&content);
-    let mut visit = |lines: &mut dyn ScanLines, start: usize, end: usize| {
-        state.visit(
-            lines,
-            file,
-            start,
-            end,
-            max_results,
-            stop_after,
-            total_matches,
-            truncated,
-            engine_capped,
-            job_cancellation,
-            deadline,
+    let visit = |start, end| {
+        !matches!(
+            state.visit(
+                &mut lines,
+                file,
+                start,
+                end,
+                max_results,
+                stop_after,
+                total_matches,
+                truncated,
+                engine_capped,
+                job_cancellation,
+                deadline,
+            ),
+            MatchVisit::Stop
         )
+    };
+    let stop = || {
+        let stop = deadline.passed()
+            || should_stop_fallback_search(truncated, total_matches, stop_after, job_cancellation);
+        if stop {
+            engine_capped.store(true, Ordering::Relaxed);
+        }
+        stop
     };
     match pattern {
         CompiledPattern::Literal(literal) => {
-            if !literal.needle.contains(&b'\n') {
-                let search_content;
-                let haystack = if literal.case_insensitive_ascii {
-                    search_content = content.to_ascii_lowercase();
-                    search_content.as_slice()
-                } else {
-                    content.as_slice()
-                };
-                let finder = memchr::memmem::Finder::new(&literal.needle);
-                let mut start = 0usize;
-                while start <= haystack.len() {
-                    let Some(position) = finder.find(&haystack[start..]) else {
-                        break;
-                    };
-                    let offset = start + position;
-                    start = match visit(&mut lines, offset, offset + literal.needle.len()) {
-                        MatchVisit::Stop => break,
-                        MatchVisit::SameLine => offset + 1,
-                        MatchVisit::Recorded { next_line_start } => next_line_start.max(offset + 1),
-                    };
-                }
-            }
+            literal.for_each_line_match(&content, stop, visit);
         }
         CompiledPattern::Regex { compiled, .. } => {
-            crate::pattern_compile::for_each_line_match(
-                compiled,
-                &content,
-                |match_start, match_end| {
-                    !matches!(visit(&mut lines, match_start, match_end), MatchVisit::Stop)
-                },
-            );
+            compiled.for_each_line_match(&content, stop, visit);
         }
     }
     state.finish(files_with_matches)
@@ -3472,9 +3473,9 @@ impl FallbackScan {
         truncated: &AtomicBool,
         engine_capped: &AtomicBool,
         job_cancellation: Option<&crate::executor::JobCancellation>,
-        deadline: Option<Instant>,
+        deadline: &GrepScanDeadline,
     ) -> MatchVisit {
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        if deadline.passed()
             || should_stop_fallback_search(truncated, total_matches, stop_after, job_cancellation)
         {
             engine_capped.store(true, Ordering::Relaxed);
@@ -3587,7 +3588,7 @@ fn fallback_search_file_streamed(
     truncated: &AtomicBool,
     engine_capped: &AtomicBool,
     job_cancellation: Option<&crate::executor::JobCancellation>,
-    deadline: Option<Instant>,
+    deadline: &GrepScanDeadline,
 ) -> Vec<GrepMatch> {
     let Some(matcher) = fallback_line_matcher(pattern) else {
         return Vec::new();
@@ -3612,7 +3613,7 @@ fn fallback_search_file_streamed(
             if valid_utf8 {
                 valid_utf8 = utf8.feed(bytes, |_| {});
             }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            if deadline.passed() {
                 return Some(crate::large_read::ScanEnd::Interrupted(
                     crate::large_read::Interrupted::Deadline,
                 ));
@@ -3656,7 +3657,7 @@ fn fallback_search_file_streamed(
                 remaining,
                 &mut utf8,
                 &mut valid_utf8,
-                deadline,
+                deadline.read_at,
                 job_cancellation,
                 &mut read,
             )
@@ -3671,14 +3672,22 @@ fn fallback_search_file_streamed(
     // Counted once every byte this file needed was read.
     crate::large_read::record(crate::large_read::Site::GrepFallback, size, read);
     match scan {
+        Ok(crate::large_read::ScanEnd::Finished) if deadline.passed() => {
+            engine_capped.store(true, Ordering::Relaxed);
+            return Vec::new();
+        }
         Ok(crate::large_read::ScanEnd::Finished | crate::large_read::ScanEnd::Stopped) => {}
-        Ok(crate::large_read::ScanEnd::Interrupted(_)) => {
+        Ok(crate::large_read::ScanEnd::Interrupted(reason)) => {
+            if reason == crate::large_read::Interrupted::Deadline {
+                deadline.mark_reached();
+            }
             engine_capped.store(true, Ordering::Relaxed);
             return Vec::new();
         }
         Err(error) if crate::large_read::is_ceiling_error(&error) => {}
         Err(error) => {
             if error.kind() == std::io::ErrorKind::TimedOut {
+                deadline.mark_reached();
                 engine_capped.store(true, Ordering::Relaxed);
             }
             crate::bounded_io::note_skipped_file(file, &error.to_string());
@@ -4095,7 +4104,7 @@ mod tests {
             &AtomicBool::new(false),
             &AtomicBool::new(false),
             None,
-            None,
+            &GrepScanDeadline::at(None, Instant::now),
             false,
         )
     }
@@ -4258,7 +4267,7 @@ mod tests {
                 &truncated,
                 &capped,
                 None,
-                Some(Instant::now() + Duration::from_millis(80)),
+                &GrepScanDeadline::after(Duration::from_millis(80)),
                 false,
             );
             tx.send((
@@ -5227,6 +5236,105 @@ mod tests {
         }
     }
 
+    #[test]
+    fn grep_explicit_log_bounds_negated_regex_prefix_to_each_line() {
+        use std::fmt::Write as _;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("focused-tests.log");
+        let filler = format!("{}\n", "Build output with no test marker. ".repeat(8));
+        let mut content = String::new();
+        for test in 0..194 {
+            for _ in 0..160 {
+                content.push_str(&filler);
+            }
+            if test < 169 {
+                let prefix = if test % 17 == 0 { "\u{200b}" } else { "" };
+                writeln!(
+                    content,
+                    "{prefix}✔ Test name_{test}() passed after 0.005 seconds."
+                )
+                .unwrap();
+            } else {
+                content.push_str("✔ Not a passing test\n");
+            }
+        }
+        std::fs::write(&file, content).expect("write log");
+        let pattern = compiled_regex(r"^[^✘✔↷]*✔ Test .+ passed after");
+
+        let started = Instant::now();
+        let result = grep_explicit_file(&file, &pattern, 200, IndexStatus::Fallback);
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(3), "scan took {elapsed:?}");
+        assert!(!result.scan_deadline_reached);
+        assert_eq!(result.total_matches, 169);
+        assert_eq!(result.matches.len(), 169);
+        assert_eq!(result.matches[0].line, 161);
+        assert_eq!(result.matches[168].line, 169 * 161);
+        assert!(result.matches[0].match_text.starts_with('\u{200b}'));
+    }
+
+    #[test]
+    fn grep_explicit_line_bounds_preserve_file_anchors() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("output.log");
+        std::fs::write(&file, "test\ntest\ntest").expect("write log");
+        for (regex, expected) in [
+            (r"\Atest", 1),
+            (r"test\z", 3),
+            (r"(?-m)^test", 1),
+            (r"(?-m)test$", 3),
+        ] {
+            let result =
+                grep_explicit_file(&file, &compiled_regex(regex), 200, IndexStatus::Fallback);
+            assert_eq!(result.total_matches, 1, "{regex}");
+            assert_eq!(result.matches[0].line, expected, "{regex}");
+        }
+    }
+
+    #[test]
+    fn grep_explicit_scan_deadline_stops_between_nonmatching_lines() {
+        fn scan_now() -> Instant {
+            thread_local! {
+                // Advance the clock only after the open, the first match,
+                // and a line with no match. File reads use real time.
+                static CLOCK: (Instant, std::cell::Cell<u32>) =
+                    (Instant::now() + Duration::from_secs(60), std::cell::Cell::new(0));
+            }
+            CLOCK.with(|(start, checks)| {
+                checks.set(checks.get() + 1);
+                *start + Duration::from_millis(u64::from(checks.get() > 6))
+            })
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("output.log");
+        let content = format!(
+            "✔ Test early\n{}",
+            "Build output with no marker.\n".repeat(32_000)
+        );
+        std::fs::write(&file, content).expect("write log");
+        let deadline = GrepScanDeadline::after_with_clock(Duration::from_millis(1), scan_now);
+        let pattern = compiled_regex(r"^[^✔]*✔ Test .+");
+        let result = grep_explicit_file_until(
+            &file,
+            &pattern,
+            200,
+            IndexStatus::Fallback,
+            false,
+            &deadline,
+        );
+
+        assert_eq!(
+            result.files_searched, 1,
+            "the open and read must have completed"
+        );
+        assert_eq!(result.total_matches, 1);
+        assert_eq!(result.matches[0].line, 1);
+        assert!(result.engine_capped);
+        assert!(result.scan_deadline_reached);
+    }
+
     fn compiled_regex(pattern: &str) -> CompiledPattern {
         match crate::pattern_compile::compile(
             pattern,
@@ -5398,7 +5506,7 @@ mod streamed_fallback_tests {
             &truncated,
             &capped,
             job_cancellation,
-            Some(deadline),
+            &GrepScanDeadline::at(Some(deadline), Instant::now),
             false,
         );
         (
