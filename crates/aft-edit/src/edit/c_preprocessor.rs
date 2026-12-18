@@ -75,7 +75,7 @@ pub(super) fn first_unconditional_error_line(root: Node<'_>, source: &str) -> Op
         if error_site(node, parents.last().copied().unwrap_or(false)) {
             let end = node.end_position();
             let last_row = end.row - usize::from(end.column == 0 && end.row > start.row);
-            errors.push((start, last_row, node.is_missing()));
+            errors.push(start.row..=last_row);
         }
         if cursor.goto_first_child() {
             parents.push(node.is_error());
@@ -88,16 +88,11 @@ pub(super) fn first_unconditional_error_line(root: Node<'_>, source: &str) -> Op
             parents.pop();
         }
     }
-    errors.into_iter().find_map(|(start, last_row, missing)| {
-        // A zero-width insertion at the start of the line after #endif can
-        // belong to syntax that ended in the branch. Real tokens need to be
-        // inside a branch; mere line adjacency is not sufficient.
-        let index = regions.partition_point(|region| *region.end() < start.row);
+    errors.into_iter().find_map(|error| {
+        let index = regions.partition_point(|region| region.end() < error.start());
         let inside = regions
             .get(index)
-            .is_some_and(|region| region.contains(&start.row) && region.contains(&last_row));
-        let after =
-            missing && start.column == 0 && index > 0 && *regions[index - 1].end() + 1 == start.row;
-        (!inside && !after).then_some(start.row + 1)
+            .is_some_and(|region| region.contains(error.start()) && region.contains(error.end()));
+        (!inside).then_some(error.start() + 1)
     })
 }

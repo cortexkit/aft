@@ -138,6 +138,45 @@ fn conditional_syntax_write_still_warns_about_unconditional_error() {
 }
 
 #[test]
+fn conditional_syntax_write_leaves_real_branch_error_unchecked() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut aft = configured(dir.path());
+    let content = "#ifdef FLAG\nint broken = ;\n#endif\nint answer(void);\n";
+    let resp = tool_call(
+        &mut aft,
+        "write-branch-error",
+        "write",
+        json!({ "path": "branch-error.h", "content": content }),
+    );
+    assert_eq!(resp["created"], true, "{resp:?}");
+    assert!(resp.get("syntax_valid").is_none(), "{resp:?}");
+    assert!(resp.get("syntax_error_line").is_none(), "{resp:?}");
+    assert_eq!(resp["syntax_skipped_reason"], "preprocessor_conditional");
+    assert!(text(&resp).contains("Syntax check: unknown"), "{resp:?}");
+    assert!(!text(&resp).contains("does not parse"), "{resp:?}");
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn conditional_syntax_write_reports_stray_token_immediately_after_endif() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut aft = configured(dir.path());
+    let content = "#ifdef FLAG\nint answer(void);\n#endif\n)\n";
+    let resp = tool_call(
+        &mut aft,
+        "write-stray-token",
+        "write",
+        json!({ "path": "stray-token.h", "content": content }),
+    );
+    assert_eq!(resp["created"], true, "{resp:?}");
+    assert_eq!(resp["syntax_valid"], false, "{resp:?}");
+    assert!(resp.get("syntax_skipped_reason").is_none(), "{resp:?}");
+    assert_eq!(resp["syntax_error_line"], 4, "{resp:?}");
+    assert!(text(&resp).ends_with(&syntax_notice(4)), "{resp:?}");
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn conditional_syntax_edit_and_apply_patch_check_new_headers() {
     let dir = tempfile::tempdir().unwrap();
     let mut aft = configured(dir.path());
