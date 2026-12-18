@@ -417,8 +417,10 @@ mod tests {
                 .unwrap()
                 .changed
         );
-        let migration = Migration::preview(PinnedDir::open(home.path()).unwrap()).unwrap();
-        assert!(migration.replace().unwrap());
+        let migration = preview(home.path()).unwrap().unwrap();
+        assert_eq!(migration.finding().summary(), "AFT's settings file uses old setting names: search.rerank.api_key_env, semantic.api_key_env.");
+        let data = tempfile::tempdir().unwrap();
+        assert!(migration.replace(Some(data.path())).unwrap().is_some());
 
         let current = std::fs::read_to_string(config_path).unwrap();
         assert!(current.contains("// Keep the provider configuration."));
@@ -434,7 +436,50 @@ mod tests {
             plain["harnesses"]["pi"]["semantic"]["api_key"],
             "{env:PI_KEY}"
         );
-        assert!(Migration::preview(PinnedDir::open(home.path()).unwrap()).is_none());
+        assert!(preview(home.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn doctor_config_reports_and_repairs_a_lone_provider_env_key() {
+        const ORIGINAL: &str = r#"{"semantic":{"api_key_env":"EMBED_KEY"}}"#;
+        let home = tempfile::tempdir().unwrap();
+        let config_path = home.path().join("cortexkit/aft.jsonc");
+        std::fs::create_dir(config_path.parent().unwrap()).unwrap();
+        std::fs::write(&config_path, ORIGINAL).unwrap();
+        let mut migration = preview(home.path())
+            .unwrap()
+            .expect("a lone semantic.api_key_env needs a repair finding");
+        let finding = migration.finding();
+        assert_eq!(finding.id().as_str(), "config.retired_keys");
+        assert_eq!(
+            finding.summary(),
+            "AFT's settings file uses old setting names: semantic.api_key_env."
+        );
+
+        let data = tempfile::tempdir().unwrap();
+        let backup_dir = data.path().join("cortexkit/aft");
+        let before_rename_path = config_path.clone();
+        migration.before_rename = Some(Box::new(move || {
+            let backup = std::fs::read_dir(backup_dir)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(backup.path()).unwrap(), ORIGINAL);
+            assert_eq!(
+                std::fs::read_to_string(before_rename_path).unwrap(),
+                ORIGINAL
+            );
+        }));
+        assert!(migration.replace(Some(data.path())).unwrap().is_some());
+
+        let current = std::fs::read_to_string(config_path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&current).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"semantic": {"api_key": "{env:EMBED_KEY}"}})
+        );
+        assert!(preview(home.path()).unwrap().is_none());
     }
 
     #[test]
