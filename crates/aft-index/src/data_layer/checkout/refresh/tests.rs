@@ -119,3 +119,79 @@ fn refresh_memory_guard_publishes_the_cold_graph_byte_for_byte() {
         "cold fallback changed graph section bytes"
     );
 }
+
+/// A built Go checkout with one recorded edit for a refresh to apply.
+fn edited_checkout(name: &[u8]) -> (tempfile::TempDir, tempfile::TempDir, Checkout) {
+    let root = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let layer = Arc::new(DataLayer::new(8 << 20, 2));
+    let family = FamilyId::from_digest(Digest128::of(name));
+    std::fs::write(root.path().join("go.mod"), "module example.com/p\n").unwrap();
+    std::fs::write(
+        root.path().join("p.go"),
+        "package p\ntype T struct{}\nfunc Use(t T) { t.Run() }\n",
+    )
+    .unwrap();
+    let checkout = Checkout::bind(layer, store.path(), family, root.path()).unwrap();
+    checkout.build().unwrap();
+    std::fs::write(root.path().join("run.go"), "package p\nfunc (T) Run() {}\n").unwrap();
+    checkout.record_paths(&[b"run.go".to_vec()]).unwrap();
+    (root, store, checkout)
+}
+
+#[test]
+fn a_refresh_under_a_concurrent_unrelated_allocation_does_not_fall_back() {
+    let (_root, _store, checkout) = edited_checkout(b"concurrent unrelated allocation");
+    // The production ceiling, with more than that held elsewhere in the
+    // process while the refresh runs, as when many sessions bind at once.
+    let guard = RefreshMemory::new(1 << 30);
+    let (held, ready) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let bytes = vec![1u8; 5 << 28];
+        std::hint::black_box(&bytes);
+        held.send(()).unwrap();
+        let _ = released.recv();
+    });
+    ready.recv().unwrap();
+    let stats = checkout.refresh_callgraph_with(None, &guard);
+    drop(release);
+    holder.join().unwrap();
+    let stats = stats.unwrap().unwrap();
+    assert!(
+        !stats.cold_build,
+        "fell back: refresh growth={:?}",
+        guard.peak_growth()
+    );
+    assert_eq!(
+        checkout.refresh_counts(),
+        RefreshCounts {
+            refreshes: 1,
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
+fn a_refresh_that_allocates_past_its_own_ceiling_still_falls_back() {
+    let (_root, _store, checkout) = edited_checkout(b"refresh past its own ceiling");
+    // Any engine the refresh starts and keeps is more than one byte.
+    let guard = RefreshMemory::new(1);
+    let stats = checkout
+        .refresh_inner(None, &guard, StoredRecords::default)
+        .unwrap()
+        .unwrap();
+    assert!(
+        guard.metered_peak_growth().is_some_and(|bytes| bytes > 1),
+        "the refresh must meter its own growth past the ceiling: {:?}",
+        guard.metered_peak_growth()
+    );
+    assert!(stats.cold_build);
+    assert_eq!(
+        checkout.refresh_counts(),
+        RefreshCounts {
+            guard_fallbacks: 1,
+            ..Default::default()
+        }
+    );
+}

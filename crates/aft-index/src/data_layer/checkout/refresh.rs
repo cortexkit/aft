@@ -100,6 +100,9 @@ impl Checkout {
         guard: &RefreshMemory,
         open_records: impl FnOnce() -> StoredRecords,
     ) -> Result<Option<UpdateStats>, DataError> {
+        // Enter here so callers that supply their own record reader still
+        // count the refresh's allocations against its ceiling.
+        let _metered = guard.enter();
         let by_build = building.is_some();
         let (published, state, changes, covered, invalidated) = {
             let live = self.live.read().expect("no panics while holding it");

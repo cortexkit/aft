@@ -1,6 +1,18 @@
-//! Process footprint sampling for call-graph refresh and cold builds.
+//! Memory accounting for call-graph refresh and cold builds.
+//!
+//! A refresh counts the heap bytes it allocates itself, on its own thread and
+//! in the pool tasks it starts, with an allocation meter. The process
+//! footprint would also count everything else the daemon does meanwhile:
+//! other checkouts' refreshes and builds, binds, cache warmups. With many
+//! sessions refreshing at once, that pushed small refreshes over their
+//! ceiling and into cold rebuilds that cost far more. The footprint is the
+//! fallback only when no meter is available (an allocator that does not
+//! report to meters, or every meter in use). Cold builds still sample the
+//! footprint: they run one per checkout and the ceiling is taken from them.
 
 mod footprint;
+#[cfg(test)]
+mod tests;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -8,6 +20,7 @@ use std::sync::{mpsc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::alloc_trace::{Meter, MeterGuard};
 use footprint::bytes;
 
 const GROWTH_FILE: &str = "callgraph-cold-growth-bytes";
@@ -27,8 +40,18 @@ pub(super) enum RefreshStop {
     Cancelled,
 }
 
+/// What a refresh's growth is read from.
+enum Growth {
+    /// The bytes the refresh's own threads allocated.
+    Meter(Meter),
+    /// The process footprint, from this reading at the start.
+    Footprint(u64),
+    /// Neither can be read on this platform.
+    Unknown,
+}
+
 pub(super) struct RefreshMemory {
-    start: Option<u64>,
+    growth: Growth,
     ceiling: u64,
     files: AtomicUsize,
     sites: AtomicUsize,
@@ -46,12 +69,20 @@ impl RefreshMemory {
             .and_then(|value| value.trim().parse::<u64>().ok())
             .unwrap_or_default();
         let floor = crate::memory::profile::current().refresh_floor_bytes;
-        Self::new(bytes(), floor.max(cold))
+        Self::new(floor.max(cold))
     }
 
-    fn new(start: Option<u64>, ceiling: u64) -> Self {
+    pub(super) fn new(ceiling: u64) -> Self {
+        let growth = match Meter::take() {
+            Some(meter) => Growth::Meter(meter),
+            None => bytes().map_or(Growth::Unknown, Growth::Footprint),
+        };
+        Self::with_growth(growth, ceiling)
+    }
+
+    fn with_growth(growth: Growth, ceiling: u64) -> Self {
         Self {
-            start,
+            growth,
             ceiling,
             files: AtomicUsize::new(0),
             sites: AtomicUsize::new(0),
@@ -68,21 +99,42 @@ impl RefreshMemory {
         ceiling: u64,
         sample: impl Fn(usize, usize) -> Option<u64> + Send + Sync + 'static,
     ) -> Self {
-        let mut guard = Self::new(Some(0), ceiling);
+        let mut guard = Self::with_growth(Growth::Footprint(0), ceiling);
         guard.sample = Some(Box::new(sample));
         guard
     }
 
+    /// Counts this thread's allocations, and those of the pool tasks it
+    /// hands an allocation [`crate::alloc_trace::Carry`] to, as the refresh's
+    /// own until the guard drops. `None` when growth is read from the
+    /// process footprint.
+    pub(super) fn enter(&self) -> Option<MeterGuard> {
+        match &self.growth {
+            Growth::Meter(meter) => Some(meter.enter()),
+            Growth::Footprint(_) | Growth::Unknown => None,
+        }
+    }
+
+    /// Bytes the refresh has grown by so far, if they can be read.
     fn sample(&self) -> Option<u64> {
         #[cfg(test)]
         if let Some(sample) = &self.sample {
             return sample(self.files.load(Relaxed), self.sites.load(Relaxed));
         }
-        bytes()
+        match &self.growth {
+            Growth::Meter(meter) => Some(meter.bytes()),
+            Growth::Footprint(start) => bytes().map(|now| now.saturating_sub(*start)),
+            Growth::Unknown => None,
+        }
     }
 
     pub(super) fn peak_growth(&self) -> Option<u64> {
-        self.start.map(|_| self.peak_growth.load(Relaxed))
+        (!matches!(self.growth, Growth::Unknown)).then(|| self.peak_growth.load(Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(super) fn metered_peak_growth(&self) -> Option<u64> {
+        matches!(self.growth, Growth::Meter(_)).then(|| self.peak_growth.load(Relaxed))
     }
 
     fn check(&self) -> Result<(), RefreshStop> {
@@ -96,11 +148,7 @@ impl RefreshMemory {
         if let Some(limit) = self.hit.get() {
             return Err(RefreshStop::Memory(*limit));
         }
-        if let Some(growth) = self
-            .start
-            .zip(self.sample())
-            .map(|(start, now)| now.saturating_sub(start))
-        {
+        if let Some(growth) = self.sample() {
             self.peak_growth.fetch_max(growth, Relaxed);
             if growth > self.ceiling {
                 let limit = self.hit.get_or_init(|| {
