@@ -18,7 +18,7 @@ pub const UNLISTED: &str = "not-github.invalid";
 
 pub struct Fixture {
     pub client: Client,
-    requests: mpsc::UnboundedReceiver<Request>,
+    requests: mpsc::UnboundedReceiver<Result<Request, String>>,
     server: JoinHandle<()>,
 }
 
@@ -128,16 +128,32 @@ impl Fixture {
             loop {
                 tokio::select! {
                     accepted = listener.accept() => {
-                        let (socket, _) = accepted.unwrap();
+                        let (socket, peer) = match accepted {
+                            Ok(connection) => connection,
+                            Err(error) => {
+                                let _ = sender.send(Err(format!("fixture TCP accept failed: {error}")));
+                                break;
+                            }
+                        };
                         let acceptor = acceptor.clone();
                         let sender = sender.clone();
                         connections.spawn(async move {
-                            if let Ok(stream) = acceptor.accept(socket).await {
-                                let _ = serve(stream, sender).await;
+                            let result = match acceptor.accept(socket).await {
+                                Ok(stream) => serve(stream, sender.clone())
+                                    .await
+                                    .map_err(|error| format!("fixture HTTP exchange with {peer} failed: {error}")),
+                                Err(error) => Err(format!("fixture TLS handshake with {peer} failed: {error}")),
+                            };
+                            if let Err(error) = result {
+                                let _ = sender.send(Err(error));
                             }
                         });
                     }
-                    _ = connections.join_next(), if !connections.is_empty() => {}
+                    result = connections.join_next(), if !connections.is_empty() => {
+                        if let Some(Err(error)) = result {
+                            let _ = sender.send(Err(format!("fixture connection task failed: {error}")));
+                        }
+                    }
                 }
             }
         });
@@ -151,15 +167,20 @@ impl Fixture {
     pub async fn next(&mut self, target: &str) -> Request {
         let request = tokio::time::timeout(Duration::from_secs(30), self.requests.recv())
             .await
-            .expect("expected HTTPS request")
-            .expect("fixture running");
+            .unwrap_or_else(|_| panic!("timed out waiting for fixture request {target}"))
+            .unwrap_or_else(|| panic!("fixture stopped before request {target}"))
+            .unwrap_or_else(|error| panic!("waiting for fixture request {target}: {error}"));
         assert_eq!(request.target, target);
         assert_eq!(request.headers["user-agent"], http::USER_AGENT);
         request
     }
 
     pub fn assert_no_request(&mut self) {
-        assert!(self.requests.try_recv().is_err(), "unexpected request");
+        match self.requests.try_recv() {
+            Ok(Ok(request)) => panic!("unexpected fixture request {}", request.target),
+            Ok(Err(error)) => panic!("{error}"),
+            Err(_) => {}
+        }
     }
 }
 
@@ -171,14 +192,27 @@ impl Drop for Fixture {
 
 async fn serve(
     mut stream: TlsStream<TcpStream>,
-    requests: mpsc::UnboundedSender<Request>,
+    requests: mpsc::UnboundedSender<Result<Request, String>>,
 ) -> io::Result<()> {
     let mut bytes = Vec::new();
     let mut buffer = [0; 1024];
     while !bytes.ends_with(b"\r\n\r\n") {
         let count = stream.read(&mut buffer).await?;
-        if count == 0 || bytes.len() + count > 16 * 1024 {
-            return Ok(());
+        if count == 0 {
+            return if bytes.is_empty() {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "client closed before sending the full HTTP request head",
+                ))
+            };
+        }
+        if bytes.len() + count > 16 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP request head exceeds 16 KiB",
+            ));
         }
         bytes.extend_from_slice(&buffer[..count]);
     }
@@ -202,15 +236,15 @@ async fn serve(
         stream
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await?;
-        return stream.shutdown().await;
+        return finish_reply(stream).await;
     }
     let (reply, response) = oneshot::channel();
     if requests
-        .send(Request {
+        .send(Ok(Request {
             target,
             headers,
             reply,
-        })
+        }))
         .is_err()
     {
         return Ok(());
@@ -281,5 +315,33 @@ async fn serve(
             }
         }
     }
-    stream.shutdown().await
+    finish_reply(stream).await
+}
+
+async fn finish_reply(mut stream: TlsStream<TcpStream>) -> io::Result<()> {
+    stream.flush().await?;
+    // Send TLS close_notify and half-close the TCP write side, then wait for the
+    // peer to close. Dropping a Windows socket with unread data can reset it.
+    let result = async {
+        stream.shutdown().await?;
+        tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
+        Ok::<(), io::Error>(())
+    }
+    .await;
+    match result {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::NotConnected
+            ) =>
+        {
+            // The client may drop its socket without sending TLS close_notify.
+            Ok(())
+        }
+        other => other,
+    }
 }
