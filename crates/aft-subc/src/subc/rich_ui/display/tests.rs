@@ -805,6 +805,44 @@ fn created_deleted_moved_and_repeated_hunks_count_actual_final_states() {
 }
 
 #[test]
+fn multi_file_edit_details_name_each_files_run_of_hunks() {
+    let f = fixture("edit", "display-edit-file-hunks");
+    let _active = enter(Some(&f.key));
+    // Changes on lines 2 and 18 sit too far apart to share a hunk.
+    let far_apart = |changed: &str| {
+        let mut lines: Vec<String> = (1..=20).map(|n| n.to_string()).collect();
+        lines[1] = changed.to_owned();
+        lines[17] = changed.to_owned();
+        lines.join("\n") + "\n"
+    };
+    for (name, before, after) in [
+        ("a.rs", "old\n".to_owned(), "new\n".to_owned()),
+        ("b.rs", far_apart("old"), far_apart("new")),
+    ] {
+        let path = f._dir.path().join(name);
+        std::fs::write(&path, &after).unwrap();
+        file(
+            path.to_str().unwrap(),
+            None,
+            Some(&before),
+            Some(&after),
+            "modified",
+        );
+    }
+    let (record, detail) = file_bodies(&f.capture.lock().unwrap(), true);
+    let detail = detail.unwrap();
+    assert_eq!(record["fileCount"], 2);
+    assert_eq!(detail["hunks"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        detail["files"],
+        json!([
+            {"change":"modified","path":"a.rs","firstHunk":0,"hunkCount":1},
+            {"change":"modified","path":"b.rs","firstHunk":1,"hunkCount":2}
+        ])
+    );
+}
+
+#[test]
 fn exact_file_producer_matches_frozen_example_before_the_canonical_limit() {
     for tool in ["write", "patch", "apply_patch", "edit"] {
         let f = fixture(tool, &format!("display-file-exact-{tool}"));

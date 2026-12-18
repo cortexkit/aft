@@ -165,6 +165,8 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
             manifest.template_revision += 1;
             entry.history.push(manifest);
         }
+        // Clients may have cached the argument-help revision without the warning.
+        current::append_bash_shortened_notice(entry);
     }
     shipped
 });
@@ -455,7 +457,7 @@ mod tests {
         let pin = hashline.schema_pin().encode().unwrap();
         assert!(VERSIONED_VIEW_PINS.contains(&pin));
         let view = view(&pin).unwrap();
-        assert_eq!(view.template_revision, 12);
+        assert_eq!(view.template_revision, 13);
         assert!(view.check_pin(&pin).unwrap());
         assert_eq!(
             view.tool.as_ref().unwrap().input_schema,
@@ -528,6 +530,15 @@ mod tests {
         }
     }
 
+    fn assert_bash_page_revision(new: &ViewManifest, old: &ViewManifest) {
+        assert_eq!(new.template_revision, old.template_revision + 1);
+        assert_eq!(new.record_schema, old.record_schema);
+        let mut expected = old.template.clone();
+        assert_ne!(new.template["page"]["source"], expected["page"]["source"]);
+        expected["page"]["source"] = new.template["page"]["source"].clone();
+        assert_eq!(new.template, expected);
+    }
+
     #[test]
     fn latest_views_use_the_current_catalog_and_preserve_the_record_schema() {
         assert_eq!(
@@ -537,6 +548,11 @@ mod tests {
         let current_bash_pins = current_bash_view_pins();
         for (pin, entry) in SHIPPED.iter() {
             let mut history = entry.history.as_slice();
+            if entry.tool.name == "bash" {
+                let (shortened, previous) = history.split_last().unwrap();
+                assert_bash_page_revision(shortened, previous.last().unwrap());
+                history = previous;
+            }
             if current_bash_pins.contains_key(pin) {
                 let (help, previous) = history.split_last().unwrap();
                 let retained = previous.last().unwrap();
@@ -547,14 +563,7 @@ mod tests {
             }
             if entry.tool.name == "bash" {
                 let (retained, previous) = history.split_last().unwrap();
-                let spaced = previous.last().unwrap();
-                assert_eq!(retained.template_revision, spaced.template_revision + 1);
-                assert_eq!(retained.record_schema, spaced.record_schema);
-                assert_eq!(retained.template["row"], spaced.template["row"]);
-                assert_eq!(
-                    retained.template["page"]["catalog"],
-                    spaced.template["page"]["catalog"]
-                );
+                assert_bash_page_revision(retained, previous.last().unwrap());
                 history = previous;
             }
             let (spaced, history) = history.split_last().unwrap();
