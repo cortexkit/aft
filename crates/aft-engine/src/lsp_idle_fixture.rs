@@ -1,3 +1,5 @@
+#![cfg(any(unix, feature = "test-support"))]
+
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

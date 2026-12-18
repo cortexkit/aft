@@ -310,6 +310,7 @@ jobs:
       - unit-linux-nextest
       - unit-linux-nextest-2
       - unit-linux-nextest-3
+      - unit-linux-windows-gnu-check
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
@@ -967,6 +968,55 @@ jobs:
         run: |
           cargo check --features wasm-grammars --workspace --lib --bins --locked
           cargo check --features wasm-grammars --workspace --all-targets --features test-hooks --locked
+
+  # Compile Windows GNU test targets without linking or running test binaries.
+  unit-linux-windows-gnu-check:
+    name: Cargo check deny-warnings (Windows GNU on Linux)
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Install MinGW-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-posix
+
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        continue-on-error: true
+      - name: Start compiler cache (fall back to uncached)
+        shell: bash
+        run: bash scripts/ci-sccache-start.sh
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          prefix-key: aft-rust-v1
+          shared-key: linux-windows-gnu-test-check
+          env-vars: ImageOS
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
+
+      - name: Check Windows GNU workspace test targets
+        run: cargo check --locked --target x86_64-pc-windows-gnu --tests --workspace --features test-hooks
+        env:
+          RUSTFLAGS: "-D warnings"
+
+      # The workspace test build enables test-support on these crates through
+      # downstream dependencies. Check their unit tests without those features.
+      - name: Check Windows GNU standalone test targets
+        run: |
+          for crate in aft-edit aft-engine; do
+            cargo check --locked --target x86_64-pc-windows-gnu --tests -p "$crate"
+          done
+        env:
+          RUSTFLAGS: "-D warnings"
 
   # ---------------------------------------------------------------------------
   # Rust + plugin tests on macOS

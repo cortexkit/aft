@@ -110,7 +110,9 @@ impl BgTaskRegistry {
             && self.should_retire_foreign_delivery(originating_session_id, binding_session_id)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    // Only the test-support bridge snapshots route delivery; no test in
+    // this crate calls it directly, so plain test builds leave it unused.
+    #[cfg(feature = "test-support")]
     pub(crate) fn route_delivery_snapshot(&self) -> Arc<HashSet<String>> {
         match &*self.inner.live_delivery_sessions.lock().unwrap() {
             LiveDelivery::Routes(routes) => routes.snapshot(),

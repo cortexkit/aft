@@ -78,7 +78,9 @@ impl ShellOutputWatch {
 }
 
 impl BgTask {
-    #[cfg(any(test, feature = "test-support"))]
+    // Only the test-support bridge reads output revisions; no test in this
+    // crate calls it directly, so plain test builds leave it unused.
+    #[cfg(feature = "test-support")]
     pub(crate) fn shell_output_revision(&self) -> Option<u64> {
         self.shell_output
             .lock()
@@ -222,7 +224,9 @@ impl ShellReader {
             .pop()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    // Only the test-support bridge rebuilds readers from rows; no test in
+    // this crate calls it directly, so plain test builds leave it unused.
+    #[cfg(feature = "test-support")]
     pub(crate) fn persisted(row: BashTaskRow) -> Option<(ShellSnapshot, Self)> {
         Self::persisted_observed(row).map(|(snapshot, reader, _)| (snapshot, reader))
     }
@@ -506,7 +510,9 @@ impl ShellReader {
 }
 
 impl BgTaskRegistry {
-    #[cfg(any(test, feature = "test-support"))]
+    // Only the test-support bridge plants shell fixtures; in-crate tests read
+    // snapshots through the live registry, so plain test builds leave these unused.
+    #[cfg(feature = "test-support")]
     pub(crate) fn insert_shell_fixture(
         &self,
         metadata: PersistedTask,
@@ -515,7 +521,7 @@ impl BgTaskRegistry {
         self.insert_rehydrated_task(metadata, paths, false)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn update_shell_fixture(
         &self,
         task_id: &str,
@@ -545,7 +551,7 @@ impl BgTaskRegistry {
             persisted_terminal: false,
         })
     }
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(feature = "test-support", all(test, unix)))]
     pub(crate) fn shell_snapshots(&self) -> Vec<ShellSnapshot> {
         let tasks: Vec<_> = self
             .inner
@@ -779,7 +785,8 @@ impl BgTaskRegistry {
         crate::bash_background::shell_metadata::changed();
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    // Only the test-support bridge plants shell fixtures (see above).
+    #[cfg(feature = "test-support")]
     pub(crate) fn watchdog_started_for_test(&self) -> bool {
         self.inner.watchdog_started.load(Ordering::SeqCst)
     }

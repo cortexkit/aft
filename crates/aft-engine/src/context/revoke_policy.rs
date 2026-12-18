@@ -1,4 +1,4 @@
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 use super::policy_load_probe;
 use super::{read_policy_cache, App, AppContext};
 use crate::access_policy::{
@@ -38,7 +38,7 @@ impl AppContext {
         let Some(scope) = access_policy::current_scope() else {
             return Ok(StoredPolicy::default());
         };
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         policy_load_probe::grants(req_id);
         let Some(db) = self.db() else {
             return Ok(StoredPolicy::default());

@@ -345,7 +345,7 @@ impl super::AppContext {
         req_id: &str,
         requested: Option<&access_policy::AccessGrant>,
     ) -> Result<(AccessPolicy, bool), Response> {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         super::policy_load_probe::policy(req_id);
         let config = self.config();
         let standalone = matches!(

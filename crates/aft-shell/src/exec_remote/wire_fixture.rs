@@ -118,6 +118,9 @@ pub enum AdmissionCancel {
     Refuse,
 }
 
+// Several scenarios are constructed only by Unix remote-bash tests, but
+// the same fixture interpreter also serves portable wire tests on Windows.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy)]
 pub enum Script {
     ReturnCapRefusal {
@@ -165,7 +168,6 @@ pub enum Script {
     },
     /// Accept a job into the queue, then refuse it when the runner drains.
     /// Attaching or replaying its submission key reads the stored refusal.
-    #[cfg_attr(not(unix), allow(dead_code))]
     QueuedThenDraining {
         /// Hide submission keys on the second connection and refuse its run too.
         unkeyed_retry: bool,
@@ -2092,6 +2094,9 @@ async fn outage_daemon_with(
     }
 }
 
+// Unix remote-bash tests and the test-support bridge use these accessors.
+// Portable wire tests read the fields directly.
+#[cfg(any(unix, feature = "test-support"))]
 impl Daemon {
     pub fn connection(&self) -> &std::path::PathBuf {
         &self.connection
@@ -2113,6 +2118,9 @@ impl Daemon {
     }
 }
 
+// Test-only accessors for the outage fixture daemon. Only the test-support
+// bridge uses them; no test in this crate calls them directly.
+#[cfg(feature = "test-support")]
 impl OutageDaemon {
     pub fn connection(&self) -> &std::path::PathBuf {
         &self.connection

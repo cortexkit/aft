@@ -55,7 +55,9 @@ impl BgTaskRegistry {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    // Only the test-support bridge probes the fence; no test in this crate
+    // calls it directly, so plain test builds leave it unused.
+    #[cfg(feature = "test-support")]
     pub(crate) fn scope_fence_unlocked_for_test(&self) -> bool {
         self.inner.revoked_scopes.try_lock().is_ok()
     }

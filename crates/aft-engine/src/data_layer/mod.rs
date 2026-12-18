@@ -10,6 +10,6 @@ pub mod checkout {
 pub mod surfaces {
     pub use aft_index::data_layer::surfaces::*;
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) use crate::index_test_binding::*;
 }
