@@ -2,6 +2,7 @@ use super::helpers::AftProcess;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 fn write_file(root: &Path, relative: &str, content: &str) -> PathBuf {
@@ -2538,12 +2539,25 @@ fn zoom_symbol_miss_names_indexed_definition_until_host_excludes_it() {
         "id": "indexed-zoom-miss", "command": "tool_call", "name": "zoom",
         "arguments": {"batch": [{"target": "src/local.ts", "symbols": ["locateBeacon"]}]},
     });
-    let response = send(&mut aft, request.clone());
+    let fallback = "symbol 'locateBeacon' not found. Retrying this exact zoom call will fail again. Read a symbol-less local file or choose a different `target` and `symbols` in the batch.";
     let message = "symbol 'locateBeacon' not found in this file. It is defined in src/definition.ts:2 (method). Change `target` to that file.";
-    assert_eq!(
-        response["targets"][0]["response"]["code"], "symbol_not_found",
-        "{response}"
-    );
+    // Status reports publication, but zoom's optional hint needs a nonblocking
+    // read of the ready graph. Poll the zoom response itself and retry only
+    // the ordinary miss it returns when the hint can't read the graph.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let response = loop {
+        let response = send(&mut aft, request.clone());
+        let miss = &response["targets"][0]["response"];
+        assert_eq!(miss["code"], "symbol_not_found", "{response}");
+        if miss["message"] != fallback {
+            break response;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "zoom never supplied the hint for 'locateBeacon' after the call graph published: {response}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
     assert_eq!(response["targets"][0]["response"]["message"], message);
     assert!(response["text"].as_str().unwrap().contains(message));
     let files = serde_json::from_value::<Vec<PathBuf>>(response["content_files"].clone()).unwrap();
@@ -2555,7 +2569,7 @@ fn zoom_symbol_miss_names_indexed_definition_until_host_excludes_it() {
         response["targets"][0]["response"]["code"], "symbol_not_found",
         "{response}"
     );
-    assert_eq!(response["targets"][0]["response"]["message"], "symbol 'locateBeacon' not found. Retrying this exact zoom call will fail again. Read a symbol-less local file or choose a different `target` and `symbols` in the batch.");
+    assert_eq!(response["targets"][0]["response"]["message"], fallback);
     assert!(
         !response.to_string().contains("definition.ts"),
         "{response}"
