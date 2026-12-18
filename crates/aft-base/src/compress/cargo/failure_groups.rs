@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::failure_report::Failure;
+use super::{failure_report::Failure, libtest_stdout_name};
 
 pub(super) const SAME_CAUSE_PLACEHOLDER: &str =
     "Same cause in {count} more tests: {names}. The task's raw output lists all of them.";
@@ -94,6 +94,11 @@ struct PanicKey<'a> {
 
 fn panic_key<'a>(section: &[&'a str]) -> Option<PanicKey<'a>> {
     let panic = panic_line(section)?;
+    let before = &section[..panic];
+    let before = match before.split_first() {
+        Some((heading, rest)) if libtest_stdout_name(heading).is_some() => rest,
+        _ => before,
+    };
     let header = section[panic].trim_end();
     let tail = &section[panic + 1..];
     // Bound the captured tail before parsing or normalizing it. A prefix is
@@ -104,6 +109,11 @@ fn panic_key<'a>(section: &[&'a str]) -> Option<PanicKey<'a>> {
         if bytes > MAX_PANIC_KEY_BYTES {
             return None;
         }
+    }
+    // Output before the panic may explain it, and a second panic has its own
+    // message and site. A key for a single panic cannot represent either.
+    if before.iter().any(|line| !line.trim().is_empty()) || panic_line(tail).is_some() {
+        return None;
     }
     let backtrace = tail.iter().position(|line| *line == "stack backtrace:");
     let tail = if let Some(start) = backtrace {
@@ -118,7 +128,12 @@ fn panic_key<'a>(section: &[&'a str]) -> Option<PanicKey<'a>> {
     };
     if let Some((_, inline)) = header.split_once(" panicked at '") {
         let (message, location) = inline.rsplit_once("', ")?;
-        if backtrace.is_some() && tail.iter().any(|line| !line.trim().is_empty()) {
+        // The inline header already contains the message. Do not ignore
+        // captured output after it, apart from Rust's exact backtrace hint.
+        if tail
+            .iter()
+            .any(|line| !line.trim().is_empty() && (backtrace.is_some() || *line != BACKTRACE_HINT))
+        {
             return None;
         }
         return normalized_key(message, location, backtrace.is_some());
@@ -339,10 +354,11 @@ mod tests {
             "thread 'first' panicked at src/lib.rs:5:",
             "thread 'first' panicked at src/lib.rs:unknown:9:",
             "thread 'first' panicked at :5:9:",
-            "thread 'first' panicked at 'specific failure', src/lib.rs:5",
         ] {
             assert_eq!(panic_key(&[header, "specific failure"]), None, "{header}");
         }
+        let legacy = "thread 'first' panicked at 'specific failure', src/lib.rs:5";
+        assert_eq!(panic_key(&[legacy]), None, "{legacy}");
     }
 
     #[test]
@@ -522,6 +538,48 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out
     }
 
     #[test]
+    fn inline_panic_with_assertion_output_is_not_grouped() {
+        let section = [
+            "thread 'first' panicked at 'worker failed', src/lib.rs:4:13",
+            BACKTRACE_HINT,
+            "assertion `left == right` failed",
+            "  left: access denied",
+            " right: success",
+        ];
+        let key = panic_key(&section[..1]).expect("inline panic key");
+        assert_eq!(panic_key(&section[..2]), Some(key));
+        assert_eq!(panic_key(&section), None);
+    }
+
+    #[test]
+    fn modern_panics_in_one_section_are_not_grouped() {
+        let section = [
+            "thread '<unnamed>' panicked at src/lib.rs:4:13:",
+            "worker failed",
+            "thread 'first' panicked at src/lib.rs:17:9:",
+            "assertion failed: request.is_ok()",
+            "stack backtrace:",
+            "   0: repro::parent",
+        ];
+        assert!(panic_key(&section[..2]).is_some());
+        assert_eq!(panic_key(&section[..4]), None);
+        assert_eq!(panic_key(&section), None);
+    }
+
+    #[test]
+    fn panic_with_assertion_output_before_it_is_not_grouped() {
+        let mut section = [
+            "---- first stdout ----",
+            "assertion failed: request.is_ok()",
+            "thread 'first' panicked at src/lib.rs:17:9:",
+            "worker failed to finish",
+        ];
+        assert_eq!(panic_key(&section), None);
+        section[1] = "";
+        assert!(panic_key(&section).is_some());
+    }
+
+    #[test]
     fn panic_with_output_after_backtrace_is_not_grouped() {
         let mut section = [
             "thread '<unnamed>' panicked at src/lib.rs:4:13:",
@@ -531,9 +589,13 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out
             SHORT_BACKTRACE_END,
             "thread 'first' panicked at src/lib.rs:17:9:",
             "worker failed to finish",
+            "stack backtrace:",
+            "   0: repro::parent",
         ];
         assert!(panic_key(&section[..5]).is_some());
         assert_eq!(panic_key(&section), None);
+        section[5] = "assertion failed: request.is_ok()";
+        assert_eq!(panic_key(&section[..6]), None);
 
         section[4] = "at this point, another worker reported a different error";
         assert_eq!(panic_key(&section[..5]), None);
