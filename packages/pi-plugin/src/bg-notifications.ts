@@ -3,6 +3,7 @@ import {
   type AftProjectTransport,
   type BashAckTarget,
   type BashLongRunningPayload,
+  BashReminderFreshness,
   type BgNudgeRef,
   bashAckKey,
   bashAckRequest,
@@ -74,6 +75,7 @@ type SessionBgState = {
   outstandingTaskIds: Set<string>;
   pendingCompletions: BgCompletion[];
   pendingLongRunning: BgLongRunningReminder[];
+  reminderFreshness: BashReminderFreshness;
   pendingPatternMatches: PatternMatchEntry[];
   batchAdmissions: WatchBatchAdmissions;
   explicitControlTasks: Set<string>;
@@ -231,6 +233,7 @@ export function consumeBgCompletion(sessionID: string | undefined, taskId: strin
   // frame may still arrive on this session and we need the entry there
   // to drop it. Mirrors the OpenCode fix.
   const state = stateFor(sessionID);
+  state.reminderFreshness.rememberTerminal(taskId);
   state.pendingCompletions = state.pendingCompletions.filter((c) => c.task_id !== taskId);
   state.wakeDeferredTaskIds.delete(taskId);
   if (!state.consumedTaskIds.has(taskId)) {
@@ -254,6 +257,7 @@ export async function markBgCompletionDelivered(
   // re-delivering, then confirm/keep on the ack result. (Not via consumedTaskIds —
   // that set is also used pre-delivery by markTaskWaiting.)
   const state = stateFor(drainContext.sessionID);
+  state.reminderFreshness.rememberTerminal(taskId);
   markDeliveredAwaitingAck(state, [taskId]);
   const acked = await ackCompletions(drainContext, [{ task_id: taskId }]);
   if (acked) confirmAcked(state, [taskId]);
@@ -341,6 +345,9 @@ export function unmarkExplicitControl(sessionID: string | undefined, taskId: str
 }
 
 function queuePendingPatternMatch(state: SessionBgState, entry: PatternMatchEntry): void {
+  if (entry.reason === "task_exit" || entry.batch?.terminal_summary) {
+    state.reminderFreshness.rememberTerminal(entry.task_id);
+  }
   const normalized: PatternMatchEntry = entry.reason
     ? entry
     : { ...entry, reason: "pattern_match" };
@@ -413,6 +420,7 @@ export function ingestBgCompletions(
   const accepted: BgCompletion[] = [];
   for (const completion of completions) {
     if (!isBgCompletion(completion)) continue;
+    state.reminderFreshness.rememberTerminal(completion.task_id);
     // Suppress completions for tasks already consumed inline by a
     // bash_status wait — the late-arriving frame would otherwise queue
     // a duplicate reminder. We still delete from outstandingTaskIds so
@@ -495,19 +503,33 @@ export async function appendToolResultBgCompletions(
     await drainCompletions(drainContext);
   }
   routeExplicitControlCompletions(state);
+  const checkedReminders = state.pendingLongRunning.slice();
+  const freshReminders = checkedReminders.length
+    ? await state.reminderFreshness.retainCurrent(checkedReminders, drainContext.sessionID, () =>
+        bridgeForDrain(drainContext),
+      )
+    : [];
+  const deliveredLongRunning = freshReminders.filter((item) =>
+    state.pendingLongRunning.includes(item),
+  );
+  state.pendingLongRunning = state.pendingLongRunning.filter(
+    (item) => !checkedReminders.includes(item),
+  );
   if (
     state.pendingCompletions.length === 0 &&
-    state.pendingLongRunning.length === 0 &&
+    deliveredLongRunning.length === 0 &&
     state.pendingPatternMatches.length === 0
-  )
+  ) {
+    clearWakeTimerIfNoPending(state);
     return undefined;
+  }
 
   const deliveredCompletions = [...state.pendingCompletions];
   const deliveredPatternMatches = [...state.pendingPatternMatches];
   const completionAcks = completionAcksForDelivery(deliveredCompletions, deliveredPatternMatches);
   const reminder = formatCombinedSystemReminder(
     state.pendingCompletions,
-    state.pendingLongRunning,
+    deliveredLongRunning,
     state.batchAdmissions.unseen(deliveredPatternMatches),
   );
   state.batchAdmissions.admit(deliveredPatternMatches);
@@ -515,7 +537,6 @@ export async function appendToolResultBgCompletions(
   for (const completion of deliveredCompletions) {
     state.wakeDeferredTaskIds.delete(completion.task_id);
   }
-  state.pendingLongRunning = [];
   state.pendingPatternMatches = [];
   state.retryDelayMs = null;
   state.wakeRetryAttempts = 0;
@@ -733,7 +754,8 @@ async function triggerWakeIfPending(
 
   scheduleWake(
     state,
-    async (reminder, deliveredCompletions, deliveredPatternMatches) => {
+    async (reminder, deliveredCompletions, deliveredPatternMatches, refreshReminder) => {
+      if (refreshReminder) reminder = await refreshReminder();
       const liveSession = getActiveSessionId() ?? drainContext.sessionID;
       if (liveSession && drainContext.sessionID && drainContext.sessionID !== liveSession) {
         logDroppedForeignSessionFrame(drainContext, drainContext.sessionID, liveSession);
@@ -802,6 +824,7 @@ async function triggerWakeIfPending(
         });
       }
     },
+    drainContext,
     includeDeferredCompletions,
   );
 }
@@ -1103,8 +1126,10 @@ function scheduleWake(
     reminder: string,
     completions: readonly BashAckTarget[],
     patternMatches?: readonly PatternMatchEntry[],
+    refreshReminder?: () => Promise<string>,
   ) => Promise<undefined | typeof WAKE_SESSION_CHANGED>,
   onSendFailure: (err: unknown, hardStopped: boolean) => void,
+  drainContext: DrainContext,
   includeDeferredCompletions = true,
 ): void {
   if (state.wakeHardStopped) return;
@@ -1151,11 +1176,19 @@ function scheduleWake(
       pendingPatternMatches.length === 0
     )
       return;
-    const reminder = formatCombinedSystemReminder(
-      pending,
-      pendingLongRunning,
-      state.batchAdmissions.unseen(pendingPatternMatches),
-    );
+    const unseenMatches = state.batchAdmissions.unseen(pendingPatternMatches);
+    const reminder = formatCombinedSystemReminder(pending, pendingLongRunning, unseenMatches);
+    const refreshReminder =
+      pendingLongRunning.length === 0
+        ? undefined
+        : async () => {
+            const current = await state.reminderFreshness.retainCurrent(
+              pendingLongRunning,
+              drainContext.sessionID,
+              () => bridgeForDrain(drainContext),
+            );
+            return formatCombinedSystemReminder(pending, current, unseenMatches);
+          };
     const deliveredTaskIds = new Set(pending.map((completion) => completion.task_id));
     state.pendingCompletions = state.pendingCompletions.filter(
       (completion) => !deliveredTaskIds.has(completion.task_id),
@@ -1169,7 +1202,7 @@ function scheduleWake(
     // before the sendWake await, so ingest skips them during delivery.
     const ackTargetIds = completionAcks.map(bashAckKey);
     markDelivering(state, ackTargetIds);
-    void sendWake(reminder, completionAcks, pendingPatternMatches)
+    void sendWake(reminder, completionAcks, pendingPatternMatches, refreshReminder)
       .then((delivery) => {
         if (delivery === WAKE_SESSION_CHANGED) {
           // The owner session changed before delivery. Restore the exact
@@ -1214,7 +1247,7 @@ function scheduleWake(
         }
         state.retryDelayMs = Math.min((delay || DEBOUNCE_STEP_MS) * 2, DEBOUNCE_CAP_MS);
         onSendFailure(err, false);
-        scheduleWake(state, sendWake, onSendFailure, includeDeferredCompletions);
+        scheduleWake(state, sendWake, onSendFailure, drainContext, includeDeferredCompletions);
       });
   }, delay);
   state.debounceTimer.unref?.();
@@ -1230,6 +1263,7 @@ function stateFor(sessionID: string | undefined): SessionBgState {
       outstandingTaskIds: new Set(),
       pendingCompletions: [],
       pendingLongRunning: [],
+      reminderFreshness: new BashReminderFreshness(),
       pendingPatternMatches: [],
       batchAdmissions: new WatchBatchAdmissions(),
       explicitControlTasks: new Set(),
@@ -1278,6 +1312,7 @@ function ingestDrainedBgCompletions(
   const accepted: BgCompletion[] = [];
   for (const completion of completions) {
     if (!isBgCompletion(completion)) continue;
+    state.reminderFreshness.rememberTerminal(completion.task_id);
     state.outstandingTaskIds.delete(completion.task_id);
     if (state.explicitControlTasks.has(completion.task_id)) {
       state.explicitControlTasks.delete(completion.task_id);
