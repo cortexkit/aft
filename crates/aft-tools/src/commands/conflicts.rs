@@ -4,7 +4,7 @@
 //! markers, and returns line-numbered conflict regions with surrounding context — the same format
 //! agents see from `read`, but only the conflict areas.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -239,16 +239,9 @@ fn discover_conflicted_files(
 
 /// Parse a file's content and find all conflict regions and their side boundaries.
 ///
-/// Git writes every marker of one conflict at the same width (seven unless the
-/// `conflict-marker-size` attribute says otherwise), so a marker-like line of a
-/// different width is ordinary content. A line that opens a conflict but is
-/// never followed by a same-width separator and closer is content too: the scan
-/// drops that candidate and resumes on the line after it, so a stray opener
-/// cannot hide a real conflict further down.
-///
-/// A dropped candidate ends at the next opener or closer of its own width (or
-/// at the end of the file), so each line is re-read at most once per distinct opener
-/// width.
+/// Git uses the same marker width throughout a conflict. Track one candidate
+/// per width so an unclosed opener neither hides a later conflict nor causes the
+/// rest of the file to be scanned again.
 fn find_conflict_regions(content: &str) -> Vec<ConflictRegion> {
     find_conflict_regions_with_visit(content, || {})
 }
@@ -257,61 +250,62 @@ fn find_conflict_regions_with_visit(
     content: &str,
     mut visit_line: impl FnMut(),
 ) -> Vec<ConflictRegion> {
-    let lines: Vec<&str> = content.lines().collect();
-    let mut regions = Vec::new();
-    let mut idx = 0;
-    while idx < lines.len() {
+    let mut candidates: Vec<ConflictRegion> = Vec::new();
+    let mut open_by_width = HashMap::new();
+    for (idx, line) in content.lines().enumerate() {
         visit_line();
-        let width = marker_width(lines[idx], '<');
-        if width >= MIN_MARKER_WIDTH {
-            if let Some(region) = parse_conflict_region(&lines, idx, width, &mut visit_line) {
-                // `end_line` is 1-based, so it is also the index of the line
-                // after the closer.
-                idx = region.end_line;
-                regions.push(region);
-                continue;
-            }
+        let Some(marker @ ('<' | '>' | '|' | '=')) = line.chars().next() else {
+            continue;
+        };
+        let width = marker_width(line, marker);
+        if width < MIN_MARKER_WIDTH {
+            continue;
         }
-        idx += 1;
-    }
-    regions
-}
-
-/// Read one conflict whose opener sits at index `open` with markers `width`
-/// characters wide. Returns `None` when the opener is not a complete conflict:
-/// another same-width opener or the end of the file comes before the closer,
-/// or the closer arrives without a separator.
-fn parse_conflict_region(
-    lines: &[&str],
-    open: usize,
-    width: usize,
-    mut visit_line: impl FnMut(),
-) -> Option<ConflictRegion> {
-    let mut region = ConflictRegion {
-        start_line: open + 1,
-        end_line: open + 1,
-        base_marker: None,
-        separator: None,
-    };
-    for (idx, line) in lines.iter().enumerate().skip(open + 1) {
-        visit_line();
         let line_num = idx + 1; // 1-based
-        if marker_width(line, '<') == width {
-            return None;
+        if marker == '<' {
+            // A new opener invalidates any still-open candidate of its width.
+            open_by_width.insert(width, candidates.len());
+            candidates.push(ConflictRegion {
+                start_line: line_num,
+                end_line: line_num, // Unchanged unless a complete conflict closes.
+                base_marker: None,
+                separator: None,
+            });
+            continue;
         }
-        if marker_width(line, '>') == width {
-            region.end_line = line_num;
-            return region.separator.is_some().then_some(region);
-        }
-        if region.separator.is_none() {
-            if region.base_marker.is_none() && marker_width(line, '|') == width {
+        let Some(&candidate) = open_by_width.get(&width) else {
+            continue;
+        };
+        let region = &mut candidates[candidate];
+        match marker {
+            '>' => {
+                open_by_width.remove(&width);
+                if region.separator.is_some() {
+                    region.end_line = line_num;
+                }
+            }
+            '|' if region.separator.is_none() && region.base_marker.is_none() => {
                 region.base_marker = Some(line_num);
-            } else if line.len() == width && marker_width(line, '=') == width {
+            }
+            '=' if region.separator.is_none() && line.len() == width => {
                 region.separator = Some(line_num);
             }
+            _ => {}
         }
     }
-    None
+
+    // Keep complete conflicts in opener order, not closer order. Any opener
+    // inside an accepted conflict is part of that conflict's content.
+    let mut last_end = 0;
+    candidates.retain(|region| {
+        if region.start_line > last_end && region.end_line > region.start_line {
+            last_end = region.end_line;
+            true
+        } else {
+            false
+        }
+    });
+    candidates
 }
 
 /// Number of leading `marker` characters on `line`.
@@ -754,6 +748,31 @@ after
         assert_eq!(regions[0].end_line, 7);
         let output = format_file_conflicts("example.txt", content, &regions, 0);
         assert!(output.contains("── Lines 1-7 (ours: 1 line, theirs: 3 lines) ──"));
+    }
+
+    #[test]
+    fn test_find_conflict_regions_prefers_first_complete_opener_over_overlaps() {
+        let content = concat!(
+            "<<<<<<< HEAD\n",
+            "<<<<<<<< nested example\n",
+            "========\n",
+            ">>>>>>>> nested example\n",
+            "=======\n",
+            "<<<<<<<<< overlapping example\n",
+            "=========\n",
+            ">>>>>>> branch\n",
+            ">>>>>>>>> overlapping example\n",
+            "<<<<<<< HEAD\n",
+            "=======\n",
+            ">>>>>>> branch\n",
+        );
+        let regions = find_conflict_regions(content);
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions[0].start_line, 1);
+        assert_eq!(regions[0].separator, Some(5));
+        assert_eq!(regions[0].end_line, 8);
+        assert_eq!(regions[1].start_line, 10);
+        assert_eq!(regions[1].end_line, 12);
     }
 
     #[test]
