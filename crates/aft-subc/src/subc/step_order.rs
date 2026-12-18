@@ -32,6 +32,8 @@ const WAITER_BYTES: usize = 32 * 1024 * 1024;
 const RECENT_STEPS_PER_SESSION: usize = 32;
 const RECENT_STEPS: usize = 512;
 const RECENT_POSITIONS: usize = 1024;
+// Calls that carry a step but reached dispatch without taking a position.
+const UNRECORDED: usize = ACTIVE_CALLS;
 
 fn changes_files(name: &str, args: &Value) -> Option<bool> {
     Some(match crate::tool_gate::canonical_tool_name(name)? {
@@ -95,23 +97,50 @@ struct Position {
 
 struct Step {
     active: HashMap<u32, Position>,
-    finished: BTreeSet<u32>,
+    /// Positions where a request settled after the last request there arrived.
+    /// This alone does not make a position finished; see `Registry`.
+    settled: BTreeSet<u32>,
     touched: Instant,
 }
 
 struct Recent {
-    finished: BTreeSet<u32>,
+    /// As `Step::settled`, kept after the step's last tracked call ended.
+    settled: BTreeSet<u32>,
     touched: Instant,
 }
 
 struct Call {
     step: StepKey,
     index: u32,
+    name: String,
     writes: bool,
     background_shell: bool,
+    handoff: Handoff,
+    gate_checked: bool,
+}
+
+/// Whether a dispatched call's reply was taken over by another path (a
+/// cancellation, a yield, a shell moved to the background) and whether its
+/// work has stopped. A call handed off this way may still be changing files
+/// after its reply is sent, so its position settles only once both are true.
+#[derive(Default)]
+struct Handoff {
     handed_off: bool,
     stopped: bool,
-    gate_checked: bool,
+}
+
+/// The position of a call that carries a step but went on without taking a
+/// position in the registry: a keyed call before its ledger check, a call
+/// refused before that check, a malformed step, or a call past the tracking
+/// limits. Its terminal reply still tells later calls of the step that this
+/// position is settled, so they do not wait out the bound for it. When its
+/// reply is handed off, the position settles when its work stops instead, as
+/// for a call that took a position.
+struct Unrecorded {
+    step: StepKey,
+    index: u32,
+    touched: Instant,
+    handoff: Handoff,
 }
 
 struct Waiter {
@@ -188,28 +217,101 @@ impl Drop for CustodyCompletion {
     }
 }
 
+/// Step positions and the requests at them.
+///
+/// A position is finished exactly when a request at it has settled since the
+/// last request at it arrived, and no request at it that the registry holds is
+/// unfinished. A request settles at its terminal reply, or, when that reply
+/// was handed off, once its work stops (a background shell settles when it
+/// starts). Held requests are both the calls that took a position (`calls`)
+/// and the calls that went on without one (`unrecorded`), including
+/// handed-off ones that have not stopped.
+///
+/// The `settled` sets record only the first half of that rule; whether a
+/// position is finished is always derived from them together with the
+/// requests still held (`position_finished`, `ready`). Every arriving request
+/// at a position, held or not, removes the position from `settled`. So a
+/// request the registry could not hold (past every limit), or later forgot
+/// (expiry, a closed route), never leaves its position finished on an older
+/// reply: later calls of the step wait out the bound for it instead.
 #[derive(Default)]
 struct Registry {
     steps: HashMap<StepKey, Step>,
     recent: HashMap<StepKey, Recent>,
     calls: HashMap<Request, Call>,
+    unrecorded: HashMap<Request, Unrecorded>,
     waiters: HashMap<Request, Waiter>,
     checks: HashMap<Request, KeyCheck>,
     replays: VecDeque<Withdrawal>,
     withdrawing: HashMap<(super::ProjectRootId, LedgerKey), Vec<WaitCharge>>,
 }
 
-impl Step {
-    fn ready(&self, earlier: &[u32], writes: bool) -> bool {
-        earlier.iter().all(|index| match self.active.get(index) {
-            Some(position) => !writes && position.writers == 0,
-            // Until the earlier call arrives we cannot tell whether it writes.
-            None => self.finished.contains(index),
-        })
+fn insert_settled(settled: &mut BTreeSet<u32>, index: u32) {
+    settled.insert(index);
+    // Forgetting a settlement only makes a later call wait longer.
+    if settled.len() > RECENT_POSITIONS {
+        settled.pop_first();
     }
 }
 
 impl Registry {
+    /// Whether a position of the step is finished, by the rule on `Registry`.
+    fn position_finished(&self, key: &StepKey, index: u32) -> bool {
+        let settled = match self.steps.get(key) {
+            Some(step) => !step.active.contains_key(&index) && step.settled.contains(&index),
+            None => self
+                .recent
+                .get(key)
+                .is_some_and(|recent| recent.settled.contains(&index)),
+        };
+        settled && !self.unrecorded_at(key, index)
+    }
+
+    /// Whether a call of the step that comes after the `earlier` positions may
+    /// start. Each earlier position must be finished, except that a call that
+    /// does not change files may run beside earlier tracked calls that do not
+    /// change files either. A call that went on untracked may change files.
+    fn ready(&self, key: &StepKey, earlier: &[u32], writes: bool) -> bool {
+        let active = self.steps.get(key).map(|step| &step.active);
+        earlier.iter().all(|&index| {
+            match active.and_then(|active| active.get(&index)) {
+                Some(position) => {
+                    !writes && position.writers == 0 && !self.unrecorded_at(key, index)
+                }
+                // Until the earlier call arrives we cannot tell whether it writes.
+                None => self.position_finished(key, index),
+            }
+        })
+    }
+
+    /// Record that a request at this position settled. The position is
+    /// finished only once no other request held there is unfinished.
+    fn settle_position(&mut self, key: StepKey, index: u32, now: Instant) {
+        if let Some(step) = self.steps.get_mut(&key) {
+            step.touched = now;
+            insert_settled(&mut step.settled, index);
+            return;
+        }
+        let mut recent = self.recent.remove(&key).unwrap_or(Recent {
+            settled: BTreeSet::new(),
+            touched: now,
+        });
+        insert_settled(&mut recent.settled, index);
+        recent.touched = now;
+        self.remember(key, recent);
+    }
+
+    /// A request arrived at this position: an earlier settlement no longer
+    /// counts, so only a reply that comes after it can finish the position.
+    fn reopen_position(&mut self, key: &StepKey, index: u32) {
+        if let Some(step) = self.steps.get_mut(key) {
+            step.settled.remove(&index);
+        }
+        if let Some(recent) = self.recent.get_mut(key) {
+            recent.settled.remove(&index);
+        }
+    }
+
     fn can_track(&self, key: &StepKey) -> bool {
         (self.steps.contains_key(key)
             || (self.steps.len() < ACTIVE_STEPS
@@ -289,7 +391,11 @@ impl Registry {
     }
 
     fn expire(&mut self, now: Instant) {
+        // Forgetting a request never finishes its position on a settlement
+        // from before the request arrived: its arrival withdrew that one.
         self.recent
+            .retain(|_, entry| now - entry.touched < RECENT_IDLE);
+        self.unrecorded
             .retain(|_, entry| now - entry.touched < RECENT_IDLE);
         // Some long-lived calls hand their result back on a different route.
         // Forget stale observations, but leave a queued request to its own
@@ -310,6 +416,7 @@ impl Registry {
         shrink_sparse(&mut self.calls);
         shrink_sparse(&mut self.waiters);
         shrink_sparse(&mut self.recent);
+        shrink_sparse(&mut self.unrecorded);
         shrink_sparse(&mut self.checks);
         shrink_sparse(&mut self.withdrawing);
         if self.replays.capacity() > 64 && self.replays.capacity() / 4 > self.replays.len() {
@@ -332,23 +439,146 @@ impl Registry {
         position.writers -= usize::from(call.writes);
         if position.calls == 0 {
             step.active.remove(&call.index);
-            step.finished.insert(call.index);
-            if step.finished.len() > RECENT_POSITIONS {
-                step.finished.pop_first();
-            }
         }
+        // Other requests still held at the position keep it unfinished.
+        insert_settled(&mut step.settled, call.index);
         if step.active.is_empty() {
             let step = self.steps.remove(&call.step).expect("registered step");
             // A follower already in transit may not have seen the reply yet.
             self.remember(
                 call.step,
                 Recent {
-                    finished: step.finished,
+                    settled: step.settled,
                     touched: now,
                 },
             );
         }
         true
+    }
+
+    fn note_unrecorded(&mut self, request: Request, step: StepKey, index: u32, now: Instant) {
+        // The new request withdraws any earlier settlement of its position,
+        // even when it cannot be held below.
+        self.reopen_position(&step, index);
+        // Past the limit a reply settles nothing, and later calls of the step
+        // wait out the bound for this position as they would without a record.
+        if self.unrecorded.len() < UNRECORDED || self.unrecorded.contains_key(&request) {
+            self.unrecorded.insert(
+                request,
+                Unrecorded {
+                    step,
+                    index,
+                    touched: now,
+                    handoff: Handoff::default(),
+                },
+            );
+        }
+    }
+
+    /// Record that a call that never took a position settled. Other requests
+    /// still held at its position, such as the original of a refused retry,
+    /// keep the position unfinished until they settle too.
+    fn finish_unrecorded(&mut self, request: Request, now: Instant) -> bool {
+        let Some(Unrecorded { step, index, .. }) = self.unrecorded.remove(&request) else {
+            return false;
+        };
+        self.settle_position(step, index, now);
+        true
+    }
+
+    /// Whether a call that went on without taking a position, at this position
+    /// of the step, has not settled yet. Such a call may still be changing
+    /// files, so the position cannot count as finished while it runs.
+    fn unrecorded_at(&self, step: &StepKey, index: u32) -> bool {
+        self.unrecorded
+            .values()
+            .any(|entry| entry.index == index && &entry.step == step)
+    }
+
+    /// The handoff state of a call, whether or not it took a position.
+    fn handoff_state(&mut self, request: Request) -> Option<&mut Handoff> {
+        match self.calls.get_mut(&request) {
+            Some(call) => Some(&mut call.handoff),
+            None => self
+                .unrecorded
+                .get_mut(&request)
+                .map(|entry| &mut entry.handoff),
+        }
+    }
+
+    /// Settle the position of a call whose work is over, whether or not it
+    /// took a position.
+    fn settle(&mut self, request: Request, now: Instant) -> bool {
+        self.finish(request, now) || self.finish_unrecorded(request, now)
+    }
+
+    /// Describe what a waiter that ran out its bound was still waiting for:
+    /// earlier positions where no request is held (`missing`), earlier calls
+    /// already running, and earlier calls not started yet (`queued`). A call
+    /// that took a position shows its tool and whether it changes files; a
+    /// call that went on without one shows as `untracked`. A position counts
+    /// as missing only when the registry holds no request there at all, so
+    /// the report never shows a call that is still running as a dropped one.
+    fn timeout_report(&self, request: Request, waiter: &Waiter, now: Instant) -> String {
+        let call = &self.calls[&request];
+        let mut missing = Vec::new();
+        let mut running = Vec::new();
+        let mut queued = Vec::new();
+        for index in &waiter.earlier {
+            let mut held = false;
+            for (other, earlier) in self
+                .calls
+                .iter()
+                .filter(|(_, other)| other.step == call.step && other.index == *index)
+            {
+                held = true;
+                let effect = if earlier.writes { "writes" } else { "reads" };
+                let entry = format!("{index}:{}:{effect}", earlier.name);
+                // A call still in the waiter map has not started yet.
+                if self.waiters.contains_key(other) {
+                    queued.push(entry);
+                } else {
+                    running.push(entry);
+                }
+            }
+            for (other, _) in self
+                .unrecorded
+                .iter()
+                .filter(|(_, other)| other.step == call.step && other.index == *index)
+            {
+                held = true;
+                let entry = format!("{index}:untracked");
+                // A keyed call still waiting on its ledger check has not
+                // started yet.
+                if self.checks.contains_key(other) {
+                    queued.push(entry);
+                } else {
+                    running.push(entry);
+                }
+            }
+            if !held && !self.position_finished(&call.step, *index) {
+                missing.push(index.to_string());
+            }
+        }
+        running.sort();
+        queued.sort();
+        let waited = now
+            .into_std()
+            .saturating_duration_since(waiter.frame.phase_trace.received_at());
+        format!(
+            "step_order wait timed out tool={} writes={} session={} harness={} message={} \
+             index={} waited_ms={} missing=[{}] running=[{}] queued=[{}]",
+            call.name,
+            call.writes,
+            call.step.0.session,
+            call.step.0.harness,
+            call.step.1,
+            call.index,
+            waited.as_millis(),
+            missing.join(","),
+            running.join(","),
+            queued.join(","),
+        )
     }
 
     fn remove_waiter(&mut self, request: Request) -> Option<Waiter> {
@@ -449,15 +679,35 @@ impl StepOrder {
         let step = match call::step(body) {
             Ok(Some(step)) => step,
             Ok(None) => return Admission::Ready(frame),
-            Err(error) => return Admission::Invalid(frame, error),
+            Err(error) => {
+                // The refusal still settles the position the call claims, so
+                // its siblings do not wait out the bound for it.
+                if let Some((message_id, index)) = claimed_position(body) {
+                    self.registry.lock().unwrap().note_unrecorded(
+                        request(&frame.frame),
+                        StepKey(SessionKey::of(owner), message_id),
+                        index,
+                        Instant::now(),
+                    );
+                }
+                return Admission::Invalid(frame, error);
+            }
         };
         let args = body.get("arguments").unwrap_or(&Value::Null);
         let writes = changes_files(name, args).unwrap_or(false);
         let background_shell =
             matches!(name, "bash" | "powershell") && shell_starts_in_background(args);
         // Keyed calls are ordered only after normal admission validation and
-        // a durable check that there is no existing execution to replay.
+        // a durable check that there is no existing execution to replay. Until
+        // then a refusal can reply without the call taking a position, and
+        // that reply must still settle the position for later calls.
         if body.get("call_key").is_some() {
+            self.registry.lock().unwrap().note_unrecorded(
+                request(&frame.frame),
+                StepKey(SessionKey::of(owner), step.message_id),
+                step.index,
+                Instant::now(),
+            );
             return Admission::Ready(frame);
         }
         let admission = Self::register(
@@ -498,27 +748,18 @@ impl StepOrder {
             .into_iter()
             .filter(|index| step.done.binary_search(index).is_err())
             .collect();
-        let ready = !gate
-            || now >= until
-            || registry.steps.get(&key).map_or_else(
-                || {
-                    earlier.iter().all(|index| {
-                        registry
-                            .recent
-                            .get(&key)
-                            .is_some_and(|recent| recent.finished.contains(index))
-                    })
-                },
-                |active| active.ready(&earlier, writes),
-            );
+        let ready = !gate || now >= until || registry.ready(&key, &earlier, writes);
         if (existing.is_none() && !registry.can_track(&key))
             || (!ready && !registry.can_wait(&key.0, frame.frame.body.len()))
         {
+            if existing.is_none() {
+                registry.note_unrecorded(request, key, step.index, now);
+            }
             return Admission::Ready(frame);
         }
         let recent = registry.recent.remove(&key);
         let active = registry.steps.entry(key.clone()).or_insert_with(|| Step {
-            finished: recent.map_or_else(BTreeSet::new, |recent| recent.finished),
+            settled: recent.map_or_else(BTreeSet::new, |recent| recent.settled),
             active: HashMap::new(),
             touched: now,
         });
@@ -527,18 +768,28 @@ impl StepOrder {
             call.gate_checked = gate;
             call.background_shell = background_shell;
         } else {
+            registry.unrecorded.remove(&request);
+            // A new request withdraws any earlier settlement of its position.
+            active.settled.remove(&step.index);
             let position = active.active.entry(step.index).or_default();
             position.calls += 1;
             position.writers += usize::from(writes);
+            let name = frame
+                .body()
+                .ok()
+                .and_then(|body| body.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
             registry.calls.insert(
                 request,
                 Call {
                     step: key,
                     index: step.index,
+                    name,
                     writes,
                     background_shell,
-                    handed_off: false,
-                    stopped: false,
+                    handoff: Handoff::default(),
                     gate_checked: gate,
                 },
             );
@@ -702,11 +953,14 @@ impl StepOrder {
                 }
                 let ready = registry.waiters.iter().find_map(|(&request, waiter)| {
                     let call = &registry.calls[&request];
-                    (now >= waiter.until
-                        || registry.steps[&call.step].ready(&waiter.earlier, call.writes))
-                    .then_some(request)
+                    let settled = registry.ready(&call.step, &waiter.earlier, call.writes);
+                    (settled || now >= waiter.until).then_some((request, !settled))
                 });
-                if let Some(request) = ready {
+                if let Some((request, timed_out)) = ready {
+                    if timed_out {
+                        let waiter = &registry.waiters[&request];
+                        log::info!("{}", registry.timeout_report(request, waiter, now));
+                    }
                     // This is the dispatch boundary of the gate. A competing
                     // withdraw can claim only a waiter that is still in the map.
                     let frame = registry
@@ -760,30 +1014,42 @@ impl StepOrder {
     pub(super) fn handoff(&self, route: RouteChannel, corr: u64) -> bool {
         let mut registry = self.registry.lock().unwrap();
         let request = (route, corr);
-        let Some(call) = registry.calls.get_mut(&request) else {
+        let Some(state) = registry.handoff_state(request) else {
             return false;
         };
-        call.handed_off = true;
-        if call.stopped && registry.finish(request, Instant::now()) {
+        state.handed_off = true;
+        let stopped = state.stopped;
+        if stopped && registry.settle(request, Instant::now()) {
             self.changed.notify_one();
         }
         true
     }
 
     pub(super) fn terminal_reply(&self, route: RouteChannel, corr: u64) {
-        self.finish_if(route, corr, |call| !call.handed_off);
+        let mut registry = self.registry.lock().unwrap();
+        let request = (route, corr);
+        let now = Instant::now();
+        // A handed-off call settles when its work stops, not at this reply.
+        let handed_off = registry
+            .handoff_state(request)
+            .is_some_and(|state| state.handed_off);
+        let settled = !handed_off && registry.settle(request, now);
+        if settled {
+            self.changed.notify_one();
+        }
     }
 
     pub(super) fn stopped_after_handoff(&self, route: RouteChannel, corr: u64) {
         let mut registry = self.registry.lock().unwrap();
         let request = (route, corr);
-        let Some(call) = registry.calls.get_mut(&request) else {
+        let Some(state) = registry.handoff_state(request) else {
             return;
         };
         // The completion task can observe the stop before the frame loop
         // records that it took over the reply.
-        call.stopped = true;
-        if call.handed_off && registry.finish(request, Instant::now()) {
+        state.stopped = true;
+        let handed_off = state.handed_off;
+        if handed_off && registry.settle(request, Instant::now()) {
             self.changed.notify_one();
         }
     }
@@ -930,11 +1196,15 @@ impl StepOrder {
     }
 
     pub(super) fn close_route(&self, route: RouteChannel) -> Result<Vec<Frame>, SubcError> {
-        let frames = self
-            .registry
-            .lock()
-            .unwrap()
-            .take_pending(false, |_, request, _| request.0 == route);
+        let mut registry = self.registry.lock().unwrap();
+        // A handed-off call keeps running after its route closes, so its
+        // position still waits for its work to stop. Dropping the others does
+        // not finish their positions on a settlement from before they arrived.
+        registry
+            .unrecorded
+            .retain(|request, entry| request.0 != route || entry.handoff.handed_off);
+        let frames = registry.take_pending(false, |_, request, _| request.0 == route);
+        drop(registry);
         self.changed.notify_one();
         frames
             .into_iter()
@@ -992,6 +1262,16 @@ impl StepOrder {
             })
             .collect()
     }
+}
+
+/// The message and position a malformed step still names, when both are
+/// readable, so the refusal can settle that position for later calls.
+fn claimed_position(body: &Value) -> Option<(String, u32)> {
+    let step = body.get(call::STEP_FIELD)?;
+    let message_id = step.get("message_id")?.as_str()?;
+    call::validate_call_key(message_id).ok()?;
+    let index = u32::try_from(step.get("index")?.as_u64()?).ok()?;
+    Some((message_id.to_owned(), index))
 }
 
 fn meta(frame: &DecodedFrame) -> RequestFrameMeta {
