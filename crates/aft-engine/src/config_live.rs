@@ -867,6 +867,10 @@ fn hold_project_loosening(candidate: &mut Config, floor: &Config) -> Vec<&'stati
     }
     hold_sandbox_profile!(worker, true);
     hold_sandbox_profile!(head, false);
+    if floor.sandbox.close_cortexkit_data && !candidate.sandbox.close_cortexkit_data {
+        candidate.sandbox.close_cortexkit_data = true;
+        held.push("sandbox.close_cortexkit_data");
+    }
     if floor.sandbox.worker_escape_route == SandboxWorkerEscapeRoute::Person
         && candidate.sandbox.worker_escape_route == SandboxWorkerEscapeRoute::Head
     {
@@ -1165,6 +1169,7 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     sandbox_role!(head);
     live!("sandbox.write_allow", sandbox.write_allow);
     live!("sandbox.read_deny", sandbox.read_deny);
+    live!("sandbox.close_cortexkit_data", sandbox.close_cortexkit_data);
     live!("sandbox.escape", sandbox.escape);
     live!("sandbox.worker_escape_route", sandbox.worker_escape_route);
     live!("approvals.card_check", approvals.card_check);
@@ -1358,6 +1363,7 @@ fn classification_is_exhaustive(config: &Config) {
         profile_explicit: _,
         write_allow: _,
         read_deny: _,
+        close_cortexkit_data: _,
         escape: _,
         worker_escape_route: _,
     } = sandbox;

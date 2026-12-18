@@ -594,6 +594,28 @@ fn assert_worker_sandbox(ctx: &AppContext, explicit: bool, mode: crate::config::
 }
 
 #[test]
+fn sandbox_close_cortexkit_data_reloads_live_without_project_loosening() {
+    const KEY: &str = "sandbox.close_cortexkit_data";
+    const CLOSE: &str = r#"{"sandbox":{"close_cortexkit_data":true}}"#;
+    const OPEN: &str = r#"{"sandbox":{"close_cortexkit_data":false}}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _, project) = sandbox_profile_context(dir.path(), "{}", "{}");
+    assert!(!ctx.config().sandbox.close_cortexkit_data);
+    std::fs::write(&project, CLOSE).unwrap();
+    reload_worker_sandbox(&ctx, &[KEY], &[]);
+    assert!(ctx.config().sandbox.close_cortexkit_data);
+    std::fs::write(&project, OPEN).unwrap();
+    reload_worker_sandbox(&ctx, &[], &[KEY]);
+    assert!(ctx.config().sandbox.close_cortexkit_data);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, user, _) = sandbox_profile_context(dir.path(), CLOSE, "{}");
+    std::fs::write(&user, OPEN).unwrap();
+    reload_worker_sandbox(&ctx, &[KEY], &[]);
+    assert!(!ctx.config().sandbox.close_cortexkit_data);
+}
+
+#[test]
 fn project_cannot_remove_explicit_worker_default_when_sandbox_is_unavailable() {
     use crate::config::SandboxMode;
     use crate::sandbox_spawn::with_implicit_profile_availability_for_test;

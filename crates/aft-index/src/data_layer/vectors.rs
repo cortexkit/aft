@@ -639,6 +639,7 @@ struct Members {
     /// holds no vectors of the model.
     set: Option<MemberSet>,
     coverage: Coverage,
+    past_cap_outside_closed_data: usize,
     /// The last subset a search kept, with which files it kept: searches
     /// mostly ask for the same files (aft_search leaves tests out unless
     /// asked), and preparing a subset sorts every member.
@@ -700,6 +701,7 @@ impl Members {
             set: None,
             subset: Mutex::new(None),
             coverage: Coverage::default(),
+            past_cap_outside_closed_data: 0,
         }
     }
 
@@ -712,8 +714,26 @@ impl Members {
             view.root()
                 .join(native_path(path).expect("surveyed paths have a native form"))
         };
+        let overlaps_data =
+            crate::project_content::root_may_contain_closed_cortexkit_data(view.root());
         let mut members = Self::empty(view, loaded.generation);
         members.coverage.files = surveyed.len();
+        // The same snapshot serves requests with CortexKit data open or closed.
+        // Count both gaps without keeping another list of paths in memory.
+        let record_unembedded = |members: &mut Self, file: &Surveyed| {
+            if file.admitted {
+                members.coverage.pending.push(absolute(&file.path));
+            } else {
+                members.coverage.past_cap += 1;
+                if !overlaps_data
+                    || !crate::project_content::is_cortexkit_data_outside_carveouts(&absolute(
+                        &file.path,
+                    ))
+                {
+                    members.past_cap_outside_closed_data += 1;
+                }
+            }
+        };
         for file in &surveyed {
             let coverage = &mut members.coverage;
             if let Some(reason) = &file.gap {
@@ -737,11 +757,7 @@ impl Members {
                 _ => {}
             }
             let (Some(index), Some((holder, chunks))) = (index.as_ref(), &file.map) else {
-                if file.admitted {
-                    coverage.pending.push(absolute(&file.path));
-                } else {
-                    coverage.past_cap += 1;
-                }
+                record_unembedded(&mut members, file);
                 continue;
             };
             let details = || Loaded::details(index, *holder, file.content, &file.path);
@@ -788,10 +804,8 @@ impl Members {
             }
             if !missing {
                 coverage.files_embedded += 1;
-            } else if file.admitted {
-                coverage.pending.push(absolute(&file.path));
             } else {
-                coverage.past_cap += 1;
+                record_unembedded(&mut members, file);
             }
             if members.file_of.last() == Some(&file_index) {
                 members.files.push(SearchFile {
@@ -837,6 +851,10 @@ impl std::fmt::Debug for MeaningSnapshot {
 }
 
 impl MeaningSnapshot {
+    pub(super) fn past_cap_outside_closed_data(&self) -> usize {
+        self.members.past_cap_outside_closed_data
+    }
+
     /// With no semantic paths, there are no vectors to read and no model to identify.
     pub(super) fn empty(view: &CheckoutView) -> Self {
         Self {
@@ -3016,6 +3034,7 @@ aft_store::heap_bytes_of_fields!(Members {
     chunk_of,
     set,
     coverage,
+    past_cap_outside_closed_data,
     subset,
 });
 

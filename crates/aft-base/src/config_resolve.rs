@@ -963,6 +963,10 @@ pub struct RawSandbox {
     #[schemars(description = "List more absolute paths that sandboxed commands may not read.")]
     pub read_deny: Option<Vec<PathBuf>>,
     #[schemars(
+        description = "When on, file tools refuse every path in the CortexKit data folder, as in AFT 0.68.0. A session can still read its own command output, worker checkouts and the staging folder."
+    )]
+    pub close_cortexkit_data: Option<bool>,
+    #[schemars(
         description = "Choose whether a sandboxed main agent needs your approval to run a command outside its sandbox. This setting does not apply to workers. Default: `ask`."
     )]
     pub escape: Option<crate::config::SandboxEscape>,
@@ -1298,6 +1302,12 @@ fn resolve_parsed_config<'a>(
                     .sandbox
                     .get_or_insert_with(RawSandbox::default)
                     .escape = Some(escape);
+            }
+            if let Some(close) = raw.sandbox.as_ref().and_then(|s| s.close_cortexkit_data) {
+                merged
+                    .sandbox
+                    .get_or_insert_with(RawSandbox::default)
+                    .close_cortexkit_data = Some(close);
             }
             if let Some(route) = raw
                 .sandbox
@@ -2679,6 +2689,10 @@ fn merge_project_sandbox(
         return base;
     };
     let mut sandbox = base.unwrap_or_default();
+    sandbox.close_cortexkit_data = project
+        .close_cortexkit_data
+        .filter(|close| *close)
+        .or(sandbox.close_cortexkit_data);
     if let Some(project_denies) = project.read_deny {
         let denies = sandbox.read_deny.get_or_insert_with(Vec::new);
         for path in project_denies {
@@ -2705,6 +2719,7 @@ fn merge_project_sandbox(
     (sandbox.profile.is_some()
         || sandbox.write_allow.is_some()
         || sandbox.read_deny.is_some()
+        || sandbox.close_cortexkit_data.is_some()
         || sandbox.escape.is_some()
         || sandbox.worker_escape_route.is_some())
     .then_some(sandbox)
@@ -3279,6 +3294,20 @@ fn record_resource_loosening(
     tier: &str,
     dropped: &mut Vec<DroppedKey>,
 ) {
+    if base.sandbox.as_ref().and_then(|s| s.close_cortexkit_data) == Some(true)
+        && project
+            .sandbox
+            .as_ref()
+            .and_then(|s| s.close_cortexkit_data)
+            == Some(false)
+    {
+        push_drop(
+            dropped,
+            "sandbox.close_cortexkit_data",
+            tier,
+            "projects may only close the CortexKit data folder to file tools",
+        );
+    }
     let floor = resolve_sandbox_config(base.sandbox.as_ref()).profile;
     if let Some(profile) = project
         .sandbox
@@ -4127,6 +4156,7 @@ fn resolve_sandbox_config(raw: Option<&RawSandbox>) -> SandboxConfig {
         },
         write_allow: raw.write_allow.clone().unwrap_or_default(),
         read_deny: raw.read_deny.clone().unwrap_or_default(),
+        close_cortexkit_data: raw.close_cortexkit_data.unwrap_or_default(),
         escape: raw.escape.unwrap_or_default(),
         worker_escape_route: raw.worker_escape_route.unwrap_or_default(),
     }
@@ -7409,6 +7439,27 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn sandbox_close_cortexkit_data_only_tightens_in_project() {
+        let close = r#"{"sandbox":{"close_cortexkit_data":true}}"#;
+        let open = r#"{"sandbox":{"close_cortexkit_data":false}}"#;
+        for (user, project, expected, drops_key) in [
+            ("{}", "{}", false, false),
+            (open, "{}", false, false),
+            (open, close, true, false),
+            (close, "{}", true, false),
+            (close, open, true, true),
+        ] {
+            let result = resolve_config(&[tier("user", user), tier("project", project)]);
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert_eq!(result.config.sandbox.close_cortexkit_data, expected);
+            assert_eq!(
+                drop_keys(&result).contains(&"sandbox.close_cortexkit_data".to_string()),
+                drops_key
+            );
         }
     }
 

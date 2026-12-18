@@ -128,6 +128,7 @@
 /restrict_to_project_root: user
 /revision_reads: all
 /sandbox: all
+/sandbox/close_cortexkit_data: raise_only [false,true]
 /sandbox/escape: user raise_only ["allow","ask"]
 /sandbox/profile: all
 /sandbox/profile/head: raise_only ["off","credentials","standard","strict"]

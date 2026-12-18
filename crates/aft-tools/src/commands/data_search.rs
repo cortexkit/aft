@@ -37,6 +37,7 @@ use crate::search_index::{
 /// with what the lanes need beside it.
 pub(crate) struct DataText {
     view: CheckoutView,
+    close_cortexkit_data: bool,
     /// The absolute folder the view's relative paths are joined to.
     root: PathBuf,
     /// The largest file the exact pass reads, as the legacy index's limit.
@@ -77,6 +78,7 @@ impl DataText {
         let root = view.root().to_path_buf();
         Self {
             view,
+            close_cortexkit_data: crate::project_content::closes_cortexkit_data(),
             root,
             max_file_size,
         }
@@ -86,7 +88,11 @@ impl DataText {
     /// publication, or a change recorded over it. The exact lane's memo is
     /// keyed by it.
     pub(crate) fn generation(&self) -> String {
-        self.view.text_generation()
+        let mut generation = self.view.text_generation();
+        if self.close_cortexkit_data {
+            generation.push_str("|cortexkit-data-closed");
+        }
+        generation
     }
 
     /// Logs, at debug level, that a ranking read this view. The data-layer
@@ -101,6 +107,13 @@ impl DataText {
 
     fn absolute(&self, relative: &[u8]) -> PathBuf {
         absolute(&self.root, relative)
+    }
+
+    fn admits(&self, relative: &[u8]) -> bool {
+        !self.close_cortexkit_data
+            || !crate::project_content::is_cortexkit_data_outside_carveouts(
+                &self.absolute(relative),
+            )
     }
 
     /// `path` relative to the view's root, as the view names it; `None`
@@ -124,6 +137,7 @@ impl DataText {
             .text_candidates(query, Scope::All)
             .map_err(store_error)?
             .into_iter()
+            .filter(|path| self.admits(path))
             .collect())
     }
 
@@ -169,6 +183,7 @@ impl DataText {
             .iter()
             .filter(|record| record.kind != aft_store::checkout::PathKind::Symlink)
             .filter(|record| admit_relative(&record.path))
+            .filter(|record| self.admits(&record.path))
             .map(|record| absolute(root, &record.path))
             .filter(|path| {
                 !crate::project_content::is_excluded_file_by_path(path)
@@ -187,7 +202,13 @@ impl DataText {
         let mut postings = HashMap::with_capacity(trigrams.len());
         for &trigram in trigrams {
             if let std::collections::hash_map::Entry::Vacant(entry) = postings.entry(trigram) {
-                let holders = self.view.trigram_holders(trigram).map_err(store_error)?;
+                let mut holders = self.view.trigram_holders(trigram).map_err(store_error)?;
+                if self.close_cortexkit_data {
+                    holders
+                        .published
+                        .retain(|index| self.admits(self.view.published_path(*index)));
+                    holders.changed.retain(|path| self.admits(path));
+                }
                 entry.insert(Holders::new(holders, published));
             }
         }
@@ -1080,6 +1101,9 @@ pub(crate) enum MeaningIndex<'a> {
 
 impl MeaningIndex<'_> {
     pub(crate) fn best_file_score(&self, query: &[f32], path: &Path) -> Option<f32> {
+        if crate::project_content::is_in_closed_cortexkit_data(path) {
+            return None;
+        }
         match self {
             Self::Snapshot(_) => self
                 .search_filtered(query, 1, &|file| file == path)
@@ -1107,6 +1131,11 @@ impl MeaningIndex<'_> {
         top_k: usize,
         include: &dyn Fn(&Path) -> bool,
     ) -> io::Result<Vec<SemanticResult>> {
+        let close_data = crate::project_content::closes_cortexkit_data();
+        let include = &|path: &Path| {
+            (!close_data || !crate::project_content::is_cortexkit_data_outside_carveouts(path))
+                && include(path)
+        };
         match self {
             Self::Snapshot(index) => Ok(waits::timed(SearchWait::VectorSearch, || {
                 index.search_filtered(query, top_k, include)
