@@ -255,18 +255,10 @@ pub(crate) const TODOS_OUTSIDE_REPOSITORIES: &str = "not inside any repository i
 pub(crate) const TODOS_REPOSITORIES_NOT_INDEXED: &str =
     "repositories in this folder not indexed yet";
 
-/// The inventory of `project_root` from the newest checkout of that folder
-/// this process has bound, when its view can stand in for a walk of the
-/// folder (see [`InspectInventory::from_checkout`]); otherwise why it
-/// cannot, and the caller walks. Unlike [`DeadCodeSources::inventory`] it
-/// needs no `aft_inspect` request to have bound the checkout for dead code
-/// first, so background work such as the status bar's TODO refresh lists
-/// files from it too.
-#[doc(hidden)]
-pub fn bound_inventory(
+fn bound_view(
     project_root: &Path,
-) -> Result<crate::inspect::inventory::InspectInventory, crate::inspect::inventory::StoreListMiss> {
-    use crate::inspect::inventory::{InspectInventory, StoreListMiss};
+) -> Result<crate::data_layer::checkout::CheckoutView, crate::inspect::inventory::StoreListMiss> {
+    use crate::inspect::inventory::StoreListMiss;
     let root = canonicalize_normalized(project_root);
     // Upgraded under the lock, compared after it: comparing resolves each
     // checkout's root on disk.
@@ -281,7 +273,32 @@ pub fn bound_inventory(
             RootKind::Own => StoreListMiss::NotBound,
         });
     };
-    let view = checkout.view().ok_or(StoreListMiss::NotPublished)?;
+    checkout.view().ok_or(StoreListMiss::NotPublished)
+}
+
+/// The applied generation of the checkout view [`bound_inventory`] reads.
+/// Recording a watcher-delivered path advances it even though the watcher's
+/// invalidating-event count does not change again.
+#[doc(hidden)]
+pub fn bound_inventory_generation(project_root: &Path) -> Option<String> {
+    bound_view(project_root)
+        .ok()
+        .map(|view| view.text_generation())
+}
+
+/// The inventory of `project_root` from the newest checkout of that folder
+/// this process has bound, when its view can stand in for a walk of the
+/// folder (see [`InspectInventory::from_checkout`]); otherwise why it
+/// cannot, and the caller walks. Unlike [`DeadCodeSources::inventory`] it
+/// needs no `aft_inspect` request to have bound the checkout for dead code
+/// first, so background work such as the status bar's TODO refresh lists
+/// files from it too.
+#[doc(hidden)]
+pub fn bound_inventory(
+    project_root: &Path,
+) -> Result<crate::inspect::inventory::InspectInventory, crate::inspect::inventory::StoreListMiss> {
+    use crate::inspect::inventory::InspectInventory;
+    let view = bound_view(project_root)?;
     InspectInventory::from_view(project_root, &view)
 }
 
