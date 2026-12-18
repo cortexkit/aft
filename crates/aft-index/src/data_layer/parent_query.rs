@@ -467,6 +467,7 @@ pub struct GlobFanOut {
     pub entries_visited: usize,
     pub index_wait: Duration,
     pub walk_time: Duration,
+    pub indexed: bool,
     pub walked: bool,
     pub walk_truncated: bool,
     pub walk_time_limit_reached: bool,
@@ -492,6 +493,7 @@ pub fn glob_fan_out(
         entries_visited: 0,
         index_wait: Duration::ZERO,
         walk_time: Duration::ZERO,
+        indexed: false,
         walked: false,
         walk_truncated: false,
         walk_time_limit_reached: false,
@@ -558,6 +560,7 @@ pub fn glob_fan_out(
             let snapshot = text.listing();
             let (files, scope_has_files, visited) =
                 snapshot.glob_profiled(pattern, &search_root, false);
+            answer.indexed = true;
             answer
                 .indexed_mtimes
                 .extend(files.iter().filter_map(|path| {
