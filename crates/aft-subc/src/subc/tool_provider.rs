@@ -2894,7 +2894,8 @@ impl LedgerEdge {
             ));
             None
         } else {
-            let sweep_due = self.sweep_due(&root, Instant::now());
+            let submitted = Instant::now();
+            let sweep_due = self.sweep_due(&root, submitted);
             // The ledger lane cannot wait behind the tool's dependency wait.
             Some(executor.submit_async(
                 root.clone(),
@@ -2906,7 +2907,7 @@ impl LedgerEdge {
                     } else {
                         State::DispatchStarted
                     };
-                    let result = timing::measure(|| {
+                    let result = timing::measure_queued(submitted, || {
                         ledger_admission::run(
                             ctx,
                             &request_id,
@@ -2939,6 +2940,9 @@ impl LedgerEdge {
                 "call_ledger_db_slot",
                 "call_ledger_db_lock",
             );
+            decoded
+                .phase_trace
+                .note_pre_dispatch_stage("call_ledger_queue", timing.queue());
             match result {
                 Ok((Admission::New, mut undispatched)) => {
                     let admitted = {

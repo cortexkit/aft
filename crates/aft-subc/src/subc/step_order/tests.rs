@@ -869,6 +869,26 @@ async fn step_order_settled_replay_releases_its_follower() {
     assert_eq!(poll_ready(&order), Poll::Ready(2));
 }
 
+// A probe that finishes after this point is logged by its submitter, because
+// nothing reads its result or timings any more.
+#[tokio::test(start_paused = true)]
+async fn key_check_is_abandoned_once_the_gate_admits_the_call_at_its_deadline() {
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    let check = checked_edit(&order, &owner, 1);
+    assert!(poll_ready(&order).is_pending());
+    assert!(
+        !KeyCheckResult::abandoned(&check),
+        "the gate still waits for the probe"
+    );
+    tokio::time::advance(MAX_WAIT + Duration::from_millis(10)).await;
+    assert_eq!(poll_ready(&order), Poll::Ready(1));
+    assert!(
+        KeyCheckResult::abandoned(&check),
+        "past its deadline the gate admits the call without the probe"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn step_order_custody_claim_retains_its_waiter_budget() {
     let order = StepOrder::default();
