@@ -3354,6 +3354,12 @@ pub(super) mod tests {
 
     #[test]
     fn diff_budget_large_patch_preserves_standalone_and_subc_outcomes() {
+        // The large fixture reads real files; slow filesystem access should not
+        // decide whether the response-budget assertions are reached.
+        let access_cap = std::time::Duration::from_secs(60);
+        let _io = crate::bounded_io::enter(Some(
+            crate::bounded_io::Budget::after(access_cap).with_access_budget(access_cap),
+        ));
         let result = patch_diff_budget_fixture(true);
         let frame = build_tool_response_frame(
             PROTOCOL_VERSION,
