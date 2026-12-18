@@ -2158,13 +2158,13 @@ async fn assert_cancel_terminal(
             );
         }
     } else {
-        assert!(done
-            .info
-            .status_reason
-            .as_deref()
-            .unwrap()
-            .contains("may still be running"));
-        assert!(done.output_preview.contains("may still be running"));
+        let expected = format!(
+            "remote outcome unknown (job {}); the remote job could not affect this machine or the network, so rerunning is safe; AFT sent a cancellation request for job {}, but Remote Builds did not confirm that the job stopped. Before you rerun in this workspace, check that the job ended or wait until its queue and run time limits pass. A rerun before then can be refused with queue_wait_exceeded.",
+            id(),
+            id()
+        );
+        assert_eq!(done.info.status_reason.as_deref(), Some(expected.as_str()));
+        assert!(done.output_preview.contains(&expected), "{done:?}");
     }
     if !stderr.is_empty() {
         assert!(done.output_preview.contains(stderr), "{done:?}");
