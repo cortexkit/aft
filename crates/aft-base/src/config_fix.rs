@@ -21,6 +21,7 @@
 //! names) are dropped from what it materializes and reported, matching what
 //! the resolver would ignore anyway.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, File, Permissions, TryLockError};
 use std::io::{self, Write as _};
@@ -48,15 +49,18 @@ pub enum FixTier {
 pub struct Migration {
     pub text: String,
     pub changed: bool,
+    /// Old setting names removed by the rewrite. A name appears once even if
+    /// it was used in both the base settings and a per-harness override.
+    pub retired_keys: BTreeSet<String>,
     /// Human-readable notes about repairs and settings left in place.
     pub notes: Vec<String>,
 }
 
-struct Document(String);
+struct Document(String, BTreeSet<String>);
 
 impl Document {
     fn value(&self) -> Result<Value, String> {
-        parse_document(&self.0).map_err(|error| format!("parse document at /: {error}"))
+        parse_document(&self.0).map_err(|error| format!("parse document at /: {}", error.reason))
     }
 
     fn set(&mut self, path: &[&str], value: &Value) -> Result<(), String> {
@@ -116,16 +120,47 @@ impl Document {
         }
         Ok(())
     }
+
+    fn remove_retired(&mut self, prefix: &[String], path: &[&str]) -> Result<(), String> {
+        self.remove(&path_of(prefix, path))?;
+        self.1.insert(path.join("."));
+        Ok(())
+    }
 }
 
-fn parse_document(text: &str) -> Result<Value, String> {
-    let strict = subc_jsonc::jsonc_to_json(text)?;
+/// A syntax error in the original settings file, before attempting any edits.
+#[derive(Debug)]
+pub struct SettingsSyntax {
+    pub line: Option<usize>,
+    pub reason: String,
+}
+
+pub fn check_settings_syntax(text: &str) -> Result<(), SettingsSyntax> {
+    parse_document(text).map(drop)
+}
+
+fn parse_document(text: &str) -> Result<Value, SettingsSyntax> {
+    let strict = subc_jsonc::jsonc_to_json(text).map_err(|reason| SettingsSyntax {
+        line: jsonc_edit::syntax_error_line(text),
+        reason,
+    })?;
     if strict.trim().is_empty() {
         return Ok(Value::Object(Map::new()));
     }
-    let value: Value = serde_json::from_str(&strict).map_err(|error| error.to_string())?;
+    let value: Value = serde_json::from_str(&strict).map_err(|error| SettingsSyntax {
+        line: (error.line() != 0).then_some(error.line()),
+        reason: error.to_string(),
+    })?;
     if !value.is_object() {
-        return Err("the root value must be an object".to_string());
+        return Err(SettingsSyntax {
+            line: Some(
+                1 + strict[..strict.len() - strict.trim_start().len()]
+                    .bytes()
+                    .filter(|&byte| byte == b'\n')
+                    .count(),
+            ),
+            reason: "the root value must be an object".to_string(),
+        });
     }
     Ok(value)
 }
@@ -202,7 +237,7 @@ fn repair_outside_project(
     let old_path = path_of(prefix, &[old]);
     let old_key = old_path.join(".");
     if tier == FixTier::Project {
-        doc.remove(&old_path)?;
+        doc.remove_retired(prefix, &[old])?;
         notes.push(format!(
             "Removed {old_key}. This setting had no effect in a project file."
         ));
@@ -222,7 +257,7 @@ fn repair_outside_project(
     if canonical.is_none() {
         doc.set(&new_path, &Value::from(value))?;
     }
-    doc.remove(&old_path)?;
+    doc.remove_retired(prefix, &[old])?;
     notes.push(format!("Removed {old_key}. {new_key} is set to {value}."));
     Ok(true)
 }
@@ -260,14 +295,14 @@ fn repair_github_aliases(
         ),
     ];
     if block.contains_key("gh_read") {
-        doc.remove(&path_of(prefix, &["gh_read"]))?;
+        doc.remove_retired(prefix, &["gh_read"])?;
     }
     if block
         .get("gh_shim")
         .and_then(Value::as_object)
         .is_some_and(|shim| shim.contains_key("enabled"))
     {
-        doc.remove(&path_of(prefix, &["gh_shim", "enabled"]))?;
+        doc.remove_retired(prefix, &["gh_shim", "enabled"])?;
         doc.remove_if_empty_object(&path_of(prefix, &["gh_shim"]))?;
     }
     for (alias, leaf, alias_value) in aliases {
@@ -333,16 +368,10 @@ fn migrate_block(
     // before writing their replacements into the staged text.
     edits.sort_by_key(|edit| edit.value.is_some());
     for edit in edits {
-        let path: Vec<_> = prefix
-            .iter()
-            .chain(&edit.path)
-            .map(String::as_str)
-            .collect();
+        let old: Vec<_> = edit.path.iter().map(String::as_str).collect();
         match edit.value {
-            Some(value) => doc.set(&path, &value)?,
-            None => {
-                doc.remove(&path)?;
-            }
+            Some(value) => doc.set(&path_of(prefix, &old), &value)?,
+            None => doc.remove_retired(prefix, &old)?,
         }
     }
     if let Some(Value::Object(profile)) = translated
@@ -554,7 +583,7 @@ fn remove_retired_members(
             _ => false,
         };
         if present {
-            doc.remove(&path_of(prefix, &segments))?;
+            doc.remove_retired(prefix, &segments)?;
             // An empty bash object keeps its precedence over retired
             // experimental bash defaults after the old remote gate is gone.
             if segments.len() == 2 && path != "bash.runon_enabled" {
@@ -586,7 +615,7 @@ fn migrate_config_text_with(
     tier: FixTier,
     removed_keys: RemovedKeys,
 ) -> Result<Migration, String> {
-    let mut doc = Document(text.to_string());
+    let mut doc = Document(text.to_string(), BTreeSet::new());
     let mut notes = Vec::new();
 
     let original = doc.value()?;
@@ -646,6 +675,7 @@ fn migrate_config_text_with(
     Ok(Migration {
         text: doc.0,
         changed,
+        retired_keys: doc.1,
         notes,
     })
 }
@@ -860,7 +890,7 @@ fn lock_migration_file(mut open: impl FnMut() -> io::Result<File>) -> LockAttemp
 }
 
 /// The old bytes may contain credentials, even if the settings file is public.
-fn write_backup(dir: &Path, text: &str) -> io::Result<PathBuf> {
+pub fn write_backup(dir: &Path, text: &str) -> io::Result<PathBuf> {
     crate::production_storage::refuse_write(dir)?;
     crate::private_storage::create_dir_all(dir)?;
     let stamp = std::time::SystemTime::now()

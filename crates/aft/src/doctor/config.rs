@@ -1,40 +1,49 @@
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{File, Permissions};
 use std::io::{self, Read as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use aft_base::atomic_replace::{
     atomic_replace_with_hooks, sync_directory_with_hooks, NoReplaceHooks, ReplaceHooks, ReplaceSync,
 };
 use aft_base::config_fix::{
-    acquire_pinned_user_config_migration_lock, migrate_config_text, FixTier,
+    acquire_pinned_user_config_migration_lock, check_settings_syntax, migrate_config_text,
+    write_backup, FixTier,
 };
 use aft_base::pinned_dir::PinnedDir;
 use aft_base::subc_config::read_bounded_config;
 use cortexkit_doctor::module::{FixOutcome, FixRefusal, PreflightError};
-use cortexkit_doctor::{Finding, FindingId, Fix, Severity};
+use cortexkit_doctor::{Evidence, EvidenceValue, Finding, FindingId, Fix, PathCategory, Severity};
 
 const NAME: &str = "aft.jsonc";
 const CONFIG_LIMIT: usize = 1024 * 1024;
 
-pub(super) fn finding() -> Finding {
+fn retired_finding(names: &BTreeSet<String>) -> Finding {
     let id = FindingId::new("config.retired_keys").expect("valid built-in finding id");
     let fix = Fix::risky(
         &id,
         false,
         vec![
-            "Rewrite retired config keys to their canonical replacements in the AFT user config."
-                .into(),
-            "Remove unsupported keys and their values from that file.".into(),
+            "Save a copy of AFT's settings file first.".into(),
+            "Rename old setting names to their current names.".into(),
+            "Remove settings this AFT no longer supports.".into(),
         ],
         10_000,
     )
     .expect("valid built-in plan");
+    const PREFIX: &str = "AFT's settings file uses old setting names: ";
+    let names = names
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let names = super::shorten(&names, 200 - PREFIX.len() - 1);
     Finding::new(
         id,
         Severity::Warning,
-        "The AFT user config contains retired keys.",
+        format!("{PREFIX}{names}."),
         Vec::new(),
         fix,
     )
@@ -45,23 +54,52 @@ pub(super) struct Migration {
     dir: PinnedDir,
     before: String,
     after: String,
+    retired_keys: BTreeSet<String>,
     #[cfg(test)]
     before_rename: Option<Box<dyn FnOnce()>>,
 }
 
 impl Migration {
-    pub(super) fn preview(home: PinnedDir) -> Option<Self> {
-        let dir = home.open_dir_at(OsStr::new("cortexkit")).ok()?;
-        let before =
-            read_bounded_config(dir.open_file(OsStr::new(NAME), false).ok()?, CONFIG_LIMIT).ok()?;
-        let migration = migrate_config_text(&before, FixTier::User).ok()?;
-        migration.changed.then_some(Self {
-            dir,
-            before,
-            after: migration.text,
-            #[cfg(test)]
-            before_rename: None,
-        })
+    pub(super) fn preview(home: &PinnedDir) -> Result<Option<Self>, Unreadable> {
+        let path = home.path().join("cortexkit").join(NAME);
+        let dir = match home.open_dir_at(OsStr::new("cortexkit")) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(Unreadable::io(path, error)),
+        };
+        let file = match dir.open_file(OsStr::new(NAME), false) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(Unreadable::io(path, error)),
+        };
+        let before = read_bounded_config(file, CONFIG_LIMIT)
+            .map_err(|error| Unreadable::io(path.clone(), error))?;
+        check_settings_syntax(&before).map_err(|error| Unreadable {
+            path,
+            line: error.line,
+            code: "jsonc_syntax",
+            detail: error
+                .reason
+                .rsplit_once(" at line ")
+                .map_or_else(|| error.reason.clone(), |(reason, _)| reason.to_owned()),
+        })?;
+        let Ok(migration) = migrate_config_text(&before, FixTier::User) else {
+            return Ok(None);
+        };
+        Ok(
+            (migration.changed && !migration.retired_keys.is_empty()).then_some(Self {
+                dir,
+                before,
+                after: migration.text,
+                retired_keys: migration.retired_keys,
+                #[cfg(test)]
+                before_rename: None,
+            }),
+        )
+    }
+
+    pub(super) fn finding(&self) -> Finding {
+        retired_finding(&self.retired_keys)
     }
 
     pub(super) fn preflight(&self) -> Result<(), PreflightError> {
@@ -82,11 +120,15 @@ impl Migration {
             })
     }
 
-    pub(super) fn apply(self) -> FixOutcome {
-        match self.replace() {
-            Ok(true) => FixOutcome::fixed(Vec::new()).expect("valid fixed result"),
-            Ok(false) => FixOutcome::refused(FixRefusal::PlanChanged),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock || files_in_use(&error) => {
+    pub(super) fn apply(self, data_home: Option<&Path>) -> FixOutcome {
+        match self.replace(data_home) {
+            Ok(Some(backup)) => FixOutcome::fixed(vec![backup]).expect("valid fixed result"),
+            Ok(None) => FixOutcome::refused(FixRefusal::PlanChanged),
+            Err(ReplaceError::Backup) => FixOutcome::failed("config_backup_failed", Vec::new())
+                .expect("valid built-in failure code"),
+            Err(ReplaceError::Io(error))
+                if error.kind() == io::ErrorKind::WouldBlock || files_in_use(&error) =>
+            {
                 FixOutcome::refused(FixRefusal::FilesInUse)
             }
             Err(_) => FixOutcome::failed("config_migration_failed", Vec::new())
@@ -94,10 +136,10 @@ impl Migration {
         }
     }
 
-    fn replace(self) -> io::Result<bool> {
+    fn replace(self, data_home: Option<&Path>) -> Result<Option<Evidence>, ReplaceError> {
         let name = OsStr::new(NAME);
         if !self.dir.same_identity(&PinnedDir::open(self.dir.path())?)? {
-            return Ok(false);
+            return Ok(None);
         }
         let _lock = acquire_pinned_user_config_migration_lock(&self.dir)?;
         let file = self.dir.open_file(name, false)?;
@@ -105,8 +147,12 @@ impl Migration {
         if read_bounded_config(file, CONFIG_LIMIT)? != self.before {
             // The doctor/v1 digest covers the proposed fix, not the file contents.
             // Never apply the originally confirmed rewrite to a newer file.
-            return Ok(false);
+            return Ok(None);
         }
+        let data_dir = data_home.ok_or(ReplaceError::Backup)?.join("cortexkit/aft");
+        let backup = write_backup(&data_dir, &self.before).map_err(|_| ReplaceError::Backup)?;
+        let backup = super::path_evidence("backup_path", PathCategory::Data, &backup)
+            .ok_or(ReplaceError::Backup)?;
         let mut hooks = ConfigReplaceHooks {
             dir: &self.dir,
             expected: self.before.as_bytes(),
@@ -125,13 +171,96 @@ impl Migration {
                 .get_ref()
                 .is_some_and(|cause| cause.is::<ConfigChanged>())
             {
-                return Ok(false);
+                return Ok(None);
             }
-            return Err(error);
+            return Err(error.into());
         }
         // A directory sync error cannot undo a replacement already committed.
         let _ = sync_directory_with_hooks(&self.dir, &mut NoReplaceHooks);
-        Ok(true)
+        Ok(Some(backup))
+    }
+}
+
+#[derive(Debug)]
+enum ReplaceError {
+    Backup,
+    Io(io::Error),
+}
+
+impl From<io::Error> for ReplaceError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Unreadable {
+    path: PathBuf,
+    line: Option<usize>,
+    code: &'static str,
+    detail: String,
+}
+
+impl Unreadable {
+    fn io(path: PathBuf, error: io::Error) -> Self {
+        let code = match error.kind() {
+            io::ErrorKind::FileTooLarge => "too_large",
+            _ if error
+                .get_ref()
+                .is_some_and(|error| error.is::<std::string::FromUtf8Error>()) =>
+            {
+                "not_utf8"
+            }
+            _ => "unreadable",
+        };
+        Self {
+            path,
+            line: None,
+            code,
+            detail: String::new(),
+        }
+    }
+
+    pub(super) fn finding(&self) -> Finding {
+        let display = super::display_path(&self.path, "$XDG_CONFIG_HOME/cortexkit/aft.jsonc");
+        self.finding_with_display_path(&display)
+    }
+
+    fn finding_with_display_path(&self, display: &str) -> Finding {
+        const PREFIX: &str = "AFT can't read its settings file ";
+        const SUFFIX: &str = ". Correct the file.";
+        let location = self
+            .line
+            .map_or_else(|| ": ".into(), |line| format!(": line {line}: "));
+        let budget = 200 - PREFIX.len() - location.len() - SUFFIX.len();
+        let plain_reason = match self.code {
+            "jsonc_syntax" => "invalid JSONC",
+            "too_large" => "the file is too large",
+            "not_utf8" => "the file is not UTF-8",
+            _ => "the file is unreadable",
+        };
+        let path = super::shorten(display, budget - plain_reason.len());
+        let detail = super::summary_text(self.detail.trim_end_matches('.'));
+        let reason =
+            if !detail.is_empty() && path.chars().count() + detail.chars().count() <= budget {
+                &detail
+            } else {
+                plain_reason
+            };
+        let mut evidence: Vec<_> = super::path_evidence("path", PathCategory::Config, &self.path)
+            .into_iter()
+            .collect();
+        evidence
+            .push(Evidence::new("reason_code", EvidenceValue::Code(self.code.to_owned())).unwrap());
+        if let Some(line) = self.line {
+            evidence.push(Evidence::new("line", EvidenceValue::Count(line as u64)).unwrap());
+        }
+        super::finding(
+            "settings.unreadable",
+            Severity::Error,
+            format!("{PREFIX}{path}{location}{reason}{SUFFIX}"),
+            evidence,
+        )
     }
 }
 
@@ -235,21 +364,26 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir(home.path().join("cortexkit")).unwrap();
         std::fs::write(home.path().join("cortexkit/aft.jsonc"), OLD).unwrap();
-        let migration = Migration::preview(PinnedDir::open(home.path()).unwrap()).unwrap();
+        let migration = preview(home.path()).unwrap().unwrap();
         (home, migration)
+    }
+
+    fn preview(home: &Path) -> Result<Option<Migration>, Unreadable> {
+        Migration::preview(&PinnedDir::open(home).unwrap())
     }
 
     #[test]
     fn doctor_config_apply_rewrites_only_retired_keys_and_is_idempotent() {
         let (home, migration) = prepared();
         let config_path = home.path().join("cortexkit/aft.jsonc");
+        let data = tempfile::tempdir().unwrap();
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), OLD);
-        assert!(migration.replace().unwrap());
+        assert!(migration.replace(Some(data.path())).unwrap().is_some());
         let current = std::fs::read_to_string(config_path).unwrap();
         assert!(current.contains("// Keep this comment."));
         assert!(current.contains(r#""bash": {"enabled": false}"#));
         assert!(!current.contains("tool_surface"));
-        assert!(Migration::preview(PinnedDir::open(home.path()).unwrap()).is_none());
+        assert!(preview(home.path()).unwrap().is_none());
     }
 
     #[test]
@@ -309,7 +443,7 @@ mod tests {
         let config_path = home.path().join("cortexkit/aft.jsonc");
         let current = OLD.replace("false", "true");
         std::fs::write(&config_path, &current).unwrap();
-        assert!(!migration.replace().unwrap());
+        assert!(migration.replace(None).unwrap().is_none());
         assert_eq!(std::fs::read_to_string(config_path).unwrap(), current);
     }
 
@@ -320,13 +454,14 @@ mod tests {
         let current = OLD.replace("false", "true");
         let saved = current.clone();
         let save_path = config_path.clone();
+        let data = tempfile::tempdir().unwrap();
         migration.before_rename = Some(Box::new(move || {
             aft_base::jsonc_edit::write_atomic(&save_path, &saved).unwrap();
         }));
 
-        let replaced = migration.replace().unwrap();
+        let replaced = migration.replace(Some(data.path())).unwrap();
         assert_eq!(std::fs::read_to_string(config_path).unwrap(), current);
-        assert!(!replaced);
+        assert!(replaced.is_none());
     }
 
     #[test]
@@ -341,6 +476,7 @@ mod tests {
                 .unwrap()
         };
         let try_during_replace = open_lock.clone();
+        let data = tempfile::tempdir().unwrap();
         migration.before_rename = Some(Box::new(move || {
             assert!(matches!(
                 try_during_replace().try_lock(),
@@ -348,7 +484,174 @@ mod tests {
             ));
         }));
 
-        assert!(migration.replace().unwrap());
+        assert!(migration.replace(Some(data.path())).unwrap().is_some());
         open_lock().try_lock().unwrap();
+    }
+
+    #[test]
+    fn doctor_config_saves_the_original_before_rename_and_returns_the_backup_path() {
+        let (home, mut migration) = prepared();
+        let data = tempfile::tempdir().unwrap();
+        let config_path = home.path().join("cortexkit/aft.jsonc");
+        let backup_dir = data.path().join("cortexkit/aft");
+        let before_rename_dir = backup_dir.clone();
+        migration.before_rename = Some(Box::new(move || {
+            let backup = std::fs::read_dir(before_rename_dir)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(backup.path()).unwrap(), OLD);
+            assert_eq!(std::fs::read_to_string(config_path).unwrap(), OLD);
+        }));
+
+        let outcome = migration.apply(Some(data.path()));
+        let backups: Vec<_> = std::fs::read_dir(&backup_dir).unwrap().collect();
+        assert_eq!(backups.len(), 1);
+        let path = backups.into_iter().next().unwrap().unwrap().path();
+        assert!(path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("aft.jsonc.bak-"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let evidence =
+            super::super::path_evidence("backup_path", PathCategory::Data, &path).unwrap();
+        assert_eq!(outcome, FixOutcome::fixed(vec![evidence]).unwrap());
+    }
+
+    #[test]
+    fn doctor_config_leaves_settings_unchanged_when_the_backup_fails() {
+        let (home, mut migration) = prepared();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join("cortexkit"), "blocks the backup directory").unwrap();
+        migration.before_rename = Some(Box::new(|| {
+            panic!("replacement ran despite backup failure")
+        }));
+        assert_eq!(
+            migration.apply(Some(data.path())),
+            FixOutcome::failed("config_backup_failed", Vec::new()).unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("cortexkit/aft.jsonc")).unwrap(),
+            OLD
+        );
+    }
+
+    #[test]
+    fn doctor_config_lists_only_present_retired_keys() {
+        let (home, _) = prepared();
+        std::fs::write(
+            home.path().join("cortexkit/aft.jsonc"),
+            r#"{"restrict_to_project_root":true,"harnesses":{"pi":{"tool_surface":"all"}},"worktree":{"ram_overlay":false}}"#,
+        ).unwrap();
+        let finding = preview(home.path()).unwrap().unwrap().finding();
+        assert_eq!(finding.summary(), "AFT's settings file uses old setting names: restrict_to_project_root, tool_surface, worktree.ram_overlay.");
+    }
+
+    #[test]
+    fn doctor_settings_unreadable_reports_the_original_jsonc_line() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(preview(home.path()).unwrap().is_none());
+        std::fs::create_dir(home.path().join("cortexkit")).unwrap();
+        let path = home.path().join("cortexkit/aft.jsonc");
+        assert!(preview(home.path()).unwrap().is_none());
+        std::fs::write(
+            &path,
+            "{\n /* a comment\n across lines */\n \"github\": !\n}",
+        )
+        .unwrap();
+        let finding = preview(home.path()).err().unwrap().finding();
+        assert_eq!(finding.id().as_str(), "settings.unreadable");
+        assert_eq!(finding.severity(), Severity::Error);
+        assert!(finding
+            .summary()
+            .ends_with(": line 4: expected value. Correct the file."));
+        assert!(finding
+            .evidence()
+            .iter()
+            .any(|e| e.name() == "line" && e.value() == &EvidenceValue::Count(4)));
+
+        std::fs::write(&path, "{\n /* never closed").unwrap();
+        let finding = preview(home.path()).err().unwrap().finding();
+        assert!(finding
+            .summary()
+            .ends_with(": line 2: unterminated block comment. Correct the file."));
+
+        std::fs::write(path, "{ /* valid */ \"lsp\": {\"idle_minutes\": 5,}, }").unwrap();
+        assert!(preview(home.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn doctor_settings_unreadable_io_cases_have_no_line() {
+        let (home, _) = prepared();
+        let path = home.path().join("cortexkit/aft.jsonc");
+        for (contents, code, reason) in [
+            (vec![0xff], "not_utf8", "the file is not UTF-8"),
+            (
+                vec![b' '; CONFIG_LIMIT + 1],
+                "too_large",
+                "the file is too large",
+            ),
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            let error = preview(home.path()).err().unwrap();
+            assert_eq!(error.code, code);
+            assert_eq!(error.line, None);
+            assert_eq!(
+                error.finding_with_display_path("~/aft.jsonc").summary(),
+                format!(
+                    "AFT can't read its settings file ~/aft.jsonc: {reason}. Correct the file."
+                ),
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(path).unwrap();
+        let error = preview(home.path()).err().unwrap();
+        assert_eq!(error.code, "unreadable");
+        assert_eq!(error.line, None);
+    }
+
+    #[test]
+    fn doctor_settings_summary_shortens_projected_path_and_reason_without_losing_evidence() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home
+            .path()
+            .join(format!("private@example.test\n{}", "界".repeat(350)))
+            .join(NAME);
+        let display = super::super::display_path_from_home(&path, Some(home.path()), "unused");
+        let error = Unreadable {
+            path: path.clone(),
+            line: Some(12),
+            code: "jsonc_syntax",
+            detail: "𐐷parser detail\n".repeat(300),
+        };
+        let finding = error.finding_with_display_path(&display);
+        let summary = finding.summary();
+        assert!(summary.starts_with(&format!(
+            "AFT can't read its settings file ~{}[redacted] ",
+            std::path::MAIN_SEPARATOR
+        )));
+        assert!(summary.ends_with("…: line 12: invalid JSONC. Correct the file."));
+        assert_eq!(summary.chars().count(), 200);
+        assert!(!summary.chars().any(char::is_control));
+        assert_eq!(
+            finding.evidence()[0].value(),
+            &EvidenceValue::Path {
+                category: PathCategory::Config,
+                path: path.to_string_lossy().into_owned(),
+            }
+        );
+        assert_eq!(
+            finding.evidence()[1].value(),
+            &EvidenceValue::Code("jsonc_syntax".to_owned())
+        );
     }
 }

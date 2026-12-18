@@ -31,6 +31,12 @@ fn loader_dialect() -> ParseOptions {
     }
 }
 
+pub(crate) fn syntax_error_line(text: &str) -> Option<usize> {
+    CstRootNode::parse(text, &loader_dialect())
+        .err()
+        .map(|error| error.line_display())
+}
+
 fn to_input(value: &Value) -> CstInputValue {
     match value {
         Value::Null => CstInputValue::Null,

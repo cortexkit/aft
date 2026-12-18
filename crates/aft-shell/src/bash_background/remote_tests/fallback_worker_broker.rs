@@ -93,7 +93,7 @@ async fn remote_local_fallback_has_no_broker(
     };
     assert!(response.success, "{response:?}");
     assert!(
-        logs.iter().any(|line| line.starts_with("WARN ")
+        logs.iter().any(|line| line.starts_with("INFO ")
             && line.contains("gh_shim worker_read unavailable")
             && line.contains("reason=remote launch or local fallback has no host broker")),
         "{logs:?}"
