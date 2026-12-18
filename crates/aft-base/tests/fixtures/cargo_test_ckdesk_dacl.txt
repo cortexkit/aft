@@ -1,0 +1,105 @@
+   Unpacking zbus v5.19.0 (registry `C:\Users\motor-job\.cargo\local-registry`)
+   Unpacking zvariant v5.15.1 (registry `C:\Users\motor-job\.cargo\local-registry`)
+   Unpacking zvariant_utils v4.2.0 (registry `C:\Users\motor-job\.cargo\local-registry`)
+   Unpacking winnow v1.0.5 (registry `C:\Users\motor-job\.cargo\local-registry`)
+   Unpacking memchr v2.8.3 (registry `C:\Users\motor-job\.cargo\local-registry`)
+   Unpacking syn v3.0.10 (registry `C:\Users\motor-job\.cargo\local-registry`)
+   Unpacking unicode-ident v1.0.27 (registry `C:\Users\motor-job\.cargo\local-registry`)
+   Unpacking quote v1.0.47 (registry `C:\Users\motor-job\.cargo\local-registry`)
+   Unpacking proc-macro2 v1.0.107 (registry `C:\Users\motor-job\.cargo\local-registry`)
+   Unpacking serde v1.0.229 (registry `C:\Users\motor-job\.cargo\local-registry`)
+
+running 50 tests
+source::settings_reads::shared::transport::window_tests::races::shared_budget_race_held_apply_does_not_survive_the_same_pair_refresh --- FAILED
+source::settings_reads::shared::transport::window_tests::races::shared_budget_race_editing_back_to_the_current_amount_leaves_nothing_to_review --- FAILED
+source::settings_reads::shared::transport::window_tests::races::shared_budget_race_hover_hold_and_repeat_do_not_approve_an_extra_write --- FAILED
+source::settings_reads::shared::transport::window_tests::races::shared_budget_race_late_check_is_discarded_after_script_cover_or_owner_loss --- FAILED
+source::settings_reads::shared::transport::window_tests::races::shared_budget_race_unrelated_notice_leaves_the_comparison_approvable --- FAILED
+source::settings_reads::shared::transport::window_tests::races::shared_budget_race_registration_read_cancels_the_check_even_without_a_frame_between_updates --- FAILED
+source::settings_reads::shared::transport::window_tests::reconnect::shared_budget_reconnect_during_dispatch_runs_observe_and_pair_refresh_then_requires_a_press --- FAILED
+source::settings_reads::shared::transport::window_tests::reconnect::shared_budget_reconnect_during_observe_rejects_old_epoch_proof_but_accepts_current_proof --- FAILED
+source::settings_reads::shared::transport::window_tests::reconnect::shared_budget_reconnect_link_replacement_after_apply_cannot_dispatch_the_old_check --- FAILED
+source::settings_reads::shared::transport::window_tests::reconnect::shared_budget_reconnect_outstanding_observe_cannot_credit_another_computer --- FAILED
+source::settings_reads::shared::transport::window_tests::reconnect::shared_budget_reconnect_wrong_computer_cannot_observe_the_review --- FAILED
+source::settings_reads::shared::transport::window_tests::results::shared_budget_results_accepted_shortcut_applies_exactly_one_local_plan --- FAILED
+
+failures:
+
+---- source::settings_reads::shared::transport::window_tests::races::shared_budget_race_held_apply_does_not_survive_the_same_pair_refresh stdout ----
+
+thread 'source::settings_reads::shared::transport::window_tests::races::shared_budget_race_held_apply_does_not_survive_the_same_pair_refresh' (3688) panicked at src\source\settings_reads\shared\transport\window_tests\service.rs:188:10:
+called `Result::unwrap()` on an `Err` value: Invalid { reason: "connection-file directory target/scratch\\shared-4688-0 is not owner-only: DACL grants access to another user or group" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- source::settings_reads::shared::transport::window_tests::races::shared_budget_race_editing_back_to_the_current_amount_leaves_nothing_to_review stdout ----
+
+thread 'source::settings_reads::shared::transport::window_tests::races::shared_budget_race_editing_back_to_the_current_amount_leaves_nothing_to_review' (4136) panicked at src\source\settings_reads\shared\transport\window_tests\service.rs:188:10:
+called `Result::unwrap()` on an `Err` value: Invalid { reason: "connection-file directory target/scratch\\shared-4688-1 is not owner-only: DACL grants access to another user or group" }
+
+---- source::settings_reads::shared::transport::window_tests::races::shared_budget_race_hover_hold_and_repeat_do_not_approve_an_extra_write stdout ----
+
+thread 'source::settings_reads::shared::transport::window_tests::races::shared_budget_race_hover_hold_and_repeat_do_not_approve_an_extra_write' (2372) panicked at src\source\settings_reads\shared\transport\window_tests\service.rs:188:10:
+called `Result::unwrap()` on an `Err` value: Invalid { reason: "connection-file directory target/scratch\\shared-4688-2 is not owner-only: DACL grants access to another user or group" }
+
+---- source::settings_reads::shared::transport::window_tests::races::shared_budget_race_late_check_is_discarded_after_script_cover_or_owner_loss stdout ----
+
+thread 'source::settings_reads::shared::transport::window_tests::races::shared_budget_race_late_check_is_discarded_after_script_cover_or_owner_loss' (4888) panicked at src\source\settings_reads\shared\transport\window_tests\service.rs:188:10:
+called `Result::unwrap()` on an `Err` value: Invalid { reason: "connection-file directory target/scratch\\shared-4688-4 is not owner-only: DACL grants access to another user or group" }
+
+---- source::settings_reads::shared::transport::window_tests::races::shared_budget_race_unrelated_notice_leaves_the_comparison_approvable stdout ----
+
+thread 'source::settings_reads::shared::transport::window_tests::races::shared_budget_race_unrelated_notice_leaves_the_comparison_approvable' (3196) panicked at src\source\settings_reads\shared\transport\window_tests\service.rs:188:10:
+called `Result::unwrap()` on an `Err` value: Invalid { reason: "connection-file directory target/scratch\\shared-4688-3 is not owner-only: DACL grants access to another user or group" }
+
+---- source::settings_reads::shared::transport::window_tests::races::shared_budget_race_registration_read_cancels_the_check_even_without_a_frame_between_updates stdout ----
+
+thread 'source::settings_reads::shared::transport::window_tests::races::shared_budget_race_registration_read_cancels_the_check_even_without_a_frame_between_updates' (4420) panicked at src\source\settings_reads\shared\transport\window_tests\service.rs:188:10:
+called `Result::unwrap()` on an `Err` value: Invalid { reason: "connection-file directory target/scratch\\shared-4688-5 is not owner-only: DACL grants access to another user or group" }
+
+---- source::settings_reads::shared::transport::window_tests::reconnect::shared_budget_reconnect_during_dispatch_runs_observe_and_pair_refresh_then_requires_a_press stdout ----
+
+thread 'source::settings_reads::shared::transport::window_tests::reconnect::shared_budget_reconnect_during_dispatch_runs_observe_and_pair_refresh_then_requires_a_press' (2588) panicked at src\source\settings_reads\shared\transport\window_tests\service.rs:188:10:
+called `Result::unwrap()` on an `Err` value: Invalid { reason: "connection-file directory target/scratch\\shared-4688-7 is not owner-only: DACL grants access to another user or group" }
+
+---- source::settings_reads::shared::transport::window_tests::reconnect::shared_budget_reconnect_during_observe_rejects_old_epoch_proof_but_accepts_current_proof stdout ----
+
+thread 'source::settings_reads::shared::transport::window_tests::reconnect::shared_budget_reconnect_during_observe_rejects_old_epoch_proof_but_accepts_current_proof' (4200) panicked at src\source\settings_reads\shared\transport\window_tests\service.rs:188:10:
+called `Result::unwrap()` on an `Err` value: Invalid { reason: "connection-file directory target/scratch\\shared-4688-6 is not owner-only: DACL grants access to another user or group" }
+
+---- source::settings_reads::shared::transport::window_tests::reconnect::shared_budget_reconnect_link_replacement_after_apply_cannot_dispatch_the_old_check stdout ----
+
+thread 'source::settings_reads::shared::transport::window_tests::reconnect::shared_budget_reconnect_link_replacement_after_apply_cannot_dispatch_the_old_check' (3972) panicked at src\source\settings_reads\shared\transport\window_tests\service.rs:188:10:
+called `Result::unwrap()` on an `Err` value: Invalid { reason: "connection-file directory target/scratch\\shared-4688-8 is not owner-only: DACL grants access to another user or group" }
+
+---- source::settings_reads::shared::transport::window_tests::reconnect::shared_budget_reconnect_outstanding_observe_cannot_credit_another_computer stdout ----
+
+thread 'source::settings_reads::shared::transport::window_tests::reconnect::shared_budget_reconnect_outstanding_observe_cannot_credit_another_computer' (4048) panicked at src\source\settings_reads\shared\transport\window_tests\service.rs:188:10:
+called `Result::unwrap()` on an `Err` value: Invalid { reason: "connection-file directory target/scratch\\shared-4688-9 is not owner-only: DACL grants access to another user or group" }
+
+---- source::settings_reads::shared::transport::window_tests::reconnect::shared_budget_reconnect_wrong_computer_cannot_observe_the_review stdout ----
+
+thread 'source::settings_reads::shared::transport::window_tests::reconnect::shared_budget_reconnect_wrong_computer_cannot_observe_the_review' (4108) panicked at src\source\settings_reads\shared\transport\window_tests\service.rs:188:10:
+called `Result::unwrap()` on an `Err` value: Invalid { reason: "connection-file directory target/scratch\\shared-4688-10 is not owner-only: DACL grants access to another user or group" }
+
+---- source::settings_reads::shared::transport::window_tests::results::shared_budget_results_accepted_shortcut_applies_exactly_one_local_plan stdout ----
+
+thread 'source::settings_reads::shared::transport::window_tests::results::shared_budget_results_accepted_shortcut_applies_exactly_one_local_plan' (3756) panicked at src\source\settings_reads\shared\transport\window_tests\service.rs:188:10:
+called `Result::unwrap()` on an `Err` value: Invalid { reason: "connection-file directory target/scratch\\shared-4688-11 is not owner-only: DACL grants access to another user or group" }
+
+failures:
+    source::settings_reads::shared::transport::window_tests::races::shared_budget_race_held_apply_does_not_survive_the_same_pair_refresh
+    source::settings_reads::shared::transport::window_tests::races::shared_budget_race_editing_back_to_the_current_amount_leaves_nothing_to_review
+    source::settings_reads::shared::transport::window_tests::races::shared_budget_race_hover_hold_and_repeat_do_not_approve_an_extra_write
+    source::settings_reads::shared::transport::window_tests::races::shared_budget_race_late_check_is_discarded_after_script_cover_or_owner_loss
+    source::settings_reads::shared::transport::window_tests::races::shared_budget_race_unrelated_notice_leaves_the_comparison_approvable
+    source::settings_reads::shared::transport::window_tests::races::shared_budget_race_registration_read_cancels_the_check_even_without_a_frame_between_updates
+    source::settings_reads::shared::transport::window_tests::reconnect::shared_budget_reconnect_during_dispatch_runs_observe_and_pair_refresh_then_requires_a_press
+    source::settings_reads::shared::transport::window_tests::reconnect::shared_budget_reconnect_during_observe_rejects_old_epoch_proof_but_accepts_current_proof
+    source::settings_reads::shared::transport::window_tests::reconnect::shared_budget_reconnect_link_replacement_after_apply_cannot_dispatch_the_old_check
+    source::settings_reads::shared::transport::window_tests::reconnect::shared_budget_reconnect_outstanding_observe_cannot_credit_another_computer
+    source::settings_reads::shared::transport::window_tests::reconnect::shared_budget_reconnect_wrong_computer_cannot_observe_the_review
+    source::settings_reads::shared::transport::window_tests::results::shared_budget_results_accepted_shortcut_applies_exactly_one_local_plan
+
+test result: FAILED. 2 passed; 46 failed; 2 ignored; 0 measured; 4653 filtered out; finished in 10.76s
+
+error: test failed, to rerun pass `-p alfonso-desktop --bin alfonso-desktop`

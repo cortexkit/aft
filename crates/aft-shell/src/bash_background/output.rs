@@ -1476,6 +1476,52 @@ mod tests {
     }
 
     #[test]
+    fn cargo_grouped_panic_reason_survives_notice_cap_with_long_failure_list() {
+        use crate::compress::{compress_with_registry_exit_code, toml_filter::FilterRegistry};
+
+        let capture = include_str!("../../../aft-base/tests/fixtures/cargo_test_ckdesk_dacl.txt");
+        let other_names: String = (0..34)
+            .map(|index| {
+                format!(
+                    "    ungrouped::{}case_{index}\n",
+                    "long_module_name::".repeat(7)
+                )
+            })
+            .collect();
+        let input = capture.replace("\ntest result:", &format!("\n{other_names}test result:"));
+        let compressed = compress_with_registry_exit_code(
+            "cargo test --quiet",
+            &input,
+            Some(101),
+            &FilterRegistry::default(),
+        );
+        let preview = cap_completion_output_with_marker(
+            &compressed.text,
+            "[full output: read task/stdout]",
+            false,
+        );
+        assert!(preview.truncated);
+        assert_eq!(preview.text.matches(" stdout ----").count(), 1);
+        assert!(preview
+            .text
+            .contains("DACL grants access to another user or group"));
+        assert!(preview.text.contains("Same cause in 11 more tests: "));
+        assert!(preview
+            .text
+            .contains("and 9 more. The task's raw output lists all of them."));
+        assert!(preview
+            .text
+            .contains("shared_budget_race_hover_hold_and_repeat_do_not_approve_an_extra_write"));
+        assert!(preview.text.contains(other_names.lines().last().unwrap()));
+        assert!(preview
+            .text
+            .contains("test result: FAILED. 2 passed; 46 failed; 2 ignored;"));
+        assert!(preview.text.ends_with(
+            "error: test failed, to rerun pass `-p alfonso-desktop --bin alfonso-desktop`"
+        ));
+    }
+
+    #[test]
     fn long_leading_cargo_failure_list_keeps_final_verdict_and_totals() {
         // The Cargo compressor moves the failure list and its own verdict
         // ahead of the successful binaries, aggregate total and wrapper verdict.
