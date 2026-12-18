@@ -9,7 +9,9 @@ import { v2SessionDeleted } from "../v2-session-lifecycle.js";
 const LOOKUP_CONCURRENCY = 8;
 const MAX_LOOKUP_ATTEMPTS = 4;
 const REPLAY_POLL_MS = 500;
-const REPLAY_WINDOW_MS = 30_000;
+const FAST_REPLAY_WINDOW_MS = 30_000;
+const MAX_REPLAY_POLL_MS = 120_000;
+const INVENTORY_TIMEOUT_MS = 30_000;
 
 function send(bridge: AftProjectTransport, command: string, params: Record<string, unknown> = {}) {
   return Effect.tryPromise({
@@ -63,7 +65,7 @@ function retireNotices(bridge: AftProjectTransport, sessionID: string) {
 function readInventory(bridge: AftProjectTransport) {
   return Effect.gen(function* () {
     const inventory = yield* send(bridge, "bash_wake_sessions").pipe(
-      Effect.timeout(REPLAY_WINDOW_MS),
+      Effect.timeout(INVENTORY_TIMEOUT_MS),
     );
     if (inventory.code === "unknown_command") {
       debug("[bash_completion] standalone bridge does not support session recovery");
@@ -103,17 +105,20 @@ export function recoverV2StandaloneSessions(
     const { session, location } = host;
     if (typeof session?.get !== "function") return;
     const bridge = yield* Effect.try(() => pool.getBridge(location.directory));
-    const replayDeadline = (yield* Clock.currentTimeMillis) + REPLAY_WINDOW_MS;
+    const clock = yield* Clock.clockWith(Effect.succeed);
+    const now = () => Number(clock.monotonicTimeNanosUnsafe() / 1_000_000n);
+    const fastPollUntil = now() + FAST_REPLAY_WINDOW_MS;
     const exhausted = new Set<string>();
+    const missingSessions = new Set<string>();
     let pending = new Map<string, number>();
     let replayPending = true;
+    let replayDelay = REPLAY_POLL_MS;
+    let nextReplayPollAt: number | undefined;
     let retryDelay = REPLAY_POLL_MS;
     while (replayPending || pending.size > 0) {
-      if (replayPending) {
+      if (replayPending && (nextReplayPollAt === undefined || now() >= nextReplayPollAt)) {
         const inventory = yield* readInventory(bridge);
-        // Bound polling for disk replay, not the work on an inventory already read.
-        replayPending =
-          inventory?.replayPending === true && (yield* Clock.currentTimeMillis) < replayDeadline;
+        replayPending = inventory?.replayPending === true;
         if (inventory) {
           for (const id of inventory.sessionIDs) {
             if (typeof id === "string" && id && !pending.has(id) && !exhausted.has(id)) {
@@ -123,9 +128,13 @@ export function recoverV2StandaloneSessions(
           if (!replayPending && !inventory.complete) {
             warn("[bash_completion] standalone session inventory was capped");
           }
-          if (!replayPending && inventory.replayPending) {
-            warn("[bash_completion] standalone session inventory replay did not settle");
-          }
+        }
+        const checkedAt = now();
+        if (replayPending && checkedAt >= fastPollUntil) {
+          // Disk replay can keep retrying an unreadable directory. Slow down
+          // inventory reads without slowing retries of host session lookups.
+          nextReplayPollAt = checkedAt + replayDelay;
+          replayDelay = Math.min(replayDelay * 2, MAX_REPLAY_POLL_MS);
         }
       }
 
@@ -135,7 +144,7 @@ export function recoverV2StandaloneSessions(
         pending,
         ([id, attempt]) =>
           Effect.gen(function* () {
-            if (v2SessionDeleted(context, id)) {
+            if (missingSessions.has(id) || v2SessionDeleted(context, id)) {
               yield* retireNotices(bridge, id);
               return;
             }
@@ -153,6 +162,8 @@ export function recoverV2StandaloneSessions(
             // The registry can outlive a deleted session or contain sessions from
             // a different workspace backed by the same bridge directory.
             if (owner.status === "missing" || v2SessionDeleted(context, id)) {
+              // Later replay batches can still contain notices for this ID.
+              missingSessions.add(id);
               yield* retireNotices(bridge, id);
             } else if (
               owner.status === "found" &&
@@ -179,7 +190,9 @@ export function recoverV2StandaloneSessions(
         retryDelay = Math.min(retryDelay * 2, 4 * REPLAY_POLL_MS);
       } else if (replayPending) {
         // Disk-only records may still arrive after configure in bounded batches.
-        yield* Effect.sleep(REPLAY_POLL_MS);
+        yield* Effect.sleep(
+          nextReplayPollAt === undefined ? REPLAY_POLL_MS : Math.max(0, nextReplayPollAt - now()),
+        );
         retryDelay = REPLAY_POLL_MS;
       }
     }

@@ -292,13 +292,18 @@ test("OpenCode 2 standalone recovery retries timed-out and failed session lookup
 test("OpenCode 2 standalone startup checks for completions restored by deferred replay", async () => {
   const tasks = registry();
   tasks.setReplayPending(true);
-  const runtime = await start(tasks);
+  const runtime = await start(tasks, undefined, { fakeTime: true });
   try {
-    await until(() => tasks.inventoryReads > 0);
+    await runtime.advanceTime(0);
+    expect(tasks.inventoryReads).toBe(1);
     await tasks.finish("replayed", false);
     tasks.setReplayPending(false);
-    await until(() => tasks.acked.includes("replayed"));
+    await runtime.advanceTime(499);
+    expect(runtime.synthetic).toEqual([]);
+    await runtime.advanceTime(1);
     expect(runtime.synthetic.map((wake) => wake.sessionID)).toEqual(["replayed"]);
+    await runtime.advanceTime(180_000);
+    expect(tasks.inventoryReads).toBe(2);
   } finally {
     await runtime.stop();
   }
@@ -318,6 +323,59 @@ test("OpenCode 2 standalone wakes for completions replayed past the startup wind
     tasks.setReplayPending(false);
     await runtime.advanceTime(180_000);
     expect(runtime.synthetic.map((wake) => wake.sessionID)).toEqual(["late"]);
+    expect(tasks.acked).toEqual(["late"]);
+  } finally {
+    await runtime.stop();
+  }
+});
+
+test("OpenCode 2 standalone replay polling backs off to two minutes and stops on unload", async () => {
+  const tasks = registry();
+  tasks.setReplayPending(true);
+  const runtime = await start(tasks, undefined, { fakeTime: true });
+  try {
+    await runtime.advanceTime(30_000);
+    const startupReads = tasks.inventoryReads;
+    await runtime.advanceTime(15_000);
+    expect(tasks.inventoryReads - startupReads).toBe(4);
+
+    await runtime.advanceTime(600_000);
+    const backedOffReads = tasks.inventoryReads;
+    await runtime.advanceTime(360_000);
+    expect(tasks.inventoryReads - backedOffReads).toBe(3);
+  } finally {
+    await runtime.stop();
+  }
+
+  const readsAtUnload = tasks.inventoryReads;
+  await tasks.finish("after unload", false);
+  await runtime.advanceTime(360_000);
+  expect(tasks.inventoryReads).toBe(readsAtUnload);
+  expect(runtime.synthetic).toEqual([]);
+});
+
+test("OpenCode 2 standalone replay retires later notices for a missing session without looking it up again", async () => {
+  const tasks = registry();
+  tasks.running.add("missing");
+  tasks.setReplayPending(true);
+  const runtime = await start(
+    tasks,
+    (id) =>
+      id === "missing"
+        ? Effect.fail({ _tag: "Session.NotFoundError", sessionID: id })
+        : Effect.succeed({ location }),
+    { fakeTime: true },
+  );
+  try {
+    await runtime.advanceTime(60_000);
+    expect(runtime.lookups).toEqual(["missing"]);
+    await tasks.finish("missing", false);
+    await tasks.finish("live", false);
+    tasks.setReplayPending(false);
+    await runtime.advanceTime(180_000);
+    expect(runtime.lookups).toEqual(["missing", "live"]);
+    expect([...tasks.acked].sort()).toEqual(["live", "missing"]);
+    expect(runtime.synthetic.map((wake) => wake.sessionID)).toEqual(["live"]);
   } finally {
     await runtime.stop();
   }
