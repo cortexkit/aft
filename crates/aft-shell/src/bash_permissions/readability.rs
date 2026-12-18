@@ -24,6 +24,7 @@ pub(super) struct Readable {
     cwd_effects: HashSet<usize>,
     changes_cwd: bool,
     may_change_exports: bool,
+    pub(super) argv_needs_permission: bool,
     write_dirs: Vec<(String, Option<Range<usize>>)>,
     signal_trap: bool,
 }
@@ -79,6 +80,7 @@ struct Checker<'a> {
     functions: HashSet<&'a str>,
     may_change_cwd: bool,
     readable: Readable,
+    check_escape_argv: bool,
 }
 
 /// Whether the parse's word boundaries can be used even if a later command
@@ -134,6 +136,7 @@ pub(super) fn check(
             functions: HashSet::new(),
             may_change_cwd: false,
             readable: Readable::default(),
+            check_escape_argv: cfg!(unix) && super::scan::escape_arguments::active(),
         };
         checker.gather(root);
         checker.statement(root, false)?;
@@ -181,6 +184,7 @@ pub(super) fn check_command_for_path_recovery<'a>(
         functions,
         may_change_cwd: false,
         readable: Readable::default(),
+        check_escape_argv: false,
     };
     checker.command(node, local, CommandCheck::RecoverPaths)?;
     Some(checker.readable)
@@ -445,6 +449,15 @@ pub(super) fn protected_assignment(name: &str, environment_ignores_case: bool) -
     requires_checked_value(name)
         || SHELL_CONTROL_NAMES.contains(&name)
         || aft_base::bash_env::is_code_bearing_shell_name(&environment_name, false)
+}
+
+pub(super) fn escape_can_read_env_assignment(name: &str) -> bool {
+    // Unknown launcher settings may carry code even when their value is
+    // literal. Only these data settings can defer to ordinary permission.
+    matches!(
+        name,
+        "PYTHONPYCACHEPREFIX" | "GEM_PATH" | "JAVA_HOME" | "GOROOT" | "CMAKE_BUILD_TYPE"
+    ) && !aft_base::bash_env::is_blocked_request_env_key(name)
 }
 
 pub(super) fn requires_checked_value(name: &str) -> bool {

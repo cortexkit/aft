@@ -683,6 +683,7 @@ fn sandbox_escape_list_or_card_for_a_head_without_a_shell_responder() {
     let mut unreadable = request("seq '");
     unreadable.params["params"]["permissions_requested"] = json!(true);
     let refused = model_only(&unreadable);
-    assert_eq!(refused.data["code"], ERROR_PERMISSION_REQUIRED, "{:?}", refused.data);
+    assert_eq!(refused.data["code"], "sandbox_escape_unavailable", "{:?}", refused.data);
+    assert!(refused.data.get("sandbox_escape").is_none(), "{:?}", refused.data);
     assert_eq!(ctx.bash_background().try_health_counts().unwrap().running, 0);
 }

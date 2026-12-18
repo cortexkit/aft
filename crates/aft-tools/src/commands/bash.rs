@@ -586,37 +586,75 @@ fn handle_with_preflight(
         };
         let no_responder = crate::bash_permissions::no_shell_permission_responder();
         if params.escape_sandbox.is_some() && (no_responder || host_grant_id.is_none()) {
-            // Host questions come before escape approval, including approval
-            // from the project's program list on Unix. Without a host responder,
-            // keep safety asks but leave ordinary host-pattern approval to the
-            // escape card or, on Unix, the saved program list.
+            let check_arguments = host_grant_id.is_none() && !req.worker_session();
+            let scanner_required = no_responder
+                || params.permissions_requested
+                || ctx.config().bash_permissions
+                || params.shell.is_powershell();
+            // Check protected paths and answer file-access questions before
+            // either opening a card or matching saved programs. Without a
+            // host responder, the escape decision replaces approval of
+            // ordinary shell command patterns, not file-access checks.
             let scan = || {
-                scanner_permission_asks(
+                let mut asks = scanner_permission_asks(
                     &params,
                     ctx,
                     analysis_command,
                     analysis_workdir,
                     req.session(),
-                    no_responder,
+                    no_responder || check_arguments,
                     None,
                     crate::agent_child_env::bash_launch_locale_is_safe(None),
                     may_use_cdpath,
                     use_mxc_shell,
-                )
-            };
-            let mut asks = if no_responder {
-                let (asks, omitted) = crate::bash_permissions::scan::capture_omitted_targets(scan);
-                if let Err(response) = ctx.check_shell_escape_targets(&req.id, &asks, &omitted) {
-                    return response;
+                );
+                // A scan run only to collect arguments must not introduce
+                // ordinary shell asks on a route with those asks disabled.
+                if !scanner_required {
+                    asks.clear();
                 }
                 asks
-            } else {
-                scan()
             };
+            let scan_for_escape = || {
+                if no_responder {
+                    let (asks, omitted) =
+                        crate::bash_permissions::scan::capture_omitted_targets(scan);
+                    ctx.check_shell_escape_targets(&req.id, &asks, &omitted)?;
+                    Ok(asks)
+                } else {
+                    Ok(scan())
+                }
+            };
+            let (asks, argument_targets, unreadable_arguments) = if check_arguments {
+                crate::bash_permissions::scan::capture_escape_argument_check(|| {
+                    if params.shell.is_powershell() {
+                        crate::bash_permissions::scan::collect_powershell_escape_arguments(
+                            analysis_command,
+                            analysis_workdir,
+                        );
+                    }
+                    scan_for_escape()
+                })
+            } else {
+                (scan_for_escape(), Vec::new(), false)
+            };
+            let mut asks = match asks {
+                Ok(asks) => asks,
+                Err(response) => return response,
+            };
+            // A shell permission answer cannot authorize a protected path.
+            if let Err(response) =
+                ctx.check_shell_escape_argument_targets(&req.id, &argument_targets)
+            {
+                return response;
+            }
             if let Err(response) =
                 ctx.filter_bash_outside_asks(&req.id, &mut asks, local_trusted_shell)
             {
                 return response;
+            }
+            if unreadable_arguments {
+                return sandbox_escape_unavailable(&req.id);
             }
             if no_responder {
                 retain_escape_safety_asks(ctx, &mut asks);

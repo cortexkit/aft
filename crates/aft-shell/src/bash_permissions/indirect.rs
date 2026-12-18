@@ -7,11 +7,12 @@ use super::{
     executable_case::{basename, program_name, ExecutableNames},
     indirect_word::Word,
 };
-use crate::bash_parse::decode_literal_word;
+use crate::bash_parse::{decode_escape_argument_word, decode_literal_word};
 use std::path::{Path, PathBuf};
 
 mod allowed_options;
 mod git_options;
+mod plain_options;
 mod tool_options;
 
 pub(super) use tool_options::sed_written_files;
@@ -24,6 +25,8 @@ pub(super) struct Delegation {
     pub code_files: Vec<CodeFile>,
     pub write_dirs: Vec<String>,
     pub unreadable: bool,
+    pub argv_needs_permission: bool,
+    check_escape_argv: bool,
     /// Whether programs read environment names regardless of letter case,
     /// which decides how a launcher's `NAME=value` words are judged.
     environment_ignores_case: bool,
@@ -137,6 +140,34 @@ type Words<'a> = &'a [Word];
 type Known<T> = Result<T, ()>;
 
 impl Delegation {
+    fn keep_plain_option_permission_ask(
+        &mut self,
+        args: Words<'_>,
+        plain_options: impl FnOnce(Words<'_>) -> bool,
+    ) -> bool {
+        if !self.check_escape_argv {
+            return false;
+        }
+        let Some(literal) = args
+            .iter()
+            .map(|arg| {
+                let word = arg
+                    .as_deref()
+                    .map(str::to_owned)
+                    .or_else(|| decode_escape_argument_word(&arg.raw).ok().flatten())?;
+                Some(Word::from_literal(&word))
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        if !plain_options(&literal) {
+            return false;
+        }
+        self.argv_needs_permission = true;
+        true
+    }
+
     fn code(&mut self, code: String, same_directory: bool) {
         // An implicit launcher shell may be /bin/sh, irrespective of the host's shell.
         self.code_with_tail(code, same_directory, false, Some(ShellSyntax::Posix));
@@ -315,9 +346,11 @@ pub(super) fn inspect(
     input_tail: bool,
     names: ExecutableNames,
     time_keyword: bool,
+    check_escape_argv: bool,
 ) -> Delegation {
     let mut result = Delegation {
         environment_ignores_case: names.environment_ignores_case(),
+        check_escape_argv,
         ..Delegation::default()
     };
     let Some(head) = raw.first().and_then(|word| decode_literal_word(word)) else {
@@ -327,6 +360,13 @@ pub(super) fn inspect(
     // macOS ships executable wrappers for some shell builtins. Match those
     // by basename too, so using an explicit path does not change the model.
     let basename = program_name(basename(&head), names);
+    if super::scan::escape_arguments::active() && super::inline_code::interpreter(&basename) {
+        let args = raw[1..].iter().map(String::as_str).collect::<Vec<_>>();
+        if super::inline_code::unreadable_escape_words(&basename, &args) {
+            result.unreadable = true;
+            return result;
+        }
+    }
     let name = match head.as_str() {
         "exec" => "exec", // An explicit path is not the builtin.
         _ => match launcher_name(&basename) {
@@ -348,12 +388,17 @@ pub(super) fn inspect(
 
 /// Inspect argv that another shell has already parsed. The caller supplies the
 /// executable's normalized basename and passes only known literal arguments.
-#[cfg(any(windows, test, feature = "test-support"))]
 pub(super) fn inspect_argv(name: &str, args: &[String], names: ExecutableNames) -> Delegation {
     let mut result = Delegation {
         environment_ignores_case: names.environment_ignores_case(),
         ..Delegation::default()
     };
+    if super::scan::escape_arguments::active()
+        && super::inline_code::unreadable_escape_argv(name, args)
+    {
+        result.unreadable = true;
+        return result;
+    }
     if let Some(name) = launcher_name(name) {
         let args: Vec<_> = args.iter().map(|arg| Word::from_literal(arg)).collect();
         result.unreadable |= inspect_launcher(name, &args, &mut result, false).is_err();
@@ -485,7 +530,19 @@ fn inspect_launcher(
         "parallel" => return parallel(args, result),
         _ => {
             return match tool_options::Model::for_name(name) {
-                Some(model) => model.check(args, result),
+                Some(model) => {
+                    let checked = model.check(args, result);
+                    if checked.is_err()
+                        && result.keep_plain_option_permission_ask(args, |args| {
+                            plain_options::build_tool(name, args)
+                        })
+                    {
+                        // Keep the ordinary permission question for known
+                        // data options, never for a literal code argument.
+                        return Ok(());
+                    }
+                    checked
+                }
                 None => direct(name, args, result, time_keyword),
             };
         }
@@ -1035,6 +1092,21 @@ fn env(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
     let same_directory = !has(&flags, "C") && !has(&flags, "chdir");
     let relative = same_directory && word(args, 0).is_ok_and(|head| basename(head) == "cargo");
     for arg in assignments {
+        if result.check_escape_argv
+            && arg
+                .as_deref()
+                .and_then(|arg| arg.split_once('='))
+                .is_some_and(|(name, _)| {
+                    super::readability::protected_assignment(name, result.environment_ignores_case)
+                        && super::readability::escape_can_read_env_assignment(name)
+                })
+        {
+            // A literal program environment value is visible on the card.
+            // Check the delegated argv for protected paths, but preserve the
+            // ordinary scanner's requirement for a shell permission answer.
+            result.argv_needs_permission = true;
+            continue;
+        }
         environment_assignment(arg, result, relative)?;
     }
     // `env -C a -C b` moves to the last folder.
@@ -1445,7 +1517,17 @@ fn git(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
             .iter()
             .rev()
             .find(|(alias, _)| alias.eq_ignore_ascii_case(subcommand));
-        git_options::check(subcommand, &args[1..], alias.is_some())?;
+        let checked = git_options::check(subcommand, &args[1..], alias.is_some());
+        if checked.is_err()
+            && subcommand == "log"
+            && alias.is_none()
+            && result.keep_plain_option_permission_ask(&args[1..], git_options::plain_log_options)
+        {
+            // Keep the ordinary permission question for a literal revision
+            // or line range without hiding those arguments from path checks.
+            return Ok(());
+        }
+        checked?;
         if let Some((_, value)) = alias {
             let value = value.ok_or(())?;
             if let Some(code) = value.strip_prefix('!') {
