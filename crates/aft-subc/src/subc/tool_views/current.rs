@@ -200,10 +200,23 @@ pub(super) fn separate_declarations(source: &str) -> String {
 pub(super) fn use_hashline_edit_templates(manifest: &mut ViewManifest) {
     manifest.template["row"]["source"] = json!(include_str!("hashline-edit.row.ui"));
     manifest.template["page"]["source"] = json!(include_str!("hashline-edit.page.ui"));
-    manifest.template_revision += 1;
+    // The edit view's latest revision plus one was the first hashline page,
+    // which drew every file's hunks in one diff. Drawing each file's hunks
+    // under its own name is one revision past that.
+    manifest.template_revision += 2;
 }
 
 pub(super) fn append_bash_detail_output(entry: &mut Shipped) {
+    append_bash_page(entry, include_str!("bash-retained-output.page.ui"));
+}
+
+/// Adds the revision that warns when the page shows retained output whose end
+/// `cut_detail` or the producer's bounded read removed.
+pub(super) fn append_bash_shortened_notice(entry: &mut Shipped) {
+    append_bash_page(entry, include_str!("bash-shortened-output.page.ui"));
+}
+
+fn append_bash_page(entry: &mut Shipped, page: &str) {
     if entry.tool.name != "bash" {
         return;
     }
@@ -220,7 +233,7 @@ pub(super) fn append_bash_detail_output(entry: &mut Shipped) {
     } else {
         ("", "false")
     };
-    manifest.template["page"]["source"] = json!(include_str!("bash-retained-output.page.ui")
+    manifest.template["page"]["source"] = json!(page
         .replace("$BASH_COMPLETION_TAIL", tail)
         .replace("$BASH_HAS_TAIL", has_tail_expression));
     manifest.template_revision += 1;
