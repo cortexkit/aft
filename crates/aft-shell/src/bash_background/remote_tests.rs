@@ -4576,6 +4576,23 @@ fn assert_remote_request_paths(
 }
 
 #[cfg(unix)]
+#[path = "remote_tests/workdir_repository.rs"]
+mod workdir_repository;
+
+#[cfg(unix)]
+fn remote_request_in_session(session: &Path, cwd: &Path) -> Result<RunRequest, exec::Error> {
+    build_remote_request(
+        session,
+        cwd,
+        &[],
+        "true",
+        BTreeMap::new(),
+        30 * 60,
+        &exec::PresetParams::default(),
+    )
+}
+
+#[cfg(unix)]
 #[test]
 fn linked_worktree_remote_requests_use_the_linked_worktree_root() {
     let temp = tempfile::tempdir().unwrap();
@@ -4589,15 +4606,8 @@ fn linked_worktree_remote_requests_use_the_linked_worktree_root() {
     std::fs::create_dir(&subdir).unwrap();
 
     for cwd in [&linked, &subdir] {
-        let request = build_remote_request(
-            &main,
-            cwd,
-            "true",
-            BTreeMap::new(),
-            30 * 60,
-            &exec::PresetParams::default(),
-        )
-        .expect("linked worktree cwd should be accepted");
+        let request =
+            remote_request_in_session(&main, cwd).expect("linked worktree cwd should be accepted");
         assert_remote_request_paths(request, &linked, &main, cwd);
     }
 }
@@ -4612,15 +4622,7 @@ fn remote_request_for_main_worktree_keeps_the_main_root() {
     let cwd = main.join("subdir");
     std::fs::create_dir(&cwd).unwrap();
 
-    let request = build_remote_request(
-        &main,
-        &cwd,
-        "true",
-        BTreeMap::new(),
-        30 * 60,
-        &exec::PresetParams::default(),
-    )
-    .unwrap();
+    let request = remote_request_in_session(&main, &cwd).unwrap();
     assert_remote_request_paths(request, &main, &main, &cwd);
 }
 
@@ -4637,15 +4639,7 @@ fn nested_linked_worktree_remote_request_uses_the_nested_root() {
     let cwd = nested.join("subdir");
     std::fs::create_dir(&cwd).unwrap();
 
-    let request = build_remote_request(
-        &main,
-        &cwd,
-        "true",
-        BTreeMap::new(),
-        30 * 60,
-        &exec::PresetParams::default(),
-    )
-    .unwrap();
+    let request = remote_request_in_session(&main, &cwd).unwrap();
     assert_remote_request_paths(request, &nested, &main, &cwd);
 }
 
@@ -4660,19 +4654,12 @@ fn remote_request_refuses_unrelated_repositories_and_non_git_directories() {
     let main = main.canonicalize().unwrap();
     let unrelated = unrelated.canonicalize().unwrap();
 
-    let error = build_remote_request(
-        &main,
-        &unrelated,
-        "true",
-        BTreeMap::new(),
-        30 * 60,
-        &exec::PresetParams::default(),
-    )
-    .unwrap_err()
-    .to_string();
+    let error = remote_request_in_session(&main, &unrelated)
+        .unwrap_err()
+        .to_string();
     assert!(
         error.contains(&format!(
-            "workdir {} is in the checkout {}, which belongs to a different repository than this session's checkout {}",
+            "workdir {} is in the checkout {}, which belongs to a different repository than this session's checkout {}. To build there, add that repository as a folder of this chat's project.",
             unrelated.display(),
             unrelated.display(),
             main.display()
@@ -4692,16 +4679,9 @@ fn remote_request_refuses_unrelated_repositories_and_non_git_directories() {
             .is_none()
     );
     assert!(return_paths_workdir(outside.path()).1.is_none());
-    let error = build_remote_request(
-        &main,
-        outside.path(),
-        "true",
-        BTreeMap::new(),
-        30 * 60,
-        &exec::PresetParams::default(),
-    )
-    .unwrap_err()
-    .to_string();
+    let error = remote_request_in_session(&main, outside.path())
+        .unwrap_err()
+        .to_string();
     assert!(
         error.contains(&format!(
             "workdir {} is not inside a git checkout; this session's checkout is {}",
@@ -6585,6 +6565,7 @@ fn runon_cd_snapshot_fixture() -> (tempfile::TempDir, RunRequest) {
     let request = build_remote_request(
         &checkout,
         &checkout,
+        &[],
         "true",
         BTreeMap::new(),
         30,

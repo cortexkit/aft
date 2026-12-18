@@ -848,6 +848,10 @@ pub struct RemoteLaunch {
     /// only for an explicit `runon` call that passed `return_paths`.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub return_paths: Vec<String>,
+    /// Currently approved project folders for this head's runon workdir.
+    /// Each path carries the directory identity recorded at approval time.
+    /// They do not grant file access or cause additional checkouts to be copied.
+    pub approved_workdir_folders: Vec<(PathBuf, aft_base::dir_identity::DirIdentity)>,
 }
 
 /// Decide where a bash call that set `runon` runs, before anything is spawned.
