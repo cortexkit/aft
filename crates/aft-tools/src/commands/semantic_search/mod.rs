@@ -5780,6 +5780,7 @@ fn handle_engine_only_search(
     );
     drop(format_cost);
     if let Some(answer) = &ranked.not_found {
+        entry::capture::discard_snippets();
         text = answer.render(project_root);
     }
     // Every reply served without the semantic lane says why, so a reader never
@@ -6221,6 +6222,7 @@ fn handle_semantic_or_hybrid_search(
         engine_ranking.literal_absent.as_deref(),
     );
     if let Some(answer) = &engine_ranking.not_found {
+        entry::capture::discard_snippets();
         text = answer.render(project_root);
     }
     if let Some(line) = engine_ranking.confidence_line {
@@ -6378,6 +6380,7 @@ fn zero_result_escalation_response(
         ranked.literal_absent.as_deref(),
     );
     if let Some(answer) = &ranked.not_found {
+        entry::capture::discard_snippets();
         text = answer.render(display_root);
     }
     text.push('\n');
@@ -6646,6 +6649,7 @@ fn semantic_unavailable_or_fallback_response(
             ranked.literal_absent.as_deref(),
         );
         if let Some(answer) = &ranked.not_found {
+            entry::capture::discard_snippets();
             text = answer.render(project_root);
         }
         if snippets_incomplete && !ranked.results.is_empty() {
@@ -9543,9 +9547,9 @@ fn format_result_sections_counted(
         if !out.push(&header) {
             break;
         }
-        if let Some((_, result)) = matching_line {
+        if let Some((index, result)) = matching_line {
             shown += 1;
-            if !push_snippet_lines(&mut out, &result.snippet) {
+            if !snippet_bounds::push_snippet_lines(&mut out, *index, &result.snippet) {
                 break;
             }
         }
@@ -9583,7 +9587,9 @@ fn format_result_sections_counted(
                 break 'groups;
             }
             shown += 1;
-            if !result.snippet.trim().is_empty() && !push_snippet_lines(&mut out, &result.snippet) {
+            if !result.snippet.trim().is_empty()
+                && !snippet_bounds::push_snippet_lines(&mut out, *index, &result.snippet)
+            {
                 break 'groups;
             }
         }
@@ -9598,15 +9604,6 @@ fn format_result_sections_counted(
         ));
     }
     (text, shown)
-}
-
-/// Append a result's snippet lines at the snippet indent, each line capped by
-/// `snippet_bounds`. Returns false once the reply's byte budget refuses a line.
-fn push_snippet_lines(out: &mut snippet_bounds::BudgetedText, snippet: &str) -> bool {
-    snippet.lines().all(|line| {
-        let line = snippet_bounds::cap_snippet_line(line);
-        out.push(&format!("\n      {line}"))
-    })
 }
 
 fn blast_radius_annotations(ctx: &AppContext, results: &[HybridResult]) -> Vec<Option<String>> {
@@ -10464,6 +10461,8 @@ mod tests {
         let (resume, held) = tokio::sync::oneshot::channel();
         let wake = DeferredResponseWake::default();
         let setup_wake = wake.clone();
+        let cold_slot = crate::capture::Slot::new(2048);
+        let setup_slot = cold_slot.clone();
         let reply_deadline = Instant::now() + Duration::from_secs(60);
         let hang_deadline = tokio::time::Instant::from_std(reply_deadline);
         let (setup, _) = executor.submit_cancellable_async(
@@ -10472,6 +10471,7 @@ mod tests {
             "cold-search-setup".into(),
             Box::new(move |_| {
                 let _wake = setup_wake.install();
+                let _display = crate::capture::enter(Some(setup_slot));
                 BEFORE_WAIT.set(Some(BeforeWait {
                     arrived,
                     resume: held,
@@ -10536,6 +10536,34 @@ mod tests {
             .expect("search must signal completion after publication");
         let response = (pending.poll)(&ctx).expect("completion wake delivers the search reply");
         assert!(response.success, "{:?}", response.data);
+
+        let warm_slot = crate::capture::Slot::new(cold_slot.detail_limit());
+        let _display = crate::capture::enter(Some(warm_slot.clone()));
+        let warm = handle_semantic_search(&semantic_request("first_index_needle", 5), &ctx);
+        assert!(warm.success, "{:?}", warm.data);
+
+        let record = |slot: crate::capture::Slot| {
+            let Some(crate::capture::Facts::Search(facts)) = slot.take() else {
+                panic!("a successful search must capture counts and results");
+            };
+            assert!(facts.shown_results > 0);
+            assert_eq!(facts.shown_files, 1);
+            let counts = (
+                facts.shown_results,
+                facts.shown_files,
+                facts.result_count,
+                facts.file_count,
+            );
+            let detail = facts
+                .detail(serde_json::Map::new(), slot.detail_limit())
+                .unwrap();
+            assert_eq!(detail["files"][0]["path"], "main.rs");
+            assert!(detail["files"][0]["results"][0]["snippet"]
+                .as_str()
+                .is_some_and(|text| text.contains("first_index_needle")));
+            (counts, detail)
+        };
+        assert_eq!(record(cold_slot), record(warm_slot));
     }
 
     #[test]

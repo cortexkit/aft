@@ -245,15 +245,40 @@ impl BgTaskRegistry {
         from: u64,
         bytes: &[u8],
     ) -> String {
+        self.masked_status_page_with_display(task_id, artifact, from, bytes, None)
+            .0
+    }
+
+    /// Keep the reply renderer unchanged. The optional display projection shares
+    /// its reads, but uses only authorized, successfully masked text, not notices.
+    pub fn masked_status_page_with_display(
+        &self,
+        task_id: &str,
+        artifact: TaskArtifact,
+        from: u64,
+        bytes: &[u8],
+        display_scope: Option<(&str, Option<&Path>)>,
+    ) -> (String, Option<String>) {
         const MASK_CHUNK_BYTES: usize = 4 * 1024;
         let mut text = String::new();
+        let mut display = String::new();
+        let mut shown = bytes.is_empty();
+        let mut authorized = display_scope.is_some();
         let mut unavailable_lines = 0_u64;
         let mut last_unavailable_line = None;
         let mut context_notice = false;
         let mut append =
-            |start: usize, rendered: Result<String, completion_preview::UnavailablePreview>| {
+            |start: usize,
+             rendered: Result<(String, bool), completion_preview::UnavailablePreview>| {
                 match rendered {
-                    Ok(part) => text.push_str(&part),
+                    Ok((part, same_source)) => {
+                        authorized &= same_source;
+                        if authorized {
+                            display.push_str(&part);
+                            shown = true;
+                        }
+                        text.push_str(&part);
+                    }
                     Err(unavailable) if unavailable.line_limit => {
                         let line = bytes[..start]
                             .iter()
@@ -275,6 +300,15 @@ impl BgTaskRegistry {
                     Err(_) => {}
                 }
             };
+        let render = |start, end| {
+            self.masked_watch_range_with_scope(
+                task_id,
+                artifact,
+                from + start as u64,
+                from + end as u64,
+                display_scope,
+            )
+        };
         let mut start = 0;
         while start < bytes.len() {
             let limit = (start + MASK_CHUNK_BYTES).min(bytes.len());
@@ -304,12 +338,7 @@ impl BgTaskRegistry {
             }
             // Source boundaries must not bisect a character: the mask renderer
             // deliberately widens ranges, which would otherwise repeat it.
-            let rendered = self.masked_watch_range_checked(
-                task_id,
-                artifact,
-                from + start as u64,
-                from + end as u64,
-            );
+            let rendered = render(start, end);
             let split = bytes[start..end]
                 .iter()
                 .position(|byte| *byte == b'\n')
@@ -321,24 +350,8 @@ impl BgTaskRegistry {
                 // A chunk may include the tail of an over-limit line and short
                 // complete lines. Preserve the short lines instead of discarding
                 // them with the unavailable tail; each read retains its halo.
-                append(
-                    start,
-                    self.masked_watch_range_checked(
-                        task_id,
-                        artifact,
-                        from + start as u64,
-                        from + split as u64,
-                    ),
-                );
-                append(
-                    split,
-                    self.masked_watch_range_checked(
-                        task_id,
-                        artifact,
-                        from + split as u64,
-                        from + end as u64,
-                    ),
-                );
+                append(start, render(start, split));
+                append(split, render(split, end));
             } else {
                 append(start, rendered);
             }
@@ -352,7 +365,7 @@ impl BgTaskRegistry {
                 unavailable_lines,
             ));
         }
-        text
+        (text, (shown && authorized).then_some(display))
     }
 
     pub fn masked_watch_range(
@@ -373,6 +386,18 @@ impl BgTaskRegistry {
         from: u64,
         to: u64,
     ) -> Result<String, completion_preview::UnavailablePreview> {
+        self.masked_watch_range_with_scope(task_id, artifact, from, to, None)
+            .map(|(text, _)| text)
+    }
+
+    fn masked_watch_range_with_scope(
+        &self,
+        task_id: &str,
+        artifact: TaskArtifact,
+        from: u64,
+        to: u64,
+        display_scope: Option<(&str, Option<&Path>)>,
+    ) -> Result<(String, bool), completion_preview::UnavailablePreview> {
         if to.saturating_sub(from) > completion_preview::WATCH_PREVIEW_LINE_CAP_BYTES as u64 {
             return Err(completion_preview::UnavailablePreview::line_limit());
         }
@@ -393,14 +418,24 @@ impl BgTaskRegistry {
                 return None;
             }
             Some(
-                self.render_watch_preview_window_checked(
+                self.render_watch_preview_window_with_source(
                     task_id,
                     &bytes,
                     from as usize - source.start..to as usize - source.start,
                     source.start == 0,
                     source.end == len as usize,
                 )
-                .map(|preview| preview.0),
+                .map(|((preview, _), masker)| {
+                    let authorized = display_scope.is_some_and(|(session, dir)| {
+                        task.session_id == session
+                            && dir.is_none_or(|dir| dir == task.paths.dir)
+                            && super::super::TaskIdentity::allows_current(
+                                task.launching_identity.as_ref(),
+                            )
+                            && Arc::ptr_eq(&task, &masker)
+                    });
+                    (preview, authorized)
+                }),
             )
         });
         rendered.unwrap_or_else(|| {

@@ -278,7 +278,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
             ReasonEntry {
                 reason: Reason::Cap,
                 kind: ReasonKind::Selecting,
-                predicate_name: "DEFAULT_MAX_RESULTS, GREP_MAX_OUTPUT_BYTES, MAX_DISPLAY_MATCHES_PER_FILE, FIRST_PAGE_ROWS, FIRST_PAGE_BYTES, FIRST_PAGE_ROUNDS, WHOLE_RESULT_ROWS, WHOLE_RESULT_BYTES, SUMMARY_FILES_LISTED, SUMMARY_FOLDERS_LISTED, handle_grep, handle_grep_inner, format_grep_text, grep_page_output, round_robin_order, files_first_summary, rendered_grep_match_count",
+                predicate_name: "DEFAULT_MAX_RESULTS, GREP_MAX_OUTPUT_BYTES, MAX_DISPLAY_MATCHES_PER_FILE, FIRST_PAGE_ROWS, FIRST_PAGE_BYTES, FIRST_PAGE_ROUNDS, WHOLE_RESULT_ROWS, WHOLE_RESULT_BYTES, SUMMARY_FILES_LISTED, SUMMARY_FOLDERS_LISTED, handle_grep, handle_grep_inner, format_grep_text, grep_page_output, render_grep_page, round_robin_order, files_first_summary, rendered_grep_match_count",
             },
             // Lines in lockfiles, generated and minified files, logs and
             // JSON data files are counted per file instead of printed, unless
@@ -1596,6 +1596,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         enclosing_item: "files_walk_stall_keeps_examined_paths_and_named_gap",
         location_or_primitive: "collection_truncated regression assertion",
         reason: "a test observes incomplete discovery; the assertion does not cut an agent-visible list",
+    },
+    ExclusionEntry {
+        file: "commands/outline/capture.rs",
+        enclosing_item: "walk",
+        location_or_primitive: "walk coverage flags",
+        reason: "copies existing discovery gaps to display capture; it does not cut the outline reply",
     },
     ExclusionEntry {
         file: "commands/read.rs",

@@ -529,6 +529,7 @@ pub(super) fn run_pass(
     awaiting_reader: &mut HashMap<String, Instant>,
 ) {
     let _marker_reads = MarkerReadPass::begin(pass_cause);
+    registry.retry_watchdog_display_worker();
     registry.flush_deferred_watch_acks();
     registry.flush_released_watch_notices();
     // With no task to poll and no watch to check there is nothing to do, and

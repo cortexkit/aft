@@ -8,7 +8,7 @@ use aft::list_surfaces::{ExclusionEntry, EXCLUSIONS, LIST_SURFACES};
 mod test_source_exclusions;
 use serde_json::Value;
 
-use crate::list_cut_item::extract_item_name;
+use crate::list_cut_item::{contains_cut_primitive, extract_item_name};
 
 /// Recursively collect all `.rs` files under a directory.
 fn collect_rs_files(dir: &Path) -> Vec<PathBuf> {
@@ -144,18 +144,8 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
             if trimmed.starts_with("//") || trimmed.starts_with('*') {
                 continue;
             }
-            // Skip Option::take()
-            if trimmed.ends_with(".take();")
-                || trimmed.contains(".take() ")
-                || trimmed.contains(".take()?")
-                || trimmed.contains(".take().")
-                || trimmed.ends_with(".take()")
-            {
-                continue;
-            }
-
             for &prim in primitives {
-                if trimmed.contains(prim) {
+                if contains_cut_primitive(trimmed, prim) {
                     let enclosing_item = find_enclosing_item(&raw_lines, idx);
                     discovered.push(DiscoveredCut {
                         file: rel_path.clone(),

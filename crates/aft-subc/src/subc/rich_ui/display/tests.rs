@@ -1337,7 +1337,7 @@ fn native_partial_patch_keeps_raw_errors_and_publishes_only_project_mismatches()
     assert_eq!(detail["patchFileCount"], 4);
     assert_eq!(
         detail["patchFailures"],
-        json!([{"path":"second.txt","kind":"expected_lines","hunks":[
+        json!([{"path":"second.txt","kind":"expected_lines","hunkIndex":0,"hunks":[
             {"title":"Looked for","lines":[{"kind":"plain","text":"missing"}]}
         ]}])
     );

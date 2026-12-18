@@ -108,18 +108,54 @@ impl BgTaskRegistry {
                     stdout.saturating_add(buffer.stream_len(StreamKind::Stderr))
                 }
             });
-        let (streams, unread, tail) =
-            completion_preview::capture_reads::masked_display_streams(task, metadata, buffer)
-                .map_or((None, 0, None), |read| {
-                    (Some(read.streams), read.unread, read.tail)
-                });
-        let mut bodies = bash_bodies(metadata, Some(bytes), streams);
-        bodies.tail = tail;
-        if unread > 0 {
-            // `cut_detail` adds the bytes it cuts to these.
-            bodies.detail["truncated"] = serde_json::json!(true);
-            bodies.detail["omittedBytes"] = serde_json::json!(unread);
-        }
+        let mut bodies =
+            match completion_preview::capture_reads::masked_display_streams(task, metadata, buffer)
+            {
+                Some(read) => {
+                    let mut bodies = bash_bodies(
+                        metadata,
+                        Some(bytes),
+                        Some((read.stdout.start, read.stderr.start)),
+                    );
+                    bodies.tail = read.tail;
+                    let omitted_bytes = read.stdout.omitted_bytes + read.stderr.omitted_bytes;
+                    if omitted_bytes > 0 {
+                        use serde_json::json;
+                        let omitted_lines = read.stdout.omitted_lines + read.stderr.omitted_lines;
+                        bodies.detail["truncated"] = json!(true);
+                        bodies.detail["omittedBytes"] = json!(omitted_bytes);
+                        bodies.detail["omittedLines"] = json!(omitted_lines);
+                        let mut add_end = |member, unavailable, end, count| {
+                            if let Some(end) = end {
+                                bodies.detail[member] = json!(end);
+                            } else if count > 0 {
+                                bodies.detail[unavailable] = json!("not_retained");
+                            }
+                        };
+                        let (start, end, unavailable) = if metadata.mode == BgMode::Pty {
+                            ("pty", "ptyEnd", "ptyEndUnavailable")
+                        } else {
+                            ("stdout", "stdoutEnd", "stdoutEndUnavailable")
+                        };
+                        add_end(end, unavailable, read.stdout.end, read.stdout.omitted_bytes);
+                        add_end(
+                            "stderrEnd",
+                            "stderrEndUnavailable",
+                            read.stderr.end,
+                            read.stderr.omitted_bytes,
+                        );
+                        let detail = bodies.detail.as_object_mut().unwrap();
+                        if read.stdout.start_unavailable {
+                            detail.remove(start);
+                        }
+                        if read.stderr.start_unavailable {
+                            detail.remove("stderr");
+                        }
+                    }
+                    bodies
+                }
+                None => bash_bodies(metadata, Some(bytes), None),
+            };
         if let Some(refusal) = (!metadata.local_fallback_started)
             .then(|| remote::remote_refusal(metadata))
             .flatten()
@@ -172,6 +208,8 @@ impl BgTaskRegistry {
             }
             display
         };
+        #[cfg(test)]
+        super::display_finish::tests::observe_display(&metadata.task_id, &bodies);
         crate::bash_background::frames::bash_terminal(
             &display,
             bodies,

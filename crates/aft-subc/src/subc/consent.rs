@@ -3217,6 +3217,9 @@ async fn finish(
         Settlement::Pending => unreachable!("finish runs on settled answers"),
         Settlement::Deny { note } => {
             discard(call, prep).await;
+            if let Some(key) = &call.ledger_key {
+                super::rich_ui::display::consent_denied(key);
+            }
             Hold::Answer(refused_answer(
                 call,
                 &prep.grant,

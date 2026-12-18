@@ -3563,6 +3563,7 @@ impl Route {
                 name,
                 "role.describe"
                     | "tool.catalog"
+                    | "tool.views"
                     | "tool.withdraw"
                     | "tool.yield"
                     | "tool.stop_session"

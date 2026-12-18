@@ -1,5 +1,7 @@
 use std::cell::RefCell;
 use std::cmp::Reverse;
+
+pub(crate) mod capture;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
@@ -141,16 +143,27 @@ const MAX_FLAT_FILES: usize = 20;
 pub fn handle_glob(req: &RawRequest, ctx: &AppContext) -> Response {
     let config = ctx.config();
     let _pin = false.then(|| ctx.pin_config_to(config));
-    ctx.with_read_policy_snapshot(&req.id, || {
+    let mut capture = capture::Capture::start();
+    let response = ctx.with_read_policy_snapshot(&req.id, || {
         crate::bounded_io::with_skip_disclosure(|| {
             crate::context::confinement::with_floor_disclosure(|| {
-                crate::bounded_io_command::command(req, ctx, handle_glob_inner)
+                crate::bounded_io_command::command(req, ctx, |req, ctx| {
+                    handle_glob_inner(req, ctx, capture.as_mut())
+                })
             })
         })
-    })
+    });
+    if let Some(capture) = capture {
+        capture.finish(&response);
+    }
+    response
 }
 
-fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
+fn handle_glob_inner(
+    req: &RawRequest,
+    ctx: &AppContext,
+    capture: Option<&mut capture::Capture>,
+) -> Response {
     let pattern = match req.params.get("pattern").and_then(|value| value.as_str()) {
         Some(pattern) => pattern,
         None => {
@@ -276,6 +289,7 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         walk_failed,
         walk_truncated,
         walk_time_limit_reached,
+        walk_store_cap,
         legacy_source,
         phase_source,
         entries_visited,
@@ -299,6 +313,7 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             false,
             answer.walk_truncated,
             answer.walk_time_limit_reached,
+            answer.walk_truncated && !answer.walk_time_limit_reached,
             source,
             phase_source,
             answer.entries_visited,
@@ -336,6 +351,7 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             discovery.walk_failed,
             discovery.walk_truncated,
             discovery.walk_time_limit_reached,
+            discovery.walk_truncated && !discovery.walk_time_limit_reached,
             discovery.source,
             discovery.source,
             discovery.entries_visited,
@@ -375,6 +391,10 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         let walk_failed = discoveries.iter().any(|d| d.walk_failed);
         let walk_truncated = discoveries.iter().any(|d| d.walk_truncated);
         let walk_time_limit_reached = discoveries.iter().any(|d| d.walk_time_limit_reached);
+        let walk_store_cap = capture.is_some()
+            && discoveries
+                .iter()
+                .any(|d| d.walk_truncated && !d.walk_time_limit_reached);
         let entries_visited = discoveries.iter().map(|d| d.entries_visited).sum();
         let index_wait = discoveries.iter().map(|d| d.index_wait).sum();
         let walk_time = discoveries.iter().map(|d| d.walk_time).sum();
@@ -406,6 +426,7 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             walk_failed,
             walk_truncated,
             walk_time_limit_reached,
+            walk_store_cap,
             source,
             phase_source,
             entries_visited,
@@ -467,7 +488,7 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         result_truncated,
         walk_failed || walk_truncated || skipped_foreign_mounts > 0,
     );
-    let (text, rendered_files) = format_glob_output(
+    let (text, rendered_files, grouped) = format_glob_output(
         &files,
         pattern,
         &project_root,
@@ -615,6 +636,21 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     let mut response = Response::success(&req.id, body);
     if legacy_source == "index" || answered_by_parent {
         crate::data_layer::surfaces::disclose_index_gaps(ctx, &search_roots, &mut response);
+    }
+    if let Some(capture) = capture {
+        capture.collect(
+            &search_roots,
+            &project_root,
+            &files[..rendered_count],
+            grouped,
+            admitted_count,
+            [
+                (result_truncated && admitted_count == DEFAULT_MAX_RESULTS).then_some("rows"),
+                (rendered_count < admitted_count).then_some("bytes"),
+                (presence_budget_exhausted || walk_store_cap).then_some("store_cap"),
+                walk_time_limit_reached.then_some("time_limit"),
+            ],
+        );
     }
     record_phase_summary(GlobPhaseSummary {
         source: phase_source,
@@ -1074,7 +1110,7 @@ fn format_glob_output(
     project_root: &Path,
     truncated: bool,
     total: crate::list_envelope::Total,
-) -> (String, usize) {
+) -> (String, usize, bool) {
     // Grouping is only a layout choice. Prefer the flat layout to dropping
     // names if directory headings would put the grouped layout over budget.
     let mut end = files.len();
@@ -1089,7 +1125,7 @@ fn format_glob_output(
             group,
         );
         if text.len() <= crate::tool_output::LIST_BODY_BYTES || end == 0 {
-            return (text, end);
+            return (text, end, group);
         }
         if group {
             let flat = format_glob_selected(
@@ -1101,7 +1137,7 @@ fn format_glob_output(
                 false,
             );
             if flat.len() <= crate::tool_output::LIST_BODY_BYTES {
-                return (flat, end);
+                return (flat, end, false);
             }
         }
         end -= 1;
@@ -1331,7 +1367,7 @@ mod tests {
         let files: Vec<_> = (0..21)
             .map(|i| root.join(format!("dir_{i:02}/{}.rs", "a".repeat(1930))))
             .collect();
-        let (text, shown) = format_glob_output(
+        let (text, shown, grouped) = format_glob_output(
             &files,
             "**/*.rs",
             root,
@@ -1339,6 +1375,7 @@ mod tests {
             crate::list_envelope::Total::Exact(files.len()),
         );
         assert_eq!(shown, files.len());
+        assert!(!grouped);
         assert_eq!(text.lines().skip(2).count(), files.len());
         assert!(text.len() <= crate::tool_output::LIST_BODY_BYTES);
     }
@@ -1349,7 +1386,7 @@ mod tests {
         let files: Vec<_> = (0..20)
             .map(|i| root.join("deep/".repeat(600)).join(format!("file_{i}.rs")))
             .collect();
-        let (text, shown) = format_glob_output(
+        let (text, shown, _) = format_glob_output(
             &files,
             "**/*.rs",
             root,
