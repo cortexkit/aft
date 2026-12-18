@@ -60,6 +60,19 @@ class RustWorkflowQualityTests(unittest.TestCase):
         commands = "\n".join(step.get("run", "") for step in job["steps"])
         self.assertNotIn("cargo clippy", commands)
 
+    def test_linux_cross_checks_all_windows_gnu_test_targets(self):
+        job = self.job("_unit-suite.yml", "unit-linux-windows-gnu-check")
+        self.assertTrue(job["runs-on"].startswith("ubuntu-"))
+        self.assertEqual(job["if"], "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
+        command = "cargo check --locked --target x86_64-pc-windows-gnu --tests --workspace --features test-hooks"
+        self.required_command(job, command)
+        step = next(step for step in job["steps"] if step.get("run") == command)
+        self.assertEqual(step["env"]["RUSTFLAGS"], "-D warnings")
+        standalone = next(step for step in job["steps"] if step.get("name") == "Check Windows GNU standalone test targets")
+        self.assertIn("for crate in aft-edit aft-engine; do", standalone["run"])
+        self.assertIn('cargo check --locked --target x86_64-pc-windows-gnu --tests -p "$crate"', standalone["run"])
+        self.assertEqual(standalone["env"]["RUSTFLAGS"], "-D warnings")
+
     def test_named_third_party_actions_use_reviewed_immutable_commits(self):
         seen = set()
         for path in sorted(WORKFLOWS.glob("*.yml")):

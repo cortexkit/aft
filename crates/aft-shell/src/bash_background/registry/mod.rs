@@ -237,7 +237,9 @@ impl From<&str> for RegistryError {
 pub const DEFAULT_BG_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// The call-ledger key a task created on this thread now would be linked to.
-#[cfg(any(test, feature = "test-support"))]
+// Only the test-support bridge reads this; no test in this crate calls it
+// directly, so plain test builds leave it unused.
+#[cfg(feature = "test-support")]
 pub(crate) fn ledger_spawn_for_test() -> Option<crate::db::call_ledger::Key> {
     LEDGER_SPAWN.with(|slot| slot.borrow().clone())
 }

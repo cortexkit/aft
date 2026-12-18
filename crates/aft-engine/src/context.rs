@@ -61,7 +61,7 @@ use crate::backup::BackupStore;
 
 mod read_policy_cache;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub(crate) mod policy_load_probe;
 use crate::bash_background::{BgCompletion, BgTaskHealthCounts, BgTaskRegistry};
 use crate::checkpoint::CheckpointStore;
@@ -809,12 +809,13 @@ impl Drop for ProjectApplicabilityHold {
 thread_local! {
     /// Memory estimates on this thread that walked at least one of a root's
     /// resident indexes.
+    #[cfg(feature = "test-support")]
     static MEMORY_ESTIMATE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Walks of each resident index on this thread: semantic, trigram and
     /// symbol cache, in that order.
     static MEMORY_INDEX_WALKS: std::cell::RefCell<[usize; 3]> = const { std::cell::RefCell::new([0; 3]) };
 }
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub(crate) fn memory_estimate_walks_for_test() -> usize {
     MEMORY_ESTIMATE_WALKS.with(std::cell::Cell::get)
 }
@@ -1021,7 +1022,7 @@ pub struct PendingReconciliationState {
 /// When the watcher did record paths meanwhile, the two sorted sets are merged
 /// in one linear pass.
 fn restore_pending_paths(pending: &mut BTreeSet<PathBuf>, mut taken: BTreeSet<PathBuf>) {
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     if pending_restore_work::legacy_enabled() {
         // The path-by-path re-insertion this function replaced, kept so tests
         // can compare reap decisions and work against it.
@@ -1036,7 +1037,7 @@ fn restore_pending_paths(pending: &mut BTreeSet<PathBuf>, mut taken: BTreeSet<Pa
         *pending = taken;
         return;
     }
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pending_restore_work::note_merged(pending.len() + taken.len());
     pending.append(&mut taken);
 }
@@ -1044,7 +1045,7 @@ fn restore_pending_paths(pending: &mut BTreeSet<PathBuf>, mut taken: BTreeSet<Pa
 /// Counts the pending paths [`restore_pending_paths`] had to merge one by one
 /// on the calling thread, so tests can assert that a reap sweep's restore
 /// work does not grow with the number of roots or pending paths.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub(crate) mod pending_restore_work {
     use std::cell::Cell;
 
@@ -1802,15 +1803,15 @@ struct PolicyConfinementMemo {
     /// Bumped by every confining save, so an unconfined answer read before
     /// one is not remembered after it.
     generation: u64,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     store_reads: usize,
     /// Runs once, between a policy read from aft.db and remembering its
     /// answer, so a test can save a policy in that window.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     after_read_for_test: Option<Box<dyn FnOnce(&AppContext) + Send>>,
     /// Runs after an inconclusive memory probe, before acquiring the database
     /// handle, so a test can release a contended slot at that exact boundary.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     after_memory_miss_for_test: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -2027,7 +2028,7 @@ impl App {
             .map(|slot| slot.as_ref().map(|(_, conn)| Arc::clone(conn)))
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn with_database_slot_locked_for_test(&self, f: impl FnOnce()) {
         let _slot = self.db.lock();
         f();
@@ -2157,7 +2158,7 @@ fn git_entry_signature(project_root: &Path) -> GitEntrySignature {
 struct WatcherRuntimeIdentity {
     root: PathBuf,
     gitignore_generation: u64,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     thread_id: Option<std::thread::ThreadId>,
 }
 
@@ -2210,7 +2211,7 @@ pub struct AppContext {
     /// params and failed restores are not cached, so later calls can retry.
     launch_grants_materialized: parking_lot::Mutex<HashSet<crate::db::access_grants::ScopeKey>>,
     pub launch_grant_state: Arc<launch_grants::LaunchGrantState>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     launch_restore_attempts: AtomicUsize,
     #[cfg(test)]
     path_restriction_root_canonicalizations: AtomicUsize,
@@ -2426,9 +2427,9 @@ pub struct AppContext {
     /// Successful git worktree probes, keyed by canonical root and guarded by
     /// the root's `.git` entry shape and modification time.
     worktree_bridge_cache: parking_lot::Mutex<BTreeMap<PathBuf, WorktreeBridgeCacheEntry>>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     worktree_bridge_probe_spawns: AtomicU64,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     force_worktree_bridge_reprobe: AtomicBool,
     configure_warnings_tx: crossbeam_channel::Sender<(u64, ConfigureWarningsFrame)>,
     configure_warnings_rx: crossbeam_channel::Receiver<(u64, ConfigureWarningsFrame)>,
@@ -2577,9 +2578,9 @@ fn try_write_unpoisoned<T>(lock: &RwLock<T>) -> Option<std::sync::RwLockWriteGua
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub(crate) mod maintenance_probe_fixture;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub(crate) use maintenance_probe_fixture::MaintenanceProbeLock;
 
 #[cfg(test)]
@@ -2772,7 +2773,7 @@ impl AppContext {
             path_restriction_root_memo: parking_lot::Mutex::new(None),
             launch_grants_materialized: parking_lot::Mutex::new(HashSet::new()),
             launch_grant_state: Arc::default(),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(feature = "test-support")]
             launch_restore_attempts: AtomicUsize::new(0),
             #[cfg(test)]
             path_restriction_root_canonicalizations: AtomicUsize::new(0),
@@ -2885,9 +2886,9 @@ impl AppContext {
             readonly_artifact_cache_keys: parking_lot::Mutex::new(BTreeMap::new()),
             artifact_cache_key_derivations: AtomicU64::new(0),
             worktree_bridge_cache: parking_lot::Mutex::new(BTreeMap::new()),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(feature = "test-support")]
             worktree_bridge_probe_spawns: AtomicU64::new(0),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(feature = "test-support")]
             force_worktree_bridge_reprobe: AtomicBool::new(false),
             configure_warnings_tx,
             configure_warnings_rx,
@@ -3927,7 +3928,7 @@ impl AppContext {
     }
 
     pub fn note_configure_session_binding(&self, root: PathBuf, session_id: String) -> bool {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         record_configure_bind_effect_for_test(&root, &session_id, ConfigureBindEffect::Session);
         self.configured_session_roots
             .lock()
@@ -4132,7 +4133,7 @@ impl AppContext {
 
     /// Hold the lock behind one maintenance probe for the duration of
     /// `while_held`, so a test can prove the probe does not wait for it.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn hold_maintenance_probe_lock_for_test(
         &self,
         lock: MaintenanceProbeLock,
@@ -4207,7 +4208,7 @@ impl AppContext {
         if jobs.len() >= crate::executor::MAINTENANCE_QUEUE_CAP {
             return Err(job);
         }
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         record_configure_bind_effect_for_test(
             &job.canonical_cache_root,
             &job.session_id,
@@ -4230,7 +4231,7 @@ impl AppContext {
     /// Return a worktree probe result only while the root's `.git` marker still
     /// matches the marker present when the successful probe was cached.
     pub fn cached_worktree_bridge(&self, canonical_root: &Path) -> Option<(bool, Option<PathBuf>)> {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         if self.force_worktree_bridge_reprobe.load(Ordering::SeqCst) {
             return None;
         }
@@ -4261,18 +4262,18 @@ impl AppContext {
         );
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn record_worktree_bridge_probe_spawn_for_test(&self) {
         self.worktree_bridge_probe_spawns
             .fetch_add(1, Ordering::SeqCst);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn worktree_bridge_probe_spawns_for_test(&self) -> u64 {
         self.worktree_bridge_probe_spawns.load(Ordering::SeqCst)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn force_worktree_bridge_reprobe_for_test(&self, enabled: bool) {
         self.force_worktree_bridge_reprobe
             .store(enabled, Ordering::SeqCst);
@@ -4491,7 +4492,7 @@ impl AppContext {
         Ok(Some(key))
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn artifact_cache_key_derivation_count_for_test(&self) -> u64 {
         self.artifact_cache_key_derivations.load(Ordering::SeqCst)
     }
@@ -4668,7 +4669,7 @@ impl AppContext {
 
     /// Swap in a test-built checkpoint store that answers this context's
     /// namespace requests.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn replace_checkpoint_store_for_test(&self, mut store: CheckpointStore) {
         store.use_namespace_request(self.checkpoint_namespace_request.clone());
         *self.checkpoint.lock() = store;
@@ -4711,12 +4712,12 @@ impl AppContext {
         self.launch_grants_materialized.lock().insert(scope);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn note_launch_restore_attempt(&self) {
         self.launch_restore_attempts.fetch_add(1, Ordering::Relaxed);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn launch_restore_attempts(&self) -> usize {
         self.launch_restore_attempts.load(Ordering::Relaxed)
     }
@@ -4802,7 +4803,7 @@ impl AppContext {
 
     /// Mark persistence as initializing with nothing staged, for tests of the
     /// readiness wait itself that must control when the state changes.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn mark_database_runtime_initializing_for_test(&self) {
         let mut slot = self.database_open.lock();
         slot.epoch = slot.epoch.wrapping_add(1);
@@ -4828,7 +4829,7 @@ impl AppContext {
         self.database_open.lock().epoch
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn note_database_open_attempt_for_test(&self) {
         self.database_open_attempts.fetch_add(1, Ordering::AcqRel);
     }
@@ -5046,20 +5047,20 @@ impl AppContext {
 
     /// Count one read of a policy key's confinement from aft.db.
     pub fn note_policy_confinement_read(&self) {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         {
             self.policy_confinement.lock().store_reads += 1;
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn policy_confinement_reads_for_test(&self) -> usize {
         self.policy_confinement.lock().store_reads
     }
 
     /// Run `hook` once, after the next policy read from aft.db and before its
     /// answer is remembered.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn after_next_policy_read_for_test(
         &self,
         hook: impl FnOnce(&AppContext) + Send + 'static,
@@ -5067,7 +5068,7 @@ impl AppContext {
         self.policy_confinement.lock().after_read_for_test = Some(Box::new(hook));
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn run_after_policy_read_hook_for_test(&self) {
         // Taken out first: the hook may save a policy, which locks the memo.
         let hook = self.policy_confinement.lock().after_read_for_test.take();
@@ -5076,7 +5077,7 @@ impl AppContext {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn after_next_policy_memory_miss_for_test(
         &self,
         hook: impl FnOnce() + Send + 'static,
@@ -5084,7 +5085,7 @@ impl AppContext {
         self.policy_confinement.lock().after_memory_miss_for_test = Some(Box::new(hook));
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn run_after_policy_memory_miss_hook_for_test(&self) {
         let hook = self
             .policy_confinement
@@ -5446,7 +5447,7 @@ impl AppContext {
         &self.config_live
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn path_restriction_root_memo_is_empty_for_test(&self) -> bool {
         self.path_restriction_root_memo.lock().is_none()
     }
@@ -5854,7 +5855,7 @@ impl AppContext {
 
     /// Holds the slot a bind holds while it scans, so a test sees the
     /// checkout as binding.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn hold_data_checkout_slot_for_test(
         &self,
     ) -> parking_lot::MutexGuard<'_, Option<Arc<crate::data_layer::runtime::DataCheckout>>> {
@@ -6258,7 +6259,7 @@ impl AppContext {
 
     /// Copies of the pending Tier-2 and semantic path sets and the
     /// corpus-refresh flag, unfiltered and left in place.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn pending_reconciliation_snapshot_for_test(
         &self,
     ) -> (BTreeSet<PathBuf>, BTreeSet<PathBuf>, bool) {
@@ -7064,7 +7065,7 @@ impl AppContext {
         self.install_watcher_runtime_inner(rx, runtime, None, None, None);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn watcher_runtime_thread_id_for_test(&self) -> Option<std::thread::ThreadId> {
         self.watcher_runtime_identity
             .lock()
@@ -8763,7 +8764,7 @@ impl AppContext {
         } else {
             AccessOperation::Write
         };
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         if operation == AccessOperation::Read {
             policy_load_probe::read_path(req_id);
         }
@@ -9037,7 +9038,7 @@ impl AppContext {
     }
 
     fn memory_estimates(&self) -> [crate::memory::MemoryEstimate; 12] {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         MEMORY_ESTIMATE_WALKS.with(|walks| walks.set(walks.get() + 1));
         let walked = WalkedMemory {
             measured_at: Instant::now(),
@@ -9326,11 +9327,11 @@ impl AppContext {
         walked_any |= walked;
         oldest = oldest.min(measured_at);
         drop(walks);
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         if walked_any {
             MEMORY_ESTIMATE_WALKS.with(|walks| walks.set(walks.get() + 1));
         }
-        #[cfg(not(any(test, feature = "test-support")))]
+        #[cfg(not(feature = "test-support"))]
         let _ = walked_any;
         let walked = WalkedMemory {
             measured_at: oldest,
@@ -9594,11 +9595,11 @@ pub(crate) mod status_count_fixture {
 #[cfg(any(test, feature = "test-support"))]
 use status_count_fixture::STATUS_COUNT_PROBES;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 mod bind_effect_fixture;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub(crate) use bind_effect_fixture::configure_bind_effects_for_test;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 use bind_effect_fixture::{record_configure_bind_effect_for_test, ConfigureBindEffect};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -12444,41 +12445,7 @@ mod harness_path_tests {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) mod database_test_support {
-    use super::*;
-
-    pub fn persistence_call(ctx: &AppContext) -> Option<crate::protocol::Response> {
-        ctx.database_runtime_refusal("retry", "db_set_host_state")
-    }
-
-    pub fn make_database_retry_due(ctx: &AppContext) {
-        ctx.database_runtime_failure.lock().retry_at =
-            Some(Instant::now() - Duration::from_secs(1));
-    }
-
-    pub fn database_state(ctx: &AppContext) -> u8 {
-        ctx.database_runtime_state.load(Ordering::Acquire)
-    }
-
-    pub fn database_open_attempts(ctx: &AppContext) -> u64 {
-        ctx.database_open_attempts.load(Ordering::Acquire)
-    }
-
-    pub fn database_failure(ctx: &AppContext) -> (Option<String>, Option<Instant>, Duration) {
-        let failure = ctx.database_runtime_failure.lock();
-        (failure.error.clone(), failure.retry_at, failure.backoff)
-    }
-
-    pub fn hold_database_slot(app: &App) -> impl Drop + '_ {
-        app.db.lock()
-    }
-
-    pub fn on_database_slot_contention(callback: impl FnOnce() + 'static) {
-        DATABASE_SLOT_CONTENDED_FOR_TEST.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(callback));
-        });
-    }
-}
+pub(crate) mod database_test_support;
 #[cfg(test)]
 mod shared_db_tests {
     use super::database_test_support::*;

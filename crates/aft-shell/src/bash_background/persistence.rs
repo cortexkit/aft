@@ -1251,7 +1251,7 @@ pub(crate) fn remove_empty_session_directory_locked(session_dir: &Path) -> io::R
 
 fn create_private_task_store(session_dir: &Path) -> io::Result<()> {
     crate::production_storage::refuse_write(session_dir)?;
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(feature = "test-support", all(test, unix)))]
     task_io_fault_for_test(false)?;
     let root = session_dir.parent().and_then(Path::parent).ok_or_else(|| {
         io::Error::new(
@@ -1780,7 +1780,7 @@ fn write_task_in_dir(
     crate::production_storage::refuse_write(&dir.path().join(name))?;
     #[cfg(test)]
     record_writes::record(&task.task_id);
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     TASK_IO_FAULT.with(|slot| {
         if matches!(slot.get(), Some(TaskIoFault::RecordWriteNotFound)) {
             // Fail one record write without moving live output directories.
@@ -1795,7 +1795,7 @@ fn write_task_in_dir(
             Ok(())
         }
     })?;
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(feature = "test-support", all(test, unix)))]
     if task.status == BgTaskStatus::Running {
         task_io_fault_for_test(true)?;
     }
@@ -1811,7 +1811,7 @@ fn write_task_in_dir(
     {
         return Err(task_storage_full_for_test());
     }
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     if task.status == BgTaskStatus::Starting {
         starting_write_delay_for_test();
     }
@@ -1916,14 +1916,21 @@ pub(crate) use test_faults::with_task_io_fault;
 pub(crate) use test_faults::TaskIoFault;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_faults {
-    use super::*;
+    #[cfg(feature = "test-support")]
+    use std::io;
+
     #[derive(Clone, Copy)]
     pub enum TaskIoFault {
+        #[cfg(feature = "test-support")]
         LayoutEnospc,
+        #[cfg(feature = "test-support")]
         RecordWriteNotFound,
+        #[cfg(any(unix, feature = "test-support"))]
         OutputHandlesEnospc,
+        #[cfg(feature = "test-support")]
         OutputHandlesMisleadingText,
         SyncFailureAfter(usize),
+        #[cfg(any(unix, feature = "test-support"))]
         RunningEnospc,
         #[cfg(all(test, unix))]
         KillingEnospc,
@@ -1931,13 +1938,13 @@ pub(crate) mod test_faults {
         TerminalEnospc,
         #[cfg(unix)]
         RunningDelay(std::time::Duration),
+        #[cfg(feature = "test-support")]
         RunningHook(fn() -> io::Result<()>),
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "test-support"))]
         StartingHook(fn()),
         /// Delays the starting-record write, which happens before the spawn
         /// receipt commits, so a test can push that commit past the reply deadline.
-        /// Only the Unix startup tests construct it.
-        #[cfg_attr(not(unix), allow(dead_code))]
+        #[cfg(feature = "test-support")]
         StartingDelay(std::time::Duration),
     }
 
@@ -1962,9 +1969,10 @@ pub(crate) mod test_faults {
 #[cfg(any(test, feature = "test-support"))]
 use test_faults::TASK_IO_FAULT;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(feature = "test-support", all(test, unix)))]
 fn task_io_fault_for_test(running: bool) -> io::Result<()> {
     TASK_IO_FAULT.with(|slot| match slot.get() {
+        #[cfg(feature = "test-support")]
         Some(TaskIoFault::LayoutEnospc) if !running => Err(task_storage_full_for_test()),
         Some(TaskIoFault::RunningEnospc) if running => Err(task_storage_full_for_test()),
         #[cfg(unix)]
@@ -1972,12 +1980,13 @@ fn task_io_fault_for_test(running: bool) -> io::Result<()> {
             std::thread::sleep(delay);
             Ok(())
         }
+        #[cfg(feature = "test-support")]
         Some(TaskIoFault::RunningHook(hook)) if running => hook(),
         _ => Ok(()),
     })
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 fn starting_write_delay_for_test() {
     #[cfg(unix)]
     if let Some(TaskIoFault::StartingHook(hook)) = TASK_IO_FAULT.with(std::cell::Cell::get) {
@@ -3140,9 +3149,10 @@ impl TaskIoHandles {
         mode: BgMode,
         capture_pipeline_status: bool,
     ) -> io::Result<Self> {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(feature = "test-support", all(test, unix)))]
         match TASK_IO_FAULT.with(std::cell::Cell::get) {
             Some(TaskIoFault::OutputHandlesEnospc) => return Err(task_storage_full_for_test()),
+            #[cfg(feature = "test-support")]
             Some(TaskIoFault::OutputHandlesMisleadingText) => {
                 return Err(io::Error::other(
                     "storage limit exceeded; startup deadline expired",

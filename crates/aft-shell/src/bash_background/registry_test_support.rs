@@ -30,6 +30,9 @@ impl BgTaskRegistry {
         self.inner.watchdog_started.store(true, Ordering::SeqCst);
     }
 
+    // Only the Linux control-rollback tests replay live tasks, and the
+    // test-support bridge re-exports this for daemon tests.
+    #[cfg(any(feature = "test-support", all(test, target_os = "linux")))]
     pub(crate) fn replay_live_task_for_test(&self, storage: &Path, session: &str, task: &str) {
         let resolved =
             crate::bash_background::persistence::resolve_task(storage, session, task).unwrap();

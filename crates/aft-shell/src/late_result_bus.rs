@@ -45,7 +45,9 @@ pub use database::{try_ledger, LedgerDatabase};
 #[doc(hidden)]
 pub mod display;
 
-#[cfg(any(test, feature = "test-support"))]
+// Only the test-support bridge re-exports this; no test in this crate
+// calls it directly, so plain test builds leave it unused.
+#[cfg(feature = "test-support")]
 pub(crate) use display::with_test_reader;
 
 #[doc(hidden)]

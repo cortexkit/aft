@@ -28,7 +28,9 @@ thread_local! {
     static PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(any(test, feature = "test-support"))]
+// Only the test-support bridge takes the parse counter; the production
+// parser above keeps the counter alive in test builds.
+#[cfg(feature = "test-support")]
 pub(crate) fn take_parse_calls() -> usize {
     PARSE_CALLS.with(|calls| calls.replace(0))
 }
