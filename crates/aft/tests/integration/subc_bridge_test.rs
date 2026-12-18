@@ -42,6 +42,7 @@ use crate::test_helpers::{hold_bash_until_release_command, shell_path, ReleaseOn
 #[cfg(feature = "test-hooks")]
 mod management_surface;
 mod readiness;
+mod repeat_breaker;
 use readiness::{ack_catalog_update, empty_hello_ack, read_ready_catalog_update};
 
 static BRIDGE_STATE: OnceLock<Mutex<Option<Arc<BridgeState>>>> = OnceLock::new();
@@ -3341,36 +3342,7 @@ fn subc_bridge_repeat_breaker_uses_shared_transport_fixture() {
 
 #[test]
 fn subc_bridge_repeat_breaker_steers_bash_on_every_answer_path() {
-    // Production mode applies the route bind's config document, which is what
-    // turns the bash rewrite on.
-    run_subc_bridge_test_inner(
-        "subc_bridge_repeat_breaker_steers_bash_on_every_answer_path",
-        Duration::from_secs(180),
-        Vec::new,
-        drive_bash_repeat_breaker_daemon,
-        |_, _, _| {},
-        false,
-        None,
-        bash_repeat_dispatch,
-        bridge_executor_config(),
-        None,
-        None,
-        None,
-    );
-}
-
-fn bash_repeat_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
-    match req.command.as_str() {
-        "configure" => aft::commands::configure::handle_configure(&req, ctx),
-        "bash" => aft::commands::bash::handle(&req, ctx),
-        "bash_status" => aft::commands::bash_status::handle(&req, ctx),
-        "bash_drain_completions" => aft::commands::bash_drain_completions::handle(&req, ctx),
-        other => Response::error(
-            req.id,
-            "unexpected_command",
-            format!("unexpected bash repeat command: {other}"),
-        ),
-    }
+    repeat_breaker::run_bash_answer_paths();
 }
 
 #[test]
@@ -4913,114 +4885,6 @@ async fn drive_repeat_breaker_daemon(input: FakeDaemonInput) {
             }
         }
     });
-    send_connection_goodbye(&mut stream).await;
-}
-
-/// Subc answers bash on its own deferred path rather than through the shared
-/// tool-call runner. A model repeating one bash command must be steered on the
-/// third call whichever way the path answers it: at once by the rewrite, by the
-/// foreground wait when the command finishes, or by promoting a command that
-/// outlives the wait.
-async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
-    use super::repeat_breaker_test as fixture;
-    let FakeDaemonSession {
-        mut stream, root1, ..
-    } = open_fake_daemon_session(input).await;
-    let gate = tempfile::tempdir().expect("repeat promotion gate");
-    let release = gate.path().join("release");
-    fixture::write_rewritten_grep_fixture(&root1);
-    send_route_bind_with_session_and_doc(
-        &mut stream,
-        1,
-        10,
-        &root1,
-        "repeat-breaker-bash-session",
-        json!({
-            "bash": { "rewrite": true },
-            "indexes": { "trigram": false, "semantic": false, "callgraph": false },
-        }),
-    )
-    .await;
-    expect_route_bind_ack(&mut stream, 10).await;
-    let mut rewritten = Vec::new();
-    let mut finished = Vec::new();
-    let mut promoted = Vec::new();
-
-    for (index, description) in fixture::DESCRIPTIONS.into_iter().enumerate() {
-        for (offset, kind, arguments) in [
-            (
-                0,
-                "rewritten",
-                fixture::rewritten_bash_grep_arguments(description),
-            ),
-            (
-                10,
-                "finished",
-                fixture::finished_bash_arguments(description),
-            ),
-            (
-                20,
-                "promoted",
-                fixture::promoted_bash_arguments(description, &release),
-            ),
-        ] {
-            let corr = 900 + offset + index as u64;
-            let release_guard = (kind == "promoted").then(|| ReleaseOnDrop::new(&release));
-            let response =
-                call_tool_response(&mut stream, 1, corr, "bash", arguments, "repeated bash").await;
-            drop(release_guard);
-            let text = response["text"].as_str().unwrap_or_default().to_string();
-            if text.contains("promoted to background") {
-                let task_id = extract_bash_task_id(&text);
-                let status = wait_for_bash_completion(
-                    &mut stream,
-                    1,
-                    corr * 1_000,
-                    "repeat-breaker-bash-session",
-                    &task_id,
-                )
-                .await;
-                assert_eq!(status["status"], "completed", "{status:?}");
-            }
-            if kind == "promoted" {
-                std::fs::remove_file(&release).expect("reset promotion gate for the same command");
-            }
-            assert_tool_success(&response, kind);
-            match kind {
-                "rewritten" => {
-                    fixture::assert_answered_by_rewrite(&text);
-                    rewritten.push(text);
-                }
-                "finished" => {
-                    fixture::assert_finished_in_foreground(&text);
-                    finished.push(text);
-                }
-                _ => {
-                    fixture::assert_promoted(&text);
-                    promoted.push(text);
-                }
-            }
-            // The plugin drains completions after every agent tool call on the
-            // same route; the breaker must not count that plumbing as a call.
-            let _drain = call_tool_response(
-                &mut stream,
-                1,
-                corr + 50,
-                "bash_drain_completions",
-                json!({}),
-                "repeat breaker drain between bash calls",
-            )
-            .await;
-        }
-        if index < 2 {
-            tokio::time::sleep(Duration::from_secs(16)).await;
-        }
-    }
-
-    fixture::assert_transport_repeat_sequence(&rewritten);
-    fixture::assert_third_call_steers("foreground-finished bash", &finished, true);
-    // Each promotion names a new task, so the output drifts.
-    fixture::assert_third_call_steers("promoted bash", &promoted, false);
     send_connection_goodbye(&mut stream).await;
 }
 
