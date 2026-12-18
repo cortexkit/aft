@@ -388,10 +388,10 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     # ck-subc release binaries need glibc 2.39 (Ubuntu 24.04).
     runs-on: ubuntu-24.04
-    # Green runs take 17-24 minutes (library tests, conformance, then the Bun
-    # unit suites), so 25 left no margin: a loaded merge-queue run was
-    # cancelled while its Bun tests were still passing.
-    timeout-minutes: 35
+    # Green runs take 28-30 minutes (library tests, conformance, then the Bun
+    # unit suites). 35 left about five minutes of margin, and a slow runner on
+    # 18 Dec was cancelled at 35 while its conformance tests were still passing.
+    timeout-minutes: 45
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
