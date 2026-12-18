@@ -1156,6 +1156,7 @@ fn run_tool_call_with_origin(
     let mut repeat = None;
     // Only a dispatched call is finalized; a translation or request-shape refusal never was.
     let mut finalize_after_breaker = None;
+    let mut glob_summary = None;
     let mut result = match prepare_tool_call_inner(
         bare_name,
         args,
@@ -1186,6 +1187,10 @@ fn run_tool_call_with_origin(
             // summary, so they are collected only when that line can exist.
             let search_waits = (reports_search_plan && phase_trace.is_some())
                 .then(crate::commands::semantic_search::waits::begin);
+            // Glob's filesystem walk runs on a bounded-I/O helper. Its discovery
+            // summary comes back to this thread for the same content-free fields.
+            let glob_phases = (prepared.request.command == "glob" && phase_trace.is_some())
+                .then(crate::commands::glob::begin_phase_trace);
             // Read-only outline can wait on bookkeeping outside its handler.
             // Keep these clocks on the diagnostic path, not in response text.
             let outline_started =
@@ -1227,6 +1232,7 @@ fn run_tool_call_with_origin(
             let outline_handler = outline_handler_started.map(|at| at.elapsed());
             let outline_after_started = outline_started.map(|_| Instant::now());
             let search_waits = search_waits.and_then(|scope| scope.finish());
+            glob_summary = glob_phases.and_then(|scope| scope.finish());
             response = crate::bounded_io::finish_response(response);
             if !is_inspect {
                 crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
@@ -1301,6 +1307,13 @@ fn run_tool_call_with_origin(
                 trace.mark_finalize_done();
             }
         }
+    }
+
+    if let (Some(trace), Some(summary)) = (phase_trace.as_mut(), glob_summary) {
+        let complete = result.response.data["complete"].as_bool().unwrap_or(false);
+        let shape = trace.arg_shape.get_or_insert_with(String::new);
+        shape.push(' ');
+        shape.push_str(&summary.render(complete));
     }
 
     drop(write_scope);
@@ -1790,6 +1803,16 @@ mod tests {
         args: Value,
         dispatch: &DispatchFn<'_>,
     ) -> String {
+        slow_tool_line_and_response(ctx, root, name, args, dispatch).0
+    }
+
+    fn slow_tool_line_and_response(
+        ctx: &AppContext,
+        root: &std::path::Path,
+        name: &str,
+        args: Value,
+        dispatch: &DispatchFn<'_>,
+    ) -> (String, Response) {
         let format = crate::subc_format::FormatContext::from_tool_call(name, &args, root);
         let tool_ctx = ToolCallContext {
             project_root: root.to_path_buf(),
@@ -1808,7 +1831,7 @@ mod tests {
         let mut trace = PhaseTrace::new(Instant::now());
         trace.mark_executor_submitted();
         trace.mark_job_admitted();
-        let ToolCallOutcome::Unary(_) = run_tool_call(
+        let ToolCallOutcome::Unary(result) = run_tool_call(
             name,
             args,
             &format,
@@ -1846,7 +1869,7 @@ mod tests {
         );
         let mut lines = crate::logging::take_slow_tool_call_logs_for_test();
         assert_eq!(lines.len(), 1, "{lines:?}");
-        lines.remove(0)
+        (lines.remove(0), result.response)
     }
 
     #[test]
@@ -2070,6 +2093,99 @@ mod tests {
         );
         assert!(!line.contains("SECRET_QUERY"), "{line}");
         assert!(line.ends_with(" root=/repo"), "{line}");
+    }
+
+    /// A slow glob's line attributes helper-thread filesystem time without
+    /// retaining the requested pattern or any searched path.
+    #[test]
+    fn slow_glob_line_carries_walk_phases_and_deadline() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(temp.path());
+        std::fs::write(root.join("SECRET_GLOB_PATTERN.rs"), "match").unwrap();
+        std::fs::write(root.join("other.rs"), "other").unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        let line =
+            aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_budget_for_test(
+                Duration::from_millis(100),
+                || {
+                    aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_entry_delay_for_test(
+                    Duration::from_millis(250),
+                    || {
+                        slow_tool_line(
+                            &ctx,
+                            &root,
+                            "glob",
+                            json!({"pattern": "SECRET_GLOB_PATTERN.rs"}),
+                            &|request, ctx| {
+                                crate::commands::glob::handle_glob(&request, ctx)
+                            },
+                        )
+                    },
+                )
+                },
+            );
+        let field = |name: &str| {
+            line.split_whitespace()
+                .find_map(|field| field.strip_prefix(name))
+                .unwrap_or_else(|| panic!("missing {name} in {line}"))
+        };
+        assert_eq!(field("source="), "walk", "{line}");
+        assert!(field("walk_ms=").parse::<f64>().unwrap() >= 100.0, "{line}");
+        assert!(
+            field("index_wait_ms=").parse::<f64>().unwrap() >= 0.0,
+            "{line}"
+        );
+        assert!(
+            field("entries_examined=").parse::<usize>().unwrap() > 0,
+            "{line}"
+        );
+        assert_eq!(field("matched="), "1", "{line}");
+        assert_eq!(field("truncated="), "true", "{line}");
+        assert_eq!(field("deadline_hit="), "true", "{line}");
+        assert!(!line.contains("SECRET_GLOB_PATTERN"), "{line}");
+        assert!(line.ends_with(" root=/repo"), "{line}");
+    }
+
+    #[test]
+    fn slow_glob_line_reports_watcher_gap_as_truncated() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(temp.path());
+        let file = root.join("example.rs");
+        std::fs::write(&file, "content").unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        let (tx, rx) = crate::watcher_filter::watcher_dispatch_channel();
+        *ctx.watcher_rx().lock() = Some(rx);
+        tx.send(crate::watcher_filter::WatcherDispatchEvent::Paths(vec![
+            file,
+        ]))
+        .unwrap();
+        assert!(ctx.watcher_query_has_pending_changes());
+        let (line, response) = slow_tool_line_and_response(
+            &ctx,
+            &root,
+            "glob",
+            json!({"pattern": "*.rs"}),
+            &|request, ctx| {
+                let response = crate::commands::glob::handle_glob(&request, ctx);
+                assert_eq!(response.data["complete"], true, "{:?}", response.data);
+                response
+            },
+        );
+        assert_eq!(response.data["complete"], false, "{:?}", response.data);
+        assert_eq!(response.data["gaps"][0]["kind"], "watcher_pending");
+        assert!(line.contains(" truncated=true "), "{line}");
     }
 
     /// A slow URL outline's line says where the fetch's time went (here the
