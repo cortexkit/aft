@@ -35,12 +35,10 @@ pub(crate) fn user_only(path: &str) -> bool {
         path,
         "semantic.backend"
             | "semantic.base_url"
-            | "semantic.api_key_env"
             | "semantic.api_key"
             | "semantic.query_timeout_ms"
             | "search.rerank.model"
             | "search.rerank.endpoint"
-            | "search.rerank.api_key_env"
             | "search.rerank.api_key"
             | "search.rerank.top_n"
             | "search.rerank.timeout_ms"

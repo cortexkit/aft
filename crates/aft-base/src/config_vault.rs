@@ -4,6 +4,81 @@ use zeroize::Zeroizing;
 
 use crate::provider_vault::{HeldKey, ProviderVault};
 
+/// A provider credential reference, never its resolved value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum ApiKeyReference {
+    Vault(VaultApiKey),
+    Environment(String),
+}
+
+impl ApiKeyReference {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        if env_reference_name(text).is_some() {
+            Some(Self::Environment(text.to_owned()))
+        } else {
+            VaultApiKey::parse(text).map(Self::Vault)
+        }
+    }
+
+    pub fn vault(&self) -> Option<&VaultApiKey> {
+        match self {
+            Self::Vault(key) => Some(key),
+            Self::Environment(_) => None,
+        }
+    }
+
+    pub fn environment_variable(&self) -> Option<&str> {
+        match self {
+            Self::Vault(_) => None,
+            Self::Environment(reference) => env_reference_name(reference),
+        }
+    }
+
+    pub(crate) fn attach(&mut self, provider: Option<&ProviderVault>) {
+        if let Self::Vault(key) = self {
+            key.attach(provider);
+        }
+    }
+}
+
+impl schemars::JsonSchema for ApiKeyReference {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ApiKeyReference".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({"type": "string", "pattern": r"^\{(vault:[\x21-\x7A\x7C\x7E]+|env:[A-Za-z_][A-Za-z0-9_]*)\}$"})
+    }
+}
+
+impl<'de> Deserialize<'de> for ApiKeyReference {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = Zeroizing::new(
+            String::deserialize(deserializer)
+                .map_err(|_| serde::de::Error::custom(VaultApiKey::INVALID))?,
+        );
+        Self::parse(&text).ok_or_else(|| serde::de::Error::custom(VaultApiKey::INVALID))
+    }
+}
+
+pub(super) fn env_reference_name(text: &str) -> Option<&str> {
+    let name = text.strip_prefix("{env:")?.strip_suffix('}')?;
+    valid_env_name(name).then_some(name)
+}
+
+pub(crate) fn valid_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// A reference to a credential, never its value.
 #[derive(Debug, Serialize)]
 #[serde(transparent)]

@@ -107,12 +107,32 @@ export function previewConfigMigration(targets: ConfigMigrationTarget[]): Config
     if (!raw) continue;
     const translated = structuredClone(raw);
     const translation = translateConfigDocument(translated, target.tier);
-    if (!translation.legacyInput) continue;
+    const migratedKeys = target.tier === "user" && migrateProviderEnvKeys(translated);
+    if (!translation.legacyInput && !migratedKeys) continue;
     dropRemovedDataLayerKeys(translated);
     const changes = diffConfig(raw, translated);
     previews.push({ ...target, changes });
   }
   return previews;
+}
+
+function migrateProviderEnvKeys(config: Json): boolean {
+  const harnesses = isRecord(config.harnesses) ? Object.values(config.harnesses) : [];
+  let changed = false;
+  for (const block of [config, ...harnesses]) {
+    if (!isRecord(block)) continue;
+    const search = isRecord(block.search) ? block.search : {};
+    for (const provider of [block.semantic, search.rerank]) {
+      if (!isRecord(provider) || !Object.hasOwn(provider, "api_key_env")) continue;
+      const name = typeof provider.api_key_env === "string" ? provider.api_key_env.trim() : "";
+      if (!Object.hasOwn(provider, "api_key") && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+        provider.api_key = `{env:${name}}`;
+      }
+      delete provider.api_key_env;
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 function show(value: unknown): string {

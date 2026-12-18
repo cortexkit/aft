@@ -264,7 +264,10 @@ function removedBlockKeyErrors(
   refuseRetired: boolean,
 ): string[] {
   const paths: string[] = REMOVED_OPENCODE_PATHS.filter((path) => hasPath(value, path));
-  if (refuseRetired) paths.push(...refusedRetiredNames(value));
+  if (refuseRetired) {
+    paths.push(...refusedRetiredNames(value));
+    paths.push(...REMOVED_PROVIDER_ENV_PATHS.filter((path) => hasPath(value, path)));
+  }
   if (refuseRetired && releaseAtLeast(release, DATA_LAYER_KEYS_REFUSED_FROM))
     paths.push(...DATA_LAYER_RETIRED_PATHS.filter((path) => hasPath(value, path)));
   if (
@@ -313,6 +316,11 @@ export const REFUSED_RETIRED_PATHS = [
   "views.enabled",
   "worktree.ram_overlay",
   RETIRED_OUTSIDE_PROJECT[0],
+] as const;
+
+export const REMOVED_PROVIDER_ENV_PATHS = [
+  "semantic.api_key_env",
+  "search.rerank.api_key_env",
 ] as const;
 
 /**
@@ -438,7 +446,7 @@ function hasPath(map: JsonRecord, path: string): boolean {
   const dot = path.indexOf(".");
   if (dot < 0) return Object.hasOwn(map, path);
   const container = map[path.slice(0, dot)];
-  return isRecord(container) && Object.hasOwn(container, path.slice(dot + 1));
+  return isRecord(container) && hasPath(container, path.slice(dot + 1));
 }
 
 function falseRuntimeGates(map: JsonRecord): string[] {

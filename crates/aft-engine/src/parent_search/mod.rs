@@ -853,7 +853,7 @@ impl ParentSession {
             .config
             .api_key
             .as_ref()
-            .and_then(|key| key.held().ok()?.upgrade());
+            .and_then(|key| key.vault()?.held().ok()?.upgrade());
         (Arc::clone(&embedding), key)
     }
 
