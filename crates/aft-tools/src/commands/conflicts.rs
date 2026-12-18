@@ -250,13 +250,21 @@ fn discover_conflicted_files(
 /// at the end of the file), so each line is re-read at most once per distinct opener
 /// width.
 fn find_conflict_regions(content: &str) -> Vec<ConflictRegion> {
+    find_conflict_regions_with_visit(content, || {})
+}
+
+fn find_conflict_regions_with_visit(
+    content: &str,
+    mut visit_line: impl FnMut(),
+) -> Vec<ConflictRegion> {
     let lines: Vec<&str> = content.lines().collect();
     let mut regions = Vec::new();
     let mut idx = 0;
     while idx < lines.len() {
+        visit_line();
         let width = marker_width(lines[idx], '<');
         if width >= MIN_MARKER_WIDTH {
-            if let Some(region) = parse_conflict_region(&lines, idx, width) {
+            if let Some(region) = parse_conflict_region(&lines, idx, width, &mut visit_line) {
                 // `end_line` is 1-based, so it is also the index of the line
                 // after the closer.
                 idx = region.end_line;
@@ -273,7 +281,12 @@ fn find_conflict_regions(content: &str) -> Vec<ConflictRegion> {
 /// characters wide. Returns `None` when the opener is not a complete conflict:
 /// another same-width opener or the end of the file comes before the closer,
 /// or the closer arrives without a separator.
-fn parse_conflict_region(lines: &[&str], open: usize, width: usize) -> Option<ConflictRegion> {
+fn parse_conflict_region(
+    lines: &[&str],
+    open: usize,
+    width: usize,
+    mut visit_line: impl FnMut(),
+) -> Option<ConflictRegion> {
     let mut region = ConflictRegion {
         start_line: open + 1,
         end_line: open + 1,
@@ -281,6 +294,7 @@ fn parse_conflict_region(lines: &[&str], open: usize, width: usize) -> Option<Co
         separator: None,
     };
     for (idx, line) in lines.iter().enumerate().skip(open + 1) {
+        visit_line();
         let line_num = idx + 1; // 1-based
         if marker_width(line, '<') == width {
             return None;
@@ -798,6 +812,28 @@ after
         assert_eq!(regions.len(), 1);
         assert_eq!(regions[0].start_line, 3);
         assert_eq!(regions[0].end_line, 7);
+    }
+
+    #[test]
+    fn test_find_conflict_regions_does_not_rescan_after_stray_openers() {
+        let mut content = String::new();
+        for width in 8..264 {
+            content.push_str(&"<".repeat(width));
+            content.push_str(" example\n");
+        }
+        content.push_str(&"ordinary text\n".repeat(4096));
+        content.push_str("<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\n");
+
+        let line_count = content.lines().count();
+        let mut visits = 0;
+        let regions = find_conflict_regions_with_visit(&content, || visits += 1);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].start_line, line_count - 4);
+        assert_eq!(regions[0].end_line, line_count);
+        assert!(
+            visits <= 2 * line_count,
+            "visited {visits} lines while scanning {line_count} input lines"
+        );
     }
 
     #[test]
