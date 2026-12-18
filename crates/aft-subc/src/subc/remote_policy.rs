@@ -640,6 +640,8 @@ fn catalog_runon_policy(
     Ok(())
 }
 
+/// A root-confined catalog offers `read`, `grep`, `glob`, and `outline`.
+/// Admission also accepts the `aft_outline` spelling from older catalogs.
 pub(super) fn confined_tool(name: &str) -> bool {
     matches!(name, "read" | "grep" | "glob" | "outline" | "aft_outline")
 }

@@ -94,19 +94,38 @@ fn guide_override_render_refuses_empty_text_after_removing_hidden_tool() {
 }
 
 #[test]
-fn guide_override_render_refuses_text_that_grows_with_runner_tool_name() {
+fn head_catalog_renders_overrides_using_bare_tool_names() {
     let dir = tempfile::tempdir().unwrap();
-    let prefix = "Use `search`. ";
-    let text = format!("{prefix}{}", "x".repeat(4096 - prefix.len()));
-    let file = json!({"v":1,"guides":{"code.search/v1":text}}).to_string();
+    let prefix = "Use `aft_search`. ";
+    let guide = format!("{prefix}{}", "x".repeat(4096 - prefix.len()));
+    let file = json!({"v":1,
+        "tools": {
+            "aft_search": {"description":"Use `ast_grep_search` for syntax patterns."},
+            "aft_zoom": {"hidden":true}
+        },
+        "guides":{"code.search/v1":guide}
+    })
+    .to_string();
     let overrides = configured(dir.path(), &[("bench", &file)]);
-    let mut request =
-        json!({"preset":"head","params":{"tools":["search"],"text_override":"bench"}});
-    let legacy = fetch(request.clone(), &overrides).unwrap();
-    assert_eq!(legacy["capability_guides"]["code.search/v1"]["guide"], text);
-    request["params"]["model"] = json!({"provider":"example","model":"gpt-5.5"});
-    request["params"]["tools"] = json!(["aft_search"]);
-    assert_invalid_override(fetch(request, &overrides));
+    let mut request = json!({"preset":"head","params":{
+        "model":{"provider":"example","model":"gpt-5.5"}, "text_override":"bench"
+    }});
+    let full = fetch(request.clone(), &overrides).unwrap();
+    assert!(full["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|tool| tool["name"] != "zoom"));
+    request["params"]["tools"] = json!(["search", "ast_search"]);
+    let selected = fetch(request, &overrides).unwrap();
+    assert_eq!(
+        tool(&selected, "search")["description"],
+        "Use `ast_search` for syntax patterns."
+    );
+    assert_eq!(
+        selected["capability_guides"]["code.search/v1"]["guide"],
+        guide.replacen("aft_search", "search", 1)
+    );
 }
 
 #[test]

@@ -320,7 +320,6 @@ pub(super) fn nudge_request(
         if let Some(template) = templates.iter().find(|template| template.id == *id) {
             let mut slots = slots.as_object().unwrap().clone();
             if *id == crate::subc::runner_notices::notice_templates::CODE_SEARCH
-                && preset == "worker"
                 && slots["redirect"]
                     .as_str()
                     .is_some_and(|s| s.contains("`aft_search`"))
@@ -1182,6 +1181,13 @@ pub(super) mod test_endpoint {
             reply.extend_from_slice(body);
             reply.push(b'}');
             self.endpoint.replies.lock().unwrap().push_back(reply);
+        }
+        pub(super) fn reply_envelope(&self, bytes: &[u8]) {
+            self.endpoint
+                .replies
+                .lock()
+                .unwrap()
+                .push_back(bytes.to_vec());
         }
         pub(super) fn refuse(&self, code: &str, field: Option<&str>) {
             let mut error = json!({"code": code, "message": "notice refused"});

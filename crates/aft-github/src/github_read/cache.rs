@@ -421,6 +421,7 @@ enum GithubReadFlightSlot {
 }
 
 struct GithubReadFlightWaiter {
+    reply_names: aft_base::host_tool_names::ReplyToolNames,
     request: GithubReadRequest,
     selector: GithubReadSelector,
     view: GithubReadView,
@@ -526,9 +527,11 @@ impl GithubReadEngine {
         self.require_enabled(github)?;
         if request.resource.diff_path.is_some() {
             if view != GithubReadView::Document {
-                return Err(GithubReadError::invalid_resource(
-                    "Use read for diffs; aft_outline and aft_zoom do not support diff links",
-                ));
+                return Err(GithubReadError::invalid_resource(format!(
+                    "Use read for diffs; {} and {} do not support diff links",
+                    aft_base::host_tool_names::reply_tool_name("aft_outline"),
+                    aft_base::host_tool_names::reply_tool_name("aft_zoom")
+                )));
             }
             // Diff requests bypass cache lookup and shared document flights.
             // Every page must reflect a fresh PR head, even after a failed fetch.
@@ -661,6 +664,7 @@ impl GithubReadEngine {
             let waiters = state.flights.entry(slot.clone()).or_default();
             let leader = waiters.is_empty();
             waiters.push(GithubReadFlightWaiter {
+                reply_names: aft_base::host_tool_names::ReplyToolNames::current(),
                 request,
                 selector,
                 view,
@@ -696,6 +700,7 @@ impl GithubReadEngine {
                 // Coalesced readers share one download of each image.
                 let downloads = FlightImageDownloads::new(downloader.as_ref());
                 for waiter in waiters {
+                    let _names = waiter.reply_names.enter();
                     let result = match &fetched {
                         Ok(document) => {
                             render_for_view(document, &waiter.request.resource, waiter.view)

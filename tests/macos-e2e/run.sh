@@ -97,18 +97,17 @@ echo "  GNU timeout: $(command -v timeout)"
 # OpenCode releases a new version, so the pin auto-refreshes with full
 # CI validation before merge.
 #
-# Why pinning is necessary on macOS specifically: the installer's
-# `latest` resolution hits api.github.com anonymously, and macOS GH
-# Actions runners share egress IPs that frequently exhaust the
-# 60 req/hr anonymous rate limit. Pinning sidesteps the probe entirely.
 OPENCODE_VERSION="${OPENCODE_VERSION:-$(cat "$REPO_ROOT/.github/opencode-version.txt" | tr -d '[:space:]')}"
 if [ -z "$OPENCODE_VERSION" ]; then
     echo "Could not read OpenCode version from .github/opencode-version.txt" >&2
     exit 2
 fi
 echo "── Installing OpenCode v${OPENCODE_VERSION} ──"
-curl -fsSL https://opencode.ai/install | bash -s -- --version "$OPENCODE_VERSION"
-export PATH="$HOME/.opencode/bin:$PATH"
+# A dedicated prefix per version: npm refuses to overwrite a standalone
+# opencode binary that the old upstream installer left in ~/.opencode/bin.
+OPENCODE_PREFIX="$HOME/.cache/aft-macos-e2e/opencode-$OPENCODE_VERSION"
+npm install -g --prefix "$OPENCODE_PREFIX" "opencode-ai@$OPENCODE_VERSION"
+export PATH="$OPENCODE_PREFIX/bin:$PATH"
 opencode --version
 
 # ---- Install aimock --------------------------------------------------------

@@ -1353,22 +1353,27 @@ fn symbol_not_found_message(
         MAX_ZOOM_SYMBOL_SUGGESTIONS,
         preferred,
     );
+    let definition_hint = definition_hint();
     if !suggestions.is_empty() {
         let outline_label = if is_heading {
             "document outline"
         } else {
             "file outline"
         };
-        return deterministic_zoom_refusal(
+        let similar_names = deterministic_zoom_refusal(
             format!("{item_label} '{symbol_name}' not found"),
             &format!(
                 "Choose one of these names from the {outline_label}: {}.",
                 suggestions.join(", ")
             ),
         );
+        return match definition_hint {
+            Some(hint) => format!("{hint}\n{similar_names}"),
+            None => similar_names,
+        };
     }
 
-    if let Some(hint) = definition_hint() {
+    if let Some(hint) = definition_hint {
         return hint;
     }
 

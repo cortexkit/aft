@@ -1,0 +1,11 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "harness-goldens",
+    "packages/opencode-plugin/src/__tests__/subc-tool-schemas-fresh.test.ts"
+  ],
+  "note": "Only the opening sentence of the search tool description changes in the generated schema. Search parameters, candidate scope, routing, and ranking are unchanged, so ranked rows must remain byte-identical to the committed reference."
+}

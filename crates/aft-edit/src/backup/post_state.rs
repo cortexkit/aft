@@ -7,6 +7,25 @@ use crate::error::AftError;
 
 pub(super) const FILE_NAME: &str = "post-state.json";
 
+pub fn external_change_warning(checkpoint: &str) -> String {
+    format!(
+        "The file had changed outside AFT; its content was saved as checkpoint '{checkpoint}' \
+         ({} restore name={checkpoint}) before undoing.",
+        aft_base::host_tool_names::reply_tool_name("aft_safety")
+    )
+}
+
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_undo_warning_preserves_the_checkpoint_name() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let safety = if bare { "safety" } else { "aft_safety" };
+            assert_eq!(super::external_change_warning("aft_safety"), format!("The file had changed outside AFT; its content was saved as checkpoint 'aft_safety' ({safety} restore name=aft_safety) before undoing."), "{catalog}");
+        });
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum PostStateDurability {
     BestEffort,

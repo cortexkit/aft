@@ -268,6 +268,31 @@ pub(super) fn wait_for_rust_server_startup(ctx: &AppContext, file: &Path) {
     );
 }
 
+pub(super) fn wait_for_rust_server_quiescence(ctx: &AppContext, file: &Path) {
+    wait_for_rust_server_startup(ctx, file);
+    let config = ctx.config();
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        {
+            let mut lsp = ctx.lsp();
+            lsp.drain_events();
+            if lsp
+                .client_for_file(file, &config)
+                .is_some_and(|client| !client.diagnostics_are_provisional())
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "rust-analyzer did not finish indexing {}: {:?}",
+                file.display(),
+                lsp.recent_server_exit_log_lines()
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 pub(super) fn wait_for_gated_warm_inspect(ctx: &AppContext, expected_errors: u64) -> Value {
     let deadline = Instant::now() + Duration::from_secs(120);
     let pause = Duration::from_millis(50);

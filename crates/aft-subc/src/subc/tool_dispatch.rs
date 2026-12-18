@@ -1121,7 +1121,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
         &arguments,
         identity.project_root.as_path(),
     );
+    format_context.reply_tool_names =
+        tool_provider::reply_tool_names(identity.role, call.preset.as_deref());
     format_context.worker_session = role.is_worker();
+    format_context.bash_hint_names =
+        crate::bash_background::BashHintNames::for_harness_label(&identity.harness);
     format_context.host_tool_names = call.host_tool_names.as_ref().and_then(|field| {
         crate::host_tool_names::HostToolNames::from_request_field(Some(field))
             .map_err(|error| log::warn!("subc tool call: {error}; using the default tool names"))
@@ -1167,27 +1171,32 @@ pub(super) async fn handle_tool_call_with_capabilities(
     // a database open can hold the maintenance lane, so checking only inside
     // the executor would leave a tool queued behind that unbounded open.
     // `run_tool_call` checks again when the admitted call runs.
-    if let Some(response) = crate::tool_gate::refusal(
-        &request_id,
-        &bare_name,
-        &arguments,
-        &identity.disabled_tools,
-    )
-    .or_else(|| {
-        executor
-            .actor_context(&identity.root)
-            .and_then(|ctx| ctx.database_runtime_refusal(&request_id, &bare_name))
-    })
-    .or_else(|| {
-        shell_key_error.map(|error| Response::error(&request_id, error.code, error.message))
-    })
-    .or_else(|| {
-        use consent::sandbox_escape::preflight_response;
-        if !matches!(bare_name.as_str(), "bash" | "powershell") {
-            return None;
-        }
-        preflight_response(executor, &identity, &request_id, &arguments)
-    }) {
+    let disabled_refusal = {
+        let _names = format_context.reply_tool_names.enter();
+        crate::tool_gate::refusal(
+            &request_id,
+            &bare_name,
+            &arguments,
+            &identity.disabled_tools,
+        )
+    };
+    if let Some(response) = disabled_refusal
+        .or_else(|| {
+            executor
+                .actor_context(&identity.root)
+                .and_then(|ctx| ctx.database_runtime_refusal(&request_id, &bare_name))
+        })
+        .or_else(|| {
+            shell_key_error.map(|error| Response::error(&request_id, error.code, error.message))
+        })
+        .or_else(|| {
+            use consent::sandbox_escape::preflight_response;
+            if !matches!(bare_name.as_str(), "bash" | "powershell") {
+                return None;
+            }
+            preflight_response(executor, &identity, &request_id, &arguments)
+        })
+    {
         let text = crate::subc_format::format_response_with_context(
             &bare_name,
             &response,
@@ -1626,6 +1635,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             None
         };
         let job: crate::context::ExecutorJob = Box::new(move |ctx| {
+            let _names = format_context_for_run.reply_tool_names.enter();
             let _io = crate::bounded_io::enter(Some(io_budget.clone()));
             let _fetch_deadline = secret_consent::FetchReplyDeadline::enter(fetch_reply_deadline);
             let _deferred_wake_scope = completion_wake.install();
@@ -2209,11 +2219,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
 /// capability refusals run first and never need a database lookup.
 ///
 /// A call cannot escape a saved worker fence by claiming another preset or by
-/// sending a tool that was absent from its catalog. A confined catalog offers
-/// outline under the public name `aft_outline` (see
-/// `tool_provider::render_catalog`), so a confined call by that name is
-/// renamed to the internal `outline` command here; call-mode admission, the
-/// manifest check and dispatch only know `outline`. `confinement` is the saved
+/// sending a tool that was absent from its catalog. A confined call using
+/// `aft_outline` from an older catalog is still accepted as `outline`, the
+/// name used for call-mode admission and dispatch. `confinement` is the saved
 /// policy read off the frame loop for this call, if memory could not answer
 /// (see `DecodedFrame::confinement`).
 pub(super) fn admit_confined_call_name(

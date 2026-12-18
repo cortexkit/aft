@@ -1038,7 +1038,14 @@ async fn standalone_database_retry_fixture_with_gate(gate: &str) -> StandaloneDa
 }
 
 fn next_retry_response(aft: &mut AftProcess, id: &str) -> Value {
-    let deadline = std::time::Instant::now() + RETRY_HANG_GUARD;
+    next_retry_response_before(aft, id, std::time::Instant::now() + RETRY_HANG_GUARD)
+}
+
+fn next_retry_response_before(
+    aft: &mut AftProcess,
+    id: &str,
+    deadline: std::time::Instant,
+) -> Value {
     loop {
         let response = deadline
             .checked_duration_since(std::time::Instant::now())
@@ -1077,10 +1084,12 @@ async fn standalone_database_retry_does_not_block_read_only_requests() {
         .unwrap()
         .contains("available during database contention"));
 
-    fixture.aft.send_silent(&json!({"id": "sibling", "command": "db_set_host_state", "params": {"key": "sibling", "value": "no"}}).to_string());
-    let sibling = next_retry_response(&mut fixture.aft, "sibling");
-    assert_eq!(sibling["code"], "database_initializing", "{sibling}");
-    assert_eq!(sibling["retryable"], true, "{sibling}");
+    let write = json!({"id": "set-host-released", "command": "db_set_host_state", "params": {"key": "released", "value": "yes"}}).to_string();
+    fixture.aft.send_silent(&write);
+    let early = next_retry_response(&mut fixture.aft, "set-host-released");
+    assert_eq!(early["success"], false, "{early}");
+    assert_eq!(early["code"], "database_initializing", "{early}");
+    assert_eq!(early["retryable"], true, "{early}");
 
     gate.write_u8(1).await.unwrap();
     let retry = next_retry_response(&mut fixture.aft, "retry-held");
@@ -1089,8 +1098,22 @@ async fn standalone_database_retry_does_not_block_read_only_requests() {
     assert_eq!(retry["code"], "database_unavailable", "{retry}");
     assert_eq!(retry["message"], fixture.busy_message, "{retry}");
     fixture.lock.execute_batch("ROLLBACK").unwrap();
-    let released = set_host_state(&mut fixture.aft, "released", "yes");
-    assert_eq!(released["success"], true, "{released}");
+
+    // Releasing SQLite's lock does not publish an open handle. The background
+    // configure that settles the root's identity can also supersede a reopen.
+    // Only retry a refusal that guarantees the write did not run.
+    let deadline = std::time::Instant::now() + RETRY_HANG_GUARD;
+    loop {
+        fixture.aft.send_silent(&write);
+        let released = next_retry_response_before(&mut fixture.aft, "set-host-released", deadline);
+        if released["success"] == true {
+            break;
+        }
+        assert_eq!(released["success"], false, "{released}");
+        assert_eq!(released["code"], "database_initializing", "{released}");
+        assert_eq!(released["retryable"], true, "{released}");
+        assert!(std::time::Instant::now() < deadline, "{released}");
+    }
     assert!(fixture.aft.shutdown().success());
 }
 
