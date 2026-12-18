@@ -664,9 +664,10 @@ async function initializePluginForDirectory(input: Parameters<Plugin>[0]) {
     if (cached !== null && cachedId === sessionID) {
       return { success: true, ...cached, served_directory: servedDirectory };
     }
+    const requestToken = bridge.getStatusCacheToken ? bridge.getStatusCacheToken() : undefined;
     const response = await bridge.send("status", { session_id: sessionID });
     if (response.success !== false) {
-      bridge.cacheStatusSnapshot(response);
+      bridge.cacheStatusSnapshot(response, requestToken);
     }
     return { ...response, served_directory: servedDirectory };
   });
@@ -1018,11 +1019,16 @@ async function initializePluginForDirectory(input: Parameters<Plugin>[0]) {
         | undefined;
       const cachedId = cachedSessionId?.id as string | undefined;
       const cacheUsable = cached !== null && cachedId === commandInput.sessionID;
+      const requestToken = cacheUsable
+        ? undefined
+        : bridge.getStatusCacheToken
+          ? bridge.getStatusCacheToken()
+          : undefined;
       const response = cacheUsable
         ? { success: true, ...cached }
         : await bridge.send("status", { session_id: commandInput.sessionID });
       if (!cacheUsable && response.success !== false) {
-        bridge.cacheStatusSnapshot(response);
+        bridge.cacheStatusSnapshot(response, requestToken);
       }
       if (response.success === false) {
         throw new Error((response.message as string) || "status failed");

@@ -465,16 +465,37 @@ class RevivableProjectTransport implements AftProjectTransport {
     return this.owner.currentBridge(this.projectRoot)?.getCachedStatus() ?? null;
   }
 
-  getStatusCacheEpoch(): number {
-    return this.owner.currentBridge(this.projectRoot)?.getStatusCacheEpoch?.() ?? 0;
+  getStatusCacheToken(): unknown {
+    const bridge = this.owner.currentBridge(this.projectRoot);
+    if (!bridge) return null;
+    // When the concrete transport does not provide its own token, fall back to
+    // the concrete transport object identity itself so replacing the pool or
+    // concrete bridge still invalidates late status replies.
+    return bridge.getStatusCacheToken ? bridge.getStatusCacheToken() : bridge;
+  }
+
+  getStartupState(): "not_started" | "starting" | "ready" {
+    const bridge = this.owner.currentBridge(this.projectRoot);
+    if (!bridge) return "not_started";
+    if (bridge.getStartupState) return bridge.getStartupState();
+    return bridge.isStarting?.() ? "starting" : "ready";
   }
 
   isStarting(): boolean {
-    return this.owner.currentBridge(this.projectRoot)?.isStarting?.() ?? false;
+    return this.getStartupState() === "starting";
   }
 
-  cacheStatusSnapshot(snapshot: Parameters<AftProjectTransport["cacheStatusSnapshot"]>[0]): void {
-    this.owner.currentBridge(this.projectRoot)?.cacheStatusSnapshot(snapshot);
+  cacheStatusSnapshot(
+    snapshot: Parameters<AftProjectTransport["cacheStatusSnapshot"]>[0],
+    expectedToken?: unknown,
+  ): void {
+    const bridge = this.owner.currentBridge(this.projectRoot);
+    if (!bridge) return;
+    if (expectedToken !== undefined) {
+      const currentToken = bridge.getStatusCacheToken ? bridge.getStatusCacheToken() : bridge;
+      if (currentToken == null || currentToken !== expectedToken) return;
+    }
+    bridge.cacheStatusSnapshot(snapshot, expectedToken);
   }
 
   send(
