@@ -1,4 +1,4 @@
-use super::test_fixture::{event, git, repo};
+use super::test_fixture::{event, git, repo, with_git_capture_budget};
 use super::*;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use std::process::Command;
@@ -24,9 +24,9 @@ fn capture_with_journal(
     let journal = Arc::new(journal);
     // These tests check what the report says when git answers, not how fast
     // git starts; give the before-image capture an ample budget.
-    TEST_GIT_CAPTURE_BUDGET.with(|slot| slot.set(Some(Duration::from_secs(30))));
-    let mut capture = Capture::begin(root.to_path_buf(), journal.clone(), mode, true);
-    TEST_GIT_CAPTURE_BUDGET.with(|slot| slot.set(None));
+    let mut capture = with_git_capture_budget(Duration::from_secs(30), || {
+        Capture::begin(root.to_path_buf(), journal.clone(), mode, true)
+    });
     if mode == BashChangedFiles::Diff {
         let config = crate::config::Config::default();
         let home = std::env::var_os("HOME")

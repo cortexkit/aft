@@ -1,0 +1,9 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "note": "Test-only flake fixes. One touches a semantic search unit test inside the ranking fence to replace a wall-clock bound with the existing readiness hook; no production search code, routing, scores or result order change, so ranked benchmark rows must remain identical."
+}
