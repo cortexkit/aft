@@ -1,4 +1,8 @@
+use std::sync::{Arc, OnceLock};
+use std::{fmt, ops::Deref};
+
 use regex::bytes::{Regex, RegexBuilder};
+use regex_automata::{meta, util::syntax, Input};
 
 const DEFAULT_SIZE_LIMIT_BYTES: usize = 10 * 1024 * 1024;
 
@@ -6,16 +10,100 @@ const DEFAULT_SIZE_LIMIT_BYTES: usize = 10 * 1024 * 1024;
 pub enum CompiledPattern {
     Literal(LiteralSearch),
     Regex {
-        compiled: Regex,
+        compiled: CompiledRegex,
         raw_pattern: String,
         case_insensitive: bool,
     },
+}
+
+#[derive(Clone)]
+pub struct CompiledRegex {
+    bytes: Regex,
+    line_search: Arc<OnceLock<meta::Regex>>,
+    options: CompileOpts,
+}
+
+impl fmt::Debug for CompiledRegex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.bytes, f)
+    }
+}
+
+impl Deref for CompiledRegex {
+    type Target = Regex;
+
+    fn deref(&self) -> &Regex {
+        &self.bytes
+    }
+}
+
+impl CompiledRegex {
+    /// Find matches on each physical line. A span bounds the search
+    /// without hiding the file context that anchors and word boundaries see.
+    pub fn for_each_line_match(
+        &self,
+        content: &[u8],
+        stop: impl FnMut() -> bool,
+        mut visit: impl FnMut(usize, usize) -> bool,
+    ) {
+        let regex = self.line_search.get_or_init(|| {
+            // Use the byte regex builder's settings, including its treatment
+            // of empty matches inside UTF-8 code points.
+            meta::Regex::builder()
+                .syntax(
+                    syntax::Config::new()
+                        .utf8(false)
+                        .case_insensitive(self.options.case_insensitive)
+                        .multi_line(self.options.multi_line),
+                )
+                .configure(
+                    meta::Config::new()
+                        .utf8_empty(false)
+                        .hybrid_cache_capacity(2 * 1024 * 1024)
+                        .nfa_size_limit(Some(self.options.size_limit_bytes)),
+                )
+                .build(self.bytes.as_str())
+                .expect("the byte regex accepted this pattern with these settings")
+        });
+        for_each_grep_line(content, stop, |start, end, stop| {
+            regex
+                .find_iter(Input::new(content).span(start..end))
+                .all(|matched| !stop() && visit(matched.start(), matched.end()))
+        });
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiteralSearch {
     pub needle: Vec<u8>,
     pub case_insensitive_ascii: bool,
+}
+
+impl LiteralSearch {
+    pub fn for_each_line_match(
+        &self,
+        content: &[u8],
+        stop: impl FnMut() -> bool,
+        mut visit: impl FnMut(usize, usize) -> bool,
+    ) {
+        if self.needle.contains(&b'\n') {
+            return;
+        }
+        let lowered;
+        let haystack = if self.case_insensitive_ascii {
+            lowered = content.to_ascii_lowercase();
+            lowered.as_slice()
+        } else {
+            content
+        };
+        let finder = memchr::memmem::Finder::new(&self.needle);
+        for_each_grep_line(haystack, stop, |start, end, _stop| {
+            finder.find(&haystack[start..end]).is_none_or(|position| {
+                let offset = start + position;
+                visit(offset, offset + self.needle.len())
+            })
+        });
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -91,86 +179,25 @@ impl CompiledPattern {
     }
 }
 
-/// Search the whole input normally, repairing only matches that consumed an
-/// LF. Re-searching the match's starting line recovers the line-local match
-/// that the cross-line match would otherwise hide, then scanning resumes at
-/// the next line start so that lines the cross-line match consumed are checked.
-pub fn for_each_line_match(
-    regex: &regex::bytes::Regex,
+/// Visit each physical line without its LF, checking for interruption before
+/// searching even lines with no matches.
+fn for_each_grep_line<S: FnMut() -> bool>(
     content: &[u8],
-    mut visit: impl FnMut(usize, usize) -> bool,
+    mut stop: S,
+    mut visit: impl FnMut(usize, usize, &mut S) -> bool,
 ) {
-    let replacement_for = |start: usize, search_from: usize| {
-        let line_start = content[search_from..start]
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map_or(search_from, |newline| search_from + newline + 1);
-        let line_end = content[line_start..]
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(content.len(), |newline| line_start + newline);
-        let replacement = regex
-            .find(&content[line_start..line_end])
-            .map(|matched| (line_start + matched.start(), line_start + matched.end()));
-        (replacement, line_end + 1)
-    };
-
-    // Keep the common path on the regex crate's streaming iterator. It is
-    // faster than restarting a search for every ordinary match.
-    let mut resume_from = 0;
-    let mut line_search_from = 0;
-    let mut first_pass = true;
-    loop {
-        if first_pass {
-            first_pass = false;
-            let mut resume = None;
-            for matched in regex.find_iter(content) {
-                let start = matched.start();
-                let end = matched.end();
-                if content[start..end].contains(&b'\n') {
-                    let (replacement, next_line_start) = replacement_for(start, line_search_from);
-                    if let Some((replacement_start, replacement_end)) = replacement {
-                        if !visit(replacement_start, replacement_end) {
-                            return;
-                        }
-                    }
-                    resume = Some(next_line_start);
-                    break;
-                }
-                if !visit(start, end) {
-                    return;
-                }
-            }
-            let Some(next_line_start) = resume else {
-                return;
-            };
-            resume_from = next_line_start;
-            line_search_from = next_line_start;
-        } else {
-            if resume_from > content.len() {
-                return;
-            }
-            let Some(matched) = regex.find_at(content, resume_from) else {
-                return;
-            };
-            let start = matched.start();
-            let end = matched.end();
-            if content[start..end].contains(&b'\n') {
-                let (replacement, next_line_start) = replacement_for(start, line_search_from);
-                if let Some((replacement_start, replacement_end)) = replacement {
-                    if !visit(replacement_start, replacement_end) {
-                        return;
-                    }
-                }
-                resume_from = next_line_start;
-                line_search_from = next_line_start;
-            } else {
-                if !visit(start, end) {
-                    return;
-                }
-                resume_from = if start == end { start + 1 } else { end };
-            }
+    let mut start = 0;
+    while !stop() {
+        let end = memchr::memchr(b'\n', &content[start..]).map_or(content.len(), |lf| start + lf);
+        if !visit(start, end, &mut stop) {
+            break;
         }
+        if end == content.len() {
+            // The final line may have used up the budget without a match.
+            stop();
+            break;
+        }
+        start = end + 1;
     }
 }
 
@@ -232,7 +259,14 @@ pub fn compile(pattern: &str, opts: CompileOpts) -> CompileResult {
 
     match builder.build() {
         Ok(compiled) => CompileResult::Ok(CompiledPattern::Regex {
-            compiled,
+            compiled: CompiledRegex {
+                bytes: compiled,
+                line_search: Arc::new(OnceLock::new()),
+                options: CompileOpts {
+                    case_insensitive: builder_case_insensitive,
+                    ..opts
+                },
+            },
             raw_pattern: regex_pattern,
             case_insensitive: opts.case_insensitive,
         }),
