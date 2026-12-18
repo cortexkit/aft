@@ -1628,7 +1628,11 @@ impl Work {
                 work.start_fill();
                 return;
             }
-            let round = work.meaning.round(&work.checkout);
+            let round = if work.meaning.empty_before_fill(&work.checkout) {
+                Round::Idle
+            } else {
+                work.meaning.round(&work.checkout)
+            };
             let more = matches!(round, Round::More);
             drop(flag);
             if !matches!(round, Round::DiskFullWaiting) {
@@ -3221,6 +3225,62 @@ pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+
+    #[test]
+    fn readme_only_checkouts_skip_automatic_meaning_fills_on_reopen() {
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        std::fs::write(root.join("README.md"), "# Canary\n").unwrap();
+        let config = crate::config::SemanticBackendConfig::default();
+        let fail_model = super::super::meaning::fail_model_loads_for_test(
+            &root,
+            "README-only checkout must not load a model",
+        );
+        let open = || {
+            let checkout = DataCheckout::open(&root, storage.path(), None).unwrap();
+            assert!(matches!(
+                checkout.fresh_view(Duration::from_secs(60)),
+                Fresh::Ready(_)
+            ));
+            wait_until(|| !checkout.work.running());
+            checkout
+        };
+
+        // A build can request a fill directly before a status read checks membership.
+        let checkout = open();
+        checkout.configure_meaning_without_fill_for_test(Some(&config));
+        checkout.work.start_fill();
+        wait_until(|| !checkout.work.filling.load(Ordering::Acquire));
+        assert_eq!(checkout.work.meaning.times().started_at_ms, None);
+        drop(checkout);
+
+        for _ in 0..3 {
+            let checkout = open();
+            checkout.configure_meaning(Some(&config));
+            assert_eq!(checkout.work.fill_requested.load(Ordering::Acquire), 0);
+            let MeaningState::Serving { snapshot, failure } = checkout.meaning_status() else {
+                panic!("a README-only checkout must be ready without a model");
+            };
+            assert!(failure.is_none());
+            assert_eq!(snapshot.coverage().files, 0);
+            assert_eq!(snapshot.chunks(), 0);
+            assert!(checkout.search_views_are_warm(true));
+        }
+
+        let checkout = open();
+        checkout.configure_meaning(Some(&config));
+        drop(fail_model);
+        let _model = super::super::meaning::fill_with_constant_vectors_for_test(&root, 2);
+        let source = root.join("canary.rs");
+        std::fs::write(&source, "pub fn answer() -> u32 { 42 }\n").unwrap();
+        checkout.note_paths(&[source]);
+        checkout.meaning_and_request_fill();
+        wait_until(|| {
+            matches!(checkout.meaning_status(), MeaningState::Serving { snapshot, .. }
+                if snapshot.coverage().files_embedded == 1 && snapshot.chunks() > 0)
+        });
+    }
 
     fn while_meaning_probe_is_blocked<T: Send>(
         checkout: &DataCheckout,
