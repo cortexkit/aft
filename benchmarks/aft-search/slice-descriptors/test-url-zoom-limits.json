@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["url-markdown-zoom-limits"],
+  "note": "Regression coverage for URL Markdown zoom limits only. No changed path matches RANKING_FENCE_PREFIXES."
+}

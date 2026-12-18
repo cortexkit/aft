@@ -2667,6 +2667,99 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn changelog_url_zoom_limits_classic_and_codemode_wire_results() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        use aft_tools::subc_format::{format_response_with_context, FormatContext};
+        use subc_protocol::call_mode::CallMode;
+
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                storage_dir: Some(storage.path().into()),
+                url_fetch_allow_private: true,
+                ..Default::default()
+            },
+        )
+        .with_test_checkpoint_store();
+        for (notes, hint) in [
+            (
+                "* Note\n".repeat(2_400),
+                "read it with read and a line range",
+            ),
+            (
+                "界".repeat(400_000),
+                "narrow with one symbol, a smaller section, or a filtered URL",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/changelog.md", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let markdown =
+                    format!("# Changelog\n\n**9.2.0**\n\n* Fixed the sample command.\n\n{notes}");
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{markdown}",
+                    markdown.len()
+                )
+                .unwrap();
+            });
+            let request = serde_json::from_value(json!({
+                "id":"changelog-zoom", "command":"zoom", "url":url,
+                "symbols":"Changelog", "allow_private":true,
+            }))
+            .unwrap();
+            let response = aft_tools::commands::zoom::handle_zoom(&request, &ctx);
+            assert!(response.success, "{}", response.data);
+            server.join().unwrap();
+            let text = format_response_with_context(
+                "zoom",
+                &response,
+                &FormatContext {
+                    zoom_target_label: Some(url),
+                    ..Default::default()
+                },
+            );
+            let result = ToolCallResult { text, response };
+            for mode in [CallMode::Classic, CallMode::Codemode] {
+                let route =
+                    result_route(Some("reserved:thalamus-harness"), "opencode", mode.clone());
+                route
+                    .output_scope
+                    .set(Arc::new(crate::output_store::OutputScope::new(
+                        &ctx,
+                        "result-session",
+                        Some("opencode"),
+                    )))
+                    .unwrap();
+                let body = projected_result_body(&result, &route);
+                assert!(body.len() < 1024 * 1024, "{mode:?}: {} bytes", body.len());
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["isError"], false, "{body:#}");
+                let text = body["content"][0]["text"].as_str().unwrap();
+                assert!(!crate::tool_output::exceeds_limits(text), "{mode:?}");
+                assert!(text.contains("Fixed the sample command."), "{mode:?}");
+                assert!(text.contains(hint), "{mode:?}: missing continuation");
+                if mode == CallMode::Codemode {
+                    assert_eq!(body["structuredContent"]["name"], "Changelog");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn tool_output_cap_last_writer_bounds_prepared_retained_text() {
         use subc_protocol::call_mode::CallMode;
         let storage = tempfile::tempdir().unwrap();
