@@ -52,6 +52,9 @@ impl BgTaskRegistry {
         let artifact_access = ArtifactRecoveryAccess {
             task_id: metadata.task_id.clone(),
             readable: output_readable && stderr_readable,
+            // A cached preview belongs to the task's harness, not to the
+            // request that happened to finalize the task.
+            hint_names: BashHintNames::for_harness_label(metadata.harness.as_deref().unwrap_or("")),
         };
 
         if metadata.mode == BgMode::Pty {
