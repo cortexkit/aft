@@ -81,7 +81,7 @@ fn doctor_conformance_kit() {
 }
 
 #[test]
-fn doctor_documents_map_existing_checks_and_preserve_wire_framing() {
+fn doctor_conformance_documents_preserve_wire_framing_without_counting_logs() {
     let data = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     seed(data.path(), config.path()).unwrap();
@@ -105,12 +105,21 @@ fn doctor_documents_map_existing_checks_and_preserve_wire_framing() {
     let config = findings.iter().find(|f| f.id().as_str() == FIX_ID).unwrap();
     assert_eq!(config.fix().class(), FixClass::Risky);
     assert!(!config.fix().needs_stop());
-    let logs = findings
+    assert_eq!(
+        config.summary(),
+        "AFT's settings file uses old setting names: tool_surface."
+    );
+    assert_eq!(
+        config.fix().plan().unwrap().steps(),
+        [
+            "Save a copy of AFT's settings file first.",
+            "Rename old setting names to their current names.",
+            "Remove settings this AFT no longer supports.",
+        ]
+    );
+    assert!(findings
         .iter()
-        .find(|f| f.id().as_str() == "logs.recent_warnings_errors")
-        .unwrap();
-    assert_eq!(logs.summary(), "1 WARN, 1 ERROR in the last 24 hours.");
-    assert_eq!(logs.fix().class(), FixClass::None);
+        .all(|finding| !finding.id().as_str().starts_with("logs.")));
 
     for args in [
         &["doctor", "check"][..],
