@@ -3551,7 +3551,7 @@ mod deferred_semantic_search_tests {
                         backend: SemanticBackend::OpenAiCompatible,
                         model: "test-embedding".to_string(),
                         base_url: Some(base_url),
-                        api_key_env: None,
+                        base_url_template: None,
                         api_key: None,
                         query_timeout_ms: 3_000,
                         ..SemanticBackendConfig::default()
