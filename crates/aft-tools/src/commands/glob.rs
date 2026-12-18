@@ -269,13 +269,16 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     // A parent folder's ready children are answered from their indexes even
     // when another child is walked, so their skipped folders still count.
     let answered_by_parent = parent_answer.is_some();
+    // Keep the legacy source labels for the debug message and reply's fallback
+    // field. The slow-call log distinguishes walks from searches that also use an index.
     let (
         mut files,
         unretained_candidates,
         walk_failed,
         walk_truncated,
         walk_time_limit_reached,
-        source,
+        legacy_source,
+        phase_source,
         entries_visited,
         index_wait,
         walk_time,
@@ -283,16 +286,22 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         scope_probe,
         skipped_foreign_mounts,
     ) = if let Some(answer) = parent_answer {
-        // A parent folder session answers from its child repositories' indexes.
         parent_gaps = answer.gaps;
         indexed_mtimes = answer.indexed_mtimes;
+        let source = if answer.walked { "fallback" } else { "index" };
+        let phase_source = if answer.indexed && answer.walked {
+            "mixed/fallback"
+        } else {
+            source
+        };
         (
             answer.files,
             0,
             false,
             answer.walk_truncated,
             answer.walk_time_limit_reached,
-            if answer.walked { "fallback" } else { "index" },
+            source,
+            phase_source,
             answer.entries_visited,
             answer.index_wait,
             answer.walk_time,
@@ -328,6 +337,7 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             discovery.walk_failed,
             discovery.walk_truncated,
             discovery.walk_time_limit_reached,
+            discovery.source,
             discovery.source,
             discovery.entries_visited,
             discovery.index_wait,
@@ -377,6 +387,11 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         } else {
             "mixed/fallback"
         };
+        let phase_source = if discoveries.iter().all(|d| d.source == "fallback") {
+            "fallback"
+        } else {
+            source
+        };
         for discovery in &discoveries {
             indexed_mtimes.extend(
                 discovery
@@ -393,6 +408,7 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             walk_truncated,
             walk_time_limit_reached,
             source,
+            phase_source,
             entries_visited,
             index_wait,
             walk_time,
@@ -403,7 +419,7 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     };
     crate::slog_debug!(
         "perf glob phases: source={} walk={:.3}ms entries_visited={} scope_probe={:.3}ms discovery_total={:.3}ms",
-        source,
+        legacy_source,
         walk_time.as_secs_f64() * 1000.0,
         entries_visited,
         scope_probe.as_secs_f64() * 1000.0,
@@ -551,7 +567,7 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         crate::commands::grep::trigram_index_disclosure(ctx)
     };
     crate::commands::grep::append_git_index_disclosure(&mut body);
-    body["fallback"] = if source == "index" {
+    body["fallback"] = if legacy_source == "index" {
         serde_json::Value::Null
     } else {
         serde_json::Value::String("filesystem".to_string())
@@ -597,20 +613,20 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     }
 
+    let mut response = Response::success(&req.id, body);
+    if legacy_source == "index" || answered_by_parent {
+        crate::data_layer::surfaces::disclose_index_gaps(ctx, &search_roots, &mut response);
+    }
     record_phase_summary(GlobPhaseSummary {
-        source,
+        source: phase_source,
         walk_time,
         index_wait,
         entries_examined: entries_visited,
         matched: candidate_count,
-        truncated: !body["complete"].as_bool().unwrap_or(false),
+        truncated: !response.data["complete"].as_bool().unwrap_or(false),
         deadline_hit: walk_time_limit_reached,
     });
 
-    let mut response = Response::success(&req.id, body);
-    if source == "index" || answered_by_parent {
-        crate::data_layer::surfaces::disclose_index_gaps(ctx, &search_roots, &mut response);
-    }
     response
 }
 
@@ -1173,6 +1189,36 @@ fn format_directory_label(directory: Option<&Path>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multi_root_glob_reports_walk_when_every_root_is_walked() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().canonicalize().unwrap();
+        for folder in ["alpha", "beta"] {
+            let root = project.join(folder);
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("keep.txt"), "source").unwrap();
+        }
+        let mut config = crate::config::Config {
+            project_root: Some(project),
+            ..Default::default()
+        };
+        config.indexes.trigram = false;
+        let ctx = crate::test_context(crate::context::default_language_provider_factory(), config);
+        let req = serde_json::from_value(serde_json::json!({
+            "id": "multi-root-glob", "command": "glob", "pattern": "**/*.txt",
+            "path": "alpha beta",
+        }))
+        .unwrap();
+
+        let trace = begin_phase_trace();
+        let reply = handle_glob(&req, &ctx);
+        assert!(reply.success, "{reply:?}");
+        assert_eq!(reply.data["total"], 2, "{reply:?}");
+        assert_eq!(reply.data["fallback"], "filesystem", "{reply:?}");
+        let phases = trace.finish().unwrap();
+        assert!(phases.starts_with("source=walk "), "{phases}");
+    }
 
     #[test]
     fn glob_path_exclusions_apply_before_the_page_cap() {
