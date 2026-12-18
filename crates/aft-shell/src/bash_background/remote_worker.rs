@@ -1,4 +1,24 @@
 use super::*;
+use subc_client_rs::CallError;
+
+pub(super) fn call_not_sent(error: &CallError) -> bool {
+    matches!(
+        error,
+        CallError::NotSent(_)
+            | CallError::StaleRouteHandle(_)
+            | CallError::CapabilityUnprovided { .. }
+            | CallError::CapabilityAmbiguous { .. }
+            | CallError::InvalidCapabilityIdentifier { .. }
+    )
+}
+
+pub(super) fn proves_no_start(error: &exec::Error) -> bool {
+    match error {
+        exec::Error::Transport(error) => call_not_sent(error),
+        exec::Error::Protocol(_) | exec::Error::MissingCapability { .. } => true,
+        _ => false,
+    }
+}
 
 /// Only an offline remote job is safe to repeat without checking outside effects.
 /// Local fallback has its own warnings and never uses this advice.
@@ -492,5 +512,7 @@ fn finish_runner_error(registry: &BgTaskRegistry, task: &Arc<BgTask>, mut error:
             }
         })
         .unwrap_or(Verdict::OutcomeUnknown);
-    registry.remote_terminal(task, verdict, Some(error));
+    if !registry.finish_caller_cancel(task) {
+        registry.remote_terminal(task, verdict, Some(error));
+    }
 }
