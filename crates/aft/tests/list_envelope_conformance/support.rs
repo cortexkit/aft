@@ -35,7 +35,7 @@ use aft::protocol::Response;
 use aft::subc_format::{format_response_with_context, FormatContext, OutlineMode};
 use serde_json::{json, Map, Value};
 
-use crate::list_cut_item::extract_item_name;
+use crate::list_cut_item::{contains_cut_primitive, extract_item_name};
 
 fn fixture_search_envelope(
     shown: usize,
@@ -2742,17 +2742,9 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
             if trimmed.starts_with("//") || trimmed.starts_with('*') {
                 continue;
             }
-            if trimmed.ends_with(".take();")
-                || trimmed.contains(".take() ")
-                || trimmed.contains(".take()?")
-                || trimmed.contains(".take().")
-                || trimmed.ends_with(".take()")
-            {
-                continue;
-            }
             if let Some(primitive) = primitives
                 .iter()
-                .find(|primitive| trimmed.contains(**primitive))
+                .find(|primitive| contains_cut_primitive(trimmed, primitive))
             {
                 discovered.push(DiscoveredCut {
                     file: file.clone(),

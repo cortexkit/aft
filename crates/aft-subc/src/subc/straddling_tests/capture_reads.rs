@@ -44,10 +44,10 @@ mod tests {
     }
 
     #[test]
-    fn display_detail_reads_only_the_lines_its_limit_can_show() {
+    fn display_detail_scans_the_omitted_middle_and_retains_the_true_end() {
         let fixture = tempfile::tempdir().unwrap();
         let registry = BgTaskRegistry::default();
-        let stdout = filler(64 * 1024 * 1024);
+        let stdout = format!("{}\nlast sentinel\n", filler(8 * 1024 * 1024));
         let task = terminal_task(&registry, &fixture, &stdout, false);
         let limit = crate::subc::rich_ui::display::detail_byte_limit();
         let (mut metadata, buffer) = {
@@ -57,20 +57,28 @@ mod tests {
         install_tail_display(&mut metadata);
 
         work_counts::reset();
+        aft_engine::test_bridge::bash_remote::registry_support::registry_cases::reset_full_artifact_read_calls();
         let bodies = display_bodies(&registry, &task, &metadata, &buffer);
         let read = work_counts::get().artifact_bytes as u64;
 
+        assert_eq!(aft_engine::test_bridge::bash_remote::registry_support::registry_cases::full_artifact_read_calls(), 0);
         assert!(
-            (limit..=limit + LINE_FINISH_BYTES).contains(&read),
-            "the detail read {read} capture bytes to show at most {limit}"
+            (stdout.len() as u64..=stdout.len() as u64 + 2 * LINE_FINISH_BYTES).contains(&read),
+            "one middle scan plus the bounded edge reads: {read} bytes"
         );
         assert!(bodies.tail.is_none(), "a detail prefix is not a tail");
         let detail = bodies.detail;
         let shown = detail["stdout"].as_str().unwrap();
+        let end = detail["stdoutEnd"].as_str().unwrap();
         assert!(shown.len() as u64 >= limit);
         assert!(stdout.starts_with(shown) && shown.ends_with('\n'));
+        assert!(
+            end.len() <= 64 * 1024 && end.ends_with("last sentinel\n") && stdout.ends_with(end)
+        );
         assert_eq!(detail["truncated"], true);
-        assert_eq!(detail["omittedBytes"], stdout.len() - shown.len());
+        let middle = &stdout[shown.len()..stdout.len() - end.len()];
+        assert_eq!(detail["omittedBytes"], middle.len());
+        assert_eq!(detail["omittedLines"], middle.matches('\n').count());
     }
 
     #[test]
@@ -130,7 +138,7 @@ mod tests {
         // The value holds a raw newline just past the limit, so a cut there
         // would leave its first half unmasked.
         stdout.push_str("{\"password\": \"first-half-of-value\nsecond-half\"}\n");
-        stdout.push_str(&filler(2 * LINE_FINISH_BYTES as usize));
+        stdout.push_str(&filler(LINE_FINISH_BYTES as usize / 2));
         let task = terminal_task(&registry, &fixture, &stdout, false);
 
         let detail = display_detail(&registry, &task);
@@ -139,5 +147,25 @@ mod tests {
             !shown.contains("first-half-of-value"),
             "open JSON secret shown"
         );
+        assert!(shown.contains(SECRET_PLACEHOLDER));
+        assert!(detail.get("stdoutEnd").is_none());
+    }
+
+    #[test]
+    fn display_detail_withholds_an_open_json_secret_when_the_whole_stream_cannot_fit() {
+        let fixture = tempfile::tempdir().unwrap();
+        let registry = BgTaskRegistry::default();
+        let limit = crate::subc::rich_ui::display::detail_byte_limit() as usize;
+        let mut stdout = filler(limit - 10);
+        stdout.push_str("{\"password\": \"first-half-of-value\nsecond-half\"}\n");
+        stdout.push_str(&filler(2 * LINE_FINISH_BYTES as usize));
+        let task = terminal_task(&registry, &fixture, &stdout, false);
+
+        let detail = display_detail(&registry, &task);
+        assert!(detail.get("stdout").is_none());
+        assert!(detail.get("stdoutEnd").is_none());
+        assert_eq!(detail["stdoutEndUnavailable"], "not_retained");
+        assert_eq!(detail["omittedBytes"], stdout.len());
+        assert_eq!(detail["omittedLines"], stdout.matches('\n').count());
     }
 }

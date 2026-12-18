@@ -598,28 +598,92 @@ impl BgTaskRegistry {
         starts_capture: bool,
         ends_capture: bool,
     ) -> Result<(String, String), UnavailablePreview> {
-        let task = self.task(task_id);
-        let ticket_digest = task.as_ref().and_then(|task| {
-            task.lock_state()
-                .ok()
-                .and_then(|state| state.metadata.completion_ticket_digest.clone())
-        });
-        let guard = task.as_ref().map(|task| {
-            task.completion_secrets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
-        let Some(secrets) = guard.as_deref().and_then(Option::as_ref) else {
-            return Err(UnavailablePreview::restart());
-        };
+        self.render_watch_preview_window_with_source(
+            task_id,
+            bytes,
+            range,
+            starts_capture,
+            ends_capture,
+        )
+        .map(|(text, _)| text)
+    }
+
+    /// Mask a match from the watch's existing scan window without reopening the
+    /// artifact. If redaction cannot be established, there is no display text.
+    #[doc(hidden)]
+    pub fn masked_watch_match(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        bytes: &[u8],
+        range: std::ops::Range<usize>,
+        capture_boundaries: (bool, bool),
+    ) -> Option<String> {
+        if range.len() > WATCH_PREVIEW_LINE_CAP_BYTES {
+            return None;
+        }
+        // A byte regex can match inside a character. The preview masker would
+        // expand that span for display, but only the match itself is eligible.
+        std::str::from_utf8(bytes.get(range.clone())?).ok()?;
+        if range.is_empty()
+            && bytes
+                .get(range.start)
+                .is_some_and(|byte| byte & 0xC0 == 0x80)
+        {
+            return None;
+        }
+        let task = self.task_for_session(task_id, session_id)?;
+        let ticket_digest = task
+            .lock_state()
+            .ok()?
+            .metadata
+            .completion_ticket_digest
+            .clone();
+        let (starts_capture, ends_capture) = capture_boundaries;
+        let guard = task.completion_secrets.lock().ok()?;
         Self::mask_window_with_values(
             bytes,
             range,
             starts_capture,
             ends_capture,
-            secrets,
+            guard.as_ref()?,
             ticket_digest.as_deref(),
         )
+        .ok()
+        .map(|(matched, _)| matched)
+    }
+
+    pub(super) fn render_watch_preview_window_with_source(
+        &self,
+        task_id: &str,
+        bytes: &[u8],
+        range: std::ops::Range<usize>,
+        starts_capture: bool,
+        ends_capture: bool,
+    ) -> Result<((String, String), Arc<BgTask>), UnavailablePreview> {
+        let task = self.task(task_id).ok_or_else(UnavailablePreview::restart)?;
+        let ticket_digest = task
+            .lock_state()
+            .ok()
+            .and_then(|state| state.metadata.completion_ticket_digest.clone());
+        let rendered = {
+            task.completion_secrets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .ok_or_else(UnavailablePreview::restart)
+                .and_then(|secrets| {
+                    Self::mask_window_with_values(
+                        bytes,
+                        range,
+                        starts_capture,
+                        ends_capture,
+                        secrets,
+                        ticket_digest.as_deref(),
+                    )
+                })?
+        };
+        Ok((rendered, task))
     }
 
     pub(super) fn mask_window_with_values(

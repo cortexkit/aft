@@ -7172,7 +7172,7 @@
       "line": 709,
       "column": 92,
       "token": "filePath",
-      "text": "{ name: \"callgraph_building_error\", tool_name: \"callgraph\", agent_args: { op: \"callers\", filePath: \"src/main.ts\", symbol: \"run\" }, native_response_json: { id: \"1\", success: false, code: \"callgraph_building\", message: CALLGRAPH_BUILDING_MESSAGE }, server_text: `callers: callgraph_building — ${CALLGRAPH_BUILDING_MESSAGE}` },",
+      "text": "{ name: \"callgraph_building_error\", tool_name: \"callgraph\", agent_args: { op: \"callers\", filePath: \"src/main.ts\", symbol: \"run\" }, native_response_json: { id: \"1\", success: false, code: \"callgraph_building\", message: CALLGRAPH_BUILDING_MESSAGE }, server_text: `callers: callgraph_building \u2014 ${CALLGRAPH_BUILDING_MESSAGE}` },",
       "location": "line 709, column 92",
       "ordinal": 1,
       "class": "audit-implementation",
@@ -8376,6 +8376,39 @@
       "ordinal": 1,
       "class": "internal-compatibility",
       "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
+    },
+    {
+      "path": "crates/aft-subc/tests/consent/subc/consent/rich_ui_records.rs",
+      "line": 103,
+      "column": 21,
+      "token": "filePath",
+      "text": "json!({\"filePath\":path}),",
+      "location": "line 103, column 21",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
+    },
+    {
+      "path": "crates/aft-subc/src/subc/rich_ui/records/read.rs",
+      "line": 45,
+      "column": 20,
+      "token": "filePath",
+      "text": "let target = [\"filePath\", \"path\", \"file\"]",
+      "location": "line 45, column 20",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "The read record finds the target under whichever argument name the caller used, including the legacy wire spelling."
+    },
+    {
+      "path": "crates/aft-subc/src/subc/rich_ui/records/read.rs",
+      "line": 201,
+      "column": 32,
+      "token": "filePath",
+      "text": "let args = json!({\"filePath\":params[\"file\"], \"ref\":params[\"ref\"]});",
+      "location": "line 201, column 32",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "A test drives read through the legacy wire spelling that the record must still accept."
     }
   ]
 }

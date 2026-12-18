@@ -1,0 +1,94 @@
+//! Optional display facts for a synchronous handler invocation. The slot is
+//! owned by the daemon capture, not by the request or the serialized response.
+
+pub use crate::commands::{
+    bash_kill::capture::BashKillFacts, bash_status::capture::BashStatusFacts,
+    bash_watch::capture::BashWatchFacts, glob::capture::GlobFacts, grep::capture::GrepFacts,
+    outline::capture::OutlineFacts, read::capture::ReadFacts,
+    semantic_search::entry::capture::SearchFacts, zoom::capture::ZoomFacts,
+};
+use std::{cell::RefCell, marker::PhantomData, rc::Rc, sync::Arc};
+
+pub enum Facts {
+    Read(ReadFacts),
+    Grep(GrepFacts),
+    Search(SearchFacts),
+    Glob(GlobFacts),
+    Outline(OutlineFacts),
+    Zoom(ZoomFacts),
+    BashStatus(BashStatusFacts),
+    BashWatch(BashWatchFacts),
+    BashKill(BashKillFacts),
+}
+
+#[derive(Clone)]
+pub struct Slot {
+    facts: Arc<parking_lot::Mutex<Option<Facts>>>,
+    detail_limit: usize,
+}
+
+impl Slot {
+    pub fn new(detail_limit: usize) -> Self {
+        Self {
+            facts: Arc::new(parking_lot::Mutex::new(None)),
+            detail_limit,
+        }
+    }
+
+    pub fn detail_limit(&self) -> usize {
+        self.detail_limit
+    }
+
+    pub fn store(&self, facts: Facts) {
+        *self.facts.lock() = Some(facts);
+    }
+
+    pub fn take(&self) -> Option<Facts> {
+        self.facts.lock().take()
+    }
+}
+
+thread_local! {
+    static ACTIVE: RefCell<Option<Slot>> = const { RefCell::new(None) };
+}
+
+/// A nested invocation with no slot cannot write into its caller's capture.
+pub fn enter(slot: Option<Slot>) -> Guard {
+    Guard(ACTIVE.with(|active| active.replace(slot)), PhantomData)
+}
+
+pub fn current() -> Option<Slot> {
+    ACTIVE.with(|active| active.borrow().clone())
+}
+
+/// The guard must restore the slot on the same thread that installed it.
+pub struct Guard(Option<Slot>, PhantomData<Rc<()>>);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        ACTIVE.with(|active| active.replace(self.0.take()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_inactive_nested_call_cannot_overwrite_and_guard_restores_outer_slot() {
+        assert!(current().is_none());
+        let slot = Slot::new(768);
+        {
+            let _guard = enter(Some(slot.clone()));
+            let producer = current().unwrap();
+            assert_eq!(producer.detail_limit(), 768);
+            {
+                let _guard = enter(None);
+                assert!(current().is_none());
+            }
+            assert!(Arc::ptr_eq(&current().unwrap().facts, &slot.facts));
+        }
+        assert!(current().is_none());
+        assert!(slot.take().is_none());
+    }
+}

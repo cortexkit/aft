@@ -951,10 +951,11 @@ fn apply_update(
         &original,
         &path_string(&resolved.source.abs),
         chunks,
-        |miss| {
+        |hunk_index, miss| {
             super::report_file_page_failure(super::FilePageFailure::PatchMiss {
                 path: &resolved.source.abs,
                 failure_index,
+                hunk_index,
                 miss,
             });
         },

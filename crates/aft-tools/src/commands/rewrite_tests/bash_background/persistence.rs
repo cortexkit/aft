@@ -20,6 +20,7 @@ mod tests {
             "completion_listener.rs",
             "composition.rs",
             "database.rs",
+            "display_finish.rs",
             "foreground_wait.rs",
             "garbage_collection.rs",
             "git_blob.rs",

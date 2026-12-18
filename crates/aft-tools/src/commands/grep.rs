@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
+
+pub(crate) mod capture;
 use std::path::{Path, PathBuf};
 
+use crate::commands::semantic_search::snippet_bounds::RenderedWindow;
 use crate::context::AppContext;
 use crate::file_kind::{ContentKind, FileKind, FileKindCache};
 use crate::grep_executor::{
@@ -345,7 +348,11 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     let ignored_scope_note = ignored_scope.as_ref().and_then(ignored_scope_note);
     let scope_probe = scope_probe_started.elapsed();
     let format_started = std::time::Instant::now();
-    let output = grep_page_output(
+    let slot = crate::capture::current();
+    let mut captured = slot
+        .as_ref()
+        .map(|slot| capture::Page::new(slot.detail_limit()));
+    let output = render_grep_page(
         &result,
         &GrepPageRequest {
             project_root: &project_root,
@@ -356,6 +363,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             explicit_page_rows,
             ignored_scope_note: ignored_scope_note.as_deref(),
         },
+        captured.as_mut(),
     );
     let next_offset = output.next_offset;
     let text = output.text.clone();
@@ -578,6 +586,20 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             .map(|root| root.search_root.clone())
             .collect::<Vec<_>>();
         crate::data_layer::surfaces::disclose_index_gaps(ctx, &roots, &mut response);
+    }
+    if let (Some(slot), Some(page)) = (slot, captured) {
+        let folder = (!scope.multi_root && file_roots.is_empty())
+            .then(|| scope.roots.first())
+            .flatten()
+            .filter(|root| !root.is_external)
+            .map(|root| root.search_root.clone());
+        slot.store(crate::capture::Facts::Grep(page.finish(
+            folder,
+            offset,
+            &result,
+            &output,
+            response.data["complete"].as_bool() == Some(true),
+        )));
     }
     response
 }
@@ -955,13 +977,22 @@ impl GrepPageOutput<'_> {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn grep_page_output<'a>(
+    result: &'a GrepResult,
+    request: &GrepPageRequest<'_>,
+) -> GrepPageOutput<'a> {
+    render_grep_page(result, request, None)
+}
+
 /// Lay out one page of a grep result: decide which files print their lines
 /// and which are only counted, deal rows round-robin by file, cut the page,
 /// and write the text with its summary, counted-only block, footer and
 /// continuation.
-pub(crate) fn grep_page_output<'a>(
+fn render_grep_page<'a>(
     result: &'a GrepResult,
     request: &GrepPageRequest<'_>,
+    mut capture: Option<&mut capture::Page>,
 ) -> GrepPageOutput<'a> {
     let mut files = group_by_file(&result.matches, request.project_root);
     let mut kinds = FileKindCache::new();
@@ -1056,6 +1087,7 @@ pub(crate) fn grep_page_output<'a>(
         .iter()
         .map(|&index| files[index].matches.len())
         .sum();
+    let mut counted_layout = Vec::new();
     let counted_text = if counted.is_empty() {
         None
     } else if first {
@@ -1063,9 +1095,12 @@ pub(crate) fn grep_page_output<'a>(
             "Counted only, not shown: {} in {}. To show them, pass a file below as path, or a pattern below as include.",
             plural(counted_matches, "line"), plural(counted.len(), "file"),
         );
-        for row in counted_entries(&counted, &files, request.project_root) {
+        for row in counted_entries(&counted, &files, request.project_root, capture.is_some()) {
             block.push('\n');
-            block.push_str(&row);
+            block.push_str(&row.text);
+            if let Some(entry) = row.capture {
+                counted_layout.push(entry);
+            }
         }
         Some(block)
     } else {
@@ -1148,12 +1183,38 @@ pub(crate) fn grep_page_output<'a>(
     }
     let mut lines_truncated = 0usize;
     if rendered > 0 {
-        let (rows_text, cut) = page_rows_text(&page_slots[..rendered], &shown, &files, &texts);
+        let (rows_text, cut) = page_rows_text(
+            &page_slots[..rendered],
+            &shown,
+            &files,
+            &texts,
+            capture.as_deref_mut(),
+            request.project_root,
+        );
         lines_truncated = cut;
         sections.push(rows_text);
     }
     if let Some(block) = counted_text {
         sections.push(block);
+    }
+    if let Some(page) = capture {
+        page.shown_files = headed.len();
+        if first {
+            for entry in counted_layout {
+                match entry {
+                    CountedCapture::Named(members) => {
+                        for member in members {
+                            page.counted_file(&files[member], request.project_root);
+                        }
+                    }
+                    CountedCapture::Aggregate { files, hits } => {
+                        page.counted_aggregate(files, hits)
+                    }
+                }
+            }
+        } else {
+            page.counted_aggregate(counted.len(), counted_matches);
+        }
     }
     sections.push(footer);
     if let Some(note) = request.ignored_scope_note {
@@ -1277,6 +1338,8 @@ fn page_rows_text(
     shown: &[usize],
     files: &[MatchingFile<'_>],
     texts: &RowTexts,
+    mut capture: Option<&mut capture::Page>,
+    root: &Path,
 ) -> (String, usize) {
     let mut by_file: Vec<(usize, Vec<usize>)> = Vec::new();
     for &(file, round) in slots {
@@ -1291,6 +1354,9 @@ fn page_rows_text(
         .into_iter()
         .map(|(file, mut rounds)| {
             rounds.sort_unstable();
+            if let Some(page) = capture.as_deref_mut() {
+                page.shown_file(&files[file], &rounds, texts, root);
+            }
             let mut block = files[file].display.clone();
             for round in rounds {
                 let row = files[file].matches[round];
@@ -1397,6 +1463,16 @@ struct CountedEntry {
     marker: Option<&'static str>,
 }
 
+struct CountedRow {
+    text: String,
+    capture: Option<CountedCapture>,
+}
+
+enum CountedCapture {
+    Named(Vec<usize>),
+    Aggregate { files: usize, hits: usize },
+}
+
 fn counted_kind_rank(content: ContentKind) -> u8 {
     // Lockfiles first: a version question is the likeliest reason to want
     // a counted line.
@@ -1415,7 +1491,8 @@ fn counted_entries(
     counted: &[usize],
     files: &[MatchingFile<'_>],
     project_root: &Path,
-) -> Vec<String> {
+    capture: bool,
+) -> Vec<CountedRow> {
     let mut entries = Vec::new();
     let mut singles: Vec<usize> = Vec::new();
 
@@ -1489,10 +1566,16 @@ fn counted_entries(
             .then(a.label.cmp(&b.label))
     });
     if entries.len() <= COUNTED_ENTRIES_LISTED {
-        return entries.iter().map(entry_row).collect();
+        return entries
+            .into_iter()
+            .map(|entry| entry_row(entry, capture))
+            .collect();
     }
-    let (listed, rest) = entries.split_at(COUNTED_ENTRIES_LISTED - 1);
-    let mut rows: Vec<String> = listed.iter().map(entry_row).collect();
+    let rest = entries.split_off(COUNTED_ENTRIES_LISTED - 1);
+    let mut rows: Vec<_> = entries
+        .into_iter()
+        .map(|entry| entry_row(entry, capture))
+        .collect();
     // The rest fold into one row per kind and marker. A row offers an include
     // pattern only when the pattern is checked to select every folded file;
     // otherwise it names the files themselves, so every counted line keeps a
@@ -1503,9 +1586,9 @@ fn counted_entries(
         match folded.iter_mut().find(|(existing, _, _)| *existing == key) {
             Some((_, lines, members)) => {
                 *lines += entry.lines;
-                members.extend(&entry.members);
+                members.extend(entry.members);
             }
-            None => folded.push((key, entry.lines, entry.members.clone())),
+            None => folded.push((key, entry.lines, entry.members)),
         }
     }
     for ((content, marker), lines, members) in folded {
@@ -1520,6 +1603,7 @@ fn counted_entries(
         let include = folded_include_candidates(content, marker)
             .into_iter()
             .find(|pattern| pattern_names_all(pattern, &members, files, project_root));
+        let names_files = include.is_none();
         let hint = match include {
             Some(pattern) => format!("include {pattern}"),
             None => format!(
@@ -1531,10 +1615,19 @@ fn counted_entries(
                     .join(", ")
             ),
         };
-        rows.push(format!(
-            "+{count} more {what}: {}; {hint}",
-            plural(lines, "line")
-        ));
+        rows.push(CountedRow {
+            text: format!("+{count} more {what}: {}; {hint}", plural(lines, "line")),
+            capture: capture.then(|| {
+                if names_files {
+                    CountedCapture::Named(members)
+                } else {
+                    CountedCapture::Aggregate {
+                        files: count,
+                        hits: lines,
+                    }
+                }
+            }),
+        });
     }
     rows
 }
@@ -1591,18 +1684,30 @@ fn entry_for(
     }
 }
 
-fn entry_row(entry: &CountedEntry) -> String {
+fn entry_row(entry: CountedEntry, capture: bool) -> CountedRow {
     let in_files = if entry.members.len() > 1 {
         format!(" in {} files", entry.members.len())
     } else {
         String::new()
     };
-    format!(
-        "{}: {}{in_files} ({})",
-        entry.label,
-        plural(entry.lines, "line"),
-        entry.content.label()
-    )
+    CountedRow {
+        text: format!(
+            "{}: {}{in_files} ({})",
+            entry.label,
+            plural(entry.lines, "line"),
+            entry.content.label()
+        ),
+        capture: capture.then(|| {
+            if entry.members.len() == 1 {
+                CountedCapture::Named(entry.members)
+            } else {
+                CountedCapture::Aggregate {
+                    files: entry.members.len(),
+                    hits: entry.lines,
+                }
+            }
+        }),
+    }
 }
 
 /// Whether passing `pattern` as `include` prints every member's lines: the
@@ -1738,7 +1843,12 @@ fn line_text_was_cut(line_text: &str) -> bool {
 /// the file cannot be read again, the kept start of the line is printed.
 #[derive(Default)]
 struct RowTexts {
-    texts: HashMap<(PathBuf, u32), String>,
+    texts: HashMap<(PathBuf, u32), RowText>,
+}
+
+enum RowText {
+    Prefix(String),
+    Window(RenderedWindow),
 }
 
 impl RowTexts {
@@ -1752,7 +1862,8 @@ impl RowTexts {
             if line_text_was_cut(&row.line_text) && row.column > 1 {
                 reread.entry(row.file.as_path()).or_default().push(row);
             } else {
-                self.texts.insert(key, row.line_text.clone());
+                self.texts
+                    .insert(key, RowText::Prefix(row.line_text.clone()));
             }
         }
         for (file, rows) in reread {
@@ -1760,24 +1871,35 @@ impl RowTexts {
             #[cfg(test)]
             work_probe::record(file, |work| work.reads += 1);
             for row in rows {
-                let text = windows
-                    .get(&row.line)
-                    .cloned()
-                    .unwrap_or_else(|| row.line_text.clone());
+                let text = windows.get(&row.line).map_or_else(
+                    || RowText::Prefix(row.line_text.clone()),
+                    |window| RowText::Window(window.clone()),
+                );
                 self.texts.insert((row.file.clone(), row.line), text);
             }
         }
     }
 
     fn text<'r>(&'r self, row: &'r GrepMatch) -> &'r str {
-        self.texts
-            .get(&(row.file.clone(), row.line))
-            .map(String::as_str)
-            .unwrap_or(&row.line_text)
+        match self.texts.get(&(row.file.clone(), row.line)) {
+            Some(RowText::Prefix(text)) => text,
+            Some(RowText::Window(window)) => &window.text,
+            None => &row.line_text,
+        }
+    }
+
+    fn window(&self, row: &GrepMatch) -> Option<&RenderedWindow> {
+        match self.texts.get(&(row.file.clone(), row.line)) {
+            Some(RowText::Window(window)) => Some(window),
+            _ => None,
+        }
     }
 }
 
-fn read_line_windows(file: &Path, rows: &[&GrepMatch]) -> std::io::Result<HashMap<u32, String>> {
+fn read_line_windows(
+    file: &Path,
+    rows: &[&GrepMatch],
+) -> std::io::Result<HashMap<u32, RenderedWindow>> {
     let mut wanted = std::collections::BTreeMap::new();
     for row in rows {
         wanted.insert(row.line, row.column);
@@ -1798,7 +1920,7 @@ fn line_windows_from(
     reader: &mut crate::bounded_io::Reader,
     read: &mut u64,
     mut wanted: std::iter::Peekable<std::collections::btree_map::IntoIter<u32, u32>>,
-) -> std::io::Result<HashMap<u32, String>> {
+) -> std::io::Result<HashMap<u32, RenderedWindow>> {
     use crate::commands::semantic_search::snippet_bounds::LineWindow;
     let mut windows = HashMap::new();
     let mut line = 1u32;
@@ -1872,9 +1994,11 @@ mod opened_size_window_tests {
                 !windows.contains_key(&2),
                 "an appended line must not become a snippet"
             );
-            assert!(!windows.values().any(|window| window.contains("appended")));
+            assert!(!windows
+                .values()
+                .any(|window| window.text.contains("appended")));
             if opened.as_slice() == b"before" {
-                assert_eq!(windows[&1], "before");
+                assert_eq!(windows[&1].text, "before");
             }
         }
     }
@@ -2022,6 +2146,13 @@ mod tests {
 
     use super::*;
 
+    fn grep_facts(slot: &crate::capture::Slot) -> capture::GrepFacts {
+        let Some(crate::capture::Facts::Grep(facts)) = slot.take() else {
+            panic!("grep did not capture its page");
+        };
+        facts
+    }
+
     #[test]
     fn external_grep_fallback_only_reads_admitted_members() {
         check_external_grep(0);
@@ -2168,6 +2299,8 @@ mod tests {
                 std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
             }))
         });
+        let slot = crate::capture::Slot::new(1 << 20);
+        let _capture = crate::capture::enter(Some(slot.clone()));
         let response = crate::bounded_io::with_budget(Some(budget), || {
             aft_engine::test_bridge::search_misc::grep_executor::with_walk_limit(1, || {
                 handle_grep(&req, &ctx)
@@ -2181,6 +2314,9 @@ mod tests {
         assert_eq!(response.data["complete"], false);
         assert_eq!(response.data["matches"].as_array().unwrap().len(), 1);
         assert_eq!(response.data["walk_stopped_by"], "file_limit");
+        let facts = grep_facts(&slot);
+        assert!(!facts.complete);
+        assert_eq!(facts.total_hits, 1);
     }
 
     /// While the index is still building, grep answers from a walk. The reply
@@ -2857,6 +2993,8 @@ mod tests {
         AFTER_SEARCH.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || std::fs::remove_file(file).unwrap()));
         });
+        let slot = crate::capture::Slot::new(1 << 20);
+        let _capture = crate::capture::enter(Some(slot.clone()));
         let response = handle_grep(&req, &ctx);
         assert!(response.success, "{:?}", response.data);
         let row = &response.data["matches"][0];
@@ -2868,6 +3006,140 @@ mod tests {
         assert_eq!(response.data["lines_truncated"], 1);
         assert_eq!(row["line_truncated"], true);
         assert!(row.get("line_window").is_none());
+        let facts = grep_facts(&slot);
+        let hit = &facts.files[0].body["hits"][0];
+        assert_eq!(hit["text"], row["line_text"]);
+        assert!(hit.get("spans").is_none());
+        assert_eq!(hit["spansIncomplete"], true);
+    }
+
+    #[test]
+    fn grep_capture_rebases_multibyte_windows_without_more_file_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("wide.txt");
+        std::fs::write(
+            &file,
+            format!("{}needle{}\n", "é".repeat(800), "中".repeat(700)),
+        )
+        .unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root),
+                ..Default::default()
+            },
+        );
+        let req = serde_json::from_value(serde_json::json!({
+            "id":"grep-window-capture", "command":"grep", "path":file, "pattern":"needle",
+        }))
+        .unwrap();
+        let mut baseline = handle_grep(&req, &ctx);
+        assert!(baseline.success);
+        let actual_file = Path::new(baseline.data["matches"][0]["file"].as_str().unwrap());
+        let before = work_probe::file_work(actual_file);
+        assert_eq!(
+            before,
+            work_probe::FileWork {
+                reads: 1,
+                line_scans: 1
+            }
+        );
+        let slot = crate::capture::Slot::new(1 << 20);
+        let _capture = crate::capture::enter(Some(slot.clone()));
+        let mut captured = handle_grep(&req, &ctx);
+        assert_eq!(
+            work_probe::file_work(actual_file),
+            work_probe::FileWork {
+                reads: 2 * before.reads,
+                line_scans: 2 * before.line_scans,
+            }
+        );
+        for reply in [&mut baseline, &mut captured] {
+            reply.data["search_ms"] = serde_json::json!(1.25);
+        }
+        assert_eq!(
+            serde_json::to_vec(&baseline).unwrap(),
+            serde_json::to_vec(&captured).unwrap()
+        );
+        let facts = grep_facts(&slot);
+        let hit = &facts.files[0].body["hits"][0];
+        let text = hit["text"].as_str().unwrap();
+        assert_eq!(
+            text,
+            captured.data["matches"][0]["line_window"].as_str().unwrap()
+        );
+        assert!(text.starts_with('…'));
+        assert_eq!(hit["spans"], serde_json::json!([[163, 169]]));
+        assert_eq!(&text[163..169], "needle");
+        assert!(hit.get("spansIncomplete").is_none());
+    }
+
+    #[test]
+    fn grep_capture_orders_byte_store_and_line_cuts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("wide.txt");
+        std::fs::write(&file, format!("needle{}\n", "é".repeat(700)).repeat(401)).unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        work_probe::set_store_cap(&root, 400);
+        let req = serde_json::from_value(serde_json::json!({
+            "id":"grep-cuts-capture", "command":"grep", "path":file, "pattern":"needle", "max_results":400,
+        })).unwrap();
+        let slot = crate::capture::Slot::new(1 << 20);
+        let _capture = crate::capture::enter(Some(slot.clone()));
+        let reply = handle_grep(&req, &ctx);
+        assert!(reply.success, "{reply:?}");
+        let facts = grep_facts(&slot);
+        assert_eq!(facts.cut_reasons, ["bytes", "store_cap", "line_clipped"]);
+        assert!(!facts.complete);
+        assert_eq!(facts.total_hits, 401);
+        assert!(facts.shown_hits > 0 && facts.shown_hits < 400);
+        assert_eq!(
+            facts.files[0].body["hits"].as_array().unwrap().len(),
+            facts.shown_hits
+        );
+    }
+
+    #[test]
+    fn grep_window_capture_does_not_change_the_aft_search_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let line = format!("{}needle{}", "é".repeat(800), "中".repeat(700));
+        std::fs::write(root.join("wide.txt"), format!("{line}\n")).unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root),
+                ..Default::default()
+            },
+        );
+        ctx.update_config(|config| config.indexes.trigram = false);
+        let req = serde_json::from_value(serde_json::json!({
+            "id":"aft-search-window", "command":"aft_search", "pattern":"needle",
+        }))
+        .unwrap();
+        let baseline = crate::commands::semantic_search::handle_semantic_search(&req, &ctx);
+        assert!(baseline.success, "{baseline:?}");
+        assert_eq!(baseline.data["result_count"], 1);
+        assert_eq!(baseline.data["results"][0]["match_text"], "needle");
+        assert!(baseline.data["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("wide.txt\n1: é"));
+        let slot = crate::capture::Slot::new(1 << 20);
+        let _capture = crate::capture::enter(Some(slot));
+        let reply = crate::commands::semantic_search::handle_semantic_search(&req, &ctx);
+        assert_eq!(
+            serde_json::to_vec(&baseline).unwrap(),
+            serde_json::to_vec(&reply).unwrap()
+        );
     }
 
     #[test]
@@ -2926,7 +3198,7 @@ mod tests {
             for row in &rows {
                 let (start, end) = spans[&row.line];
                 assert_eq!(
-                    windows[&row.line],
+                    windows[&row.line].text,
                     windowed_line(&bytes[start..end], column),
                     "line {} column {column}",
                     row.line
@@ -2984,7 +3256,10 @@ mod tests {
         files[8].kind.content = ContentKind::Capture;
         files[8].kind.marker = Some(".log");
         let indexes: Vec<usize> = (0..files.len()).collect();
-        let rows = counted_entries(&indexes, &files, &root());
+        let rows: Vec<_> = counted_entries(&indexes, &files, &root(), false)
+            .into_iter()
+            .map(|row| row.text)
+            .collect();
         assert_eq!(rows.len(), COUNTED_ENTRIES_LISTED + 1, "{rows:?}");
         assert!(rows[0].ends_with(": 1 line (JSON data)"), "{rows:?}");
         assert_eq!(

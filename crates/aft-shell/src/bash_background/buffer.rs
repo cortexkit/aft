@@ -391,6 +391,21 @@ impl BgBuffer {
         source.sampled().map(|(_, len)| len)
     }
 
+    /// Pin the file used by all display reads and report its discarded prefix.
+    pub(crate) fn sample_for_display(
+        &self,
+        stream: StreamKind,
+    ) -> io::Result<(ValidatedArtifact, u64, u64)> {
+        let source = self.source(stream).ok_or(io::ErrorKind::NotFound)?;
+        match source {
+            ArtifactSource::Registered { paths, artifact } => {
+                super::capture_cut::sample_with_cut(paths, *artifact)
+            }
+            #[cfg(test)]
+            ArtifactSource::Exact(_) => source.sampled().map(|(file, len)| (file, len, 0)),
+        }
+    }
+
     /// Raw bytes `start..start + len` of one stream, fewer at end of file,
     /// without the UTF-8 alignment the text readers apply.
     pub(crate) fn read_stream_bytes(

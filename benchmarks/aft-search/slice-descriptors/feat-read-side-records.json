@@ -1,0 +1,9 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "note": "Carries display capture into deferred first-index search and records only snippet text accepted by the text renderer. Search requests, candidates, ranking, routing, and agent-visible replies are unchanged."
+}
