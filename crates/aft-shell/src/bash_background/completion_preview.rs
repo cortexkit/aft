@@ -1,5 +1,6 @@
 use super::*;
 use crate::log_redact::aft_redactor;
+use aft_base::text_boundary::{ceil_char_boundary, floor_char_boundary};
 use std::borrow::Cow;
 
 #[cfg(unix)]
@@ -729,13 +730,13 @@ impl BgTaskRegistry {
         // Hash the displayed context plus 31 bytes on either side, enough to
         // include any 32-hex ticket crossing a display boundary.
         let context = super::super::watches::context_range(&text, range.start, range.end);
-        let start = crate::compress::generic::floor_char_boundary(
+        let start = floor_char_boundary(
             &text,
             context
                 .start
                 .saturating_sub(crate::log_redact::TICKET_HALO_BYTES),
         );
-        let end = crate::compress::generic::ceil_char_boundary(
+        let end = ceil_char_boundary(
             &text,
             context
                 .end
@@ -1385,9 +1386,8 @@ struct RawSlices<'a> {
 impl<'a> RawSlices<'a> {
     /// The first and last `width` bytes of `raw`, widened to char boundaries.
     fn of(raw: &'a str, width: usize) -> Self {
-        let head_end = crate::compress::generic::ceil_char_boundary(raw, width.min(raw.len()));
-        let tail_start =
-            crate::compress::generic::floor_char_boundary(raw, raw.len().saturating_sub(width));
+        let head_end = ceil_char_boundary(raw, width.min(raw.len()));
+        let tail_start = floor_char_boundary(raw, raw.len().saturating_sub(width));
         Self {
             head: &raw[..head_end],
             more_after_head: head_end < raw.len(),
@@ -1512,11 +1512,8 @@ fn mask_rendered_ticket_preview(
                     None if intact_cache || !edge_hex => (cache, line_start),
                     None => return Err(RenderedTicketPreviewError::UnmappedEdge(remaining)),
                 };
-                let from = crate::compress::generic::floor_char_boundary(
-                    source,
-                    start.saturating_sub(TICKET_HALO_BYTES),
-                );
-                let to = crate::compress::generic::ceil_char_boundary(
+                let from = floor_char_boundary(source, start.saturating_sub(TICKET_HALO_BYTES));
+                let to = ceil_char_boundary(
                     source,
                     (start + line.len() + TICKET_HALO_BYTES).min(source.len()),
                 );
