@@ -325,17 +325,13 @@ mod tests {
     }
 
     #[test]
-    fn zoom_miss_preserves_fallback_when_index_unavailable_and_prefers_local_names() {
+    fn zoom_miss_preserves_fallback_without_a_ready_definition() {
         let dir = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
         let root = canonical_path(dir.path()).unwrap();
         let ctx = fixture_context(&root, storage.path());
         let target = write(&root, "src/local.ts", "function quasar() {}\n");
-        write(
-            &root,
-            "src/other.ts",
-            "export function quasa() {}\nexport function lighthouse() {}\n",
-        );
+        write(&root, "src/other.ts", "\nexport function lighthouse() {}\n");
         let zoom = |name| {
             let req = serde_json::from_value(
                 json!({"id":"miss","command":"zoom", "file":target,"symbol":name}),
@@ -378,5 +374,55 @@ mod tests {
         assert_eq!(close["message"], "symbol 'quasa' not found. Retrying this exact zoom call will fail again. Choose one of these names from the file outline: `quasar` (lines 1-1).");
         let files = serde_json::from_value::<Vec<PathBuf>>(close["content_files"].clone()).unwrap();
         assert_eq!(files, [target]);
+    }
+
+    #[test]
+    fn zoom_miss_lists_readable_definition_before_similar_local_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let root = canonical_path(dir.path()).unwrap();
+        let ctx = fixture_context(&root, storage.path());
+        let target = write(&root, "src/auth.rs", "fn resolve_uin_endpoint() {}\n");
+        let definition = write(
+            &root,
+            "src/run.rs",
+            &format!("{}pub fn uin_endpoint() {{}}\n", "\n".repeat(118)),
+        );
+        let req: RawRequest = serde_json::from_value(json!({
+            "id": "miss", "command": "zoom", "file": target, "symbol": "uin_endpoint",
+        }))
+        .unwrap();
+        let zoom = || super::super::handle_zoom(&req, &ctx).data;
+        let similar_names = "symbol 'uin_endpoint' not found. Retrying this exact zoom call will fail again. Choose one of these names from the file outline: `resolve_uin_endpoint` (lines 1-1).";
+        let assert_local_only = |data: serde_json::Value| {
+            assert_eq!(data["code"], "symbol_not_found");
+            assert_eq!(data["message"], similar_names);
+            let files: Vec<PathBuf> =
+                serde_json::from_value(data["content_files"].clone()).unwrap();
+            assert_eq!(files, [target.clone()]);
+        };
+        assert_local_only(zoom());
+
+        bind_ready_callgraph(&ctx);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let hinted = loop {
+            wait_ready_callgraph(&ctx, deadline);
+            let data = zoom();
+            // A late watcher refresh can briefly make the graph unavailable.
+            if data["message"] != similar_names {
+                break data;
+            }
+            assert!(Instant::now() < deadline, "missing definition hint: {data}");
+        };
+        let hint = "symbol 'uin_endpoint' not found in this file. It is defined in src/run.rs:119 (function). Change `target` to that file.";
+        assert_eq!(hinted["code"], "symbol_not_found");
+        assert_eq!(hinted["message"], format!("{hint}\n{similar_names}"));
+        let files: Vec<PathBuf> = serde_json::from_value(hinted["content_files"].clone()).unwrap();
+        // PathBuf comparison treats / and \ alike on Windows.
+        assert_eq!(files, [target.clone(), definition.clone()]);
+
+        ctx.update_config(|config| config.sandbox.read_deny.push(definition));
+        wait_ready_callgraph(&ctx, deadline);
+        assert_local_only(zoom());
     }
 }
