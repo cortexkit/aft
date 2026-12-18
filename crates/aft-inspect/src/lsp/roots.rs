@@ -471,10 +471,34 @@ mod tests {
 
     use super::{
         find_rust_workspace_root, find_workspace_root, find_workspace_root_within,
-        project_folder_for_file_with, ServerKey,
+        project_folder_for_file_with, ServerKey, XcodeProjectMarkers,
     };
     use crate::lsp::registry::ServerKind;
     use crate::path_identity::canonicalize_normalized;
+
+    #[test]
+    fn xcode_marker_cache_reuses_sibling_answers_and_finds_nested_markers() {
+        let workspace = tempdir().unwrap();
+        let root = workspace.path();
+        let plain = root.join("plain");
+        let nested = plain.join("nested");
+        let project = root.join("project");
+        let sources = project.join("Sources");
+        fs::create_dir_all(nested.join("Nested.xcodeproj")).unwrap();
+        fs::create_dir_all(&sources).unwrap();
+        fs::create_dir(project.join("App.xcodeproj")).unwrap();
+
+        let mut markers = XcodeProjectMarkers::default();
+        assert!(!markers.matches(&plain.join("First.swift"), root));
+        assert_eq!(markers.by_boundary[root].get(&plain), Some(&false));
+        assert!(!markers.matches(&plain.join("Second.swift"), root));
+
+        assert!(markers.matches(&sources.join("First.swift"), root));
+        assert_eq!(markers.by_boundary[root].get(&sources), Some(&true));
+        assert!(markers.matches(&sources.join("Second.swift"), root));
+
+        assert!(markers.matches(&nested.join("Nested.swift"), root));
+    }
 
     #[test]
     fn project_folder_matches_windows_spellings_and_preserves_folder_boundaries() {
