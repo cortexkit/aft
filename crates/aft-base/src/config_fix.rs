@@ -49,8 +49,8 @@ pub enum FixTier {
 pub struct Migration {
     pub text: String,
     pub changed: bool,
-    /// Old setting names removed by the rewrite. A name appears once even if
-    /// it was used in both the base settings and a per-harness override.
+    /// Old setting names and aliases removed or rewritten. A name appears once
+    /// even if it was used in both the base settings and a per-harness override.
     pub retired_keys: BTreeSet<String>,
     /// Human-readable notes about repairs and settings left in place.
     pub notes: Vec<String>,
@@ -63,12 +63,13 @@ impl Document {
         parse_document(&self.0).map_err(|error| format!("parse document at /: {}", error.reason))
     }
 
-    fn set(&mut self, path: &[&str], value: &Value) -> Result<(), String> {
+    /// Set a value and return whether it replaced a different value.
+    fn set(&mut self, path: &[&str], value: &Value) -> Result<bool, String> {
         let pointer = jsonc_edit::pointer(path);
         let current = self.value()?;
         let old = current.pointer(&pointer);
         if old == Some(value) {
-            return Ok(());
+            return Ok(false);
         }
         if let (Some(Value::Array(old)), Value::Array(new)) = (old, value) {
             for (i, (old, new)) in old.iter().zip(new).enumerate() {
@@ -94,7 +95,7 @@ impl Document {
         if self.value()?.pointer(&pointer) != Some(value) {
             return Err(format!("verify set at {pointer}: edited value is shadowed"));
         }
-        Ok(())
+        Ok(old.is_some())
     }
 
     fn remove(&mut self, path: &[&str]) -> Result<(), String> {
@@ -124,6 +125,18 @@ impl Document {
     fn remove_retired(&mut self, prefix: &[String], path: &[&str]) -> Result<(), String> {
         self.remove(&path_of(prefix, path))?;
         self.1.insert(path.join("."));
+        Ok(())
+    }
+
+    fn rewrite_retired(
+        &mut self,
+        prefix: &[String],
+        path: &[&str],
+        value: &Value,
+    ) -> Result<(), String> {
+        if self.set(&path_of(prefix, path), value)? {
+            self.1.insert(path.join("."));
+        }
         Ok(())
     }
 }
@@ -370,7 +383,7 @@ fn migrate_block(
     for edit in edits {
         let old: Vec<_> = edit.path.iter().map(String::as_str).collect();
         match edit.value {
-            Some(value) => doc.set(&path_of(prefix, &old), &value)?,
+            Some(value) => doc.rewrite_retired(prefix, &old, &value)?,
             None => doc.remove_retired(prefix, &old)?,
         }
     }
@@ -390,7 +403,7 @@ fn migrate_block(
             for role in ["worker", "head"] {
                 if let Some(value) = profile.get(role) {
                     if previous.and_then(|previous| previous.get(role)) != Some(value) {
-                        doc.set(&path_of(prefix, &["sandbox", "profile", role]), value)?;
+                        doc.rewrite_retired(prefix, &["sandbox", "profile", role], value)?;
                     }
                 }
             }
@@ -430,6 +443,12 @@ fn migrate_block(
                 &path_of(prefix, &["disabled_tools"]),
                 &Value::Array(kept.into_iter().map(Value::String).collect()),
             )?;
+            doc.1.extend(
+                current
+                    .into_iter()
+                    .flatten()
+                    .filter(|name| feature_config::legacy_tool_alias(name).is_some()),
+            );
         }
     }
 
@@ -530,7 +549,7 @@ fn migrate_provider_env_keys(
         let Some(old) = block.get("api_key_env") else {
             continue;
         };
-        let mut path = path_of(prefix, parents);
+        let mut path = parents.to_vec();
         if !block.contains_key("api_key") {
             if let Some(name) = old
                 .as_str()
@@ -538,12 +557,15 @@ fn migrate_provider_env_keys(
                 .filter(|name| crate::config::valid_env_name(name))
             {
                 path.push("api_key");
-                doc.set(&path, &Value::String(format!("{{env:{name}}}")))?;
+                doc.set(
+                    &path_of(prefix, &path),
+                    &Value::String(format!("{{env:{name}}}")),
+                )?;
                 path.pop();
             }
         }
         path.push("api_key_env");
-        doc.remove(&path)?;
+        doc.remove_retired(prefix, &path)?;
     }
     Ok(())
 }

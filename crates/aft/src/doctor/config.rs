@@ -39,7 +39,7 @@ fn retired_finding(names: &BTreeSet<String>) -> Finding {
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(", ");
-    let names = super::shorten(&names, 200 - PREFIX.len() - 1);
+    let names = super::shorten(&super::summary_text(&names), 200 - PREFIX.len() - 1);
     Finding::new(
         id,
         Severity::Warning,
@@ -599,6 +599,18 @@ mod tests {
         ).unwrap();
         let finding = preview(home.path()).unwrap().unwrap().finding();
         assert_eq!(finding.summary(), "AFT's settings file uses old setting names: restrict_to_project_root, tool_surface, worktree.ram_overlay.");
+    }
+
+    #[test]
+    fn doctor_config_keeps_rewritten_setting_names_on_one_line() {
+        let (home, _) = prepared();
+        std::fs::write(
+            home.path().join("cortexkit/aft.jsonc"),
+            r#"{"lsp":{"servers":{"rust\nserver":{"initialization_options":{}}}}}"#,
+        )
+        .unwrap();
+        let finding = preview(home.path()).unwrap().unwrap().finding();
+        assert_eq!(finding.summary(), "AFT's settings file uses old setting names: lsp.servers.rust server.initialization_options.");
     }
 
     #[test]
