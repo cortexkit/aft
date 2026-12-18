@@ -221,7 +221,10 @@ function useAftStatus(
   rpc: AftRpcClient,
   sessionID: () => string | undefined,
 ): () => AftStatusSnapshot | null {
-  const [status, setStatus] = createSignal<AftStatusSnapshot | null>(null);
+  const [entry, setEntry] = createSignal<{
+    sessionID: string | undefined;
+    snapshot: AftStatusSnapshot;
+  } | null>(null);
   let refreshGeneration = 0;
   let refreshController: AbortController | undefined;
 
@@ -235,7 +238,7 @@ function useAftStatus(
       const next = await fetchStatus(context, rpc, requestedSessionID, controller.signal);
       if (controller.signal.aborted || generation !== refreshGeneration) return;
       if (sessionID() !== requestedSessionID) return;
-      setStatus(next);
+      setEntry({ sessionID: requestedSessionID, snapshot: next });
     } catch {
       // Status is best-effort UI data; the next typed invalidation retries it.
     }
@@ -253,7 +256,10 @@ function useAftStatus(
     refreshController?.abort();
     unsubscribe();
   });
-  return status;
+  return () => {
+    const current = entry();
+    return current && current.sessionID === sessionID() ? current.snapshot : null;
+  };
 }
 
 /**
@@ -289,7 +295,8 @@ function createFooterVisibility(): () => boolean {
 
 function FooterSegment(props: { context: V2TuiContext; rpc: AftRpcClient; sessionID?: string }) {
   const status = useAftStatus(props.context, props.rpc, () => props.sessionID);
-  return <text>{formatAftStatusSegment(status())}</text>;
+  const segment = () => formatAftStatusSegment(status());
+  return <>{segment() ? <text>{segment()}</text> : null}</>;
 }
 
 /**
