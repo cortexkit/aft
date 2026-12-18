@@ -3689,15 +3689,14 @@ async fn gh_read_jail() -> Jail {
 }
 
 async fn gh_read_jail_with_profile(profile: &str) -> Jail {
-    Jail::start_with_layout_and_env(
-        None,
-        None,
-        true,
-        profile,
-        false,
-        false,
-        worker_gh_read::configure,
-    )
+    gh_read_jail_with_env(profile, |_| {}).await
+}
+
+async fn gh_read_jail_with_env(profile: &str, configure: impl FnOnce(&mut Command)) -> Jail {
+    Jail::start_with_layout_and_env(None, None, true, profile, false, false, |base, command| {
+        worker_gh_read::configure(base, command);
+        configure(command);
+    })
     .await
 }
 
@@ -4361,7 +4360,18 @@ async fn worker_gh_read_t10_retained_descendants_fail_after_end_cancel_timeout_a
         return;
     }
     for mode in ["end", "cancel", "timeout", "restart"] {
-        let mut jail = gh_read_jail().await;
+        let mut jail = gh_read_jail_with_env("strict", |command| {
+            // This test checks revocation after launch, not how long startup takes.
+            // Freeze only the startup clock; the shell timeout and fixture watchdogs still run.
+            if cfg!(feature = "test-timing-hooks") {
+                command.env("AFT_TEST_SUBC_BASH_STARTUP_CLOCK", "frozen");
+            }
+        })
+        .await;
+        let _trace = worker_gh_read::DaemonLogOnPanic {
+            mode,
+            path: jail.base.join("daemon.log"),
+        };
         let ready = jail.worktree.join("descendant-ready");
         let go = jail.worktree.join("descendant-go");
         let outcome = jail.worktree.join("descendant-outcome");

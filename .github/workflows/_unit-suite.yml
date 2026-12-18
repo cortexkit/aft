@@ -771,7 +771,8 @@ jobs:
           set -euo pipefail
           unset AFT_TEST_AFT_BINARY NEXTEST_BIN_EXE_aft CARGO_BIN_EXE_aft
           cargo --version
-          listing="$(cargo test --features wasm-grammars --features test-hooks -p agent-file-tools --test worker_jail -- --list)"
+          worker_jail=(--features wasm-grammars,test-hooks,test-timing-hooks -p agent-file-tools --test worker_jail)
+          listing="$(cargo test "${worker_jail[@]}" -- --list)"
           printf '%s\n' "$listing"
           for test in \
             gh_shim_router_host_read_uses_served_catalog_arguments \
@@ -791,9 +792,9 @@ jobs:
             worker_jail_temp_denies_other_task_directory; do
             [[ "$listing" == *"$test: test"* ]] || { printf 'missing native test: %s\n' "$test" >&2; exit 1; }
           done
-          cargo test --features wasm-grammars --features test-hooks -p agent-file-tools --test worker_jail -- gh_shim_router_host --test-threads=1 --nocapture
-          cargo test --features wasm-grammars --features test-hooks -p agent-file-tools --test worker_jail -- worker_gh_read --test-threads=1 --nocapture
-          cargo test --features wasm-grammars --features test-hooks -p agent-file-tools --test worker_jail -- worker_jail_temp_denies_other_task_directory --exact --test-threads=1 --nocapture
+          cargo test "${worker_jail[@]}" -- gh_shim_router_host --test-threads=1 --nocapture
+          cargo test "${worker_jail[@]}" -- worker_gh_read --test-threads=1 --nocapture
+          cargo test "${worker_jail[@]}" -- worker_jail_temp_denies_other_task_directory --exact --test-threads=1 --nocapture
           probe_listing="$(cargo test --features wasm-grammars --features test-hooks -p agent-file-tools --test sandbox_launch_probe -- --list)"
           [[ "$probe_listing" == *"launcher_closes_late_inherited_listener_above_marker_slots: test"* ]]
           [[ "$probe_listing" == *"launcher_fd_probe_required_mode_cannot_silently_skip: test"* ]]

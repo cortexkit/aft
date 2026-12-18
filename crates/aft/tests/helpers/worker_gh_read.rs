@@ -17,6 +17,29 @@ pub(super) struct ReadHolder {
     pub results: VecDeque<Value>,
 }
 
+pub(super) struct DaemonLogOnPanic {
+    pub mode: &'static str,
+    pub path: PathBuf,
+}
+
+impl Drop for DaemonLogOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            match std::fs::read_to_string(&self.path) {
+                Ok(log) => {
+                    let lines: Vec<_> = log.lines().collect();
+                    let tail = lines[lines.len().saturating_sub(40)..].join("\n");
+                    eprintln!("{}: worker jail daemon log tail:\n{tail}", self.mode);
+                }
+                Err(error) => eprintln!(
+                    "{}: could not read worker jail daemon log: {error}",
+                    self.mode
+                ),
+            }
+        }
+    }
+}
+
 pub(super) async fn serve(listener: TcpListener, holder: Arc<Mutex<ReadHolder>>) {
     while let Ok((stream, _)) = listener.accept().await {
         let holder = holder.clone();
