@@ -1186,6 +1186,10 @@ fn run_tool_call_with_origin(
             // summary, so they are collected only when that line can exist.
             let search_waits = (reports_search_plan && phase_trace.is_some())
                 .then(crate::commands::semantic_search::waits::begin);
+            // Glob's filesystem walk runs on a bounded-I/O helper. Its discovery
+            // summary comes back to this thread for the same content-free fields.
+            let glob_phases = (prepared.request.command == "glob" && phase_trace.is_some())
+                .then(crate::commands::glob::begin_phase_trace);
             // Read-only outline can wait on bookkeeping outside its handler.
             // Keep these clocks on the diagnostic path, not in response text.
             let outline_started =
@@ -1227,6 +1231,7 @@ fn run_tool_call_with_origin(
             let outline_handler = outline_handler_started.map(|at| at.elapsed());
             let outline_after_started = outline_started.map(|_| Instant::now());
             let search_waits = search_waits.and_then(|scope| scope.finish());
+            let glob_phases = glob_phases.and_then(|scope| scope.finish());
             response = crate::bounded_io::finish_response(response);
             if !is_inspect {
                 crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
@@ -1259,6 +1264,10 @@ fn run_tool_call_with_origin(
                     if reports_outcome {
                         shape.push_str(" outcome=");
                         shape.push_str(&response_outcome(&response));
+                    }
+                    if let Some(phases) = glob_phases {
+                        shape.push(' ');
+                        shape.push_str(&phases);
                     }
                     if let Some(times) = url_fetch_times {
                         shape.push(' ');
@@ -2069,6 +2078,63 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains("SECRET_QUERY"), "{line}");
+        assert!(line.ends_with(" root=/repo"), "{line}");
+    }
+
+    /// A slow glob's line attributes helper-thread filesystem time without
+    /// retaining the requested pattern or any searched path.
+    #[test]
+    fn slow_glob_line_carries_walk_phases_and_deadline() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(temp.path());
+        std::fs::write(root.join("SECRET_GLOB_PATTERN.rs"), "match").unwrap();
+        std::fs::write(root.join("other.rs"), "other").unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        let line =
+            aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_budget_for_test(
+                Duration::from_millis(100),
+                || {
+                    aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_entry_delay_for_test(
+                    Duration::from_millis(250),
+                    || {
+                        slow_tool_line(
+                            &ctx,
+                            &root,
+                            "glob",
+                            json!({"pattern": "SECRET_GLOB_PATTERN.rs"}),
+                            &|request, ctx| {
+                                crate::commands::glob::handle_glob(&request, ctx)
+                            },
+                        )
+                    },
+                )
+                },
+            );
+        let field = |name: &str| {
+            line.split_whitespace()
+                .find_map(|field| field.strip_prefix(name))
+                .unwrap_or_else(|| panic!("missing {name} in {line}"))
+        };
+        assert_eq!(field("source="), "walk", "{line}");
+        assert!(field("walk_ms=").parse::<f64>().unwrap() >= 100.0, "{line}");
+        assert!(
+            field("index_wait_ms=").parse::<f64>().unwrap() >= 0.0,
+            "{line}"
+        );
+        assert!(
+            field("entries_examined=").parse::<usize>().unwrap() > 0,
+            "{line}"
+        );
+        assert_eq!(field("matched="), "1", "{line}");
+        assert_eq!(field("truncated="), "true", "{line}");
+        assert_eq!(field("deadline_hit="), "true", "{line}");
+        assert!(!line.contains("SECRET_GLOB_PATTERN"), "{line}");
         assert!(line.ends_with(" root=/repo"), "{line}");
     }
 

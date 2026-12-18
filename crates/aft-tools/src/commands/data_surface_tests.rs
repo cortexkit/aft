@@ -196,7 +196,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn unreadable_folders_publish_with_health_and_query_gaps_then_rescan_recovers() {
+    fn unreadable_folders_leave_gaps_in_grep_glob_and_search_until_rescan() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
@@ -243,7 +243,13 @@ mod tests {
             .unwrap()
         };
         let grep = crate::commands::grep::handle_grep(&request("grep"), &ctx);
+        let trace = crate::commands::glob::begin_phase_trace();
         let glob = crate::commands::glob::handle_glob(&request("glob"), &ctx);
+        let phases = trace.finish().unwrap();
+        assert!(phases.starts_with("source=index "), "{phases}");
+        // The slow-call log treats an incomplete search as truncated, even below the page limit.
+        assert_eq!(glob.data["truncated"], false, "{:?}", glob.data);
+        assert!(phases.contains(" truncated=true "), "{phases}");
         let search = crate::commands::semantic_search::handle_semantic_search(
             &request("semantic_search"),
             &ctx,
