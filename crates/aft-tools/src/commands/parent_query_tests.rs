@@ -482,7 +482,10 @@ fn parent_loading_child_walks_until_ready_then_returns_to_indexed_grep_and_glob(
 
         let trace = crate::commands::glob::begin_phase_trace();
         let loading_glob = glob(parent, "**/*.rs");
-        let phases = trace.finish().unwrap();
+        let phases = trace
+            .finish()
+            .unwrap()
+            .render(loading_glob["complete"].as_bool().unwrap_or(false));
         assert!(phases.starts_with("source=mixed "), "{phases}");
         let files = |reply: &Value| {
             relative_files(
@@ -527,7 +530,10 @@ fn parent_loading_child_walks_until_ready_then_returns_to_indexed_grep_and_glob(
         aft_engine::test_bridge::search_misc::search_index::audit_work_reset();
         let trace = crate::commands::glob::begin_phase_trace();
         let indexed_glob = glob(parent, "**/*.rs");
-        let phases = trace.finish().unwrap();
+        let phases = trace
+            .finish()
+            .unwrap()
+            .render(indexed_glob["complete"].as_bool().unwrap_or(false));
         assert!(phases.starts_with("source=index "), "{phases}");
         assert_eq!(files(&indexed_glob), expected, "{indexed_glob:#}");
         assert_eq!(indexed_glob["complete"], true);

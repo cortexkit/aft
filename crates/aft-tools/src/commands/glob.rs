@@ -36,18 +36,17 @@ struct GlobDiscovery {
 }
 
 #[derive(Debug)]
-struct GlobPhaseSummary {
+pub(crate) struct GlobPhaseSummary {
     source: &'static str,
     walk_time: Duration,
     index_wait: Duration,
     entries_examined: usize,
     matched: usize,
-    truncated: bool,
     deadline_hit: bool,
 }
 
 impl GlobPhaseSummary {
-    fn render(self) -> String {
+    pub(crate) fn render(self, complete: bool) -> String {
         let source = match self.source {
             "index" => "index",
             "fallback" => "walk",
@@ -60,7 +59,7 @@ impl GlobPhaseSummary {
             self.index_wait.as_secs_f64() * 1000.0,
             self.entries_examined,
             self.matched,
-            self.truncated,
+            !complete,
             self.deadline_hit,
         )
     }
@@ -100,7 +99,7 @@ pub(crate) fn begin_phase_trace() -> GlobPhaseScope {
 }
 
 impl GlobPhaseScope {
-    pub(crate) fn finish(mut self) -> Option<String> {
+    pub(crate) fn finish(mut self) -> Option<GlobPhaseSummary> {
         if !self.owned {
             return None;
         }
@@ -108,7 +107,7 @@ impl GlobPhaseScope {
         GLOB_PHASES.with(|phases| {
             let mut phases = phases.borrow_mut();
             phases.active = false;
-            phases.summary.take().map(GlobPhaseSummary::render)
+            phases.summary.take()
         })
     }
 }
@@ -623,7 +622,6 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         index_wait,
         entries_examined: entries_visited,
         matched: candidate_count,
-        truncated: !response.data["complete"].as_bool().unwrap_or(false),
         deadline_hit: walk_time_limit_reached,
     });
 
@@ -1216,7 +1214,10 @@ mod tests {
         assert!(reply.success, "{reply:?}");
         assert_eq!(reply.data["total"], 2, "{reply:?}");
         assert_eq!(reply.data["fallback"], "filesystem", "{reply:?}");
-        let phases = trace.finish().unwrap();
+        let phases = trace
+            .finish()
+            .unwrap()
+            .render(reply.data["complete"].as_bool().unwrap_or(false));
         assert!(phases.starts_with("source=walk "), "{phases}");
     }
 

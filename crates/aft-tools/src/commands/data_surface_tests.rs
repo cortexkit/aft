@@ -245,7 +245,10 @@ mod tests {
         let grep = crate::commands::grep::handle_grep(&request("grep"), &ctx);
         let trace = crate::commands::glob::begin_phase_trace();
         let glob = crate::commands::glob::handle_glob(&request("glob"), &ctx);
-        let phases = trace.finish().unwrap();
+        let phases = trace
+            .finish()
+            .unwrap()
+            .render(glob.data["complete"].as_bool().unwrap_or(false));
         assert!(phases.starts_with("source=index "), "{phases}");
         // The slow-call log treats an incomplete search as truncated, even below the page limit.
         assert_eq!(glob.data["truncated"], false, "{:?}", glob.data);
