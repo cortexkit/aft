@@ -115,7 +115,10 @@ views: use `read`, not `aft_outline` or `aft_zoom`. Diff failures never use cach
 
 Returns line-numbered content (e.g. `1: const x = 1`). Directories return sorted entries with
 trailing `/` for subdirectories. Binary files return a size-only message. Image and PDF files
-return metadata suitable for UI preview. Output is capped at 50KB.
+return metadata suitable for UI preview. On text/image-only chat protocols, a PDF reply says
+plainly that the chat cannot receive it and suggests rendering its pages to images. A PDF too
+large for the 3 MiB tool-result limit gets the same recovery with its size. Output is capped at
+50KB.
 
 For symbol inspection with call-graph annotations, use `aft_zoom`.
 
