@@ -10326,10 +10326,17 @@ mod tests {
                 );
             }
             assert!(!first_text_index_wait_needed(&ctx));
-            let started = Instant::now();
+            // The hook signals immediately before a readiness condition-variable wait.
+            let (started, waiting) = std::sync::mpsc::channel();
+            STARTED.set(Some(started));
             let response = handle_semantic_search(&semantic_request("first_index_needle", 5), &ctx);
+            let hook = STARTED.take();
             assert!(!response.success, "{:?}", response.data);
-            assert!(started.elapsed() < Duration::from_millis(500));
+            assert!(matches!(
+                waiting.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+            drop(hook);
         }
     }
 
