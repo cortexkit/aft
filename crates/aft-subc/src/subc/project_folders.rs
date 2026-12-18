@@ -36,7 +36,7 @@ enum Change {
     Prune(Vec<(ProjectRootId, DirIdentity)>),
 }
 
-fn project_id(stamp: &ScopeStamp) -> Option<&str> {
+pub(super) fn project_id(stamp: &ScopeStamp) -> Option<&str> {
     (stamp.kind == ScopeKind::Head)
         .then_some(stamp.project_id.as_deref())
         .flatten()
@@ -371,9 +371,10 @@ impl Projects {
             };
             // Index holds coalesce overlapping folders, but workspace discovery
             // needs each verified boundary, including folders without a separate index.
-            for root in snapshot.roots.keys().map(ProjectRootId::as_path) {
+            for (root, &identity) in &snapshot.roots {
+                let root = root.as_path();
                 if !snapshot.missing_file_ids.contains(root) {
-                    readers.record_approved(route.root.as_path(), &route.session, root);
+                    readers.record_approved(route.root.as_path(), &route.session, root, identity);
                 }
             }
         }

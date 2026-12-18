@@ -8754,7 +8754,12 @@ mod deferred_terminal_tests {
         let sibling = crate::path_identity::canonicalize_normalized(&sibling);
         ctx.set_canonical_cache_root(root.clone());
         let mut folders = ProjectFolderReaders::default();
-        folders.record_approved(&root, "approved", &sibling);
+        folders.record_approved(
+            &root,
+            "approved",
+            &sibling,
+            aft_base::dir_identity::dir_identity(&sibling).unwrap(),
+        );
         ctx.app().publish_project_folder_readers(folders);
         assert_eq!(ctx.approved_project_folders("approved"), vec![sibling]);
         for (session, scope, label, file_to_edit) in [

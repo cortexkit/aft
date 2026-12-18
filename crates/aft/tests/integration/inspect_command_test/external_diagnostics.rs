@@ -1,5 +1,6 @@
 use super::*;
 use crate::helpers::inspect_retrying_once_if;
+use aft_base::dir_identity::dir_identity;
 
 fn write_rust_workspace(outside: &Path) -> PathBuf {
     write_file(
@@ -61,12 +62,10 @@ fn scoped_rust_diagnostics_follow_live_session_approved_folders() {
 
     let mut folders = ProjectFolderReaders::default();
     let origin = ctx.canonical_cache_root_opt().expect("configured root");
-    folders.record_approved(
-        &origin,
-        session,
-        &crate::helpers::canonicalize_like_product(&enclosing),
-    );
-    folders.record_approved(&origin, session, &approved);
+    let enclosing = crate::helpers::canonicalize_like_product(&enclosing);
+    for folder in [&enclosing, &approved] {
+        folders.record_approved(&origin, session, folder, dir_identity(folder).unwrap());
+    }
     ctx.app().publish_project_folder_readers(folders);
     assert!(
         ctx.approved_project_folders(session).contains(&approved),
@@ -141,10 +140,12 @@ fn saved_external_rust_errors_stay_in_the_approved_scope() {
 
     let mut folders = ProjectFolderReaders::default();
     let origin = ctx.canonical_cache_root_opt().expect("configured root");
+    let approved = crate::helpers::canonicalize_like_product(&approved);
     folders.record_approved(
         &origin,
         session,
-        &crate::helpers::canonicalize_like_product(&approved),
+        &approved,
+        dir_identity(&approved).unwrap(),
     );
     ctx.app().publish_project_folder_readers(folders);
 
