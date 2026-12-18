@@ -1005,10 +1005,8 @@ pub struct LspManager {
     /// Transient failures are replayed only until their backoff window passes,
     /// so a slow handshake does not disable a server for the whole session.
     failed_spawns: HashMap<ServerKey, FailedSpawn>,
-    /// The backoff that followed the latest transient start failure of each
-    /// server and root. Kept across retries so repeated failures wait longer;
-    /// removed when the server starts or fails permanently.
-    transient_backoff: HashMap<ServerKey, Duration>,
+    /// Retry history for each server and root, cleared on success or permanent failure.
+    transient_backoff: HashMap<ServerKey, StartBackoff>,
     /// Server/root pairs for which we already logged that watched-file
     /// notifications are skipped because the capability is absent.
     watched_file_skip_logged: HashSet<ServerKey>,
@@ -1167,34 +1165,8 @@ impl Default for RetryClock {
     }
 }
 
-/// How long a server whose start failed for a transient reason waits before
-/// the next request may start it again. Each further transient failure of the
-/// same server and root doubles the wait, up to
-/// [`TRANSIENT_RETRY_MAX_BACKOFF`]; a successful start resets it.
-const TRANSIENT_RETRY_INITIAL_BACKOFF: Duration = Duration::from_secs(30);
-/// The longest wait between attempts to start a server whose start keeps
-/// failing for transient reasons.
-const TRANSIENT_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(10 * 60);
-
-/// Whether a failed server start can succeed later without anything in the
-/// environment changing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FailureDurability {
-    Capacity,
-    /// A project toolchain or tool-manager startup error is a named
-    /// environment gap, not a server crash. Replay it until configuration changes.
-    Environment,
-    /// Only a change to the environment fixes it: a binary that is missing or
-    /// cannot be executed, a server that exited naming a configuration error
-    /// AFT recognises, or a server AFT's own checks refused. Replayed until
-    /// the search paths or the configuration change.
-    Permanent,
-    /// May pass on a later attempt: a handshake that ran past its time
-    /// budget (the server is then killed), a server that died without naming
-    /// a recognised configuration error, or an I/O error on its pipes.
-    /// Retried once a backoff window has passed.
-    Transient,
-}
+mod start_backoff;
+use start_backoff::{FailureDurability, StartBackoff};
 
 /// A server start that produced no client.
 #[derive(Debug)]
@@ -1251,14 +1223,6 @@ impl FailedSpawn {
             reason: format!("transient failure, {when}: {reason}"),
         }
     }
-}
-
-/// The backoff that follows a transient failure, given the one that followed
-/// the previous transient failure of the same server and root, if any.
-fn next_transient_backoff(previous: Option<Duration>) -> Duration {
-    previous.map_or(TRANSIENT_RETRY_INITIAL_BACKOFF, |previous| {
-        previous.saturating_mul(2).min(TRANSIENT_RETRY_MAX_BACKOFF)
-    })
 }
 
 /// A retry delay in whole seconds, rounded up so a pending retry never reads
@@ -1484,9 +1448,12 @@ impl LspManager {
                 self.transient_backoff.remove(key);
                 None
             }
-            FailureDurability::Transient => {
-                let backoff = next_transient_backoff(self.transient_backoff.get(key).copied());
-                self.transient_backoff.insert(key.clone(), backoff);
+            FailureDurability::Transient | FailureDurability::InitializeTimeout => {
+                let backoff = self
+                    .transient_backoff
+                    .entry(key.clone())
+                    .or_default()
+                    .next_delay(durability);
                 slog_info!(
                     "lsp start failed transiently server={} root={} retry_after={}",
                     key.kind.id_str(),
@@ -7478,9 +7445,9 @@ impl PreparedSpawn {
         }
         if let Err(err) = &initialize {
             let phase = client.phase();
-            // A timeout means the server is alive but slow; anything else
-            // (broken pipe, closed stream) means it is exiting, so wait a
-            // moment for its real exit status.
+            // A timeout can be a slow server, so check whether it has exited.
+            // For a closed stream or broken pipe, give the exiting child a
+            // moment to provide its real exit status.
             let status = if matches!(err, LspError::Timeout(_)) {
                 client.child_exit_status()
             } else {
@@ -7506,18 +7473,12 @@ impl PreparedSpawn {
             } else {
                 LspError::ServerNotReady(reason)
             };
-            if matches!(err, LspError::Timeout(_)) {
-                slog_info!(
-                    "lsp initialize cancelled server={} root={} reason=initialize handshake timeout",
-                    self.kind.id_str(),
-                    self.root.display()
-                );
-            }
-            // A handshake that ran past its budget says only that the server
-            // was slow this time (a cold JDTLS on a large Maven repository
-            // can be); it is killed below and may start fine later.
-            let durability = if matches!(err, LspError::Timeout(_)) {
-                FailureDurability::Transient
+            let durability = if status.is_none() && matches!(err, LspError::Timeout(_)) {
+                if client.stop_after_initialize_timeout() {
+                    FailureDurability::InitializeTimeout
+                } else {
+                    FailureDurability::Transient
+                }
             } else {
                 exit_durability(&error.to_string(), &report.stderr_tail)
             };
@@ -9319,9 +9280,13 @@ mod transient_retry_tests {
 
     /// Record one transient failure, then return the window it opened by
     /// stepping the clock until the failure stops being replayed.
-    fn record_and_measure_window(manager: &mut LspManager, offset: &AtomicU64) -> Duration {
+    fn record_and_measure_window(
+        manager: &mut LspManager,
+        offset: &AtomicU64,
+        durability: FailureDurability,
+    ) -> Duration {
         let key = key();
-        manager.record_failed_spawn(&key, spawn_failed(), FailureDurability::Transient);
+        manager.record_failed_spawn(&key, spawn_failed(), durability);
         let started = offset.load(Ordering::SeqCst);
         let mut waited = 0;
         while manager.failure_to_replay(&key).is_some() {
@@ -9337,16 +9302,41 @@ mod transient_retry_tests {
     fn transient_backoff_doubles_caps_and_resets_after_a_successful_start() {
         let (mut manager, offset) = manager_with_clock();
         let windows = (0..7)
-            .map(|_| record_and_measure_window(&mut manager, &offset).as_secs())
+            .map(|_| {
+                record_and_measure_window(&mut manager, &offset, FailureDurability::Transient)
+                    .as_secs()
+            })
             .collect::<Vec<_>>();
         assert_eq!(windows, vec![30, 60, 120, 240, 480, 600, 600]);
 
         manager.note_start_succeeded(&key());
         assert!(manager.failure_to_replay(&key()).is_none());
         assert_eq!(
-            record_and_measure_window(&mut manager, &offset),
+            record_and_measure_window(&mut manager, &offset, FailureDurability::Transient),
             Duration::from_secs(30),
             "a successful start must reset the backoff"
+        );
+    }
+
+    #[test]
+    fn live_initialize_timeout_backoff_is_shorter_and_independent_of_crashes() {
+        use FailureDurability::{InitializeTimeout, Transient};
+
+        let (mut manager, offset) = manager_with_clock();
+        let mut measure =
+            |durability| record_and_measure_window(&mut manager, &offset, durability).as_secs();
+        assert_eq!(measure(Transient), 30);
+        assert_eq!(measure(InitializeTimeout), 2);
+        assert_eq!(measure(Transient), 60);
+        for expected in [4, 8, 10, 10] {
+            assert_eq!(measure(InitializeTimeout), expected);
+        }
+
+        manager.note_start_succeeded(&key());
+        assert!(manager.failure_to_replay(&key()).is_none());
+        assert_eq!(
+            record_and_measure_window(&mut manager, &offset, InitializeTimeout),
+            Duration::from_secs(2),
         );
     }
 

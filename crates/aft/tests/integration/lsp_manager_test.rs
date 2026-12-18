@@ -2207,7 +2207,7 @@ fn transient_handshake_timeout_is_retried_after_backoff_window() {
     assert_eq!(first.deadline_exceeded, None, "first start: {first:?}");
     let first_reason = first.failures[0].reason();
     assert!(
-        first_reason.starts_with("transient failure, will retry after 30s: "),
+        first_reason.starts_with("transient failure, will retry after 2s: "),
         "first reason: {first_reason}"
     );
     assert!(
@@ -2227,7 +2227,7 @@ fn transient_handshake_timeout_is_retried_after_backoff_window() {
     }
 
     // Inside the backoff window the cached failure is replayed: no spawn.
-    offset.fetch_add(29_000, Ordering::SeqCst);
+    offset.fetch_add(1_000, Ordering::SeqCst);
     let (_, inside_window) = start();
     assert!(inside_window.successful.is_empty(), "{inside_window:?}");
     assert_eq!(inside_window.failures.len(), 1, "{inside_window:?}");
@@ -2270,6 +2270,8 @@ fn transient_handshake_timeout_on_file_events_is_retried_after_backoff_window() 
     fs::create_dir_all(&pid_dir).unwrap();
     let (clock, offset) = movable_retry_clock();
     let mut manager = LspManager::new();
+    let registry = LspChildRegistry::new();
+    manager.set_child_registry(registry.clone());
     manager.override_binary(ServerKind::Rust, fake_server_path());
     manager.set_retry_clock(clock);
     manager.set_extra_env("AFT_TEST_LSP_INITIALIZE_TIMEOUT_MS", "300");
@@ -2288,12 +2290,42 @@ fn transient_handshake_timeout_on_file_events_is_retried_after_backoff_window() 
         panic!("expected a spawn failure: {first:?}");
     };
     assert!(
-        reason.starts_with("transient failure, will retry after 30s: "),
+        reason.starts_with("transient failure, will retry after 2s: "),
         "{reason}"
     );
     assert!(
         reason.contains("timed out waiting for 'initialize' response"),
         "{reason}"
+    );
+    let tracked_pids = registry.pids();
+    assert!(
+        tracked_pids.is_empty(),
+        "timeout left PIDs tracked: {tracked_pids:?}"
+    );
+    // The parent-side reader knows the PID even if the child timed out before
+    // it could write a marker file.
+    let until = Instant::now() + Duration::from_secs(10);
+    let pid = loop {
+        if let Some(pid) = manager
+            .drain_events()
+            .events
+            .into_iter()
+            .find_map(|event| match event {
+                LspEvent::ServerExited { pid, .. } => Some(pid),
+                _ => None,
+            })
+        {
+            break pid;
+        }
+        assert!(
+            Instant::now() < until,
+            "no exit event for the timed-out server"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        !aft::bash_background::process::is_process_alive(pid),
+        "timeout left the first server alive at pid {pid}"
     );
     // The short timeout and the silent server only provoke the first failure.
     // Later children answer `initialize` under the normal handshake budget, so
@@ -2306,7 +2338,7 @@ fn transient_handshake_timeout_on_file_events_is_retried_after_backoff_window() 
 
     // Every file event inside the window replays the failure.
     for _ in 0..5 {
-        offset.fetch_add(5_000, Ordering::SeqCst);
+        offset.fetch_add(300, Ordering::SeqCst);
         let replay = crate::test_helpers::settled_lsp(&mut manager, |startup_manager| {
             startup_manager.ensure_server_for_file_detailed(&lib_rs, &Config::default())
         });
@@ -2318,7 +2350,7 @@ fn transient_handshake_timeout_on_file_events_is_retried_after_backoff_window() 
         "no spawn inside the window"
     );
 
-    offset.fetch_add(5_000, Ordering::SeqCst);
+    offset.fetch_add(500, Ordering::SeqCst);
     let retried = crate::test_helpers::settled_lsp(&mut manager, |startup_manager| {
         startup_manager.ensure_server_for_file_detailed(&main_rs, &Config::default())
     });
