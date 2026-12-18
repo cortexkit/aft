@@ -94,15 +94,24 @@ export interface AftProjectTransport {
   ): Promise<ToolCallResult>;
   getCwd(): string;
   getCachedStatus(): StatusSnapshot | null;
-  cacheStatusSnapshot(snapshot: StatusSnapshot): void;
+  cacheStatusSnapshot(snapshot: StatusSnapshot, expectedToken?: unknown): void;
   /**
-   * Optional monotonic connection/process generation for guarding status-cache
-   * writes against late replies from a superseded connection.
+   * Optional opaque identity token representing the current concrete
+   * transport + connection/process/root generation for guarding status-cache
+   * writes against late replies across reconnects or transport replacements.
    */
-  getStatusCacheEpoch?(): number;
+  getStatusCacheToken?(): unknown;
   /**
-   * Optional startup readiness hint: true while a newly spawned standalone
-   * process is still completing its initial configure handshake.
+   * Optional startup readiness hint for standalone bridges:
+   * - `"not_started"` — child is not live, or an idle crash-respawned child is
+   *   sitting unconfigured with no configure work in flight;
+   * - `"starting"` — initial configure is actively in flight;
+   * - `"ready"` — transport is configured / connected and ready to serve status.
+   */
+  getStartupState?(): "not_started" | "starting" | "ready";
+  /**
+   * Optional startup readiness hint: true while a standalone child process is
+   * actively executing its initial configure handshake.
    */
   isStarting?(): boolean;
 }

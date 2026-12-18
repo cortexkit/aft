@@ -291,6 +291,12 @@ export class BridgePool implements AftTransportPool {
             this.notifyBridgeActivation(key);
           }
         },
+        onProcessLost: (lostBridge) => {
+          this.bridgeOptions.onProcessLost?.(lostBridge);
+          if (this.bridges.get(key)?.bridge === lostBridge) {
+            this.notifyBridgeEviction(key);
+          }
+        },
       },
       mergedOverrides,
       this.editSlotSurvivesCaptured ? this.editSlotSurvives : undefined,
@@ -335,8 +341,7 @@ export class BridgePool implements AftTransportPool {
     };
   }
 
-  private removeBridge(root: string): void {
-    if (!this.bridges.delete(root)) return;
+  private notifyBridgeEviction(root: string): void {
     for (const listener of [...this.evictionListeners]) {
       try {
         listener(root);
@@ -346,6 +351,11 @@ export class BridgePool implements AftTransportPool {
         );
       }
     }
+  }
+
+  private removeBridge(root: string): void {
+    if (!this.bridges.delete(root)) return;
+    this.notifyBridgeEviction(root);
   }
 
   /** Periodic pool maintenance: retire updated binaries and evict idle bridges. */

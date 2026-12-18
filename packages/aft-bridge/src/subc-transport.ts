@@ -1280,7 +1280,9 @@ function reliftReply(reply: unknown): Record<string, unknown> {
  */
 class SubcTransport implements AftProjectTransport {
   private cachedStatus: StatusSnapshot | null = null;
-  private cachedStatusEpoch = 0;
+  private cachedStatusToken: object | null = null;
+  private connectionToken: object | null = null;
+  private connectionTokenEpoch = 0;
 
   constructor(
     private readonly pool: SubcTransportPool,
@@ -1301,26 +1303,46 @@ class SubcTransport implements AftProjectTransport {
     return this.pool.getConcretePoolId();
   }
 
-  getStatusCacheEpoch(): number {
-    return this.pool.getClientConnectionEpoch();
+  private currentStatusCacheToken(): object | null {
+    const epoch = this.pool.getClientConnectionEpoch();
+    if (epoch === 0) {
+      this.connectionToken = null;
+      this.connectionTokenEpoch = 0;
+      return null;
+    }
+    if (!this.pool.isFacadeCurrentForStatusCache(this.projectRoot, this.generation)) {
+      return null;
+    }
+    if (this.connectionToken === null || this.connectionTokenEpoch !== epoch) {
+      this.connectionToken = {};
+      this.connectionTokenEpoch = epoch;
+    }
+    return this.connectionToken;
+  }
+
+  getStatusCacheToken(): object | null {
+    return this.currentStatusCacheToken();
   }
 
   getCachedStatus(): StatusSnapshot | null {
-    const epoch = this.pool.getClientConnectionEpoch();
-    if (epoch === 0 || this.cachedStatusEpoch !== epoch) return null;
+    const token = this.currentStatusCacheToken();
+    if (token === null || this.cachedStatusToken !== token) return null;
     return this.cachedStatus;
   }
 
-  cacheStatusSnapshot(snapshot: StatusSnapshot): void {
-    const epoch = this.pool.getClientConnectionEpoch();
-    if (epoch === 0) return;
+  cacheStatusSnapshot(snapshot: StatusSnapshot, expectedToken?: unknown): void {
+    const token = this.currentStatusCacheToken();
+    if (token === null) return;
+    if (expectedToken !== undefined && expectedToken !== token) return;
     this.cachedStatus = snapshot;
-    this.cachedStatusEpoch = epoch;
+    this.cachedStatusToken = token;
   }
 
   clearCachedStatus(): void {
     this.cachedStatus = null;
-    this.cachedStatusEpoch = 0;
+    this.cachedStatusToken = null;
+    this.connectionToken = null;
+    this.connectionTokenEpoch = 0;
   }
 
   private identityFor(session: string | undefined): BindIdentity {
@@ -1839,6 +1861,20 @@ export class SubcTransportPool implements AftTransportPool {
   /** Monotonic connection epoch; 0 while no authenticated client is connected. */
   getClientConnectionEpoch(): number {
     return this.client && !this.shuttingDown ? this.clientConnectionEpoch : 0;
+  }
+
+  /** True when `facade` still owns the current live root generation in this pool. */
+  isFacadeCurrentForStatusCache(
+    root: CanonicalRootPath,
+    generation: RootGeneration | undefined,
+  ): boolean {
+    if (!this.client || this.shuttingDown) return false;
+    const current = this.transports.get(root);
+    if (!current || current.getGeneration() !== generation) return false;
+    if (this.lifecycleEnabled()) {
+      return this.isCurrentLiveGeneration(root, generation);
+    }
+    return true;
   }
 
   private makeFacade(root: CanonicalRootPath, generation?: RootGeneration): SubcTransport {

@@ -204,12 +204,15 @@ export function registerAftRpc(
     const wrappedBridges = new WeakMap<object, AftProjectTransport>();
     let disposed = false;
     let registration!: RpcRegistration;
+    const resolveRootState = (
+      bridge: AftProjectTransport | null,
+    ): "not_started" | "starting" | "ready" => {
+      if (!bridge) return "not_started";
+      if (bridge.getStartupState) return bridge.getStartupState();
+      return bridge.isStarting?.() ? "starting" : "ready";
+    };
     const initialBridge = pool.getActiveBridgeForRoot(root);
-    let rootState: "not_started" | "starting" | "ready" = !initialBridge
-      ? "not_started"
-      : initialBridge.isStarting?.()
-        ? "starting"
-        : "ready";
+    let rootState: "not_started" | "starting" | "ready" = resolveRootState(initialBridge);
 
     const emit = async (
       name: keyof typeof AftRpc.events,
@@ -251,16 +254,19 @@ export function registerAftRpc(
       if (disposed) return;
       const resolved =
         activeBridge !== undefined ? activeBridge : pool.getActiveBridgeForRoot(root);
-      if (!resolved) {
-        rootState = "not_started";
+      const nextState = resolveRootState(resolved);
+      if (nextState === "not_started") {
         clearObservedBridge();
+        if (rootState !== "not_started") {
+          rootState = "not_started";
+          void emit("statusInvalidated", {}).catch(() => {});
+        }
         return;
       }
       observeBridge(resolved);
-      const nextState: "starting" | "ready" = resolved.isStarting?.() ? "starting" : "ready";
       if (rootState === nextState) return;
       rootState = nextState;
-      // When a Location transitions lazily from `not_started` -> `starting` or
+      // When a Location transitions between `not_started`, `starting`, and
       // `ready` (including Subc transports that do not expose `subscribeStatus`
       // and reconnects that reuse the same facade), broadcast a Location-wide
       // invalidation so every mounted footer/sidebar refreshes without remount.
@@ -298,44 +304,68 @@ export function registerAftRpc(
       return wrapped;
     };
 
-    const getStatus = (input: AftRpcSession): Effect.Effect<Record<string, unknown>, unknown> =>
-      Effect.suspend(() => {
-        const sessionID = input.sessionID || "rpc";
-        const bridge = pool.getActiveBridgeForRoot(root);
-        if (!bridge) {
-          rootState = "not_started";
-          clearObservedBridge();
-          return Effect.succeed(placeholderStatus("not_started"));
-        }
-        syncRootActivation(bridge);
-        if (bridge.isStarting?.()) {
-          return Effect.succeed(placeholderStatus("starting"));
-        }
+    const getStatus = (input: AftRpcSession): Effect.Effect<Record<string, unknown>, unknown> => {
+      const readStatus = (
+        allowRetryOnReplacement: boolean,
+      ): Effect.Effect<Record<string, unknown>, unknown> =>
+        Effect.suspend(() => {
+          const sessionID = input.sessionID || "rpc";
+          const bridge = pool.getActiveBridgeForRoot(root);
+          const state = resolveRootState(bridge);
+          if (!bridge || state === "not_started") {
+            syncRootActivation(null);
+            return Effect.succeed(placeholderStatus("not_started"));
+          }
+          syncRootActivation(bridge);
+          if (state === "starting") {
+            return Effect.succeed(placeholderStatus("starting"));
+          }
 
-        const cached = bridge.getCachedStatus();
-        const cachedSessionID = cached ? sessionFromSnapshot(cached) : undefined;
-        if (cached && cachedSessionID === sessionID) {
-          return Effect.succeed({ success: true, ...cached });
-        }
-        const requestEpoch = bridge.getStatusCacheEpoch?.();
-        return Effect.tryPromise({
-          try: (signal) =>
-            bridge.send("status", { session_id: sessionID }, { abortSignal: signal }),
-          catch: (error) => error,
-        }).pipe(
-          Effect.tap((response) =>
-            Effect.sync(() => {
-              if (response.success === false) return;
-              // Guard against late responses from a superseded connection/child
-              // repopulating the new connection's status cache.
-              if (requestEpoch !== undefined && bridge.getStatusCacheEpoch?.() !== requestEpoch) {
-                return;
+          const cached = bridge.getCachedStatus();
+          const cachedSessionID = cached ? sessionFromSnapshot(cached) : undefined;
+          if (cached && cachedSessionID === sessionID) {
+            return Effect.succeed({ success: true, ...cached });
+          }
+          const requestToken = bridge.getStatusCacheToken ? bridge.getStatusCacheToken() : bridge;
+          return Effect.tryPromise({
+            try: (signal) =>
+              bridge.send("status", { session_id: sessionID }, { abortSignal: signal }),
+            catch: (error) => error,
+          }).pipe(
+            Effect.flatMap((response) => {
+              const currentBridge = pool.getActiveBridgeForRoot(root);
+              const currentToken = currentBridge
+                ? currentBridge.getStatusCacheToken
+                  ? currentBridge.getStatusCacheToken()
+                  : currentBridge
+                : null;
+              const isCurrentGeneration =
+                currentBridge !== null &&
+                currentBridge === bridge &&
+                requestToken != null &&
+                currentToken === requestToken;
+              if (!isCurrentGeneration) {
+                // The transport/connection/root generation changed while this
+                // status request was in flight. Discard the stale reply instead
+                // of caching or returning it; re-read once against the current
+                // generation (or return the current placeholder if inactive).
+                if (allowRetryOnReplacement) {
+                  return readStatus(false);
+                }
+                const currentState = resolveRootState(currentBridge);
+                return Effect.succeed(
+                  placeholderStatus(currentState === "starting" ? "starting" : "not_started"),
+                );
               }
-              bridge.cacheStatusSnapshot(response);
+              if (response.success !== false) {
+                currentBridge.cacheStatusSnapshot(response, requestToken);
+              }
+              return Effect.succeed(response);
             }),
-          ),
-        );
-      });
+          );
+        });
+      return readStatus(true);
+    };
 
     const ownsSession = async (sessionID: string): Promise<boolean> => {
       if (
@@ -531,10 +561,7 @@ export function registerAftRpc(
     });
     const unsubscribeEvictions = pool.subscribeBridgeEvictions?.((evictedRoot) => {
       if (disposed || !matchesLocationRoot(evictedRoot)) return;
-      if (!pool.getActiveBridgeForRoot(root)) {
-        rootState = "not_started";
-        clearObservedBridge();
-      }
+      syncRootActivation();
     });
 
     const removeNotificationSink = registerNotificationSink({
