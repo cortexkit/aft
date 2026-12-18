@@ -1175,6 +1175,10 @@ fn consent_scope_nested_file_still_offers_directory() {
     // The root-alias scan limiter is process-wide; serialize with every
     // other consent test that can reach it.
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
+    // A probe that misses the 250 ms production deadline falls back to the
+    // file alone; a slow Windows runner did that once. This test is about the
+    // directory offer, not the deadline.
+    let _probe_budget = DirectoryScopeProbeBudgetOverride::generous();
     let dir = fixture_dir();
     let parent = dir.path().join("nested/src");
     std::fs::create_dir_all(&parent).unwrap();
