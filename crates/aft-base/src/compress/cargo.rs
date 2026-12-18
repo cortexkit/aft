@@ -3,6 +3,12 @@ use crate::compress::generic::{floor_char_boundary, GenericCompressor};
 use crate::compress::line_cut::ensure_final_lines;
 use crate::compress::{CompressionResult, Compressor};
 
+mod failure_groups;
+mod failure_report;
+
+use self::failure_groups::{group_failures, is_repeat_line, panic_line, FailureGroup};
+use self::failure_report::{read_failures, Failure};
+
 pub struct CargoCompressor;
 
 impl Compressor for CargoCompressor {
@@ -22,7 +28,9 @@ impl Compressor for CargoCompressor {
         let subcommand = cargo_subcommand(command);
         let summarize_build = subcommand.as_deref() == Some("build") && exit_code == Some(0);
         if !summarize_build {
-            if let Some(raw) = short_output_passthrough(output) {
+            if let Some(raw) = short_output_passthrough(output).filter(|_| {
+                subcommand.as_deref() != Some("test") || !can_group_short_output(output)
+            }) {
                 return raw;
             }
         }
@@ -42,7 +50,9 @@ impl Compressor for CargoCompressor {
         output: &str,
         exit_code: Option<i64>,
     ) -> CompressionResult {
-        if let Some(raw) = short_output_passthrough(output) {
+        if let Some(raw) =
+            short_output_passthrough(output).filter(|_| !can_group_short_output(output))
+        {
             return raw;
         }
         compress_test(output, exit_code)
@@ -62,6 +72,17 @@ fn is_cargo_test_signature_line(line: &str) -> bool {
     line.starts_with("test result:")
         || line.starts_with("failures:")
         || (line.starts_with("---- ") && line.ends_with(" stdout ----"))
+}
+
+fn can_group_short_output(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.starts_with("test result: FAILED."))
+        && output
+            .lines()
+            .filter_map(libtest_stdout_name)
+            .nth(1)
+            .is_some()
 }
 
 fn cargo_subcommand(command: &str) -> Option<String> {
@@ -310,6 +331,7 @@ const CARGO_STATUS_VERBS: &[&str] = &[
     "Fresh",
     "Locking",
     "Running",
+    "Unpacking",
     "Updating",
 ];
 
@@ -517,78 +539,45 @@ fn compress_test(output: &str, exit_code: Option<i64>) -> CompressionResult {
         );
     }
 
-    let mut sections = Vec::new();
+    let (failures, consumed) =
+        read_failures(&lines, &failure_headers, &successes).select_excerpts();
+    let names: Vec<_> = failures.iter().map(|failure| failure.name).collect();
     let mut summary = Vec::new();
     let mut failed_verdicts = Vec::new();
     let mixed = successes.iter().any(|success| *success)
         || lines
             .iter()
             .any(|line| line.trim_start().starts_with("test result: ok."));
-    let mut names = Vec::new();
-    let mut seen_names = std::collections::HashSet::new();
-    let mut in_failure_list = false;
     let mut warnings = 0;
-    let mut index = 0usize;
-    while index < lines.len() {
-        let line = lines[index];
+    for (index, &line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
         if successes[index] {
             summary.push(line);
-            in_failure_list = false;
-            index += 1;
+        } else if consumed[index] {
             continue;
-        }
-        if failure_headers[index] {
-            in_failure_list = true;
-            index += 1;
-            continue;
-        }
-        if let Some(name) = failure_name(trimmed.trim_end(), in_failure_list) {
-            if seen_names.insert(name) {
-                names.push(name);
+        } else {
+            if trimmed.starts_with("warning:") {
+                warnings += 1;
             }
-            if libtest_stdout_name(line).is_none() {
-                index += 1;
-                continue;
+            if mixed && trimmed.starts_with("test result: FAILED.") {
+                failed_verdicts.push(line);
+            } else if !noise[index] {
+                summary.push(line);
             }
-        } else if !trimmed.is_empty() {
-            in_failure_list = false;
         }
-
-        if libtest_stdout_name(line).is_some() {
-            let start = index;
-            while index < lines.len() {
-                index += 1;
-                if index < lines.len()
-                    && (libtest_stdout_name(lines[index]).is_some()
-                        || lines[index].trim_start().starts_with("test result:")
-                        || failure_headers[index]
-                        || successes[index])
-                {
-                    break;
-                }
-            }
-            sections.push(&lines[start..index]);
-            in_failure_list = false;
-            continue;
-        }
-
-        if trimmed.starts_with("warning:") {
-            warnings += 1;
-        }
-        if trimmed.starts_with("test result:") {
-            // A new test binary may report the same name as an earlier one.
-            seen_names.clear();
-        }
-        if mixed && trimmed.starts_with("test result: FAILED.") {
-            failed_verdicts.push(line);
-        } else if !noise[index] {
-            summary.push(line);
-        }
-        index += 1;
     }
 
+    let groups = group_failures(&failures);
+    let grouped_names: std::collections::HashSet<_> = groups
+        .iter()
+        .flat_map(|group| group.repeats.iter().copied())
+        .collect();
     let list = format!("failures:\n    {}", names.join("\n    "));
+    let repeated_name_bytes = names
+        .iter()
+        .filter(|name| grouped_names.contains(*name))
+        .map(|name| name.len() + "\n    ".len())
+        .sum::<usize>();
     let prioritize = !failed_verdicts.is_empty();
     // Successful test binaries can print more than the entire preview.
     // Keep that context after the failure and out of its detail budget.
@@ -609,8 +598,7 @@ fn compress_test(output: &str, exit_code: Option<i64>) -> CompressionResult {
         verdict_at..verdict_at,
         std::iter::once(list.as_str()).chain(failed_verdicts),
     );
-    let summary =
-        append_cargo_test_total(CompressionResult::new(summary.join("\n")), total.as_deref());
+    let summary = summary.join("\n");
     // Moving the failed verdict to the front must not restore a duplicate
     // verdict at the end if it was already the command's last line.
     let text = if prioritize
@@ -619,20 +607,40 @@ fn compress_test(output: &str, exit_code: Option<i64>) -> CompressionResult {
             .rfind(|line| !line.trim().is_empty())
             .is_some_and(|last| last.trim_start().starts_with("test result: FAILED."))
     {
-        summary.text
+        summary
     } else {
-        ensure_final_lines(output, &summary.text)
+        ensure_final_lines(output, &summary)
+    };
+    // Compare the input and summary endings before adding the aggregate: the
+    // aggregate is not an input line and would restore a verdict already kept.
+    let text = match total.as_deref() {
+        Some(total) => insert_cargo_test_total(&text, total),
+        None => text,
     };
     let reserved = if prioritize {
         failure_bytes
     } else {
         text.len()
     };
-    let (details, dropped) = bounded_failure_sections(&sections, reserved);
+    // Reserve room for the first panic before counting the names its group line
+    // can replace. If a group doesn't fit, keep all its names in the list.
+    let (mut details, mut dropped, mut elided) =
+        bounded_failure_sections(&groups, reserved.saturating_sub(repeated_name_bytes));
+    if details.is_empty() && list.len() >= FAILURE_DETAIL_BYTES / 2 {
+        // The name list can be longer than the soft cap on its own. A preview
+        // that must go over the cap for names should still explain the failure.
+        (details, dropped, elided) =
+            bounded_failure_sections(&groups, reserved.saturating_sub(list.len()));
+    }
     let text = if details.is_empty() {
         text
     } else {
-        text.replacen(&list, &format!("{details}\n{list}"), 1)
+        let kept_names: Vec<_> = names
+            .into_iter()
+            .filter(|name| !elided.contains(name))
+            .collect();
+        let replacement = format!("{details}\nfailures:\n    {}", kept_names.join("\n    "));
+        text.replacen(&list, &replacement, 1)
     };
     let mut drops = std::collections::BTreeMap::new();
     if warnings > 0 {
@@ -657,13 +665,18 @@ const FAILURE_DETAIL_LINES: usize = 20;
 }
 const FAILURE_DETAIL_BYTES: usize = super::caps::COMPLETION_FAILURE_TAIL_BYTES;
 
-fn bounded_failure_sections(sections: &[&[&str]], summary_bytes: usize) -> (String, usize) {
+fn bounded_failure_sections<'a>(
+    groups: &[FailureGroup<'a, '_>],
+    summary_bytes: usize,
+) -> (String, usize, std::collections::HashSet<&'a str>) {
     let mut remaining_bytes = FAILURE_DETAIL_BYTES.saturating_sub(summary_bytes + 1);
     let mut remaining_lines = FAILURE_DETAIL_LINES;
     let mut kept = Vec::new();
     let mut dropped = 0;
-    for section in sections {
-        let panic = section.iter().position(|line| line.contains("panicked at"));
+    let mut elided = std::collections::HashSet::new();
+    for group in groups {
+        let section = group.section;
+        let panic = panic_line(section);
         let start = panic.unwrap_or(1);
         let mut body: Vec<&str> = section[start..]
             .iter()
@@ -679,7 +692,10 @@ fn bounded_failure_sections(sections: &[&[&str]], summary_bytes: usize) -> (Stri
         let mut bytes = section[0].len() + 1;
         // A panic location alone does not explain why the assertion failed.
         // Keep the header and the first two body lines together, or omit them.
-        let minimum = body.len().min(2);
+        let split_location = body
+            .first()
+            .is_some_and(|line| line.trim_end().ends_with(" panicked at"));
+        let minimum = body.len().min(if split_location { 3 } else { 2 });
         let mut minimum_bytes = bytes
             + body[..minimum]
                 .iter()
@@ -687,11 +703,17 @@ fn bounded_failure_sections(sections: &[&[&str]], summary_bytes: usize) -> (Stri
                 .sum::<usize>();
         let shortened;
         let mut clipped = false;
-        if panic.is_some() && minimum == 2 && minimum_bytes > remaining_bytes {
+        let repeat_line = group.repeat_line().filter(|line| {
+            remaining_lines > minimum + 1 && minimum_bytes + line.len() < remaining_bytes
+        });
+        let repeat_bytes = repeat_line.as_ref().map_or(0, |line| line.len() + 1);
+        let section_bytes = remaining_bytes - repeat_bytes;
+        let section_lines = remaining_lines - usize::from(repeat_line.is_some());
+        if panic.is_some() && minimum >= 2 && minimum_bytes > section_bytes {
             // A long assertion message should not hide the panic location or
             // the start of the message. Keep the existing inline byte marker.
-            let message = body[1];
-            let room = remaining_bytes.saturating_sub(bytes + body[0].len() + 2);
+            let message = body[minimum - 1];
+            let room = section_bytes.saturating_sub(minimum_bytes - message.len());
             let marker_len = "...<truncated  bytes>...".len() + message.len().ilog10() as usize + 1;
             let end = floor_char_boundary(message, room.saturating_sub(marker_len));
             if end > 0 {
@@ -701,18 +723,19 @@ fn bounded_failure_sections(sections: &[&[&str]], summary_bytes: usize) -> (Stri
                     message.len() - end
                 );
                 minimum_bytes = minimum_bytes - message.len() + shortened.len();
-                body[1] = &shortened;
+                body[minimum - 1] = &shortened;
                 clipped = true;
             }
         }
-        if remaining_lines < minimum + 1 || remaining_bytes < minimum_bytes {
+        dropped += group.repeats.len();
+        if section_lines < minimum + 1 || section_bytes < minimum_bytes {
             dropped += 1;
             continue;
         }
         for line in &body {
             if candidate.len() == FAILURE_SECTION_LINES
-                || candidate.len() == remaining_lines
-                || bytes + line.len() + 1 > remaining_bytes
+                || candidate.len() == section_lines
+                || bytes + line.len() + 1 > section_bytes
             {
                 break;
             }
@@ -725,20 +748,35 @@ fn bounded_failure_sections(sections: &[&[&str]], summary_bytes: usize) -> (Stri
         remaining_lines -= candidate.len();
         remaining_bytes -= bytes;
         kept.extend(candidate.into_iter().map(str::to_owned));
+        if let Some(line) = repeat_line {
+            remaining_lines -= 1;
+            remaining_bytes -= repeat_bytes;
+            kept.push(line);
+            elided.extend(group.repeats.iter().copied());
+        }
     }
-    (kept.join("\n"), dropped)
+    (kept.join("\n"), dropped, elided)
 }
 
 test_support_visibility! {
 pub(super) fn failure_summary_preserved(raw: &str, compressed: &str) -> bool {
-    let raw_counts = failure_name_counts(raw);
-    let compressed_counts = failure_name_counts(compressed);
-    if raw_counts.is_empty()
-        || raw_counts.iter().any(|(name, views)| {
-            compressed_counts.get(name).map_or(0, |counts| counts[2]) < *views.iter().max().unwrap()
-        })
-    {
+    let lines: Vec<_> = raw.lines().collect();
+    let headers = failure_list_headers(&lines);
+    let successes = success_output_mask(&lines, &headers);
+    let (failures, _) = read_failures(&lines, &headers, &successes).select_excerpts();
+    if failures.is_empty() {
         return false;
+    }
+    let mut remaining = listed_failure_counts(compressed);
+    let mut grouped = accounted_for_by_group_lines(&failures, compressed);
+    for failure in failures {
+        if grouped.remove(failure.name) {
+            continue;
+        }
+        match remaining.get_mut(failure.name) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => return false,
+        }
     }
     let mut saw_result = false;
     let compressed_lines: std::collections::HashSet<_> =
@@ -753,6 +791,41 @@ pub(super) fn failure_summary_preserved(raw: &str, compressed: &str) -> bool {
     }
     saw_result && compressed_lines.contains("failures:")
 }
+}
+
+fn accounted_for_by_group_lines<'a>(
+    failures: &[Failure<'a, '_>],
+    compressed: &str,
+) -> std::collections::HashSet<&'a str> {
+    let mut grouped = std::collections::HashSet::new();
+    if !compressed.lines().any(is_repeat_line) {
+        return grouped;
+    }
+    let mut by_header = std::collections::HashMap::new();
+    let mut current_header = None;
+    for line in compressed.lines() {
+        if libtest_stdout_name(line).is_some() {
+            current_header = Some(line);
+        } else if matches!(line, "failures:" | "successes:")
+            || line.trim_start().starts_with("test result:")
+        {
+            current_header = None;
+        } else if is_repeat_line(line) {
+            // A generated group line follows the representative block, not a
+            // failure list or a successful test's captured output.
+            if let Some(header) = current_header.take() {
+                by_header.insert(header, line);
+            }
+        }
+    }
+    for group in group_failures(failures) {
+        if let Some(line) = by_header.get(group.section[0]) {
+            if group.repeat_line().as_deref() == Some(*line) {
+                grouped.extend(group.repeats);
+            }
+        }
+    }
+    grouped
 }
 
 // Libtest introduces stdout sections with a header, then repeats the header
@@ -813,30 +886,14 @@ fn success_output_mask(lines: &[&str], failure_headers: &[bool]) -> Vec<bool> {
         .collect()
 }
 
-fn failure_name_counts(output: &str) -> std::collections::HashMap<&str, [usize; 3]> {
+fn listed_failure_counts(output: &str) -> std::collections::HashMap<&str, usize> {
     let lines: Vec<_> = output.lines().collect();
     let headers = failure_list_headers(&lines);
     let successes = success_output_mask(&lines, &headers);
-    let mut counts = std::collections::HashMap::<_, [usize; 3]>::new();
-    let mut in_list = false;
-    for (index, line) in lines.iter().enumerate() {
-        if successes[index] {
-            in_list = false;
-            continue;
-        }
-        let trimmed = line.trim();
-        if headers[index] {
-            in_list = true;
-            continue;
-        }
-        if let Some(name) = failure_name(trimmed, in_list) {
-            let kind = failure_name_kind(trimmed);
-            if kind == 1 {
-                in_list = false;
-            }
-            counts.entry(name).or_default()[kind] += 1;
-        } else if !trimmed.is_empty() {
-            in_list = false;
+    let mut counts = std::collections::HashMap::new();
+    for failure in read_failures(&lines, &headers, &successes).occurrences {
+        if failure.listed {
+            *counts.entry(failure.name).or_default() += 1;
         }
     }
     counts
@@ -845,7 +902,7 @@ fn failure_name_counts(output: &str) -> std::collections::HashMap<&str, [usize; 
 // Status, stdout header and final list are three views of each failure,
 // not three occurrences. The summary must list each reported occurrence.
 fn failure_name_kind(line: &str) -> usize {
-    if line.starts_with("test ") || is_nextest_verdict(line) {
+    if line.starts_with("test ") || is_nextest_verdict(line) || quiet_failure_name(line).is_some() {
         0
     } else if line.starts_with("---- ") {
         1
@@ -874,6 +931,13 @@ fn insert_cargo_test_total(output: &str, total: &str) -> String {
     lines.join("\n")
 }
 
+fn cargo_test_binary_header(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    (is_cargo_status_line(line)
+        && (trimmed.starts_with("Running ") || trimmed.starts_with("Doc-tests ")))
+    .then_some(trimmed)
+}
+
 enum LibtestEvent {
     Start(usize),
     Result([Option<usize>; 4]),
@@ -898,30 +962,38 @@ impl LibtestEvent {
 }
 
 fn libtest_result_count(counts: &[Option<usize>; 4]) -> Option<usize> {
-    let &[passed, failed, ignored, measured] = counts;
-    passed?
-        .checked_add(failed?)?
-        .checked_add(ignored?)?
-        .checked_add(measured.unwrap_or(0))
+    let &[passed, failed, ignored, _] = counts;
+    passed?.checked_add(failed?)?.checked_add(ignored?)
 }
 
 fn cargo_test_total_line(lines: &[&str], successes: &[bool]) -> Option<String> {
     let mut open_starts = Vec::new();
     let mut verdicts = Vec::new();
+    let mut current_binary = None;
     for (index, line) in lines.iter().enumerate() {
         if successes[index] {
             continue;
         }
+        if let Some(binary) = cargo_test_binary_header(line) {
+            current_binary = Some(binary);
+        }
         match LibtestEvent::parse(line) {
-            Some(LibtestEvent::Start(count)) => open_starts.push((count, index)),
+            Some(LibtestEvent::Start(count)) => {
+                open_starts.push((count, index, current_binary));
+            }
             Some(LibtestEvent::Result(counts)) => {
                 let start = libtest_result_count(&counts).and_then(|reported| {
                     let at = open_starts
                         .iter()
-                        .rposition(|&(count, _)| count == reported)?;
-                    Some(open_starts.remove(at).1)
+                        .rposition(|&(count, _, _)| count == reported)?;
+                    let (_, index, binary) = open_starts.remove(at);
+                    Some((index, binary))
                 });
                 verdicts.push((index, start, counts));
+                // A later libtest start without a new Cargo header may be a
+                // quiet binary, or a launcher whose status arrives late. Do
+                // not attribute it to the previous binary by default.
+                current_binary = None;
             }
             None => {}
         }
@@ -933,17 +1005,29 @@ fn cargo_test_total_line(lines: &[&str], successes: &[bool]) -> Option<String> {
     let mut ignored = 0usize;
     let mut binaries = 0usize;
     let mut unparsed_binaries = 0usize;
+    let mut result_binaries = std::collections::HashSet::new();
 
     // Scan backwards so only runs with a later verdict can enclose this one.
     // An unmatched start is not enough to prove that a verdict was nested.
     let mut earliest_later_start = lines.len();
     for (index, start, counts) in verdicts.into_iter().rev() {
+        // Check pairing before nested filtering: a nested result still needs
+        // its own start, even though its counts are not summed separately.
+        let Some((start_index, binary)) = start else {
+            return None;
+        };
         let nested = earliest_later_start < index;
-        if let Some(start) = start {
-            earliest_later_start = earliest_later_start.min(start);
-        }
+        earliest_later_start = earliest_later_start.min(start_index);
         if nested {
             continue;
+        }
+        // Cargo's optional Running header is only additional evidence of a
+        // repeated excerpt; quiet cargo output still has enough pairing
+        // information.
+        if let Some(binary) = binary {
+            if !result_binaries.insert(binary) {
+                return None;
+            }
         }
         binaries += 1;
         match counts {
@@ -1125,33 +1209,41 @@ fn bounded_failure_verdict_lines(
             in_list = false;
             section_lines = 0;
         } else if failure_headers[index] {
+            in_list = in_section;
+            if in_list {
+                required.push(index);
+            }
             in_section = false;
-            in_list = true;
+            continue;
         } else if trimmed.starts_with("test result:")
             || trimmed.starts_with("cargo test total:")
             || trimmed.starts_with("error: test failed, to rerun")
         {
             in_section = false;
             in_list = false;
-        } else if in_list && !trimmed.is_empty() && failure_name(trimmed, true).is_none() {
-            in_list = false;
         }
         if trimmed.is_empty() {
             continue;
         }
         if in_section {
-            section_lines += 1;
+            section_lines += usize::from(!is_repeat_line(line));
             detail_lines += 1;
             if section_lines > FAILURE_SECTION_LINES || detail_lines > FAILURE_DETAIL_LINES {
                 return None;
             }
-        }
-        if in_section || in_list {
             bytes += line.len() + 1;
             if bytes > FAILURE_DETAIL_BYTES {
                 return None;
             }
             required.push(index);
+        } else if in_list {
+            // Names stay with their heading but do not spend the budget for
+            // the panic message and its surrounding detail.
+            if failure_name(trimmed, true).is_some() {
+                required.push(index);
+            } else {
+                in_list = false;
+            }
         }
     }
     (detail_lines > 0).then_some(required)
@@ -1167,11 +1259,19 @@ fn libtest_stdout_name(line: &str) -> Option<&str> {
     line.strip_prefix("---- ")?.strip_suffix(" stdout ----")
 }
 
+fn quiet_failure_name(line: &str) -> Option<&str> {
+    let name = line.strip_suffix(" --- FAILED")?;
+    (!name.is_empty() && !name.contains(char::is_whitespace)).then_some(name)
+}
+
 fn failure_name(line: &str, in_failure_list: bool) -> Option<&str> {
     if let Some(name) = line
         .strip_prefix("test ")
         .and_then(|line| line.strip_suffix(" ... FAILED"))
     {
+        return Some(name);
+    }
+    if let Some(name) = quiet_failure_name(line) {
         return Some(name);
     }
     if let Some(name) = libtest_stdout_name(line) {
@@ -1275,14 +1375,10 @@ mod tests {
             result.text
         );
         assert!(!result.text.lines().any(|line| line == "    not_a_test"));
-        assert_eq!(failure_name_counts(&raw).len(), 1);
+        assert_eq!(listed_failure_counts(&raw), [("tests::foo", 1)].into());
         assert_eq!(
-            failure_name_counts(&raw).get("tests::foo"),
-            Some(&[1, 1, 1])
-        );
-        assert_eq!(
-            failure_name_counts(&result.text).get("tests::foo"),
-            Some(&[0, 1, 1])
+            listed_failure_counts(&result.text),
+            [("tests::foo", 1)].into()
         );
         assert!(failure_summary_preserved(&raw, &result.text));
     }
@@ -1337,6 +1433,7 @@ mod tests {
             .iter()
             .any(|line| line.starts_with("expected one warm-pass summary")));
         assert!(kept.contains(&"failures:"));
+        assert!(kept.iter().any(|line| line.trim() == failed));
         assert!(!kept
             .iter()
             .any(|line| line.contains("---- account_routing::")
@@ -1355,6 +1452,105 @@ mod tests {
             result.text.len()
         );
         assert!(failure_summary_preserved(&raw, &result.text));
+    }
+
+    #[test]
+    fn cargo_test_ckdesk_groups_repeated_dacl_panics() {
+        // The capture retains 12 of the 46 failure blocks and the original
+        // Cargo verdict; the group count describes only the retained blocks.
+        let raw = include_str!("../../tests/fixtures/cargo_test_ckdesk_dacl.txt");
+        let registry = build_registry(builtin_filters::ALL, None, None);
+        let result = compress_with_registry_exit_code("cargo test", raw, Some(101), &registry);
+        let out = &result.text;
+
+        assert!(result.bounded_cargo_test_details);
+        assert_eq!(out.matches(" stdout ----").count(), 1, "{out}");
+        assert!(out.contains(
+            "shared_budget_race_held_apply_does_not_survive_the_same_pair_refresh stdout ----"
+        ));
+        assert!(out.contains(r#"Invalid { reason: "connection-file directory target/scratch\\shared-4688-0 is not owner-only: DACL grants access to another user or group" }"#));
+        let group = out.lines().find(|line| is_repeat_line(line)).unwrap();
+        assert!(group.starts_with("Same cause in 11 more tests: "));
+        assert!(group.ends_with(", and 9 more. The task's raw output lists all of them."));
+        assert!(group.contains(
+            "shared_budget_race_editing_back_to_the_current_amount_leaves_nothing_to_review"
+        ));
+        assert!(group
+            .contains("shared_budget_race_hover_hold_and_repeat_do_not_approve_an_extra_write"));
+        assert!(!out.contains(
+            "shared_budget_race_late_check_is_discarded_after_script_cover_or_owner_loss"
+        ));
+        assert!(!out.contains("Unpacking "));
+        assert!(!out.contains(" --- FAILED"));
+        assert!(out.contains("test result: FAILED. 2 passed; 46 failed; 2 ignored;"));
+        assert!(out.ends_with(
+            "error: test failed, to rerun pass `-p alfonso-desktop --bin alfonso-desktop`"
+        ));
+        assert!(out.len() <= FAILURE_DETAIL_BYTES);
+
+        let wrong_count = out.replace(
+            "Same cause in 11 more tests:",
+            "Same cause in 10 more tests:",
+        );
+        assert!(!failure_summary_preserved(raw, &wrong_count));
+    }
+
+    #[test]
+    fn cargo_test_groups_short_failure_output() {
+        let raw = "running 2 tests\nfailures:\n\n\
+            ---- first stdout ----\nthread 'first' panicked at lib.rs:1:2:\nrequest 41: access denied\n\n\
+            ---- second stdout ----\nthread 'second' panicked at lib.rs:3:4:\nrequest 73: access denied\n\n\
+            failures:\n    first\n    second\n\n\
+            test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        assert!(raw.len() < SHORT_OUTPUT_BYTES);
+        let compressed = CargoCompressor.compress_with_exit_code("cargo test", raw, Some(101));
+        assert!(compressed.text.contains(
+            "Same cause in 1 more tests: second. The task's raw output lists all of them."
+        ));
+        assert!(compressed.text.contains("request 41: access denied"));
+        assert!(!compressed.text.contains("request 73: access denied"));
+    }
+
+    #[test]
+    fn cargo_test_shows_distinct_causes_and_keeps_names_of_unshown_groups() {
+        let mut raw = String::from("running 6 tests\nfailures:\n");
+        for (index, reason) in [
+            "access denied",
+            "missing key",
+            "access denied",
+            "missing key",
+            "connection refused",
+            "connection refused",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            raw.push_str(&format!("---- case_{index} stdout ----\nthread 'case_{index}' panicked at src/lib.rs:5:{index}:\n"));
+            if index >= 4 {
+                // Leave no room for the last group's repeat line.
+                raw.push_str(&format!("{}\n", "x".repeat(FAILURE_DETAIL_BYTES)));
+            }
+            raw.push_str(&format!("request {index}: {reason}\n\n"));
+        }
+        raw.push_str("failures:\n    case_0\n    case_1\n    case_2\n    case_3\n    case_4\n    case_5\ntest result: FAILED. 0 passed; 6 failed; 0 ignored; 0 measured; 0 filtered out\n");
+        let out = compress_test(&raw, Some(101)).text;
+        let (details, names) = out.split_once("failures:\n").unwrap();
+        assert!(details.contains("request 0: access denied"), "{out}");
+        assert!(details.contains("request 1: missing key"), "{out}");
+        assert!(
+            details.contains("Same cause in 1 more tests: case_2."),
+            "{out}"
+        );
+        assert!(
+            details.contains("Same cause in 1 more tests: case_3."),
+            "{out}"
+        );
+        assert!(
+            !names.contains("case_2") && !names.contains("case_3"),
+            "{out}"
+        );
+        assert!(names.contains("    case_4\n    case_5\n"), "{out}");
+        assert!(failure_summary_preserved(&raw, &out));
     }
 
     #[test]
@@ -1434,6 +1630,256 @@ error: could not compile `demo` (lib test) due to 1 previous error
             "{}",
             result.text
         );
+    }
+
+    #[test]
+    fn cargo_test_total_omits_results_without_libtest_starts() {
+        let output = "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
+
+        let result = compress_test(output, Some(0));
+
+        assert_eq!(result.text, output.trim_end());
+        assert!(!result.text.contains("cargo test total:"));
+    }
+
+    #[test]
+    fn cargo_test_total_omits_mismatched_or_reused_libtest_starts() {
+        let mismatch = "running 2 tests\ntest result: ok. 1 passed; 0 failed; 0 ignored\nrunning 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored\n";
+        let reused = "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored\ntest result: ok. 1 passed; 0 failed; 0 ignored\nrunning 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored\n";
+        let measured_is_not_a_listed_test = "running 1 test\ntest result: ok. 0 passed; 0 failed; 0 ignored; 1 measured\nrunning 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored\n";
+        let nested_unmatched = "running 2 tests\ntest result: ok. 1 passed; 0 failed; 0 ignored\nrunning 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored\ntest result: ok. 2 passed; 0 failed; 0 ignored\nrunning 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored\n";
+
+        for output in [
+            mismatch,
+            reused,
+            measured_is_not_a_listed_test,
+            nested_unmatched,
+        ] {
+            let result = compress_test(output, Some(0));
+            assert!(
+                !result.text.contains("cargo test total:"),
+                "{}",
+                result.text
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_test_quiet_output_sums_paired_libtest_results() {
+        let output = "running 3 tests\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\nrunning 4 tests\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
+
+        let result = compress_test(output, Some(0));
+
+        assert!(result.text.lines().any(
+            |line| line == "cargo test total: 7 passed, 0 failed, 0 ignored across 2 binaries"
+        ));
+    }
+
+    #[test]
+    fn cargo_test_ckdesk_repeated_result_does_not_invent_a_total() {
+        let raw = include_str!("../../tests/fixtures/cargo_test_ckdesk_repeated_result.txt");
+        let registry = build_registry(builtin_filters::ALL, None, None);
+        let result = compress_with_registry_exit_code(
+            "ck motor run --platform macos",
+            raw,
+            Some(1),
+            &registry,
+        );
+        let out = &result.text;
+        let name = "queue::dropping_the_service_stops_every_renderer";
+
+        assert!(result.bounded_cargo_test_details, "{out}");
+        assert!(!out.contains("cargo test total:"), "{out}");
+        assert_eq!(
+            out.matches("test result: FAILED. 29 passed; 1 failed; 1 ignored;")
+                .count(),
+            2,
+            "{out}"
+        );
+        assert_eq!(out.matches(&format!("---- {name} stdout ----")).count(), 1);
+        assert_eq!(
+            out.lines()
+                .filter(|line| *line == format!("    {name}"))
+                .count(),
+            1,
+            "{out}"
+        );
+        assert!(out.contains("timeout: []; expected 2 running renderers"));
+        assert!(failure_summary_preserved(raw, out));
+    }
+
+    #[test]
+    fn cargo_test_repeated_excerpt_does_not_double_count_its_failure() {
+        let binary = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/example-123)\n",
+            "running 1 test\n",
+            "test example::fails ... FAILED\n",
+            "failures:\n\n",
+            "---- example::fails stdout ----\n",
+            "thread 'example::fails' panicked at src/lib.rs:2:3:\n",
+            "expected the renderer to stop\n\n",
+            "failures:\n    example::fails\n\n",
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+        );
+        let raw = binary.repeat(2);
+
+        let result = compress_test(&raw, Some(101));
+        let out = &result.text;
+
+        assert!(!out.contains("cargo test total:"), "{out}");
+        assert_eq!(out.matches("test result: FAILED.").count(), 2, "{out}");
+        assert_eq!(out.matches("---- example::fails stdout ----").count(), 1);
+        assert_eq!(
+            out.lines()
+                .filter(|line| *line == "    example::fails")
+                .count(),
+            1
+        );
+        assert!(failure_summary_preserved(&raw, out));
+
+        // A second invocation of the same executable can fail at the same
+        // assertion. Distinct verdicts are evidence that this is not a copy.
+        let rerun = binary.replace("finished in 0.01s", "finished in 0.02s");
+        let raw = format!("{binary}{rerun}");
+        let out = compress_test(&raw, Some(101)).text;
+        assert_eq!(
+            out.matches("---- example::fails stdout ----").count(),
+            2,
+            "{out}"
+        );
+        assert!(failure_summary_preserved(&raw, &out));
+    }
+
+    #[test]
+    fn cargo_test_keeps_same_name_in_separate_headerless_runs() {
+        // Cargo's runner headers go to stderr; a stdout capture has only the
+        // test-harness reports, even with multiple binaries and --no-fail-fast.
+        let run = |path, reason| {
+            format!(concat!(
+                "\nrunning 1 test\n",
+                "test tests::opens_config ... FAILED\n\n",
+                "failures:\n\n",
+                "---- tests::opens_config stdout ----\n\n",
+                "thread 'tests::opens_config' panicked at {}:12:5:\n",
+                "{}\n\n\n",
+                "failures:\n    tests::opens_config\n\n",
+                "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+            ), path, reason)
+        };
+        let first = run("src/lib.rs", "could not read the default configuration");
+        let second = run("tests/cli.rs", "missing configuration did not exit");
+        let registry = build_registry(builtin_filters::ALL, None, None);
+
+        // Two binaries can also compile the same test from a shared source file.
+        for (next, reason) in [
+            (&second, "missing configuration did not exit"),
+            (&first, "could not read the default configuration"),
+        ] {
+            let raw = format!("{first}{next}");
+            let result = compress_with_registry_exit_code(
+                "cargo test --no-fail-fast",
+                &raw,
+                Some(101),
+                &registry,
+            );
+            let out = &result.text;
+            assert!(result.bounded_cargo_test_details, "{out}");
+            assert_eq!(
+                listed_failure_counts(out).get("tests::opens_config"),
+                Some(&2),
+                "{out}"
+            );
+            assert_eq!(
+                out.matches("---- tests::opens_config stdout ----").count(),
+                2,
+                "{out}"
+            );
+            assert!(
+                out.contains("could not read the default configuration"),
+                "{out}"
+            );
+            assert!(out.contains(reason), "{out}");
+            assert!(failure_summary_preserved(&raw, out));
+            assert!(!failure_summary_preserved(&raw, &first));
+        }
+    }
+
+    #[test]
+    fn cargo_test_groups_same_cause_across_repeated_excerpts() {
+        let run = concat!(
+            "     Running tests/worker.rs (target/debug/deps/worker-99b8703961eee412)\n\n",
+            "running 2 tests\n",
+            "test stops_on_cancel ... FAILED\n",
+            "test stops_on_shutdown ... FAILED\n\n",
+            "failures:\n\n",
+            "---- stops_on_cancel stdout ----\n\n",
+            "thread 'stops_on_cancel' (29004) panicked at tests/worker.rs:17:5:\n",
+            "worker did not stop after 30 seconds\n\n\n",
+            "---- stops_on_shutdown stdout ----\n\n",
+            "thread 'stops_on_shutdown' (29005) panicked at tests/worker.rs:29:5:\n",
+            "worker did not stop after 60 seconds\n\n\n",
+            "failures:\n    stops_on_cancel\n    stops_on_shutdown\n\n",
+            "test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 60.00s\n\n",
+            "error: test failed, to rerun pass `--test worker`\n",
+        );
+        let raw = format!("{run}\n=== Linux failed; the end of its output:\n{run}");
+        let registry = build_registry(builtin_filters::ALL, None, None);
+
+        let result = compress_with_registry_exit_code("run-tests", &raw, Some(1), &registry);
+        let out = &result.text;
+        assert!(result.bounded_cargo_test_details, "{out}");
+        assert_eq!(out.matches(" stdout ----").count(), 1, "{out}");
+        assert!(out.contains("Same cause in 1 more tests: stops_on_shutdown. The task's raw output lists all of them."), "{out}");
+        assert!(failure_summary_preserved(&raw, out));
+    }
+
+    #[test]
+    fn cargo_test_groups_parent_failures_across_child_run() {
+        let parent_start = concat!(
+            "     Running tests/config.rs (target/debug/deps/config-99b8703961eee412)\n\n",
+            "running 3 tests\n",
+            "test opens_config ... FAILED\n\n",
+        );
+        let child = concat!(
+            "running 1 test\n",
+            "test validates_fixture ... FAILED\n\n",
+            "failures:\n\n",
+            "---- validates_fixture stdout ----\n\n",
+            "thread 'validates_fixture' (14810) panicked at tests/child.rs:12:5:\n",
+            "invalid fixture format\n\n\n",
+            "failures:\n    validates_fixture\n\n",
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+        );
+        let parent_end = concat!(
+            "test runs_child_harness ... ok\n",
+            "test reads_config ... FAILED\n\n",
+            "failures:\n\n",
+            "---- opens_config stdout ----\n\n",
+            "thread 'opens_config' (14806) panicked at tests/config.rs:17:5:\n",
+            "could not read the default configuration\n\n\n",
+            "---- reads_config stdout ----\n\n",
+            "thread 'reads_config' (14807) panicked at tests/config.rs:29:5:\n",
+            "could not read the default configuration\n\n\n",
+            "failures:\n    opens_config\n    reads_config\n\n",
+            "test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n",
+            "error: test failed, to rerun pass `--test config`\n",
+        );
+        for launcher in [
+            "",
+            "     Running tests/child.rs (target/debug/deps/child-021880f428a07e59)\n\n",
+        ] {
+            let run = format!("{parent_start}{launcher}{child}{parent_end}");
+            for raw in [&run, &run.repeat(2)] {
+                let out = compress_test(raw, Some(101)).text;
+                let counts = listed_failure_counts(&out);
+                assert_eq!(counts.get("opens_config"), Some(&1), "{out}");
+                assert_eq!(counts.get("validates_fixture"), Some(&1), "{out}");
+                assert!(out.contains("invalid fixture format"), "{out}");
+                assert!(out.contains("Same cause in 1 more tests: reads_config. The task's raw output lists all of them."), "{out}");
+                assert!(!out.contains("cargo test total:"), "{out}");
+                assert!(failure_summary_preserved(raw, &out), "{out}");
+            }
+        }
     }
 
     #[test]
@@ -1736,13 +2182,7 @@ error: could not compile `demo` (lib test) due to 1 previous error
     fn cargo_test_summary_keeps_gate_script_verdicts_it_does_not_read() {
         let result = compress_test(GATE_SCRIPT_OUTPUT, Some(0));
 
-        assert_eq!(
-            result.text,
-            format!(
-                "{}\ncargo test total: 919 passed, 0 failed, 22 ignored across 4 binaries",
-                GATE_SCRIPT_OUTPUT.trim_end()
-            )
-        );
+        assert_eq!(result.text, GATE_SCRIPT_OUTPUT.trim_end());
     }
 
     #[test]

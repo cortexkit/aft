@@ -1562,6 +1562,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "unwinds parser state when a nested libtest run ends; it does not cap tests or output rows",
     },
     ExclusionEntry {
+        file: "compress/cargo/failure_groups.rs",
+        enclosing_item: "repeat_line",
+        location_or_primitive: ".take(SAMPLE_NAMES)",
+        reason: "samples names in a panic-cause summary that reports the exact repeat count and points to raw output; it is not a paged list payload",
+    },
+    ExclusionEntry {
         file: "commands/status.rs",
         enclosing_item: "handle",
         location_or_primitive: "summary count arrays",
