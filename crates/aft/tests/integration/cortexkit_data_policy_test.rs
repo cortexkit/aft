@@ -294,6 +294,69 @@ fn cortexkit_data_full_floor_keeps_ignore_files_inside_the_carveouts() {
 }
 
 #[test]
+fn cortexkit_data_nested_repositories_stop_parent_gitignore_rules() {
+    let root = tempfile::tempdir().unwrap();
+    let mut f = Fixture::start_with_floor(true, root, "project", Some(true));
+    let parent = f.roots()[0].join("staging/parent");
+    fs::create_dir_all(&parent).unwrap();
+    init_git(&parent);
+    put(&parent.join(".gitignore"), "*.log\n");
+
+    let nested = parent.join("nested");
+    init_git(&nested);
+    put(
+        &nested.join("keep.log"),
+        "tracked in the nested repository\n",
+    );
+    let git = |args: &[&str]| {
+        let result = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&nested)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    };
+    git(&["add", "--", "keep.log"]);
+    git(&[
+        "-c",
+        "user.name=AFT Tests",
+        "-c",
+        "user.email=aft-tests@example.com",
+        "commit",
+        "--quiet",
+        "-m",
+        "initial",
+    ]);
+    let linked = parent.join("linked");
+    git(&["worktree", "add", "--quiet", linked.to_str().unwrap()]);
+
+    // A repository's own .gitignore applies, but its parent's does not. Cover
+    // both a .git directory and the .git file of a real linked worktree.
+    for checkout in [&nested, &linked] {
+        for walk_root in [checkout, &parent] {
+            let reply =
+                f.send(json!({"command":"glob", "path":walk_root, "pattern":"**/keep.log"}));
+            assert_eq!(reply["success"], true, "{reply}");
+            let files = reply["files"].as_array().unwrap();
+            assert!(
+                files.iter().any(|path| {
+                    path.as_str().is_some_and(|path| {
+                        path.ends_with(&format!(
+                            "{}/keep.log",
+                            checkout.file_name().unwrap().to_string_lossy()
+                        ))
+                    })
+                }),
+                "walk from {} missed {}: {reply}",
+                walk_root.display(),
+                checkout.display()
+            );
+        }
+    }
+}
+
+#[test]
 fn cortexkit_data_full_floor_filters_a_ready_text_index() {
     let fixture = tempfile::tempdir().unwrap();
     // The checkout contains the home data folder; AFT's own storage is in the
