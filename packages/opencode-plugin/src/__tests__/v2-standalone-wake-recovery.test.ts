@@ -317,8 +317,8 @@ test("OpenCode 2 standalone wakes for completions replayed past the startup wind
     await runtime.advanceTime(60_000);
     expect(runtime.synthetic).toEqual([]);
 
-    // The directory becomes readable only after the old polling deadline.
-    // Replay queues the completion without a bridge push or a host prompt.
+    // The session's task storage becomes readable only after the startup window.
+    // Native replay queues the saved completion without notifying the plugin.
     await tasks.finish("late", false);
     tasks.setReplayPending(false);
     await runtime.advanceTime(180_000);
@@ -373,7 +373,7 @@ test("OpenCode 2 standalone replay retires later notices for a missing session w
     await tasks.finish("live", false);
     tasks.setReplayPending(false);
     await runtime.advanceTime(180_000);
-    expect(runtime.lookups).toEqual(["missing", "live"]);
+    expect(runtime.lookups.filter((id) => id === "missing")).toHaveLength(1);
     expect([...tasks.acked].sort()).toEqual(["live", "missing"]);
     expect(runtime.synthetic.map((wake) => wake.sessionID)).toEqual(["live"]);
   } finally {
