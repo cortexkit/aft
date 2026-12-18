@@ -301,13 +301,18 @@ fn cortexkit_data_nested_repositories_stop_parent_gitignore_rules() {
     fs::create_dir_all(&parent).unwrap();
     init_git(&parent);
     put(&parent.join(".gitignore"), "*.log\n");
+    put(&parent.join(".ignore"), "plain.txt\n");
+    put(&parent.join(".aftignore"), "aft.txt\n");
 
     let nested = parent.join("nested");
     init_git(&nested);
-    put(
-        &nested.join("keep.log"),
-        "tracked in the nested repository\n",
-    );
+    for (name, contents) in [
+        ("keep.log", "tracked in the nested repository\n"),
+        ("plain.txt", "ignored by the parent's .ignore\n"),
+        ("aft.txt", "ignored by the parent's .aftignore\n"),
+    ] {
+        put(&nested.join(name), contents);
+    }
     let git = |args: &[&str]| {
         let result = std::process::Command::new("git")
             .arg("-C")
@@ -317,7 +322,7 @@ fn cortexkit_data_nested_repositories_stop_parent_gitignore_rules() {
             .unwrap();
         assert!(result.status.success(), "{result:?}");
     };
-    git(&["add", "--", "keep.log"]);
+    git(&["add", "--", "keep.log", "plain.txt", "aft.txt"]);
     git(&[
         "-c",
         "user.name=AFT Tests",
@@ -332,25 +337,34 @@ fn cortexkit_data_nested_repositories_stop_parent_gitignore_rules() {
     git(&["worktree", "add", "--quiet", linked.to_str().unwrap()]);
 
     // A repository's own .gitignore applies, but its parent's does not. Cover
-    // both a .git directory and the .git file of a real linked worktree.
+    // both a .git directory and the .git file of a real linked worktree. The
+    // non-Git ignore families continue to apply across the repository boundary.
     for checkout in [&nested, &linked] {
         for walk_root in [checkout, &parent] {
-            let reply =
-                f.send(json!({"command":"glob", "path":walk_root, "pattern":"**/keep.log"}));
+            let reply = f.send(json!({"command":"glob", "path":walk_root, "pattern":"**/*"}));
             assert_eq!(reply["success"], true, "{reply}");
             let files = reply["files"].as_array().unwrap();
+            let paths = files
+                .iter()
+                .filter_map(|path| path.as_str())
+                .collect::<Vec<_>>();
             assert!(
-                files.iter().any(|path| {
-                    path.as_str().is_some_and(|path| {
-                        path.ends_with(&format!(
-                            "{}/keep.log",
-                            checkout.file_name().unwrap().to_string_lossy()
-                        ))
-                    })
+                paths.iter().any(|path| {
+                    path.ends_with(&format!(
+                        "{}/keep.log",
+                        checkout.file_name().unwrap().to_string_lossy()
+                    ))
                 }),
                 "walk from {} missed {}: {reply}",
                 walk_root.display(),
                 checkout.display()
+            );
+            assert!(
+                paths
+                    .iter()
+                    .all(|path| { !path.ends_with("/plain.txt") && !path.ends_with("/aft.txt") }),
+                "walk from {} lost the other ignore families: {reply}",
+                walk_root.display()
             );
         }
     }

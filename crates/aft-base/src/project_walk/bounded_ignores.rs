@@ -5,7 +5,10 @@ use std::sync::Mutex;
 
 // Match the walker's precedence: .aftignore outranks .ignore, which outranks .gitignore.
 const IGNORE_FILES: [&str; 3] = [".aftignore", ".ignore", ".gitignore"];
-type DirectoryRules = [Option<Gitignore>; IGNORE_FILES.len()];
+struct DirectoryRules {
+    matchers: [Option<Gitignore>; IGNORE_FILES.len()],
+    has_git: bool,
+}
 
 /// Ignore rules inside a checkout or staging folder whose parent is closed.
 /// Each matcher is relative to the directory containing its ignore file.
@@ -58,15 +61,19 @@ impl BoundedIgnoreRules {
             .directories
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        for kind in 0..IGNORE_FILES.len() {
+        for (kind, name) in IGNORE_FILES.iter().enumerate() {
             for directory in parent
                 .ancestors()
                 .take_while(|dir| dir.starts_with(&self.boundary))
             {
                 let rules = directories
                     .entry(directory.to_path_buf())
-                    .or_insert_with(|| IGNORE_FILES.map(|name| self.load(directory, name)));
-                if let Some(rule) = &rules[kind] {
+                    .or_insert_with(|| DirectoryRules {
+                        matchers: IGNORE_FILES.map(|name| self.load(directory, name)),
+                        // A .git directory or file both mark a repository root.
+                        has_git: directory.join(".git").symlink_metadata().is_ok(),
+                    });
+                if let Some(rule) = &rules.matchers[kind] {
                     let hit = if include_parent_matches {
                         rule.matched_path_or_any_parents(path, is_dir)
                     } else {
@@ -75,6 +82,9 @@ impl BoundedIgnoreRules {
                     if !hit.is_none() {
                         return hit.is_ignore();
                     }
+                }
+                if *name == ".gitignore" && rules.has_git {
+                    break;
                 }
             }
         }
