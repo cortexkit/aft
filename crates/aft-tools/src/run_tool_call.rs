@@ -2165,10 +2165,13 @@ mod tests {
                 ..Default::default()
             },
         );
-        aft_engine::test_bridge::search_misc::watcher::note_unflushed_paths(
-            &ctx.watcher_counters(),
-            [&file],
-        );
+        let (tx, rx) = crate::watcher_filter::watcher_dispatch_channel();
+        *ctx.watcher_rx().lock() = Some(rx);
+        tx.send(crate::watcher_filter::WatcherDispatchEvent::Paths(vec![
+            file,
+        ]))
+        .unwrap();
+        assert!(ctx.watcher_query_has_pending_changes());
         let (line, response) = slow_tool_line_and_response(
             &ctx,
             &root,
