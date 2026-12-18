@@ -1306,6 +1306,7 @@ pub(super) fn persist_accepted_with_snapshot_scope(
         cancel_requested: false,
         admission_deadline_ms: None,
         kill_deadline_ms: None,
+        caller_cancel: None,
         host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,

@@ -68,11 +68,15 @@ use std::path::PathBuf;
 #[cfg(unix)]
 pub(super) use terminal_proof::{
     awaiting_proof as awaiting_terminal_proof, needs_terminal_recovery,
+    terminal_metadata_from_proof,
 };
 #[cfg(unix)]
 pub(crate) use worker::remote_report;
 #[cfg(unix)]
-use worker::{remote_unknown_outcome, resubmit, run_diagnosed, terminal_outcome, RemoteFinish};
+use worker::{
+    proves_no_start, remote_unknown_outcome, resubmit, run_diagnosed, terminal_outcome,
+    RemoteFinish,
+};
 
 pub(crate) trait RemoteOomKillText {
     fn message(&self) -> String;
@@ -106,6 +110,12 @@ impl RemoteOomKillText for RemoteOomKill {
 }
 
 pub(super) fn remote_oom_kill(metadata: &super::PersistedTask) -> Option<RemoteOomKill> {
+    #[cfg(unix)]
+    if (!metadata.is_terminal() || metadata.status == BgTaskStatus::Killed)
+        && terminal_proof::confirmed_caller_cancel(metadata)
+    {
+        return None;
+    }
     let terminal = metadata.remote.as_ref()?.terminal.as_ref()?;
     Some(RemoteOomKill {
         cause: terminal.oom_kill()?.cause().to_owned(),
@@ -846,6 +856,8 @@ pub struct RemoteTask {
     #[serde(default, skip_serializing_if = "remote_types::is_zero_u64")]
     pub output_limit_dropped_bytes: u64,
     pub cancel_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    caller_cancel: Option<remote_types::CallerCancel>,
     /// Admission limit plus recovery grace, counted from the first submission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) admission_deadline_ms: Option<u64>,
@@ -1563,21 +1575,6 @@ fn open_task_artifact_for_remote(task: &BgTask, artifact: TaskArtifact) -> io::R
 }
 
 #[cfg(unix)]
-pub(super) fn terminal_metadata_from_proof(metadata: &mut PersistedTask) -> Option<()> {
-    let record = metadata.remote.as_ref()?.terminal.as_ref()?;
-    let verdict = exec::grade(record);
-    // A refusal to start can still trigger a draining retry or local fallback;
-    // it is not a completed run that the read-only disk fallback may settle.
-    if matches!(verdict, Verdict::RunLocally { .. }) {
-        return None;
-    }
-    let (status, code, reason) = terminal_outcome(verdict, None);
-    let reason = source_cancel::terminal_proof_reason(metadata, &status, reason);
-    metadata.mark_terminal(status, code, reason);
-    Some(())
-}
-
-#[cfg(unix)]
 pub(super) fn persist_terminal_artifacts(paths: &TaskPaths, metadata: &mut PersistedTask) {
     use super::super::persistence::{persist_terminal_exit, record_terminal_artifact};
     persist_terminal_exit(paths, metadata);
@@ -1973,7 +1970,10 @@ impl OutputSink for TaskSink {
                 r.submission.is_none()
                     || !matches!(verdict, Verdict::OutcomeUnknown | Verdict::HistoryExpired)
             };
-            if cancel_settled {
+            if cancel_settled
+                || (r.caller_cancel == Some(remote_types::CallerCancel::Sent(record.job_id))
+                    && terminal_proof::has_terminal_proof(record))
+            {
                 r.cancel_pending = false;
             }
             r.gap_recovery = None;
@@ -2592,6 +2592,7 @@ impl BgTaskRegistry {
             cancel_requested: false,
             admission_deadline_ms: None,
             kill_deadline_ms: None,
+            caller_cancel: None,
             host_connect_seen: false,
             cancel_pending: false,
             owner_pause_cancel: None,
@@ -3147,6 +3148,9 @@ impl BgTaskRegistry {
                     )
             }) || remote.terminal.is_none());
         if let Some(record) = remote.terminal.as_ref().filter(|_| !resume_submission) {
+            if self.finish_caller_cancel(&task) {
+                return Ok(());
+            }
             let verdict = exec::grade(record);
             if retries_draining(&remote, &verdict) && remote.retry.is_some() {
                 retry_request = self.wait_draining_retry(&task, &root).await?;
@@ -3632,6 +3636,10 @@ impl BgTaskRegistry {
                     }
                 }
                 recovery.observe(progress);
+            }
+            if matches!(result, Ok(StreamProgress::Complete(_))) && self.finish_caller_cancel(&task)
+            {
+                return Ok(());
             }
             match result {
                 Ok(StreamProgress::AdmissionProgress | StreamProgress::Record) => {}
@@ -5466,21 +5474,6 @@ pub(crate) fn remote_report(
     _metadata: &crate::bash_background::persistence::PersistedTask,
 ) -> Option<String> {
     None
-}
-
-#[cfg(unix)]
-fn proves_no_start(error: &exec::Error) -> bool {
-    matches!(
-        error,
-        exec::Error::Transport(
-            subc_client_rs::CallError::NotSent(_)
-                | subc_client_rs::CallError::StaleRouteHandle(_)
-                | subc_client_rs::CallError::CapabilityUnprovided { .. }
-                | subc_client_rs::CallError::CapabilityAmbiguous { .. }
-                | subc_client_rs::CallError::InvalidCapabilityIdentifier { .. }
-        ) | exec::Error::Protocol(_)
-            | exec::Error::MissingCapability { .. }
-    )
 }
 
 #[cfg(all(unix, any(test, feature = "test-support")))]
