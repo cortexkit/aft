@@ -1135,11 +1135,11 @@ fn shutdown_taken_clients_shares_deadline_across_roots_and_reaps_every_server() 
     assert_eq!(outcome.forced, 6);
     for pid in pids {
         let deadline = Instant::now() + Duration::from_secs(30);
-        while aft::bash_background::process::is_process_alive(pid) && Instant::now() < deadline {
+        while aft_inspect::process::is_process_alive(pid) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            !aft::bash_background::process::is_process_alive(pid),
+            !aft_inspect::process::is_process_alive(pid),
             "orphaned pid {pid}"
         );
     }
@@ -1175,11 +1175,11 @@ fn shutdown_all_bounds_unresponsive_servers_and_reaps_them() {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     for pid in pids {
-        while aft::bash_background::process::is_process_alive(pid) && Instant::now() < deadline {
+        while aft_inspect::process::is_process_alive(pid) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            !aft::bash_background::process::is_process_alive(pid),
+            !aft_inspect::process::is_process_alive(pid),
             "timed-out LSP pid {pid} must be terminated"
         );
     }
@@ -1215,13 +1215,16 @@ fn shutdown_all_force_kills_servers_ignoring_sigterm_within_the_budget_with_dela
     let pids = registry.pids();
     assert_eq!(pids.len(), 6, "each fixture must have its own LSP child");
 
-    let started = Instant::now();
     let outcome = manager.shutdown_all();
-    let elapsed = started.elapsed();
-    eprintln!("delayed-exit shutdown: {outcome:?} wall={elapsed:?}");
+    eprintln!("delayed-exit shutdown: {outcome:?}");
+    // shutdown_deadline_does_not_wait_for_registry_cleanup in child_registry.rs
+    // checks the exact 1.2 s dispatch and 1.5 s reap deadlines. The elapsed
+    // time here also includes scheduling delays for the caller and real reap workers.
+    let scheduling_allowance = Duration::from_millis(500);
     assert!(
-        elapsed <= LSP_SHUTDOWN_ALL_BUDGET + Duration::from_millis(150),
-        "LSP shutdown ran past its {LSP_SHUTDOWN_ALL_BUDGET:?} ceiling: {outcome:?} wall={elapsed:?}"
+        outcome.elapsed <= LSP_SHUTDOWN_ALL_BUDGET + scheduling_allowance,
+        "LSP shutdown exceeded the {LSP_SHUTDOWN_ALL_BUDGET:?} budget plus \
+         {scheduling_allowance:?} scheduling allowance: {outcome:?}"
     );
     assert_eq!(outcome.graceful, 0, "{outcome:?}");
     assert_eq!(outcome.forced, 6, "{outcome:?}");
@@ -1231,11 +1234,11 @@ fn shutdown_all_force_kills_servers_ignoring_sigterm_within_the_budget_with_dela
     // every server is gone shortly after, long before its 30 s linger ends.
     let deadline = Instant::now() + Duration::from_secs(2);
     for pid in pids {
-        while aft::bash_background::process::is_process_alive(pid) && Instant::now() < deadline {
+        while aft_inspect::process::is_process_alive(pid) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            !aft::bash_background::process::is_process_alive(pid),
+            !aft_inspect::process::is_process_alive(pid),
             "LSP pid {pid} ignored SIGTERM and survived the shutdown ({outcome:?})"
         );
     }

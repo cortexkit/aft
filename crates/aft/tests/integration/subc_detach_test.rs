@@ -944,12 +944,12 @@ fn drain_with_live_lsp_servers_and_writer(
         // reaped by the system right after, so allow that a moment.
         let deadline = Instant::now() + Duration::from_secs(30);
         for pid in children {
-            while aft::bash_background::process::is_process_alive(pid) && Instant::now() < deadline
+            while aft_inspect::process::is_process_alive(pid) && Instant::now() < deadline
             {
                 std::thread::sleep(Duration::from_millis(20));
             }
             assert!(
-                !aft::bash_background::process::is_process_alive(pid),
+                !aft_inspect::process::is_process_alive(pid),
                 "orphaned LSP pid {pid}"
             );
         }

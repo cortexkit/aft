@@ -1,0 +1,7 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens", "crates/aft/tests/integration/tool_call_parity_test.rs"],
+  "note": "Move query classification and ONNX Runtime pinning to aft-index without changing query routing, ranked rows, or response text. The search fence follows query_shape to its new owner and retains the former owner for diffs against older bases."
+}

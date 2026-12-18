@@ -7,7 +7,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use aft::compress::{builtin_filters, compress_with_registry, toml_filter};
+use aft_compress::compress::{builtin_filters, compress_with_registry, toml_filter};
 use sha2::{Digest, Sha256};
 
 /// The `tsc-generated-80k` workload distributes its 80,000 diagnostics across 40 files.

@@ -57,7 +57,7 @@ async fn an_unreadable_answer_never_becomes_a_cached_person_decision() {
         runtime: tokio::runtime::Handle::current(),
         cards: Default::default(),
     };
-    let request = held_request(aft_engine::secret::vault::now_ms() + 600_000);
+    let request = held_request(aft_net::secret::vault::now_ms() + 600_000);
     for _ in 0..2 {
         assert_eq!(
             transport
@@ -87,7 +87,7 @@ async fn an_unreadable_answer_never_becomes_a_cached_person_decision() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_indeterminate_shared_outcome_is_evicted_and_uses_the_vault_unavailable_refusal() {
     struct Answers(std::sync::atomic::AtomicUsize);
-    impl aft_engine::secret::SecretConsentTransport for Answers {
+    impl aft_net::secret::SecretConsentTransport for Answers {
         fn file(&self, _: &SecretConsentRequest) -> ConsentOutcome {
             if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                 ConsentOutcome::Indeterminate
@@ -101,13 +101,13 @@ async fn an_indeterminate_shared_outcome_is_evicted_and_uses_the_vault_unavailab
     }
     let answer = Arc::new(Answers(Default::default()));
     let _installed = TransportGuard::install(Some(answer.clone()));
-    let request = held_request(aft_engine::secret::vault::now_ms() + 600_000);
+    let request = held_request(aft_net::secret::vault::now_ms() + 600_000);
     assert_eq!(
-        aft_engine::secret::consent::wait_consent(request.clone()).await,
+        aft_net::secret::consent::wait_consent(request.clone()).await,
         ConsentOutcome::Indeterminate
     );
     assert_eq!(
-        aft_engine::secret::consent::wait_consent(request).await,
+        aft_net::secret::consent::wait_consent(request).await,
         ConsentOutcome::Declined
     );
     assert_eq!(
@@ -118,18 +118,18 @@ async fn an_indeterminate_shared_outcome_is_evicted_and_uses_the_vault_unavailab
     let refusal = fetch_consent_refusal(
         "test",
         "x.test",
-        aft_engine::secret::requests::UseError::Indeterminate,
+        aft_net::secret::requests::UseError::Indeterminate,
         &Default::default(),
     );
     assert_eq!(
         refusal,
-        aft_engine::secret::outcome_for("test", &aft_engine::secret::UseAnswer::Unavailable)
+        aft_net::secret::outcome_for("test", &aft_net::secret::UseAnswer::Unavailable)
     );
 }
 
 struct CancelledLostFiling {
     calls: StdMutex<Vec<aft_subc::testing::consent::ConsentCall>>,
-    cancel: aft_engine::secret::consent::Cancellation,
+    cancel: aft_net::secret::consent::Cancellation,
     garbled: bool,
 }
 impl aft_subc::testing::consent::ConsentTransport for CancelledLostFiling {
@@ -157,7 +157,7 @@ impl aft_subc::testing::consent::ConsentTransport for CancelledLostFiling {
 #[tokio::test]
 async fn cancellation_after_a_lost_or_garbled_filing_never_creates_a_recovery_call() {
     for garbled in [false, true] {
-        let cancel = aft_engine::secret::consent::Cancellation::default();
+        let cancel = aft_net::secret::consent::Cancellation::default();
         let endpoint = Arc::new(CancelledLostFiling {
             calls: Default::default(),
             cancel: cancel.clone(),
@@ -168,7 +168,7 @@ async fn cancellation_after_a_lost_or_garbled_filing_never_creates_a_recovery_ca
             runtime: tokio::runtime::Handle::current(),
             cards: Default::default(),
         });
-        let deadline = aft_engine::secret::vault::now_ms() + 600_000;
+        let deadline = aft_net::secret::vault::now_ms() + 600_000;
         let request = held_request(deadline);
         assert_eq!(
             transport.clone().wait(request.clone(), cancel).await,
@@ -251,8 +251,8 @@ fn production_card_outlives_the_request_runtime_and_withdraws_on_daemon_shutdown
         .build()
         .unwrap();
     request_runtime.block_on(async {
-        let joined = aft_engine::secret::consent::wait_consent(held_request(
-            aft_engine::secret::vault::now_ms() + 600_000,
+        let joined = aft_net::secret::consent::wait_consent(held_request(
+            aft_net::secret::vault::now_ms() + 600_000,
         ));
         tokio::pin!(joined);
         tokio::select! {
@@ -269,7 +269,7 @@ fn production_card_outlives_the_request_runtime_and_withdraws_on_daemon_shutdown
             .unwrap()
             .iter()
             .all(|(method, _)| *method != "consent.withdraw"));
-        aft_engine::secret::consent::shutdown().await;
+        aft_net::secret::consent::shutdown().await;
         tokio::time::timeout(Duration::from_secs(30), endpoint.withdrawn.notified())
             .await
             .unwrap();
