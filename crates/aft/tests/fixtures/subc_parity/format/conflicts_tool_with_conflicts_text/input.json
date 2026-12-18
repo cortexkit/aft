@@ -3,7 +3,7 @@
   "native_response_json": {
     "id": "1",
     "success": true,
-    "text": "1 file, 1 conflict\nChecked repo root: <PROJECT_ROOT>\n\n── src/main.ts [1 conflict] ──\n   1: before\n   2: <<<<<<< HEAD\n   3: ours\n   4: =======\n   5: theirs\n   6: >>>>>>> branch\n   7: after",
+    "text": "1 file, 1 conflict\nChecked repo root: <PROJECT_ROOT>\n\n── src/main.ts [1 conflict] ──\n── Lines 2-6 (ours: 1 line, theirs: 1 line) ──\n   1: before\n   2: <<<<<<< HEAD\n   3: ours\n   4: =======\n   5: theirs\n   6: >>>>>>> branch\n   7: after",
     "file_count": 1,
     "conflict_count": 1,
     "checked_root": "<PROJECT_ROOT>"
