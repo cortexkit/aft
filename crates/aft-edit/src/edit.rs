@@ -57,6 +57,8 @@ use crate::parser::{
 
 use ports::{BackupSnapshots, SnapshotRequest};
 
+mod c_preprocessor;
+
 #[doc(hidden)]
 pub mod ports;
 
@@ -1338,9 +1340,8 @@ pub fn validate_syntax_with_parser(
 /// Validate syntax of an in-memory string without touching disk.
 ///
 /// Uses a worker-local reusable parser to validate the proposed content.
-/// Returns `None` for
-/// unsupported languages and Markdown prose, `Some(true)` for valid,
-/// `Some(false)` for invalid.
+/// Returns `None` if the syntax cannot be checked, `Some(true)` for valid,
+/// and `Some(false)` for invalid.
 
 pub fn validate_syntax_str(content: &str, path: &Path) -> Option<bool> {
     let lang = detect_language(path)?;
@@ -1348,7 +1349,9 @@ pub fn validate_syntax_str(content: &str, path: &Path) -> Option<bool> {
         return None;
     }
     let tree = parse_source_with_cached_parser(path, content, lang).ok()?;
-    Some(first_tree_syntax_error_line(&tree, content, lang).is_none())
+    tree_syntax_error_line(&tree, content, lang)
+        .ok()
+        .map(|line| line.is_none())
 }
 
 /// Check a file an edit just wrote. Downloaded grammars are local-only;
@@ -1361,12 +1364,14 @@ pub fn check_edited_file_syntax(path: &Path) -> Result<SyntaxVerdict, AftError> 
         if matches!(lang, None | Some(LangId::Markdown)) {
             return Ok(SyntaxVerdict::default());
         }
-        let valid = validate_syntax(path)?;
-        if valid != Some(true) || lang != Some(LangId::Python) {
-            return Ok(SyntaxVerdict {
-                valid,
-                skipped_reason: None,
-            });
+        if !lang.is_some_and(c_preprocessor::applies) {
+            let valid = validate_syntax(path)?;
+            if valid != Some(true) || lang != Some(LangId::Python) {
+                return Ok(SyntaxVerdict {
+                    valid,
+                    skipped_reason: None,
+                });
+            }
         }
     }
     let source = read_edit_text(path).map_err(|error| AftError::IoError {
@@ -1377,27 +1382,30 @@ pub fn check_edited_file_syntax(path: &Path) -> Result<SyntaxVerdict, AftError> 
 }
 
 /// 1-based line of the first syntax error in a parsed edit result, or `None`
-/// when the result is valid. tree-sitter's ERROR and MISSING nodes come
-/// first. A Python tree without them is then checked for block indentation
-/// that tree-sitter-python accepts but CPython rejects (see
-/// [`python_indent`]); without that check an edit that leaves an
-/// IndentationError would be reported as valid and never rolled back.
+/// when the result is valid. Returns a skip reason when a C-family grammar
+/// cannot judge conditional code. A Python tree with no ERROR or MISSING
+/// nodes still needs an indentation check before it can count as valid.
 
-pub(crate) fn first_tree_syntax_error_line(
+fn tree_syntax_error_line(
     tree: &tree_sitter::Tree,
     source: &str,
     lang: LangId,
-) -> Option<usize> {
+) -> Result<Option<usize>, &'static str> {
     let root = tree.root_node();
     if root.has_error() {
+        if c_preprocessor::applies(lang) {
+            return c_preprocessor::first_unconditional_error_line(root, source)
+                .map(Some)
+                .ok_or("preprocessor_conditional");
+        }
         // `has_error` guarantees an ERROR or MISSING node; line 1 is only a
         // fallback that the walk never reaches.
-        return Some(first_syntax_error_line(root).unwrap_or(1));
+        return Ok(Some(first_syntax_error_line(root).unwrap_or(1)));
     }
     if lang == LangId::Python {
-        return python_indent::first_indentation_error_line(tree, source);
+        return Ok(python_indent::first_indentation_error_line(tree, source));
     }
-    None
+    Ok(None)
 }
 
 /// Check if the caller requested diff info in the response.
@@ -2936,9 +2944,15 @@ impl SyntaxVerdict {
 #[doc(hidden)]
 pub fn check_edited_source_syntax(path: &Path, source: &str) -> SyntaxVerdict {
     match parse_captured_syntax_with_lang(path, source) {
-        Ok(Some((tree, lang))) => SyntaxVerdict {
-            valid: Some(first_tree_syntax_error_line(&tree, source, lang).is_none()),
-            skipped_reason: None,
+        Ok(Some((tree, lang))) => match tree_syntax_error_line(&tree, source, lang) {
+            Ok(line) => SyntaxVerdict {
+                valid: Some(line.is_none()),
+                skipped_reason: None,
+            },
+            Err(reason) => SyntaxVerdict {
+                valid: None,
+                skipped_reason: Some(reason),
+            },
         },
         Ok(None) => SyntaxVerdict::default(),
         Err(error) => SyntaxVerdict::from_parse_error(&error),
@@ -3071,7 +3085,7 @@ fn code_span_has_unescaped_pipe(line: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct CreatedFileSyntax {
-    /// `None` when the language has no parser or confirmation could not finish.
+    /// `None` when no parser or compiler could give a definite verdict.
     pub valid: Option<bool>,
     pub skipped_reason: Option<&'static str>,
     /// 1-based line of the first parse error. Set only when `valid` is
@@ -3090,7 +3104,8 @@ pub struct CreatedFileSyntax {
 /// line bash names is preferred over tree-sitter's. An unavailable compiler or
 /// shell verdict is unknown and carries a reason instead of an error line;
 /// for bash that includes a missing shell, since tree-sitter-bash alone
-/// rejects some valid scripts.
+/// rejects some valid scripts. C-family parser errors confined to conditional
+/// preprocessor code also produce an unknown verdict.
 
 #[doc(hidden)]
 pub fn check_created_file_syntax(
@@ -3113,7 +3128,16 @@ pub fn check_created_file_syntax(
     // tree-sitter's verdict, including the Python indentation check, is
     // computed once; the bash and Swift confirmations below re-judge only a
     // rejection, exactly as they do for an existing file's edit.
-    let error_line = first_tree_syntax_error_line(&tree, source, lang);
+    let error_line = match tree_syntax_error_line(&tree, source, lang) {
+        Ok(line) => line,
+        Err(reason) => {
+            return CreatedFileSyntax {
+                valid: None,
+                skipped_reason: Some(reason),
+                first_error_line: None,
+            }
+        }
+    };
     let tree_valid = Some(error_line.is_none());
     // The line bash itself named for a syntax error it confirmed.
     let mut shell_error_line = None;
@@ -3237,6 +3261,89 @@ mod tests {
     }
 
     use super::*;
+
+    const SPLIT_EXTERN: &str = include_str!("../tests/fixtures/split-extern.h");
+
+    fn assert_conditional_syntax_is_unchecked(path: &str) {
+        let path = Path::new(path);
+        let tree = parse_captured_syntax(path, SPLIT_EXTERN).unwrap();
+        assert!(
+            tree.root_node().has_error(),
+            "fixture must exercise a parser error"
+        );
+        let check = check_edited_source_syntax(path, SPLIT_EXTERN);
+        assert_eq!(
+            check.valid,
+            None,
+            "{}: {}",
+            path.display(),
+            tree.root_node().to_sexp()
+        );
+        assert!(check.skipped_reason.is_some());
+    }
+
+    #[test]
+    fn c_conditional_syntax_is_unchecked() {
+        assert_conditional_syntax_is_unchecked("sample.h");
+    }
+
+    #[test]
+    fn cpp_conditional_syntax_is_unchecked() {
+        assert_conditional_syntax_is_unchecked("sample.hpp");
+    }
+
+    #[test]
+    fn objc_conditional_syntax_is_unchecked() {
+        assert_conditional_syntax_is_unchecked("sample.m");
+    }
+
+    #[test]
+    fn conditional_syntax_keeps_errors_in_unconditional_code() {
+        for path in [Path::new("sample.h"), Path::new("sample.hpp")] {
+            for (source, error_line) in [
+                (format!("{SPLIT_EXTERN}int broken = ;\n"), 10),
+                (
+                    SPLIT_EXTERN.replace("int answer(void);", "int broken = ;"),
+                    5,
+                ),
+                (
+                    "/*\n#ifdef MAYBE\n*/\nint broken = ;\n/*\n#endif\n*/\n".to_owned(),
+                    4,
+                ),
+                (
+                    "#if FLAG\nint answer(void);\n#endif\nint missing\n".to_owned(),
+                    4,
+                ),
+            ] {
+                let check = check_created_file_syntax(&test_launcher::Unconfined, path, &source);
+                assert_eq!(check.valid, Some(false), "{}:\n{source}", path.display());
+                assert_eq!(
+                    check.first_error_line,
+                    Some(error_line),
+                    "{}:\n{source}",
+                    path.display()
+                );
+                assert_eq!(check.skipped_reason, None);
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_syntax_only_skips_trees_with_errors() {
+        let path = Path::new("sample.c");
+        let valid = "#ifndef FLAG\nint a;\n#elif FLAG == 2\nint b;\n#else\nint c;\n#endif\n";
+        assert_eq!(check_edited_source_syntax(path, valid).valid, Some(true));
+        for declaration in ["int a;", "int b;", "int c;"] {
+            let source = valid.replace(declaration, "int bad = ;");
+            let check = check_edited_source_syntax(path, &source);
+            assert_eq!(check.valid, None, "{source}");
+            assert_eq!(
+                check.skipped_reason,
+                Some("preprocessor_conditional"),
+                "{source}"
+            );
+        }
+    }
 
     /// A valid script whose escaped `[ ... \< ... ]` comparison tree-sitter-bash
     /// cannot parse. Error recovery wraps lines 6-69 in one ERROR that starts
