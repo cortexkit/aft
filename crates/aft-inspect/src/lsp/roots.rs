@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::applicability_cache::observe_path;
@@ -94,6 +95,57 @@ pub(crate) fn find_workspace_root_with_mode<S: AsRef<str>>(
             path.exists()
         })
     })
+}
+
+/// Cache Xcode markers while collecting scoped diagnostic gaps. The markers
+/// explain why Swift is unchecked; they are not roots for SourceKit-LSP.
+#[derive(Default)]
+pub(crate) struct XcodeProjectMarkers {
+    by_boundary: HashMap<PathBuf, HashMap<PathBuf, bool>>,
+}
+
+impl XcodeProjectMarkers {
+    pub(crate) fn matches(&mut self, file: &Path, boundary: &Path) -> bool {
+        let Some(parent) = file.parent().filter(|dir| dir.starts_with(boundary)) else {
+            return false;
+        };
+        let cached = self.by_boundary.entry(boundary.to_path_buf()).or_default();
+        if let Some(&found) = cached.get(parent) {
+            return found;
+        }
+
+        let mut visited = Vec::new();
+        // Stop at a cached directory even if its answer is negative. Cache
+        // the answer for every new directory so siblings share the walk.
+        let stop =
+            find_workspace_root_matching(file, Some(boundary), RootPathMode::WalkEntry, |dir| {
+                if cached.contains_key(dir) || has_xcode_project_marker(dir) {
+                    true
+                } else {
+                    visited.push(dir.to_path_buf());
+                    false
+                }
+            });
+        let found = stop.is_some_and(|dir| *cached.entry(dir).or_insert(true));
+        cached.extend(visited.into_iter().map(|dir| (dir, found)));
+        found
+    }
+}
+
+fn has_xcode_project_marker(dir: &Path) -> bool {
+    dir.join("project.yml").is_file()
+        || std::fs::read_dir(dir).is_ok_and(|mut entries| {
+            entries.any(|entry| {
+                entry.is_ok_and(|entry| {
+                    matches!(
+                        Path::new(&entry.file_name())
+                            .extension()
+                            .and_then(|ext| ext.to_str()),
+                        Some("xcodeproj" | "xcworkspace")
+                    ) && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                })
+            })
+        })
 }
 
 pub(super) fn find_workspace_root_matching(

@@ -511,6 +511,49 @@ fn scoped_diagnostics_names_swift_in_ignored_sibling_package() {
 }
 
 #[test]
+fn scoped_diagnostics_swift_project_markers_explain_why_swift_was_not_checked() {
+    let (_temp, root) = fixture_project();
+    fs::create_dir(root.with_file_name("Outside.xcodeproj")).unwrap();
+    fs::create_dir_all(root.join("xcode/Foo.xcodeproj")).unwrap();
+    fs::create_dir_all(root.join("workspace/Foo.xcworkspace")).unwrap();
+    write_file(&root, "xcodegen/project.yml", "name: Foo\n");
+
+    let xcode_reason =
+        "they belong to an Xcode project; only Swift packages with a Package.swift are checked";
+    let scopes = [
+        ("xcode", xcode_reason),
+        ("workspace", xcode_reason),
+        ("xcodegen", xcode_reason),
+        (
+            "standalone",
+            "no project file (such as Package.swift) was found for them",
+        ),
+    ]
+    .map(|(folder, reason)| {
+        let scope = format!("{folder}/Sources/App.swift");
+        write_file(&root, &scope, "struct App {}\n");
+        (folder, scope, reason)
+    });
+    let ctx = configured_context(&root);
+    for (folder, scope, reason) in scopes {
+        let response = scoped_diagnostics_inspect(&ctx, folder, &scope);
+        assert_eq!(response["inspect_terminal"], "partial", "{response:#}");
+        assert!(
+            response["summary"]["diagnostics"]["errors"].is_null(),
+            "{response:#}"
+        );
+        let text = response["text"].as_str().expect("rendered diagnostics");
+        assert_eq!(
+            text.lines().next(),
+            Some(format!("PARTIAL: Swift wasn't checked for errors ({reason}).").as_str()),
+            "{scope}: {text}"
+        );
+        let expected = format!("- Swift errors: 1 file; {reason}.");
+        assert!(text.lines().any(|line| line == expected), "{scope}: {text}");
+    }
+}
+
+#[test]
 fn scoped_diagnostics_external_directory_without_workspace_marker_counts_unchecked_files() {
     let (_temp, root) = fixture_project();
     let (_external, external_root) = fixture_project();

@@ -24,7 +24,7 @@ use crate::lsp::manager::{
     ServerAttemptResult,
 };
 use crate::lsp::registry::{servers_for_file, ServerKind};
-use crate::lsp::roots::ServerKey;
+use crate::lsp::roots::{ServerKey, XcodeProjectMarkers};
 use crate::lsp::tsconfig_membership::{is_ts_js_file, TsconfigMembershipCache};
 
 /// Why diagnostics are unknown while rust-analyzer's `cargo check` (started
@@ -84,6 +84,11 @@ pub const EXCLUDED_BY_TSCONFIG_REASON_CODE: &str = "excluded_by_tsconfig";
 pub const OUTSIDE_PROJECT_REASON_CODE: &str = "outside_project_folders";
 #[doc(hidden)]
 pub const OUTSIDE_PROJECT_REASON: &str = "outside this session's project folder";
+#[doc(hidden)]
+pub const XCODE_PROJECT_ONLY_REASON_CODE: &str = "xcode_project_only";
+#[doc(hidden)]
+pub const XCODE_PROJECT_ONLY_REASON: &str =
+    "they belong to an Xcode project; only Swift packages with a Package.swift are checked";
 
 #[doc(hidden)]
 pub enum InspectProducerWaitGap {
@@ -1656,6 +1661,7 @@ impl DiagnosticsCollection {
                 .collect()
         };
         let mut tsconfig_membership = TsconfigMembershipCache::new();
+        let mut xcode_projects = XcodeProjectMarkers::default();
         for file in candidates {
             let mut excluded_typescript = false;
             if is_ts_js_file(file) {
@@ -1832,6 +1838,7 @@ impl DiagnosticsCollection {
                             file,
                             batch_keys,
                             excluded_typescript,
+                            &mut xcode_projects,
                         )
                     })
                     .unwrap_or_else(|| CoverageCause::unattributed(reason))
@@ -1916,6 +1923,7 @@ impl DiagnosticsCollection {
         file: &Path,
         batch_keys: Option<&HashSet<ServerKey>>,
         excluded_typescript: bool,
+        xcode_projects: &mut XcodeProjectMarkers,
     ) -> Option<CoverageCause> {
         let config = &snapshot.config;
         let project_root = config
@@ -1937,7 +1945,6 @@ impl DiagnosticsCollection {
             });
         }
         let manager = ctx.lsp_manager();
-        let lsp = manager.lock();
         let mut best: Option<(u8, CoverageCause)> = None;
         for def in servers {
             if excluded_typescript && def.kind.is_typescript() {
@@ -1950,13 +1957,29 @@ impl DiagnosticsCollection {
                 &snapshot.approved_project_folders,
                 crate::lsp::roots::RootPathMode::Resolve,
             );
-            let (rank, reason) = match &root {
+            let (rank, reason, reason_code) = match &root {
+                None if def.kind == ServerKind::SourceKit
+                    && def
+                        .root_markers
+                        .iter()
+                        .any(|marker| marker == "Package.swift")
+                    && snapshot
+                        .diagnostics_project_folder(file)
+                        .is_some_and(|boundary| xcode_projects.matches(file, &boundary)) =>
+                {
+                    (
+                        4,
+                        XCODE_PROJECT_ONLY_REASON.to_string(),
+                        Some(XCODE_PROJECT_ONLY_REASON_CODE),
+                    )
+                }
                 None => (
                     4,
                     format!(
                         "no workspace root marker found (looked for {})",
                         def.root_markers.join(", ")
                     ),
+                    None,
                 ),
                 Some(root) => {
                     let key = ServerKey {
@@ -1966,8 +1989,8 @@ impl DiagnosticsCollection {
                     if batch_keys.is_some_and(|keys| !keys.contains(&key)) {
                         continue;
                     }
-                    let (rank, cause) = self.keyed_coverage_cause(&lsp, active, &key);
-                    (rank, cause.reason)
+                    let (rank, cause) = self.keyed_coverage_cause(&manager.lock(), active, &key);
+                    (rank, cause.reason, cause.reason_code)
                 }
             };
             if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
@@ -1977,7 +2000,7 @@ impl DiagnosticsCollection {
                         producer: Some(producer),
                         root,
                         reason,
-                        reason_code: None,
+                        reason_code,
                     },
                 ));
             }
