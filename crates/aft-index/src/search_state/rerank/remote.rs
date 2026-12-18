@@ -250,6 +250,19 @@ pub(crate) mod tests {
     use super::remote_fixture::*;
     use super::*;
 
+    #[test]
+    fn config_provider_env_builds_a_sensitive_rerank_bearer() {
+        let _lock = aft_base::test_env::process_env_lock();
+        std::env::set_var("AFT_RERANK_CONFIG_TEST_KEY", "rerank-fixture-key");
+        let reference: aft_base::config::ApiKeyReference =
+            serde_json::from_str(r#""{env:AFT_RERANK_CONFIG_TEST_KEY}""#).unwrap();
+        let header = environment_bearer(reference.environment_variable().unwrap());
+        std::env::remove_var("AFT_RERANK_CONFIG_TEST_KEY");
+        let header = header.unwrap();
+        assert!(header.is_sensitive());
+        assert_eq!(header.as_bytes(), b"Bearer rerank-fixture-key");
+    }
+
     pub(crate) fn paid_rerank_fixture(
         fixture_url: String,
         model: &str,
@@ -360,6 +373,7 @@ pub(crate) mod tests {
             .unwrap()
             .api_key
             .as_ref()
+            .and_then(aft_base::config::ApiKeyReference::vault)
             .unwrap();
         let key = reference.held().unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);

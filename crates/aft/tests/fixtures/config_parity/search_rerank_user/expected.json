@@ -17,7 +17,7 @@
   },
   "search": {
     "rerank": {
-      "api_key_env": "RERANK_KEY",
+      "api_key": "{env:AFT_CONFIG_PARITY_PROVIDER_KEY}",
       "backend": "remote",
       "endpoint": "http://localhost:8080/rerank",
       "model": "bge-reranker-v2-m3",

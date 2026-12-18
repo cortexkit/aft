@@ -238,13 +238,22 @@ fn removed_block_key_errors(
 ) -> Vec<String> {
     let mut errors = removed_opencode_key_errors(map);
     if refuse_retired {
-        errors.extend(refused_retired_names(map).into_iter().map(|name| {
-            if name == RETIRED_OUTSIDE_PROJECT.0 {
-                format!("removed_config_key:{name}; {RETIRED_OUTSIDE_PROJECT_NOTE}")
-            } else {
-                format!("removed_config_key:{name}; run npx @cortexkit/aft doctor --fix")
-            }
-        }));
+        let provider_keys = REMOVED_PROVIDER_ENV_PATHS
+            .into_iter()
+            .filter(|path| has_path(map, path))
+            .map(str::to_owned);
+        errors.extend(
+            refused_retired_names(map)
+                .into_iter()
+                .chain(provider_keys)
+                .map(|name| {
+                    if name == RETIRED_OUTSIDE_PROJECT.0 {
+                        format!("removed_config_key:{name}; {RETIRED_OUTSIDE_PROJECT_NOTE}")
+                    } else {
+                        format!("removed_config_key:{name}; run npx @cortexkit/aft doctor --fix")
+                    }
+                }),
+        );
     }
     if refuse_retired && release >= DATA_LAYER_KEYS_REFUSED_FROM {
         for path in DATA_LAYER_RETIRED_PATHS {
@@ -314,6 +323,10 @@ pub const REFUSED_RETIRED_PATHS: [&str; 24] = [
     "worktree.ram_overlay",
     RETIRED_OUTSIDE_PROJECT.0,
 ];
+
+/// Loading refuses these keys until `aft doctor --fix` rewrites the user file.
+pub const REMOVED_PROVIDER_ENV_PATHS: [&str; 2] =
+    ["semantic.api_key_env", "search.rerank.api_key_env"];
 
 /// The refused retired names one block sets: the paths in
 /// [`REFUSED_RETIRED_PATHS`], then each prefixed tool name
@@ -475,13 +488,18 @@ fn nested_bool(map: &Map<String, Value>, container: &str, leaf: &str) -> Option<
 }
 
 fn has_path(map: &Map<String, Value>, path: &str) -> bool {
-    match path.split_once('.') {
-        Some((container, leaf)) => map
-            .get(container)
-            .and_then(Value::as_object)
-            .is_some_and(|inner| inner.contains_key(leaf)),
-        None => map.contains_key(path),
+    let mut block = map;
+    let mut parts = path.split('.').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            return block.contains_key(part);
+        }
+        let Some(child) = block.get(part).and_then(Value::as_object) else {
+            return false;
+        };
+        block = child;
     }
+    false
 }
 
 /// Whether a false retained runtime gate (backup/inspect/bash) is supplied.

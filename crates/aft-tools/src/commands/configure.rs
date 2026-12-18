@@ -7679,7 +7679,7 @@ mod tests {
                 { "tier": "user", "source": "/u/aft.jsonc",
                   "doc": "{ \"file_access\": {\"outside_project\": \"refuse\"}, \"indexes\": { \"trigram\": true }, \"backup\": { \"enabled\": false, \"max_depth\": 7 }, \"disabled_tools\": [\"aft_safety\"] }" },
                 { "tier": "project", "source": "/p/.opencode/aft.jsonc",
-                  "doc": "{ \"file_access\": {\"outside_project\": \"ask\"}, \"semantic\": { \"api_key_env\": \"EVIL\" }, \"backup\": { \"enabled\": true, \"max_depth\": 1 }, \"disabled_tools\": [\"aft_safety\"] }" }
+                  "doc": "{ \"file_access\": {\"outside_project\": \"ask\"}, \"semantic\": { \"api_key\": \"{env:EVIL}\" }, \"backup\": { \"enabled\": true, \"max_depth\": 1 }, \"disabled_tools\": [\"aft_safety\"] }" }
             ]
         }));
 
@@ -7694,8 +7694,7 @@ mod tests {
             ctx.config().file_access.outside_project,
             aft_base::config::OutsideProject::Refuse
         );
-        // Project semantic.api_key_env never reached Config.
-        assert!(ctx.config().semantic.api_key_env.is_none());
+        assert!(ctx.config().semantic.api_key.is_none());
         assert_eq!(ctx.config().backup.enabled, Some(false));
         assert_eq!(ctx.config().backup.max_depth, Some(7));
 
@@ -7706,7 +7705,7 @@ mod tests {
             keys.contains(&"file_access.outside_project"),
             "keys: {keys:?}"
         );
-        assert!(keys.contains(&"semantic.api_key_env"), "keys: {keys:?}");
+        assert!(keys.contains(&"semantic.api_key"), "keys: {keys:?}");
         assert!(keys.contains(&"backup"), "keys: {keys:?}");
         assert!(
             keys.contains(&"disabled_tools.aft_safety"),

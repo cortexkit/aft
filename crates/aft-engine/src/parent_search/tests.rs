@@ -233,6 +233,8 @@ fn semantic_keeps_permanent_vault_refusals_as_gaps() {
             .api_key
             .as_ref()
             .unwrap()
+            .vault()
+            .unwrap()
             .held()
             .unwrap()
             .upgrade()
