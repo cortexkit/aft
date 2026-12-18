@@ -921,7 +921,7 @@ pub fn finish_tool_call_response(
 /// One agent tool call as the repeat breaker sees it, captured from the call's
 /// arguments before execution consumes them.
 ///
-/// Every path that answers an agent tool call must observe it exactly once,
+/// Every path that answers a direct agent tool call must observe it exactly once,
 /// through this type. The shared runner does so for most tools; subc answers
 /// `bash` and `powershell` on its own deferred path and observes there, and the
 /// standalone request loop observes the top-level `bash`/`powershell` requests
@@ -994,32 +994,20 @@ impl RepeatObservation {
         text: &mut String,
         now: Instant,
     ) {
-        self.observe_with_run_at(app_ctx, response, text, None, now);
-    }
-
-    fn observe_with_run_at(
-        self,
-        app_ctx: &AppContext,
-        response: &mut Response,
-        text: &mut String,
-        codemode_run_id: Option<&str>,
-        now: Instant,
-    ) {
+        if self.call.reports_file_changes(&response.data) {
+            app_ctx.repeat_breaker().clear_session(&self.session_id);
+            return;
+        }
         let output = if self.call.is_reset_only() {
             Default::default()
         } else {
             crate::response_finalize::repeat_breaker::output_fingerprint(text, &response.data)
         };
-        // Finished snapshots can be read once by many programs; only reads
-        // within one program should accumulate. Live polls still share history.
-        let run_scope = codemode_run_id.filter(|_| self.call.is_terminal_status(response));
-        if let Some(intervention) = app_ctx.repeat_breaker().observe_output_at(
-            &self.session_id,
-            &self.call,
-            output,
-            run_scope,
-            now,
-        ) {
+        if let Some(intervention) =
+            app_ctx
+                .repeat_breaker()
+                .observe_output_at(&self.session_id, &self.call, output, now)
+        {
             let mut standalone = String::new();
             crate::response_finalize::append_repeat_breaker_reminder(
                 &mut standalone,
@@ -1079,11 +1067,11 @@ pub fn run_tool_call(
         dispatch,
         finalizer.map(|_| &finalize as &AgentFinalizeFn<'_>),
         phase_trace,
-        None,
+        false,
     )
 }
 
-/// `codemode_run_id` comes from the authenticated run owner, not the tool arguments.
+/// `from_program` comes from the authenticated run owner, not the tool arguments.
 pub fn run_tool_call_with_reply_visibility(
     bare_name: &str,
     args: Value,
@@ -1093,7 +1081,7 @@ pub fn run_tool_call_with_reply_visibility(
     dispatch: &DispatchFn<'_>,
     finalizer: Option<&AgentFinalizeFn<'_>>,
     phase_trace: Option<&mut PhaseTrace>,
-    codemode_run_id: Option<&str>,
+    from_program: bool,
 ) -> ToolCallOutcome {
     run_tool_call_with_origin(
         bare_name,
@@ -1104,7 +1092,11 @@ pub fn run_tool_call_with_reply_visibility(
         dispatch,
         finalizer,
         phase_trace,
-        CallOrigin::Agent { codemode_run_id },
+        if from_program {
+            CallOrigin::Program
+        } else {
+            CallOrigin::Agent
+        },
     )
 }
 
@@ -1130,8 +1122,11 @@ pub fn run_carrier_tool_call(
     )
 }
 
-enum CallOrigin<'a> {
-    Agent { codemode_run_id: Option<&'a str> },
+enum CallOrigin {
+    Agent,
+    // The host sees the model call the program. Its internal calls are not
+    // model decisions and must not affect the calling agent's repeat history.
+    Program,
     Carrier,
 }
 
@@ -1144,7 +1139,7 @@ fn run_tool_call_with_origin(
     dispatch: &DispatchFn<'_>,
     finalizer: Option<&AgentFinalizeFn<'_>>,
     mut phase_trace: Option<&mut PhaseTrace>,
-    origin: CallOrigin<'_>,
+    origin: CallOrigin,
 ) -> ToolCallOutcome {
     let _names = format_context.reply_tool_names.enter();
     // The allocation tracer attributes what the call allocates, including
@@ -1168,7 +1163,7 @@ fn run_tool_call_with_origin(
         ctx,
         app_ctx,
         phase_trace.as_deref_mut(),
-        matches!(origin, CallOrigin::Agent { .. }).then_some(&mut repeat),
+        matches!(origin, CallOrigin::Agent).then_some(&mut repeat),
     ) {
         Err(result) => result,
         Ok(prepared) => {
@@ -1295,14 +1290,8 @@ fn run_tool_call_with_origin(
         }
     };
 
-    if let (Some(repeat), CallOrigin::Agent { codemode_run_id }) = (repeat, origin) {
-        repeat.observe_with_run_at(
-            app_ctx,
-            &mut result.response,
-            &mut result.text,
-            codemode_run_id,
-            Instant::now(),
-        );
+    if let Some(repeat) = repeat {
+        repeat.observe(app_ctx, &mut result.response, &mut result.text);
     }
     // Finalize after hashing: the status bar the finalizer may append carries moving counts.
     if let Some(agent_visible) = finalize_after_breaker {
