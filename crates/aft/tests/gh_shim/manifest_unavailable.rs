@@ -630,6 +630,159 @@ fn gh_shim_live_off_affects_new_children_but_not_an_already_launched_child() {
 }
 
 #[test]
+fn gh_shim_managed_entry_stays_enabled_without_a_valid_marker() {
+    let fixture = Fixture::new();
+    let shims = fixture._root.path().join("shims");
+    fs::create_dir(&shims).unwrap();
+    std::os::unix::fs::symlink(aft_binary(), shims.join("gh")).unwrap();
+    let path = std::env::join_paths([&shims, &fixture.bin]).unwrap();
+    let cmd = fixture.command(&[], true);
+    for config in [
+        "{broken",
+        r#"{"github":{"shim":false},"harnesses":{"opencode":{"github":{"shim":true}}}}"#,
+    ] {
+        fs::write(fixture.config.join("cortexkit/aft.jsonc"), config).unwrap();
+        for marker in [None, Some("invalid")] {
+            let mut launch = Command::new("/bin/sh");
+            launch
+                .env_clear()
+                .envs(
+                    cmd.get_envs()
+                        .filter_map(|(name, value)| Some((name, value?))),
+                )
+                .env("PATH", &path)
+                .current_dir(&fixture.home)
+                .args(["-c", "exec gh api -XPOST repos/o/r/actions/runs/42/approve"]);
+            if let Some(marker) = marker {
+                launch.env("AFT_GH_SHIM_ENABLED", marker);
+            }
+            let output = launch.output().unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(86),
+                "{config}, {marker:?}: {output:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("a valid signed manifest declaring run approval is required"),
+                "{output:?}"
+            );
+            assert!(!fixture.record.exists(), "{output:?}");
+        }
+    }
+}
+
+#[test]
+fn gh_shim_bypass_delegates_with_an_alias_free_auth_snapshot() {
+    use std::{io::Write, process::Stdio};
+
+    let fixture = Fixture::new();
+    let original = fixture.config.join("gh");
+    fs::create_dir(&original).unwrap();
+    fs::write(original.join("config.yml"), "aliases: {}\n").unwrap();
+    let hosts = "github.com:\n    user: fixture\n";
+    fs::write(original.join("hosts.yml"), hosts).unwrap();
+    fs::write(
+        fixture.bin.join("gh"),
+        r#"#!/bin/sh
+printf '%s\n' "$GH_CONFIG_DIR"
+printf 'aliases: {greeting: status}\n' > "$XDG_CONFIG_HOME/gh/config.yml"
+read -r config < "$GH_CONFIG_DIR/config.yml" || exit 74
+printf '%s\n' "$config"
+while IFS= read -r line; do printf '%s\n' "$line"; done < "$GH_CONFIG_DIR/hosts.yml"
+read -r line || exit 75
+printf '%s\n' "$line"
+printf 'stand-in diagnostic\n' >&2
+exit 73
+"#,
+    )
+    .unwrap();
+    let mut child = fixture
+        .command(&["issue", "list"], true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"stand-in input\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(73), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let (path, contents) = stdout.split_once('\n').unwrap();
+    assert!(!path.is_empty());
+    assert_ne!(Path::new(path), original);
+    assert_eq!(contents, format!("aliases: {{}}\n{hosts}stand-in input\n"));
+    assert_eq!(output.stderr, b"stand-in diagnostic\n");
+    assert!(!Path::new(path).exists(), "snapshot was not removed");
+}
+
+#[test]
+fn gh_shim_bypass_forwards_termination_signals_and_removes_snapshot() {
+    use std::{
+        io::{BufRead, BufReader},
+        process::Stdio,
+        time::Instant,
+    };
+
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.bin.join("gh"),
+        r#"#!/bin/sh
+trap 'trap - INT; kill -s INT "$$"' INT
+trap 'trap - TERM; kill -s TERM "$$"' TERM
+trap 'trap - HUP; kill -s HUP "$$"' HUP
+printf '%s\n' "$GH_CONFIG_DIR"
+read -r hold
+"#,
+    )
+    .unwrap();
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let mut shim = fixture
+            .command(&["issue", "list"], true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut path = String::new();
+        BufReader::new(shim.stdout.take().unwrap())
+            .read_line(&mut path)
+            .unwrap();
+        let path = Path::new(path.trim_end());
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // Signal only the shim: the fake gh gets the signal only if the shim
+        // forwards it. Its stdin must stay open until then.
+        assert_eq!(unsafe { libc::kill(shim.id() as i32, signal) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = shim.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                drop(shim.stdin.take());
+                let _ = shim.kill();
+                let _ = shim.wait();
+                panic!("gh shim did not exit after signal {signal}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.code(), Some(128 + signal));
+        assert!(
+            !path.exists(),
+            "snapshot was not removed after signal {signal}"
+        );
+    }
+}
+
+#[test]
 fn gh_shim_manifest_unavailable_corrupt_after_valid_still_regressed() {
     let fixture = Fixture::new();
     fixture.activate();
