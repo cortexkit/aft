@@ -1,6 +1,7 @@
 use super::{
     detect_missing_tools_for_languages, signal_configure_deferred_walk_start_for_test,
-    ConfigureWarningWork, InstallerSnapshot, LspWarningCandidates, WarningBoundary,
+    ConfigureWarningWork, FileServerSelection, InstallerSnapshot, LspWarningCandidates,
+    WarningBoundary,
 };
 use crate::parser::detect_language;
 use serde_json::{json, Value};
@@ -37,16 +38,20 @@ impl ConfigureWarningWork {
         signal_configure_deferred_walk_start_for_test();
         let mut languages = HashSet::new();
         let mut lsp = LspWarningCandidates::default();
-        self.visit_source_paths(
-            |path| {
-                if let Some(language) = detect_language(path) {
-                    languages.insert(language);
-                }
-                lsp.observe(path, &self.config);
-            },
-            #[cfg(test)]
-            &mut boundary,
-        );
+        {
+            let project_root = self.config.project_root.as_deref();
+            let mut selection = FileServerSelection::new(&self.config);
+            self.visit_source_paths(
+                |path| {
+                    if let Some(language) = detect_language(path) {
+                        languages.insert(language);
+                    }
+                    lsp.observe(path, project_root, selection.for_file(path));
+                },
+                #[cfg(test)]
+                &mut boundary,
+            );
+        }
         boundary(WarningBoundary::Tools);
         if !current() {
             return None;
@@ -114,7 +119,6 @@ impl HeldWarnings {
         candidates
             .custom
             .retain(|(_, binary), _| pending.contains_key(binary));
-        candidates.biome_memo = Default::default();
         Self {
             work,
             candidates: Arc::new(candidates),
