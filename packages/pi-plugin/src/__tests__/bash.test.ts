@@ -2046,6 +2046,21 @@ describe("bash tool adapter", () => {
     );
   });
 
+  test("worker watch timeout errors name timeout_ms", async () => {
+    const tools = new Map<string, MockToolDef>();
+    const { bridge } = makeTrackableMockBridge({ status: "completed", exit_code: 0 });
+    registerBashTool(makeMockApi(tools), makeMockContext(bridge));
+
+    await expect(
+      tools
+        .get("bash_watch")!
+        .execute("call", { task_id: "bash-cap", timeout_ms: 2_000_000 }, undefined, undefined, {
+          cwd: projectRoot,
+          hasUI: false,
+        }),
+    ).rejects.toThrow("timeout_ms must be between 1 and 1800000");
+  });
+
   test("configured 30-minute sync cap accepts 1800000", async () => {
     const tools = new Map<string, MockToolDef>();
     const api = makeMockApi(tools);

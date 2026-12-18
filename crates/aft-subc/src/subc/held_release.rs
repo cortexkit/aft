@@ -107,7 +107,7 @@ fn begin(
                 .held_bash_calls
                 .restart_hold(task_id)
                 .unwrap_or_else(|| {
-                    restarted_target(&registry, task_id, &identity.session, &key, watch_available)
+                    restarted_target(&registry, task_id, identity, &key, watch_available)
                 });
             let result = super::bash::background_handoff_result(
                 &handoff,
@@ -181,25 +181,28 @@ fn begin(
 fn restarted_target(
     registry: &crate::bash_background::BgTaskRegistry,
     task_id: &str,
-    session: &str,
+    identity: &RouteIdentity,
     key: &ledger::Key,
     watch_available: bool,
 ) -> super::drain::BashDetachTarget {
     super::drain::BashDetachTarget {
         run_scoped: false,
         task_id: task_id.to_owned(),
-        session_id: session.to_owned(),
+        session_id: identity.session.clone(),
         wait_mode: false,
         worker_session: false,
         server_completion: false,
         late_results: true,
         registry: registry.clone(),
-        reply_cache: registry.drain_reply_cache(task_id, session),
+        reply_cache: registry.drain_reply_cache(task_id, &identity.session),
         request_id: key.call_key.clone(),
         ver: subc_protocol::PROTOCOL_VERSION,
         flags: super::control_flags(),
         format_context: crate::subc_format::FormatContext {
             bash_watch_available: Some(watch_available),
+            bash_hint_names: crate::bash_background::BashHintNames::for_harness_label(
+                &identity.harness,
+            ),
             ..Default::default()
         },
     }
@@ -224,4 +227,46 @@ fn answer(released: bool) -> YieldAnswer {
 fn unavailable(error: impl std::fmt::Display) -> YieldAnswer {
     log::warn!("held release did not commit: {error}");
     YieldAnswer::NotYieldable(NotYieldable::NotWaiting)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::subc::{test_support, BindTrust};
+
+    #[test]
+    fn restarted_held_bash_release_reply_uses_the_releasing_harness() {
+        let (_dir, root) = test_support::test_root("restarted-held-bash-release");
+        let registry = crate::bash_background::BgTaskRegistry::default();
+        let key = ledger::Key {
+            carrier: "reserved:thalamus-harness".into(),
+            call_key: "held-bash".into(),
+        };
+        for (harness, task_arg) in [
+            ("pi", "task_id"),
+            ("opencode", "taskId"),
+            ("runner", "taskId"),
+        ] {
+            let identity = test_support::route_identity_with_harness(
+                &root,
+                "session",
+                BindTrust::FirstParty,
+                harness,
+            );
+            let target = restarted_target(&registry, "bash-1", &identity, &key, false);
+            let result = super::super::bash::background_handoff_result(
+                &target,
+                super::super::bash::person_detach_message(&target),
+            );
+            let (frame, _) = call_yield::recorded_held_result(&result, false).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+            let text = body["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.contains(&format!(
+                    "use bash_status({{ {task_arg}: \"bash-1\" }}) to inspect output or bash_kill({{ {task_arg}: \"bash-1\" }}) to terminate."
+                )),
+                "{harness}: {text}"
+            );
+        }
+    }
 }

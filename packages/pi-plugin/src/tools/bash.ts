@@ -130,7 +130,7 @@ function coerceConfiguredWatchTimeout(
 ): number | undefined {
   const maximum = maxWatchTimeoutMs(role, cap);
   try {
-    return coerceOptionalInt(value, "timeoutMs", 1, maximum);
+    return coerceOptionalInt(value, "timeout_ms", 1, maximum);
   } catch (error) {
     // Only a primary's timeout is bounded by the configured cap.
     if (role === "worker") throw error;
