@@ -1071,8 +1071,9 @@ export function createV2RuntimeConsumer(
       completing.set(key, attempt);
       return attempt;
     },
-    longRunning: (reminder) =>
-      Effect.runPromise(
+    longRunning: async (reminder) => {
+      if (v2SessionDeleted(context, reminder.session_id)) return;
+      return Effect.runPromise(
         delivery.status({
           sessionID: reminder.session_id,
           text: formatLongRunningReminder([reminder]),
@@ -1083,7 +1084,8 @@ export function createV2RuntimeConsumer(
             task_id: reminder.task_id,
           },
         }),
-      ),
+      );
+    },
   };
 
   const registerSession = (sessionID: string | undefined, bridge?: AftProjectTransport): void => {

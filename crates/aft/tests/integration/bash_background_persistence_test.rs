@@ -2402,6 +2402,63 @@ fn spawn_detached_survives_parent_restart() {
 }
 
 #[test]
+fn wake_sessions_inventory_recovers_only_the_bound_roots_unsettled_sessions() {
+    let project = tempfile::tempdir().unwrap();
+    let foreign = tempfile::tempdir().unwrap();
+    let storage = spawn_storage_dir("storage");
+    let stop_file = project.path().join("release-wake-task");
+    let stop_guard = ReleaseOnDrop::new(stop_file.clone());
+    let wait = format!(
+        "polls=0; while [ ! -e {} ] && [ \"$polls\" -lt 600 ]; do sleep 0.1; polls=$((polls + 1)); done",
+        shell_quote_path(&stop_file),
+    );
+    let mut other = AftProcess::spawn();
+    configure_background(&mut other, foreign.path(), storage.path(), "foreign");
+    let foreign_pending = spawn_bg(&mut other, "foreign", "printf foreign", None);
+    wait_for_completion_frame(&mut other, &foreign_pending);
+    assert!(other.shutdown().success());
+
+    let mut original = AftProcess::spawn();
+    configure_background(&mut original, project.path(), storage.path(), "pending");
+    let pending = spawn_bg(&mut original, "pending", "printf pending", None);
+    wait_for_completion_frame(&mut original, &pending);
+    let running = spawn_bg(&mut original, "running", &wait, None);
+    assert!(original.shutdown().success());
+
+    let mut replacement = AftProcess::spawn();
+    let configured = replacement.send(&json!({
+        "id": "configure-wake-inventory",
+        "command": "configure",
+        "harness": "opencode",
+        "project_root": project.path(),
+        "storage_dir": storage.path(),
+        "retain_unrouted_completions": true,
+        "config": user_config(json!({ "bash": { "rewrite": false, "compress": false, "background": true } })),
+    }).to_string());
+    assert_eq!(configured["success"], true, "configure: {configured}");
+    let inventory = |aft: &mut AftProcess| {
+        let response = aft
+            .send(&json!({ "id": "wake-inventory", "command": "bash_wake_sessions" }).to_string());
+        assert_eq!(response["success"], true, "inventory: {response}");
+        assert_eq!(response["complete"], true, "inventory: {response}");
+        response["session_ids"].clone()
+    };
+    assert_eq!(inventory(&mut replacement), json!(["pending", "running"]));
+    assert_eq!(
+        drain(&mut replacement, "pending")["bg_completions"][0]["task_id"],
+        pending
+    );
+    assert_eq!(
+        ack(&mut replacement, "pending", &pending)["acked_task_ids"],
+        json!([pending])
+    );
+    assert_eq!(inventory(&mut replacement), json!(["running"]));
+    drop(stop_guard);
+    wait_for_completion_frame(&mut replacement, &running);
+    assert!(replacement.shutdown().success());
+}
+
+#[test]
 fn configure_replays_background_tasks_from_default_storage_dir() {
     assert_configure_replays_from_default_storage(false);
 }
