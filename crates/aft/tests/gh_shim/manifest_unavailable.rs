@@ -630,6 +630,49 @@ fn gh_shim_live_off_affects_new_children_but_not_an_already_launched_child() {
 }
 
 #[test]
+fn gh_shim_managed_entry_stays_enabled_without_a_valid_marker() {
+    let fixture = Fixture::new();
+    let shims = fixture._root.path().join("shims");
+    fs::create_dir(&shims).unwrap();
+    std::os::unix::fs::symlink(aft_binary(), shims.join("gh")).unwrap();
+    let path = std::env::join_paths([&shims, &fixture.bin]).unwrap();
+    let cmd = fixture.command(&[], true);
+    for config in [
+        "{broken",
+        r#"{"github":{"shim":false},"harnesses":{"opencode":{"github":{"shim":true}}}}"#,
+    ] {
+        fs::write(fixture.config.join("cortexkit/aft.jsonc"), config).unwrap();
+        for marker in [None, Some("invalid")] {
+            let mut launch = Command::new("/bin/sh");
+            launch
+                .env_clear()
+                .envs(
+                    cmd.get_envs()
+                        .filter_map(|(name, value)| Some((name, value?))),
+                )
+                .env("PATH", &path)
+                .current_dir(&fixture.home)
+                .args(["-c", "exec gh api -XPOST repos/o/r/actions/runs/42/approve"]);
+            if let Some(marker) = marker {
+                launch.env("AFT_GH_SHIM_ENABLED", marker);
+            }
+            let output = launch.output().unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(86),
+                "{config}, {marker:?}: {output:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("a valid signed manifest declaring run approval is required"),
+                "{output:?}"
+            );
+            assert!(!fixture.record.exists(), "{output:?}");
+        }
+    }
+}
+
+#[test]
 fn gh_shim_manifest_unavailable_corrupt_after_valid_still_regressed() {
     let fixture = Fixture::new();
     fixture.activate();

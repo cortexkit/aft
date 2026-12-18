@@ -1300,7 +1300,7 @@ fn existing_gh_entry_is_valid(shims_dir: &Path) -> bool {
         return false;
     };
     let Some(binary) = wrapper
-        .strip_prefix("@echo off\r\n\"")
+        .strip_prefix(crate::gh_shim_paths::WINDOWS_GH_CMD_PREFIX)
         .and_then(|line| line.strip_suffix("\" gh-shim %*\r\n"))
         .map(|path| PathBuf::from(path.replace("%%", "%")))
     else {
@@ -2156,7 +2156,8 @@ fn windows_gh_posix(binary: &Path) -> Vec<u8> {
         .to_string_lossy()
         .replace('\\', "/")
         .replace('\'', "'\\''");
-    format!("#!/bin/sh\nexec '{rendered}' gh-shim \"$@\"\n").into_bytes()
+    let enabled = crate::gh_shim_paths::GH_SHIM_ENABLED_ENV;
+    format!("#!/bin/sh\nexport {enabled}=1\nexec '{rendered}' gh-shim \"$@\"\n").into_bytes()
 }
 
 #[cfg(test)]
@@ -2768,7 +2769,7 @@ mod tests {
     fn windows_wrapper_uses_the_explicit_gh_shim_dispatch_form() {
         assert_eq!(
             String::from_utf8(windows_gh_cmd(Path::new(r"C:\AFT Dev\aft.exe"))).unwrap(),
-            "@echo off\r\n\"C:\\AFT Dev\\aft.exe\" gh-shim %*\r\n"
+            "@echo off\r\nsetlocal\r\nset \"AFT_GH_SHIM_ENABLED=1\"\r\n\"C:\\AFT Dev\\aft.exe\" gh-shim %*\r\n"
         );
     }
 
@@ -2796,11 +2797,11 @@ mod tests {
         ensure_windows_gh_entries(temp.path(), binary).unwrap();
         assert_eq!(
             fs::read_to_string(temp.path().join("gh.cmd")).unwrap(),
-            "@echo off\r\n\"C:\\AFT's 100%% Dev\\aft.exe\" gh-shim %*\r\n"
+            "@echo off\r\nsetlocal\r\nset \"AFT_GH_SHIM_ENABLED=1\"\r\n\"C:\\AFT's 100%% Dev\\aft.exe\" gh-shim %*\r\n"
         );
         assert_eq!(
             fs::read_to_string(temp.path().join("gh")).unwrap(),
-            "#!/bin/sh\nexec 'C:/AFT'\\''s 100% Dev/aft.exe' gh-shim \"$@\"\n"
+            "#!/bin/sh\nexport AFT_GH_SHIM_ENABLED=1\nexec 'C:/AFT'\\''s 100% Dev/aft.exe' gh-shim \"$@\"\n"
         );
     }
 
