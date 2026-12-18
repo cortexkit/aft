@@ -4313,8 +4313,7 @@ impl BgTaskRegistry {
                     // A lost acceptance cannot prove that a requested network mode was denied.
                     let network_risk =
                         remote.granted_network || (remote.requested_network && !remote.accepted);
-                    // Retain recovery diagnostics alongside advice based on the
-                    // runner's network grant. Local fallback removes remote metadata.
+                    // Keep recovery diagnostics with the network advice; local fallback drops remote metadata.
                     if let Some(detail) = reason.as_deref() {
                         state
                             .metadata
@@ -4326,6 +4325,7 @@ impl BgTaskRegistry {
                         job_id,
                         network_risk,
                         state.metadata.timeout_ms,
+                        worker::unconfirmed_sent_caller_cancel(&state.metadata, job_id),
                     ));
                 } else if reason.is_none() {
                     reason = Some("remote outcome_unknown; never rerun".into());
