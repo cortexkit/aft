@@ -34,7 +34,7 @@ pub use crate::watcher_filter::config_events::{
     is_project_config_event_path, ConfigReloadSignal, CONFIG_RELOAD_DEBOUNCE,
 };
 
-use crate::config::Config;
+use crate::config::{Config, SandboxWorkerEscapeRoute};
 use crate::config_resolve::{
     resolve_config_onto_with_diagnostics_for_mode, ConfigMode, ConfigTier,
 };
@@ -867,6 +867,12 @@ fn hold_project_loosening(candidate: &mut Config, floor: &Config) -> Vec<&'stati
     }
     hold_sandbox_profile!(worker, true);
     hold_sandbox_profile!(head, false);
+    if floor.sandbox.worker_escape_route == SandboxWorkerEscapeRoute::Person
+        && candidate.sandbox.worker_escape_route == SandboxWorkerEscapeRoute::Head
+    {
+        candidate.sandbox.worker_escape_route = SandboxWorkerEscapeRoute::Person;
+        held.push("sandbox.worker_escape_route");
+    }
     if floor.bash.disclaim_privacy && !candidate.bash.disclaim_privacy {
         candidate.bash.disclaim_privacy = true;
         held.push("bash.disclaim_privacy");
@@ -1161,6 +1167,7 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     live!("sandbox.write_allow", sandbox.write_allow);
     live!("sandbox.read_deny", sandbox.read_deny);
     live!("sandbox.escape", sandbox.escape);
+    live!("sandbox.worker_escape_route", sandbox.worker_escape_route);
     live!("approvals.card_check", approvals.card_check);
     // Bash runtime.
     live!("bash.enabled", bash.enabled);
@@ -1353,6 +1360,7 @@ fn classification_is_exhaustive(config: &Config) {
         write_allow: _,
         read_deny: _,
         escape: _,
+        worker_escape_route: _,
     } = sandbox;
     let crate::config::ApprovalsConfig { card_check: _ } = approvals;
     let crate::config::SemanticBackendConfig {

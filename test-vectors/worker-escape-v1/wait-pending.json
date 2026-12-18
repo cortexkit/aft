@@ -1,0 +1,18 @@
+{
+  "frame": "response",
+  "reply": {
+    "state": "pending"
+  },
+  "request": {
+    "method": "worker.escape_wait",
+    "params": {
+      "budget_ms": 0,
+      "request_id": "esc_0000000000000001"
+    }
+  },
+  "route": {
+    "principal": "reserved:aft",
+    "scope_kind": "worker",
+    "surface": "management"
+  }
+}

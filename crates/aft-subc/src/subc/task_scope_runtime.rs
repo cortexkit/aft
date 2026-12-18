@@ -107,6 +107,7 @@ pub(super) fn start_publication_services(
         .then(|| aft_base::spend_usage::start(connection.to_path_buf()))
         .flatten();
     runner_notices::install(connection.to_path_buf());
+    consent::sandbox_escape::head_route::install(connection.to_path_buf());
     (bus, bus_health, spend)
 }
 

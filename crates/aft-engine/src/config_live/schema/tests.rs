@@ -301,7 +301,7 @@ fn config_settings_visible_stack_settings_have_levels() {
     let schema = validated();
     let mut counts = [0; 3];
     walk(schema.normalized(), "", &mut counts);
-    assert_eq!(counts, [15, 79, 33]);
+    assert_eq!(counts, [15, 80, 33]);
 
     for (path, expected) in [
         ("indexes", "simple"),
@@ -840,6 +840,48 @@ fn sandbox_escape_declaration_is_advanced_live_and_user_only() {
             assert!(schema.validate_layer(layer, &value, &context).is_err());
         }
     }
+}
+
+#[test]
+fn sandbox_worker_escape_route_declaration_names_both_choices() {
+    let schema = validated();
+    let fields = &schema.normalized()["properties"];
+    let setting = &fields["sandbox"]["properties"]["worker_escape_route"];
+    assert_eq!(
+        setting["title"],
+        "Worker requests to run outside the sandbox"
+    );
+    assert_eq!(setting["description"], "Who first sees a worker's request to run one command outside its sandbox. \"Ask the worker's Fonso\" sends it to the Fonso that started the worker when that Fonso's sandbox is looser than the worker's. The Fonso can run the command itself, decline, or pass the request to you, but it can never approve it. Otherwise the request comes to you. A project can choose \"Ask you\" but not \"Ask the worker's Fonso\".");
+    assert_eq!(
+        setting["oneOf"],
+        json!([
+            {"const": "person", "title": "Ask you"},
+            {"const": "head", "title": "Ask the worker's Fonso"},
+        ])
+    );
+    assert_eq!(setting["default"], "person");
+    assert_eq!(setting["x-ck-level"], "advanced");
+    assert_eq!(setting["x-ck-apply"], "live");
+    assert_eq!(
+        setting["x-ck-layers"],
+        json!(["user", "workspace", "project"])
+    );
+    assert_eq!(setting["x-ck-bound"], "raise_only");
+    assert_eq!(setting["x-ck-ordering"], json!(["head", "person"]));
+    assert!(
+        fields["harnesses"]["patternProperties"][MAP_KEY]["properties"]["sandbox"]["properties"]
+            .get("worker_escape_route")
+            .is_none()
+    );
+    let context = ValidationContext::default();
+    for route in ["person", "head"] {
+        let value = json!({"sandbox": {"worker_escape_route": route}});
+        assert!(schema.validate_layer(Layer::User, &value, &context).is_ok());
+    }
+    let person = json!({"sandbox": {"worker_escape_route": "person"}});
+    assert!(schema
+        .validate_layer(Layer::Project, &person, &context)
+        .is_ok());
 }
 
 #[test]

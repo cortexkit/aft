@@ -29,6 +29,9 @@ pub(super) const ALWAYS_CAPABILITY: &str = "sandbox-escape-always/v1";
 #[path = "sandbox_escape/program_offer.rs"]
 mod program_offer;
 
+#[path = "sandbox_escape/head_route.rs"]
+pub(in crate::subc) mod head_route;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CardKind {
@@ -692,7 +695,28 @@ pub fn prepare(
         args_hash: args_hash(identity, tool, arguments),
     };
     let selector = selector(stamp);
+    let mut existing_person_ask = false;
     if let Some(record) = asks::get(conn, &key)? {
+        existing_person_ask = record.call_key.is_some();
+        // A pending head request takes precedence over current routing and
+        // card settings. No card has been displayed for it yet.
+        if let (Some(call_key), Some(grant)) = (&record.call_key, &record.pending) {
+            if let Some(origin) = record.request.as_ref().and_then(head_route::retry_origin) {
+                let request = request_params(call_key, grant, card_check);
+                let grant =
+                    refreshed_grant(conn, &key, call_key, &request, grant.clone(), permission)?;
+                let request = offered_request(conn, request, &grant, offer_context);
+                return Ok(Prep::Ask(Prepared {
+                    key,
+                    call_key: call_key.clone(),
+                    reused_file_card: false,
+                    request,
+                    selector,
+                    grant,
+                    head_request: Some(origin),
+                }));
+            }
+        }
         #[cfg_attr(not(unix), allow(unused_mut))]
         if let (Some(call_key), Some(mut request), Some(grant)) = (
             record.call_key.clone(),
@@ -735,6 +759,7 @@ pub fn prepare(
                 request,
                 selector,
                 grant,
+                head_request: None,
             }));
         }
         if record.holder_is_live() && record.holder.as_deref() != own_holder {
@@ -745,26 +770,25 @@ pub fn prepare(
         }
     }
     let call_key = new_call_key();
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut request = request_params(&call_key, permission, card_check);
-    #[cfg(unix)]
-    if let Some((ctx, true)) = offer_context {
-        if ctx.grant_revoke_gate().programs_ready()
-            && crate::db::program_grants::writable_store(conn).unwrap_or(false)
-        {
-            if let Some(offer) = program_offer::freeze(ctx, permission) {
-                request["sandbox_escape"][ALWAYS_PROGRAMS] = json!(&offer.member);
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = offer_context;
+    let request = offered_request(
+        conn,
+        request_params(&call_key, permission, card_check),
+        permission,
+        offer_context,
+    );
+    let mut stored = stored_request(&request);
+    let head_request = (!existing_person_ask
+        && offer_context.is_some_and(|(ctx, _)| head_route::eligible(identity, ctx, permission)))
+    .then(|| {
+        head_route::mark_owned(&mut stored);
+        head_route::RequestOrigin::New
+    });
     asks::open_permission(
         conn,
         &key,
         &call_key,
         &serde_json::to_value(&selector).expect("scope selector is JSON"),
-        &stored_request(&request),
+        &stored,
         permission,
         crate::db::call_ledger::now_ms(),
     )?;
@@ -798,7 +822,29 @@ pub fn prepare(
         request,
         selector,
         grant: permission.clone(),
+        head_request,
     }))
+}
+
+fn offered_request(
+    conn: &rusqlite::Connection,
+    #[cfg_attr(not(unix), allow(unused_mut))] mut request: Value,
+    permission: &Permission,
+    offer_context: Option<(&AppContext, bool)>,
+) -> Value {
+    #[cfg(unix)]
+    if let Some((ctx, true)) = offer_context {
+        if ctx.grant_revoke_gate().programs_ready()
+            && crate::db::program_grants::writable_store(conn).unwrap_or(false)
+        {
+            if let Some(offer) = program_offer::freeze(ctx, permission) {
+                request["sandbox_escape"][ALWAYS_PROGRAMS] = json!(&offer.member);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (conn, permission, offer_context);
+    request
 }
 
 pub(super) fn stored_request(request: &Value) -> Value {
@@ -820,7 +866,7 @@ pub(super) fn stored_request(request: &Value) -> Value {
 
 #[cfg(unix)]
 pub(super) fn recovery_is_live_only(request: &Value) -> bool {
-    request.get(LIVE_ESCAPE_ONLY).is_some()
+    !head_route::owns(request) && request.get(LIVE_ESCAPE_ONLY).is_some()
 }
 
 pub(super) fn refuse_token(call: &HeldCall, grant: &Permission) {
@@ -1104,6 +1150,9 @@ pub async fn complete(call: &HeldCall, result: Option<&(Response, Option<String>
     let Some(call_key) = take_call_key(call) else {
         return;
     };
+    if result.is_some_and(|result| result.0.data["code"] == head_route::HEAD_PENDING) {
+        return;
+    }
     let response = result.map(|result| ObservedResponse {
         success: result.0.success,
         code: result
@@ -1136,6 +1185,11 @@ pub async fn complete(call: &HeldCall, result: Option<&(Response, Option<String>
         let Some(row) = records::get(conn, &call_key)? else {
             return Ok(None);
         };
+        if head_route::is_head_decision(&row.decision) {
+            // The head answered without the command running here; its
+            // decision is final and there is no card to report to.
+            return Ok(None);
+        }
         let approved = row.decision == RUN_ONCE;
         let response_code = response.as_ref().and_then(|response| {
             (!response.success)

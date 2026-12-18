@@ -71,6 +71,13 @@ pub mod consent {
         pub fn model_only_reply(identity: &crate::subc::RouteIdentity) -> bool {
             identity.reply_policy().model_only
         }
+
+        pub mod head_route {
+            pub use super::super::super::super::consent::sandbox_escape::head_route::{
+                install_test_wire, observe_catalog, HeadReply, HeadRoute, HeadWire, WireFailure,
+                CAPABILITY,
+            };
+        }
     }
 }
 

@@ -55,9 +55,18 @@ pub(crate) fn register() {
             })
         },
         bus_snapshot: super::tool_views::bus_snapshot,
-        observe_catalog: super::remote_builds_presence::observe_catalog,
+        observe_catalog,
     });
     crate::commands::register_external_search();
+}
+
+/// Every catalog consumer that follows module declarations through the
+/// display bus's catalog watch.
+fn observe_catalog(
+    modules: Option<&[subc_client_rs::CatalogEntry]>,
+) -> Option<std::time::Duration> {
+    super::consent::sandbox_escape::head_route::observe_catalog(modules);
+    super::remote_builds_presence::observe_catalog(modules)
 }
 
 #[cfg(test)]

@@ -119,6 +119,7 @@ fn approved_level(path: &str) -> Level {
         | "sandbox.profile.worker"
         | "sandbox.read_deny"
         | "sandbox.write_allow"
+        | "sandbox.worker_escape_route"
         | "search"
         | "search.rerank"
         | "search.rerank.api_key_env"

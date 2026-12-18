@@ -158,11 +158,16 @@ fn annotate_string_choices(schema: &mut Value) {
 }
 
 fn annotate_backend_choices(fields: &mut Value) {
+    // Also names the worker escape route's choices, which share the shape.
     for (path, pointer) in [
         ("semantic.backend", "/semantic/properties/backend"),
         (
             "search.rerank.backend",
             "/search/properties/rerank/properties/backend",
+        ),
+        (
+            "sandbox.worker_escape_route",
+            "/sandbox/properties/worker_escape_route",
         ),
     ] {
         let node = fields

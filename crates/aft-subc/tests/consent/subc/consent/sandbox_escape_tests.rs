@@ -17,6 +17,10 @@ mod always;
 #[path = "sandbox_escape_tests/desktop.rs"]
 mod desktop;
 
+#[cfg(unix)]
+#[path = "sandbox_escape_tests/head_route.rs"]
+mod head_route;
+
 impl FakeState {
     pub(super) fn file_sandbox_request(&mut self, key: String, params: &Value) -> Value {
         let id = match self.asks.get(&key) {
