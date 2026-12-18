@@ -14,6 +14,8 @@ use std::sync::atomic::AtomicU64;
 #[cfg(unix)]
 #[path = "sandbox_escape_tests/always.rs"]
 mod always;
+#[path = "sandbox_escape_tests/desktop.rs"]
+mod desktop;
 
 impl FakeState {
     pub(super) fn file_sandbox_request(&mut self, key: String, params: &Value) -> Value {
