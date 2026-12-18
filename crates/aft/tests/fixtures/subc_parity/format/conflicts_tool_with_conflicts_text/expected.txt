@@ -2,6 +2,7 @@
 Checked repo root: <PROJECT_ROOT>
 
 ── src/main.ts [1 conflict] ──
+── Lines 2-6 (ours: 1 line, theirs: 1 line) ──
    1: before
    2: <<<<<<< HEAD
    3: ours
