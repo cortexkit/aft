@@ -2352,12 +2352,12 @@ pub fn take_slow_tool_call_logs_for_test() -> Vec<String> {
 /// Log level for a tool call that exceeded `SLOW_TOOL_CALL_THRESHOLD`.
 ///
 /// Plugin plumbing calls (completion drains, status polls, detach checks) run
-/// in the background and made up about half of all slow-call warnings, which
+/// in the background and made up about half of all slow-call records, which
 /// buried the slow calls an agent actually waited on. They still log at debug
 /// so a slow drain can be investigated with debug logging on.
 fn slow_tool_call_level(caller: ToolCallCaller) -> log::Level {
     match caller {
-        ToolCallCaller::Agent => log::Level::Warn,
+        ToolCallCaller::Agent => log::Level::Info,
         ToolCallCaller::Plumbing => log::Level::Debug,
     }
 }
@@ -3684,7 +3684,7 @@ pub mod tests {
     }
 
     #[test]
-    fn slow_plumbing_call_logs_at_debug_while_slow_agent_call_warns() {
+    fn slow_plumbing_call_logs_at_debug_while_slow_agent_call_logs_at_info() {
         assert_eq!(
             slow_call_levels("bash_drain_completions", ToolCallCaller::Plumbing),
             vec![log::Level::Debug]
@@ -3695,16 +3695,16 @@ pub mod tests {
         );
         assert_eq!(
             slow_call_levels("bash_status", ToolCallCaller::Agent),
-            vec![log::Level::Warn]
+            vec![log::Level::Info]
         );
         assert_eq!(
             slow_call_levels("read", ToolCallCaller::Agent),
-            vec![log::Level::Warn]
+            vec![log::Level::Info]
         );
     }
 
     #[test]
-    fn slow_intentional_wait_excludes_execution_but_warns_for_overhead() {
+    fn slow_intentional_wait_excludes_execution_but_logs_overhead() {
         let mut phases = slow_phases();
         phases.intentional_wait = true;
         phases.execute = Duration::from_secs(120);
@@ -3734,7 +3734,7 @@ pub mod tests {
         );
         let lines = SLOW_TOOL_CALL_CAPTURE.with(|captured| captured.take());
         assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].0, log::Level::Warn);
+        assert_eq!(lines[0].0, log::Level::Info);
 
         phases.intentional_wait = false;
         phases.queue = Duration::ZERO;
@@ -3750,7 +3750,7 @@ pub mod tests {
         );
         let lines = SLOW_TOOL_CALL_CAPTURE.with(|captured| captured.take());
         assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].0, log::Level::Warn);
+        assert_eq!(lines[0].0, log::Level::Info);
     }
 
     #[test]

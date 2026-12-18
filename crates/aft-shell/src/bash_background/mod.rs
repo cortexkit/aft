@@ -1928,7 +1928,7 @@ fn provision_worker_read_broker(
         ] {
             env.remove(key);
         }
-        crate::gh_shim_worker_broker::log_unavailable(task_id, reason);
+        crate::gh_shim_worker_broker::log_unavailable(task_id, reason, remote);
         return;
     }
     crate::gh_shim_worker_broker::provision_optional(

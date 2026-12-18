@@ -211,7 +211,10 @@ pub fn read_bounded_config(reader: impl Read, limit: usize) -> std::io::Result<S
         .take(detection_limit as u64)
         .read_to_end(&mut bytes)?;
     if bytes.len() > limit {
-        return Err(std::io::Error::other("configuration exceeds byte limit"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            "configuration exceeds byte limit",
+        ));
     }
     String::from_utf8(bytes)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))

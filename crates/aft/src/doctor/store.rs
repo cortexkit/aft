@@ -1,0 +1,152 @@
+use std::ffi::OsStr;
+use std::io::Read as _;
+
+use aft_base::pinned_dir::PinnedDir;
+use aft_db::persisted_format::PersistedStore;
+use aft_db::reader_floor::{self, FloorError, FLOOR_FILE, FLOOR_SCHEMA};
+use cortexkit_doctor::{Finding, PathCategory, Severity};
+
+// Real reader floors are only a few hundred bytes. Skip oversized files so
+// the quick check stays bounded even if the floor contains unrelated data.
+const FLOOR_LIMIT: u64 = 1024 * 1024;
+
+pub(super) fn finding(module: &PinnedDir) -> Option<Finding> {
+    let path = reader_floor::floor_path(module.path());
+    let mut bytes = Vec::new();
+    module
+        .open_file(OsStr::new(FLOOR_FILE), false)
+        .ok()?
+        .take(FLOOR_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > FLOOR_LIMIT {
+        return None;
+    }
+    let (required, supported) = match reader_floor::parse(&path, &bytes) {
+        Ok(floor) => {
+            let refusals = floor.refusals(&path);
+            let refusal = refusals
+                .iter()
+                .find(|refusal| refusal.store == PersistedStore::AftDb)
+                .or_else(|| refusals.first())?;
+            (refusal.found, refusal.supported)
+        }
+        Err(FloorError::NewerSchema { found, .. }) => (found, FLOOR_SCHEMA),
+        Err(FloorError::Unparseable { .. }) => {
+            const PREFIX: &str = "AFT can't read its data format file ";
+            const SUFFIX: &str = ", so AFT can't start.";
+            let display =
+                super::display_path(&path, "$XDG_DATA_HOME/cortexkit/aft/reader-floor.json");
+            let display = super::shorten(&display, 200 - PREFIX.len() - SUFFIX.len());
+            return Some(super::finding(
+                "store.floor_unreadable",
+                Severity::Error,
+                format!("{PREFIX}{display}{SUFFIX}"),
+                super::path_evidence("path", PathCategory::Data, &path)
+                    .into_iter()
+                    .collect(),
+            ));
+        }
+        // Startup retries an I/O failure rather than refusing any store.
+        Err(_) => return None,
+    };
+    Some(super::finding(
+        "store.newer_than_program",
+        Severity::Error,
+        format!("AFT's data needs a newer AFT (data format {required}; this AFT reads up to {supported}). Run `ck upgrade` to install the newest release."),
+        Vec::new(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doctor_floor_absent_with_no_refusal() {
+        let home = tempfile::tempdir().unwrap();
+        let path = reader_floor::floor_path(home.path());
+        let module = PinnedDir::open(home.path()).unwrap();
+        assert!(finding(&module).is_none());
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "floor_schema": FLOOR_SCHEMA,
+                "stores": {"aft.db": PersistedStore::AftDb.supported(), "unknown": u64::MAX},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(finding(&module).is_none());
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(path).unwrap();
+        assert!(
+            finding(&module).is_none(),
+            "I/O errors do not refuse stores"
+        );
+    }
+
+    #[test]
+    fn doctor_floor_prefers_aft_db_then_first_refusing_store() {
+        let home = tempfile::tempdir().unwrap();
+        let path = reader_floor::floor_path(home.path());
+        let module = PinnedDir::open(home.path()).unwrap();
+        let db = PersistedStore::AftDb.supported();
+        let search = PersistedStore::SearchIndex.supported();
+        let required = u64::MAX;
+        for (db_floor, supported) in [(required, db), (u64::from(db), search)] {
+            std::fs::write(
+                &path,
+                serde_json::json!({
+                    "floor_schema": FLOOR_SCHEMA,
+                    "stores": {"aft.db": db_floor, "search": required, "semantic": required},
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let finding = finding(&module).unwrap();
+            assert_eq!(finding.id().as_str(), "store.newer_than_program");
+            assert_eq!(finding.severity(), Severity::Error);
+            assert_eq!(finding.summary(), format!("AFT's data needs a newer AFT (data format {required}; this AFT reads up to {supported}). Run `ck upgrade` to install the newest release."));
+        }
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn doctor_floor_reports_newer_schema_before_checking_store_values() {
+        let home = tempfile::tempdir().unwrap();
+        let next = FLOOR_SCHEMA + 1;
+        std::fs::write(
+            reader_floor::floor_path(home.path()),
+            format!(r#"{{"floor_schema":{next}}}"#),
+        )
+        .unwrap();
+        let finding = finding(&PinnedDir::open(home.path()).unwrap()).unwrap();
+        assert_eq!(finding.id().as_str(), "store.newer_than_program");
+        assert_eq!(finding.summary(), format!("AFT's data needs a newer AFT (data format {next}; this AFT reads up to {FLOOR_SCHEMA}). Run `ck upgrade` to install the newest release."));
+    }
+
+    #[test]
+    fn doctor_floor_malformed_or_unparseable_refuses_without_disclosing_store_data() {
+        let home = tempfile::tempdir().unwrap();
+        let path = reader_floor::floor_path(home.path());
+        let module = PinnedDir::open(home.path()).unwrap();
+        for contents in [
+            b"invalid JSON".as_slice(),
+            b"\xff",
+            br#"{"floor_schema":1,"stores":{"private":false}}"#,
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            let finding = finding(&module).unwrap();
+            assert_eq!(finding.id().as_str(), "store.floor_unreadable");
+            assert_eq!(finding.severity(), Severity::Error);
+            assert!(finding
+                .summary()
+                .starts_with("AFT can't read its data format file "));
+            assert!(finding.summary().ends_with(", so AFT can't start."));
+            assert!(!finding.summary().contains("private"));
+            assert_eq!(finding.evidence()[0].name(), "path");
+        }
+    }
+}

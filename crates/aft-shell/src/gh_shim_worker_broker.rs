@@ -332,16 +332,20 @@ impl Drop for ProvisionRollback<'_> {
     }
 }
 
-/// Every reason a jailed worker command starts without the read broker is
-/// reported through this one warning, so an operator can tell why `gh` reads
-/// are unavailable in that shell.
+/// Explain why a jailed worker command starts without the read broker. Remote
+/// launches are expected to run without the host-local broker.
 #[cfg(unix)]
-pub(crate) fn log_unavailable(task_id: &str, reason: &str) {
-    crate::slog_warn!(
-        "gh_shim worker_read unavailable: task={} reason={}; command continues without broker authority",
-        task_id.escape_debug(),
-        reason.escape_debug()
-    );
+pub(crate) fn log_unavailable(task_id: &str, reason: &str, remote: bool) {
+    let task = task_id.escape_debug();
+    let reason = reason.escape_debug();
+    let message = || {
+        format!("gh_shim worker_read unavailable: task={task} reason={reason}; command continues without broker authority")
+    };
+    if remote {
+        crate::slog_info!("{}", message());
+    } else {
+        crate::slog_warn!("{}", message());
+    }
 }
 
 /// Broker availability never decides whether a confined shell may start. A
@@ -382,7 +386,7 @@ pub(crate) fn provision_optional(
             ] {
                 env.remove(key);
             }
-            log_unavailable(task_id, &reason);
+            log_unavailable(task_id, &reason, false);
             false
         }
     }
