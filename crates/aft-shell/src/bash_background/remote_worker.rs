@@ -512,5 +512,7 @@ fn finish_runner_error(registry: &BgTaskRegistry, task: &Arc<BgTask>, mut error:
             }
         })
         .unwrap_or(Verdict::OutcomeUnknown);
-    registry.remote_terminal(task, verdict, Some(error));
+    if !registry.finish_caller_cancel(task) {
+        registry.remote_terminal(task, verdict, Some(error));
+    }
 }

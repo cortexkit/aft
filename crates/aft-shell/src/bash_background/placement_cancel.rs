@@ -584,6 +584,48 @@ async fn remote_cancel_accepted_stall_ends_locally_then_records_late_exit_once()
 }
 
 #[tokio::test]
+async fn remote_caller_cancel_keeps_killed_when_attach_cannot_recover_output() {
+    let daemon = daemon(Script::CancelTerminalGap, "exec-remote/v1").await;
+    let dir = tempfile::tempdir().unwrap();
+    shorten_reattach_budget(dir.path());
+    let clock = PausedReattachClock::new(dir.path());
+    let registry = registry();
+    let task_id = start(&registry, dir.path(), daemon.connection.clone());
+    let task = registry.task(&task_id).unwrap();
+    wait_for_job(&task, false).await;
+
+    let (pending, _) = timed_kill(&registry, &task_id, Some(Duration::from_millis(250))).await;
+    assert!(pending.unwrap_err().contains("remote cancellation pending"));
+    daemon.wait_for_requests("exec.cancel", 1).await;
+    daemon.wait_for_requests("exec.attach", 2).await;
+
+    let saved = read_task(&task.paths.json).unwrap().remote.unwrap();
+    assert_eq!(
+        saved.caller_cancel,
+        Some(remote_types::CallerCancel::Sent(id()))
+    );
+    let proof = saved.gap_recovery.unwrap().terminal;
+    assert_eq!(proof.job_id, id());
+    assert!(proof.execution_ended());
+    assert_eq!(proof.outcome, Outcome::OutcomeUnknown);
+    assert!(saved.terminal.is_none());
+
+    let budget = Duration::from_millis(1_500);
+    assert!(
+        source_cancel::runner_wall_now_ms(Some(dir.path())) + duration_ms(budget)
+            < saved.kill_deadline_ms.unwrap()
+    );
+    clock.advance(budget);
+    let done = terminal(&registry, &task_id).await;
+    let saved = read_task(&task.paths.json).unwrap();
+    assert_eq!(saved.remote.unwrap().terminal, Some(proof));
+    assert_eq!(saved.incomplete_output, [(0, 0)]);
+    assert_eq!(fs::read(&task.paths.stdout).unwrap(), b"B");
+    assert_eq!(done.info.status, BgTaskStatus::Killed);
+    assert_eq!(done.exit_code, None);
+}
+
+#[tokio::test]
 async fn person_stop_remote_cancel_pending_then_confirms_with_person_reason() {
     let daemon = daemon(Script::AcceptedCancelWithGatedProof, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();

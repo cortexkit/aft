@@ -153,6 +153,7 @@ pub enum Script {
         terminal: fn() -> TerminalRecord,
         stderr: &'static str,
     },
+    CancelTerminalGap,
     CancelRefused,
     MissingTerminal,
     KnownRefused,
@@ -724,6 +725,24 @@ async fn daemon_with_options(
                                         let _ = subc_transport::write_frame(&mut *writer.lock().await, &frame).await;
                                     }
                                 }));
+                            }
+                        }
+                        "exec.run" | "exec.attach" if matches!(script, Script::CancelTerminalGap) => {
+                            if body["method"] == "exec.run" {
+                                let accepted = StreamRecord::Accepted(Accepted::new(id(), 1));
+                                replies.push(reply(FrameType::StreamData, serde_json::to_value(accepted).unwrap()));
+                            } else {
+                                assert!(cancelled);
+                                attaches += 1;
+                                if attaches == 1 {
+                                    let output = StreamRecord::Output(Output::new(1, OutputStream::Stdout, BytePayload(b"B".to_vec())));
+                                    let terminal = StreamRecord::Terminal(TerminalRecord::new(id(), Outcome::OutcomeUnknown, 1, 0, 0).with_execution_ended());
+                                    replies.push(reply(FrameType::StreamData, serde_json::to_value(output).unwrap()));
+                                    replies.push(reply(FrameType::StreamData, serde_json::to_value(terminal).unwrap()));
+                                    replies.push(reply(FrameType::StreamEnd, Value::Null));
+                                } else {
+                                    replies.push(reply(FrameType::Error, json!({"code":"auth", "message":"host refused caller attach"})));
+                                }
                             }
                         }
                         "exec.attach" if matches!(script, Script::RestartRunning { .. }) => {
