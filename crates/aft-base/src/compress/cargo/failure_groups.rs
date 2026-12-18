@@ -259,6 +259,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_worker_panics_with_distinct_parent_failures_are_not_grouped() {
+        let raw = "running 2 tests\nfailures:\n\n\
+            ---- first stdout ----\n\
+            thread '<unnamed>' panicked at 'worker failed', src/lib.rs:5:9\n\
+            thread 'first' panicked at 'access denied', src/lib.rs:8:9\n\n\
+            ---- second stdout ----\n\
+            thread '<unnamed>' panicked at 'worker failed', src/lib.rs:5:9\n\
+            thread 'second' panicked at 'connection refused', src/lib.rs:8:9\n\n\
+            failures:\n    first\n    second\n\n\
+            test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        let out = super::super::compress_test(raw, Some(101)).text;
+        assert!(out.contains("access denied"), "{out}");
+        assert!(out.contains("connection refused"), "{out}");
+        assert!(!out.contains("Same cause in"), "{out}");
+    }
+
+    #[test]
     fn untraced_unwrap_panics_at_distinct_sites_are_not_grouped() {
         let raw = "running 2 tests\nfailures:\n\n\
             ---- first stdout ----\nthread 'first' (199) panicked at src/lib.rs:5:9:\n\
