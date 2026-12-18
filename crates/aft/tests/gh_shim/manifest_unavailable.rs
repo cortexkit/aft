@@ -679,16 +679,19 @@ fn gh_shim_bypass_delegates_with_an_alias_free_auth_snapshot() {
     let fixture = Fixture::new();
     let original = fixture.config.join("gh");
     fs::create_dir(&original).unwrap();
-    fs::write(original.join("config.yml"), "aliases: {}\n").unwrap();
+    fs::write(
+        original.join("config.yml"),
+        "git_protocol: ssh\naliases: {greeting: status}\n",
+    )
+    .unwrap();
     let hosts = "github.com:\n    user: fixture\n";
     fs::write(original.join("hosts.yml"), hosts).unwrap();
     fs::write(
         fixture.bin.join("gh"),
         r#"#!/bin/sh
 printf '%s\n' "$GH_CONFIG_DIR"
-printf 'aliases: {greeting: status}\n' > "$XDG_CONFIG_HOME/gh/config.yml"
-read -r config < "$GH_CONFIG_DIR/config.yml" || exit 74
-printf '%s\n' "$config"
+printf 'git_protocol: https\naliases: {different: status}\n' > "$XDG_CONFIG_HOME/gh/config.yml"
+while IFS= read -r line; do printf '%s\n' "$line"; done < "$GH_CONFIG_DIR/config.yml"
 while IFS= read -r line; do printf '%s\n' "$line"; done < "$GH_CONFIG_DIR/hosts.yml"
 read -r line || exit 75
 printf '%s\n' "$line"
@@ -716,7 +719,10 @@ exit 73
     let (path, contents) = stdout.split_once('\n').unwrap();
     assert!(!path.is_empty());
     assert_ne!(Path::new(path), original);
-    assert_eq!(contents, format!("aliases: {{}}\n{hosts}stand-in input\n"));
+    assert_eq!(
+        contents,
+        format!("aliases: {{}}\ngit_protocol: \"ssh\"\n{hosts}stand-in input\n")
+    );
     assert_eq!(output.stderr, b"stand-in diagnostic\n");
     assert!(!Path::new(path).exists(), "snapshot was not removed");
 }

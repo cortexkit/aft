@@ -18,6 +18,7 @@ mod inventory;
 mod preflight;
 mod rerun;
 mod runners;
+mod triggers;
 
 use preflight::Preflight;
 
@@ -417,7 +418,8 @@ impl Target {
             Revision::new(&run.head_repository.full_name, &run.head_sha).ok_or(BAD_METADATA)?;
         let mut inspect = |revision: &Revision<'_>,
                            name: &str,
-                           expected: Option<&BTreeSet<&str>>| {
+                           expected: Option<&BTreeSet<&str>>,
+                           only_releasable: bool| {
             let fetch = |name: &str| {
                 reader
                     .get(
@@ -435,6 +437,7 @@ impl Target {
                 &mut Vec::new(),
                 &mut visited,
                 expected,
+                only_releasable,
                 &mut |workflow, job, labels| {
                     jobs.push((run.id, workflow.to_owned(), job.to_owned(), labels));
                 },
@@ -444,14 +447,14 @@ impl Target {
         };
         let at_head = |reason: String| format!("at the run's head commit: {reason}");
         let at_merge = |reason: String| format!("at the run's executed merge commit: {reason}");
-        let head_graph = inspect(&fork, name, None).map_err(at_head)?;
+        let head_graph = inspect(&fork, name, None, false).map_err(at_head)?;
 
         let (executed, pull, references) = run.executed_revision(&self.repository)?;
         let owner = preflight::bind_pull(reader, &executed, run, pull)?;
-        let merge_graph = inspect(&executed, name, Some(&references)).map_err(at_merge)?;
+        let merge_graph = inspect(&executed, name, Some(&references), false).map_err(at_merge)?;
 
         // Approval can cover the head SHA, not just the runs we can already see.
-        // Check other workflow roots even when no held run references them yet.
+        // Check other workflow files that could be held, even if no listed run names them yet.
         for (revision, mut checked, context) in [
             (&fork, head_graph, at_head as fn(String) -> String),
             (&executed, merge_graph, at_merge),
@@ -460,7 +463,7 @@ impl Target {
             checked.insert(name.to_owned());
             for other in &files {
                 if checked.insert(other.clone()) {
-                    checked.extend(inspect(revision, other, None).map_err(context)?);
+                    checked.extend(inspect(revision, other, None, true).map_err(context)?);
                 }
             }
             if !checked.is_subset(&files) {
@@ -687,11 +690,12 @@ fn check_workflow(
     parents: &mut Vec<String>,
     visited: &mut BTreeSet<String>,
     expected: Option<&BTreeSet<&str>>,
+    only_releasable: bool,
     record: &mut impl FnMut(&str, &str, runners::Labels),
 ) -> Result<(), String> {
     let source = fetch(name).map_err(|reason| format!("workflow {name:?}: {reason}"))?;
     parents.push(name.to_owned());
-    check_jobs(&source, |job, placement| {
+    check_jobs(&source, only_releasable, |job, placement| {
         let called = match placement {
             Placement::Call(called) => called,
             Placement::Runner(labels) => {
@@ -715,7 +719,7 @@ fn check_workflow(
             ));
         }
         visited.insert(called.to_owned());
-        check_workflow(called, fetch, parents, visited, expected, record)
+        check_workflow(called, fetch, parents, visited, expected, false, record)
             .map_err(|reason| format!("local reusable workflow called by job {job:?}: {reason}"))
     })
     .map_err(|reason| format!("workflow {name:?}: {reason}"))?;
@@ -737,6 +741,7 @@ enum Placement<'a> {
 
 fn check_jobs(
     source: &str,
+    only_releasable: bool,
     mut check_placement: impl FnMut(&str, Placement<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut parser = tree_sitter::Parser::new();
@@ -753,6 +758,9 @@ fn check_jobs(
         return Err(BAD_YAML.into());
     }
     let workflow = mapping(*document, source)?;
+    if only_releasable && triggers::cannot_be_held(field(&workflow, "on"), source) {
+        return Ok(());
+    }
     let jobs = mapping(field(&workflow, "jobs").ok_or(BAD_YAML)?, source)?;
     if jobs.is_empty() {
         return Err(BAD_YAML.into());

@@ -439,6 +439,31 @@ fn actions_runner_and_policy_writes_are_refused_under_bypass() {
 
 #[cfg(not(windows))]
 #[test]
+fn approval_ignores_schedule_only_self_hosted_workflows() {
+    let fixture = Fixture::new(30, true);
+    let caller = "on: pull_request\njobs: {unit: {uses: ./.github/workflows/unit.yml}}";
+    let mut upstream = replies("pull_request", "action_required", Ok(caller));
+    upstream.bind(
+        caller,
+        &[(
+            "unit.yml",
+            "on: workflow_call\njobs: {unit: {runs-on: ubuntu-latest}}",
+        )],
+    );
+    for (repository, sha) in [(FORK_REPO, HEAD), (BASE_REPO, MERGE)] {
+        upstream.workflow(
+            repository,
+            sha,
+            "cost-gate.yml",
+            Ok("on: {schedule: [{cron: '0 0 * * *'}]}\njobs: {cost: {runs-on: [self-hosted, mac-mini]}}"),
+        );
+    }
+    let (status, reads, lines) = fixture.run(&["api", "-XPOST", ENDPOINT], upstream, |_| 17);
+    assert_eq!((status, reads, lines), (17, 16, Vec::new()));
+}
+
+#[cfg(not(windows))]
+#[test]
 fn approval_checks_workflows_not_named_by_held_runs_at_each_revision() {
     let fixture = Fixture::new(30, true);
     for (repository, sha) in [(FORK_REPO, HEAD), (BASE_REPO, MERGE)] {
@@ -453,6 +478,30 @@ fn approval_checks_workflows_not_named_by_held_runs_at_each_revision() {
         let (status, _, lines) = fixture.run(&["api", "-XPOST", ENDPOINT], upstream, |_| 0);
         assert_eq!(status, REFUSAL_EXIT_STATUS, "{repository}: {lines:?}");
         assert!(lines[0].contains("workflow \"review.yml\""), "{lines:?}");
+        assert!(!fixture.paths.bypass_audit.exists());
+    }
+}
+
+#[cfg(not(windows))]
+#[test]
+fn approval_checks_extra_roots_with_mixed_or_uninspectable_triggers() {
+    let fixture = Fixture::new(30, true);
+    for source in [
+        "on: [workflow_dispatch, issue_comment]\njobs: {unit: {runs-on: self-hosted}}",
+        "on: {workflow_dispatch: {}, future_event: {}}\njobs: {unit: {runs-on: self-hosted}}",
+        "on: {workflow_dispatch: invalid}\njobs: {unit: {runs-on: self-hosted}}",
+        "on: []\njobs: {unit: {runs-on: self-hosted}}",
+        "on: {workflow_dispatch: {}, <<: {pull_request: {}}}\njobs: {unit: {runs-on: self-hosted}}",
+    ] {
+        let mut upstream = replies("pull_request", "action_required", Ok(LOCAL_CALL));
+        upstream.bind(LOCAL_CALL, &[("unit.yml", HOSTED)]);
+        upstream.workflow(BASE_REPO, MERGE, "extra.yml", Ok(source));
+        let (status, _, lines) = fixture.run(&["api", "-XPOST", ENDPOINT], upstream, |_| 0);
+        assert_eq!(status, REFUSAL_EXIT_STATUS, "{source}: {lines:?}");
+        assert!(
+            lines[0].contains("workflow \"extra.yml\": job \"unit\" runs on \"self-hosted\""),
+            "{lines:?}"
+        );
         assert!(!fixture.paths.bypass_audit.exists());
     }
 }
@@ -490,7 +539,7 @@ fn approval_refuses_an_unverifiable_workflow_directory() {
 }
 
 #[test]
-fn undecodable_api_write_arguments_refuse_before_native_dispatch() {
+fn undecodable_api_write_endpoints_refuse_before_native_dispatch() {
     let fixture = Fixture::new(30, true);
     for value in [
         "repos/test-org/unbound/actions/runs/42/%FF/../approve",
@@ -505,12 +554,34 @@ fn undecodable_api_write_arguments_refuse_before_native_dispatch() {
             "use UTF-8 arguments and valid percent escapes",
         );
     }
-    fixture.refuses(
-        &["api", "user/repos", "-f", "name=%FF"],
-        replies("pull_request", "action_required", Ok(HOSTED)),
-        0,
-        "use UTF-8 arguments and valid percent escapes",
-    );
+}
+
+#[test]
+fn api_write_payload_percent_signs_are_literal() {
+    let fixture = Fixture::new(30, true);
+    let endpoint = "repos/o/r/issues/comments/123";
+    for args in [
+        ["api", "-XPATCH", endpoint, "-f", "body=100% complete"],
+        ["api", "-XPATCH", endpoint, "--field", "body=%FF"],
+        ["api", "-XPATCH", endpoint, "--input", "body%.json"],
+        [
+            "api",
+            "-XPOST",
+            "graphql",
+            "-f",
+            "query={ viewer { login } } # 100%",
+        ],
+    ] {
+        let result = fixture.run(
+            &args,
+            replies("pull_request", "action_required", Ok(HOSTED)),
+            |native| {
+                assert_eq!(native, args);
+                17
+            },
+        );
+        assert_eq!(result, (17, 0, Vec::new()), "{args:?}");
+    }
 }
 
 #[cfg(unix)]

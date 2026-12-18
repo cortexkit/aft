@@ -26,7 +26,7 @@ fn reason(args: &[OsString], api_args: &[OsString]) -> Option<&'static str> {
     if result.runner_policy {
         return Some(RUNNER_POLICY);
     }
-    if args.iter().any(|arg| !arg.to_str().is_some_and(decodable)) {
+    if result.invalid_endpoint_encoding || args.iter().any(|arg| arg.to_str().is_none()) {
         return Some(BAD_ENCODING);
     }
     if result.placeholder {
@@ -72,6 +72,7 @@ struct Shape<'a> {
     payload: bool,
     ambiguous: bool,
     invalid_host: bool,
+    invalid_endpoint_encoding: bool,
     placeholder: bool,
     runner_policy: bool,
 }
@@ -137,6 +138,9 @@ fn inspect<'a>(leading: &'a [OsString], rest: &'a [OsString]) -> Shape<'a> {
             }
         } else {
             shape.endpoints += 1;
+            // The endpoint supplies encoded URL text. gh treats fields as data:
+            // it serializes them into the body or URL-encodes them into the query.
+            shape.invalid_endpoint_encoding |= !decodable(arg);
             shape.placeholder |= contains_placeholder(arg);
             shape.runner_policy |= is_runner_policy(arg);
         }

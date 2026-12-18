@@ -1,7 +1,26 @@
+use super::super::{native_commands, rename_guard};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
+    path::Path,
     process::{Child, Command},
 };
+
+// Documented global settings from https://cli.github.com/manual/gh_config.
+// Keep host configuration in hosts.yml, not in the settings or alias map.
+const SETTINGS: &[&str] = &[
+    "git_protocol",
+    "editor",
+    "prompt",
+    "prefer_editor_prompt",
+    "pager",
+    "http_unix_socket",
+    "browser",
+    "color_labels",
+    "accessible_colors",
+    "accessible_prompter",
+    "spinner",
+];
 
 pub(in crate::gh_shim) struct Snapshot {
     // Drop the temporary configuration before acting on a pending signal.
@@ -24,8 +43,9 @@ impl Snapshot {
         let dir = builder.tempdir()?;
         // Never feed gh the caller's config.yml. It would parse aliases again
         // after we checked argv, and the original file can change in between.
-        fs::write(dir.path().join("config.yml"), "aliases: {}\n")?;
-        copy_hosts(&dir)?;
+        let source = native_commands::config_dir();
+        copy_settings(&source, dir.path())?;
+        copy_hosts(&source, dir.path())?;
         Ok(Self {
             dir,
             #[cfg(unix)]
@@ -53,28 +73,76 @@ impl Snapshot {
     }
 }
 
-fn copy_hosts(dir: &tempfile::TempDir) -> io::Result<()> {
+fn copy_settings(source: &Path, dest: &Path) -> io::Result<()> {
+    let mut snapshot = String::from("aliases: {}\n");
+    if let Some(mut file) = open_config(source, "config.yml")? {
+        let mut yaml = String::new();
+        file.read_to_string(&mut yaml)?;
+        let _ = preserve_settings(&yaml, &mut snapshot);
+    }
+    fs::write(dest.join("config.yml"), snapshot)
+}
+
+fn preserve_settings(yaml: &str, snapshot: &mut String) -> Option<()> {
+    use std::fmt::Write;
+
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_yaml::LANGUAGE.into())
+        .ok()?;
+    let tree = parser.parse(yaml, None)?;
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let mut documents = root
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() != "comment");
+    let document = documents.next()?;
+    if root.has_error() || document.kind() != "document" || documents.next().is_some() {
+        return None;
+    }
+    for (key, node) in rename_guard::yaml_pairs(document, yaml).ok()? {
+        if SETTINGS.contains(&key.as_str()) {
+            if let Some(value) = node.and_then(|node| rename_guard::yaml_scalar(node, yaml).ok()) {
+                // Quote the parsed value instead of copying source YAML that
+                // could introduce other settings when gh reparses the snapshot.
+                writeln!(snapshot, "{key}: {}", serde_json::Value::String(value)).unwrap();
+            }
+        }
+    }
+    Some(())
+}
+
+fn copy_hosts(source: &Path, dest: &Path) -> io::Result<()> {
     // Keep host usernames and file-stored credentials. Tokens in environment
     // variables and in the OS credential store still work in the child.
-    let source = super::super::native_commands::config_dir().join("hosts.yml");
-    let mut read = fs::OpenOptions::new();
-    read.read(true);
+    let Some(mut hosts) = open_config(source, "hosts.yml")? else {
+        return Ok(());
+    };
     let mut write = fs::OpenOptions::new();
     write.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        read.custom_flags(libc::O_NONBLOCK);
         write.mode(0o600);
     }
-    let mut hosts = match read.open(source) {
-        Ok(hosts) if hosts.metadata()?.is_file() => hosts,
-        Ok(_) => return Err(io::Error::other("gh hosts.yml is not a regular file")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    io::copy(&mut hosts, &mut write.open(dir.path().join("hosts.yml"))?)?;
+    io::copy(&mut hosts, &mut write.open(dest.join("hosts.yml"))?)?;
     Ok(())
+}
+
+fn open_config(dir: &Path, name: &str) -> io::Result<Option<fs::File>> {
+    let mut read = fs::OpenOptions::new();
+    read.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        read.custom_flags(libc::O_NONBLOCK);
+    }
+    match read.open(dir.join(name)) {
+        Ok(file) if file.metadata()?.is_file() => Ok(Some(file)),
+        Ok(_) => Err(io::Error::other(format!("gh {name} is not a regular file"))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(unix)]
@@ -174,6 +242,33 @@ fn pending_signal(pending: u8) -> Option<i32> {
 mod tests {
     use super::*;
     use std::{os::unix::process::ExitStatusExt, time::Duration};
+
+    #[test]
+    fn snapshot_preserves_only_supported_scalar_settings() {
+        let _guard = crate::test_env::gh_shim_state_guard();
+        let source = tempfile::tempdir().unwrap();
+        let _config =
+            crate::gh_shim::tests::ScopedTestEnvVar::set("GH_CONFIG_DIR", source.path().to_str());
+        fs::write(
+            source.path().join("config.yml"),
+            "git_protocol: ssh\neditor: 'vim -f'\nprompt: [enabled]\npager: {value: less}\nunknown: keep-out\naliases: {greeting: status}\n",
+        )
+        .unwrap();
+
+        let snapshot = Snapshot::new().unwrap();
+        let config = fs::read_to_string(snapshot.dir.path().join("config.yml")).unwrap();
+        assert!(
+            config.contains("git_protocol:") && config.contains("ssh"),
+            "{config}"
+        );
+        assert!(
+            config.contains("editor:") && config.contains("vim -f"),
+            "{config}"
+        );
+        for absent in ["prompt:", "pager:", "unknown:", "greeting:"] {
+            assert!(!config.contains(absent), "{config}");
+        }
+    }
 
     #[test]
     fn snapshot_sigint_cancels_between_snapshots_and_reaches_child() {
