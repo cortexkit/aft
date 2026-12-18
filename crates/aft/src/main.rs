@@ -463,7 +463,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     // Record ORT_DYLIB_PATH as the spawner passed it, before anything in this
     // process can export its own value: only a spawn-time value is an operator
     // override of the ONNX Runtime library pin.
-    aft::ort_pin::capture_spawn_ort_dylib_path();
+    aft_index::ort_pin::capture_spawn_ort_dylib_path();
 
     let Some(invocation) = invocation else {
         std::process::exit(aft::gh_shim::run_from_env());
@@ -715,7 +715,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
         // daemon with, so it loads only an ONNX Runtime it could hash first
         // (see ort_pin), never one found by bare name on the loader search path.
         startup_phase("ort_pin_start");
-        aft::ort_pin::require_pinned_onnx_runtime();
+        aft_index::ort_pin::require_pinned_onnx_runtime();
         startup_phase("ort_pin_done");
         // A single AppContext serves the attached routes (N=1); subc tool calls
         // are routed through the per-actor executor once the first route binds.
@@ -846,7 +846,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     let app = App::default_shared();
     let ctx = Arc::new(AppContext::from_app(Arc::clone(&app), Config::default()));
     // Same catalog as in subc mode, written before the first request.
-    aft::engram_catalog::refresh_catalog(&ctx.storage_dir());
+    aft_engine::engram_catalog::refresh_catalog(&ctx.storage_dir());
     ctx.set_daemonless_query_mode(true);
     ctx.defer_database_retry_at_transport();
     let registry = RuntimeRegistry::standalone(app, ctx);
@@ -1534,13 +1534,13 @@ fn install_bash_compressor(runtime: &AppContext) {
     runtime.bash_background().set_compressor_with_exit_code(
         move |command: &str, output: String, exit_code: Option<i64>| {
             if !compress_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                return aft::compress::CompressionResult::new(output);
+                return aft_compress::compress::CompressionResult::new(output);
             }
             let registry_guard = match filter_registry_handle.read() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            aft::compress::compress_with_registry_exit_code(
+            aft_compress::compress::compress_with_registry_exit_code(
                 command,
                 &output,
                 exit_code,

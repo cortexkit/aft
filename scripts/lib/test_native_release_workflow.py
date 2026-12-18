@@ -36,7 +36,7 @@ COVERED = {
 }
 PLATFORMS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-arm64", "win32-x64")
 TAG_PUBLISH_GUARD = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
-RELEASE_CRATES = ("aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-db", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools")
+RELEASE_CRATES = ("aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-compress", "aft-net", "aft-db", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools")
 REHEARSAL_VERSION = "0.63.5-rehearsal.1.1"
 
 
@@ -663,7 +663,6 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
         publish = self.workflow("release.yml")["jobs"]["publish-crates"]
         self.assertIn('bash scripts/publish-crates.sh "$GITHUB_REF_NAME"', commands(publish))
         run = (ROOT / "scripts/publish-crates.sh").read_text()
-        sync = (ROOT / "scripts/version-sync.mjs").read_text()
 
         def path_dependencies(manifest_dir):
             manifest = tomllib.loads((manifest_dir / "Cargo.toml").read_text())
@@ -707,11 +706,6 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                         self.assertIn(name, order, f"{label} must include {name}")
                         self.assertIn(parent, order, f"{label} must include {parent}")
                         self.assertLess(order.index(name), order.index(parent), f"{label}: {name} must precede {parent}")
-                    relative = dep_dir.relative_to(ROOT).parts
-                    self.assertIn(
-                        ", ".join(f'"{part}"' for part in relative), sync,
-                        f"version-sync.mjs must keep {name}'s version in lockstep",
-                    )
         self.assertTrue(seen, "agent-file-tools has no path dependencies; the check found nothing")
 
     def test_version_sync_updates_layer_versions_and_all_path_pins(self):
@@ -728,42 +722,33 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 manifest = fixture / "packages" / package / "package.json"
                 manifest.parent.mkdir(parents=True)
                 manifest.write_text(json.dumps({"version": "0.65.0"}))
-            crates = ("aft", "aft-base", "aft-db", "aft-edit", "aft-engine", "aft-github", "aft-index", "aft-inspect", "aft-lsp-install", "aft-parse", "aft-shell", "aft-store", "aft-subc", "aft-tokenizer", "aft-tools", "secret-rules")
-            for crate in crates:
-                manifest = fixture / "crates" / crate / "Cargo.toml"
-                manifest.parent.mkdir(parents=True)
-                shutil.copy2(ROOT / "crates" / crate / "Cargo.toml", manifest)
+            workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
+            manifests = [fixture / "Cargo.toml", *(fixture / member / "Cargo.toml" for member in workspace["members"])]
+            for manifest in manifests:
+                manifest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / manifest.relative_to(fixture), manifest)
+
+            tools = fixture / "crates/aft-tools/Cargo.toml"
+            with tools.open("a") as out:
+                out.write(textwrap.dedent('''
+
+                    [target.'cfg(any())'.dev-dependencies]
+                    github-alias = { version = "0.74.0", package = "aft-github", path = "../aft-github" }
+                    external = { path = "../../external", version = "0.65.0" }
+
+                    [build-dependencies]
+                    inspect-alias = { path = "../aft-inspect", package = "aft-inspect", version = "=0.74.0" }
+                    aft-github = { version = "0.74.0" }
+                    '''))
             sync = ["node", str(fixture / "scripts/version-sync.mjs"), version]
-            manifests = [fixture / "crates" / crate / "Cargo.toml" for crate in crates]
             before = [path.read_bytes() for path in manifests]
             engine = tomllib.loads((fixture / "crates/aft-engine/Cargo.toml").read_text())
             current = engine["package"]["version"]
             dry_run = subprocess.run([*sync, "--dry-run"], check=True, capture_output=True, text=True).stdout
             for change in (
-                f"crates/aft-edit/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  aft-edit dep version: {current} → {version}",
-                f"crates/aft-index/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  aft-index dep version: {current} → {version}",
-                f"crates/aft-inspect/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-inspect/Cargo.toml:\n  aft-index dep version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  aft-inspect dep version: {current} → {version}",
-                f"crates/aft-github/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-github/Cargo.toml:\n  aft-edit dep version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  aft-github dep version: {current} → {version}",
-                f"crates/aft-shell/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-shell/Cargo.toml:\n  aft-github dep version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  aft-shell dep version: {current} → {version}",
-                f"crates/aft-lsp-install/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-lsp-install/Cargo.toml:\n  aft-base dep version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  aft-lsp-install dep version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  aft-base dep version: {current} → {version}",
-                f"crates/aft-tools/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-tools/Cargo.toml:\n  aft-engine dep version: ={current} → ={version}",
-                f"crates/aft-subc/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-subc/Cargo.toml:\n  aft-tools dep version: ={current} → ={version}",
-                f"crates/aft/Cargo.toml:\n  aft-engine dep version: ={current} → ={version}",
-                f"crates/aft/Cargo.toml:\n  aft-subc dep version: ={current} → ={version}",
+                f"{Path('crates/aft-tools/Cargo.toml')}:\n  version: {current} → {version}",
+                f"  aft-engine dep version: ={current} → ={version}",
+                f"  github-alias dep version: 0.74.0 → {version}",
             ):
                 self.assertIn(change, dry_run)
             self.assertNotIn("WARNING:", dry_run)
@@ -773,15 +758,21 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                        if path.read_bytes() != original}
             rejected = {path for path in changed if Path(path).name not in VERSION_FILE_NAMES}
             self.assertEqual(rejected, set(), "retry guard rejects version-sync changes")
-            for crate in crates:
-                manifest = tomllib.loads((fixture / "crates" / crate / "Cargo.toml").read_text())
-                self.assertEqual(manifest["package"]["version"], version, crate)
-                for table in ("dependencies", "dev-dependencies", "build-dependencies"):
-                    for name, spec in manifest.get(table, {}).items():
-                        if isinstance(spec, dict) and "path" in spec:
-                            exact = name in {"aft-engine", "aft-tools", "aft-subc"}
-                            expected = f"={version}" if exact else version
-                            self.assertEqual(spec["version"], expected, f"{crate}: {table}.{name}")
+            previous = {path: tomllib.loads(original.decode()) for path, original in zip(manifests, before)}
+            releasable = {path.parent.resolve() for path, manifest in previous.items()
+                          if "package" in manifest and manifest["package"].get("publish") is not False}
+            for path, expected in previous.items():
+                if path.parent.resolve() in releasable:
+                    expected["package"]["version"] = version
+                for section in (expected, expected.get("workspace", {}), *expected.get("target", {}).values()):
+                    for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+                        for name, spec in section.get(kind, {}).items():
+                            if isinstance(spec, dict) and "path" in spec and "version" in spec:
+                                if (path.parent / spec["path"]).resolve() in releasable:
+                                    exact = name in {"aft-engine", "aft-tools", "aft-subc", "inspect-alias"}
+                                    spec["version"] = f"={version}" if exact else version
+                with self.subTest(manifest=path.relative_to(fixture)):
+                    self.assertEqual(tomllib.loads(path.read_text()), expected)
 
 
 class ReleaseRehearsalWorkflowTests(unittest.TestCase):

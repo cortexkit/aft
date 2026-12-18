@@ -12,6 +12,8 @@
 
 use std::borrow::Cow;
 
+use aft_base::text_boundary::{ceil_char_boundary, floor_char_boundary};
+
 use crate::bash_background::buffer::{BgBuffer, StreamKind, DISK_LIMIT_BYTES};
 use crate::bash_background::persistence::BgMode;
 use crate::log_redact::SecretValues;
@@ -511,10 +513,9 @@ pub(crate) fn read_raw_edges(
     if complete {
         return Some(RawEdges::Whole(tail));
     }
-    let head_end = crate::compress::generic::ceil_char_boundary(&head, width);
+    let head_end = ceil_char_boundary(&head, width);
     head.truncate(head_end);
-    let tail_start =
-        crate::compress::generic::floor_char_boundary(&tail, tail.len().saturating_sub(width));
+    let tail_start = floor_char_boundary(&tail, tail.len().saturating_sub(width));
     tail.drain(..tail_start);
     Some(RawEdges::Ends { head, tail })
 }
@@ -534,8 +535,7 @@ pub(super) fn read_notice_stream_end(
         let bytes = buffer.read_stream_bytes(stream, start, len).ok()?;
         (bytes.len() as u64 == len).then_some(bytes)
     })?;
-    let start =
-        crate::compress::generic::floor_char_boundary(&tail, tail.len().saturating_sub(width));
+    let start = floor_char_boundary(&tail, tail.len().saturating_sub(width));
     tail.drain(..start);
     Some(tail)
 }

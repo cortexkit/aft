@@ -1672,7 +1672,7 @@ describe("source-of-truth derivation", () => {
 
   test("a list surface with a missing narrow constant fails validation", async () => {
     const repo = await root();
-    const source = join(repo, "crates/aft-base/src");
+    const source = join(repo, "crates/aft-index/src");
     await mkdir(join(source, "list_surfaces"), { recursive: true });
     await writeFile(join(source, "list_surfaces/glob.rs"), '// pub const MISSING: &[&str] = &["path"];');
     await writeFile(join(source, "list_surfaces.rs"), `
