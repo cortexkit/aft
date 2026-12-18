@@ -1,42 +1,137 @@
 use super::*;
+use crate::lsp::applicability_snapshot::{is_test_tree, CompactSnapshot, InspectFileMap};
 use crate::lsp::tsconfig_membership::TsconfigMembershipCache;
+use aft_store::heap::{HeapBytes, Seen};
 
 /// A file can select several producers. Cache the associations along with the
 /// discovery result so overlapping roots and duplicate watcher events count once.
-#[derive(Clone, Debug, Default)]
-pub(super) struct InspectFiles(Arc<HashMap<PathBuf, Vec<ServerKey>>>);
+#[derive(Clone, Debug)]
+pub(super) enum InspectFiles {
+    Mutable(Arc<InspectFileMap>),
+    Compact(Arc<CompactSnapshot>),
+}
+
+impl Default for InspectFiles {
+    fn default() -> Self {
+        Self::Mutable(Arc::default())
+    }
+}
 
 impl InspectFiles {
+    fn mutable(&mut self) -> &mut InspectFileMap {
+        if let Self::Compact(index) = self {
+            *self = Self::Mutable(Arc::new(index.unpack_files()));
+        }
+        match self {
+            Self::Mutable(files) => Arc::make_mut(files),
+            Self::Compact(_) => unreachable!(),
+        }
+    }
+
     pub(super) fn add(&mut self, file: &Path, key: &ServerKey) {
-        let keys = Arc::make_mut(&mut self.0)
-            .entry(file.to_path_buf())
-            .or_default();
+        let keys = self.mutable().entry(file.to_path_buf()).or_default();
         if !keys.contains(key) {
             keys.push(key.clone());
         }
     }
 
     pub(super) fn counts(&self) -> HashMap<ServerKey, usize> {
+        let files = match self {
+            Self::Compact(index) => return index.counts(),
+            Self::Mutable(files) => files,
+        };
         let mut counts = HashMap::new();
-        for key in self.0.values().flatten() {
+        for key in files.values().flatten() {
             *counts.entry(key.clone()).or_default() += 1;
         }
         counts
     }
+
+    fn remove(&mut self, path: &Path) {
+        let contains = match self {
+            Self::Mutable(files) => files.contains_key(path),
+            Self::Compact(index) => index.contains_file(path),
+        };
+        if contains {
+            self.mutable().remove(path);
+        }
+    }
 }
 
-#[cfg(all(test, target_os = "linux"))]
 impl ApplicabilityWalk {
-    pub(in crate::lsp) fn into_heap_probe_parts(
-        self,
-    ) -> (Arc<HashMap<PathBuf, Vec<ServerKey>>>, impl FnOnce()) {
-        let Self {
-            inspect_files: InspectFiles(files),
-            candidates,
-            markers,
-            ..
-        } = self;
-        (files, move || drop((candidates, markers)))
+    pub(in crate::lsp) fn retained_answer_bytes(&self) -> usize {
+        // The shared file index is charged separately, together with the
+        // watcher data using the same path table.
+        let mut seen = Seen::new();
+        self.candidates.heap_bytes(&mut seen) + self.markers.heap_bytes(&mut seen)
+    }
+
+    pub(in crate::lsp) fn files_for_compaction(&self) -> std::borrow::Cow<'_, InspectFileMap> {
+        match &self.inspect_files {
+            InspectFiles::Mutable(files) => std::borrow::Cow::Borrowed(files),
+            InspectFiles::Compact(index) => std::borrow::Cow::Owned(index.unpack_files()),
+        }
+    }
+
+    pub(in crate::lsp) fn shares_index(&self, snapshot: &Arc<CompactSnapshot>) -> bool {
+        matches!(&self.inspect_files, InspectFiles::Compact(index) if Arc::ptr_eq(index, snapshot))
+    }
+
+    pub(in crate::lsp) fn use_compact_index(&mut self, snapshot: Arc<CompactSnapshot>) {
+        self.inspect_files = InspectFiles::Compact(snapshot);
+    }
+}
+
+aft_store::heap_bytes_of_fields!(ApplicableServerCandidate {
+    key,
+    definition,
+    source_file
+});
+aft_store::heap_bytes_of_fields!(ServerKey { kind, root });
+
+impl HeapBytes for ServerDef {
+    fn heap_bytes(&self, seen: &mut Seen) -> usize {
+        self.kind.heap_bytes(seen)
+            + self.name.heap_bytes(seen)
+            + self.extensions.heap_bytes(seen)
+            + self.binary.heap_bytes(seen)
+            + self.args.heap_bytes(seen)
+            + self.root_markers.heap_bytes(seen)
+            + self.priority_root_markers.heap_bytes(seen)
+            + self.env.heap_bytes(seen)
+            + self
+                .initialization_options
+                .as_ref()
+                .map_or(0, json_heap_bytes)
+    }
+}
+
+impl HeapBytes for ServerKind {
+    fn heap_bytes(&self, seen: &mut Seen) -> usize {
+        match self {
+            Self::TypeScript(Some(value)) | Self::TypeScriptNative(value) | Self::Custom(value) => {
+                value.heap_bytes(seen)
+            }
+            _ => 0,
+        }
+    }
+}
+
+fn json_heap_bytes(value: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    match value {
+        Value::String(string) => string.capacity(),
+        Value::Array(values) => {
+            values.capacity() * size_of::<Value>()
+                + values.iter().map(json_heap_bytes).sum::<usize>()
+        }
+        Value::Object(entries) => entries
+            .iter()
+            .map(|(key, value)| {
+                size_of::<(String, Value)>() + key.capacity() + json_heap_bytes(value)
+            })
+            .sum(),
+        _ => 0,
     }
 }
 
@@ -88,7 +183,7 @@ pub fn walk_inspect_area(
         // report a startup failure) just because another producer can check it.
         let mut membership = TsconfigMembershipCache::new();
         let mut examples = HashMap::new();
-        for (file, keys) in Arc::make_mut(&mut walk.inspect_files.0) {
+        for (file, keys) in walk.inspect_files.mutable() {
             if Instant::now() >= deadline {
                 return Err(ApplicabilityResolutionError::RequestDeadline {
                     root: project_root.to_path_buf(),
@@ -112,34 +207,35 @@ pub fn walk_inspect_area(
     }
     if !include_tests {
         let project_root = crate::path_identity::canonicalize_normalized(project_root);
-        let is_test_tree = |path: &Path| {
-            let relative = path
-                .strip_prefix(&project_root)
-                .unwrap_or(path)
-                .to_string_lossy();
-            crate::inspect::job::is_test_tree_file(&relative)
-        };
         // A scope naming a fixture file or a directory inside the fixture
         // tree requests that code explicitly, even without includeTests.
         let explicit_test_scopes = scope_roots
             .into_iter()
             .flatten()
             .map(|path| crate::path_identity::canonicalize_normalized(path))
-            .filter(|path| is_test_tree(path))
+            .filter(|path| is_test_tree(&project_root, path))
             .collect::<Vec<_>>();
-        let mut examples = HashMap::new();
-        for (path, keys) in &*walk.inspect_files.0 {
-            if is_test_tree(path)
-                && !explicit_test_scopes
-                    .iter()
-                    .any(|scope| path.starts_with(scope))
-            {
-                continue;
+        let examples = match &walk.inspect_files {
+            // Only default, unscoped walks are compacted, so no explicit
+            // test scope can override these examples.
+            InspectFiles::Compact(index) => index.source_examples(),
+            InspectFiles::Mutable(files) => {
+                let mut examples = HashMap::new();
+                for (path, keys) in &**files {
+                    if is_test_tree(&project_root, path)
+                        && !explicit_test_scopes
+                            .iter()
+                            .any(|scope| path.starts_with(scope))
+                    {
+                        continue;
+                    }
+                    for key in keys {
+                        examples.entry(key.clone()).or_insert_with(|| path.clone());
+                    }
+                }
+                examples
             }
-            for key in keys {
-                examples.entry(key).or_insert(path);
-            }
-        }
+        };
         walk.candidates.retain_mut(|candidate| {
             if candidate.key.root == project_root {
                 true
@@ -256,9 +352,7 @@ impl<'a> ApplicabilityTopologyCheck<'a> {
     }
 
     pub(in crate::lsp) fn survives_removed_path(&mut self, path: &Path) -> bool {
-        if self.files.0.contains_key(path) {
-            Arc::make_mut(&mut self.files.0).remove(path);
-        }
+        self.files.remove(path);
         !self
             .walk
             .candidates
