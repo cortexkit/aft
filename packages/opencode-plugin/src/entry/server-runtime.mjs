@@ -24,6 +24,7 @@ import { registerV2ToolHooks } from "../v2-tool-hooks.js";
 import { registerV2SessionLifecycle } from "../v2-session-lifecycle.js";
 import { registerV2WorkflowHints } from "../v2-workflow-hints.js";
 import { createV2RuntimeConsumer } from "../wakes/runtime-consumer.js";
+import { recoverV2StandaloneSessions } from "../wakes/standalone-recovery.js";
 import { recoverV2SubcSessions } from "../wakes/subc-recovery.js";
 import {
   buildAftToolDefinitions,
@@ -116,7 +117,9 @@ async function bootLocation(context, location, dependencies) {
       }),
       ...consumers.bridgeOptions,
     },
-    configOverrides: environment.configOverrides,
+    configOverrides: config.subc?.connection_file?.trim()
+      ? environment.configOverrides
+      : { ...environment.configOverrides, retain_unrouted_completions: true },
     subcConnectionFile: config.subc?.connection_file,
     ...consumers.transportOptions,
     ...subcWakes?.handlers,
@@ -306,6 +309,12 @@ export function makeServerEffect(overrides = {}) {
           context,
           runtime.directory,
           runtime.subcWakes.restoreSession,
+        ));
+      } else if (!runtime.config.subc?.connection_file?.trim() && runtime.consumers.registerSession) {
+        yield* Effect.forkScoped(recoverV2StandaloneSessions(
+          context,
+          runtime.pool,
+          runtime.consumers.registerSession,
         ));
       }
     });
