@@ -160,7 +160,8 @@ async fn runon_queue_wait_has_a_floor_and_a_cap_independent_of_runtime() {
         (None, 1800, None),
         (Some(30_001), 31, Some(300)),
         (Some(300_001), 301, Some(301)),
-        (Some(4_000_001), 4001, Some(3600)),
+        (Some(4_000_001), 4001, Some(4001)),
+        (Some(21_600_001), 21601, Some(21_600)),
     ] {
         let daemon = daemon(Script::Plain, "exec-remote/v1").await;
         let dir = tempfile::tempdir().unwrap();
