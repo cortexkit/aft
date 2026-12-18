@@ -1732,9 +1732,10 @@ async fn runon_queue_wait_limit_follows_only_explicit_timeouts() {
     for background in [false, true] {
         for (timeout_ms, expected_seconds) in [
             (None, None),
-            (Some(5_400_000), Some(3600)),
+            (Some(5_400_000), Some(5_400)),
             (Some(3_300_001), Some(3301)),
             (Some(30_001), Some(300)),
+            (Some(21_600_001), Some(21_600)),
         ] {
             let daemon = daemon(Script::Plain, "exec-remote/v1").await;
             let dir = tempfile::tempdir().unwrap();

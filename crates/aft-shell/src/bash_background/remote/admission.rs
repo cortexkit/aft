@@ -7,10 +7,16 @@ pub(super) const ADMISSION_EXPIRED_NOTE: &str =
 pub(super) const ADMISSION_UNCONFIRMED_NOTE: &str =
     "runner never admitted the job within its queue limit; cancellation not confirmed, so it may still run";
 
+/// Six hours. Remote Builds stores a job's `queue_wait_limit_s` as given on
+/// every target and never clamps or refuses it. The one-hour ceiling was the
+/// limit of the earlier route that sent the job straight to the runner; jobs
+/// are no longer admitted that way.
+const QUEUE_WAIT_LIMIT_CAP_S: u64 = 21_600;
+
 /// A short runtime should still get the usual chance to find an available
-/// runner. For longer calls, ck-motor accepts at most an hour of queue wait.
+/// runner. Longer calls wait at most six hours.
 pub(super) fn queue_wait_limit_s(timeout_seconds: u64) -> u64 {
-    timeout_seconds.clamp(RUNNER_QUEUE_WAIT_LIMIT.as_secs(), 3600)
+    timeout_seconds.clamp(RUNNER_QUEUE_WAIT_LIMIT.as_secs(), QUEUE_WAIT_LIMIT_CAP_S)
 }
 
 impl BgTaskRegistry {
