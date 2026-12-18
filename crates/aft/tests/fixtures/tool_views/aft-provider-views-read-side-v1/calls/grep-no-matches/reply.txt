@@ -1,0 +1,12 @@
+Found 0 matches in 0 files
+
+denied_floor
+<fixture-root>/storage/data/e9eda8563037c68b8f43e9721868c441/HORIZON-1
+<fixture-root>/storage/data/e9eda8563037c68b8f43e9721868c441/HORIZON-2
+<fixture-root>/storage/data/e9eda8563037c68b8f43e9721868c441/MANIFEST-1
+<fixture-root>/storage/data/e9eda8563037c68b8f43e9721868c441/builds/eac1ac3b24516e59083261f7089e5a2f/attempts
+<fixture-root>/storage/data/e9eda8563037c68b8f43e9721868c441/builds/eac1ac3b24516e59083261f7089e5a2f/fca02d09c8dc893a553d335b6086d07d/IDENTITY
+<fixture-root>/storage/data/e9eda8563037c68b8f43e9721868c441/checkouts/eac1ac3b24516e59083261f7089e5a2f/STATE-1
+<fixture-root>/storage/data/e9eda8563037c68b8f43e9721868c441/leases/aa6c49f4447f01a6b976294dee79a555.1.lease
+<fixture-root>/storage/data/e9eda8563037c68b8f43e9721868c441/leases/aa6c49f4447f01a6b976294dee79a555.3.lease
+<fixture-root>/storage/data/e9eda8563037c68b8f43e9721868c441/segments/1.seg

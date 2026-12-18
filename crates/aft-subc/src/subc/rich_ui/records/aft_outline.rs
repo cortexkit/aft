@@ -10,6 +10,9 @@ pub(super) fn schema() -> RecordSchema {
         [
             ("path".into(), FieldKind::ProjectPath),
             ("targetCount".into(), FieldKind::Integer),
+            ("symbolCount".into(), FieldKind::Integer),
+            ("fileCount".into(), FieldKind::Integer),
+            ("folder".into(), FieldKind::Boolean),
             ("coverage".into(), FieldKind::Code),
             ("cutReasons".into(), FieldKind::Code),
         ]
@@ -42,6 +45,11 @@ pub(super) fn build(mut input: Build<'_>) -> Option<Value> {
     } else {
         "incomplete"
     });
+    input.body["symbolCount"] = json!(facts.symbol_count);
+    input.body["fileCount"] = json!(facts.file_count);
+    if facts.folder {
+        input.body["folder"] = json!(true);
+    }
     if !facts.cut_reasons.is_empty() {
         input.body["cutReasons"] = json!(facts.cut_reasons);
     }
@@ -341,6 +349,15 @@ mod tests {
                 assert_eq!(record["targetCount"], targets.len());
                 assert_eq!(record.get("path").and_then(Value::as_str), path);
                 assert!(record.get("cutReasons").is_none());
+                match name {
+                    "file" => {
+                        assert_eq!(record["symbolCount"], 1);
+                        assert_eq!(record["fileCount"], 1);
+                        assert!(record.get("folder").is_none());
+                    }
+                    "folder" => assert_eq!(record["folder"], true),
+                    _ => {}
+                }
                 for timing in ["durationMs", "queuedMs", "heldMs"] {
                     record.as_object_mut().unwrap().remove(timing);
                 }
@@ -395,6 +412,9 @@ mod tests {
         assert_eq!(writes.len(), 2);
         validate(&fixture, "outline", "small-detail", &writes);
         assert_eq!(writes[0].1["coverage"], "complete");
+        // The record counts every symbol even though the detail keeps fewer.
+        assert_eq!(writes[0].1["symbolCount"], 100);
+        assert_eq!(writes[0].1["fileCount"], 1);
         assert!(writes[0].1.get("cutReasons").is_none());
         let detail = &writes[1].1;
         assert_eq!(detail["truncated"], true);

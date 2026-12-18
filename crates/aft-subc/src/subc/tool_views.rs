@@ -17,6 +17,7 @@ use subc_protocol::ErrorBody;
 #[cfg(test)]
 pub(super) mod checker;
 pub(super) mod current;
+mod read_side;
 #[cfg(test)]
 mod revision_tests;
 use super::rich_ui::notices;
@@ -190,6 +191,9 @@ pub(crate) fn has_bash_tail(pin: &str) -> bool {
 }
 
 pub(crate) fn view(pin: &str) -> Option<Cow<'static, ViewManifest>> {
+    if let Some(view) = read_side::view(pin) {
+        return Some(Cow::Borrowed(view));
+    }
     static VIEWS: LazyLock<BTreeMap<String, ViewManifest>> = LazyLock::new(|| {
         SHIPPED
             .keys()
@@ -329,6 +333,7 @@ pub(crate) fn bus_snapshot() -> &'static [(String, Vec<u8>)] {
             .keys()
             .chain(notice_view_pins())
             .chain(VERSIONED_VIEW_PINS.iter())
+            .chain(read_side::pins())
             .map(|pin| {
                 let reply = answer(serde_json::json!({"pins":[pin]})).expect("shipped pin request");
                 (
@@ -343,6 +348,27 @@ pub(crate) fn bus_snapshot() -> &'static [(String, Vec<u8>)] {
 
 pub(crate) fn notice_view_pins() -> impl Iterator<Item = &'static String> {
     notices::view_pins()
+}
+
+/// Every pin with a tool view: the published history, the current catalog's
+/// versioned pins, and the read-side views.
+#[cfg(test)]
+pub(super) fn tool_view_pins() -> impl Iterator<Item = &'static String> {
+    SHIPPED
+        .keys()
+        .chain(VERSIONED_VIEW_PINS.iter())
+        .chain(read_side::pins())
+}
+
+/// A read-side view pin the current catalog serves for `tool`.
+#[cfg(test)]
+pub(super) fn read_side_pin(tool: &str) -> Option<&'static String> {
+    read_side::pin_for(tool)
+}
+
+#[cfg(test)]
+pub(super) fn is_read_side_pin(pin: &str) -> bool {
+    read_side::view(pin).is_some()
 }
 
 #[cfg(test)]

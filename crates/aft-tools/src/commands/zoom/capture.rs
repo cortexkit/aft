@@ -20,6 +20,9 @@ pub struct ZoomFacts {
     pub project_path: Option<String>,
     pub symbols: Vec<String>,
     pub symbols_lost: bool,
+    /// Every symbol name the call asked for, counted even when `symbols`
+    /// could not keep the names.
+    pub symbol_count: usize,
     pub targets: Vec<Value>,
     pub requests_lost: bool,
     pub omitted_items: usize,
@@ -76,7 +79,7 @@ pub(super) fn run(
     let response = invoke();
     if let Some(slot) = slot {
         if let Some(capture) = ACTIVE.with(|active| active.take()) {
-            slot.store(Facts::Zoom(capture.finish(ctx, &response)));
+            slot.store_with("zoom", || Some(Facts::Zoom(capture.finish(ctx, &response))));
         }
     }
     response
@@ -286,6 +289,7 @@ impl Capture {
         if names.is_empty() {
             return;
         }
+        self.facts.symbol_count += names.len();
         if !self.facts.symbols_lost {
             self.facts.symbols_lost = names.len() > RECORD_SYMBOLS - self.facts.symbols.len()
                 || !pay_strings(&mut self.record_bytes, names);

@@ -1,0 +1,2 @@
+Task bash-00c3c13f6d5fa77a: completed (exit 0) 0s
+Waited 502ms (limit 20000ms); task exited (completed, exit 0).

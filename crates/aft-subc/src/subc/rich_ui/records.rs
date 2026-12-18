@@ -7,27 +7,16 @@ use cortexkit_role_tool_display::canonical_body;
 use cortexkit_role_tool_display::{FieldKind, RecordSchema};
 use serde_json::{json, Map, Value};
 
-#[cfg(any(test, all(unix, feature = "test-hooks")))]
 mod aft_outline;
-#[cfg(any(test, all(unix, feature = "test-hooks")))]
 mod aft_search;
-#[cfg(any(test, all(unix, feature = "test-hooks")))]
 mod aft_zoom;
-#[cfg(any(test, all(unix, feature = "test-hooks")))]
 mod bash_kill;
-#[cfg(any(test, all(unix, feature = "test-hooks")))]
 mod bash_status;
-#[cfg(any(test, all(unix, feature = "test-hooks")))]
 mod bash_watch;
-#[cfg(any(test, all(unix, feature = "test-hooks")))]
 mod fields;
-#[cfg(any(test, all(unix, feature = "test-hooks")))]
 mod glob;
-#[cfg(any(test, all(unix, feature = "test-hooks")))]
 mod grep;
-#[cfg(any(test, all(unix, feature = "test-hooks")))]
 mod read;
-#[cfg(any(test, all(unix, feature = "test-hooks")))]
 pub(in crate::subc) mod registry;
 
 #[cfg(test)]

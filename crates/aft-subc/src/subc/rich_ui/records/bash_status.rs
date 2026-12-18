@@ -11,6 +11,7 @@ pub(super) fn schema() -> RecordSchema {
         [
             ("taskId", Id),
             ("description", Label),
+            ("command", Label),
             ("state", Code),
             ("exitCode", Integer),
             ("startedAtMs", Timestamp),
@@ -43,6 +44,7 @@ pub(super) fn build(input: Build<'_>) -> Option<Value> {
     if let Some(description) = facts.description {
         record.insert("description".into(), json!(description));
     }
+    fields::insert_command(record, facts.record_command);
     if let Some(exit_code) = facts.exit_code {
         record.insert("exitCode".into(), json!(exit_code));
     }
@@ -431,7 +433,8 @@ mod tests {
         let (_, record, detail) = fixture.capture(json!({"task_id":TASK}), SESSION, LIMIT);
         assert_eq!(
             record,
-            json!({"outcome":"success", "durationMs":2, "taskId":TASK, "state":"running", "startedAtMs":STARTED})
+            json!({"outcome":"success", "durationMs":2, "taskId":TASK, "state":"running", "startedAtMs":STARTED,
+            "command":"printf sample"})
         );
         assert_eq!(detail.unwrap(), json!({"command":"printf sample"}));
 
@@ -446,7 +449,8 @@ mod tests {
         assert_eq!(
             record,
             json!({"outcome":"success", "durationMs":2, "taskId":TASK, "state":"failed",
-            "exitCode":13, "startedAtMs":STARTED, "finishedAtMs":FINISHED, "description":"Compile fixture"})
+            "exitCode":13, "startedAtMs":STARTED, "finishedAtMs":FINISHED, "description":"Compile fixture",
+            "command":"printf sample"})
         );
         assert_eq!(detail.unwrap(), json!({"command":"printf sample"}));
     }
@@ -478,7 +482,9 @@ mod tests {
             Fixture::encoded(response, true),
             Fixture::encoded(baseline, true)
         );
+        // Another session's task keeps neither its description nor its command.
         own_record.as_object_mut().unwrap().remove("description");
+        own_record.as_object_mut().unwrap().remove("command");
         assert_eq!((record, detail), (own_record, Some(json!({}))));
     }
 

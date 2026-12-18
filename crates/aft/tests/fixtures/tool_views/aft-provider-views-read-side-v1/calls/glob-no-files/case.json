@@ -1,0 +1,7 @@
+{
+  "tool": "glob",
+  "isError": false,
+  "title": "**/*.zig",
+  "second": null,
+  "ended": "No files"
+}

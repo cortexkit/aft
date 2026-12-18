@@ -1,0 +1,27 @@
+export const listed = First(input.target)
+
+export const named = IsError(listed) ? input.target ?? "" : listed ?? ""
+
+export const web = StartsWith(named, "http://") || StartsWith(named, "https://")
+
+export const path = (view.completion.path ?? view.record.path)
+
+export const title = path != null ? FileName(path) : web ? named : FileName(named)
+
+export const second = path != null ? Folder(path) : web ? null : Folder(named)
+
+export const symbols = (view.completion.symbolCount ?? view.record.symbolCount)
+
+export const files = (view.completion.fileCount ?? view.record.fileCount)
+
+export const lower = (view.completion.coverage ?? view.record.coverage) == "incomplete"
+
+export const folder = (view.completion.folder ?? view.record.folder) == true || (files != null && files > 1)
+
+export const fileCount = FormatNumber(files ?? 0, 0, true) + (lower ? $W{at_least} : "") + " " + (files == 1 && !lower ? $W{file} : $W{files})
+
+export const symbolCount = FormatNumber(symbols ?? 0, 0, true) + (lower ? $W{at_least} : "") + " " + (symbols == 1 && !lower ? $W{symbol} : $W{symbols})
+
+export const ended = folder ? (files != null ? fileCount : null) : symbols != null ? symbolCount : null
+
+export const warn = false

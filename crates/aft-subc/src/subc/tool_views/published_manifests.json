@@ -3377,6 +3377,390 @@
       "version": "1.0.0"
     }
   },
+  "tp2:bash_kill:96f37c924532b6490161c9f1075beb7ae617aaa659dc32fa324835125163373e:1": {
+    "record_schema": {
+      "name": "aft/bash-kill/1",
+      "revision": 1,
+      "fields": {
+        "command": "label",
+        "description": "label",
+        "exitCode": "integer",
+        "finishedAtMs": "integer",
+        "killResult": "code",
+        "startedAtMs": "integer",
+        "state": "code",
+        "taskId": "id"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const title = (view.completion.description ?? view.record.description) ?? (view.completion.taskId ?? view.record.taskId) ?? input.taskId ?? \"\"\n\nexport const result = (view.completion.killResult ?? view.record.killResult)\n\nexport const ended = result == \"stopped\" ? \"Stopped\" : result == \"already_finished\" ? \"Already finished\" : (view.completion.state ?? view.record.state) != null ? \"Not stopped\" : null\n\nexport const warn = false\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"terminal\" title={title} truncate=\"middle\" failed={failed}>\n<Slot width=\"medium\">\n{failure != null ? <ToolText text={failure} size=\"small\" tone=\"danger\" />\n : ended != null ? <ToolText text={ended} size=\"small\" tone={warn ? \"danger\" : \"neutral\"} />\n : null}\n</Slot>\n</ToolHeader>\n</Slot>\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const title = (view.completion.description ?? view.record.description) ?? (view.completion.taskId ?? view.record.taskId) ?? input.taskId ?? \"\"\n\nexport const result = (view.completion.killResult ?? view.record.killResult)\n\nexport const ended = result == \"stopped\" ? \"Stopped\" : result == \"already_finished\" ? \"Already finished\" : (view.completion.state ?? view.record.state) != null ? \"Not stopped\" : null\n\nexport const warn = false\n\n<CardHeader title={title} />\n\n{failure != null ? <ToolText text={failure} tone=\"danger\" />\n : ended != null ? <ToolText text={ended} tone={warn ? \"danger\" : \"muted\"} />\n : null}\n\n{(view.output ?? \"\") != \"\" ? <CodeBlock codeString={view.output} /> : null}\n"
+      }
+    },
+    "template_revision": 1,
+    "tool": {
+      "name": "bash_kill",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "description": "Background task ID returned by bash({ background: true }), e.g. bash-6b454047a1c39ded, or its remote job ID.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId"
+        ]
+      },
+      "version": "1.0.0"
+    },
+    "summary": [
+      {
+        "verb": "Stopped",
+        "now": "Stopping",
+        "one": "command",
+        "many": "commands",
+        "same": "taskId",
+        "kind": "command",
+        "what": {
+          "field": "description",
+          "form": "text"
+        }
+      }
+    ]
+  },
+  "tp2:bash_status:d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c:1": {
+    "record_schema": {
+      "name": "aft/bash-status/1",
+      "revision": 1,
+      "fields": {
+        "command": "label",
+        "description": "label",
+        "exitCode": "integer",
+        "finishedAtMs": "timestamp",
+        "outputArtifact": "code",
+        "outputEnd": "integer",
+        "outputStart": "integer",
+        "startedAtMs": "timestamp",
+        "state": "code",
+        "stderrEnd": "integer",
+        "stderrStart": "integer",
+        "taskId": "id"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const title = (view.completion.description ?? view.record.description) ?? (view.completion.taskId ?? view.record.taskId) ?? input.taskId ?? \"\"\n\nexport const state = (view.completion.state ?? view.record.state)\n\nexport const code = (view.completion.exitCode ?? view.record.exitCode)\n\nexport const ended = state == \"running\" || state == \"starting\" || state == \"killing\" ? \"Running\" : state == \"killed\" ? \"Stopped\" : code != null ? \"Exit\" + \" \" + Text(code) : state == \"timed_out\" ? \"Stopped\" : state == \"failed\" || state == \"fate_unknown\" ? \"Failed\" : null\n\nexport const warn = code != null && code != 0 && state != \"killed\"\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"terminal\" title={title} truncate=\"middle\" failed={failed}>\n<Slot width=\"medium\">\n{failure != null ? <ToolText text={failure} size=\"small\" tone=\"danger\" />\n : ended != null ? <ToolText text={ended} size=\"small\" tone={warn ? \"danger\" : \"neutral\"} />\n : null}\n</Slot>\n</ToolHeader>\n</Slot>\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const title = (view.completion.description ?? view.record.description) ?? (view.completion.taskId ?? view.record.taskId) ?? input.taskId ?? \"\"\n\nexport const state = (view.completion.state ?? view.record.state)\n\nexport const code = (view.completion.exitCode ?? view.record.exitCode)\n\nexport const ended = state == \"running\" || state == \"starting\" || state == \"killing\" ? \"Running\" : state == \"killed\" ? \"Stopped\" : code != null ? \"Exit\" + \" \" + Text(code) : state == \"timed_out\" ? \"Stopped\" : state == \"failed\" || state == \"fate_unknown\" ? \"Failed\" : null\n\nexport const warn = code != null && code != 0 && state != \"killed\"\n\n<CardHeader title={title} />\n\n{failure != null ? <ToolText text={failure} tone=\"danger\" />\n : ended != null ? <ToolText text={ended} tone={warn ? \"danger\" : \"muted\"} />\n : null}\n\n{(view.output ?? \"\") != \"\" ? <CodeBlock codeString={view.output} /> : null}\n"
+      }
+    },
+    "template_revision": 1,
+    "tool": {
+      "name": "bash_status",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "description": "Background task ID returned by bash({ background: true }), e.g. bash-6b454047a1c39ded, or its remote job ID.",
+            "type": "string"
+          },
+          "outputOffset": {
+            "description": "Read a bounded stdout/PTY byte page from this offset; returns masked text and the next byte offset.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "stderrOffset": {
+            "description": "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "outputMode": {
+            "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+            "type": "string",
+            "enum": [
+              "screen",
+              "raw",
+              "both"
+            ]
+          }
+        },
+        "required": [
+          "taskId"
+        ]
+      },
+      "version": "1.0.0"
+    },
+    "summary": [
+      {
+        "verb": "Checked on",
+        "now": "Checking on",
+        "one": "command",
+        "many": "commands",
+        "same": "taskId",
+        "kind": "housekeeping",
+        "what": {
+          "field": "description",
+          "form": "text"
+        }
+      }
+    ]
+  },
+  "tp2:bash_watch:202941276288174b9bf25cc1d7d47bd05db9a15471e0a26d09a1cc676afb179b:1": {
+    "record_schema": {
+      "name": "aft/bash-watch/1",
+      "revision": 1,
+      "fields": {
+        "command": "label",
+        "coverage": "code",
+        "description": "label",
+        "exitCode": "integer",
+        "finishedAtMs": "timestamp",
+        "scanIncompleteReason": "code",
+        "startedAtMs": "timestamp",
+        "state": "code",
+        "taskId": "id",
+        "watchEnd": "code"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const title = (view.completion.description ?? view.record.description) ?? (view.completion.taskId ?? view.record.taskId) ?? input.taskId ?? \"\"\n\nexport const state = (view.completion.state ?? view.record.state)\n\nexport const code = (view.completion.exitCode ?? view.record.exitCode)\n\nexport const live = state == \"running\" || state == \"starting\" || state == \"killing\"\n\nexport const ended = state == \"killed\" ? \"Stopped\" : !live && code != null ? \"Exit\" + \" \" + Text(code) : live && (view.completion.watchEnd ?? view.record.watchEnd) == \"wait_timeout\" ? \"Timed out\" : live ? \"Still running\" : state == \"timed_out\" ? \"Stopped\" : state == \"failed\" || state == \"fate_unknown\" ? \"Failed\" : null\n\nexport const warn = !live && code != null && code != 0 && state != \"killed\"\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"terminal\" title={title} truncate=\"middle\" failed={failed}>\n<Slot width=\"medium\">\n{failure != null ? <ToolText text={failure} size=\"small\" tone=\"danger\" />\n : ended != null ? <ToolText text={ended} size=\"small\" tone={warn ? \"danger\" : \"neutral\"} />\n : null}\n</Slot>\n</ToolHeader>\n</Slot>\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const title = (view.completion.description ?? view.record.description) ?? (view.completion.taskId ?? view.record.taskId) ?? input.taskId ?? \"\"\n\nexport const state = (view.completion.state ?? view.record.state)\n\nexport const code = (view.completion.exitCode ?? view.record.exitCode)\n\nexport const live = state == \"running\" || state == \"starting\" || state == \"killing\"\n\nexport const ended = state == \"killed\" ? \"Stopped\" : !live && code != null ? \"Exit\" + \" \" + Text(code) : live && (view.completion.watchEnd ?? view.record.watchEnd) == \"wait_timeout\" ? \"Timed out\" : live ? \"Still running\" : state == \"timed_out\" ? \"Stopped\" : state == \"failed\" || state == \"fate_unknown\" ? \"Failed\" : null\n\nexport const warn = !live && code != null && code != 0 && state != \"killed\"\n\n<CardHeader title={title} />\n\n{failure != null ? <ToolText text={failure} tone=\"danger\" />\n : ended != null ? <ToolText text={ended} tone={warn ? \"danger\" : \"muted\"} />\n : null}\n\n{(view.output ?? \"\") != \"\" ? <CodeBlock codeString={view.output} /> : null}\n"
+      }
+    },
+    "template_revision": 1,
+    "tool": {
+      "name": "bash_watch",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "description": "Background task ID returned by bash({ background: true }), or its remote job ID.",
+            "type": "string"
+          },
+          "pattern": {
+            "description": "Substring or regex pattern. Sync substring watches keep only the overlap tail needed for boundary matches; sync regex watches use a 64 KB rolling output window.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "regex": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "regex"
+                ]
+              }
+            ]
+          },
+          "timeoutMs": {
+            "description": "Optional duration in milliseconds for a synchronous watch. Omit it for the normal short wait. If the watch returns while the task is still running, do remaining independent work or wait for the completion notice.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1800000
+          }
+        },
+        "required": [
+          "taskId"
+        ]
+      },
+      "version": "1.0.0"
+    },
+    "summary": [
+      {
+        "verb": "Waited for",
+        "now": "Waiting for",
+        "one": "command",
+        "many": "commands",
+        "same": "taskId",
+        "kind": "command",
+        "what": {
+          "field": "description",
+          "form": "text"
+        }
+      }
+    ]
+  },
+  "tp2:bash_watch:f311ed43521271004ef01a1c1a87c8bb7b0bb38985b3bf02410061681f7dc935:1": {
+    "record_schema": {
+      "name": "aft/bash-watch/1",
+      "revision": 1,
+      "fields": {
+        "command": "label",
+        "coverage": "code",
+        "description": "label",
+        "exitCode": "integer",
+        "finishedAtMs": "timestamp",
+        "scanIncompleteReason": "code",
+        "startedAtMs": "timestamp",
+        "state": "code",
+        "taskId": "id",
+        "watchEnd": "code"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const title = (view.completion.description ?? view.record.description) ?? (view.completion.taskId ?? view.record.taskId) ?? input.taskId ?? \"\"\n\nexport const state = (view.completion.state ?? view.record.state)\n\nexport const code = (view.completion.exitCode ?? view.record.exitCode)\n\nexport const live = state == \"running\" || state == \"starting\" || state == \"killing\"\n\nexport const ended = state == \"killed\" ? \"Stopped\" : !live && code != null ? \"Exit\" + \" \" + Text(code) : live && (view.completion.watchEnd ?? view.record.watchEnd) == \"wait_timeout\" ? \"Timed out\" : live ? \"Still running\" : state == \"timed_out\" ? \"Stopped\" : state == \"failed\" || state == \"fate_unknown\" ? \"Failed\" : null\n\nexport const warn = !live && code != null && code != 0 && state != \"killed\"\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"terminal\" title={title} truncate=\"middle\" failed={failed}>\n<Slot width=\"medium\">\n{failure != null ? <ToolText text={failure} size=\"small\" tone=\"danger\" />\n : ended != null ? <ToolText text={ended} size=\"small\" tone={warn ? \"danger\" : \"neutral\"} />\n : null}\n</Slot>\n</ToolHeader>\n</Slot>\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const title = (view.completion.description ?? view.record.description) ?? (view.completion.taskId ?? view.record.taskId) ?? input.taskId ?? \"\"\n\nexport const state = (view.completion.state ?? view.record.state)\n\nexport const code = (view.completion.exitCode ?? view.record.exitCode)\n\nexport const live = state == \"running\" || state == \"starting\" || state == \"killing\"\n\nexport const ended = state == \"killed\" ? \"Stopped\" : !live && code != null ? \"Exit\" + \" \" + Text(code) : live && (view.completion.watchEnd ?? view.record.watchEnd) == \"wait_timeout\" ? \"Timed out\" : live ? \"Still running\" : state == \"timed_out\" ? \"Stopped\" : state == \"failed\" || state == \"fate_unknown\" ? \"Failed\" : null\n\nexport const warn = !live && code != null && code != 0 && state != \"killed\"\n\n<CardHeader title={title} />\n\n{failure != null ? <ToolText text={failure} tone=\"danger\" />\n : ended != null ? <ToolText text={ended} tone={warn ? \"danger\" : \"muted\"} />\n : null}\n\n{(view.output ?? \"\") != \"\" ? <CodeBlock codeString={view.output} /> : null}\n"
+      }
+    },
+    "template_revision": 1,
+    "tool": {
+      "name": "bash_watch",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "description": "Background task ID returned by bash({ background: true }), or its remote job ID.",
+            "type": "string"
+          },
+          "pattern": {
+            "description": "Substring or regex pattern. Optional in sync mode; required with background:true. Sync substring watches keep only the overlap tail needed for boundary matches; sync regex watches use a 64 KB rolling output window.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "regex": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "regex"
+                ]
+              }
+            ]
+          },
+          "background": {
+            "description": "Accepted for compatibility. This watch always waits: a delegated session gets no async notification, so background: true waits up to the worker wait limit like a watch without a timeout.",
+            "type": "boolean"
+          },
+          "timeoutMs": {
+            "description": "Optional, in milliseconds. Leave it out unless you want the watch to return sooner.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1800000
+          },
+          "deliver": {
+            "description": "Rejected: this watch always waits synchronously; deliver requires background:true with an async notification channel.",
+            "type": "string",
+            "const": "each_line"
+          },
+          "once": {
+            "description": "Accepted for compatibility; only an async watch reads it.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "taskId"
+        ]
+      },
+      "version": "1.0.0"
+    },
+    "summary": [
+      {
+        "verb": "Waited for",
+        "now": "Waiting for",
+        "one": "command",
+        "many": "commands",
+        "same": "taskId",
+        "kind": "command",
+        "what": {
+          "field": "description",
+          "form": "text"
+        }
+      }
+    ]
+  },
   "tp2:edit:1b207fc7a048540b20fb1891e52cc9401ff322cb33d137783520ce3f70185b50:1": {
     "record_schema": {
       "name": "aft/files/1",
@@ -3553,6 +3937,346 @@
       "version": "1.0.0"
     }
   },
+  "tp2:glob:f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659:1": {
+    "record_schema": {
+      "name": "aft/glob/1",
+      "revision": 1,
+      "fields": {
+        "coverage": "code",
+        "cutReasons": "code",
+        "folder": "project_path",
+        "pattern": "label",
+        "shownNames": "integer",
+        "totalNames": "integer",
+        "totalNamesLowerBound": "integer"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const title = input.pattern ?? \"\"\n\nexport const second = input.path != null ? (view.completion.folder ?? view.record.folder) ?? input.path : null\n\nexport const exact = (view.completion.totalNames ?? view.record.totalNames)\n\nexport const names = exact ?? (view.completion.totalNamesLowerBound ?? view.record.totalNamesLowerBound)\n\nexport const ended = names == 0 ? \"No files\" : names == null ? null : FormatNumber(names, 0, true) + (exact == null ? \"+\" : \"\") + \" \" + (names == 1 && exact != null ? \"file\" : \"files\")\n\nexport const warn = false\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"search\" title={title} subtitle={second} truncate=\"middle\" failed={failed}>\n<Slot width=\"medium\">\n{failure != null ? <ToolText text={failure} size=\"small\" tone=\"danger\" />\n : ended != null ? <ToolText text={ended} size=\"small\" tone={warn ? \"danger\" : \"neutral\"} />\n : null}\n</Slot>\n</ToolHeader>\n</Slot>\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const title = input.pattern ?? \"\"\n\nexport const second = input.path != null ? (view.completion.folder ?? view.record.folder) ?? input.path : null\n\nexport const exact = (view.completion.totalNames ?? view.record.totalNames)\n\nexport const names = exact ?? (view.completion.totalNamesLowerBound ?? view.record.totalNamesLowerBound)\n\nexport const ended = names == 0 ? \"No files\" : names == null ? null : FormatNumber(names, 0, true) + (exact == null ? \"+\" : \"\") + \" \" + (names == 1 && exact != null ? \"file\" : \"files\")\n\nexport const warn = false\n\n<CardHeader title={title} subtitle={second} />\n\n{failure != null ? <ToolText text={failure} tone=\"danger\" />\n : ended != null ? <ToolText text={ended} tone={warn ? \"danger\" : \"muted\"} />\n : null}\n\n{(view.output ?? \"\") != \"\" ? <CodeBlock codeString={view.output} /> : null}\n"
+      }
+    },
+    "template_revision": 1,
+    "tool": {
+      "name": "glob",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ]
+      },
+      "version": "1.0.0"
+    },
+    "summary": [
+      {
+        "verb": "Searched",
+        "now": "Searching",
+        "kind": "read",
+        "what": {
+          "field": "pattern",
+          "form": "text"
+        }
+      }
+    ]
+  },
+  "tp2:grep:0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19:1": {
+    "record_schema": {
+      "name": "aft/grep/1",
+      "revision": 1,
+      "fields": {
+        "coverage": "code",
+        "cutReasons": "code",
+        "folder": "project_path",
+        "offset": "integer",
+        "pattern": "label",
+        "shownFiles": "integer",
+        "shownHits": "integer",
+        "totalFiles": "integer",
+        "totalFilesLowerBound": "integer",
+        "totalHits": "integer",
+        "totalHitsLowerBound": "integer"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const title = input.pattern ?? \"\"\n\nexport const second = input.path != null ? (view.completion.folder ?? view.record.folder) ?? input.path : null\n\nexport const hitsExact = (view.completion.totalHits ?? view.record.totalHits)\n\nexport const hits = hitsExact ?? (view.completion.totalHitsLowerBound ?? view.record.totalHitsLowerBound)\n\nexport const filesExact = (view.completion.totalFiles ?? view.record.totalFiles)\n\nexport const files = filesExact ?? (view.completion.totalFilesLowerBound ?? view.record.totalFilesLowerBound)\n\nexport const hitCount = FormatNumber(hits ?? 0, 0, true) + (hitsExact == null ? \"+\" : \"\") + \" \" + (hits == 1 && hitsExact != null ? \"match\" : \"matches\")\n\nexport const fileCount = FormatNumber(files ?? 0, 0, true) + (filesExact == null ? \"+\" : \"\") + \" \" + (files == 1 && filesExact != null ? \"file\" : \"files\")\n\nexport const ended = hits == 0 ? \"No matches\" : hits == null ? null : files == null ? hitCount : hitCount + \" \" + \"in\" + \" \" + fileCount\n\nexport const warn = false\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"search\" title={title} subtitle={second} truncate=\"middle\" failed={failed}>\n<Slot width=\"medium\">\n{failure != null ? <ToolText text={failure} size=\"small\" tone=\"danger\" />\n : ended != null ? <ToolText text={ended} size=\"small\" tone={warn ? \"danger\" : \"neutral\"} />\n : null}\n</Slot>\n</ToolHeader>\n</Slot>\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const title = input.pattern ?? \"\"\n\nexport const second = input.path != null ? (view.completion.folder ?? view.record.folder) ?? input.path : null\n\nexport const hitsExact = (view.completion.totalHits ?? view.record.totalHits)\n\nexport const hits = hitsExact ?? (view.completion.totalHitsLowerBound ?? view.record.totalHitsLowerBound)\n\nexport const filesExact = (view.completion.totalFiles ?? view.record.totalFiles)\n\nexport const files = filesExact ?? (view.completion.totalFilesLowerBound ?? view.record.totalFilesLowerBound)\n\nexport const hitCount = FormatNumber(hits ?? 0, 0, true) + (hitsExact == null ? \"+\" : \"\") + \" \" + (hits == 1 && hitsExact != null ? \"match\" : \"matches\")\n\nexport const fileCount = FormatNumber(files ?? 0, 0, true) + (filesExact == null ? \"+\" : \"\") + \" \" + (files == 1 && filesExact != null ? \"file\" : \"files\")\n\nexport const ended = hits == 0 ? \"No matches\" : hits == null ? null : files == null ? hitCount : hitCount + \" \" + \"in\" + \" \" + fileCount\n\nexport const warn = false\n\n<CardHeader title={title} subtitle={second} />\n\n{failure != null ? <ToolText text={failure} tone=\"danger\" />\n : ended != null ? <ToolText text={ended} tone={warn ? \"danger\" : \"muted\"} />\n : null}\n\n{(view.output ?? \"\") != \"\" ? <CodeBlock codeString={view.output} /> : null}\n"
+      }
+    },
+    "template_revision": 1,
+    "tool": {
+      "name": "grep",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string"
+          },
+          "include": {
+            "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "offset": {
+            "description": "Rows of shown results to skip; follow the next offset the reply names.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          }
+        },
+        "required": [
+          "pattern"
+        ]
+      },
+      "version": "1.0.0"
+    },
+    "summary": [
+      {
+        "verb": "Searched",
+        "now": "Searching",
+        "kind": "read",
+        "what": {
+          "field": "pattern",
+          "form": "text"
+        }
+      }
+    ]
+  },
+  "tp2:outline:264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf:1": {
+    "record_schema": {
+      "name": "aft/outline/1",
+      "revision": 1,
+      "fields": {
+        "coverage": "code",
+        "cutReasons": "code",
+        "fileCount": "integer",
+        "folder": "boolean",
+        "path": "project_path",
+        "symbolCount": "integer",
+        "targetCount": "integer"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const listed = First(input.target)\n\nexport const named = IsError(listed) ? input.target ?? \"\" : listed ?? \"\"\n\nexport const web = StartsWith(named, \"http://\") || StartsWith(named, \"https://\")\n\nexport const path = (view.completion.path ?? view.record.path)\n\nexport const title = path != null ? FileName(path) : web ? named : FileName(named)\n\nexport const second = path != null ? Folder(path) : web ? null : Folder(named)\n\nexport const symbols = (view.completion.symbolCount ?? view.record.symbolCount)\n\nexport const files = (view.completion.fileCount ?? view.record.fileCount)\n\nexport const lower = (view.completion.coverage ?? view.record.coverage) == \"incomplete\"\n\nexport const folder = (view.completion.folder ?? view.record.folder) == true || (files != null && files > 1)\n\nexport const fileCount = FormatNumber(files ?? 0, 0, true) + (lower ? \"+\" : \"\") + \" \" + (files == 1 && !lower ? \"file\" : \"files\")\n\nexport const symbolCount = FormatNumber(symbols ?? 0, 0, true) + (lower ? \"+\" : \"\") + \" \" + (symbols == 1 && !lower ? \"symbol\" : \"symbols\")\n\nexport const ended = folder ? (files != null ? fileCount : null) : symbols != null ? symbolCount : null\n\nexport const warn = false\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"file\" title={title} subtitle={second} truncate=\"middle\" failed={failed}>\n<Slot width=\"medium\">\n{failure != null ? <ToolText text={failure} size=\"small\" tone=\"danger\" />\n : ended != null ? <ToolText text={ended} size=\"small\" tone={warn ? \"danger\" : \"neutral\"} />\n : null}\n</Slot>\n</ToolHeader>\n</Slot>\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const listed = First(input.target)\n\nexport const named = IsError(listed) ? input.target ?? \"\" : listed ?? \"\"\n\nexport const web = StartsWith(named, \"http://\") || StartsWith(named, \"https://\")\n\nexport const path = (view.completion.path ?? view.record.path)\n\nexport const title = path != null ? FileName(path) : web ? named : FileName(named)\n\nexport const second = path != null ? Folder(path) : web ? null : Folder(named)\n\nexport const symbols = (view.completion.symbolCount ?? view.record.symbolCount)\n\nexport const files = (view.completion.fileCount ?? view.record.fileCount)\n\nexport const lower = (view.completion.coverage ?? view.record.coverage) == \"incomplete\"\n\nexport const folder = (view.completion.folder ?? view.record.folder) == true || (files != null && files > 1)\n\nexport const fileCount = FormatNumber(files ?? 0, 0, true) + (lower ? \"+\" : \"\") + \" \" + (files == 1 && !lower ? \"file\" : \"files\")\n\nexport const symbolCount = FormatNumber(symbols ?? 0, 0, true) + (lower ? \"+\" : \"\") + \" \" + (symbols == 1 && !lower ? \"symbol\" : \"symbols\")\n\nexport const ended = folder ? (files != null ? fileCount : null) : symbols != null ? symbolCount : null\n\nexport const warn = false\n\n<CardHeader title={title} subtitle={second} />\n\n{failure != null ? <ToolText text={failure} tone=\"danger\" />\n : ended != null ? <ToolText text={ended} tone={warn ? \"danger\" : \"muted\"} />\n : null}\n\n{(view.output ?? \"\") != \"\" ? <CodeBlock codeString={view.output} /> : null}\n"
+      }
+    },
+    "template_revision": 1,
+    "tool": {
+      "name": "outline",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "target": {
+            "description": "What to outline: a file path, directory path, URL, or array of paths. The mode is auto-detected: URLs by `http://`/`https://` prefix, directories by stat; arrays may mix files and directories.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "files": {
+            "description": "Directory-only mode: when true, target must be a directory or array of directories and the result is a breadth-first file tree with directory rollups plus language, symbol, and line counts.",
+            "type": "boolean"
+          },
+          "includeTests": {
+            "description": "Directory outline only: include test files. Defaults to false; tests are hidden.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "target"
+        ]
+      },
+      "version": "1.0.0"
+    },
+    "summary": [
+      {
+        "verb": "Read",
+        "now": "Reading",
+        "one": "file",
+        "many": "files",
+        "same": "path",
+        "kind": "read",
+        "what": {
+          "field": "path",
+          "form": "file_name"
+        }
+      }
+    ]
+  },
+  "tp2:outline:b5b86db7d3d7757a7d16e84c1e7e6a1da2696561e809056bf0a41d3a9bad94cd:1": {
+    "record_schema": {
+      "name": "aft/outline/1",
+      "revision": 1,
+      "fields": {
+        "coverage": "code",
+        "cutReasons": "code",
+        "fileCount": "integer",
+        "folder": "boolean",
+        "path": "project_path",
+        "symbolCount": "integer",
+        "targetCount": "integer"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const listed = First(input.target)\n\nexport const named = IsError(listed) ? input.target ?? \"\" : listed ?? \"\"\n\nexport const web = StartsWith(named, \"http://\") || StartsWith(named, \"https://\")\n\nexport const path = (view.completion.path ?? view.record.path)\n\nexport const title = path != null ? FileName(path) : web ? named : FileName(named)\n\nexport const second = path != null ? Folder(path) : web ? null : Folder(named)\n\nexport const symbols = (view.completion.symbolCount ?? view.record.symbolCount)\n\nexport const files = (view.completion.fileCount ?? view.record.fileCount)\n\nexport const lower = (view.completion.coverage ?? view.record.coverage) == \"incomplete\"\n\nexport const folder = (view.completion.folder ?? view.record.folder) == true || (files != null && files > 1)\n\nexport const fileCount = FormatNumber(files ?? 0, 0, true) + (lower ? \"+\" : \"\") + \" \" + (files == 1 && !lower ? \"file\" : \"files\")\n\nexport const symbolCount = FormatNumber(symbols ?? 0, 0, true) + (lower ? \"+\" : \"\") + \" \" + (symbols == 1 && !lower ? \"symbol\" : \"symbols\")\n\nexport const ended = folder ? (files != null ? fileCount : null) : symbols != null ? symbolCount : null\n\nexport const warn = false\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"file\" title={title} subtitle={second} truncate=\"middle\" failed={failed}>\n<Slot width=\"medium\">\n{failure != null ? <ToolText text={failure} size=\"small\" tone=\"danger\" />\n : ended != null ? <ToolText text={ended} size=\"small\" tone={warn ? \"danger\" : \"neutral\"} />\n : null}\n</Slot>\n</ToolHeader>\n</Slot>\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const listed = First(input.target)\n\nexport const named = IsError(listed) ? input.target ?? \"\" : listed ?? \"\"\n\nexport const web = StartsWith(named, \"http://\") || StartsWith(named, \"https://\")\n\nexport const path = (view.completion.path ?? view.record.path)\n\nexport const title = path != null ? FileName(path) : web ? named : FileName(named)\n\nexport const second = path != null ? Folder(path) : web ? null : Folder(named)\n\nexport const symbols = (view.completion.symbolCount ?? view.record.symbolCount)\n\nexport const files = (view.completion.fileCount ?? view.record.fileCount)\n\nexport const lower = (view.completion.coverage ?? view.record.coverage) == \"incomplete\"\n\nexport const folder = (view.completion.folder ?? view.record.folder) == true || (files != null && files > 1)\n\nexport const fileCount = FormatNumber(files ?? 0, 0, true) + (lower ? \"+\" : \"\") + \" \" + (files == 1 && !lower ? \"file\" : \"files\")\n\nexport const symbolCount = FormatNumber(symbols ?? 0, 0, true) + (lower ? \"+\" : \"\") + \" \" + (symbols == 1 && !lower ? \"symbol\" : \"symbols\")\n\nexport const ended = folder ? (files != null ? fileCount : null) : symbols != null ? symbolCount : null\n\nexport const warn = false\n\n<CardHeader title={title} subtitle={second} />\n\n{failure != null ? <ToolText text={failure} tone=\"danger\" />\n : ended != null ? <ToolText text={ended} tone={warn ? \"danger\" : \"muted\"} />\n : null}\n\n{(view.output ?? \"\") != \"\" ? <CodeBlock codeString={view.output} /> : null}\n"
+      }
+    },
+    "template_revision": 1,
+    "tool": {
+      "name": "outline",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "target": {
+            "description": "What to outline: a file path, directory path, URL, or array of paths. The mode is auto-detected: URLs by `http://`/`https://` prefix, directories by stat; arrays may mix files and directories.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "files": {
+            "description": "Directory-only mode: when true, target must be a directory or array of directories and the result is a breadth-first file tree with directory rollups plus language, symbol, and line counts.",
+            "type": "boolean"
+          },
+          "includeTests": {
+            "description": "Directory outline only: include test files. Defaults to false; tests are hidden.",
+            "type": "boolean"
+          },
+          "ref": {
+            "description": "Git revision to read the file at instead of the working tree: a branch, tag, full or short commit SHA, or a form like HEAD~2. Content comes from git's object store; the working tree, index and HEAD are not touched.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target"
+        ]
+      },
+      "version": "1.0.0"
+    },
+    "summary": [
+      {
+        "verb": "Read",
+        "now": "Reading",
+        "one": "file",
+        "many": "files",
+        "same": "path",
+        "kind": "read",
+        "what": {
+          "field": "path",
+          "form": "file_name"
+        }
+      }
+    ]
+  },
   "tp2:patch:fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548:1": {
     "record_schema": {
       "name": "aft/files/1",
@@ -3611,6 +4335,324 @@
       },
       "version": "1.0.0"
     }
+  },
+  "tp2:read:0da9a959f3b60fb7c692d98564ebf8b4733370abdf713150f07b46afecca2cfe:1": {
+    "record_schema": {
+      "name": "aft/read/1",
+      "revision": 1,
+      "fields": {
+        "askedEnd": "integer",
+        "askedStart": "integer",
+        "commentCount": "integer",
+        "cutReasons": "code",
+        "heightPx": "integer",
+        "imageFormat": "code",
+        "number": "integer",
+        "offset": "integer",
+        "path": "project_path",
+        "readKind": "code",
+        "repository": "label",
+        "revision": "label",
+        "shownEnd": "integer",
+        "shownEntries": "integer",
+        "shownHeightPx": "integer",
+        "shownStart": "integer",
+        "shownWidthPx": "integer",
+        "totalEntries": "integer",
+        "totalEntriesLowerBound": "integer",
+        "totalLines": "integer",
+        "widthPx": "integer"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const kind = (view.completion.readKind ?? view.record.readKind)\n\nexport const github = kind == \"github_issue\" || kind == \"github_pull_request\"\n\nexport const path = (view.completion.path ?? view.record.path) ?? input.path ?? \"\"\n\nexport const issueNumber = (view.completion.number ?? view.record.number)\n\nexport const title = github && issueNumber != null ? (kind == \"github_issue\" ? \"Issue #\" : \"Pull request #\") + Text(issueNumber) : FileName(path)\n\nexport const second = github ? (view.completion.repository ?? view.record.repository) : Folder(path)\n\nexport const total = (view.completion.totalLines ?? view.record.totalLines)\n\nexport const shownFirst = (view.completion.shownStart ?? view.record.shownStart)\n\nexport const shownLast = (view.completion.shownEnd ?? view.record.shownEnd)\n\nexport const askedFirst = (view.completion.askedStart ?? view.record.askedStart)\n\nexport const part = shownFirst != null && shownLast != null && (askedFirst != null || shownFirst > 1 || (total != null && shownLast < total))\n\nexport const lineRange = shownFirst == shownLast ? \"line\" + \" \" + FormatNumber(shownFirst ?? 0, 0, true) : \"lines\" + \" \" + FormatNumber(shownFirst ?? 0, 0, true) + \"–\" + FormatNumber(shownLast ?? 0, 0, true)\n\nexport const lineCount = total != null ? FormatNumber(total, 0, true) + \" \" + (total == 1 ? \"line\" : \"lines\") : null\n\nexport const width = (view.completion.widthPx ?? view.record.widthPx)\n\nexport const height = (view.completion.heightPx ?? view.record.heightPx)\n\nexport const size = width != null && height != null ? Text(width) + \"×\" + Text(height) : null\n\nexport const entriesExact = (view.completion.totalEntries ?? view.record.totalEntries)\n\nexport const entries = entriesExact ?? (view.completion.totalEntriesLowerBound ?? view.record.totalEntriesLowerBound)\n\nexport const entryCount = entries != null ? FormatNumber(entries, 0, true) + (entriesExact == null ? \"+\" : \"\") + \" \" + (entries == 1 && entriesExact != null ? \"entry\" : \"entries\") : null\n\nexport const comments = (view.completion.commentCount ?? view.record.commentCount)\n\nexport const commentCount = comments != null ? FormatNumber(comments, 0, true) + \" \" + (comments == 1 ? \"comment\" : \"comments\") : null\n\nexport const ended = kind == \"text\" ? (part ? lineRange : lineCount) : kind == \"picture\" ? size : kind == \"folder\" ? entryCount : github ? commentCount : null\n\nexport const warn = false\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"file\" title={title} subtitle={second} truncate=\"middle\" failed={failed}>\n<Slot width=\"medium\">\n{failure != null ? <ToolText text={failure} size=\"small\" tone=\"danger\" />\n : ended != null ? <ToolText text={ended} size=\"small\" tone={warn ? \"danger\" : \"neutral\"} />\n : null}\n</Slot>\n</ToolHeader>\n</Slot>\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const kind = (view.completion.readKind ?? view.record.readKind)\n\nexport const github = kind == \"github_issue\" || kind == \"github_pull_request\"\n\nexport const path = (view.completion.path ?? view.record.path) ?? input.path ?? \"\"\n\nexport const issueNumber = (view.completion.number ?? view.record.number)\n\nexport const title = github && issueNumber != null ? (kind == \"github_issue\" ? \"Issue #\" : \"Pull request #\") + Text(issueNumber) : FileName(path)\n\nexport const second = github ? (view.completion.repository ?? view.record.repository) : Folder(path)\n\nexport const total = (view.completion.totalLines ?? view.record.totalLines)\n\nexport const shownFirst = (view.completion.shownStart ?? view.record.shownStart)\n\nexport const shownLast = (view.completion.shownEnd ?? view.record.shownEnd)\n\nexport const askedFirst = (view.completion.askedStart ?? view.record.askedStart)\n\nexport const part = shownFirst != null && shownLast != null && (askedFirst != null || shownFirst > 1 || (total != null && shownLast < total))\n\nexport const lineRange = shownFirst == shownLast ? \"line\" + \" \" + FormatNumber(shownFirst ?? 0, 0, true) : \"lines\" + \" \" + FormatNumber(shownFirst ?? 0, 0, true) + \"–\" + FormatNumber(shownLast ?? 0, 0, true)\n\nexport const lineCount = total != null ? FormatNumber(total, 0, true) + \" \" + (total == 1 ? \"line\" : \"lines\") : null\n\nexport const width = (view.completion.widthPx ?? view.record.widthPx)\n\nexport const height = (view.completion.heightPx ?? view.record.heightPx)\n\nexport const size = width != null && height != null ? Text(width) + \"×\" + Text(height) : null\n\nexport const entriesExact = (view.completion.totalEntries ?? view.record.totalEntries)\n\nexport const entries = entriesExact ?? (view.completion.totalEntriesLowerBound ?? view.record.totalEntriesLowerBound)\n\nexport const entryCount = entries != null ? FormatNumber(entries, 0, true) + (entriesExact == null ? \"+\" : \"\") + \" \" + (entries == 1 && entriesExact != null ? \"entry\" : \"entries\") : null\n\nexport const comments = (view.completion.commentCount ?? view.record.commentCount)\n\nexport const commentCount = comments != null ? FormatNumber(comments, 0, true) + \" \" + (comments == 1 ? \"comment\" : \"comments\") : null\n\nexport const ended = kind == \"text\" ? (part ? lineRange : lineCount) : kind == \"picture\" ? size : kind == \"folder\" ? entryCount : github ? commentCount : null\n\nexport const warn = false\n\n<CardHeader title={title} subtitle={second} />\n\n{failure != null ? <ToolText text={failure} tone=\"danger\" />\n : ended != null ? <ToolText text={ended} tone={warn ? \"danger\" : \"muted\"} />\n : null}\n\n{(view.output ?? \"\") != \"\" ? <CodeBlock codeString={view.output} /> : null}\n"
+      }
+    },
+    "template_revision": 1,
+    "tool": {
+      "name": "read",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "path": {
+            "description": "Path to file or directory (absolute or relative to project root)",
+            "type": "string"
+          },
+          "startLine": {
+            "description": "1-based line or directory entry to start reading from",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "endLine": {
+            "description": "1-based line or directory entry to stop reading at (inclusive)",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "limit": {
+            "description": "Max lines (default: 2000) or directory entries (default and cap: 1000) to return",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "offset": {
+            "description": "1-based line or directory entry to start reading from (use with limit). Ignored if startLine is provided",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "ref": {
+            "description": "Git revision to read the file at instead of the working tree: a branch, tag, full or short commit SHA, or a form like HEAD~2. Content comes from git's object store; the working tree, index and HEAD are not touched.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
+      "version": "1.0.0"
+    },
+    "summary": [
+      {
+        "verb": "Read",
+        "now": "Reading",
+        "one": "file",
+        "many": "files",
+        "same": "path",
+        "kind": "read",
+        "what": {
+          "field": "path",
+          "form": "file_name"
+        }
+      }
+    ]
+  },
+  "tp2:read:f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00:1": {
+    "record_schema": {
+      "name": "aft/read/1",
+      "revision": 1,
+      "fields": {
+        "askedEnd": "integer",
+        "askedStart": "integer",
+        "commentCount": "integer",
+        "cutReasons": "code",
+        "heightPx": "integer",
+        "imageFormat": "code",
+        "number": "integer",
+        "offset": "integer",
+        "path": "project_path",
+        "readKind": "code",
+        "repository": "label",
+        "revision": "label",
+        "shownEnd": "integer",
+        "shownEntries": "integer",
+        "shownHeightPx": "integer",
+        "shownStart": "integer",
+        "shownWidthPx": "integer",
+        "totalEntries": "integer",
+        "totalEntriesLowerBound": "integer",
+        "totalLines": "integer",
+        "widthPx": "integer"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const kind = (view.completion.readKind ?? view.record.readKind)\n\nexport const github = kind == \"github_issue\" || kind == \"github_pull_request\"\n\nexport const path = (view.completion.path ?? view.record.path) ?? input.path ?? \"\"\n\nexport const issueNumber = (view.completion.number ?? view.record.number)\n\nexport const title = github && issueNumber != null ? (kind == \"github_issue\" ? \"Issue #\" : \"Pull request #\") + Text(issueNumber) : FileName(path)\n\nexport const second = github ? (view.completion.repository ?? view.record.repository) : Folder(path)\n\nexport const total = (view.completion.totalLines ?? view.record.totalLines)\n\nexport const shownFirst = (view.completion.shownStart ?? view.record.shownStart)\n\nexport const shownLast = (view.completion.shownEnd ?? view.record.shownEnd)\n\nexport const askedFirst = (view.completion.askedStart ?? view.record.askedStart)\n\nexport const part = shownFirst != null && shownLast != null && (askedFirst != null || shownFirst > 1 || (total != null && shownLast < total))\n\nexport const lineRange = shownFirst == shownLast ? \"line\" + \" \" + FormatNumber(shownFirst ?? 0, 0, true) : \"lines\" + \" \" + FormatNumber(shownFirst ?? 0, 0, true) + \"–\" + FormatNumber(shownLast ?? 0, 0, true)\n\nexport const lineCount = total != null ? FormatNumber(total, 0, true) + \" \" + (total == 1 ? \"line\" : \"lines\") : null\n\nexport const width = (view.completion.widthPx ?? view.record.widthPx)\n\nexport const height = (view.completion.heightPx ?? view.record.heightPx)\n\nexport const size = width != null && height != null ? Text(width) + \"×\" + Text(height) : null\n\nexport const entriesExact = (view.completion.totalEntries ?? view.record.totalEntries)\n\nexport const entries = entriesExact ?? (view.completion.totalEntriesLowerBound ?? view.record.totalEntriesLowerBound)\n\nexport const entryCount = entries != null ? FormatNumber(entries, 0, true) + (entriesExact == null ? \"+\" : \"\") + \" \" + (entries == 1 && entriesExact != null ? \"entry\" : \"entries\") : null\n\nexport const comments = (view.completion.commentCount ?? view.record.commentCount)\n\nexport const commentCount = comments != null ? FormatNumber(comments, 0, true) + \" \" + (comments == 1 ? \"comment\" : \"comments\") : null\n\nexport const ended = kind == \"text\" ? (part ? lineRange : lineCount) : kind == \"picture\" ? size : kind == \"folder\" ? entryCount : github ? commentCount : null\n\nexport const warn = false\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"file\" title={title} subtitle={second} truncate=\"middle\" failed={failed}>\n<Slot width=\"medium\">\n{failure != null ? <ToolText text={failure} size=\"small\" tone=\"danger\" />\n : ended != null ? <ToolText text={ended} size=\"small\" tone={warn ? \"danger\" : \"neutral\"} />\n : null}\n</Slot>\n</ToolHeader>\n</Slot>\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const kind = (view.completion.readKind ?? view.record.readKind)\n\nexport const github = kind == \"github_issue\" || kind == \"github_pull_request\"\n\nexport const path = (view.completion.path ?? view.record.path) ?? input.path ?? \"\"\n\nexport const issueNumber = (view.completion.number ?? view.record.number)\n\nexport const title = github && issueNumber != null ? (kind == \"github_issue\" ? \"Issue #\" : \"Pull request #\") + Text(issueNumber) : FileName(path)\n\nexport const second = github ? (view.completion.repository ?? view.record.repository) : Folder(path)\n\nexport const total = (view.completion.totalLines ?? view.record.totalLines)\n\nexport const shownFirst = (view.completion.shownStart ?? view.record.shownStart)\n\nexport const shownLast = (view.completion.shownEnd ?? view.record.shownEnd)\n\nexport const askedFirst = (view.completion.askedStart ?? view.record.askedStart)\n\nexport const part = shownFirst != null && shownLast != null && (askedFirst != null || shownFirst > 1 || (total != null && shownLast < total))\n\nexport const lineRange = shownFirst == shownLast ? \"line\" + \" \" + FormatNumber(shownFirst ?? 0, 0, true) : \"lines\" + \" \" + FormatNumber(shownFirst ?? 0, 0, true) + \"–\" + FormatNumber(shownLast ?? 0, 0, true)\n\nexport const lineCount = total != null ? FormatNumber(total, 0, true) + \" \" + (total == 1 ? \"line\" : \"lines\") : null\n\nexport const width = (view.completion.widthPx ?? view.record.widthPx)\n\nexport const height = (view.completion.heightPx ?? view.record.heightPx)\n\nexport const size = width != null && height != null ? Text(width) + \"×\" + Text(height) : null\n\nexport const entriesExact = (view.completion.totalEntries ?? view.record.totalEntries)\n\nexport const entries = entriesExact ?? (view.completion.totalEntriesLowerBound ?? view.record.totalEntriesLowerBound)\n\nexport const entryCount = entries != null ? FormatNumber(entries, 0, true) + (entriesExact == null ? \"+\" : \"\") + \" \" + (entries == 1 && entriesExact != null ? \"entry\" : \"entries\") : null\n\nexport const comments = (view.completion.commentCount ?? view.record.commentCount)\n\nexport const commentCount = comments != null ? FormatNumber(comments, 0, true) + \" \" + (comments == 1 ? \"comment\" : \"comments\") : null\n\nexport const ended = kind == \"text\" ? (part ? lineRange : lineCount) : kind == \"picture\" ? size : kind == \"folder\" ? entryCount : github ? commentCount : null\n\nexport const warn = false\n\n<CardHeader title={title} subtitle={second} />\n\n{failure != null ? <ToolText text={failure} tone=\"danger\" />\n : ended != null ? <ToolText text={ended} tone={warn ? \"danger\" : \"muted\"} />\n : null}\n\n{(view.output ?? \"\") != \"\" ? <CodeBlock codeString={view.output} /> : null}\n"
+      }
+    },
+    "template_revision": 1,
+    "tool": {
+      "name": "read",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "path": {
+            "description": "Path to file or directory (absolute or relative to project root)",
+            "type": "string"
+          },
+          "startLine": {
+            "description": "1-based line or directory entry to start reading from",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "endLine": {
+            "description": "1-based line or directory entry to stop reading at (inclusive)",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "limit": {
+            "description": "Max lines (default: 2000) or directory entries (default and cap: 1000) to return",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "offset": {
+            "description": "1-based line or directory entry to start reading from (use with limit). Ignored if startLine is provided",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
+      "version": "1.0.0"
+    },
+    "summary": [
+      {
+        "verb": "Read",
+        "now": "Reading",
+        "one": "file",
+        "many": "files",
+        "same": "path",
+        "kind": "read",
+        "what": {
+          "field": "path",
+          "form": "file_name"
+        }
+      }
+    ]
+  },
+  "tp2:search:c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e:1": {
+    "record_schema": {
+      "name": "aft/search/1",
+      "revision": 1,
+      "fields": {
+        "coverage": "code",
+        "cutReasons": "code",
+        "folder": "project_path",
+        "offset": "integer",
+        "query": "label",
+        "shownFiles": "integer",
+        "shownResults": "integer",
+        "totalFiles": "integer",
+        "totalFilesLowerBound": "integer",
+        "totalResults": "integer",
+        "totalResultsLowerBound": "integer"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const title = input.query ?? input.pattern ?? \"\"\n\nexport const second = input.path != null ? (view.completion.folder ?? view.record.folder) ?? input.path : null\n\nexport const exact = (view.completion.totalResults ?? view.record.totalResults)\n\nexport const results = exact ?? (view.completion.totalResultsLowerBound ?? view.record.totalResultsLowerBound)\n\nexport const ended = results == 0 ? \"No results\" : results == null ? null : FormatNumber(results, 0, true) + (exact == null ? \"+\" : \"\") + \" \" + (results == 1 && exact != null ? \"result\" : \"results\")\n\nexport const warn = false\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"search\" title={title} subtitle={second} truncate=\"middle\" failed={failed}>\n<Slot width=\"medium\">\n{failure != null ? <ToolText text={failure} size=\"small\" tone=\"danger\" />\n : ended != null ? <ToolText text={ended} size=\"small\" tone={warn ? \"danger\" : \"neutral\"} />\n : null}\n</Slot>\n</ToolHeader>\n</Slot>\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const title = input.query ?? input.pattern ?? \"\"\n\nexport const second = input.path != null ? (view.completion.folder ?? view.record.folder) ?? input.path : null\n\nexport const exact = (view.completion.totalResults ?? view.record.totalResults)\n\nexport const results = exact ?? (view.completion.totalResultsLowerBound ?? view.record.totalResultsLowerBound)\n\nexport const ended = results == 0 ? \"No results\" : results == null ? null : FormatNumber(results, 0, true) + (exact == null ? \"+\" : \"\") + \" \" + (results == 1 && exact != null ? \"result\" : \"results\")\n\nexport const warn = false\n\n<CardHeader title={title} subtitle={second} />\n\n{failure != null ? <ToolText text={failure} tone=\"danger\" />\n : ended != null ? <ToolText text={ended} tone={warn ? \"danger\" : \"muted\"} />\n : null}\n\n{(view.output ?? \"\") != \"\" ? <CodeBlock codeString={view.output} /> : null}\n"
+      }
+    },
+    "template_revision": 1,
+    "tool": {
+      "name": "search",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "query": {
+            "description": "Concept, regex, literal text, filename, or capability to find. Examples: 'fuzzy match with whitespace tolerance', '^export', 'Cargo.lock'. Optional when `pattern` is given.",
+            "type": "string"
+          },
+          "pattern": {
+            "description": "Regex (grep syntax, case-sensitive) for names or text that must appear, e.g. 'load_config|ConfigLoader'. Ranked with `query` when both are given.",
+            "type": "string"
+          },
+          "topK": {
+            "description": "Number of results (default: 10, max: 50)",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50
+          },
+          "offset": {
+            "description": "Zero-based result offset (default: 0, max: 100000).",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "includeTests": {
+            "description": "Include test files (*.test.*, *_test.rs, __tests__/, …) plus test-support, fixture, mock, snapshot, and corpus files. Defaults to false.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+            "type": "string"
+          }
+        }
+      },
+      "version": "1.0.0"
+    },
+    "summary": [
+      {
+        "verb": "Searched",
+        "now": "Searching",
+        "kind": "read",
+        "what": {
+          "field": "query",
+          "form": "text"
+        }
+      }
+    ]
   },
   "tp2:write:e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf:1": {
     "record_schema": {
@@ -3675,5 +4717,227 @@
       },
       "version": "1.0.0"
     }
+  },
+  "tp2:zoom:0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39:1": {
+    "record_schema": {
+      "name": "aft/zoom/1",
+      "revision": 1,
+      "fields": {
+        "coverage": "code",
+        "cutReasons": "code",
+        "path": "project_path",
+        "symbolCount": "integer",
+        "symbols": "label",
+        "targetCount": "integer"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const names = (view.completion.symbols ?? view.record.symbols)\n\nexport const listedName = First(names)\n\nexport const recordName = IsError(listedName) ? names : listedName\n\nexport const asked = First(input.batch)\n\nexport const askedSymbols = asked.symbols\n\nexport const askedListed = First(askedSymbols)\n\nexport const askedName = IsError(askedListed) ? askedSymbols : askedListed\n\nexport const count = (view.completion.symbolCount ?? view.record.symbolCount)\n\nexport const others = count != null && count > 1 ? count - 1 : 0\n\nexport const path = (view.completion.path ?? view.record.path) ?? asked.target\n\nexport const firstName = recordName ?? askedName\n\nexport const title = firstName != null ? firstName + (others > 0 ? \" \" + \"and\" + \" \" + Text(others) + \" \" + \"more\" : \"\") : path != null ? FileName(path) : \"\"\n\nexport const second = path != null ? FileName(path) : null\n\nexport const ended = count != null ? FormatNumber(count, 0, true) + \" \" + (count == 1 ? \"symbol\" : \"symbols\") : null\n\nexport const warn = false\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"file\" title={title} subtitle={second} truncate=\"middle\" failed={failed}>\n<Slot width=\"medium\">\n{failure != null ? <ToolText text={failure} size=\"small\" tone=\"danger\" />\n : ended != null ? <ToolText text={ended} size=\"small\" tone={warn ? \"danger\" : \"neutral\"} />\n : null}\n</Slot>\n</ToolHeader>\n</Slot>\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const names = (view.completion.symbols ?? view.record.symbols)\n\nexport const listedName = First(names)\n\nexport const recordName = IsError(listedName) ? names : listedName\n\nexport const asked = First(input.batch)\n\nexport const askedSymbols = asked.symbols\n\nexport const askedListed = First(askedSymbols)\n\nexport const askedName = IsError(askedListed) ? askedSymbols : askedListed\n\nexport const count = (view.completion.symbolCount ?? view.record.symbolCount)\n\nexport const others = count != null && count > 1 ? count - 1 : 0\n\nexport const path = (view.completion.path ?? view.record.path) ?? asked.target\n\nexport const firstName = recordName ?? askedName\n\nexport const title = firstName != null ? firstName + (others > 0 ? \" \" + \"and\" + \" \" + Text(others) + \" \" + \"more\" : \"\") : path != null ? FileName(path) : \"\"\n\nexport const second = path != null ? FileName(path) : null\n\nexport const ended = count != null ? FormatNumber(count, 0, true) + \" \" + (count == 1 ? \"symbol\" : \"symbols\") : null\n\nexport const warn = false\n\n<CardHeader title={title} subtitle={second} />\n\n{failure != null ? <ToolText text={failure} tone=\"danger\" />\n : ended != null ? <ToolText text={ended} tone={warn ? \"danger\" : \"muted\"} />\n : null}\n\n{(view.output ?? \"\") != \"\" ? <CodeBlock codeString={view.output} /> : null}\n"
+      }
+    },
+    "template_revision": 1,
+    "tool": {
+      "name": "zoom",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "batch": {
+            "description": "One or more lookups; entries may mix file paths and URLs",
+            "minItems": 1,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "target": {
+                  "description": "File path (absolute or project-relative) or HTTP/HTTPS URL, auto-detected; issue://N or pr://N when GitHub reads are enabled",
+                  "type": "string"
+                },
+                "symbols": {
+                  "description": "Symbol name for code or heading text for Markdown/HTML; a string or array of strings",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "target",
+                "symbols"
+              ]
+            }
+          },
+          "contextLines": {
+            "description": "Lines of context before/after each symbol (default: 3)",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "callgraph": {
+            "description": "Include call-graph annotations for every entry (default: false)",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "batch"
+        ]
+      },
+      "version": "1.0.0"
+    },
+    "summary": [
+      {
+        "verb": "Read",
+        "now": "Reading",
+        "one": "file",
+        "many": "files",
+        "same": "path",
+        "kind": "read",
+        "what": {
+          "field": "path",
+          "form": "file_name"
+        }
+      }
+    ]
+  },
+  "tp2:zoom:20f1be36d8c5250925b313e1b5c05b4a595bf254ea0fd6aa5a9c5425cc8d38be:1": {
+    "record_schema": {
+      "name": "aft/zoom/1",
+      "revision": 1,
+      "fields": {
+        "coverage": "code",
+        "cutReasons": "code",
+        "path": "project_path",
+        "symbolCount": "integer",
+        "symbols": "label",
+        "targetCount": "integer"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const names = (view.completion.symbols ?? view.record.symbols)\n\nexport const listedName = First(names)\n\nexport const recordName = IsError(listedName) ? names : listedName\n\nexport const asked = First(input.batch)\n\nexport const askedSymbols = asked.symbols\n\nexport const askedListed = First(askedSymbols)\n\nexport const askedName = IsError(askedListed) ? askedSymbols : askedListed\n\nexport const count = (view.completion.symbolCount ?? view.record.symbolCount)\n\nexport const others = count != null && count > 1 ? count - 1 : 0\n\nexport const path = (view.completion.path ?? view.record.path) ?? asked.target\n\nexport const firstName = recordName ?? askedName\n\nexport const title = firstName != null ? firstName + (others > 0 ? \" \" + \"and\" + \" \" + Text(others) + \" \" + \"more\" : \"\") : path != null ? FileName(path) : \"\"\n\nexport const second = path != null ? FileName(path) : null\n\nexport const ended = count != null ? FormatNumber(count, 0, true) + \" \" + (count == 1 ? \"symbol\" : \"symbols\") : null\n\nexport const warn = false\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"file\" title={title} subtitle={second} truncate=\"middle\" failed={failed}>\n<Slot width=\"medium\">\n{failure != null ? <ToolText text={failure} size=\"small\" tone=\"danger\" />\n : ended != null ? <ToolText text={ended} size=\"small\" tone={warn ? \"danger\" : \"neutral\"} />\n : null}\n</Slot>\n</ToolHeader>\n</Slot>\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const names = (view.completion.symbols ?? view.record.symbols)\n\nexport const listedName = First(names)\n\nexport const recordName = IsError(listedName) ? names : listedName\n\nexport const asked = First(input.batch)\n\nexport const askedSymbols = asked.symbols\n\nexport const askedListed = First(askedSymbols)\n\nexport const askedName = IsError(askedListed) ? askedSymbols : askedListed\n\nexport const count = (view.completion.symbolCount ?? view.record.symbolCount)\n\nexport const others = count != null && count > 1 ? count - 1 : 0\n\nexport const path = (view.completion.path ?? view.record.path) ?? asked.target\n\nexport const firstName = recordName ?? askedName\n\nexport const title = firstName != null ? firstName + (others > 0 ? \" \" + \"and\" + \" \" + Text(others) + \" \" + \"more\" : \"\") : path != null ? FileName(path) : \"\"\n\nexport const second = path != null ? FileName(path) : null\n\nexport const ended = count != null ? FormatNumber(count, 0, true) + \" \" + (count == 1 ? \"symbol\" : \"symbols\") : null\n\nexport const warn = false\n\n<CardHeader title={title} subtitle={second} />\n\n{failure != null ? <ToolText text={failure} tone=\"danger\" />\n : ended != null ? <ToolText text={ended} tone={warn ? \"danger\" : \"muted\"} />\n : null}\n\n{(view.output ?? \"\") != \"\" ? <CodeBlock codeString={view.output} /> : null}\n"
+      }
+    },
+    "template_revision": 1,
+    "tool": {
+      "name": "zoom",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "batch": {
+            "description": "One or more lookups; entries may mix file paths and URLs",
+            "minItems": 1,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "target": {
+                  "description": "File path (absolute or project-relative) or HTTP/HTTPS URL, auto-detected; issue://N or pr://N when GitHub reads are enabled",
+                  "type": "string"
+                },
+                "symbols": {
+                  "description": "Symbol name for code or heading text for Markdown/HTML; a string or array of strings",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "target",
+                "symbols"
+              ]
+            }
+          },
+          "contextLines": {
+            "description": "Lines of context before/after each symbol (default: 3)",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "callgraph": {
+            "description": "Include call-graph annotations for every entry (default: false)",
+            "type": "boolean"
+          },
+          "ref": {
+            "description": "Git revision to read the file at instead of the working tree: a branch, tag, full or short commit SHA, or a form like HEAD~2. Content comes from git's object store; the working tree, index and HEAD are not touched.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "batch"
+        ]
+      },
+      "version": "1.0.0"
+    },
+    "summary": [
+      {
+        "verb": "Read",
+        "now": "Reading",
+        "one": "file",
+        "many": "files",
+        "same": "path",
+        "kind": "read",
+        "what": {
+          "field": "path",
+          "form": "file_name"
+        }
+      }
+    ]
   }
 }

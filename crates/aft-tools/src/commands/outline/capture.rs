@@ -15,6 +15,12 @@ use std::{
 pub struct OutlineFacts {
     pub project_path: Option<String>,
     pub target_count: usize,
+    /// Symbols and files the reply listed, counted whether or not the bounded
+    /// detail kept them: the row shows these totals.
+    pub symbol_count: usize,
+    pub file_count: usize,
+    /// The call outlined one folder rather than files or a web page.
+    pub folder: bool,
     pub complete: bool,
     pub cut_reasons: Vec<&'static str>,
     pub detail: Option<Value>,
@@ -43,7 +49,7 @@ impl Scope {
 
     pub(super) fn finish(&self, response: &Response) {
         if let (Some(slot), Some(page)) = (&self.slot, ACTIVE.take()) {
-            slot.store(Facts::Outline(page.finish(response)));
+            slot.store_with("outline", || Some(Facts::Outline(page.finish(response))));
         }
     }
 }
@@ -133,6 +139,8 @@ struct Page {
     accepted: Vec<Accepted>,
     omitted_results: bool,
     url_rendered_bytes: usize,
+    symbol_count: usize,
+    file_count: usize,
 }
 
 // Reserve cut metadata and one separator per entry before visiting results.
@@ -186,6 +194,8 @@ impl Page {
             accepted: Vec::new(),
             omitted_results: false,
             url_rendered_bytes: 0,
+            symbol_count: 0,
+            file_count: 0,
         }
     }
 
@@ -291,7 +301,11 @@ impl Page {
 
     fn symbol(&mut self, entry: &OutlineEntry, end: usize) {
         let Some(file) = &mut self.draft else { return };
-        if file.omitted || file.label.is_none() || entry.kind == "test_summary" {
+        if entry.kind == "test_summary" {
+            return;
+        }
+        self.symbol_count += 1;
+        if file.omitted || file.label.is_none() {
             return;
         }
         if entry.name.len().saturating_add(entry.kind.len())
@@ -316,6 +330,7 @@ impl Page {
             return;
         };
         let index = file.index;
+        self.file_count += usize::from(shown);
         let kept = file.label.is_some() && self.charge(file.bytes);
         let detail_index = if let Some(target) = self.targets.get_mut(index) {
             target.shown += usize::from(shown);
@@ -404,6 +419,9 @@ impl Page {
                 self.project_path
             },
             target_count: self.count,
+            symbol_count: self.symbol_count,
+            file_count: self.file_count,
+            folder: self.single_dir,
             complete,
             cut_reasons,
             detail,

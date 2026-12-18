@@ -27,6 +27,9 @@ pub(super) fn schema() -> RecordSchema {
             ("shownEntries", Integer),
             ("totalEntries", Integer),
             ("totalEntriesLowerBound", Integer),
+            ("repository", Label),
+            ("number", Integer),
+            ("commentCount", Integer),
         ]
         .into_iter()
         .map(|(key, kind)| (key.to_owned(), kind))

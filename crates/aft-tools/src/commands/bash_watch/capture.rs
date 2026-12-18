@@ -13,6 +13,9 @@ pub struct BashWatchFacts {
     pub output_dropped: bool,
     pub command: Option<String>,
     pub command_omitted: bool,
+    /// The whole masked command when it is short enough for a record label,
+    /// whatever the detail budget, so a row can show it under its line.
+    pub record_command: Option<String>,
     pub matched: Option<MaskedMatch>,
 }
 
@@ -24,6 +27,7 @@ pub struct MaskedMatch {
 
 pub(super) fn store(slot: &Slot, snapshot: &mut BgTaskSnapshot, waited: &mut Waited) {
     let mut command = snapshot.display_command.take();
+    let record_command = crate::capture::record_command(command.as_deref());
     // Measure the masked text, not the withheld input. Escaping and other
     // detail members are budgeted by the body builder.
     let command_omitted = command
@@ -56,6 +60,7 @@ pub(super) fn store(slot: &Slot, snapshot: &mut BgTaskSnapshot, waited: &mut Wai
         output_dropped: waited.output_skipped,
         command,
         command_omitted,
+        record_command,
         matched,
     }));
 }

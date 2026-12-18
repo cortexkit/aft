@@ -1,4 +1,10 @@
-use std::{cell::Cell, path::Path, thread::LocalKey};
+//! Record producers for the read-side tools (read, grep, search, glob,
+//! outline, zoom and the bash task tools). A call gets one when `tool.views`
+//! serves a view for its pin, or, in tests, when it uses the fixed test pin
+//! while the test resolver is on.
+#[cfg(any(test, all(unix, feature = "test-hooks")))]
+use std::thread::LocalKey;
+use std::{cell::Cell, path::Path};
 
 use super::records::registry::{self, Build, Entry};
 use cortexkit_role_tool_display::RecordSchema;
@@ -10,8 +16,10 @@ thread_local! {
     static DETAIL_BYTE_LIMIT: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
+#[cfg(any(test, all(unix, feature = "test-hooks")))]
 pub use registry::pin as test_record_pin;
 
+#[cfg(any(test, all(unix, feature = "test-hooks")))]
 pub fn with_test_resolver<T>(f: impl FnOnce() -> T) -> T {
     scope(&TEST_RESOLVER, true, f)
 }
@@ -21,6 +29,7 @@ pub(in crate::subc) fn with_detail_byte_limit_for_test<T>(limit: u64, f: impl Fn
     scope(&DETAIL_BYTE_LIMIT, Some(limit), f)
 }
 
+#[cfg(any(test, all(unix, feature = "test-hooks")))]
 fn scope<V: Copy + 'static, T>(
     key: &'static LocalKey<Cell<V>>,
     value: V,
@@ -79,25 +88,50 @@ impl super::ActiveCall {
     }
 }
 
-pub(super) fn resolve_on_registration(tool: &str) -> Option<Entry> {
-    TEST_RESOLVER
-        .get()
-        .then(|| registry::lookup(tool))
-        .flatten()
+/// The record producer for a call, or `None` when the call's pin has no
+/// read-side view. The served view must name the called tool, so a pin can't
+/// attach one tool's producer to another tool's call.
+pub(super) fn resolve_on_registration(tool: &str, pin: Option<&str>) -> Option<Entry> {
+    let entry = registry::lookup(tool)?;
+    let pin = pin?;
+    let admitted = if is_test_pin(tool, pin) {
+        TEST_RESOLVER.get()
+    } else {
+        crate::subc::tool_views::view(pin)
+            .is_some_and(|view| view.tool.as_ref().is_some_and(|served| served.name == tool))
+    };
+    admitted.then_some(entry)
 }
 
-pub(super) struct TestRecord {
+/// Test pins never reach the real display writer, even when one is running.
+pub(super) fn is_test_pin(tool: &str, pin: &str) -> bool {
+    pin == registry::pin(tool)
+}
+
+pub(super) struct ReadSideRecord {
     entry: Entry,
     arguments: Value,
+    keeps_detail: bool,
     pub(super) facts: aft_tools::capture::Slot,
 }
 
-impl TestRecord {
-    pub(super) fn new(entry: Entry, arguments: &Value) -> Self {
+impl ReadSideRecord {
+    /// A call under a served pin publishes its record only: the page shows the
+    /// reply the apps already hold, so file lines, matches and names stay out
+    /// of the display store. With no detail budget the producers keep none of
+    /// them while the handler runs. Calls under the test pin keep the detail
+    /// so the producers' detail bodies stay tested.
+    pub(super) fn new(entry: Entry, arguments: &Value, keeps_detail: bool) -> Self {
+        let detail_limit = if keeps_detail {
+            super::detail_byte_limit() as usize
+        } else {
+            0
+        };
         Self {
             entry,
             arguments: arguments.clone(),
-            facts: aft_tools::capture::Slot::new(super::detail_byte_limit() as usize),
+            keeps_detail,
+            facts: aft_tools::capture::Slot::new(detail_limit),
         }
     }
 
@@ -105,22 +139,31 @@ impl TestRecord {
         (self.entry.schema)()
     }
 
+    /// Builds the record into `body` and returns the detail. A producer that
+    /// panics returns `Err`: the caller drops the record and the tool reply is
+    /// unaffected.
     pub(super) fn build(
         &self,
         body: &mut Value,
         root: &Path,
         error: bool,
         consent_denied: bool,
-    ) -> Option<Value> {
-        (self.entry.build)(Build {
-            body,
-            arguments: &self.arguments,
-            root,
-            facts: self.facts.take(),
-            detail_limit: self.facts.detail_limit(),
-            error,
-            consent_denied,
-        })
+    ) -> Result<Option<Value>, ()> {
+        let facts = self.facts.take();
+        let detail_limit = self.facts.detail_limit();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (self.entry.build)(Build {
+                body,
+                arguments: &self.arguments,
+                root,
+                facts,
+                detail_limit,
+                error,
+                consent_denied,
+            })
+        }))
+        .map(|detail| detail.filter(|_| self.keeps_detail))
+        .map_err(|_| ())
     }
 }
 
@@ -472,6 +515,71 @@ mod tests {
                 vec![json!({"outcome":"error","reason":"invalid_pattern"})]
             );
         }
+    }
+
+    #[test]
+    fn served_read_side_pins_admit_their_own_tool_without_the_test_resolver() {
+        let (dir, route) = setup("display-served-read-side");
+        sink();
+        let pin = crate::subc::tool_views::read_side_pin("read")
+            .unwrap()
+            .clone();
+        let (key, served) = call(&route, "read", "served-read", pin.clone());
+        let before = counters::value_for_test(Registered);
+        register(&key, &route, &served);
+        assert!(counters::value_for_test(Registered) > before);
+        let file = dir.path().join("input.txt");
+        std::fs::write(&file, "first\nsecond\n").unwrap();
+        let context = crate::subc::test_support::inspect_context(dir.path());
+        let request = RawRequest {
+            id: "served-read".into(),
+            command: "read".into(),
+            params: json!({"file":file}),
+            lsp_hints: None,
+            session_id: None,
+        };
+        {
+            let _guard = enter(Some(&key));
+            assert!(current().is_some(), "the handler gets a facts slot");
+            let response = crate::commands::read::handle_read(&request, &context);
+            assert!(response.success, "{:?}", response.data);
+            handler_ready(Some(&key), &response);
+        }
+        reply(&key, false, false, None);
+        // A served pin publishes the record only: no file lines in a detail.
+        let observed = writes();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].kind, DisplayKind::Record);
+        assert_eq!(observed[0].identity.schema_pin, pin);
+        assert_eq!(observed[0].body["readKind"], "text");
+        assert_eq!(observed[0].body["totalLines"], 2);
+        let view = crate::subc::tool_views::view(&pin).unwrap();
+        validate_record(observed[0].body.as_object().unwrap(), &view.record_schema).unwrap();
+
+        // Another tool's pin can't attach a producer to this call.
+        let other = crate::subc::tool_views::read_side_pin("grep")
+            .unwrap()
+            .clone();
+        let (key, mismatched) = call(&route, "read", "mismatched-read", other);
+        let before = counters::value_for_test(RegisterUnsupportedTool);
+        register(&key, &route, &mismatched);
+        assert!(counters::value_for_test(RegisterUnsupportedTool) > before);
+        reply(&key, false, false, None);
+        assert!(writes().is_empty());
+    }
+
+    #[test]
+    fn a_panicking_record_producer_reports_an_error_instead_of_unwinding() {
+        let entry = crate::subc::rich_ui::records::registry::lookup("read").unwrap();
+        let failing = super::Entry {
+            build: |_| panic!("record producer failed"),
+            ..entry
+        };
+        let record = super::ReadSideRecord::new(failing, &json!({"path":"input.txt"}), true);
+        let mut body = json!({"outcome":"success"});
+        assert!(record
+            .build(&mut body, Path::new("."), false, false)
+            .is_err());
     }
 
     #[test]

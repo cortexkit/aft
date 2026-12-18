@@ -1,0 +1,11 @@
+export const title = input.query ?? input.pattern ?? ""
+
+export const second = input.path != null ? (view.completion.folder ?? view.record.folder) ?? input.path : null
+
+export const exact = (view.completion.totalResults ?? view.record.totalResults)
+
+export const results = exact ?? (view.completion.totalResultsLowerBound ?? view.record.totalResultsLowerBound)
+
+export const ended = results == 0 ? $W{no_results} : results == null ? null : FormatNumber(results, 0, true) + (exact == null ? $W{at_least} : "") + " " + (results == 1 && exact != null ? $W{result} : $W{results})
+
+export const warn = false

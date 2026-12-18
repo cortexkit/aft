@@ -43,11 +43,33 @@ impl Slot {
         *self.facts.lock() = Some(facts);
     }
 
+    /// Stores the facts `build` returns. Display facts are optional: a builder
+    /// that panics leaves the slot empty, so the call publishes no record and
+    /// its reply is unchanged.
+    pub fn store_with(&self, tool: &'static str, build: impl FnOnce() -> Option<Facts>) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)) {
+            Ok(Some(facts)) => self.store(facts),
+            Ok(None) => {}
+            Err(_) => log::warn!("tool display facts dropped tool={tool}"),
+        }
+    }
+
     pub fn take(&self) -> Option<Facts> {
         self.facts.lock().take()
     }
 }
 
+/// The most bytes a display record label holds.
+pub const RECORD_LABEL_BYTES: usize = 200;
+
+/// A masked command short enough to keep whole in a display record. A longer
+/// one is left out rather than clipped: a clipped command can read like a
+/// different command.
+pub fn record_command(command: Option<&str>) -> Option<String> {
+    command
+        .filter(|command| command.len() <= RECORD_LABEL_BYTES)
+        .map(str::to_owned)
+}
 thread_local! {
     static ACTIVE: RefCell<Option<Slot>> = const { RefCell::new(None) };
 }
@@ -89,6 +111,13 @@ mod tests {
             assert!(Arc::ptr_eq(&current().unwrap().facts, &slot.facts));
         }
         assert!(current().is_none());
+        assert!(slot.take().is_none());
+    }
+
+    #[test]
+    fn capture_panicking_builder_leaves_the_slot_empty_without_unwinding() {
+        let slot = Slot::new(64);
+        slot.store_with("read", || panic!("display facts builder failed"));
         assert!(slot.take().is_none());
     }
 }

@@ -1,0 +1,23 @@
+src/display.rs:1-1 [function publish]
+
+1: fn publish() {}
+2: fn emit() {}
+3: fn retire() {}
+4: // synthetic line 4
+
+src/display.rs:2-2 [function emit]
+
+1: fn publish() {}
+2: fn emit() {}
+3: fn retire() {}
+4: // synthetic line 4
+5: // synthetic line 5
+
+src/display.rs:3-3 [function retire]
+
+1: fn publish() {}
+2: fn emit() {}
+3: fn retire() {}
+4: // synthetic line 4
+5: // synthetic line 5
+6: // synthetic line 6

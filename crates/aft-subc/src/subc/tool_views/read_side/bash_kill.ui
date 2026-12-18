@@ -1,0 +1,7 @@
+export const title = (view.completion.description ?? view.record.description) ?? (view.completion.taskId ?? view.record.taskId) ?? input.taskId ?? ""
+
+export const result = (view.completion.killResult ?? view.record.killResult)
+
+export const ended = result == "stopped" ? $W{stopped} : result == "already_finished" ? $W{already_finished} : (view.completion.state ?? view.record.state) != null ? $W{not_stopped} : null
+
+export const warn = false

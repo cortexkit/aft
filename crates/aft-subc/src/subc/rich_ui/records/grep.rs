@@ -16,6 +16,7 @@ pub(super) fn schema() -> RecordSchema {
             ("totalFiles", Integer),
             ("totalHits", Integer),
             ("totalHitsLowerBound", Integer),
+            ("totalFilesLowerBound", Integer),
             ("coverage", Code),
             ("offset", Integer),
             ("cutReasons", Code),
@@ -66,6 +67,8 @@ pub(super) fn build(input: Build<'_>) -> Option<Value> {
     } else {
         body["coverage"] = json!("incomplete");
         body["totalHitsLowerBound"] = json!(facts.total_hits);
+        // The row counts files as well as matches; both are floors here.
+        body["totalFilesLowerBound"] = json!(facts.total_files);
     }
     if facts.offset != 0 {
         body["offset"] = json!(facts.offset);
@@ -620,6 +623,7 @@ mod tests {
         .unwrap();
         assert_eq!(record["coverage"], "incomplete");
         assert_eq!(record["totalHitsLowerBound"], 11);
+        assert_eq!(record["totalFilesLowerBound"], 2);
         assert!(record.get("totalHits").is_none());
         assert!(record.get("totalFiles").is_none());
         validate(DisplayKind::Record, &record);

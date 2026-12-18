@@ -41,6 +41,7 @@ counters! {
     RegisterLock => "register_lock_failed",
     RegisterExisting => "register_existing",
     Registered => "registered",
+    ReadSideBuildFailed => "read_side_build_failed",
     EmitUnknownView => "emit_unknown_view",
     EmitNotObject => "emit_not_object",
     EmitInvalidRecord => "emit_invalid_record",
