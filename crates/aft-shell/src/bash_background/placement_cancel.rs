@@ -11,6 +11,39 @@ const ADMISSION_EXPIRED: &str =
 // `start` gets the 300-second queue floor and another five minutes of grace.
 const ADMISSION_WAIT: Duration = Duration::from_secs(300 + 300);
 
+#[test]
+fn remote_unknown_outcome_without_a_sent_cancel_keeps_existing_advice() {
+    for caller_cancel in [None, Some(remote_types::CallerCancel::Requested)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (registry, task_id, paths) =
+            persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "printf unused");
+        let task = registry.task(&task_id).unwrap();
+        task.state
+            .lock()
+            .unwrap()
+            .metadata
+            .remote
+            .as_mut()
+            .unwrap()
+            .caller_cancel = caller_cancel;
+
+        registry.remote_terminal(&task, Verdict::OutcomeUnknown, None);
+
+        let done = registry.observed_status(&task_id, "session", 8192).unwrap();
+        let expected = format!("remote outcome unknown (job {}); the remote job could not affect this machine or the network, so rerunning is safe; job {} may still be running on ck-motor and holding this workspace for up to its run timeout of 30s, and AFT can no longer fetch its result: a rerun in this workspace waits behind it and can be refused with queue_wait_exceeded, so wait for it to end or cancel it with bash_kill, then rerun", id(), id());
+        assert_eq!(done.info.status_reason.as_deref(), Some(expected.as_str()));
+        assert!(done.output_preview.contains(&expected), "{done:?}");
+        assert_eq!(
+            read_task(&paths.json)
+                .unwrap()
+                .remote
+                .unwrap()
+                .caller_cancel,
+            caller_cancel
+        );
+    }
+}
+
 #[tokio::test]
 async fn remote_admission_stall_ends_at_queue_limit_plus_grace() {
     assert_admission_stall(HardKill::After(Duration::from_secs(30)), ADMISSION_WAIT).await;
