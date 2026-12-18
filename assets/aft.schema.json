@@ -492,6 +492,12 @@
             "type": "string"
           }
         },
+        "close_cortexkit_data": {
+          "description": "When on, file tools refuse every path in the CortexKit data folder, as in AFT 0.68.0. A session can still read its own command output, worker checkouts and the staging folder.",
+          "type": "boolean",
+          "default": false,
+          "title": "Keep file tools out of the CortexKit data folder"
+        },
         "escape": {
           "description": "Choose whether a sandboxed main agent needs your approval to run a command outside its sandbox. This setting does not apply to workers. Default: `ask`.",
           "type": "string",

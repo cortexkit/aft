@@ -270,7 +270,8 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         include,
         exclude,
         max_results,
-        path_exclusion: None,
+        path_exclusion: crate::project_content::closes_cortexkit_data()
+            .then_some(closed_cortexkit_data_path),
     };
     let single_file_checkout_status = scope
         .explicit_single_file
@@ -602,6 +603,10 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         )));
     }
     response
+}
+
+fn closed_cortexkit_data_path(path: &Path, _: &Path) -> bool {
+    crate::project_content::is_cortexkit_data_outside_carveouts(path)
 }
 
 fn held_text_source(

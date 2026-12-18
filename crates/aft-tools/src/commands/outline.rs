@@ -1582,6 +1582,7 @@ struct OutlineFileDiscovery {
 struct OutlineIgnoreStack {
     matchers: Vec<Arc<ignore::gitignore::Gitignore>>,
     target_root: PathBuf,
+    bounded: Option<Arc<aft_base::project_walk::BoundedIgnoreRules>>,
     /// Set for a confined walk, which uses only the confined root's own
     /// ignore files and checks entries against the read policy.
     confined: Option<Arc<crate::context::confinement::ConfinedIgnoreRules>>,
@@ -1600,6 +1601,10 @@ impl OutlineIgnoreStack {
             stack.confined = crate::context::confinement::ConfinedIgnoreRules::current(
                 crate::context::confinement::OUTLINE_FILES_IGNORE_FILES,
             );
+            return stack;
+        }
+        if let Some(rules) = aft_base::project_walk::BoundedIgnoreRules::for_root(&root) {
+            stack.bounded = Some(Arc::new(rules));
             return stack;
         }
 
@@ -1629,7 +1634,7 @@ impl OutlineIgnoreStack {
 
     fn for_child_directory(&self, directory: &Path) -> Self {
         let mut child = self.clone();
-        if crate::context::confinement::active() {
+        if child.bounded.is_some() || crate::context::confinement::active() {
             return child;
         }
         if let Some(matcher) = build_outline_gitignore(directory, &directory.join(".gitignore")) {
@@ -1641,6 +1646,9 @@ impl OutlineIgnoreStack {
     fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
         if let Some(confined) = &self.confined {
             return confined.is_ignored(path, is_dir);
+        }
+        if let Some(bounded) = &self.bounded {
+            return bounded.is_ignored(path, is_dir);
         }
         let mut ignored = false;
         for matcher in &self.matchers {
@@ -1680,7 +1688,7 @@ fn build_outline_gitignore(
     root: &Path,
     ignore_file: &Path,
 ) -> Option<Arc<ignore::gitignore::Gitignore>> {
-    if !ignore_file.is_file() {
+    if crate::project_content::is_in_closed_cortexkit_data(ignore_file) || !ignore_file.is_file() {
         return None;
     }
     if crate::project_content::storage_root_for_path(
@@ -3699,15 +3707,17 @@ fn discover_outline_files_unbounded(
 
 fn outline_target_walk_builder(directory: &Path) -> ignore::WalkBuilder {
     let mut builder = ignore::WalkBuilder::new(directory);
+    let read_ignores = !crate::context::confinement::active()
+        && !crate::project_content::has_closed_cortexkit_ancestor(directory);
     // One ignore-aware walker loads the target's nested rules without reopening
     // each ancestor ignore file for every directory.
     builder
         .hidden(false)
-        .ignore(!crate::context::confinement::active())
-        .git_ignore(!crate::context::confinement::active())
-        .git_global(!crate::context::confinement::active())
-        .git_exclude(!crate::context::confinement::active())
-        .parents(!crate::context::confinement::active())
+        .ignore(read_ignores)
+        .git_ignore(read_ignores)
+        .git_global(read_ignores)
+        .git_exclude(read_ignores)
+        .parents(read_ignores)
         .require_git(false)
         .follow_links(false)
         .sort_by_file_name(|left, right| left.cmp(right));
@@ -3740,6 +3750,9 @@ where
     let confined = crate::context::confinement::ConfinedIgnoreRules::current(
         crate::context::confinement::OUTLINE_IGNORE_FILES,
     );
+    let bounded_ignores = (!crate::context::confinement::active())
+        .then(|| aft_base::project_walk::BoundedIgnoreRules::for_root(directory))
+        .flatten();
     {
         let skipped_mounts = Arc::clone(&skipped_mounts);
         let boundary_failed = Arc::clone(&boundary_failed);
@@ -3762,6 +3775,12 @@ where
                 return false;
             }
             if outline_walk_denied_data(entry.path()) {
+                return false;
+            }
+            if bounded_ignores
+                .as_ref()
+                .is_some_and(|rules| rules.is_ignored(entry.path(), file_type.is_dir()))
+            {
                 return false;
             }
             if !file_type.is_dir() {

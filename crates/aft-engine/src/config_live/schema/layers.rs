@@ -78,9 +78,10 @@ pub(super) fn set(node: &mut Map<String, Value>, path: &str) {
         | "lsp.worker_rust_analyzers"
         | "lsp.idle_minutes"
         | "bash.memory_limit_mib" => ("lower_only", None),
-        "lsp.idle_shutdown" | "bash.disclaim_privacy" | "pi.external_access_ask" => {
-            ("raise_only", Some(json!([false, true])))
-        }
+        "lsp.idle_shutdown"
+        | "bash.disclaim_privacy"
+        | "pi.external_access_ask"
+        | "sandbox.close_cortexkit_data" => ("raise_only", Some(json!([false, true]))),
         "inspect.diagnostics_timeout_ms" => ("raise_only", None),
         // `person` is the stricter choice: a project may move to it, never away.
         "sandbox.worker_escape_route" => ("raise_only", Some(json!(["head", "person"]))),

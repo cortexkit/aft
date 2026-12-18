@@ -1914,16 +1914,24 @@ fn target_walk_builder(
     let worktrees = crate::project_content::NestedWorktreeBoundary::for_root(search_root);
     let permission_root = search_root.to_path_buf();
     let filters = filters.clone();
+    let active = crate::data_layer::read_fence::active();
+    let mut bounded_ignores = (!active)
+        .then(|| crate::project_walk::BoundedIgnoreRules::for_root(search_root))
+        .flatten();
+    if ignore_ancestors {
+        if let Some(rules) = &mut bounded_ignores {
+            rules.discard_parents(search_root);
+        }
+    }
     crate::data_layer::ignore_rules::apply_project_ignore_rules(
         &mut builder,
         search_root,
-        if crate::data_layer::read_fence::active() {
+        if active {
             crate::project_walk::IgnoreFileAccess::Fenced
         } else {
             crate::project_walk::IgnoreFileAccess::Allowed
         },
     )
-    .parents(!crate::data_layer::read_fence::active())
     .filter_entry(move |entry| {
         let file_type = entry.file_type();
         if !filters.admits_walk_entry(
@@ -1947,6 +1955,13 @@ fn target_walk_builder(
             return false;
         }
         let is_dir = file_type.as_ref().is_some_and(std::fs::FileType::is_dir);
+        if entry.depth() > 0
+            && bounded_ignores
+                .as_ref()
+                .is_some_and(|rules| rules.is_ignored(entry.path(), is_dir))
+        {
+            return false;
+        }
         let name = entry.file_name().to_string_lossy();
         let keep = if is_dir {
             !is_fallback_skipped_directory_name(&name)
@@ -2228,6 +2243,12 @@ fn ignored_entries_in_folder(
 }
 
 fn target_is_ignored_unbounded(path: &Path) -> bool {
+    if crate::project_content::is_in_closed_cortexkit_data(path) {
+        return false;
+    }
+    if let Some(rules) = crate::project_walk::BoundedIgnoreRules::for_root(path) {
+        return rules.is_ignored_target(path, path.is_dir());
+    }
     let root = path.parent().unwrap_or(path);
     let rules = TargetIgnoreRules::for_root(root);
     for family in [&rules.aft, &rules.plain, &rules.git] {
