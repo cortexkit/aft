@@ -1,5 +1,7 @@
 mod analysis_progress;
 mod applicability_cache;
+mod applicability_snapshot;
+pub use applicability_cache::{track_bound_applicability_route, BoundApplicabilityRoute};
 #[cfg(any(windows, test))]
 mod biome_windows;
 pub mod child_registry;
