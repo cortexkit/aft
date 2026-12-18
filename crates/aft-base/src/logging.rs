@@ -303,7 +303,8 @@ fn canonical_slog_target(target: &str) -> std::borrow::Cow<'_, str> {
     match target.split_once("::") {
         Some((
             "aft_base" | "aft_db" | "aft_parse" | "aft_engine" | "aft_tools" | "aft_subc"
-            | "aft_edit" | "aft_index" | "aft_inspect" | "aft_github" | "aft_shell",
+            | "aft_edit" | "aft_index" | "aft_inspect" | "aft_github" | "aft_shell"
+            | "aft_compress" | "aft_net",
             module,
         )) => format!("aft::{module}").into(),
         _ => target.into(),

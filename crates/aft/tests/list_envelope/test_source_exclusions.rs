@@ -1,4 +1,4 @@
-use aft::list_surfaces::ExclusionEntry;
+use aft_index::list_surfaces::ExclusionEntry;
 
 // These out-of-line cfg(test) modules share directories with handlers. Only
 // the listed fixture sites are exempt; their neighboring handlers still scan.

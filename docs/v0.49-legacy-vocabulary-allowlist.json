@@ -227,7 +227,7 @@
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-base/src/compress/biome.rs",
+      "path": "crates/aft-compress/src/compress/biome.rs",
       "line": 183,
       "column": 47,
       "token": "filePath",
@@ -238,7 +238,7 @@
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-base/src/compress/eslint.rs",
+      "path": "crates/aft-compress/src/compress/eslint.rs",
       "line": 73,
       "column": 39,
       "token": "filePath",
@@ -249,7 +249,7 @@
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-base/src/compress/eslint.rs",
+      "path": "crates/aft-compress/src/compress/eslint.rs",
       "line": 132,
       "column": 40,
       "token": "filePath",
@@ -260,7 +260,7 @@
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-base/src/compress/eslint.rs",
+      "path": "crates/aft-compress/src/compress/eslint.rs",
       "line": 394,
       "column": 28,
       "token": "filePath",
@@ -271,7 +271,7 @@
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-base/src/compress/mod.rs",
+      "path": "crates/aft-compress/src/compress/mod.rs",
       "line": 1902,
       "column": 23,
       "token": "filePath",
@@ -282,7 +282,7 @@
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-base/src/compress/mod.rs",
+      "path": "crates/aft-compress/src/compress/mod.rs",
       "line": 2238,
       "column": 19,
       "token": "filePath",
@@ -7230,138 +7230,6 @@
       "text": "return { path: filePath, changes };",
       "location": "line 123, column 18",
       "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 126,
-      "column": 26,
-      "token": "filePath",
-      "text": "function updateCargoToml(filePath, version, dryRun) {",
-      "location": "line 126, column 26",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 127,
-      "column": 32,
-      "token": "filePath",
-      "text": "const content = readFileSync(filePath, \"utf-8\");",
-      "location": "line 127, column 32",
-      "ordinal": 2,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 135,
-      "column": 20,
-      "token": "filePath",
-      "text": "return { path: filePath, changes: [\" WARNING: could not find version field\"] };",
-      "location": "line 135, column 20",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 139,
-      "column": 20,
-      "token": "filePath",
-      "text": "return { path: filePath, changes: [\" (already at target version)\"] };",
-      "location": "line 139, column 20",
-      "ordinal": 2,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 146,
-      "column": 19,
-      "token": "filePath",
-      "text": "writeFileSync(filePath, updated, \"utf-8\");",
-      "location": "line 146, column 19",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 149,
-      "column": 18,
-      "token": "filePath",
-      "text": "return { path: filePath, changes };",
-      "location": "line 149, column 18",
-      "ordinal": 2,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 163,
-      "column": 29,
-      "token": "filePath",
-      "text": "function updateCargoPathDep(filePath, depName, version, dryRun) {",
-      "location": "line 163, column 29",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 164,
-      "column": 32,
-      "token": "filePath",
-      "text": "const content = readFileSync(filePath, \"utf-8\");",
-      "location": "line 164, column 32",
-      "ordinal": 3,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 175,
-      "column": 13,
-      "token": "filePath",
-      "text": "path: filePath,",
-      "location": "line 175, column 13",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 181,
-      "column": 20,
-      "token": "filePath",
-      "text": "return { path: filePath, changes: [` (${depName} dep already at target version)`] };",
-      "location": "line 181, column 20",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 188,
-      "column": 19,
-      "token": "filePath",
-      "text": "writeFileSync(filePath, updated, \"utf-8\");",
-      "location": "line 188, column 19",
-      "ordinal": 2,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 191,
-      "column": 18,
-      "token": "filePath",
-      "text": "return { path: filePath, changes };",
-      "location": "line 191, column 18",
-      "ordinal": 3,
       "class": "audit-implementation",
       "reason": "The audit or capture implementation names the vocabulary it checks."
     },

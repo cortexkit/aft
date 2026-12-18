@@ -136,7 +136,7 @@ pub(super) fn cap_git_blob_prefix(
     body: &str,
     recovery: &mut RecoveryContext,
 ) -> (String, bool, usize) {
-    use crate::compress::generic::floor_char_boundary;
+    use aft_base::text_boundary::floor_char_boundary;
 
     let cap = FINAL_OUTPUT_BODY_CAP_BYTES;
     recovery.byte_truncated |= body.len() > cap;
