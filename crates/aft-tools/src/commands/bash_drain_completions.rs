@@ -22,6 +22,19 @@ struct PatternMatchAck {
 
 pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
     let background = ctx.bash_background();
+    // A reminder freshness check must not drain or acknowledge completions.
+    let raw_params = req.params.get("params").unwrap_or(&req.params);
+    if let Some(task_ids) = raw_params
+        .get("reminder_task_ids")
+        .and_then(|ids| ids.as_array())
+    {
+        let terminal: Vec<_> = task_ids
+            .iter()
+            .filter_map(|id| id.as_str())
+            .filter(|id| background.reminder_task_is_terminal(req.session(), id))
+            .collect();
+        return Response::success(&req.id, json!({"terminal_reminder_task_ids": terminal}));
+    }
     Response::success(
         &req.id,
         json!({
@@ -83,4 +96,46 @@ pub fn handle_ack(req: &RawRequest, ctx: &AppContext) -> Response {
             "acked_matches": acked_matches,
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aft_engine::test_bridge::bash_remote::registry_support::{
+        insert_terminal_piped_task, publish_fixture_terminal,
+    };
+
+    #[test]
+    fn reminder_freshness_does_not_consume_the_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = AppContext::from_app(
+            crate::test_app(),
+            crate::config::Config {
+                storage_dir: Some(dir.path().into()),
+                ..Default::default()
+            },
+        );
+        let registry = ctx.bash_background();
+        let (id, task) = insert_terminal_piped_task(registry, &dir, "true", "", "", false);
+        publish_fixture_terminal(registry, &task);
+
+        let req = |session, params| {
+            serde_json::from_value(json!({
+                "id": "reminder", "command": "bash_drain_completions",
+                "session_id": session, "params": params,
+            }))
+            .unwrap()
+        };
+        let check = json!({"reminder_task_ids": [id, "bash-ffffffffffffffff"]});
+        assert_eq!(
+            handle(&req("session", check.clone()), &ctx).data,
+            json!({"terminal_reminder_task_ids": [id]}),
+        );
+        assert_eq!(
+            handle(&req("other", check), &ctx).data,
+            json!({"terminal_reminder_task_ids": []}),
+        );
+        let drain = handle(&req("session", json!({})), &ctx);
+        assert_eq!(drain.data["bg_completions"][0]["task_id"], id);
+    }
 }
