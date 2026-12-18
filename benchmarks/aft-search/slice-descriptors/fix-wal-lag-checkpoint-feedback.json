@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "readiness",
+  "fixtures": ["harness-goldens"],
+  "note": "Records the shared aft.db checkpoint result on the resident connection's lag state. No change to search routing, scoring, or result order."
+}
