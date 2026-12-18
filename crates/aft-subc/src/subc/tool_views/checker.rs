@@ -191,12 +191,23 @@ fn tool_samples(name: &str, schema: &Value, record_schema: &RecordSchema) -> Vec
             } else {
                 json!({"path":path,"edits":[{"oldString":"old","newString":"new"}]})
             };
-            vec![json!({
-                "input":input,
-                "record":{"durationMs":1,"outcome":"held","reason":"consent"},
-                "completion":{"durationMs":12,"heldMs":2000,"outcome":"success","fileCount":1,"modifiedCount":1,"createdCount":0,"deletedCount":0,"movedCount":0,"addedLines":1,"removedLines":1,"path":path},
-                "detail":{"schema":"aft/files-detail/1","revision":1,"files":[{"change":"modified","path":path}],"hunks":[{"title":"Change 1 · line 1","oldStart":1,"newStart":1,"lines":[{"kind":"delete","text":"old"},{"kind":"add","text":"new"}]}]},
-            })]
+            let hunk = |title: &str| json!({"title":title,"oldStart":1,"newStart":1,"lines":[{"kind":"delete","text":"old"},{"kind":"add","text":"new"}]});
+            vec![
+                json!({
+                    "input":input,
+                    "record":{"durationMs":1,"outcome":"held","reason":"consent"},
+                    "completion":{"durationMs":12,"heldMs":2000,"outcome":"success","fileCount":1,"modifiedCount":1,"createdCount":0,"deletedCount":0,"movedCount":0,"addedLines":1,"removedLines":1,"path":path},
+                    "detail":{"schema":"aft/files-detail/1","revision":1,"files":[{"change":"modified","path":path}],"hunks":[hunk("Change 1 · line 1")]},
+                }),
+                // Two files, each naming its own run of the shared hunks.
+                json!({
+                    "input":input,
+                    "record":{"durationMs":12,"outcome":"success","fileCount":2,"modifiedCount":2,"createdCount":0,"deletedCount":0,"movedCount":0,"addedLines":2,"removedLines":2},
+                    "detail":{"schema":"aft/files-detail/1","revision":1,
+                        "files":[{"change":"modified","path":path,"firstHunk":0,"hunkCount":1},{"change":"modified","path":"src/other.rs","firstHunk":1,"hunkCount":1}],
+                        "hunks":[hunk("Change 1 · line 1"), hunk("Change 2 · line 1")]},
+                }),
+            ]
         }
         "write" | "patch" | "apply_patch" => {
             let files: BTreeMap<String, Vec<Value>> =
@@ -212,6 +223,9 @@ fn bash_samples(input_schema: &Value, has_tail: bool) -> Vec<Value> {
     let input = json!({"command":"printf ok"});
     let success = json!({"durationMs":8,"outcome":"success","phase":"foreground_finished","outputBytes":3,"endReason":"exited","exitCode":0,"execution":"local"});
     let mut samples = vec![json!({"input":input,"record":success,"output":"ok\n"})];
+    // Retained output whose end was cut to fit the detail.
+    samples.push(json!({"input":input,"record":success,
+        "detail":{"stdout":"first part of the output","stderr":"","truncated":true,"omittedBytes":4096}}));
     samples.extend(outcomes::bash_samples(has_tail));
     let record = json!({"durationMs":8,"outcome":"success","phase":"background_started","taskId":"bash-demo1","outputBytes":0,"execution":"local"});
     let mut completion = json!({"outcome":"error","phase":"background_finished","taskId":"bash-demo1","exitCode":1,"runDurationMs":2400,"outputBytes":3,"endReason":"exited","execution":"local"});
