@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
@@ -465,6 +465,8 @@ pub struct GlobFanOut {
     pub indexed_mtimes: HashMap<PathBuf, SystemTime>,
     pub scope_has_files: bool,
     pub entries_visited: usize,
+    pub index_wait: Duration,
+    pub walk_time: Duration,
     pub walked: bool,
     pub walk_truncated: bool,
     pub walk_time_limit_reached: bool,
@@ -488,6 +490,8 @@ pub fn glob_fan_out(
         indexed_mtimes: HashMap::new(),
         scope_has_files: false,
         entries_visited: 0,
+        index_wait: Duration::ZERO,
+        walk_time: Duration::ZERO,
         walked: false,
         walk_truncated: false,
         walk_time_limit_reached: false,
@@ -506,7 +510,10 @@ pub fn glob_fan_out(
             );
             continue;
         }
-        for (child, text) in child_texts(ctx, session, &search_root) {
+        let index_started = Instant::now();
+        let children = child_texts(ctx, session, &search_root);
+        answer.index_wait += index_started.elapsed();
+        for (child, text) in children {
             let text = match text {
                 Ok(text) => text,
                 Err(reason) => {
@@ -520,6 +527,7 @@ pub fn glob_fan_out(
                 } else {
                     &child.root
                 };
+                let walk_started = Instant::now();
                 let outcome = crate::grep_executor::bounded_fallback_walk_files_for_target(
                     &search_root,
                     child_root,
@@ -527,6 +535,7 @@ pub fn glob_fan_out(
                     false,
                     "glob",
                 );
+                answer.walk_time += walk_started.elapsed();
                 if let Some(reason) = outcome.error {
                     gaps.child(&child, reason);
                 } else if outcome.walk_truncated {

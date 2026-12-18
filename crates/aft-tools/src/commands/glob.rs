@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::env;
@@ -27,10 +28,110 @@ struct GlobDiscovery {
     walk_time_limit_reached: bool,
     source: &'static str,
     entries_visited: usize,
+    index_wait: Duration,
     walk_time: Duration,
     scope_has_files: bool,
     scope_probe: Duration,
     skipped_foreign_mounts: usize,
+}
+
+#[derive(Debug)]
+struct GlobPhaseSummary {
+    source: &'static str,
+    walk_time: Duration,
+    index_wait: Duration,
+    entries_examined: usize,
+    matched: usize,
+    truncated: bool,
+    deadline_hit: bool,
+}
+
+impl GlobPhaseSummary {
+    fn render(self) -> String {
+        let source = match self.source {
+            "index" => "index",
+            "fallback" => "walk",
+            "mixed/fallback" => "mixed",
+            other => other,
+        };
+        format!(
+            "source={source} walk_ms={:.3} index_wait_ms={:.3} entries_examined={} matched={} truncated={} deadline_hit={}",
+            self.walk_time.as_secs_f64() * 1000.0,
+            self.index_wait.as_secs_f64() * 1000.0,
+            self.entries_examined,
+            self.matched,
+            self.truncated,
+            self.deadline_hit,
+        )
+    }
+}
+
+#[derive(Default)]
+struct GlobPhaseCollector {
+    active: bool,
+    summary: Option<GlobPhaseSummary>,
+}
+
+thread_local! {
+    static GLOB_PHASES: RefCell<GlobPhaseCollector> = RefCell::new(GlobPhaseCollector {
+        active: false,
+        summary: None,
+    });
+}
+
+/// Collects fixed, content-free glob phase fields for the shared slow-call log.
+/// Collection stays on the dispatch thread; filesystem helpers only return their
+/// measurements and never inherit this scope.
+pub(crate) struct GlobPhaseScope {
+    owned: bool,
+}
+
+pub(crate) fn begin_phase_trace() -> GlobPhaseScope {
+    let owned = GLOB_PHASES.with(|phases| {
+        let mut phases = phases.borrow_mut();
+        if phases.active {
+            return false;
+        }
+        phases.active = true;
+        phases.summary = None;
+        true
+    });
+    GlobPhaseScope { owned }
+}
+
+impl GlobPhaseScope {
+    pub(crate) fn finish(mut self) -> Option<String> {
+        if !self.owned {
+            return None;
+        }
+        self.owned = false;
+        GLOB_PHASES.with(|phases| {
+            let mut phases = phases.borrow_mut();
+            phases.active = false;
+            phases.summary.take().map(GlobPhaseSummary::render)
+        })
+    }
+}
+
+impl Drop for GlobPhaseScope {
+    fn drop(&mut self) {
+        if self.owned {
+            GLOB_PHASES.with(|phases| {
+                let mut phases = phases.borrow_mut();
+                phases.active = false;
+                phases.summary = None;
+            });
+        }
+    }
+}
+
+fn record_phase_summary(summary: GlobPhaseSummary) {
+    GLOB_PHASES.with(|phases| {
+        let mut phases = phases.borrow_mut();
+        if phases.active {
+            phases.summary = Some(summary);
+        }
+    });
 }
 
 pub const DEFAULT_MAX_RESULTS: usize = 100;
@@ -176,6 +277,7 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         walk_time_limit_reached,
         source,
         entries_visited,
+        index_wait,
         walk_time,
         scope_has_files,
         scope_probe,
@@ -192,7 +294,8 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             answer.walk_time_limit_reached,
             if answer.walked { "fallback" } else { "index" },
             answer.entries_visited,
-            Duration::ZERO,
+            answer.index_wait,
+            answer.walk_time,
             answer.scope_has_files,
             Duration::ZERO,
             answer.skipped_foreign_mounts,
@@ -227,6 +330,7 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             discovery.walk_time_limit_reached,
             discovery.source,
             discovery.entries_visited,
+            discovery.index_wait,
             discovery.walk_time,
             discovery.scope_has_files,
             discovery.scope_probe,
@@ -263,6 +367,7 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         let walk_truncated = discoveries.iter().any(|d| d.walk_truncated);
         let walk_time_limit_reached = discoveries.iter().any(|d| d.walk_time_limit_reached);
         let entries_visited = discoveries.iter().map(|d| d.entries_visited).sum();
+        let index_wait = discoveries.iter().map(|d| d.index_wait).sum();
         let walk_time = discoveries.iter().map(|d| d.walk_time).sum();
         let scope_has_files = discoveries.iter().any(|d| d.scope_has_files);
         let scope_probe = discoveries.iter().map(|d| d.scope_probe).sum();
@@ -289,6 +394,7 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             walk_time_limit_reached,
             source,
             entries_visited,
+            index_wait,
             walk_time,
             scope_has_files,
             scope_probe,
@@ -491,6 +597,16 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     }
 
+    record_phase_summary(GlobPhaseSummary {
+        source,
+        walk_time,
+        index_wait,
+        entries_examined: entries_visited,
+        matched: candidate_count,
+        truncated: !body["complete"].as_bool().unwrap_or(false),
+        deadline_hit: walk_time_limit_reached,
+    });
+
     let mut response = Response::success(&req.id, body);
     if source == "index" || answered_by_parent {
         crate::data_layer::surfaces::disclose_index_gaps(ctx, &search_roots, &mut response);
@@ -595,6 +711,7 @@ fn discover_glob_root(
             walk_time_limit_reached: outcome.walk_time_limit_reached,
             source: "fallback",
             entries_visited: outcome.entries_visited,
+            index_wait: Duration::ZERO,
             walk_time: started.elapsed(),
             scope_probe: Duration::ZERO,
             skipped_foreign_mounts: outcome.skipped_foreign_mounts,
@@ -667,6 +784,7 @@ fn glob_root(
             walk_time_limit_reached: false,
             source: "task-output",
             entries_visited,
+            index_wait: Duration::ZERO,
             walk_time: Duration::ZERO,
             scope_probe: Duration::ZERO,
             skipped_foreign_mounts: 0,
@@ -674,15 +792,20 @@ fn glob_root(
     }
     let search_root_text = search_root.to_string_lossy();
     let search_scope = resolve_search_scope(project_root, Some(search_root_text.as_ref()));
+    let mut index_wait = Duration::ZERO;
     if search_scope.use_index && !ignored_target {
-        if let Some(view) = crate::data_layer::text_scope::ready_view(ctx) {
-            if let Some(discovery) = glob_from_view(
+        let index_started = Instant::now();
+        let view = crate::data_layer::text_scope::ready_view(ctx);
+        index_wait = index_started.elapsed();
+        if let Some(view) = view {
+            if let Some(mut discovery) = glob_from_view(
                 view,
                 project_root,
                 &search_scope.root,
                 pattern,
                 indexed_window,
             ) {
+                discovery.index_wait = index_wait;
                 return Ok(discovery);
             }
         }
@@ -702,6 +825,7 @@ fn glob_root(
                 walk_time_limit_reached: outcome.walk_time_limit_reached,
                 source: "fallback",
                 entries_visited: outcome.entries_visited,
+                index_wait,
                 walk_time,
                 scope_has_files,
                 scope_probe: scope_started.elapsed(),
@@ -709,12 +833,9 @@ fn glob_root(
             });
         }
     }
-    Ok(fallback_glob(
-        project_root,
-        &search_scope.root,
-        pattern,
-        ignored_target,
-    ))
+    let mut discovery = fallback_glob(project_root, &search_scope.root, pattern, ignored_target);
+    discovery.index_wait = index_wait;
+    Ok(discovery)
 }
 
 /// [`glob_root`] answered from the data layer's view of the checkout: the
@@ -763,6 +884,7 @@ fn glob_from_view(
         walk_truncated: false,
         walk_time_limit_reached: false,
         source: "index",
+        index_wait: Duration::ZERO,
         walk_time: Duration::ZERO,
         scope_has_files,
         scope_probe: Duration::ZERO,
@@ -823,6 +945,7 @@ fn bounded_indexed_glob(
         walk_truncated: false,
         walk_time_limit_reached: false,
         source: "index",
+        index_wait: Duration::ZERO,
         walk_time: Duration::ZERO,
         scope_has_files: matched > 0,
         scope_probe: Duration::ZERO,
@@ -912,6 +1035,7 @@ fn fallback_glob(
         walk_time_limit_reached: outcome.walk_time_limit_reached,
         source: "fallback",
         entries_visited: outcome.entries_visited,
+        index_wait: Duration::ZERO,
         walk_time,
         scope_has_files,
         scope_probe: scope_started.elapsed(),
