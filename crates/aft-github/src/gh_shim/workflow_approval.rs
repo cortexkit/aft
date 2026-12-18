@@ -1,52 +1,129 @@
 use super::{
-    admin_tier_refusal_text, api_rule_matches_path, api_tuple, command_head, current_platform,
+    admin_tier_refusal_text, api_rule_matches_path, api_tuple, current_platform,
     dispatch_audited_bypass, operator_bypass_requested, platform_matches, refuse,
     refuse_bypass_bot_credentials, rename_guard, resolve_manifest, unclassified_refusal_text,
     unix_seconds, valid_repository_component, ApiRequestShape, Classification, Manifest,
     ManifestResolution, RefusalCode, StatePaths, Tier,
 };
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::time::Instant;
 use tree_sitter::Node;
 
+mod api_input;
+mod checks;
+mod inventory;
+mod preflight;
+mod rerun;
+mod runners;
+
+use preflight::Preflight;
+
 pub(super) const PATH_GLOB: &str = "/repos/*/*/actions/runs/*/approve";
 const VERSION: u64 = 30;
 const HOST: &str = "github.com";
-const HOSTED_LABELS: &[&str] = &[
-    "ubuntu-latest",
-    "ubuntu-24.04",
-    "ubuntu-22.04",
-    "windows-latest",
-    "windows-2025",
-    "windows-2022",
-    "macos-latest",
-    "macos-26",
-    "macos-15",
-    "macos-14",
-];
+const MAX_REUSABLE_DEPTH: usize = 4;
 const BAD_ARGV: &str = "use gh api --method POST repos/OWNER/REPO/actions/runs/ID/approve with an explicit repository and no other flags";
+const REPOSITORY_ALIAS: &str =
+    "numeric /repositories/ID aliases are not accepted; use repos/OWNER/REPO instead";
 const BAD_METADATA: &str = "the run metadata does not identify a workflow file and immutable head commit in a GitHub repository";
 const BAD_YAML: &str = "could not inspect the workflow YAML";
+const BAD_REVISION: &str = "the run's referenced_workflows do not identify an immutable executed pull request merge commit";
+const API_VALUES: &[(&str, &str)] = &[
+    ("--method", "-X"),
+    ("--field", "-F"),
+    ("--raw-field", "-f"),
+    ("--input", ""),
+    ("--header", "-H"),
+    ("--jq", "-q"),
+    ("--template", "-t"),
+    ("--cache", ""),
+];
+
+/// Refuse ambiguous or unsupported requests before command routing can mistake
+/// a flag value for a verb and take an unrelated native passthrough path.
+pub(super) fn refuse_unsafe_api(args: &[OsString]) -> Option<i32> {
+    let api_args = possible_api_args(args)?;
+    let mut routes = approval_routes(api_args);
+    if routes.clone().any(|route| route == RepoRoute::NumericAlias) {
+        return Some(refusal(REPOSITORY_ALIAS));
+    }
+    if args[0] != "api" && routes.next().is_some() {
+        return Some(refusal(BAD_ARGV));
+    }
+    api_input::refusal(args, api_args).or_else(|| checks::refuse_rest_rerequest(api_args))
+}
+
+pub(super) fn guard_native(args: &[OsString], delegate: impl FnOnce(&[OsString]) -> i32) -> i32 {
+    guard_native_with_approval(args, None, delegate)
+}
+
+fn guard_native_with_approval(
+    args: &[OsString],
+    approved: Option<&ApprovedPost>,
+    delegate: impl FnOnce(&[OsString]) -> i32,
+) -> i32 {
+    // Let governance decide whether a GraphQL command is allowed at all. Only
+    // a command about to use native gh needs the extra check on its document.
+    if let Some(api_args) = possible_api_args(args) {
+        if approval_routes(api_args).next().is_some()
+            && !approved.is_some_and(|post| post.0 == args)
+        {
+            return refusal("the approval POST must pass the shim's workflow and runner checks");
+        }
+        if let Some(status) = api_input::refusal(args, api_args)
+            .or_else(|| checks::refuse_graphql_rerequest(args, api_args))
+        {
+            return status;
+        }
+    }
+    rerun::guard(args, delegate)
+}
 
 pub(super) fn targets_approval(args: &[OsString]) -> bool {
-    let Some((verb, _, index)) = command_head(args) else {
-        return false;
-    };
-    verb == "api"
-        && args[index + 1..]
-            .iter()
-            .filter_map(|arg| arg.to_str())
-            .any(is_approval_path)
+    args.first().is_some_and(|arg| arg == "api") && approval_routes(args).next().is_some()
+}
+
+fn approval_routes(api_args: &[OsString]) -> impl Iterator<Item = RepoRoute> + Clone + '_ {
+    api_args[1..]
+        .iter()
+        .filter_map(|arg| approval_route(arg.to_str()?))
 }
 
 pub(super) fn is_approval_path(endpoint: &str) -> bool {
-    // Recognize alternate spellings so the operator bypass for unbound
-    // repositories cannot forward an approval whose arguments we reject.
+    approval_route(endpoint).is_some()
+}
+
+fn approval_route(endpoint: &str) -> Option<RepoRoute> {
+    actions_route(endpoint, |kind, operation| {
+        kind.eq_ignore_ascii_case("runs") && starts_with_ignore_ascii_case(operation, "approve")
+    })
+}
+
+fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
+    value
+        .get(..prefix.len())
+        .is_some_and(|part| part.eq_ignore_ascii_case(prefix))
+}
+
+fn possible_api_args(args: &[OsString]) -> Option<&[OsString]> {
+    // Detection is deliberately broader than the write parser. A leading
+    // option's value can look like the verb; don't let that hide an API path.
+    let first = args.first()?.to_str();
+    if first.is_some_and(|arg| !arg.starts_with('-') && !arg.eq_ignore_ascii_case("api")) {
+        return None;
+    }
+    let index = args.iter().position(|arg| {
+        arg.to_str()
+            .is_some_and(|arg| arg.eq_ignore_ascii_case("api"))
+    })?;
+    Some(&args[index..])
+}
+
+fn with_path_segments<T>(endpoint: &str, inspect: impl FnOnce(&[&str]) -> T) -> Option<T> {
     let path = endpoint.split(['?', '#']).next().unwrap_or(endpoint);
-    let Some(decoded) = aft_base::percent_decode::percent_decode(path) else {
-        return false;
-    };
+    let decoded = aft_base::percent_decode::percent_decode(path)?;
     let mut segments = Vec::new();
     for part in decoded.split(['/', '\\']) {
         match part {
@@ -57,9 +134,37 @@ pub(super) fn is_approval_path(endpoint: &str) -> bool {
             _ => segments.push(part),
         }
     }
-    matches!(segments.as_slice(), [.., repos, _, _, actions, runs, _, approve]
-        if repos.eq_ignore_ascii_case("repos") && actions.eq_ignore_ascii_case("actions")
-            && runs.eq_ignore_ascii_case("runs") && approve.eq_ignore_ascii_case("approve"))
+    Some(inspect(&segments))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepoRoute {
+    Named,
+    NumericAlias,
+}
+
+fn repo_route(prefix: &[&str]) -> Option<RepoRoute> {
+    match prefix {
+        [.., repos, _, _] if repos.eq_ignore_ascii_case("repos") => Some(RepoRoute::Named),
+        [.., repositories, _] if repositories.eq_ignore_ascii_case("repositories") => {
+            Some(RepoRoute::NumericAlias)
+        }
+        _ => None,
+    }
+}
+
+fn actions_route(
+    endpoint: &str,
+    matches_operation: impl Fn(&str, &str) -> bool,
+) -> Option<RepoRoute> {
+    with_path_segments(endpoint, |segments| match segments {
+        [prefix @ .., actions, kind, _, operation]
+            if actions.eq_ignore_ascii_case("actions") && matches_operation(kind, operation) =>
+        {
+            repo_route(prefix)
+        }
+        _ => None,
+    })?
 }
 
 pub(super) fn classify(
@@ -107,22 +212,26 @@ pub(super) fn dispatch(
     if let Some(status) = refuse_bypass_bot_credentials(&manifest.detectors) {
         return status;
     }
-    if let Err(reason) = target.check() {
+    if let Err(reason) = target.check(Instant::now() + rename_guard::CHECK_BUDGET) {
         return refusal(&reason);
     }
+    let approved = ApprovedPost(args);
     dispatch_audited_bypass(
-        &args,
+        &approved.0,
         &tuple,
         Some(&target.repository),
         &manifest.detectors,
         paths,
         now,
         |args| match declared(args, paths, unix_seconds()) {
-            Ok(_) => delegate(args),
+            Ok(_) => guard_native_with_approval(args, Some(&approved), delegate),
             Err(status) => status,
         },
     )
 }
+
+// Only the checked approval handler can authorize this exact argv for native gh.
+struct ApprovedPost(Vec<OsString>);
 
 fn declared(args: &[OsString], paths: &StatePaths, now: u64) -> Result<(Manifest, String), i32> {
     let ManifestResolution::Active(manifest) = resolve_manifest(paths, now) else {
@@ -217,33 +326,66 @@ impl Target {
         .collect()
     }
 
-    fn check(&self) -> Result<(), String> {
-        let deadline = Instant::now() + rename_guard::CHECK_BUDGET;
-        let gh = rename_guard::resolve_preflight_gh()
-            .ok_or("could not use the guarded operator GitHub read path")?;
-        let read = |args: &[String], failure: &'static str| {
-            let response = rename_guard::read_preflight_gh(
-                &gh,
-                args,
-                deadline,
-                rename_guard::MAX_WORKFLOW_BYTES,
-            );
-            check_deadline(deadline)?;
-            response.map_err(|_| failure.to_string())
-        };
-        let metadata = read(
-            &[
-                "api".into(),
-                self.run_path(),
-                "--hostname".into(),
-                HOST.into(),
-            ],
-            "could not read workflow run metadata",
-        )?;
-        let run: Run = serde_json::from_str(&metadata).map_err(|_| BAD_METADATA)?;
-        if run.id != self.run_id {
-            return Err(BAD_METADATA.into());
+    fn check(&self, deadline: Instant) -> Result<(), String> {
+        let reader = Preflight::new(deadline)?;
+        let run = self.read_run(&reader, self.run_id)?;
+        let mut jobs = Vec::new();
+        let owner = self.check_run(&reader, &run, &mut jobs)?;
+
+        // Check all held runs for this SHA, even if a listing omits their PR
+        // association. Each run must independently bind to its executed PR.
+        let path = format!(
+            "repos/{}/actions/runs?head_sha={}&status=action_required",
+            self.repository, run.head_sha
+        );
+        let held = reader.pages::<RunId>(&path, "workflow_runs", Some(1000), |run| run.id)?;
+        if !held.iter().any(|entry| entry.id == self.run_id) {
+            return Err(format!(
+                "run {} is missing from the held workflow run listing",
+                self.run_id
+            ));
         }
+        for sibling in held.into_iter().filter(|entry| entry.id != self.run_id) {
+            let mut check = || -> Result<(), String> {
+                let sibling = self.read_run(&reader, sibling.id)?;
+                if !sibling.head_sha.eq_ignore_ascii_case(&run.head_sha) {
+                    return Err("its head SHA does not match the held run listing".into());
+                }
+                if self.check_run(&reader, &sibling, &mut jobs)? != owner {
+                    return Err("its PR names a different type of base repository owner".into());
+                }
+                Ok(())
+            };
+            check().map_err(|reason| format!("held run {}: {reason}", sibling.id))?;
+        }
+        let runners = inventory::read(&reader, &self.repository, owner)?;
+        for (run_id, workflow, job, labels) in jobs {
+            if let Some(runner) = runners.iter().find(|runner| runner.could_run(&labels)) {
+                return Err(format!(
+                    "run {run_id}, workflow {workflow:?}, job {job:?}: self-hosted runner {:?} has matching labels",
+                    runner.name
+                ));
+            }
+        }
+        reader.check_time()
+    }
+
+    fn read_run(&self, reader: &Preflight, id: u64) -> Result<Run, String> {
+        let run: Run = reader.json(&format!("repos/{}/actions/runs/{id}", self.repository))?;
+        if run.id != id {
+            return Err(format!(
+                "{BAD_METADATA}: the returned run ID does not match run {id}"
+            ));
+        }
+        Ok(run)
+    }
+
+    fn check_run(
+        &self,
+        reader: &Preflight,
+        run: &Run,
+        jobs: &mut Vec<CheckedJob>,
+    ) -> Result<inventory::Owner, String> {
         if !matches!(
             run.event.as_str(),
             "pull_request" | "pull_request_review" | "pull_request_review_comment"
@@ -263,19 +405,39 @@ impl Target {
                 run.status
             ));
         }
-        let workflow = read(
-            &[
-                "api".into(),
-                run.workflow_path().ok_or(BAD_METADATA)?,
-                "--hostname".into(),
-                HOST.into(),
-                "-H".into(),
-                "Accept: application/vnd.github.raw+json".into(),
-            ],
-            "could not fetch the workflow file at the run's head commit",
-        )?;
-        check_workflow(&workflow)?;
-        check_deadline(deadline)
+        let name = workflow_name(&run.path).ok_or(BAD_METADATA)?;
+        let fork =
+            Revision::new(&run.head_repository.full_name, &run.head_sha).ok_or(BAD_METADATA)?;
+        let mut inspect = |revision: Revision<'_>, expected: Option<&BTreeSet<&str>>| {
+            let fetch = |name: &str| {
+                reader
+                    .get(
+                        &revision.contents_path(name),
+                        &["-H", "Accept: application/vnd.github.raw+json"],
+                    )
+                    .map_err(|reason| {
+                        format!("could not fetch the workflow file at the checked commit: {reason}")
+                    })
+            };
+            check_workflow(
+                name,
+                &fetch,
+                &mut Vec::new(),
+                &mut BTreeSet::new(),
+                expected,
+                &mut |workflow, job, labels| {
+                    jobs.push((run.id, workflow.to_owned(), job.to_owned(), labels));
+                },
+            )?;
+            reader.check_time()
+        };
+        inspect(fork, None).map_err(|reason| format!("at the run's head commit: {reason}"))?;
+
+        let (executed, pull, references) = run.executed_revision(&self.repository)?;
+        let owner = preflight::bind_pull(reader, &executed, run, pull)?;
+        inspect(executed, Some(&references))
+            .map_err(|reason| format!("at the run's executed merge commit: {reason}"))?;
+        Ok(owner)
     }
 }
 
@@ -296,6 +458,25 @@ struct Run {
     path: String,
     head_sha: String,
     head_repository: HeadRepository,
+    referenced_workflows: Option<Vec<ReferencedWorkflow>>,
+    #[serde(default, deserialize_with = "present_pulls")]
+    pull_requests: Option<Vec<PullNumber>>,
+}
+
+fn present_pulls<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<PullNumber>>, D::Error> {
+    Vec::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+struct RunId {
+    id: u64,
+}
+
+#[derive(Deserialize)]
+struct PullNumber {
+    number: u64,
 }
 
 #[derive(Deserialize)]
@@ -303,28 +484,185 @@ struct HeadRepository {
     full_name: String,
 }
 
-impl Run {
-    fn workflow_path(&self) -> Option<String> {
-        let (owner, repo) = self.head_repository.full_name.split_once('/')?;
-        let name = self.path.strip_prefix(".github/workflows/")?;
-        if !valid_repository_component(owner)
-            || !valid_repository_component(repo)
-            || name.contains(['/', '\\'])
-            || !(name.ends_with(".yml") || name.ends_with(".yaml"))
-            || self.head_sha.len() != 40
-            || !self.head_sha.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            return None;
-        }
-        Some(format!(
-            "repos/{owner}/{repo}/contents/.github/workflows/{}?ref={}",
+#[derive(Deserialize)]
+struct ReferencedWorkflow {
+    path: String,
+    sha: Option<String>,
+    #[serde(rename = "ref")]
+    git_ref: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Commit {
+    sha: String,
+    parents: Vec<Parent>,
+}
+
+#[derive(Deserialize)]
+struct Parent {
+    sha: String,
+}
+
+struct Revision<'a> {
+    repository: &'a str,
+    sha: &'a str,
+}
+
+impl<'a> Revision<'a> {
+    fn new(repository: &'a str, sha: &'a str) -> Option<Self> {
+        let (owner, repo) = repository.split_once('/')?;
+        (valid_repository_component(owner)
+            && valid_repository_component(repo)
+            && sha.len() == 40
+            && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then_some(Self { repository, sha })
+    }
+
+    fn contents_path(&self, name: &str) -> String {
+        format!(
+            "repos/{}/contents/.github/workflows/{}?ref={}",
+            self.repository,
             rename_guard::segment(name),
-            self.head_sha,
+            self.sha,
+        )
+    }
+}
+
+impl Run {
+    fn executed_revision<'a>(
+        &'a self,
+        repository: &'a str,
+    ) -> Result<(Revision<'a>, u64, BTreeSet<&'a str>), String> {
+        // A local reusable workflow shares the caller's commit. GitHub records
+        // its fully qualified path at that SHA and the pull request merge ref.
+        // A branch name or the fork's head SHA does not bind the caller to that commit.
+        let mut files = BTreeSet::new();
+        let mut commit = None;
+        for entry in self.referenced_workflows.as_deref().ok_or(BAD_REVISION)? {
+            let (sha, git_ref, name) =
+                entry.local_merge_reference(repository).ok_or_else(|| {
+                    format!("{BAD_REVISION}: unbound reusable workflow {:?}", entry.path)
+                })?;
+            if commit.is_some_and(|(previous_sha, previous_ref)| {
+                (sha, git_ref) != (previous_sha, previous_ref)
+            }) {
+                return Err(format!(
+                    "{BAD_REVISION}: reusable workflows disagree on the revision"
+                ));
+            }
+            commit = Some((sha, git_ref));
+            files.insert(name);
+        }
+        let (sha, git_ref) = commit.ok_or(BAD_REVISION)?;
+        let pull = git_ref
+            .strip_prefix("refs/pull/")
+            .and_then(|r| r.strip_suffix("/merge"))
+            .and_then(positive_number)
+            .ok_or(BAD_REVISION)?;
+        Ok((
+            Revision::new(repository, sha).ok_or(BAD_REVISION)?,
+            pull,
+            files,
         ))
     }
 }
 
-fn check_workflow(source: &str) -> Result<(), String> {
+impl ReferencedWorkflow {
+    fn local_merge_reference(&self, repository: &str) -> Option<(&str, &str, &str)> {
+        let (path, suffix) = self.path.split_once('@')?;
+        let (recorded_repo, workflow) = path.split_once("/.github/workflows/")?;
+        let name = workflow_filename(workflow)?;
+        let sha = self.sha.as_deref()?;
+        let git_ref = self.git_ref.as_deref()?;
+        let pull = git_ref.strip_prefix("refs/pull/")?.strip_suffix("/merge")?;
+        (recorded_repo.eq_ignore_ascii_case(repository)
+            && suffix == sha
+            && Revision::new(repository, sha).is_some()
+            && positive_number(pull).is_some())
+        .then_some((sha, git_ref, name))
+    }
+}
+
+fn positive_number(value: &str) -> Option<u64> {
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok().filter(|id| *id > 0)
+}
+
+fn workflow_name(path: &str) -> Option<&str> {
+    workflow_filename(path.strip_prefix(".github/workflows/")?)
+}
+
+fn workflow_filename(name: &str) -> Option<&str> {
+    let stem = name
+        .strip_suffix(".yml")
+        .or_else(|| name.strip_suffix(".yaml"))?;
+    (!stem.is_empty()
+        && stem
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)))
+    .then_some(name)
+}
+
+fn check_workflow(
+    name: &str,
+    fetch: &impl Fn(&str) -> Result<String, String>,
+    parents: &mut Vec<String>,
+    visited: &mut BTreeSet<String>,
+    expected: Option<&BTreeSet<&str>>,
+    record: &mut impl FnMut(&str, &str, runners::Labels),
+) -> Result<(), String> {
+    let source = fetch(name).map_err(|reason| format!("workflow {name:?}: {reason}"))?;
+    parents.push(name.to_owned());
+    check_jobs(&source, |job, placement| {
+        let called = match placement {
+            Placement::Call(called) => called,
+            Placement::Runner(labels) => {
+                record(name, job, labels);
+                return Ok(());
+            }
+        };
+        if parents.iter().any(|parent| parent == called) {
+            return Err(format!(
+                "job {job:?}: reusable workflow cycle through {called:?}"
+            ));
+        }
+        if parents.len() > MAX_REUSABLE_DEPTH {
+            return Err(format!(
+                "job {job:?}: reusable workflow depth exceeds {MAX_REUSABLE_DEPTH} at {called:?}"
+            ));
+        }
+        if expected.is_some_and(|files| !files.contains(called)) {
+            return Err(format!(
+                "job {job:?}: reusable workflow {called:?} has no matching executed revision"
+            ));
+        }
+        visited.insert(called.to_owned());
+        check_workflow(called, fetch, parents, visited, expected, record)
+            .map_err(|reason| format!("local reusable workflow called by job {job:?}: {reason}"))
+    })
+    .map_err(|reason| format!("workflow {name:?}: {reason}"))?;
+    parents.pop();
+    if parents.is_empty()
+        && expected.is_some_and(|files| files.iter().any(|name| !visited.contains(*name)))
+    {
+        return Err(format!("{BAD_REVISION}: a recorded reusable workflow is absent from the caller's local workflow graph"));
+    }
+    Ok(())
+}
+
+type CheckedJob = (u64, String, String, runners::Labels);
+
+enum Placement<'a> {
+    Call(&'a str),
+    Runner(runners::Labels),
+}
+
+fn check_jobs(
+    source: &str,
+    mut check_placement: impl FnMut(&str, Placement<'_>) -> Result<(), String>,
+) -> Result<(), String> {
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&tree_sitter_yaml::LANGUAGE.into())
@@ -344,18 +682,34 @@ fn check_workflow(source: &str) -> Result<(), String> {
         return Err(BAD_YAML.into());
     }
     for (job, value) in jobs {
-        let definition = mapping(value.ok_or(BAD_YAML)?, source)?;
-        if definition
+        let bad_job = || format!("job {job:?}: {BAD_YAML}");
+        let definition = mapping(value.ok_or_else(bad_job)?, source).map_err(|_| bad_job())?;
+        if let Some((_, uses)) = definition
             .iter()
-            .any(|(key, _)| key.eq_ignore_ascii_case("uses"))
+            .find(|(key, _)| key.eq_ignore_ascii_case("uses"))
         {
-            return Err(format!(
-                "job {job:?} calls a reusable workflow; its runner cannot be verified"
-            ));
+            let uses = uses.and_then(|node| rename_guard::yaml_scalar(node, source).ok());
+            let called = uses
+                .as_deref()
+                .and_then(|path| workflow_name(path.strip_prefix("./")?));
+            let called = called.ok_or_else(|| format!(
+                "job {job:?} calls a reusable workflow that is not an inspectable local workflow: {uses:?}"
+            ))?;
+            if definition
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("runs-on"))
+            {
+                return Err(format!(
+                    "job {job:?} declares both a reusable workflow and runs-on"
+                ));
+            }
+            check_placement(&job, Placement::Call(called))?;
+        } else {
+            let runs_on = field(&definition, "runs-on")
+                .ok_or_else(|| format!("job {job:?} does not specify an inspectable runs-on"))?;
+            let labels = runners::check(&job, runs_on, &definition, source)?;
+            check_placement(&job, Placement::Runner(labels))?;
         }
-        let runs_on = field(&definition, "runs-on")
-            .ok_or_else(|| format!("job {job:?} does not specify an inspectable runs-on"))?;
-        check_runner(&job, runs_on, source)?;
     }
     Ok(())
 }
@@ -364,7 +718,7 @@ type Mapping<'a> = Vec<(String, Option<Node<'a>>)>;
 
 fn mapping<'a>(node: Node<'a>, source: &str) -> Result<Mapping<'a>, String> {
     let pairs = rename_guard::yaml_pairs(node, source).map_err(|_| BAD_YAML)?;
-    let mut keys = std::collections::BTreeSet::new();
+    let mut keys = BTreeSet::new();
     // Case variants must not let another runs-on or jobs key shadow our choice.
     if pairs
         .iter()
@@ -387,50 +741,4 @@ fn children(node: Node<'_>) -> Vec<Node<'_>> {
     node.named_children(&mut cursor)
         .filter(|node| node.kind() != "comment")
         .collect()
-}
-
-fn check_runner(job: &str, runs_on: Node<'_>, source: &str) -> Result<(), String> {
-    let uninspectable = || format!("job {job:?} does not specify an inspectable runs-on");
-    let mut spec = rename_guard::yaml_payload(runs_on).map_err(|_| uninspectable())?;
-    if matches!(spec.kind(), "block_mapping" | "flow_mapping") {
-        let options = mapping(spec, source)?;
-        if options
-            .iter()
-            .any(|(key, _)| key.eq_ignore_ascii_case("group"))
-        {
-            return Err(format!(
-                "job {job:?} uses a runner group; its runner cannot be verified"
-            ));
-        }
-        if options.len() != 1 {
-            return Err(uninspectable());
-        }
-        let labels = field(&options, "labels").ok_or_else(uninspectable)?;
-        spec = rename_guard::yaml_payload(labels).map_err(|_| uninspectable())?;
-    }
-    let labels = if matches!(spec.kind(), "block_sequence" | "flow_sequence") {
-        children(spec)
-    } else {
-        vec![spec]
-    };
-    if labels.is_empty() {
-        return Err(uninspectable());
-    }
-    for label in labels {
-        let label = rename_guard::yaml_scalar(label, source).map_err(|_| uninspectable())?;
-        if label.contains("${{") {
-            return Err(format!(
-                "job {job:?} uses an expression in runs-on; its runner cannot be verified"
-            ));
-        }
-        if label.eq_ignore_ascii_case("self-hosted") {
-            return Err(format!("job {job:?} runs on {label:?}; approving would run the fork's code on our own machine"));
-        }
-        if !HOSTED_LABELS.contains(&label.as_str()) {
-            return Err(format!(
-                "job {job:?} uses unknown runner label {label:?}; its runner cannot be verified"
-            ));
-        }
-    }
-    Ok(())
 }

@@ -10,7 +10,10 @@ The shim is off by default. Set `github.shim: true` in your user `aft.jsonc`
 to enable it for agent shells. With the shim off, AFT leaves it off the
 main agent shell's `PATH`, so `gh` runs under your own GitHub login. Changes to the
 effective setting apply to the next command AFT launches without a restart;
-an already-running governed shell stays governed until it exits.
+an already-running governed shell stays governed until it exits. The installed
+`gh` entry stays enabled even if its launch marker (`AFT_GH_SHIM_ENABLED`) is
+unset or invalid. It does not reread `aft.jsonc` to decide whether to turn off.
+The off switch works by leaving the installed entry off new shells' `PATH`.
 Workers can read GitHub through AFT's read broker only with `github.shim: true`
 and the signed setup below; with the shim off, a jailed worker's `gh` refuses
 GitHub commands rather than running under your login.
@@ -54,8 +57,9 @@ worker shell when that copy expires.
 A shell AFT started with the shim enabled refuses writes without a verified
 list, even before the first pin arrives. A list, a trust file, or a record of
 a previous pin or accepted list also prevents fallback to the person's login.
-With no launch marker or such files, commands pass through only when the
-shim can rule out a write relay, as on a standalone install.
+For a direct `aft gh-shim` invocation with no launch marker or such files,
+commands pass through only when the shim can rule out a daemon that handles
+governed GitHub writes, as on a standalone install.
 
 Commit attribution is separate. In `git.co_author: "auto"` mode, the Git
 hook uses the committing agent's GitHub identity from Entorhinal, not the bot
@@ -98,9 +102,8 @@ corresponding audit fields are `null`, not a zero count or an empty list.
 | SPEECH-AS-BOT | `governed` | the seat's bot App | canonicalized into a structured request and routed to the holder |
 | ADMINISTRATION | `admin` | the operator | refused unless `GH_SHIM_BYPASS=operator` and no bot credentials are detected; accepted bypasses record an operator-attributed audit line |
 
-Anything not named below is `gh_shim_unclassified` (exit 86, nothing sent). The
-refusal names the verb the classifier decided on, because the decision is made
-on the verb alone.
+An unclassified command is refused with `gh_shim_unclassified` (exit 86,
+nothing sent). A classification refusal names the verb the shim decided on.
 
 ## Operator bypass
 
@@ -162,7 +165,7 @@ unapproved:
   zsh, fish or powershell, `help` alone or for a gh command or help topic,
   `version`, `repo clone`, `gist clone`, `pr checkout`, and
   `browse --no-browser` with at most one location argument;
-- anything with `--help`, and `gh` with no verb;
+- built-in commands with `--help`, and `gh` with no verb;
 - `gh api` reads: GET or HEAD (a method named with `--method`/`-X`, else POST
   once a field or `--input` is given, as upstream `gh` decides), and a
   `gh api graphql` call whose inline `query` holds no `mutation`.
@@ -172,10 +175,13 @@ not model, so it cannot tell which verb upstream `gh` would run; the command
 is refused. A value flag the shim reads as a subcommand (`gh status -o org`)
 is refused the same way.
 
-Running an extension (`gh extension exec`, or `gh <extension>`) or an alias
-(`gh <alias>`) is not on the list: an extension is a program and an alias can
-expand to `api --method POST` or a shell command, so either can write with the
-operator's token where the shim cannot see it.
+The enabled shim refuses unrecognized top-level verbs and `gh extension exec`,
+even with `GH_SHIM_BYPASS=operator`. An extension can run a program and an alias
+can expand into a write the shim cannot see. With operator bypass, the shim also
+checks gh's alias configuration for matches, including aliases nested under
+built-in commands. It refuses when it cannot inspect that configuration. It
+does not expand aliases. Built-in reads such as `gh alias list` and `gh extension
+list` still work under the usual policy.
 
 ## The operator's gh credentials
 
@@ -230,8 +236,9 @@ why.
 
 The check needs a verified signed manifest to compare against. Without one (no
 manifest installed, or one that never verified) nothing is bound and the shim
-passes commands through as before. An installed manifest that fails validation
-after an earlier one verified (a regressed manifest) already refuses every
+may pass commands through subject to the native command guards. An installed
+manifest that fails validation after an earlier one verified (a regressed
+manifest) already refuses every
 command that is not a read. Destructive forms keep their own refusal, and
 `github.shim: false` turns the whole shim off.
 
@@ -296,21 +303,79 @@ the script prints its SHA-256 and defaults to that private ceremony directory.
 An optional second argument selects another output path. Verify the printed hash
 before signing, and do not re-serialize the payload after signing.
 
-Fork-run approval takes an explicit `repos/OWNER/REPO/actions/runs/ID/approve`
-endpoint and `--method POST` (or `-X POST`), with no other flags. It requires
-`GH_SHIM_BYPASS=operator` and a signed v30 or newer manifest declaring the row,
-even for repositories without a bot binding. All requests target `github.com`.
-Before auditing or sending the POST, the shim reads the run and checks the
-workflow file in the head repository at the run's exact head commit. The run
-must be awaiting approval (`action_required`) for `pull_request`,
-`pull_request_review`, or `pull_request_review_comment`.
+Use `gh api --method POST repos/OWNER/REPO/actions/runs/ID/approve` for fork-run
+approval. `-X POST` also works; put `api` first and omit all other flags. The
+enabled shim requires `GH_SHIM_BYPASS=operator` and a signed v30 or newer
+manifest declaring the row, even for repositories without a bot binding.
+All approval requests target `github.com`.
+The run must be awaiting approval (`action_required`) for `pull_request`,
+`pull_request_review`, or `pull_request_review_comment`. Before auditing or
+sending the POST, the shim checks the workflow in the fork at its head SHA and
+in the target repository at the SHA of the merge commit used by the run. The
+run's `referenced_workflows` must identify that commit through local reusable
+workflows and a `refs/pull/NUMBER/merge` ref. If the run's `pull_requests` list
+is nonempty, it must include that PR number. An empty or omitted list provides
+no association; the PR read must still match the run's head repository and
+SHA. The merge commit's first parent must equal the PR's reported base tip or
+be an ancestor of it, and its second parent must match the run's head SHA. Runs
+without that evidence, including runs with no reusable workflows, are refused.
+Because one approval may release other held runs, the shim checks every
+`action_required` run at the same head SHA, even if the listing omits its PR
+association. A failed sibling check names the run and blocks the POST.
 
-Each job must name only listed GitHub-hosted runner labels: `ubuntu-latest`,
-`ubuntu-24.04`, `ubuntu-22.04`, `windows-latest`, `windows-2025`, `windows-2022`,
-`macos-latest`, `macos-26`, `macos-15`, or `macos-14`. Self-hosted and unknown
-labels, expressions, runner groups, reusable workflow calls, and unreadable or
-uninspectable workflows refuse before the POST. Use the operator's normal diff
-review in addition to this runner check.
+The shim follows local reusable workflows at the same commit, up to four levels
+of calls. Cycles and remote reusable workflows are refused. Each job must use
+only listed GitHub-hosted runner labels: `ubuntu-latest`, `ubuntu-24.04`,
+`ubuntu-24.04-arm`, `ubuntu-22.04`, `windows-latest`, `windows-2025`,
+`windows-2022`, `windows-11-arm`, `macos-latest`, `macos-26`, `macos-26-intel`,
+or `macos-15`. The shim checks every possible label of a static
+matrix axis, the two literal branches of a simple input conditional, or a
+single literal expression. It refuses other expressions, self-hosted and
+unknown labels, runner groups, and unreadable or uninspectable workflows.
+
+A hosted-looking label can also belong to a self-hosted runner. The shim reads
+the paginated repository and organization self-hosted runner inventories and
+the organization runner groups allowed to serve the repository, including
+inherited groups. It refuses if any registered runner could satisfy all
+requested labels for any checked job, or if any required read fails or appears
+incomplete. The operator credential must have repository and, for organization
+repositories, runner inventory access (classic tokens need `repo` and
+`admin:org`). These internal reads do not need additional signed manifest rows.
+
+Keep runner scale sets (including Actions Runner Controller) out of the
+repository's reach. GitHub's REST runner inventory does not enumerate idle
+scale sets. Revisit this check before introducing a scale set to the
+organization. Inventory is a snapshot, not a reservation: do not change runner
+registrations, labels, or access while approving a run. Keep the operator's
+normal diff review; the check verifies runner selection, not that running the
+PR's code is safe. It does not protect approval outside the enabled shim.
+
+The shim refuses `gh run rerun` and the REST rerun endpoints for fork runs,
+including `rerun-failed-jobs` and single-job reruns. Rerunning a same-repository
+run follows the existing policy once the shim can verify that the run's head
+repository matches the target on `github.com`. Name a run or job ID instead of
+using the interactive picker, and an explicit repository if the default is
+ambiguous. For REST approval or rerun, use `repos/OWNER/REPO`, not the numeric
+`repositories/ID` alias. Put `api` before the flags; unsupported spellings of
+these endpoints (including operation suffixes like `approve.json`) are refused
+rather than forwarded unchecked. Only the exact approval command built by the
+shim after its checks can reach native `gh`.
+
+Use literal endpoints for `gh api` writes. Upstream gh expands `{owner}`, `{repo}`,
+`{branch}`, `:owner`, `:repo`, and `:branch`; the shim refuses endpoints with
+those placeholders rather than guessing what gh will send. Write arguments
+must be UTF-8 with valid percent escapes. Requests whose arguments do not
+establish a read are checked as writes. For writes, unset `GH_HOST` or set it
+to a bare hostname. `--hostname` also takes a bare hostname, not a URL, path,
+query, fragment, or user information.
+
+Checks API check-run and check-suite rerequests are refused even with operator
+bypass: the shim cannot verify the head repository for those operations. The
+same applies to GraphQL check rerun and rerequest mutations. GraphQL requests
+that would run under native `gh` must provide inspectable inline query fields;
+files, stdin, and other opaque payloads cannot rule out a check rerequest. For
+same-repository Actions runs,
+use `gh run rerun` or an Actions REST rerun endpoint.
 
 `secret list` is an audited operator read: it requires `GH_SHIM_BYPASS=operator`
 and a signed v30 or newer manifest declaring the row. It never returns secret
