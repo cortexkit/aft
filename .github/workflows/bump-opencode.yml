@@ -7,16 +7,13 @@ name: Bump OpenCode pin
 # OpenCode release fails on the PR before merge instead of breaking main.
 #
 # Why this exists: all three E2E harnesses (Linux Docker, macOS native,
-# Windows native) read the pin from .github/opencode-version.txt to avoid
-# the GitHub API anonymous rate-limit on macOS runners (60 req/hr per
-# egress IP — repeatedly hit on shared macOS infra). Pinning is the right
-# call for stability, but pinning forever means we silently drift behind
+# Windows native) read the pin from .github/opencode-version.txt for
+# stability, but pinning forever means we silently drift behind
 # upstream and miss real OpenCode regressions. This workflow is the
 # auto-refresh that closes the loop.
 #
 # This workflow uses `gh` with the default GITHUB_TOKEN which gets the
-# 1000 req/hr authenticated GitHub API budget, so it never hits the
-# anonymous rate limit the OpenCode installer does.
+# 1000 req/hr authenticated GitHub API budget.
 #
 # TOKENS: the org blocks `GITHUB_TOKEN` from creating pull requests
 # outright ("GitHub Actions is not permitted to create or approve pull
@@ -71,9 +68,7 @@ jobs:
         run: |
           # This pin is the OpenCode 1 host. OpenCode 2 ships from the same
           # repository, so `releases/latest` can name a 2.x release; follow
-          # only releases with the pinned major version. The OpenCode
-          # installer reads this same endpoint anonymously (see
-          # https://opencode.ai/install); with auth we get 1000 req/hr.
+          # only releases with the pinned major version.
           major="${CURRENT%%.*}"
           # Releases come newest first; read every page so a long run of 2.x
           # releases can't hide the newest 1.x one.
@@ -92,6 +87,12 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Latest release: $version (tag: $tag)"
+
+      - name: Check npm package availability
+        env:
+          LATEST: ${{ steps.latest.outputs.version }}
+        run: |
+          npm view "opencode-ai@$LATEST" version
 
       - name: Compare versions
         id: compare

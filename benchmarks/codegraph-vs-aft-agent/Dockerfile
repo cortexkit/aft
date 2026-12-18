@@ -40,7 +40,7 @@ ARG OPENCODE_VERSION
 COPY .github/opencode-version.txt /tmp/opencode-version.txt
 RUN OPENCODE_VERSION="${OPENCODE_VERSION:-$(tr -d '[:space:]' < /tmp/opencode-version.txt)}" \
   && if [ -z "$OPENCODE_VERSION" ]; then echo "OPENCODE_VERSION must be set" >&2; exit 1; fi \
-  && curl -fsSL https://opencode.ai/install | bash -s -- --version "$OPENCODE_VERSION" \
+  && npm install -g --prefix /root/.opencode "opencode-ai@$OPENCODE_VERSION" \
   && rm /tmp/opencode-version.txt
 
 RUN npm install -g @colbymchenry/codegraph@0.9.6

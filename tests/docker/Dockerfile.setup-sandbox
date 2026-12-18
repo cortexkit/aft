@@ -47,9 +47,12 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
 RUN curl -fsSL https://bun.sh/install | bash
 ENV PATH="/root/.bun/bin:$PATH"
 
-# OpenCode (official curl|bash install), so the OpenCode setup/doctor path has a
-# real binary to detect and a real ~/.config/opencode to edit.
-RUN curl -fsSL https://opencode.ai/install | bash
+# Install the same pinned OpenCode as the E2E harnesses for setup/doctor.
+COPY .github/opencode-version.txt /tmp/opencode-version.txt
+RUN OPENCODE_VERSION="$(tr -d '[:space:]' < /tmp/opencode-version.txt)" && \
+    if [ -z "$OPENCODE_VERSION" ]; then echo "OpenCode pin is empty" >&2; exit 1; fi && \
+    npm install -g --prefix /root/.opencode "opencode-ai@$OPENCODE_VERSION" && \
+    rm /tmp/opencode-version.txt
 ENV PATH="/root/.opencode/bin:$PATH"
 
 # Pi coding agent, so the Pi setup/doctor path (`--harness pi`) has a real
