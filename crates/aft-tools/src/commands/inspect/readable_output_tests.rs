@@ -314,6 +314,34 @@ fn inspect_python_checker_progress_is_distinct_from_startup() {
 }
 
 #[test]
+fn inspect_swift_xcode_project_gap_renders_the_headline_and_list_line() {
+    let mut payloads = fresh_payloads_for_all_categories();
+    payloads.insert(
+        InspectCategory::Diagnostics,
+        diagnostics(
+            Vec::new(),
+            vec![serde_json::json!({
+                "kind": "uncovered_file",
+                "file": "App.swift",
+                "cause": {"producer": "sourcekit-lsp", "reason_code": "xcode_project_only"},
+            })],
+        ),
+    );
+    let outcome = header_response(&payloads, &Sections::summary_only());
+    let text = outcome.data["text"].as_str().unwrap();
+    let reason =
+        "they belong to an Xcode project; only Swift packages with a Package.swift are checked";
+    let headline = format!("PARTIAL: Swift wasn't checked for errors ({reason}).");
+    let line = format!("- Swift errors: 1 file; {reason}.");
+    assert_eq!(text.lines().next(), Some(headline.as_str()), "{text}");
+    assert_eq!(
+        text.split_once("\nNot checked:\n").map(|(_, gaps)| gaps),
+        Some(line.as_str()),
+        "{text}"
+    );
+}
+
+#[test]
 fn inspect_gap_wording_rolls_up_languages_without_rendering_internal_reasons() {
     let mut payloads = fresh_payloads_for_all_categories();
     let limit = "server not ready: All language-server slots are busy.";
