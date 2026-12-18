@@ -129,7 +129,7 @@ impl AppContext {
                 "next_retry_ms": embedding_backend.next_retry_ms,
                 "paused_until_ms": embedding_backend.paused_until_ms,
                 "backend": config.semantic_backend_label(),
-                "backend_url": config.semantic.base_url.as_deref(),
+                "backend_url": config.semantic.display_base_url(),
                 "model": config.semantic.model.as_str(),
             })
         } else {

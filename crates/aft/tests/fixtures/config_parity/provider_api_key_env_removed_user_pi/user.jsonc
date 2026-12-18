@@ -1,0 +1,14 @@
+{
+  "semantic": {
+    "api_key_env": "EMBED_KEY"
+  },
+  "harnesses": {
+    "pi": {
+      "search": {
+        "rerank": {
+          "api_key_env": "RERANK_KEY"
+        }
+      }
+    }
+  }
+}

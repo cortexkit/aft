@@ -253,6 +253,57 @@ mod tests {
     }
 
     #[test]
+    fn doctor_config_rewrites_provider_env_keys_in_user_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let config_path = home.path().join("cortexkit/aft.jsonc");
+        std::fs::create_dir(config_path.parent().unwrap()).unwrap();
+        let original = r#"{
+          // Keep the provider configuration.
+          "semantic": { "model": "embed", "api_key_env": "EMBED_KEY" },
+          "search": { "rerank": {
+            // Keep the reranker model.
+            "model": "rerank", "api_key_env": "RERANK_KEY",
+          } },
+          "harnesses": { "pi": { "semantic": { "api_key_env": "PI_KEY" } } },
+        }"#;
+        std::fs::write(&config_path, original).unwrap();
+        let user = aft_base::config_resolve::ConfigTier {
+            tier: "user".into(),
+            source: config_path.display().to_string(),
+            doc: original.into(),
+        };
+        let refused = aft_base::config_resolve::resolve_config(&[user]);
+        assert_eq!(refused.errors, [
+            "removed_config_key:semantic.api_key_env; run npx @cortexkit/aft doctor --fix",
+            "removed_config_key:search.rerank.api_key_env; run npx @cortexkit/aft doctor --fix",
+            "removed_config_key:harnesses.pi.semantic.api_key_env; run npx @cortexkit/aft doctor --fix",
+        ]);
+        assert!(
+            !aft_base::config_fix::migrate_user_config_text(original)
+                .unwrap()
+                .changed
+        );
+        let migration = Migration::preview(PinnedDir::open(home.path()).unwrap()).unwrap();
+        assert!(migration.replace().unwrap());
+
+        let current = std::fs::read_to_string(config_path).unwrap();
+        assert!(current.contains("// Keep the provider configuration."));
+        assert!(current.contains("// Keep the reranker model."));
+        assert!(!current.contains("api_key_env"));
+        let plain = aft_base::jsonc_edit::JsoncDocument::parse(&current)
+            .unwrap()
+            .value()
+            .unwrap();
+        assert_eq!(plain["semantic"]["api_key"], "{env:EMBED_KEY}");
+        assert_eq!(plain["search"]["rerank"]["api_key"], "{env:RERANK_KEY}");
+        assert_eq!(
+            plain["harnesses"]["pi"]["semantic"]["api_key"],
+            "{env:PI_KEY}"
+        );
+        assert!(Migration::preview(PinnedDir::open(home.path()).unwrap()).is_none());
+    }
+
+    #[test]
     fn doctor_config_refuses_to_overwrite_a_changed_config() {
         let (home, migration) = prepared();
         let config_path = home.path().join("cortexkit/aft.jsonc");

@@ -849,13 +849,9 @@
           "type": "string"
         },
         "api_key": {
-          "description": "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference.",
+          "description": "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference. In standalone mode, use an {env:NAME} reference instead.",
           "type": "string",
-          "pattern": "^\\{vault:[\\x21-\\x7A\\x7C\\x7E]+\\}$"
-        },
-        "api_key_env": {
-          "description": "Name the environment variable that holds the API key for the embedding provider.",
-          "type": "string"
+          "pattern": "^\\{(vault:[\\x21-\\x7A\\x7C\\x7E]+|env:[A-Za-z_][A-Za-z0-9_]*)\\}$"
         },
         "timeout_ms": {
           "description": "Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches.",
@@ -920,13 +916,9 @@
               "type": "string"
             },
             "api_key": {
-              "description": "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference.",
+              "description": "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference. In standalone mode, use an {env:NAME} reference instead.",
               "type": "string",
-              "pattern": "^\\{vault:[\\x21-\\x7A\\x7C\\x7E]+\\}$"
-            },
-            "api_key_env": {
-              "description": "Name the environment variable that holds the API key for the remote reranking server.",
-              "type": "string"
+              "pattern": "^\\{(vault:[\\x21-\\x7A\\x7C\\x7E]+|env:[A-Za-z_][A-Za-z0-9_]*)\\}$"
             },
             "top_n": {
               "description": "Set how many of the top search results get reordered.",
@@ -1800,13 +1792,9 @@
                 "type": "string"
               },
               "api_key": {
-                "description": "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference.",
+                "description": "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference. In standalone mode, use an {env:NAME} reference instead.",
                 "type": "string",
-                "pattern": "^\\{vault:[\\x21-\\x7A\\x7C\\x7E]+\\}$"
-              },
-              "api_key_env": {
-                "description": "Name the environment variable that holds the API key for the embedding provider.",
-                "type": "string"
+                "pattern": "^\\{(vault:[\\x21-\\x7A\\x7C\\x7E]+|env:[A-Za-z_][A-Za-z0-9_]*)\\}$"
               },
               "timeout_ms": {
                 "description": "Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches.",
@@ -1871,13 +1859,9 @@
                     "type": "string"
                   },
                   "api_key": {
-                    "description": "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference.",
+                    "description": "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference. In standalone mode, use an {env:NAME} reference instead.",
                     "type": "string",
-                    "pattern": "^\\{vault:[\\x21-\\x7A\\x7C\\x7E]+\\}$"
-                  },
-                  "api_key_env": {
-                    "description": "Name the environment variable that holds the API key for the remote reranking server.",
-                    "type": "string"
+                    "pattern": "^\\{(vault:[\\x21-\\x7A\\x7C\\x7E]+|env:[A-Za-z_][A-Za-z0-9_]*)\\}$"
                   },
                   "top_n": {
                     "description": "Set how many of the top search results get reordered.",

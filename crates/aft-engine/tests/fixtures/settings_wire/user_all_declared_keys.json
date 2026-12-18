@@ -67,14 +67,14 @@
   "url_fetch_allow_private": false,
   "semantic": {
     "backend": "openai_compatible", "model": "mock-embed", "base_url": "https://example.invalid",
-    "api_key": "{vault:mock-embed}", "api_key_env": "EXAMPLE",
+    "api_key": "{vault:mock-embed}",
     "timeout_ms": 1000, "query_timeout_ms": 1000, "query_instruction": "Example query",
     "max_batch_size": 4, "max_input_tokens": 32, "max_files": 100
   },
   "search": {
     "rerank": {
       "backend": "remote", "model": "mock-reranker", "endpoint": "https://example.invalid/rerank",
-      "api_key": "{vault:mock-rerank}", "api_key_env": "EXAMPLE", "top_n": 20, "timeout_ms": 1000
+      "api_key": "{vault:mock-rerank}", "top_n": 20, "timeout_ms": 1000
     }
   },
   "auto_update": false,
@@ -115,7 +115,7 @@
       "search": {
         "rerank": {
           "backend": "remote", "model": "mock-harness-reranker", "endpoint": "https://example.invalid/rerank",
-          "api_key": "{vault:mock-harness-rerank}", "api_key_env": "EXAMPLE", "top_n": 20, "timeout_ms": 1000
+          "api_key": "{vault:mock-harness-rerank}", "top_n": 20, "timeout_ms": 1000
         }
       },
       "github": {"read": true, "write": false},

@@ -1051,7 +1051,6 @@ macro_rules! restart_settings {
         $field!("semantic.backend", semantic.backend);
         $field!("semantic.model", semantic.model);
         $field!("semantic.base_url", semantic.base_url);
-        $field!("semantic.api_key_env", semantic.api_key_env);
         $field!("semantic.timeout_ms", semantic.timeout_ms);
         $field!("semantic.max_batch_size", semantic.max_batch_size);
         $field!("semantic.max_input_tokens", semantic.max_input_tokens);
@@ -1359,7 +1358,7 @@ fn classification_is_exhaustive(config: &Config) {
         backend: _,
         model: _,
         base_url: _,
-        api_key_env: _,
+        base_url_template: _,
         api_key: _,
         timeout_ms: _,
         query_timeout_ms: _,

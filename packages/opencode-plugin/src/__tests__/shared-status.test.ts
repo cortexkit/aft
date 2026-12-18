@@ -42,7 +42,7 @@ const baseResponse = Object.freeze({
   semantic: {
     backend: "openai_compatible",
     model: "text-embedding-3-small",
-    api_key_env: "AFT_SEMANTIC_KEY",
+    api_key: "{env:AFT_SEMANTIC_KEY}",
   },
 });
 
@@ -133,7 +133,7 @@ describe("coerceAftStatus", () => {
 
     expect(status.semantic_index.backend).toBe("openai_compatible");
     expect(status.semantic_index.model).toBe("text-embedding-3-small");
-    expect(status.semantic_index).not.toHaveProperty("api_key_env");
+    expect(status.semantic_index).not.toHaveProperty("api_key");
   });
 
   test("opencode_status_snapshot_includes_compression_passthrough", () => {

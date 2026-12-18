@@ -1795,6 +1795,28 @@ describe("loadAftConfig", () => {
     ).toEqual({ backend: "synapse", model: "gte-modernbert-base-f16" });
   });
 
+  test("keeps user provider references and ignores project provider references", () => {
+    const fixture = createConfigFixture();
+    const semantic = { base_url: "{env:EMBEDDING_URL}/v1", api_key: "{env:EMBEDDING_KEY}" };
+    const rerank = { endpoint: "{env:RERANK_URL}", api_key: "{env:RERANK_KEY}" };
+    writeFileSync(fixture.userConfigPath, JSON.stringify({ semantic, search: { rerank } }));
+    writeFileSync(
+      fixture.projectConfigPath,
+      JSON.stringify({
+        semantic: { base_url: "{env:OTHER_URL}", api_key: "{env:OTHER_KEY}" },
+        search: { rerank: { endpoint: "{env:OTHER_URL}", api_key: "{env:OTHER_KEY}" } },
+      }),
+    );
+    const config = JSON.parse(
+      runConfigLoader(fixture.projectDirectory, {
+        HOME: fixture.home,
+        XDG_CONFIG_HOME: fixture.xdgConfigHome,
+      }).stdout,
+    );
+    expect(config.semantic).toEqual(semantic);
+    expect(config.search.rerank).toEqual(rerank);
+  });
+
   test("accepts formatter_timeout_secs in Pi config schema", () => {
     expect(AftConfigSchema.parse({ formatter_timeout_secs: 7 }).formatter_timeout_secs).toBe(7);
     expect(AftConfigSchema.safeParse({ formatter_timeout_secs: 0 }).success).toBe(false);

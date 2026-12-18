@@ -199,7 +199,7 @@ pub(super) fn open_semantic(
             fingerprint.is_none()
                 && config.backend == crate::config::SemanticBackend::OpenAiCompatible
         })
-        .and_then(|key| key.held().ok()?.upgrade());
+        .and_then(|key| key.vault()?.held().ok()?.upgrade());
     let vault_pending =
         || vault_key.as_ref().and_then(|key| key.cached_failure()) == Some(ReadError::Unavailable);
     if vault_pending() {
