@@ -23,12 +23,9 @@ const EXTENDED_MARKER_WAIT_FILE: &str = ".git/aft-test-extended-bash-marker-wait
 // Shared by both Git queries, including process startup and pipe collection.
 const GIT_CAPTURE_LIMIT: Duration = Duration::from_secs(1);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
-    /// Lets a correctness test give the git before-image capture an ample
-    /// budget on its own thread, so a loaded runner's slow git startup cannot
-    /// turn the result into the over-budget path the test is not about.
-    pub(crate) static TEST_GIT_CAPTURE_BUDGET: std::cell::Cell<Option<Duration>> =
+    static TEST_GIT_CAPTURE_BUDGET: std::cell::Cell<Option<Duration>> =
         const { std::cell::Cell::new(None) };
 }
 const HEADER: &str =
@@ -1047,10 +1044,8 @@ impl GitStart {
             .filter(|value| *value <= 30_000)
             .map(Duration::from_millis)
             .unwrap_or(budget);
-        #[cfg(test)]
-        let budget = TEST_GIT_CAPTURE_BUDGET
-            .with(|slot| slot.get())
-            .unwrap_or(budget);
+        #[cfg(any(test, feature = "test-support"))]
+        let budget = TEST_GIT_CAPTURE_BUDGET.get().unwrap_or(budget);
         Self::read_with_git(root, budget, |directory, args, deadline| {
             crate::git_revision::bounded_git_bytes(directory, args, deadline, MAX_REPORT_BYTES)
         })
