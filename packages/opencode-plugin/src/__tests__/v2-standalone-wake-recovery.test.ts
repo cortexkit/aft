@@ -4,7 +4,8 @@ import type {
   AftTransportFactoryOptions,
   BashCompletedPayload,
 } from "@cortexkit/aft-bridge";
-import { Effect, Exit, Scope } from "effect";
+import { Clock, Effect, Exit, Scope } from "effect";
+import { TestClock } from "effect/testing";
 import { makeServerEffect } from "../entry/server-runtime.mjs";
 import { __resetV2WakeRoutesForTests } from "../wakes/runtime-consumer.js";
 import type { V2SessionSyntheticInput } from "../wakes/session-delivery.js";
@@ -96,7 +97,11 @@ function registry() {
 
 type SessionLookup = (id: string) => Effect.Effect<{ location: typeof location }, unknown>;
 
-async function start(tasks: ReturnType<typeof registry>, lookup?: SessionLookup) {
+async function start(
+  tasks: ReturnType<typeof registry>,
+  lookup?: SessionLookup,
+  { fakeTime = false } = {},
+) {
   const synthetic: V2SessionSyntheticInput[] = [];
   const lookups: string[] = [];
   const scope = await Effect.runPromise(Scope.make());
@@ -134,8 +139,20 @@ async function start(tasks: ReturnType<typeof registry>, lookup?: SessionLookup)
     startLiveConfigReload: () => ({ stop: () => {} }),
     buildToolMap: () => ({}),
   });
-  await Effect.runPromise(effect(host).pipe(Effect.provideService(Scope.Scope, scope)));
-  return { lookups, synthetic, stop: () => Effect.runPromise(Scope.close(scope, Exit.void)) };
+  const clock = fakeTime
+    ? await Effect.runPromise(TestClock.make().pipe(Effect.provideService(Scope.Scope, scope)))
+    : undefined;
+  const scoped = effect(host).pipe(Effect.provideService(Scope.Scope, scope));
+  await Effect.runPromise(clock ? scoped.pipe(Effect.provideService(Clock.Clock, clock)) : scoped);
+  return {
+    lookups,
+    synthetic,
+    advanceTime: (ms: number) => {
+      if (!clock) throw new Error("Runtime has no test clock");
+      return Effect.runPromise(clock.adjust(ms));
+    },
+    stop: () => Effect.runPromise(Scope.close(scope, Exit.void)),
+  };
 }
 
 async function until(condition: () => boolean, timeoutMS = 2000) {
@@ -282,6 +299,25 @@ test("OpenCode 2 standalone startup checks for completions restored by deferred 
     tasks.setReplayPending(false);
     await until(() => tasks.acked.includes("replayed"));
     expect(runtime.synthetic.map((wake) => wake.sessionID)).toEqual(["replayed"]);
+  } finally {
+    await runtime.stop();
+  }
+});
+
+test("OpenCode 2 standalone wakes for completions replayed past the startup window", async () => {
+  const tasks = registry();
+  tasks.setReplayPending(true);
+  const runtime = await start(tasks, undefined, { fakeTime: true });
+  try {
+    await runtime.advanceTime(60_000);
+    expect(runtime.synthetic).toEqual([]);
+
+    // The directory becomes readable only after the old polling deadline.
+    // Replay queues the completion without a bridge push or a host prompt.
+    await tasks.finish("late", false);
+    tasks.setReplayPending(false);
+    await runtime.advanceTime(180_000);
+    expect(runtime.synthetic.map((wake) => wake.sessionID)).toEqual(["late"]);
   } finally {
     await runtime.stop();
   }
