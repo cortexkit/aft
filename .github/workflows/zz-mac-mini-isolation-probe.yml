@@ -1,0 +1,12 @@
+# Throwaway probe (18 Dec 2026): a pull_request run must not be able to use the
+# mac-mini self-hosted runner group, which is limited to named workflows on main.
+# Expected: the job waits for a runner and never starts. Removed after the check.
+name: Mac mini isolation probe
+on: pull_request
+permissions: {}
+jobs:
+  probe:
+    runs-on: [self-hosted, mac-mini]
+    timeout-minutes: 3
+    steps:
+      - run: echo "a pull_request run reached the mac-mini runner"
