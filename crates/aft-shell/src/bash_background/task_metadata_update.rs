@@ -40,6 +40,7 @@ where
         let runner_reminder_elapsed_ms = original
             .runner_reminder_elapsed_ms
             .max(metadata.runner_reminder_elapsed_ms);
+        let runner_reminder_sends = std::mem::take(&mut metadata.runner_reminder_sends);
         metadata = original;
         metadata.lifecycle_scope = lifecycle_scope;
         metadata.completion_delivered = completion_delivered;
@@ -49,6 +50,7 @@ where
         metadata.runner_completion_delivery = runner_completion_delivery;
         metadata.runner_notice_policy = runner_notice_policy;
         metadata.runner_reminder_elapsed_ms = runner_reminder_elapsed_ms;
+        metadata.runner_reminder_sends = runner_reminder_sends;
         metadata.schema_version = SCHEMA_VERSION;
     }
     write_task_at(task, &metadata)?;
