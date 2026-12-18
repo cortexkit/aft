@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "The LSP applicability walk log distinguishes cache misses; the heap probe found that keeping all bound snapshots would exceed the memory threshold, so retention and search ranking are unchanged."
+}
