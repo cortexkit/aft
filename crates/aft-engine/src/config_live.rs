@@ -228,7 +228,7 @@ impl ConfigLiveState {
             .collect()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn project_fallback_file_for_test(&self) -> Option<PathBuf> {
         self.watches
             .lock()
@@ -237,7 +237,7 @@ impl ConfigLiveState {
             .map(|watch| watch.file().to_path_buf())
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn project_watcher_sees_config_for_test(&self) -> bool {
         self.project_watcher_sees_config.load(Ordering::Acquire)
     }
@@ -2044,7 +2044,7 @@ pub fn request_reload_for_roots(roots: &[Arc<AppContext>]) {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub(crate) fn staged_sources_empty_for_test() -> bool {
     STAGED_SOURCES.with(|slot| slot.borrow().is_none())
 }

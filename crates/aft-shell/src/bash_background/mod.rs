@@ -505,7 +505,9 @@ thread_local! {
 
 /// Overrides only the receipt's clock on this thread, leaving other startups
 /// and the real process/persistence path untouched.
-#[cfg(any(test, feature = "test-support"))]
+// Only the test-support bridge sets the commit clock; no test in this crate
+// calls it directly, so plain test builds leave it unused.
+#[cfg(feature = "test-support")]
 pub(crate) fn with_spawn_commit_time_for_test<T>(
     now: std::time::Instant,
     run: impl FnOnce() -> T,
@@ -1836,7 +1838,7 @@ pub fn spawn_with_secrets(
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(feature = "test-support", all(test, unix)))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn(
     request_id: &str,

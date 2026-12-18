@@ -31,7 +31,7 @@ thread_local! {
 }
 
 /// Runs `run` with creation of `worker` threads refused on this test thread.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(feature = "test-support", all(test, unix)))]
 pub(crate) fn with_refusal<T>(worker: Worker, run: impl FnOnce() -> T) -> T {
     struct Reset(Option<Worker>);
     impl Drop for Reset {

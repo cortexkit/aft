@@ -293,7 +293,9 @@ impl BgTaskRegistry {
         fs::read_dir(storage.join("bash-tasks"))
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    // Only the test-support bridge resets these counters; no test in this
+    // crate calls it directly, so plain test builds leave it unused.
+    #[cfg(feature = "test-support")]
     pub(crate) fn reset_task_access_work(&self) {
         self.inner
             .task_access_work
@@ -309,7 +311,8 @@ impl BgTaskRegistry {
             .store(0, Ordering::Relaxed);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    // Only the test-support bridge reads these counters; see above.
+    #[cfg(feature = "test-support")]
     pub(crate) fn task_access_work(&self) -> (usize, usize, usize) {
         let work = &self.inner.task_access_work;
         (

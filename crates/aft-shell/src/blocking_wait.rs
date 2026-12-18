@@ -225,7 +225,9 @@ impl ReplyBudget {
     /// A test driving Tokio time must use that same clock for expiry, not just
     /// for scheduler wakeups. Opt in per budget so native-clock suspend tests
     /// and other calls keep their independent time sources.
-    #[cfg(any(test, feature = "test-support"))]
+    // Only the test-support bridge selects these clocks; in-crate tests use
+    // the suspend clock below, so plain test builds leave these unused.
+    #[cfg(feature = "test-support")]
     pub(crate) fn with_runtime_clock(mut self) -> Self {
         self.clock.awake = tokio::time::Instant::now().into_std();
         self.clock.base_now = Some(|_| tokio::time::Instant::now().into_std());
@@ -233,7 +235,8 @@ impl ReplyBudget {
     }
 
     /// Drive elapsed time explicitly when a call spans Tokio and executor threads.
-    #[cfg(any(test, feature = "test-support"))]
+    // Only the test-support bridge selects this clock; see above.
+    #[cfg(feature = "test-support")]
     pub(crate) fn with_manual_clock(
         mut self,
         elapsed_ms: &'static std::sync::atomic::AtomicU64,

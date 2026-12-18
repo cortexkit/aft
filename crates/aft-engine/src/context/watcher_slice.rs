@@ -299,7 +299,7 @@ impl AppContext {
         *self.watcher_runtime_identity.lock() = Some(WatcherRuntimeIdentity {
             root,
             gitignore_generation,
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(feature = "test-support")]
             thread_id: _thread_id,
         });
         true

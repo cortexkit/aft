@@ -209,7 +209,7 @@ impl AppContext {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) async fn await_watcher_gap_rescan_for_test(&self) {
         while self.watcher_gap_pending() {
             let cleared = self.watcher_gap.cleared.notified();

@@ -1495,6 +1495,7 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
             "unit-linux-nextest", "unit-linux-nextest-2", "unit-linux-nextest-3",
             "unit-linux-native-inputs", "unit-linux-default-guards",
             "unit-linux-archive-probes", "unit-linux-inventory-proof",
+            "unit-linux-windows-gnu-check",
         })
         check = next(step for step in summary["steps"] if "needs" in step.get("env", {}).get("NEEDS", ""))
         self.assertIn("result", check["run"])
