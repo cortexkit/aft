@@ -3,6 +3,28 @@
 use super::*;
 use std::process::Stdio;
 
+pub(super) mod gh_config;
+
+pub(super) fn check_host() -> Result<(), &'static str> {
+    if std::env::var_os("GH_HOST").is_some_and(|host| !host.to_str().is_some_and(bare_hostname)) {
+        return Err("GitHub command refused: unset GH_HOST or set it to a bare hostname");
+    }
+    Ok(())
+}
+
+pub(super) fn bare_hostname(value: &str) -> bool {
+    !value.is_empty()
+        && value.trim_end_matches('.').split('.').all(|label| {
+            !label.is_empty()
+                && label.as_bytes()[0].is_ascii_alphanumeric()
+                && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+        && !value.ends_with("..")
+}
+
 /// True when the operator asked to run administration under their own `gh`.
 pub(super) fn operator_bypass_requested() -> bool {
     std::env::var_os("GH_SHIM_BYPASS").as_deref() == Some(OsStr::new("operator"))
@@ -157,11 +179,11 @@ fn delegate_allowed(guard: Option<&manifest_guard::ManifestGuard<'_>>, args: &[O
         );
     };
     let execute = |args: &[OsString]| {
-        if environment_admin::targets_secret(args) {
-            quiet_secret_gh(real_gh, args)
-        } else {
-            exec_real_gh(real_gh, args)
-        }
+        execute_gh(
+            real_gh,
+            args,
+            guard.is_some() && operator_bypass_requested(),
+        )
     };
     // The ticket lookup can wait on the daemon while policy changes.
     // Recheck the routing manifest and its pinned signing key just before execution.
@@ -171,23 +193,42 @@ fn delegate_allowed(guard: Option<&manifest_guard::ManifestGuard<'_>>, args: &[O
     }
 }
 
-fn quiet_secret_gh(real_gh: PathBuf, args: &[OsString]) -> i32 {
-    // stdin goes straight to gh. Do not surface even failure output: an
-    // upstream diagnostic or debug dump could include the input value.
-    match Command::new(real_gh)
-        .args(args)
-        .env_remove("GH_DEBUG")
-        .env_remove("DEBUG")
-        .env("GH_PROMPT_DISABLED", "1")
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
+fn execute_gh(real_gh: PathBuf, args: &[OsString], isolate_config: bool) -> i32 {
+    let mut command = Command::new(real_gh);
+    command.args(args);
+    let quiet = environment_admin::targets_secret(args);
+    if quiet {
+        // stdin goes straight to gh. An upstream diagnostic or debug dump
+        // could include the input, so suppress both output streams.
+        command
+            .env_remove("GH_DEBUG")
+            .env_remove("DEBUG")
+            .env("GH_PROMPT_DISABLED", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    }
+    let status = if isolate_config {
+        let Ok(snapshot) = gh_config::Snapshot::new() else {
+            return refuse(
+                RefusalCode::Unclassified,
+                "operator bypass refused: the shim could not prepare an alias-free gh configuration",
+            );
+        };
+        snapshot.configure(&mut command);
+        wait_with_snapshot(&mut command, &snapshot)
+    } else if quiet {
+        command.status()
+    } else {
+        return exec_real_gh(command);
+    };
+    if !quiet {
+        return render_exit_status(status);
+    }
+    match status {
         Ok(status) if status.success() => 0,
         Ok(status) => {
             eprintln!("gh-shim: upstream gh failed to set the environment secret; its output was suppressed to protect the secret value");
-            status.code().unwrap_or(1)
+            exit_code(status)
         }
         Err(_) => refuse(
             RefusalCode::NoRealGh,
@@ -196,10 +237,44 @@ fn quiet_secret_gh(real_gh: PathBuf, args: &[OsString]) -> i32 {
     }
 }
 
+fn wait_with_snapshot(
+    command: &mut Command,
+    snapshot: &gh_config::Snapshot,
+) -> std::io::Result<std::process::ExitStatus> {
+    // Keep gh in the foreground process group with the same stdio and TTY.
+    // Waiting instead of exec lets the shim remove the snapshot after gh exits.
+    let mut child = snapshot.spawn(command)?;
+    loop {
+        snapshot.forward_signals(&child, false);
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status
+            .code()
+            .or_else(|| status.signal().map(|signal| 128 + signal))
+            .unwrap_or(1)
+    }
+    #[cfg(not(unix))]
+    status.code().unwrap_or(1)
+}
+
 #[cfg(unix)]
-fn exec_real_gh(real_gh: PathBuf, args: &[OsString]) -> i32 {
+fn exec_real_gh(mut command: Command) -> i32 {
     use std::os::unix::process::CommandExt;
-    let error = Command::new(real_gh).args(args).exec();
+    let error = command.exec();
     // `exec` returns only on failure; a candidate can disappear after the PATH scan.
     refuse(
         RefusalCode::NoRealGh,
@@ -208,9 +283,13 @@ fn exec_real_gh(real_gh: PathBuf, args: &[OsString]) -> i32 {
 }
 
 #[cfg(not(unix))]
-fn exec_real_gh(real_gh: PathBuf, args: &[OsString]) -> i32 {
-    match Command::new(real_gh).args(args).status() {
-        Ok(status) => status.code().unwrap_or(1),
+fn exec_real_gh(mut command: Command) -> i32 {
+    render_exit_status(command.status())
+}
+
+fn render_exit_status(status: std::io::Result<std::process::ExitStatus>) -> i32 {
+    match status {
+        Ok(status) => exit_code(status),
         Err(error) => refuse(
             RefusalCode::NoRealGh,
             &format!("unable to exec upstream gh: {error}"),
