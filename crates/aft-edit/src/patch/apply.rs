@@ -304,12 +304,12 @@ pub fn apply_update_chunks_reporting(
         result.splice(start_idx..start_idx + old_len, new_segment);
     }
 
-    // Append the terminator sentinel from the tracked flag instead of inferring it
-    // from the last line's emptiness: a real trailing empty line left behind by a
-    // file ending in two newlines looks exactly like the sentinel, and declining to
-    // push in that case would eat one terminal newline. Files that lacked a trailing
-    // newline keep the historical policy of being normalized to newline-terminated.
-    if had_trailing_newline || result.last().is_none_or(|line| !line.is_empty()) {
+    // Restore the original file's terminator sentinel without inferring one from
+    // the patched lines. A replacement or append can change the last line's text,
+    // but must not add a final newline to a file that did not have one. When the
+    // original ended in two newlines, its real trailing empty line is already in
+    // the buffer and remains distinct from this sentinel.
+    if had_trailing_newline {
         result.push(String::new());
     }
 
@@ -680,7 +680,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_and_unterminated_files_follow_dominant_newline_policy() {
+    fn mixed_files_follow_dominant_newline_policy() {
         let mixed = apply_update_chunks(
             "alpha\r\nold\nomega\r\n",
             "src/mixed.txt",
@@ -688,11 +688,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mixed.as_bytes(), b"alpha\r\nnew\r\nomega\r\n");
+    }
 
-        let unterminated =
+    #[test]
+    fn unterminated_multiline_updates_and_appends_keep_missing_final_newline() {
+        let replacement = apply_update_chunks(
+            "alpha\nold",
+            "src/multiline.txt",
+            &[chunk(&["old"], &["new", "omega"])],
+        )
+        .unwrap();
+        assert_eq!(replacement.as_bytes(), b"alpha\nnew\nomega");
+
+        let append = apply_update_chunks(
+            "alpha\nomega",
+            "src/append.txt",
+            &[chunk(&[], &["inserted"])],
+        )
+        .unwrap();
+        assert_eq!(append.as_bytes(), b"alpha\nomega\ninserted");
+    }
+
+    #[test]
+    fn unterminated_crlf_update_keeps_crlf_without_final_newline() {
+        let result =
             apply_update_chunks("alpha\r\nold", "src/crlf.txt", &[chunk(&["old"], &["new"])])
                 .unwrap();
-        assert_eq!(unterminated.as_bytes(), b"alpha\r\nnew\r\n");
+        assert_eq!(result.as_bytes(), b"alpha\r\nnew");
     }
 
     #[test]
@@ -711,7 +733,7 @@ mod tests {
             (
                 "alpha\nold",
                 chunk(&["old"], &["new"]),
-                b"alpha\nnew\n".as_slice(),
+                b"alpha\nnew".as_slice(),
             ),
         ];
 
@@ -744,14 +766,14 @@ mod tests {
     }
 
     #[test]
-    fn update_normalizes_unterminated_file_to_newline_terminated() {
-        // Policy preserved from before the terminal-newline fix: apply_patch already
-        // normalized files without a trailing newline to newline-terminated output
-        // (see mixed_and_unterminated_files_follow_dominant_newline_policy), so the
-        // missing newline is deliberately added rather than preserved.
-        let result =
-            apply_update_chunks("alpha", "src/bare.txt", &[chunk(&["alpha"], &["beta"])]).unwrap();
-        assert_eq!(result.as_bytes(), b"beta\n");
+    fn update_preserves_unterminated_single_line_json() {
+        let result = apply_update_chunks(
+            r#"{"value":"old"}"#,
+            "src/single.json",
+            &[chunk(&[r#"{"value":"old"}"#], &[r#"{"value":"new"}"#])],
+        )
+        .unwrap();
+        assert_eq!(result.as_bytes(), br#"{"value":"new"}"#);
     }
 
     #[test]
