@@ -78,6 +78,31 @@ fn bash_changed_files_flush_inherits_reply_budget_before_spawn_and_clears_on_han
 
 #[test]
 fn bash_changed_files_diff_inherits_shell_launch_read_denies() {
+    // Test the launch read policy, not how quickly Git starts on a busy runner.
+    let report = changed_files_with_launch_read_denies(Duration::from_secs(30));
+    assert!(
+        report
+            .files
+            .iter()
+            .all(|file| file.diff.is_none() && file.reason.as_deref() == Some(NOT_SHOWN_TEXT)),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn bash_changed_files_expired_git_capture_lists_paths_without_diffs() {
+    let report = changed_files_with_launch_read_denies(Duration::ZERO);
+    assert!(report.text.contains(GIT_UNAVAILABLE_TEXT), "{report:?}");
+    assert!(
+        report
+            .files
+            .iter()
+            .all(|file| file.diff.is_none() && file.reason.is_none()),
+        "{report:?}"
+    );
+}
+
+fn changed_files_with_launch_read_denies(git_budget: Duration) -> bash_changed_files::Report {
     let root = repo();
     let storage = tempfile::tempdir().unwrap();
     let secret = root.path().join("environment-secret.txt");
@@ -106,7 +131,9 @@ fn bash_changed_files_diff_inherits_shell_launch_read_denies() {
         launcher_path: PathBuf::from("unused-test-launcher"),
         task_launcher: None,
     };
-    let capture = bash_changed_files::start_for_spawn(&ctx, "read-floor-test", &plan).unwrap();
+    let capture = with_git_capture_budget(git_budget, || {
+        bash_changed_files::start_for_spawn(&ctx, "read-floor-test", &plan).unwrap()
+    });
     std::fs::write(
         root.path().join("credential-prefix.toml"),
         "PREFIX_SECRET_MUST_NOT_APPEAR\n",
@@ -121,21 +148,17 @@ fn bash_changed_files_diff_inherits_shell_launch_read_denies() {
         );
     }
     let report = capture.report_for_test();
-    assert_eq!(report.files.len(), 2);
-    assert!(
-        report
-            .files
-            .iter()
-            .all(|file| file.diff.is_none() && file.reason.as_deref() == Some(NOT_SHOWN_TEXT)),
-        "{report:?}"
-    );
+    assert_eq!(report.files.len(), 2, "{report:?}");
     assert!(!serde_json::to_string(report)
         .unwrap()
         .contains("SECRET_MUST_NOT_APPEAR"));
+    report.clone()
 }
 use crate::bash_changed_files::{self, BudgetGuard};
 use crate::config::BashChangedFiles;
-use aft_shell::bash_changed_files::test_fixture::{event, repo, NOT_SHOWN_TEXT, OVERFLOW_TEXT};
+use aft_shell::bash_changed_files::test_fixture::{
+    event, repo, with_git_capture_budget, GIT_UNAVAILABLE_TEXT, NOT_SHOWN_TEXT, OVERFLOW_TEXT,
+};
 use aft_shell::test_bridge::SpawnReceiptTestExt as _;
 use notify::event::CreateKind;
 use std::path::PathBuf;
