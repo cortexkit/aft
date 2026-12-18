@@ -796,7 +796,7 @@ impl SpawnPlan {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(feature = "test-support", all(test, unix)))]
     pub(crate) fn refused_for_test(code: &'static str) -> Self {
         Self::Refused {
             code,
@@ -4930,7 +4930,7 @@ pub(crate) mod launcher_fixture;
 #[cfg(all(unix, any(test, feature = "test-hooks")))]
 pub use launcher_fixture::install_sandbox_launcher_for_test;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(feature = "test-support", all(test, unix)))]
 pub(crate) fn with_spawn_plan_for_test<R>(plan: SpawnPlan, run: impl FnOnce() -> R) -> R {
     struct PlanScope(Option<SpawnPlan>);
 

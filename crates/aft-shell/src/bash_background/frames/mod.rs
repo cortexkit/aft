@@ -148,7 +148,9 @@ static HOOKS: OnceLock<Hooks> = OnceLock::new();
 pub fn register(hooks: Hooks) {
     let _ = HOOKS.set(hooks);
 }
-#[cfg(any(test, feature = "test-support"))]
+// Only the test-support bridge re-exports this; no test in this crate
+// calls it directly, so plain test builds leave it unused.
+#[cfg(feature = "test-support")]
 pub(crate) fn registered() -> bool {
     HOOKS.get().is_some()
 }
