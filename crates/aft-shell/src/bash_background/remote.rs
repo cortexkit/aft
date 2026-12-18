@@ -2,6 +2,8 @@
 #[cfg(unix)]
 #[path = "remote/admission.rs"]
 mod admission;
+#[cfg(all(unix, test))]
+use admission::{admission_progress_detail, admission_progress_line};
 #[cfg(unix)]
 #[path = "remote/disclosures.rs"]
 mod disclosures;
@@ -1077,60 +1079,6 @@ pub struct RemoteProgress {
     pub phase: RemotePhase,
 }
 
-#[cfg(unix)]
-fn admission_progress_detail(detail: &str) -> String {
-    const MAX_DETAIL_CHARS: usize = 120;
-    let single_line: String = detail
-        .chars()
-        .map(|character| {
-            if character.is_control() || matches!(character, '\u{2028}' | '\u{2029}') {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect();
-    let normalized = single_line.split_whitespace().collect::<Vec<_>>().join(" ");
-    // Mask complete credentials before a display cut could split their shape.
-    let redacted = crate::log_redact::aft_redactor(&normalized);
-    if redacted.chars().count() <= MAX_DETAIL_CHARS {
-        return redacted.into_owned();
-    }
-    let (boundary, _) = redacted.char_indices().nth(MAX_DETAIL_CHARS - 1).unwrap();
-    format!("{}…", &redacted[..boundary])
-}
-
-#[cfg(unix)]
-fn queue_wait_progress_ms(progress: &exec::types::Progress) -> Option<u64> {
-    matches!(progress.phase(), exec::types::ProgressPhase::QueueWait)
-        .then(|| progress.phase_elapsed_ms())
-}
-
-#[cfg(unix)]
-fn admission_progress_line(progress: &exec::types::Progress) -> Option<String> {
-    use exec::types::ProgressPhase;
-    if let Some(elapsed_ms) = queue_wait_progress_ms(progress) {
-        return Some(RemotePhase::QueueWait { elapsed_ms }.describe());
-    }
-    let step = match progress.phase() {
-        ProgressPhase::Upload => "uploading its files".to_owned(),
-        ProgressPhase::PlacementWait => "waiting for a free build host".to_owned(),
-        ProgressPhase::Connect => "connecting to its build host".to_owned(),
-        _ => return None,
-    };
-    let elapsed =
-        crate::lsp::manager::format_retry_delay(Duration::from_millis(progress.phase_elapsed_ms()));
-    let detail = progress
-        .detail()
-        .map(admission_progress_detail)
-        .filter(|detail| !detail.is_empty())
-        .map(|detail| format!(": {detail}"))
-        .unwrap_or_default();
-    Some(format!(
-        "The remote job is {step} ({elapsed} so far){detail}."
-    ))
-}
-
 impl RemoteProgress {
     pub(crate) fn of(remote: &RemoteTask) -> Self {
         Self {
@@ -1362,6 +1310,7 @@ impl TaskSink {
                 ..OutputProgress::of(&remote)
             },
             last_progress_persist: Instant::now(),
+            last_queue_wait_write: None,
             sent_at: None,
             #[cfg(any(test, feature = "test-support"))]
             progress_clock: None,
@@ -1690,57 +1639,7 @@ impl OutputSink for TaskSink {
     }
 
     fn admission_progress(&mut self, progress: &exec::types::Progress) {
-        let queue_wait_ms = queue_wait_progress_ms(progress);
-        let connecting = matches!(progress.phase(), ProgressPhase::Connect);
-        if progress.job_id().is_some() || queue_wait_ms.is_some() || connecting {
-            let mut db = DeferredDbWrites::new(&self.registry, &self.task);
-            if let Ok(mut state) = self.task.lock_state() {
-                let mut changed = false;
-                if let Some(job_id) = progress.job_id().map(|id| id.to_string()) {
-                    // Display a job id before acceptance without marking the
-                    // job accepted or changing the execution retry state.
-                    if state.metadata.shell_remote_job_id.as_ref() != Some(&job_id) {
-                        state.metadata.shell_remote_job_id = Some(job_id);
-                        changed = true;
-                    }
-                }
-                if let Some(remote) = state.metadata.remote.as_mut() {
-                    if connecting && !remote.host_connect_seen {
-                        remote.host_connect_seen = true;
-                        changed = true;
-                    }
-                    if queue_wait_ms.is_some()
-                        && remote.terminal.is_none()
-                        && remote.queue_wait_ms != queue_wait_ms
-                    {
-                        remote.queue_wait_ms = queue_wait_ms;
-                        changed = true;
-                    }
-                }
-                if changed {
-                    if let Err(error) =
-                        self.registry
-                            .persist_task_locked(&self.task, &state.metadata, &mut db)
-                    {
-                        log::warn!("could not persist remote admission progress: {error}");
-                    }
-                }
-            }
-        }
-        let Some(note) = admission_progress_line(progress) else {
-            return;
-        };
-        let Ok(mut state) = self.task.state.lock() else {
-            return;
-        };
-        if !state.metadata.is_terminal()
-            && state.metadata.remote.as_ref().is_some_and(|r| !r.accepted)
-        {
-            // Replace, never append: pre-acceptance status is ephemeral and is
-            // not output, a resume checkpoint, or execution evidence.
-            state.remote_admission_note = Some(note);
-            self.task.publish_runon_launch_state(&state);
-        }
+        self.update_admission_progress(progress);
     }
     fn accepted(&mut self, accepted: &Accepted) -> io::Result<()> {
         // Measure receipt before local persistence adds its own latency. An

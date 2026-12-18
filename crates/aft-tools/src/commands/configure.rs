@@ -250,7 +250,13 @@ fn delay_configure_deferred_walk_for_test() {
 }
 
 #[cfg(test)]
+thread_local! {
+    static CONFIGURE_WARNING_DISCOVERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 fn signal_configure_deferred_walk_start_for_test() {
+    CONFIGURE_WARNING_DISCOVERIES.with(|count| count.set(count.get() + 1));
     let Some(path) = std::env::var_os("AFT_TEST_CONFIGURE_DEFERRED_WALK_START_FILE") else {
         return;
     };
@@ -2001,6 +2007,8 @@ struct ConfigureWarningWork {
 
 #[path = "configure/installer_warnings.rs"]
 mod installer_warnings;
+#[path = "configure/warning_discovery.rs"]
+mod warning_discovery;
 
 impl ConfigureWarningWork {
     fn is_current(&self) -> bool {
@@ -2009,58 +2017,7 @@ impl ConfigureWarningWork {
 
     #[cfg(test)]
     fn run(self, boundary: impl FnMut(WarningBoundary)) {
-        let _ = self.run_with_follow_up(boundary);
-    }
-
-    /// The root's source files, which the warnings need by path only (their
-    /// language and the folders above them). The root's bound index-store
-    /// checkout lists them without touching the disk once it has published;
-    /// otherwise the root is walked, until a newer configure supersedes this
-    /// one. Configure can run before the checkout publishes, so the first
-    /// configure of a new root usually walks.
-    fn visit_source_paths(
-        &self,
-        mut visit: impl FnMut(&Path),
-        #[cfg(test)] boundary: &mut impl FnMut(WarningBoundary),
-    ) {
-        let miss = match crate::inspect::data_sources::bound_inventory(&self.root) {
-            Ok(inventory) => {
-                #[cfg(test)]
-                boundary(WarningBoundary::BufferedSourcePaths(
-                    inventory.sources.len(),
-                ));
-                for path in inventory.sources {
-                    visit(&path);
-                }
-                return;
-            }
-            Err(miss) => miss,
-        };
-        let started = Instant::now();
-        let flag = self.generation_flag.clone();
-        let generation = self.generation;
-        let mut files = 0;
-        for path in crate::callgraph::walk_project_files_while(
-            &self.root,
-            if crate::data_layer::read_fence::active() {
-                crate::project_walk::IgnoreFileAccess::Fenced
-            } else {
-                crate::project_walk::IgnoreFileAccess::Allowed
-            },
-            move || flag.load(Ordering::SeqCst) == generation,
-        ) {
-            files += 1;
-            visit(&path);
-        }
-        #[cfg(test)]
-        boundary(WarningBoundary::BufferedSourcePaths(0));
-        slog_info!(
-            "configure warning files walked: reason={} files={} ms={} root={}",
-            miss.as_str(),
-            files,
-            started.elapsed().as_millis(),
-            crate::logging::normalize_index_root(&self.root)
-        );
+        let _ = self.run_with_discovery(None, boundary);
     }
 }
 
@@ -4072,10 +4029,11 @@ fn handle_configure_inner(
             tx: warning_tx,
             session_id: session_id_for_bg.clone(),
         };
+        let discovery = warning_discovery::slot(&work, ctx);
         let run_deferred_walk = move || {
             log_ctx::with_session(session_id_for_bg, || {
                 delay_configure_deferred_walk_for_test();
-                if let Some(held) = work.run_with_follow_up(|_| {}) {
+                if let Some(held) = work.run_with_discovery(Some(discovery), |_| {}) {
                     app.observe_lsp_install(held.deliver(warning_route));
                 }
             });
@@ -8730,6 +8688,151 @@ mod tests {
         let frame =
             wait_for_configure_warnings(&ctx, ctx.configure_generation(), Duration::from_secs(30));
         assert_eq!(frame.frame_type, "configure_warnings");
+    }
+
+    #[test]
+    fn configure_repeated_full_binds_reuse_warning_discovery() {
+        use super::{log_ctx, CONFIGURE_WARNING_DISCOVERIES};
+
+        let _env_guard = configure_env_lock();
+        let _disable_watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "1");
+        let _sync_walk =
+            EnvVarGuard::set("AFT_TEST_CONFIGURE_FORCE_SYNCHRONOUS_DEFERRED_WALK", "1");
+        let root = tempfile::tempdir().unwrap();
+        init_git_fixture(root.path());
+        for n in 0..40 {
+            fs::write(root.path().join(format!("file-{n}.rs")), "fn main() {}\n").unwrap();
+        }
+        let ctx = test_context();
+        ctx.set_progress_sender(Some(Arc::new(Box::new(|_frame: PushFrame| {}))));
+        // Changing diagnostics on edits takes the full configure path, but
+        // doesn't change which languages, servers or tools warnings discover.
+        let bind = |session: &str, diagnostics_on_edit: bool, disabled_lsp: &[&str]| {
+            let request = configure_request_with_session(
+                json!({
+                    "project_root": root.path(),
+                    "harness": "opencode",
+                    "storage_dir": ctx._storage.path(),
+                    "config": [user_tier(json!({
+                        "indexes": {"trigram": false, "semantic": false, "callgraph": false},
+                        "lsp": {"auto_install": false, "disabled": disabled_lsp, "diagnostics_on_edit": diagnostics_on_edit},
+                    }))],
+                }),
+                session,
+            );
+            let response = log_ctx::with_session(Some(session.to_owned()), || {
+                handle_configure_for_test(&request, &ctx)
+            });
+            assert!(response.success, "{response:?}");
+            assert_eq!(
+                response.data["warnings_pending"], true,
+                "{session}: {response:?}"
+            );
+            assert_eq!(ctx.config().diagnostics_on_edit, diagnostics_on_edit);
+            let frame = wait_for_configure_warnings(
+                &ctx,
+                ctx.configure_generation(),
+                Duration::from_secs(5),
+            );
+            assert_eq!(frame.session_id.as_deref(), Some(session));
+        };
+
+        CONFIGURE_WARNING_DISCOVERIES.with(|count| count.set(0));
+        bind("route-0", false, &[]);
+        let generation = ctx.configure_generation();
+        for n in 1..6 {
+            bind(&format!("route-{n}"), n % 2 == 1, &[]);
+            assert_eq!(ctx.configure_generation(), generation);
+        }
+        let repeated = CONFIGURE_WARNING_DISCOVERIES.with(|count| count.get());
+        bind("route-with-new-settings", false, &["rust"]);
+        assert!(ctx.config().disabled_lsp.contains("rust"));
+        assert_eq!(
+            ctx.configure_generation(),
+            generation,
+            "LSP-only settings do not change the warm key"
+        );
+        let total = CONFIGURE_WARNING_DISCOVERIES.with(|count| count.get());
+        eprintln!("configure source discoveries: {repeated} for six full binds with matching discovery inputs, {total} including an LSP discovery settings change (seven frames delivered)");
+        assert_eq!((repeated, total), (1, 2));
+
+        fs::write(root.path().join("new.py"), "print(1)\n").unwrap();
+        ctx.watcher_counters().note_invalidating_event();
+        bind("route-after-source-change", true, &["rust"]);
+        CONFIGURE_WARNING_DISCOVERIES.with(|count| assert_eq!(count.get(), 3));
+    }
+
+    #[test]
+    fn configure_warning_discovery_tracks_paths_applied_after_watcher_flush() {
+        use super::{
+            settled_warning_installer, ConfigureWarningWork, CONFIGURE_WARNING_DISCOVERIES,
+        };
+        use crate::parser::LangId;
+
+        let _env_guard = configure_env_lock();
+        let _disable_watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "1");
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(temp.path());
+        init_git_fixture(&root);
+        fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+        let ctx = test_context();
+        ctx.update_config(|config| config.project_root = Some(root.clone()));
+        aft_engine::test_bridge::display_data::data_layer::surfaces::serve_text_only_for_test(&ctx);
+        assert!(
+            crate::inspect::data_sources::bound_inventory(&root).is_ok(),
+            "the initial checkout publishes its source inventory"
+        );
+
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let generation_flag = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let bind = || {
+            let work = ConfigureWarningWork {
+                root: root.clone(),
+                installer_root: root.clone(),
+                installer: settled_warning_installer(&root),
+                config: ctx.config().clone(),
+                generation_flag: Arc::clone(&generation_flag),
+                generation: 1,
+                tx: tx.clone(),
+                session_id: None,
+            };
+            super::warning_discovery::slot(&work, &ctx)
+                .get(&work, &mut |_| {})
+                .expect("the current configure bind returns its discovery")
+        };
+        assert!(!bind().languages.contains(&LangId::Python));
+
+        // The watcher has invalidated derived work but still holds the new path
+        // in its flush window, so this bind discovers the old store inventory.
+        let python = root.join("new.py");
+        fs::write(&python, "print('discovered')\n").unwrap();
+        ctx.watcher_counters().note_invalidating_event();
+        ctx.watcher_counters()
+            .note_unflushed_paths(std::slice::from_ref(&python));
+        CONFIGURE_WARNING_DISCOVERIES.with(|count| count.set(0));
+        assert!(!bind().languages.contains(&LangId::Python));
+        CONFIGURE_WARNING_DISCOVERIES.with(|count| assert_eq!(count.get(), 1));
+
+        // Delivery does not increment the watcher's invalidating-event stamp
+        // again: the checkout's applied state is what the next bind must observe.
+        ctx.watcher_counters().clear_unflushed_paths();
+        ctx.data_checkout()
+            .expect("the inventory context binds the checkout")
+            .checkout()
+            .record_paths(&[b"new.py".to_vec()])
+            .unwrap();
+        assert!(
+            crate::inspect::data_sources::bound_inventory(&root)
+                .unwrap()
+                .sources
+                .contains(&python),
+            "the delivered path reached the source inventory"
+        );
+        assert!(
+            bind().languages.contains(&LangId::Python),
+            "the post-delivery bind must discover Python"
+        );
+        CONFIGURE_WARNING_DISCOVERIES.with(|count| assert_eq!(count.get(), 2));
     }
 
     #[test]
