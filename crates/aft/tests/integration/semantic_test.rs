@@ -293,7 +293,7 @@ fn configure_accepts_user_private_base_url() {
                         "backend": "openai_compatible",
                         "model": "text-embedding-3-small",
                         "base_url": base_url,
-                        "api_key_env": "FAKE_KEY"
+                        "api_key": "{env:FAKE_KEY}"
                     }
                 })),
             }),

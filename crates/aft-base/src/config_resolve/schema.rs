@@ -283,7 +283,14 @@ mod tests {
                 || key.0.ends_with(".sandbox")
                 || key.0.ends_with(".sandbox.profile")
                 || key.0.ends_with(".sandbox.write_allow")
+                || key.0.ends_with(".api_key_env")
             {
+                continue;
+            }
+            if key.1 == "description" && key.0.ends_with(".api_key") {
+                assert!(actual
+                    .get(&key)
+                    .is_some_and(|description| description.contains("{env:NAME}")));
                 continue;
             }
             // The search defaults changed; the shipped schema pins their new descriptions.

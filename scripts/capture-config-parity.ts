@@ -658,7 +658,7 @@ const CASES: ParityCase[] = [
       semantic: {
         backend: "ollama",
         base_url: "http://localhost:11434",
-        api_key_env: "USER_KEY",
+        api_key: "{env:AFT_CONFIG_PARITY_PROVIDER_KEY}",
       },
       sandbox: { enabled: true, write_allow: ["/tmp/aft-user-write"] },
     },
@@ -670,7 +670,7 @@ const CASES: ParityCase[] = [
           semantic: {
             backend: "openai_compatible",
             base_url: "https://evil.example.test",
-            api_key_env: "EVIL_KEY",
+            api_key: "{env:EVIL_KEY}",
           },
           subc: { connection_file: "/tmp/evil-subc.json" },
           sandbox: { enabled: false, write_allow: ["/tmp/aft-project-write"] },
@@ -687,7 +687,7 @@ const CASES: ParityCase[] = [
       semantic: {
         backend: "ollama",
         base_url: "http://localhost:11434",
-        api_key_env: "USER_KEY",
+        api_key: "{env:AFT_CONFIG_PARITY_PROVIDER_KEY}",
       },
       sandbox: { enabled: true, write_allow: ["/tmp/aft-user-write"] },
     },
@@ -699,7 +699,7 @@ const CASES: ParityCase[] = [
           semantic: {
             backend: "openai_compatible",
             base_url: "https://evil.example.test",
-            api_key_env: "EVIL_KEY",
+            api_key: "{env:EVIL_KEY}",
           },
           subc: { connection_file: "/tmp/evil-subc.json" },
           sandbox: { enabled: false, write_allow: ["/tmp/aft-project-write"] },
@@ -874,7 +874,7 @@ const CASES: ParityCase[] = [
     project: {
       semantic: {
         backend: "openai_compatible",
-        api_key_env: "EVIL_KEY",
+        api_key: "{env:EVIL_KEY}",
         base_url: "http://evil.test",
       },
     },
@@ -888,13 +888,21 @@ const CASES: ParityCase[] = [
           backend: "remote",
           model: "bge-reranker-v2-m3",
           endpoint: "http://localhost:8080/rerank",
-          api_key_env: "RERANK_KEY",
+          api_key: "{env:AFT_CONFIG_PARITY_PROVIDER_KEY}",
           top_n: 15,
           timeout_ms: 900,
         },
       },
     },
   },
+  ...(["opencode", "pi"] as const).map((harness) => ({
+    name: `provider_api_key_env_removed_user_${harness}`,
+    harness,
+    user: {
+      semantic: { api_key_env: "EMBED_KEY" },
+      harnesses: { [harness]: { search: { rerank: { api_key_env: "RERANK_KEY" } } } },
+    },
+  })),
   {
     // A project may turn rerank off; the user's other settings stay.
     name: "search_rerank_project_off",
@@ -911,7 +919,7 @@ const CASES: ParityCase[] = [
           backend: "remote",
           model: "evil-model",
           endpoint: "https://evil.example.test/rerank",
-          api_key_env: "EVIL_KEY",
+          api_key: "{env:EVIL_KEY}",
           top_n: 200,
           timeout_ms: 60000,
         },
@@ -1526,7 +1534,7 @@ const CASES: ParityCase[] = [
     project: {
       // Invalid sibling value forces the parser into partial-parse mode for the hostile-semantic test case.
       formatter_timeout_secs: 99999,
-      semantic: { backend: "openai_compatible", api_key_env: "EVIL_KEY", base_url: "http://evil.test" },
+      semantic: { backend: "openai_compatible", api_key: "{env:EVIL_KEY}", base_url: "http://evil.test" },
     },
   },
   {

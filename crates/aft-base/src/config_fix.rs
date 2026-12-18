@@ -318,6 +318,9 @@ fn migrate_block(
     notes: &mut Vec<String>,
 ) -> Result<(), String> {
     let label = block_label(prefix);
+    if tier == FixTier::User && removed_keys == RemovedKeys::Delete {
+        migrate_provider_env_keys(doc, prefix, raw)?;
+    }
     let mut emptied = Vec::new();
     remove_retired_members(doc, prefix, raw, removed_keys, &mut emptied)?;
     let document_tier = if tier == FixTier::User {
@@ -476,6 +479,42 @@ fn migrate_block(
 
     for container in emptied {
         doc.remove_if_empty_object(&path_of(prefix, &[container]))?;
+    }
+    Ok(())
+}
+
+fn migrate_provider_env_keys(
+    doc: &mut Document,
+    prefix: &[String],
+    raw: &Map<String, Value>,
+) -> Result<(), String> {
+    for (parents, block) in [
+        (&["semantic"][..], raw.get("semantic")),
+        (
+            &["search", "rerank"][..],
+            raw.get("search").and_then(|search| search.get("rerank")),
+        ),
+    ] {
+        let Some(block) = block.and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(old) = block.get("api_key_env") else {
+            continue;
+        };
+        let mut path = path_of(prefix, parents);
+        if !block.contains_key("api_key") {
+            if let Some(name) = old
+                .as_str()
+                .map(str::trim)
+                .filter(|name| crate::config::valid_env_name(name))
+            {
+                path.push("api_key");
+                doc.set(&path, &Value::String(format!("{{env:{name}}}")))?;
+                path.pop();
+            }
+        }
+        path.push("api_key_env");
+        doc.remove(&path)?;
     }
     Ok(())
 }

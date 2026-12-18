@@ -593,6 +593,7 @@ fn root_backend_probes() -> &'static Mutex<HashMap<PathBuf, RootBackendProbe>> {
 }
 
 mod model;
+use model::normalize_base_url;
 mod root_state;
 pub(crate) use root_state::try_lock_root_state;
 #[doc(hidden)]
@@ -631,13 +632,18 @@ pub fn check_remote_backend_while_building(
     else {
         return RemoteBackendCheck::NotApplicable;
     };
-    drop(config);
-    check_remote_backend_for_root(&root, &base_url, probe_remote_backend)
+    check_remote_backend_for_root(
+        &root,
+        &base_url,
+        config.semantic.base_url_template.as_deref(),
+        probe_remote_backend,
+    )
 }
 
 fn check_remote_backend_for_root(
     root: &Path,
     base_url: &str,
+    template: Option<&str>,
     probe: fn(&str) -> Result<(), String>,
 ) -> RemoteBackendCheck {
     // The build has reached the backend and recorded what it saw; that is
@@ -674,7 +680,8 @@ fn check_remote_backend_for_root(
             .is_some_and(|(at, _)| at.elapsed() < REMOTE_BACKEND_PROBE_TTL);
         if !fresh {
             let outcome = Err(format!(
-                "embedding backend unreachable (connection refused or connect failure): no answer from {base_url} within {}s (name resolution or connect did not complete)",
+                "embedding backend unreachable (connection refused or connect failure): no answer from {} within {}s (name resolution or connect did not complete)",
+                template.unwrap_or(base_url),
                 REMOTE_BACKEND_PROBE_DEADLINE.as_secs()
             ));
             apply_remote_backend_probe_outcome(root, &outcome);
@@ -692,10 +699,11 @@ fn check_remote_backend_for_root(
         let started = entry.started;
         let root = root.to_path_buf();
         let url = base_url.to_string();
+        let private = template.is_some();
         let spawned = std::thread::Builder::new()
             .name("aft-backend-probe".to_string())
             .spawn(move || {
-                let outcome = probe(&url);
+                let outcome = probe(&url).map_err(|error| model::probe_error(error, private));
                 let mut probes = root_backend_probes()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -717,7 +725,7 @@ fn check_remote_backend_for_root(
         RemoteBackendCheck::Settled
     } else {
         RemoteBackendCheck::Checking {
-            base_url: base_url.to_string(),
+            base_url: template.unwrap_or(base_url).to_string(),
         }
     }
 }
@@ -730,7 +738,7 @@ pub fn start_remote_backend_probe_for_test(
     base_url: &str,
     probe: fn(&str) -> Result<(), String>,
 ) {
-    let _ = check_remote_backend_for_root(root, base_url, probe);
+    let _ = check_remote_backend_for_root(root, base_url, None, probe);
 }
 
 /// Write a probe result into the backend health that status and search read.
@@ -1487,6 +1495,13 @@ impl SemanticIndexFingerprint {
             .base_url
             .as_ref()
             .and_then(|u| normalize_base_url(u).ok())
+            .map(|url| {
+                if config.base_url_template.is_some() {
+                    format!("blake3:{}", blake3::hash(url.as_bytes()))
+                } else {
+                    url
+                }
+            })
             .unwrap_or_else(|| FALLBACK_BACKEND.to_string());
         Self {
             backend: config.backend.as_str().to_string(),
@@ -1970,19 +1985,6 @@ fn validate_embedding_dimension(dimension: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Normalize a user-trusted base URL: validate scheme and strip its trailing slash.
-fn normalize_base_url(raw: &str) -> Result<String, String> {
-    let parsed = Url::parse(raw).map_err(|error| format!("invalid base_url '{raw}': {error}"))?;
-    let scheme = parsed.scheme();
-    if scheme != "http" && scheme != "https" {
-        return Err(format!(
-            "unsupported URL scheme '{}' — only http:// and https:// are allowed",
-            scheme
-        ));
-    }
-    Ok(parsed.to_string().trim_end_matches('/').to_string())
-}
-
 /// Prefix that multimodal embedding deployments parse as an image payload.
 ///
 /// NVIDIA's `*embed*` deployments are VLM-backed: any `input` string containing
@@ -2093,17 +2095,6 @@ fn build_ollama_embeddings_endpoint(base_url: &str) -> String {
     } else {
         format!("{base_url}{DEFAULT_OLLAMA_EMBEDDING_PATH}")
     }
-}
-
-fn normalize_api_key(value: Option<String>) -> Option<String> {
-    value.and_then(|token| {
-        let token = token.trim();
-        if token.is_empty() {
-            None
-        } else {
-            Some(token.to_string())
-        }
-    })
 }
 
 fn is_retryable_embedding_status(status: reqwest::StatusCode) -> bool {
@@ -2644,10 +2635,10 @@ fn execute_embedding_exchange(
             body: if authenticated && response.status() == reqwest::StatusCode::UNAUTHORIZED {
                 Ok(String::new())
             } else {
-                response.text()
+                response.text().map_err(reqwest::Error::without_url)
             },
         },
-        Err(error) => EmbeddingExchange::SendFailed(error),
+        Err(error) => EmbeddingExchange::SendFailed(error.without_url()),
     };
     #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
     {
@@ -13958,8 +13949,10 @@ public class Greeter {
         let (checked_tx, checked_rx) = std::sync::mpsc::channel();
         let checking_root = root.path().to_path_buf();
         let checking = thread::spawn(move || {
-            let first = check_remote_backend_for_root(&checking_root, url, held_refusing_probe);
-            let second = check_remote_backend_for_root(&checking_root, url, held_refusing_probe);
+            let first =
+                check_remote_backend_for_root(&checking_root, url, None, held_refusing_probe);
+            let second =
+                check_remote_backend_for_root(&checking_root, url, None, held_refusing_probe);
             checked_tx.send((first, second)).unwrap();
         });
         entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
@@ -13987,7 +13980,7 @@ public class Greeter {
         );
 
         let deadline = Instant::now() + Duration::from_secs(15);
-        while check_remote_backend_for_root(root.path(), url, held_refusing_probe)
+        while check_remote_backend_for_root(root.path(), url, None, held_refusing_probe)
             != RemoteBackendCheck::Settled
         {
             assert!(Instant::now() < deadline, "probe result never arrived");
@@ -14008,7 +14001,12 @@ public class Greeter {
 
         // With the build's own evidence present no probe is started at all.
         assert_eq!(
-            check_remote_backend_for_root(root.path(), "http://127.0.0.1:1/v1", unexpected_probe),
+            check_remote_backend_for_root(
+                root.path(),
+                "http://127.0.0.1:1/v1",
+                None,
+                unexpected_probe
+            ),
             RemoteBackendCheck::Settled
         );
         // Probe registration happens before spawning. Absence here proves that
@@ -14368,7 +14366,7 @@ public class Greeter {
             backend: SemanticBackend::OpenAiCompatible,
             model: "test-embedding".to_string(),
             base_url: Some("http://127.0.0.1:9".to_string()),
-            api_key_env: None,
+            base_url_template: None,
             api_key: None,
             timeout_ms: 0,
             query_timeout_ms: 0,
@@ -14426,7 +14424,7 @@ public class Greeter {
             backend: SemanticBackend::OpenAiCompatible,
             model: "test-embedding".to_string(),
             base_url: Some(base_url),
-            api_key_env: None,
+            base_url_template: None,
             api_key: None,
             timeout_ms: 100,
             query_timeout_ms: DEFAULT_SEMANTIC_QUERY_TIMEOUT_MS,
@@ -14458,7 +14456,7 @@ public class Greeter {
             backend: SemanticBackend::OpenAiCompatible,
             model: "test-embedding".to_string(),
             base_url: Some(server.base_url.clone()),
-            api_key_env: None,
+            base_url_template: None,
             api_key: None,
             // The floor leaves a single item on a loaded CI runner (HTTP setup
             // plus scheduling is tens of ms there) far below the base deadline:
@@ -14518,7 +14516,7 @@ public class Greeter {
             backend: SemanticBackend::OpenAiCompatible,
             model: "overflow-test-embedding".to_string(),
             base_url: Some(server.base_url.clone()),
-            api_key_env: None,
+            base_url_template: None,
             api_key: None,
             timeout_ms: 2_000,
             query_timeout_ms: DEFAULT_SEMANTIC_QUERY_TIMEOUT_MS,
@@ -15231,7 +15229,7 @@ public class Greeter {
             backend: SemanticBackend::OpenAiCompatible,
             model: "test-embedding".to_string(),
             base_url: Some(format!("http://{addr}")),
-            api_key_env: None,
+            base_url_template: None,
             api_key: None,
             timeout_ms: 500,
             max_batch_size: 64,
@@ -15542,7 +15540,7 @@ public class Greeter {
             backend: SemanticBackend::OpenAiCompatible,
             model: "test-embedding".to_string(),
             base_url: Some(base_url),
-            api_key_env: None,
+            base_url_template: None,
             api_key: None,
             timeout_ms: 5_000,
             query_timeout_ms: DEFAULT_SEMANTIC_QUERY_TIMEOUT_MS,
@@ -15619,7 +15617,7 @@ public class Greeter {
             backend: SemanticBackend::OpenAiCompatible,
             model: "text-embedding-3-small".to_string(),
             base_url: Some(format!("http://{}", addr)),
-            api_key_env: None,
+            base_url_template: None,
             api_key: None,
             timeout_ms: 5_000,
             query_timeout_ms: DEFAULT_SEMANTIC_QUERY_TIMEOUT_MS,
@@ -15668,7 +15666,7 @@ public class Greeter {
             backend: SemanticBackend::Ollama,
             model: "embeddinggemma".to_string(),
             base_url: Some(base_url),
-            api_key_env: None,
+            base_url_template: None,
             api_key: None,
             timeout_ms: 5_000,
             query_timeout_ms: DEFAULT_SEMANTIC_QUERY_TIMEOUT_MS,

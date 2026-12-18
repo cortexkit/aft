@@ -426,6 +426,27 @@ describe("the config migration is planned and its changes are reported", () => {
     expect(text).not.toContain("Migrated");
   });
 
+  test("the doctor plan migrates provider environment variables to API key references", async () => {
+    writeUserConfig({
+      $schema: AFT_SCHEMA_URL,
+      semantic: { api_key_env: "EMBED_KEY" },
+      search: { rerank: { api_key_env: "RERANK_KEY" } },
+      harnesses: { pi: { semantic: { api_key_env: "PI_KEY", api_key: "{vault:akey}" } } },
+    });
+    const text = await doctorFix(getSelfVersion(), () => ({
+      ok: true,
+      stdout: '{"files":[]}',
+      stderr: "",
+      status: 0,
+    }));
+    expect(text).toContain("Will migrate retired keys");
+    expect(text).toContain('removed semantic.api_key_env (was "EMBED_KEY")');
+    expect(text).toContain('added semantic.api_key: "{env:EMBED_KEY}"');
+    expect(text).toContain('added search.rerank.api_key: "{env:RERANK_KEY}"');
+    expect(text).toContain('removed harnesses.pi.semantic.api_key_env (was "PI_KEY")');
+    expect(text).not.toContain("changed harnesses.pi.semantic.api_key:");
+  });
+
   test("the plan moves views.idle_checkout_hours and deletes the removed data-layer keys", async () => {
     writeUserConfig({
       $schema: AFT_SCHEMA_URL,

@@ -13,12 +13,12 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 use crate::config::{
-    expand_index_root_path, normalize_git_co_author, BackupConfig, CardCheck, Config, GhShimConfig,
-    GitConfig, GithubConfig, IdleConfig, IndexConfig, IndexKind, IndexRootConfig, IndexesConfig,
-    InspectCategories, InspectConfig, OutsideProject, ProjectFilters, RemoteExecConfig,
-    RerankBackendKind, RerankConfig, SandboxConfig, SearchConfig, SemanticBackend,
-    SemanticBackendConfig, UserServerDef, VaultApiKey, DEFAULT_BASH_WATCH_SYNC_MAX_MS,
-    DEFAULT_BASH_WORKER_WAIT_MAX_MS, DEFAULT_IDLE_ROOT_TTL_MINUTES,
+    expand_index_root_path, normalize_git_co_author, ApiKeyReference, BackupConfig, CardCheck,
+    Config, GhShimConfig, GitConfig, GithubConfig, IdleConfig, IndexConfig, IndexKind,
+    IndexRootConfig, IndexesConfig, InspectCategories, InspectConfig, OutsideProject,
+    ProjectFilters, RemoteExecConfig, RerankBackendKind, RerankConfig, SandboxConfig, SearchConfig,
+    SemanticBackend, SemanticBackendConfig, UserServerDef, VaultApiKey,
+    DEFAULT_BASH_WATCH_SYNC_MAX_MS, DEFAULT_BASH_WORKER_WAIT_MAX_MS, DEFAULT_IDLE_ROOT_TTL_MINUTES,
     DEFAULT_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MAX_BASH_WATCH_SYNC_MAX_MS, MAX_IDLE_ROOT_TTL_MINUTES,
     MAX_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MAX_SEMANTIC_QUERY_TIMEOUT_MS, MIN_BASH_WATCH_SYNC_MAX_MS,
     MIN_BASH_WORKER_WAIT_MAX_MS, MIN_IDLE_ROOT_TTL_MINUTES, MIN_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
@@ -29,6 +29,7 @@ use crate::harness::Harness;
 use crate::jsonc::strip_jsonc;
 
 mod parsed;
+mod provider_env;
 pub mod schema;
 pub(crate) use parsed::ParsedConfigDocument;
 
@@ -431,14 +432,9 @@ pub struct RawSemantic {
     )]
     pub base_url: Option<String>,
     #[schemars(
-        description = "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference."
+        description = "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference. In standalone mode, use an {env:NAME} reference instead."
     )]
-    pub api_key: Option<VaultApiKey>,
-    #[serde(default, deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
-    #[schemars(
-        description = "Name the environment variable that holds the API key for the embedding provider."
-    )]
-    pub api_key_env: Option<String>,
+    pub api_key: Option<ApiKeyReference>,
     /// Background embedding request floor in milliseconds. HTTP batch deadlines
     /// scale above it using measured per-item latency.
     #[serde(default, deserialize_with = "deserialize_opt_positive_u64")]
@@ -477,7 +473,6 @@ impl RawSemantic {
             && self.model.is_none()
             && self.base_url.is_none()
             && self.api_key.is_none()
-            && self.api_key_env.is_none()
             && self.timeout_ms.is_none()
             && self.query_timeout_ms.is_none()
             && self.query_instruction.is_none()
@@ -512,14 +507,9 @@ pub struct RawRerank {
     #[schemars(description = "Set the base address of the remote reranking server.")]
     pub endpoint: Option<String>,
     #[schemars(
-        description = "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference."
+        description = "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference. In standalone mode, use an {env:NAME} reference instead."
     )]
-    pub api_key: Option<VaultApiKey>,
-    #[serde(deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
-    #[schemars(
-        description = "Name the environment variable that holds the API key for the remote reranking server."
-    )]
-    pub api_key_env: Option<String>,
+    pub api_key: Option<ApiKeyReference>,
     #[serde(deserialize_with = "deserialize_opt_positive_u64")]
     #[schemars(description = "Set how many of the top search results get reordered.")]
     pub top_n: Option<u64>,
@@ -1096,7 +1086,12 @@ pub fn resolve_sandbox_for_all_harnesses(
             if let Some(error) = resolved.errors.into_iter().next() {
                 return Err(error);
             }
-            if let Some(warning) = resolved.warnings.into_iter().next() {
+            // An unset provider setting cannot change the sandbox's write bound.
+            if let Some(warning) = resolved
+                .warnings
+                .into_iter()
+                .find(|warning| warning.code != provider_env::MISSING_WARNING)
+            {
                 return Err(warning.message);
             }
             Ok((harness, resolved.config.sandbox))
@@ -1342,6 +1337,9 @@ fn resolve_parsed_config<'a>(
             warnings,
             errors,
         };
+    }
+    if check_provider_mode {
+        provider_env::resolve(&mut config, &mut warnings);
     }
     config.index = resolve_index_config(merged.index.as_ref(), &mut warnings);
     config.lsp_user_max_servers = Some(lsp_user_max_servers);
@@ -1636,14 +1634,14 @@ fn parse_tier_document(
     normalize_config_for_harness(&mut map, harness);
 
     let active_harness = harness.map(Harness::wire_label);
-    let mut key_errors = handle_vault_config_keys(&mut map, tier, dropped);
+    let mut key_errors = handle_provider_config_keys(&mut map, tier, dropped);
     if let Some(block) = active_harness.as_ref().and_then(|label| {
         map.get_mut("harnesses")?
             .as_object_mut()?
             .get_mut(label)?
             .as_object_mut()
     }) {
-        key_errors.extend(handle_vault_config_keys(block, tier, dropped));
+        key_errors.extend(handle_provider_config_keys(block, tier, dropped));
     }
     if !key_errors.is_empty() {
         return Err(key_errors);
@@ -1688,21 +1686,21 @@ fn parse_tier_document(
     Ok((raw, translation))
 }
 
-fn handle_vault_config_keys(
+fn handle_provider_config_keys(
     map: &mut Map<String, Value>,
     tier: &ConfigTier,
     dropped: &mut Vec<DroppedKey>,
 ) -> Vec<String> {
     let mut errors = Vec::new();
-    check_vault_config_key(
-        "semantic.api_key",
+    check_provider_config_key(
+        "semantic",
         map.get_mut("semantic"),
         tier,
         dropped,
         &mut errors,
     );
-    check_vault_config_key(
-        "search.rerank.api_key",
+    check_provider_config_key(
+        "search.rerank",
         map.get_mut("search")
             .and_then(|value| value.get_mut("rerank")),
         tier,
@@ -1712,8 +1710,8 @@ fn handle_vault_config_keys(
     errors
 }
 
-fn check_vault_config_key(
-    name: &str,
+fn check_provider_config_key(
+    prefix: &str,
     block: Option<&mut Value>,
     tier: &ConfigTier,
     dropped: &mut Vec<DroppedKey>,
@@ -1724,13 +1722,31 @@ fn check_vault_config_key(
     };
     if tier.tier != "user" {
         if block.remove("api_key").is_some() {
-            push_drop(dropped, name, &tier.tier, USER_ONLY_REASON);
+            push_drop(
+                dropped,
+                &format!("{prefix}.api_key"),
+                &tier.tier,
+                USER_ONLY_REASON,
+            );
+        }
+        if block.remove("api_key_env").is_some() {
+            let reason = if prefix == "semantic" {
+                SEMANTIC_SECRET_REASON
+            } else {
+                RERANK_PROJECT_REASON
+            };
+            push_drop(
+                dropped,
+                &format!("{prefix}.api_key_env"),
+                &tier.tier,
+                reason,
+            );
         }
     } else if block
         .get("api_key")
-        .is_some_and(|value| value.as_str().and_then(VaultApiKey::parse).is_none())
+        .is_some_and(|value| value.as_str().and_then(ApiKeyReference::parse).is_none())
     {
-        errors.push(format!("{name}: {}", VaultApiKey::INVALID));
+        errors.push(format!("{prefix}.api_key: {}", VaultApiKey::INVALID));
     }
 }
 
@@ -2632,7 +2648,6 @@ fn resolve_search_config(
             backend: rerank.backend,
             model: rerank.model.clone(),
             endpoint: rerank.endpoint.clone(),
-            api_key_env: rerank.api_key_env.clone(),
             api_key: rerank.api_key.clone(),
             top_n: rerank.top_n,
             timeout_ms: rerank.timeout_ms,
@@ -2841,7 +2856,6 @@ fn merge_semantic_config(
         backend: None,
         model: None,
         base_url: None,
-        api_key_env: None,
         api_key: None,
         timeout_ms: None,
         query_timeout_ms: None,
@@ -3541,14 +3555,6 @@ fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<Droppe
         if semantic.base_url.is_some() {
             push_drop(dropped, "semantic.base_url", tier, SEMANTIC_SECRET_REASON);
         }
-        if semantic.api_key_env.is_some() {
-            push_drop(
-                dropped,
-                "semantic.api_key_env",
-                tier,
-                SEMANTIC_SECRET_REASON,
-            );
-        }
         if semantic.query_timeout_ms.is_some() {
             push_drop(dropped, "semantic.query_timeout_ms", tier, USER_ONLY_REASON);
         }
@@ -3576,7 +3582,6 @@ fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<Droppe
         for (key, present) in [
             ("search.rerank.model", rerank.model.is_some()),
             ("search.rerank.endpoint", rerank.endpoint.is_some()),
-            ("search.rerank.api_key_env", rerank.api_key_env.is_some()),
             ("search.rerank.top_n", rerank.top_n.is_some()),
             ("search.rerank.timeout_ms", rerank.timeout_ms.is_some()),
         ] {
@@ -3736,28 +3741,20 @@ fn apply_resolved_config(
 fn provider_key_mode_errors(config: &Config, mode: ConfigMode<'_>) -> Vec<String> {
     let stack = matches!(mode, ConfigMode::Subc(_));
     let mut errors = Vec::new();
-    let mut check = |prefix, vault, env| {
+    let mut check = |prefix, key: Option<&ApiKeyReference>| {
+        let Some(key) = key else { return };
+        let vault = key.vault().is_some();
         if !stack && vault {
             errors.push(format!(
                 "{prefix}.api_key: a {{vault:<credential id>}} reference needs the CortexKit stack"
             ));
-        } else if stack && !vault && env {
-            errors.push(format!(
-                "{prefix}.api_key_env is standalone-only; on the CortexKit stack, set {prefix}.api_key to a {{vault:<credential id>}} reference"
-            ));
+        } else if stack && !vault {
+            errors.push(format!("{prefix}.api_key: {}", VaultApiKey::INVALID));
         }
     };
-    check(
-        "semantic",
-        config.semantic.api_key.is_some(),
-        config.semantic.api_key_env.is_some(),
-    );
+    check("semantic", config.semantic.api_key.as_ref());
     if let Some(rerank) = &config.search.rerank {
-        check(
-            "search.rerank",
-            rerank.api_key.is_some(),
-            rerank.api_key_env.is_some(),
-        );
+        check("search.rerank", rerank.api_key.as_ref());
     }
     errors
 }
@@ -3882,9 +3879,6 @@ fn resolve_semantic_config(
     }
     if let Some(value) = &raw.base_url {
         semantic.base_url = Some(value.clone());
-    }
-    if let Some(value) = &raw.api_key_env {
-        semantic.api_key_env = Some(value.clone());
     }
     if let Some(value) = &raw.api_key {
         semantic.api_key = Some(value.clone());
@@ -5833,12 +5827,12 @@ mod tests {
     }
 
     #[test]
-    fn config_vault_keys_are_user_only_and_take_precedence_on_the_stack() {
+    fn config_vault_keys_are_user_only_on_the_stack() {
         let user = tier(
             "user",
             r#"{
-            "semantic": {"api_key": "{vault:apikey:embed}", "api_key_env": "STANDALONE_EMBED"},
-            "search": {"rerank": {"api_key": "{vault:apikey:rerank}", "api_key_env": "STANDALONE_RERANK"}}
+            "semantic": {"api_key": "{vault:apikey:embed}"},
+            "search": {"rerank": {"api_key": "{vault:apikey:rerank}"}}
         }"#,
         );
         let project = tier(
@@ -5852,8 +5846,8 @@ mod tests {
         assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
         let semantic = resolved.config.semantic.api_key.unwrap();
         let rerank = resolved.config.search.rerank.unwrap().api_key.unwrap();
-        assert_eq!(semantic.credential_id(), "apikey:embed");
-        assert_eq!(rerank.credential_id(), "apikey:rerank");
+        assert_eq!(semantic.vault().unwrap().credential_id(), "apikey:embed");
+        assert_eq!(rerank.vault().unwrap().credential_id(), "apikey:rerank");
         for key in ["semantic.api_key", "search.rerank.api_key"] {
             assert!(resolved.dropped.iter().any(|drop| drop.key == key));
         }
@@ -5893,16 +5887,20 @@ mod tests {
         let env = tier(
             "user",
             r#"{
-            "semantic": {"api_key_env": "EMBED_ENV"},
-            "search": {"rerank": {"api_key_env": "RERANK_ENV"}}
+            "semantic": {"api_key": "{env:EMBED_ENV}"},
+            "search": {"rerank": {"api_key": "{env:RERANK_ENV}"}}
         }"#,
         );
         assert!(resolve_config(std::slice::from_ref(&env)).errors.is_empty());
         let stack = resolve_config_for_mode(&[env], None, ConfigMode::Subc(None));
         assert_eq!(stack.errors, [
-            "semantic.api_key_env is standalone-only; on the CortexKit stack, set semantic.api_key to a {vault:<credential id>} reference",
-            "search.rerank.api_key_env is standalone-only; on the CortexKit stack, set search.rerank.api_key to a {vault:<credential id>} reference",
+            "semantic.api_key: use a {vault:<credential id>} reference, not a literal API key",
+            "search.rerank.api_key: use a {vault:<credential id>} reference, not a literal API key",
         ]);
+        assert!(
+            stack.warnings.is_empty(),
+            "daemon must not look up refused keys"
+        );
     }
 
     fn tier(tier: &str, doc: &str) -> ConfigTier {
@@ -5943,12 +5941,12 @@ mod tests {
     /// Every other project-tier rerank value is dropped and reported, and the
     /// user's values (or their absence) stand.
     #[test]
-    fn project_rerank_overrides_other_than_off_are_dropped_and_reported() {
+    fn config_project_rerank_overrides_other_than_off_are_dropped_and_reported() {
         let project = r#"{"search": {"rerank": {
             "backend": "remote",
             "model": "evil-model",
-            "endpoint": "https://evil.example.test/rerank",
-            "api_key_env": "EVIL_KEY",
+            "endpoint": "{env:AFT_CONFIG_PROJECT_URL}",
+            "api_key": "{env:AFT_CONFIG_PROJECT_KEY}",
             "top_n": 200,
             "timeout_ms": 60000
         }}}"#;
@@ -5963,20 +5961,28 @@ mod tests {
             tiers.push(tier("project", project));
             let result = resolve_config(&tiers);
             assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert!(
+                result.warnings.is_empty(),
+                "project must not read the environment"
+            );
             assert_eq!(
                 drop_keys(&result),
                 [
+                    "search.rerank.api_key",
                     "search.rerank.backend",
                     "search.rerank.model",
                     "search.rerank.endpoint",
-                    "search.rerank.api_key_env",
                     "search.rerank.top_n",
                     "search.rerank.timeout_ms",
                 ]
             );
-            assert!(result.dropped.iter().all(
-                |dropped| dropped.reason == RERANK_PROJECT_REASON && dropped.tier == "project"
-            ));
+            assert!(result.dropped.iter().all(|dropped| dropped.reason
+                == if dropped.key == "search.rerank.api_key" {
+                    USER_ONLY_REASON
+                } else {
+                    RERANK_PROJECT_REASON
+                }
+                && dropped.tier == "project"));
             match user {
                 None => assert_eq!(result.config.search, SearchConfig::default()),
                 Some(_) => assert_eq!(
@@ -6500,7 +6506,6 @@ mod tests {
                 "backend": "openai_compatible",
                 "model": "  user-model  ",
                 "base_url": "https://semantic.example.test",
-                "api_key_env": "AFT_API_KEY",
                 "timeout_ms": 12345,
                 "query_timeout_ms": 2345,
                 "max_batch_size": 12,
@@ -6555,10 +6560,6 @@ mod tests {
         assert_eq!(
             result.config.semantic.base_url.as_deref(),
             Some("https://semantic.example.test")
-        );
-        assert_eq!(
-            result.config.semantic.api_key_env.as_deref(),
-            Some("AFT_API_KEY")
         );
         assert_eq!(result.config.semantic.timeout_ms, 12345);
         assert_eq!(result.config.semantic.query_timeout_ms, 2345);
@@ -6710,8 +6711,7 @@ mod tests {
                       "file_access": {"outside_project": "refuse"},
                       "semantic": {
                         "backend": "ollama",
-                        "base_url": "http://localhost:11434",
-                        "api_key_env": "USER_KEY"
+                        "base_url": "http://localhost:11434"
                       },
                       "sandbox": { "profile": { "worker": "strict", "head": "strict" }, "write_allow": ["/user/write"] }
                     }"#,
@@ -6725,8 +6725,8 @@ mod tests {
                           "file_access": {"outside_project": "ask"},
                           "semantic": {
                             "backend": "openai_compatible",
-                            "base_url": "https://evil.example.test",
-                            "api_key_env": "EVIL_KEY"
+                            "base_url": "{env:AFT_CONFIG_PROJECT_URL}",
+                            "api_key": "{env:AFT_CONFIG_PROJECT_KEY}"
                           },
                           "subc": { "connection_file": "/tmp/evil-subc.json" },
                           "sandbox": { "profile": { "worker": "standard", "head": "off" }, "write_allow": ["/project/write"] }
@@ -6745,9 +6745,14 @@ mod tests {
         );
         assert_eq!(result.config.semantic.backend, SemanticBackend::Ollama);
         assert_eq!(
-            result.config.semantic.api_key_env.as_deref(),
-            Some("USER_KEY")
+            result.config.semantic.base_url.as_deref(),
+            Some("http://localhost:11434")
         );
+        assert!(result.config.semantic.api_key.is_none());
+        assert!(result
+            .warnings
+            .iter()
+            .all(|warning| warning.code != "missing_config_env"));
         assert!(result.config.sandbox.head_enabled());
         assert_eq!(
             result.config.sandbox.write_allow,
@@ -6758,7 +6763,7 @@ mod tests {
             "file_access.outside_project",
             "semantic.backend",
             "semantic.base_url",
-            "semantic.api_key_env",
+            "semantic.api_key",
             "subc",
             "sandbox.profile.head",
             "sandbox.write_allow",
@@ -7501,7 +7506,6 @@ mod tests {
                   "semantic": {
                     "backend": "openai_compatible",
                     "base_url": "https://user.example.test",
-                    "api_key_env": "USER_KEY",
                     "model": "user-model",
                     "query_timeout_ms": 900,
                     "max_input_tokens": 512
@@ -7529,7 +7533,7 @@ mod tests {
                   "semantic": {
                     "backend": "ollama",
                     "base_url": "https://project.example.test",
-                    "api_key_env": "PROJECT_KEY",
+                    "api_key": "{env:AFT_CONFIG_PROJECT_KEY}",
                     "model": "project-model",
                     "timeout_ms": 2222,
                     "query_timeout_ms": 2222,
@@ -7564,10 +7568,7 @@ mod tests {
             result.config.semantic.base_url.as_deref(),
             Some("https://user.example.test")
         );
-        assert_eq!(
-            result.config.semantic.api_key_env.as_deref(),
-            Some("USER_KEY")
-        );
+        assert!(result.config.semantic.api_key.is_none());
         assert_eq!(result.config.semantic.model, "project-model");
         assert_eq!(result.config.semantic.timeout_ms, 2222);
         assert_eq!(result.config.semantic.query_timeout_ms, 900);
@@ -7589,7 +7590,7 @@ mod tests {
             "bridge",
             "semantic.backend",
             "semantic.base_url",
-            "semantic.api_key_env",
+            "semantic.api_key",
             "semantic.query_timeout_ms",
             "lsp.servers",
             "lsp.versions",
