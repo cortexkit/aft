@@ -1,7 +1,8 @@
 {
-  "slice_class": "engine_unwired",
-  "targeted_mechanism": "none",
+  "fixtures": [
+    "harness-goldens"
+  ],
   "kind": "harness",
-  "fixtures": ["crates/aft/tests/integration/tool_call_parity_test.rs"],
-  "note": "This change adds log fields only, so ranked rows must stay identical."
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none"
 }
