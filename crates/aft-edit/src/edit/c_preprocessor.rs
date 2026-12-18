@@ -39,9 +39,10 @@ fn error_site(node: Node<'_>, parent_is_error: bool) -> bool {
         let mut cursor = node.walk();
         // Recovery can wrap complete declarations in a single ERROR. Judge
         // the stray tokens and nested errors, not the span of that wrapper.
-        !node.children(&mut cursor).any(|child| {
+        let has_error_site = node.children(&mut cursor).any(|child| {
             child.has_error() || child.is_error() || child.is_missing() || is_stray_token(child)
-        })
+        });
+        !has_error_site
     } else {
         node.is_missing() || (parent_is_error && is_stray_token(node))
     }
