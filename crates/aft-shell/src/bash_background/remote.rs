@@ -2728,6 +2728,11 @@ impl BgTaskRegistry {
             build_remote_request(
                 request_root,
                 &workdir,
+                if explicit_runon {
+                    &launch.approved_workdir_folders
+                } else {
+                    &[]
+                },
                 command,
                 environment,
                 timeout_seconds,
@@ -5137,101 +5142,14 @@ async fn cancel_with_backoff(
 }
 
 #[cfg(unix)]
-/// Every runon job gets AFT's hard-kill limit, rounded up to seconds so the
-/// runner does not stop earlier than a caller's millisecond timeout.
-fn build_remote_request(
-    session_root: &Path,
-    cwd: &Path,
-    command: &str,
-    environment: BTreeMap<String, String>,
-    timeout_seconds: u64,
-    preset: &exec::PresetParams,
-) -> Result<RunRequest, exec::Error> {
-    let session_root = exec::DirectoryKind::ProjectFolder.canonicalize(session_root)?;
-    let session_worktree =
-        worktree_root_containing(&session_root, exec::DirectoryKind::ProjectFolder)?
-            .unwrap_or(session_root);
-    let Some(worktree_root) = worktree_root_containing(cwd, exec::DirectoryKind::WorkingDirectory)?
-    else {
-        return Err(workdir_outside_session_repository(
-            cwd,
-            None,
-            &session_worktree,
-        ));
-    };
-    if repository_root(&worktree_root) != repository_root(&session_worktree) {
-        return Err(workdir_outside_session_repository(
-            cwd,
-            Some(&worktree_root),
-            &session_worktree,
-        ));
-    }
-
-    // The runner snapshots this key, so it must name the checkout containing cwd.
-    exec::build_request(
-        &worktree_root,
-        &repository_root(&worktree_root),
-        cwd,
-        command,
-        environment,
-        Some(timeout_seconds),
-        preset,
-    )
-}
-
-#[cfg(unix)]
 #[path = "remote/checkout.rs"]
 mod checkout;
+#[cfg(unix)]
+use checkout::build_remote_request;
 #[cfg(unix)]
 pub use checkout::return_paths_workdir;
 #[cfg(unix)]
 pub(crate) use checkout::worktree_root_containing;
-
-/// The refusal for a runon workdir the runner cannot snapshot. It names the
-/// workdir and this session's checkout so the caller can see which path to
-/// change. `workdir_checkout` is the checkout containing the workdir when it is
-/// in one (it then belongs to a different repository than the session's).
-#[cfg(unix)]
-fn workdir_outside_session_repository(
-    workdir: &Path,
-    workdir_checkout: Option<&Path>,
-    session_checkout: &Path,
-) -> exec::Error {
-    // Show the resolved path: a symlinked or relative workdir is otherwise
-    // hard to compare with the session checkout.
-    let workdir = workdir
-        .canonicalize()
-        .unwrap_or_else(|_| workdir.to_path_buf());
-    let reason = match workdir_checkout {
-        None => format!(
-            "workdir {} is not inside a git checkout; this session's checkout is {}",
-            workdir.display(),
-            session_checkout.display()
-        ),
-        Some(checkout) => format!(
-            "workdir {} is in the checkout {}, which belongs to a different repository than this session's checkout {}",
-            workdir.display(),
-            checkout.display(),
-            session_checkout.display()
-        ),
-    };
-    exec::Error::Protocol(format!("cwd resolves outside the workspace key: {reason}"))
-}
-
-#[cfg(unix)]
-fn repository_root(root: &Path) -> PathBuf {
-    let Some(gitdir) = fs::read_to_string(root.join(".git"))
-        .ok()
-        .and_then(|s| s.strip_prefix("gitdir: ").map(|s| root.join(s.trim())))
-    else {
-        return root.into();
-    };
-    fs::read_to_string(gitdir.join("commondir"))
-        .ok()
-        .and_then(|s| gitdir.join(s.trim()).canonicalize().ok())
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| root.into())
-}
 
 /// Why records between the saved cursor and a later one are missing.
 #[cfg(unix)]

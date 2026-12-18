@@ -125,6 +125,7 @@ pub fn launch(connection: PathBuf) -> crate::bash_background::RemoteLaunch {
         requested_network: false,
         configured_env_names: Vec::new(),
         return_paths: Vec::new(),
+        approved_workdir_folders: Vec::new(),
         params: exec::FrozenParams {
             remote_exec: Some(exec::policy::RemoteExecPolicy {
                 enabled: true,

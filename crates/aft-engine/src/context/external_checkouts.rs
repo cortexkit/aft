@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+use aft_base::dir_identity::DirIdentity;
+
 use crate::data_layer::surfaces;
 use crate::memory::MemoryEstimate;
 use crate::parent_search::external::ExternalSearch;
@@ -17,12 +19,18 @@ use super::{App, AppContext};
 pub struct ProjectFolderReaders {
     readers: HashMap<(PathBuf, String), Vec<(PathBuf, Weak<AppContext>)>>,
     agents: HashMap<PathBuf, BTreeSet<String>>,
-    approved: HashMap<(PathBuf, String), Vec<PathBuf>>,
+    approved: HashMap<(PathBuf, String), Vec<(PathBuf, DirIdentity)>>,
 }
 
 impl ProjectFolderReaders {
     #[doc(hidden)]
-    pub fn record_approved(&mut self, origin: &Path, session: &str, root: &Path) {
+    pub fn record_approved(
+        &mut self,
+        origin: &Path,
+        session: &str,
+        root: &Path,
+        identity: DirIdentity,
+    ) {
         // Configure can supply a verbatim Windows cache root. Key the
         // publication the same way the session looks up its approved folders.
         self.approved
@@ -31,7 +39,7 @@ impl ProjectFolderReaders {
                 session.to_owned(),
             ))
             .or_default()
-            .push(root.to_path_buf());
+            .push((root.to_path_buf(), identity));
     }
 
     #[doc(hidden)]
@@ -68,6 +76,16 @@ impl AppContext {
     /// separate index is held. This does not grant read access to any path.
     #[doc(hidden)]
     pub fn approved_project_folders(&self, session: &str) -> Vec<PathBuf> {
+        self.approved_project_folder_identities(session)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect()
+    }
+
+    /// The published folders and the directory identities verified for them
+    /// by the project folder registry, not a fresh filesystem lookup.
+    #[doc(hidden)]
+    pub fn approved_project_folder_identities(&self, session: &str) -> Vec<(PathBuf, DirIdentity)> {
         let Some(origin) = self.canonical_cache_root_opt() else {
             return Vec::new();
         };

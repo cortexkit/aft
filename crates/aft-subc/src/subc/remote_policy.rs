@@ -853,7 +853,11 @@ pub enum RemoteSource {
     /// No remote runs: the call came through a path that never offers them.
     None,
     /// A head session: the user config's `remote_exec` decides.
-    Head { harness: String, session: String },
+    Head {
+        harness: String,
+        session: String,
+        has_project_folders: bool,
+    },
     /// A delegated worker: only the policy frozen from its plan decides, and
     /// a worker whose route carries no frozen policy has none.
     Worker(Option<PolicyKey>),
@@ -864,9 +868,19 @@ pub(super) fn source(identity: &RouteIdentity, preset: Option<&str>) -> RemoteSo
     if preset == Some("worker") {
         RemoteSource::Worker(key(identity, preset))
     } else {
+        let owner_route = identity
+            .run_owner
+            .as_ref()
+            .map_or(identity, |owner| &owner.owner_route);
         RemoteSource::Head {
             harness: identity.harness.clone(),
             session: identity.session.clone(),
+            has_project_folders: owner_route.trust == BindTrust::FirstParty
+                && owner_route
+                    .scope
+                    .as_ref()
+                    .and_then(super::project_folders::project_id)
+                    .is_some(),
         }
     }
 }
@@ -886,7 +900,11 @@ pub(super) fn lookup(
 ) -> Option<crate::bash_background::RemoteLaunch> {
     match source {
         RemoteSource::None => None,
-        RemoteSource::Head { harness, session } => {
+        RemoteSource::Head {
+            harness,
+            session,
+            has_project_folders,
+        } => {
             let config = ctx.config();
             config
                 .remote_exec
@@ -910,6 +928,11 @@ pub(super) fn lookup(
                     requested_network: false,
                     configured_env_names: Vec::new(),
                     return_paths: Vec::new(),
+                    approved_workdir_folders: if *has_project_folders {
+                        ctx.approved_project_folder_identities(session)
+                    } else {
+                        Vec::new()
+                    },
                 })
         }
         RemoteSource::Worker(key) => {
@@ -927,6 +950,7 @@ pub(super) fn lookup(
                 requested_network: false,
                 configured_env_names: Vec::new(),
                 return_paths: Vec::new(),
+                approved_workdir_folders: Vec::new(),
             })
         }
     }

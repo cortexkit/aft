@@ -2231,7 +2231,8 @@ fn stamped_host_heads_keep_role_tools_and_user_remote_runner() {
         &ctx,
         &RemoteSource::Head {
             harness: "opencode".into(),
-            session: "host-head".into()
+            session: "host-head".into(),
+            has_project_folders: false,
         }
     )
     .is_none());
@@ -2441,6 +2442,119 @@ async fn exec_remote_catalog_route_fetch_then_call_after_restart_routes() {
         None,
     )
     .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runon_reads_current_head_project_folders_but_worker_is_refused() {
+    use aft_base::dir_identity::dir_identity;
+    use aft_engine::context::external_checkouts::ProjectFolderReaders;
+    use aft_engine::test_bridge::bash_remote::remote_support::{exec_runs, terminal};
+    use aft_engine::test_bridge::bash_remote::remote_wire::{daemon_with_clients, Script};
+    use subc_protocol::scope::ScopeKind;
+
+    let daemon = daemon_with_clients(Script::Plain, "exec-remote/v1", 4).await;
+    let root = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let external_root = external.path().canonicalize().unwrap();
+    let approved = external_root.join("approved");
+    let storage = tempfile::tempdir().unwrap();
+    init_remote_git_fixture(root.path());
+    init_remote_git_fixture(&approved);
+    let ctx = context(
+        root.path(),
+        storage.path(),
+        Some(daemon.connection().clone()),
+    );
+    let mut head = identity(root.path(), "session", 7, true);
+    let mut worker = identity(root.path(), "session", 7, true);
+    ctx.set_canonical_cache_root(head.root.as_path().to_path_buf());
+    for (route, kind) in [
+        (&mut head, ScopeKind::Head),
+        (&mut worker, ScopeKind::Worker),
+    ] {
+        let stamp = Arc::get_mut(&mut route.0).unwrap().scope.as_mut().unwrap();
+        stamp.kind = kind;
+        stamp.project_id = Some("project-one".into());
+    }
+    catalog(fetch(&plan("broca-worker")), &worker, &ctx).unwrap();
+    let head_source = source(&head, Some("head"));
+    let worker_source = source(&worker, Some("worker"));
+    assert!(lookup(&ctx, &head_source)
+        .unwrap()
+        .approved_workdir_folders
+        .is_empty());
+
+    let mut folders = ProjectFolderReaders::default();
+    let approved_identity = dir_identity(&approved).unwrap();
+    folders.record_approved(
+        head.root.as_path(),
+        &head.session,
+        &approved,
+        approved_identity,
+    );
+    ctx.app().publish_project_folder_readers(folders);
+    assert_eq!(
+        ctx.approved_project_folders(&head.session),
+        [approved.clone()]
+    );
+    // Both routes deliberately use the same session key. Only the head can
+    // consume the published project folders, even if the worker asks as a head.
+    assert!(lookup(&ctx, &source(&worker, Some("head")))
+        .unwrap()
+        .approved_workdir_folders
+        .is_empty());
+    let submit = |source| {
+        let response = crate::tools_test_support::handle_with_policy(
+            &ctx,
+            Some(lookup(&ctx, source).unwrap()),
+            json!({"command":"printf remote", "workdir":approved, "runon":"linux", "background":true}),
+        );
+        assert!(response.success, "{response:?}");
+        response.data["task_id"].as_str().unwrap().to_owned()
+    };
+    let completed = terminal(ctx.bash_background(), &submit(&head_source)).await;
+    assert_eq!(
+        completed.info.status,
+        crate::bash_background::BgTaskStatus::Completed,
+        "{completed:?}"
+    );
+
+    let worker_result = terminal(ctx.bash_background(), &submit(&worker_source)).await;
+    assert!(
+        worker_result
+            .output_preview
+            .contains("belongs to a different repository"),
+        "{worker_result:?}"
+    );
+
+    let original = external_root.join("original");
+    std::fs::rename(&approved, &original).unwrap();
+    init_remote_git_fixture(&approved);
+    let replaced = terminal(ctx.bash_background(), &submit(&head_source)).await;
+    assert!(
+        replaced
+            .output_preview
+            .contains("belongs to a different repository"),
+        "{replaced:?}"
+    );
+
+    std::fs::remove_dir_all(&approved).unwrap();
+    std::fs::rename(original, &approved).unwrap();
+    ctx.app()
+        .publish_project_folder_readers(ProjectFolderReaders::default());
+    let removed = terminal(ctx.bash_background(), &submit(&head_source)).await;
+    assert!(
+        removed
+            .output_preview
+            .contains("To build there, add that repository as a folder of this chat's project."),
+        "{removed:?}"
+    );
+
+    let runs = exec_runs(&daemon);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["workspace_key"], json!(approved));
+    assert_eq!(runs[0]["repository_root"], json!(approved));
 }
 
 #[cfg(unix)]
@@ -2712,6 +2826,7 @@ async fn exec_remote_scope_drain_detaches_but_explicit_cancel_kills() {
                     requested_network: false,
                     configured_env_names: Vec::new(),
                     return_paths: Vec::new(),
+                    approved_workdir_folders: Vec::new(),
                 },
                 crate::sandbox_spawn::SpawnPlan::Unsandboxed,
                 "cargo test",
@@ -2900,6 +3015,7 @@ async fn drained_remote_call_names_its_task_and_remote_job() {
                 requested_network: false,
                 configured_env_names: Vec::new(),
                 return_paths: Vec::new(),
+                approved_workdir_folders: Vec::new(),
             },
             crate::sandbox_spawn::SpawnPlan::Unsandboxed,
             "cargo test",
@@ -4038,6 +4154,7 @@ fn head_sessions_take_remote_runs_from_the_user_config_only() {
     let head = RemoteSource::Head {
         harness: "opencode".into(),
         session: "head".into(),
+        has_project_folders: false,
     };
     let ctx = context_with_user_remote(root.path(), storage.path(), None, false);
     assert!(lookup(&ctx, &head).is_none());
