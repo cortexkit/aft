@@ -1407,6 +1407,8 @@ fn consent_scope_sibling_card_reuses_memoized_probe() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
+    // Test memo reuse without requiring the first filesystem probe to meet the production deadline.
+    let _probe_budget = DirectoryScopeProbeBudgetOverride::generous();
     let dir = fixture_dir();
     let parent = aft_base::policy_path::policy_path(&dir.path().join("nested"));
     std::fs::create_dir_all(&parent).unwrap();
