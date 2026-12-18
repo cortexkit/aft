@@ -13,6 +13,7 @@ pub(crate) const KEY_IDLE_EXPIRY: Duration = Duration::from_secs(10 * 60);
 const SESSION_IDLE_EXPIRY: Duration = KEY_IDLE_EXPIRY;
 const MAX_RECENT_CALLS_PER_SESSION: usize = 256;
 const MAX_LIVE_KEYS_PER_SESSION: usize = 64;
+const MAX_SETTLED_ASK_TOKENS_PER_SESSION: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepeatIntervention {
@@ -47,6 +48,21 @@ struct RecentCall {
     key: RepeatKey,
     output: RepeatOutput,
     observed_at: Instant,
+    /// When set, this slot holds a provisional permission-ask observation tied
+    /// to a specific logical call (`ask_token`).
+    ///
+    /// - If the host retries that logical call carrying the same `ask_token`,
+    ///   this exact slot is replaced in place (so concurrent identical calls
+    ///   never overwrite each other and a fresh call carrying inherited grants
+    ///   never consumes an abandoned ask).
+    /// - If the host stops the logical call without settling it (older host,
+    ///   dropped connection, or no explicit settlement), this slot remains as
+    ///   one observation without polluting the output-hash comparison of real
+    ///   tool replies.
+    /// - If the host settles a terminal refusal for `ask_token`, this slot is
+    ///   finalized with the actual refusal output hash and evaluated for a
+    ///   repeat-breaker reminder.
+    pending_ask_token: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -59,9 +75,25 @@ pub struct RepeatOutput {
 #[derive(Debug, Default)]
 struct SessionRepeatState {
     calls: VecDeque<RecentCall>,
+    /// Bounded FIFO of ask tokens already finalized (via approved completion
+    /// or `settle_permission_denial_at`) so duplicate settlement is a no-op.
+    settled_ask_tokens: VecDeque<String>,
 }
 
 impl SessionRepeatState {
+    fn is_token_settled(&self, token: &str) -> bool {
+        self.settled_ask_tokens.iter().any(|seen| seen == token)
+    }
+
+    fn record_settled_token(&mut self, token: String) {
+        if self.is_token_settled(&token) {
+            return;
+        }
+        self.settled_ask_tokens.push_back(token);
+        while self.settled_ask_tokens.len() > MAX_SETTLED_ASK_TOKENS_PER_SESSION {
+            self.settled_ask_tokens.pop_front();
+        }
+    }
     fn latest_calls(&self) -> HashMap<RepeatKey, Instant> {
         let mut latest = HashMap::new();
         for call in &self.calls {
@@ -152,6 +184,44 @@ impl RepeatBreaker {
         output: RepeatOutput,
         now: Instant,
     ) -> Option<RepeatIntervention> {
+        self.observe_output_with_permission_at(
+            session_id,
+            call,
+            output,
+            false,
+            None,
+            String::new,
+            now,
+        )
+        .0
+    }
+
+    /// Observe a call with permission-negotiation awareness:
+    ///
+    /// - `permission_ask`: this response is a permission/approval ask
+    ///   (`permission_required`, `access_ask_required`, `sandbox_escape_required`).
+    ///   An ask is stored provisionally under an engine-owned token without
+    ///   hashing its prompt text as tool output and never emits a reminder.
+    /// - `retry_ask_token`: identifies the exact pending ask that this retry
+    ///   continues. Only when `(session, key, token)` matches an existing
+    ///   provisional slot is that slot replaced in place (and its token reused
+    ///   on a multi-round ask); an unmatched or forged token never hijacks
+    ///   another call's slot and never becomes the returned token.
+    /// - When `permission_ask` is `false`, real tool outputs are compared
+    ///   against non-provisional entries only, so an unmatched provisional ask
+    ///   never makes identical real outputs look like they changed.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_output_with_permission_at(
+        &self,
+        session_id: &str,
+        call: &RepeatObservation,
+        output: RepeatOutput,
+        permission_ask: bool,
+        retry_ask_token: Option<&str>,
+        mint_ask_token: impl FnOnce() -> String,
+        now: Instant,
+    ) -> (Option<RepeatIntervention>, Option<String>) {
         let key = (!call.is_reset_only()).then(|| RepeatKey {
             tool: call.tool.clone(),
             input_hash: hash_value(&call.semantic_key),
@@ -164,10 +234,12 @@ impl RepeatBreaker {
                 })
         });
         let Some(key) = key else {
-            sessions.remove(session_id);
-            return None;
+            if !permission_ask {
+                sessions.remove(session_id);
+            }
+            return (None, None);
         };
-        if call.mutating {
+        if call.mutating && !permission_ask {
             if let Some(session) = sessions.get_mut(session_id) {
                 // Task snapshots observe a background task, not the workspace.
                 // Keep them and shell calls so interleaved polling is counted.
@@ -181,49 +253,113 @@ impl RepeatBreaker {
         }
         let session = sessions.entry(session_id.to_string()).or_default();
         session.expire_idle_keys(now);
+        // Replace only the exact provisional ask that this retry answers.
+        let matched_token = retry_ask_token.and_then(|token| {
+            let index = session.calls.iter().rposition(|previous| {
+                previous.key == key && previous.pending_ask_token.as_deref() == Some(token)
+            })?;
+            session.calls.remove(index);
+            Some(token.to_string())
+        });
         // A changed attachment is new material to read, even if the rendered
-        // summary is unchanged. Restart just this read's repetition count.
-        if call.tool == "read"
+        // summary is unchanged. Restart just this read's completed repetition
+        // history, preserving any concurrent sibling's provisional ask slot.
+        if !permission_ask
+            && call.tool == "read"
             && session
                 .calls
                 .iter()
                 .rev()
-                .find(|previous| previous.key == key)
+                .find(|previous| previous.key == key && previous.pending_ask_token.is_none())
                 .is_some_and(|previous| previous.output.attachment_hash != output.attachment_hash)
         {
-            session.calls.retain(|previous| previous.key != key);
+            session
+                .calls
+                .retain(|previous| previous.key != key || previous.pending_ask_token.is_some());
         }
+        let assigned_token = if permission_ask {
+            Some(matched_token.unwrap_or_else(mint_ask_token))
+        } else {
+            if let Some(token) = matched_token {
+                session.record_settled_token(token);
+            }
+            None
+        };
+        session.make_room_for_key(&key);
+        session.push_call(RecentCall {
+            key: key.clone(),
+            output: if permission_ask {
+                RepeatOutput::default()
+            } else {
+                output
+            },
+            observed_at: now,
+            pending_ask_token: assigned_token.clone(),
+        });
+
+        // Never emit a repeat reminder on an intermediate permission ask:
+        // hosts parse asks as permission prompts and discard ask text on
+        // denial. Terminal denials are settled explicitly via
+        // `settle_permission_denial_at`.
+        if permission_ask {
+            return (None, assigned_token);
+        }
+
+        (
+            evaluate_repeat_intervention(session, &key, &call.tool, now),
+            None,
+        )
+    }
+
+    /// Finalize a permission ask that the host or daemon terminated with a
+    /// refusal (user denied, policy denied, no permission UI, or negotiation
+    /// stalled).
+    ///
+    /// Requires a live provisional slot matching `ask_token` in `session_id`.
+    /// Settling the same token twice is a no-op, and unknown/forged tokens
+    /// never fabricate repeat-breaker observations.
+    #[doc(hidden)]
+    pub fn settle_permission_denial_at(
+        &self,
+        session_id: &str,
+        ask_token: &str,
+        output: RepeatOutput,
+        now: Instant,
+    ) -> Option<RepeatIntervention> {
+        if ask_token.is_empty() {
+            return None;
+        }
+        let mut sessions = self.sessions.lock();
+        sessions.retain(|existing_id, state| {
+            existing_id == session_id
+                || state.calls.back().is_some_and(|last_call| {
+                    now.saturating_duration_since(last_call.observed_at) <= SESSION_IDLE_EXPIRY
+                })
+        });
+        let session = sessions.get_mut(session_id)?;
+        session.expire_idle_keys(now);
+        if session.is_token_settled(ask_token) {
+            return None;
+        }
+
+        let index = session
+            .calls
+            .iter()
+            .rposition(|previous| previous.pending_ask_token.as_deref() == Some(ask_token))?;
+        let entry = session.calls.remove(index)?;
+        let key = entry.key;
+        let tool = key.tool.clone();
+        session.record_settled_token(ask_token.to_string());
+
         session.make_room_for_key(&key);
         session.push_call(RecentCall {
             key: key.clone(),
             output,
             observed_at: now,
+            pending_ask_token: None,
         });
 
-        let mut matching = session.calls.iter().filter(|call| call.key == key);
-        let first = matching
-            .next()
-            .expect("the call inserted above must remain in the bounded ring");
-        let first_seen = first.observed_at;
-        let first_output = first.output;
-        let mut count = 1_u64;
-        let mut outputs_identical = true;
-        for call in matching {
-            count = count.saturating_add(1);
-            outputs_identical &= call.output == first_output;
-        }
-
-        let span = now.saturating_duration_since(first_seen);
-        if count < FIRE_COUNT || span < MIN_SPAN {
-            return None;
-        }
-
-        Some(RepeatIntervention {
-            tool: call.tool.clone(),
-            count,
-            span,
-            outputs_identical,
-        })
+        evaluate_repeat_intervention(session, &key, &tool, now)
     }
 
     pub fn clear_session(&self, session_id: &str) {
@@ -242,6 +378,47 @@ impl RepeatBreaker {
             .map(|(session, state)| (session.clone(), state.calls.len()))
             .collect()
     }
+}
+
+fn evaluate_repeat_intervention(
+    session: &SessionRepeatState,
+    key: &RepeatKey,
+    tool: &str,
+    now: Instant,
+) -> Option<RepeatIntervention> {
+    let mut matching = session.calls.iter().filter(|call| &call.key == key);
+    let first = matching
+        .next()
+        .expect("the call inserted above must remain in the bounded ring");
+    let first_seen = first.observed_at;
+    let mut count = 1_u64;
+    // Compare output fingerprints only across finalized (non-provisional) calls
+    // so an unmatched provisional ask never makes stable real outputs appear to
+    // have drifted.
+    let mut first_real_output = first.pending_ask_token.is_none().then_some(first.output);
+    let mut outputs_identical = true;
+    for call in matching {
+        count = count.saturating_add(1);
+        if call.pending_ask_token.is_none() {
+            if let Some(expected) = first_real_output {
+                outputs_identical &= call.output == expected;
+            } else {
+                first_real_output = Some(call.output);
+            }
+        }
+    }
+
+    let span = now.saturating_duration_since(first_seen);
+    if count < FIRE_COUNT || span < MIN_SPAN {
+        return None;
+    }
+
+    Some(RepeatIntervention {
+        tool: tool.to_string(),
+        count,
+        span,
+        outputs_identical,
+    })
 }
 
 #[doc(hidden)]

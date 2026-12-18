@@ -129,6 +129,8 @@ pub fn semantic_key(tool: &str, input: &Value) -> String {
             let mut value = input.clone();
             if let Some(object) = value.as_object_mut() {
                 object.remove("description");
+                object.remove("permissions_granted");
+                object.remove(crate::run_tool_call::REPEAT_ASK_TOKEN_FIELD);
             }
             value
         }

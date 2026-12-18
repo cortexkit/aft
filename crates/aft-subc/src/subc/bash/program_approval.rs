@@ -381,17 +381,45 @@ pub(super) fn submit(
             )
             .await;
         }
+        let first_ask_token = first
+            .0
+            .data
+            .get(crate::run_tool_call::REPEAT_ASK_TOKEN_FIELD)
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let result =
             consent::run_with_consent(held, first, launch)
                 .await
-                .map(|(response, text)| {
-                    let text = text.unwrap_or_else(|| {
+                .map(|(mut response, text)| {
+                    let daemon_synthesized_refusal = text.is_none();
+                    let mut text = text.unwrap_or_else(|| {
                         crate::subc_format::format_response_with_context(
                             "bash",
                             &response,
                             &format_context,
                         )
                     });
+                    if daemon_synthesized_refusal
+                        && !crate::run_tool_call::is_intermediate_permission_ask(&response)
+                        && response.data.get("code").and_then(Value::as_str)
+                            != Some("access_pending")
+                    {
+                        if let (Some(token), Some(ctx)) =
+                            (first_ask_token.as_deref(), executor.actor_context(&root))
+                        {
+                            crate::run_tool_call::settle_daemon_permission_denial(
+                                &ctx,
+                                &identity.session,
+                                token,
+                                format_context.worker_session,
+                                format_context
+                                    .bash_watch_available
+                                    .unwrap_or(format_context.worker_session),
+                                &mut response,
+                                &mut text,
+                            );
+                        }
+                    }
                     ToolCallResult { response, text }
                 });
         let fatal = result

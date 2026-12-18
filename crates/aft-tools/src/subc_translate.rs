@@ -1583,6 +1583,12 @@ fn translate_bash(args: Value, project_root: &Path) -> Result<Translated, Transl
             permissions_granted.clone(),
         );
     }
+    if let Some(token) = map_in.get(crate::run_tool_call::REPEAT_ASK_TOKEN_FIELD) {
+        out.insert(
+            crate::run_tool_call::REPEAT_ASK_TOKEN_FIELD.to_string(),
+            token.clone(),
+        );
+    }
     if let Some(permissions_requested) = map_in.get("permissions_requested") {
         out.insert(
             "permissions_requested".to_string(),

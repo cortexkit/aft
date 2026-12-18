@@ -94,14 +94,17 @@ export {
   bashPatternAckTarget,
 } from "./bash-pattern-ack.js";
 export {
+  appendRepeatReminder,
   BASH_PERMISSION_DENIED,
   BASH_PERMISSION_DENIED_KNOWN,
   BASH_PERMISSION_NOT_SETTLED,
   type BashPermissionAsk,
   BashPermissionLoopError,
+  type BashPermissionLoopOptions,
   bashPermissionRetryGrants,
   groupBashPermissionAsks,
   hostWildcardMatches,
+  REPEAT_ASK_TOKEN_FIELD,
   withBashPermissionLoop,
 } from "./bash-permissions.js";
 export { formatBashRemoteTiming } from "./bash-reminder.js";
