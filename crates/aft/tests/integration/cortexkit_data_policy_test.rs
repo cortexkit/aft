@@ -350,19 +350,19 @@ fn cortexkit_data_nested_repositories_stop_parent_gitignore_rules() {
                 .collect::<Vec<_>>();
             assert!(
                 paths.iter().any(|path| {
-                    path.ends_with(&format!(
-                        "{}/keep.log",
-                        checkout.file_name().unwrap().to_string_lossy()
-                    ))
+                    std::path::Path::new(path).ends_with(
+                        std::path::Path::new(checkout.file_name().unwrap()).join("keep.log"),
+                    )
                 }),
                 "walk from {} missed {}: {reply}",
                 walk_root.display(),
                 checkout.display()
             );
             assert!(
-                paths
-                    .iter()
-                    .all(|path| { !path.ends_with("/plain.txt") && !path.ends_with("/aft.txt") }),
+                paths.iter().all(|path| {
+                    let path = std::path::Path::new(path);
+                    !path.ends_with("plain.txt") && !path.ends_with("aft.txt")
+                }),
                 "walk from {} lost the other ignore families: {reply}",
                 walk_root.display()
             );
