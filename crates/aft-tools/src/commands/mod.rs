@@ -116,6 +116,7 @@ mod outline_storage_tests;
 pub mod outside_grant_covers;
 pub mod read;
 pub(crate) mod read_manifest;
+pub mod repeat_permission_denied;
 pub mod restore_checkpoint;
 #[cfg(test)]
 pub(crate) mod rewrite_tests;

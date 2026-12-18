@@ -415,11 +415,24 @@ async fn hold_for_consent(
             return None;
         }
     }
+    let ask_token = response
+        .data
+        .get(crate::run_tool_call::REPEAT_ASK_TOKEN_FIELD)
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let rerun = |ask_route, _shell| {
         let (done_tx, done_rx) = oneshot::channel::<ToolCallCompletion>();
         // Start the renewed allowance when the executor admits the approved
         // work. Queueing after approval must not spend its filesystem budget.
         let mut approved_run = plain_run.clone();
+        if let Some(token) = &ask_token {
+            if let Some(map) = approved_run.arguments.as_object_mut() {
+                map.insert(
+                    crate::run_tool_call::REPEAT_ASK_TOKEN_FIELD.to_string(),
+                    Value::String(token.clone()),
+                );
+            }
+        }
         approved_run.approved_io_window = Some(plain_run_io_budget(corr));
         approved_run.reply_deadline = reply_deadline;
         let job = approved_run.job(ask_route, PhaseTrace::new(Instant::now()), done_tx);
@@ -469,14 +482,44 @@ async fn hold_for_consent(
         consent::run_with_consent(held, (response, text), rerun).await
     };
     match result {
-        Some((response, text)) => {
-            let text = text.unwrap_or_else(|| {
+        Some((mut response, text)) => {
+            let daemon_synthesized_refusal = text.is_none();
+            let mut text = text.unwrap_or_else(|| {
                 crate::subc_format::format_response_with_context(
                     &plain_run.bare_name,
                     &response,
                     &plain_run.format_context,
                 )
             });
+            // When Cingulate or standalone reverse elicitation terminated the
+            // held ask with a daemon-synthesized refusal (`text` is `None`),
+            // no rerun ran so the provisional repeat slot is still pending and
+            // no plugin will settle it. Settle it here against the rendered
+            // refusal text and deliver any reminder through the notice channel.
+            // Skip `access_pending` (an unanswered timeout, not a refusal) and
+            // any intermediate ask codes.
+            if daemon_synthesized_refusal
+                && !crate::run_tool_call::is_intermediate_permission_ask(&response)
+                && response.data.get("code").and_then(Value::as_str) != Some("access_pending")
+            {
+                if let (Some(token), Some(ctx)) = (
+                    ask_token.as_deref(),
+                    executor.actor_context(&plain_run.identity.root),
+                ) {
+                    crate::run_tool_call::settle_daemon_permission_denial(
+                        &ctx,
+                        &plain_run.identity.session,
+                        token,
+                        plain_run.format_context.worker_session,
+                        plain_run
+                            .format_context
+                            .bash_watch_available
+                            .unwrap_or(plain_run.format_context.worker_session),
+                        &mut response,
+                        &mut text,
+                    );
+                }
+            }
             Some((response, text))
         }
         None => {
@@ -1081,6 +1124,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
     metrics.mark_frame_loop_tool(&bare_name, frame.header.corr);
     codemode::audit_call(&identity, &bare_name, frame.header.corr);
     let mut arguments = strip_agent_preview_arg_owned(call.arguments);
+    // Only trusted plugin permission loops on OpenCode/Pi carry
+    // `repeat_ask_token`; direct subc tool_provider callers never send it.
+    if identity.role == tool_provider::RouteRole::ToolProviderV1 {
+        crate::run_tool_call::strip_untrusted_repeat_ask_token(&mut arguments);
+    }
     // Shell policy checks and reply observers must see the same key spellings
     // as shell execution. Catalog admission and request identity precede this.
     let shell_key_error = matches!(bare_name.as_str(), "bash" | "powershell")

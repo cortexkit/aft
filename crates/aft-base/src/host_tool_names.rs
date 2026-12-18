@@ -276,6 +276,9 @@ pub fn supports_tool(bare_name: &str) -> bool {
 ///   reads no content and grants nothing; the answer is scoped to the session.
 /// - `outside_grant_covers`: query whether a saved grant covers the requested
 ///   operation and scope without asking for permission or running a tool.
+/// - `repeat_permission_denied`: settle a provisional repeat-breaker ask when
+///   the host terminates a permission negotiation with a refusal, returning any
+///   repeat-breaker reminder to attach to the final refusal shown to the model.
 /// - `bash_owned_tasks`: read-only active task ids from the bound session's
 ///   persisted owner records, used to clean up deliberately stopped workers.
 /// - `inspect_tier2_run`: the retired background Tier-2 trigger that older
@@ -302,6 +305,7 @@ pub fn is_subc_native_plumbing_tool(name: &str) -> bool {
             | "bash_regex_match"
             | "bash_artifact_owned"
             | "outside_grant_covers"
+            | "repeat_permission_denied"
             | "bash_owned_tasks"
             | "inspect_tier2_run"
             | "hashline_preflight"

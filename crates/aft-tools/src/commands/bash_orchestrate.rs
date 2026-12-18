@@ -475,36 +475,41 @@ impl RawBashRepeat {
 /// Hashes and extends the text the plugins render: `output` on a result, or
 /// `message` on an error, which the plugins raise as the tool's error text.
 ///
-/// A permission ask is not an answer. The plugin asks the user and resends the
-/// same request with the grant, still for one model call, so only the resent
-/// request's answer is observed.
+/// Permission asks (`permission_required`, `access_ask_required`,
+/// `sandbox_escape_required`) are passed through to `RepeatObservation::observe`
+/// so a provisional observation is kept if the host stops the call (denied /
+/// no UI), while a granted retry replaces that provisional entry in place.
+/// Ask payloads themselves are never mutated with a repeat reminder because
+/// hosts parse them as permission prompts, not model-facing tool answers.
 fn observe_raw_bash_response(
     repeat: crate::run_tool_call::RepeatObservation,
     ctx: &AppContext,
     response: &mut Response,
 ) {
     crate::bash_rewrite::notices::deliver(response, None);
-    let Some(data) = response.data.as_object_mut() else {
-        return;
-    };
+    let is_ask = crate::run_tool_call::is_intermediate_permission_ask(response);
     let field = if response.success {
         "output"
-    } else if data.get("code").and_then(Value::as_str)
-        == Some(crate::protocol::ERROR_PERMISSION_REQUIRED)
-    {
-        return;
     } else {
         "message"
     };
-    let Some(mut text) = data.get(field).and_then(Value::as_str).map(str::to_string) else {
+    let Some(mut text) = response
+        .data
+        .as_object()
+        .and_then(|data| data.get(field))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
         return;
     };
     repeat.observe(ctx, response, &mut text);
-    response
-        .data
-        .as_object_mut()
-        .unwrap()
-        .insert(field.to_string(), Value::String(text));
+    if !is_ask {
+        response
+            .data
+            .as_object_mut()
+            .unwrap()
+            .insert(field.to_string(), Value::String(text));
+    }
 }
 
 pub fn build_bash_outcome(

@@ -137,21 +137,55 @@ function hostDeniedParts(
   return denied;
 }
 
-/** Hosts provide approval UI; this helper passes approved grants to retries and limits rounds. */
-export async function withBashPermissionLoop(options: {
-  request: (granted: readonly string[]) => Promise<Record<string, unknown>>;
+/** Protocol field tying a permission retry or terminal denial to its exact ask. */
+export const REPEAT_ASK_TOKEN_FIELD = "repeat_ask_token";
+
+/** Append a repeat-breaker reminder to a host-rendered refusal message. */
+export function appendRepeatReminder(message: string, reminder: unknown): string {
+  if (typeof reminder !== "string" || !reminder.trim()) return message;
+  const trimmed = reminder.trim();
+  if (!message) return trimmed;
+  return `${message}\n\n${trimmed}`;
+}
+
+export interface BashPermissionLoopOptions {
+  request: (granted: readonly string[], askToken?: string) => Promise<Record<string, unknown>>;
   approve: (asks: readonly BashPermissionAsk[]) => Promise<void>;
+  /**
+   * Optional callback invoked when the host stops the permission loop with a
+   * refusal (denied, no UI, or stalled). Returns a repeat-breaker reminder
+   * string when the breaker fires so it can be appended to the final error.
+   */
+  onDenied?: (info: { askToken?: string; message: string }) => Promise<string | undefined>;
   operation?: string;
   platform?: NodeJS.Platform;
-}): Promise<Record<string, unknown>> {
+}
+
+/** Hosts provide approval UI; this helper passes approved grants to retries and limits rounds. */
+export async function withBashPermissionLoop(
+  options: BashPermissionLoopOptions,
+): Promise<Record<string, unknown>> {
   const granted = new Set<string>();
   const alreadyGranted = (ask: BashPermissionAsk) => {
     const grants = bashPermissionRetryGrants(ask);
     return grants.length > 0 && grants.every((grant) => granted.has(grant));
   };
+  let askToken: string | undefined;
+  const settleDenied = async (message: string): Promise<string> => {
+    if (!options.onDenied) return message;
+    try {
+      const reminder = await options.onDenied({ askToken, message });
+      return appendRepeatReminder(message, reminder);
+    } catch {
+      return message;
+    }
+  };
   for (let round = 0; ; round++) {
-    const response = await options.request([...granted]);
+    const response = await options.request([...granted], askToken);
     if (response.success !== false || response.code !== "permission_required") return response;
+    if (typeof response[REPEAT_ASK_TOKEN_FIELD] === "string" && response[REPEAT_ASK_TOKEN_FIELD]) {
+      askToken = response[REPEAT_ASK_TOKEN_FIELD];
+    }
     const asks = Array.isArray(response.asks) ? (response.asks as BashPermissionAsk[]) : [];
     log("bash permission round", {
       round,
@@ -163,8 +197,8 @@ export async function withBashPermissionLoop(options: {
         already_granted: alreadyGranted(ask),
       })),
     });
-    const unsettled = () => {
-      const message = (asks.length ? asks : [{}])
+    const unsettled = async () => {
+      const base = (asks.length ? asks : [{}])
         .map((ask) => {
           return BASH_PERMISSION_NOT_SETTLED.replace("{rounds}", String(round))
             .replace("{kind}", ask.kind ?? "unknown")
@@ -173,9 +207,9 @@ export async function withBashPermissionLoop(options: {
             .replace("{path}", () => permissionAskPath(ask));
         })
         .join("; ");
-      return new BashPermissionLoopError(message);
+      return new BashPermissionLoopError(await settleDenied(base));
     };
-    if (asks.length === 0 || asks.every(alreadyGranted) || round >= 8) throw unsettled();
+    if (asks.length === 0 || asks.every(alreadyGranted) || round >= 8) throw await unsettled();
     const pendingAsks = asks.filter((ask) => !alreadyGranted(ask));
     try {
       await options.approve(pendingAsks);
@@ -203,7 +237,7 @@ export async function withBashPermissionLoop(options: {
         /\{parts\}|\{not denied parts\}|\{host reason\}/g,
         (placeholder) => replacements[placeholder] ?? placeholder,
       );
-      throw new BashPermissionLoopError(message, { cause: error });
+      throw new BashPermissionLoopError(await settleDenied(message), { cause: error });
     }
     for (const ask of asks) {
       for (const grant of bashPermissionRetryGrants(ask)) granted.add(grant);

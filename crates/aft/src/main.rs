@@ -1844,6 +1844,7 @@ fn dispatch_command(req: RawRequest, ctx: &AppContext) -> Response {
         "bash_abort_inflight" => aft::commands::bash_abort_inflight::handle(&req, ctx),
         "bash_artifact_owned" => aft::commands::bash_artifact_owned::handle(&req, ctx),
         "outside_grant_covers" => aft::commands::outside_grant_covers::handle(&req, ctx),
+        "repeat_permission_denied" => aft::commands::repeat_permission_denied::handle(&req, ctx),
         "bash_owned_tasks" => aft::commands::bash_owned_tasks::handle(&req, ctx),
         "bash_wake_sessions" => aft::commands::bash_wake_sessions::handle(&req, ctx),
         "bash_drain_completions" => aft::commands::bash_drain_completions::handle(&req, ctx),
@@ -2308,6 +2309,7 @@ fn is_served_during_pending_validation(command: &str) -> bool {
             | "cancel_request"
             | "bash_drain_completions"
             | "bash_ack_completions"
+            | "repeat_permission_denied"
     )
 }
 

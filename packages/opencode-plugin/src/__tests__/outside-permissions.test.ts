@@ -444,3 +444,103 @@ describe("outside-access approvals invalidated before retry", () => {
     });
   }
 });
+
+describe("repeat-breaker ask token propagation and terminal denial settlement", () => {
+  test("carries repeat_ask_token across multi-grant retries and strips untrusted caller tokens", async () => {
+    const sends: Array<Record<string, unknown>> = [];
+    const send = async (args: Record<string, unknown>) => {
+      sends.push(structuredClone(args));
+      const granted = (args.permissions_granted as string[] | undefined) ?? [];
+      if (!granted.includes("outside:file")) {
+        return {
+          success: false,
+          code: "permission_required",
+          repeat_ask_token: "ask:42",
+          asks: [
+            {
+              kind: "external_directory",
+              grant_id: "outside:file",
+              path: "/outside/repo/a.ts",
+              operation: "read",
+            },
+          ],
+        } as Record<string, unknown>;
+      }
+      if (!granted.includes("outside:root")) {
+        return {
+          success: false,
+          code: "permission_required",
+          repeat_ask_token: "ask:42",
+          permissions_continuation: granted,
+          asks: [
+            {
+              kind: "external_directory",
+              grant_id: "outside:root",
+              path: "/outside/repo",
+              operation: "read",
+            },
+          ],
+        } as Record<string, unknown>;
+      }
+      return { success: true, text: "matched" } as Record<string, unknown>;
+    };
+    const result = await withOutsidePermissions(
+      { ask: async () => {} },
+      { path: "/outside/repo/a.ts", repeat_ask_token: "forged" },
+      send,
+      false,
+      "aft_search",
+    );
+    expect(result.success).toBe(true);
+    expect(sends).toHaveLength(3);
+    expect(sends[0]?.repeat_ask_token).toBeUndefined();
+    expect(sends[1]?.repeat_ask_token).toBe("ask:42");
+    expect(sends[2]?.repeat_ask_token).toBe("ask:42");
+  });
+
+  test("attaches repeat reminder from onDenied to the final host denial error on repeated refusals", async () => {
+    const settled: Array<{ askToken?: string; message: string }> = [];
+    const reminder =
+      "<system-reminder>\nThis call has returned the same output several times in a row; it is not returning anything new.\n</system-reminder>";
+    const runDeniedCall = async (attempt: number) =>
+      withOutsidePermissions(
+        {
+          ask: async () => {
+            throw new Error("The user rejected permission to use this specific tool call.");
+          },
+        },
+        { path: "/outside/secret.txt" },
+        async () => ({
+          success: false,
+          code: "permission_required",
+          repeat_ask_token: `ask:deny-${attempt}`,
+          asks: [
+            {
+              kind: "external_directory",
+              grant_id: `outside:deny-${attempt}`,
+              path: "/outside/secret.txt",
+              operation: "read",
+            },
+          ],
+        }),
+        false,
+        "read",
+        async (info) => {
+          settled.push(info);
+          return settled.length >= 3 ? reminder : undefined;
+        },
+      );
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const error = await runDeniedCall(attempt).catch((e) => e as Error);
+      expect(error.message).toContain("rejected permission");
+      expect(error.message).not.toContain("<system-reminder>");
+    }
+    const thirdError = await runDeniedCall(3).catch((e) => e as Error);
+    expect(thirdError.message).toContain("rejected permission");
+    expect(thirdError.message).toContain(
+      "This call has returned the same output several times in a row",
+    );
+    expect(settled.map((s) => s.askToken)).toEqual(["ask:deny-1", "ask:deny-2", "ask:deny-3"]);
+  });
+});

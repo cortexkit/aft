@@ -83,6 +83,7 @@ import {
   optionalInt,
   outsideAccessPolicyFor,
   resolveSessionId,
+  settlePermissionDenial,
   textResult,
   withHostPermissionGrants,
   withOutsidePermissionOperation,
@@ -643,14 +644,15 @@ async function callBashWithPermissionLoop(
   bridgeCommand = "bash",
 ): Promise<Record<string, unknown>> {
   try {
+    const sessionId = resolveSessionId(extCtx);
     return await withBashPermissionLoop({
       operation: bridgeCommand,
-      request: async (granted) => {
+      request: async (granted, askToken) => {
         try {
           return await callBashBridge(
             bridge,
             bridgeCommand,
-            withHostPermissionGrants(params, granted),
+            withHostPermissionGrants(params, granted, askToken),
             extCtx,
             options,
           );
@@ -665,6 +667,8 @@ async function callBashWithPermissionLoop(
           return error.response ?? { success: false, code: "permission_required" };
         }
       },
+      onDenied: (info) =>
+        settlePermissionDenial(bridge, bridgeCommand, params, info, sessionId, extCtx),
       approve: async (asks) => {
         if (!extCtx.hasUI || typeof extCtx.ui?.confirm !== "function") {
           throw new BridgeError(

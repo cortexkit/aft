@@ -284,6 +284,65 @@ async function isWorkerRuntime(ctx: PluginContext, runtime: ToolRuntime): Promis
   return resolveIsSubagent(ctx.client, runtime.sessionID, runtime.directory);
 }
 
+const SETTLE_PERMISSION_DENIAL_TIMEOUT_MS = 1_500;
+
+/**
+ * Settle a terminal permission refusal with the engine so the repeat breaker
+ * observes the refusal once and returns any steering reminder to append to the
+ * final error shown to the model. Best-effort and bounded to a short budget so
+ * a slow or wedged daemon never stalls returning the refusal.
+ */
+export async function settlePermissionDenial(
+  ctx: PluginContext,
+  runtime: ToolRuntime,
+  _tool: string,
+  _args: Record<string, unknown>,
+  info: { askToken?: string; message: string },
+  workerSession?: boolean,
+): Promise<string | undefined> {
+  if (!info.askToken) return undefined;
+  const runtimeSignals = [
+    (runtime as { effectAbort?: AbortSignal }).effectAbort,
+    (runtime as { abort?: AbortSignal }).abort,
+  ].filter((signal): signal is AbortSignal => signal !== undefined);
+  if (runtimeSignals.some((signal) => signal.aborted)) return undefined;
+  try {
+    const root = asCanonicalRootPath(checkedProjectRoot(ctx, runtime));
+    const bridge = ctx.pool.getBridge(root);
+    if (typeof bridge?.send !== "function" && typeof ctx.pool.sendForCanonicalRoot !== "function") {
+      return undefined;
+    }
+    const payload: Record<string, unknown> = {
+      ask_token: info.askToken,
+      message: info.message,
+      ...(runtime.sessionID ? { session_id: runtime.sessionID } : {}),
+      ...(workerSession ? { [WORKER_SESSION_FIELD]: true } : {}),
+    };
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    for (const signal of runtimeSignals) signal.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => controller.abort(), SETTLE_PERMISSION_DENIAL_TIMEOUT_MS);
+    try {
+      const options: BridgeRequestOptions = {
+        transportTimeoutMs: SETTLE_PERMISSION_DENIAL_TIMEOUT_MS,
+        keepBridgeOnTimeout: true,
+        abortSignal: controller.signal,
+      };
+      const response = ctx.pool.sendForCanonicalRoot
+        ? await ctx.pool.sendForCanonicalRoot(root, "repeat_permission_denied", payload, options)
+        : await bridge.send("repeat_permission_denied", payload, options);
+      return typeof response?.reminder === "string" && response.reminder.length > 0
+        ? response.reminder
+        : undefined;
+    } finally {
+      clearTimeout(timer);
+      for (const signal of runtimeSignals) signal.removeEventListener("abort", onAbort);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 export async function callBridge(
   ctx: PluginContext,
   runtime: ToolRuntime,
@@ -333,6 +392,7 @@ export async function callBridge(
     const root = asCanonicalRootPath(checkedProjectRoot(ctx, runtime));
     await forwardPendingBashWaitDetach(ctx.pool, root, runtime.sessionID, command === "bash");
     const opts = Object.keys(sendOptions).length > 0 ? sendOptions : undefined;
+    const isPreview = ["undo_preview", "checkpoint_paths", "hashline_preflight"].includes(command);
     response = await withOutsidePermissions(
       runtime,
       merged,
@@ -340,8 +400,11 @@ export async function callBridge(
         ctx.pool.sendForCanonicalRoot
           ? await ctx.pool.sendForCanonicalRoot(root, command, approved, opts)
           : await ctx.pool.getBridge(root).send(command, approved, opts),
-      ["undo_preview", "checkpoint_paths", "hashline_preflight"].includes(command),
+      isPreview,
       command,
+      isPreview
+        ? undefined
+        : (info) => settlePermissionDenial(ctx, runtime, command, merged, info, workerSession),
     );
   } catch (error) {
     // The break-glass gate must receive the original transport failure. In
@@ -399,6 +462,9 @@ export async function callToolCall(
     const root = asCanonicalRootPath(checkedProjectRoot(ctx, runtime));
     await forwardPendingBashWaitDetach(ctx.pool, root, runtime.sessionID, name === "bash");
     const opts = Object.keys(sendOptions).length > 0 ? sendOptions : undefined;
+    const isPreview =
+      options?.preview === true ||
+      ["undo_preview", "checkpoint_paths", "hashline_preflight"].includes(name);
     response = await withOutsidePermissions(
       runtime,
       rawArgs,
@@ -406,9 +472,11 @@ export async function callToolCall(
         ctx.pool.toolCallForCanonicalRoot
           ? await ctx.pool.toolCallForCanonicalRoot(root, runtime.sessionID, name, approved, opts)
           : await ctx.pool.getBridge(root).toolCall(runtime.sessionID, name, approved, opts),
-      options?.preview === true ||
-        ["undo_preview", "checkpoint_paths", "hashline_preflight"].includes(name),
+      isPreview,
       name,
+      isPreview
+        ? undefined
+        : (info) => settlePermissionDenial(ctx, runtime, name, rawArgs, info, workerSession),
     );
   } catch (error) {
     const noFallbackOption =

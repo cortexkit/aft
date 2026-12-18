@@ -48,6 +48,7 @@ import {
   coerceOptionalInt,
   optionalInt,
   projectRootFor,
+  settlePermissionDenial,
   type ToolRuntime,
 } from "./_shared.js";
 import { metadataUpdater } from "./metadata.js";
@@ -239,8 +240,15 @@ async function withPermissionLoop(
   options?: BridgeRequestOptions,
 ): ReturnType<BridgeCaller> {
   return withBashPermissionLoop({
-    request: (granted) =>
-      bridgeCall(ctx, runtime, "bash", withHostPermissionGrants(params, granted), options),
+    request: (granted, askToken) =>
+      bridgeCall(
+        ctx,
+        runtime,
+        "bash",
+        withHostPermissionGrants(params, granted, askToken),
+        options,
+      ),
+    onDenied: (info) => settlePermissionDenial(ctx, runtime, "bash", params, info),
     approve: async (asks: readonly BashPermissionAsk[]) => {
       for (const ask of groupBashPermissionAsks(asks)) {
         const permission = ask.kind === "external_directory" ? "external_directory" : "bash";
