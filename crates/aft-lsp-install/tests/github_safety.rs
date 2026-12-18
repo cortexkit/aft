@@ -131,6 +131,18 @@ fn release(tag: &str, size: Option<usize>, url: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
+#[should_panic(expected = "HTTP request head exceeds 16 KiB")]
+async fn fixture_reports_http_exchange_errors() {
+    let mut fixture = Fixture::new().await;
+    let send = fixture
+        .client
+        .get(format!("https://{API}/fixture-probe"))
+        .header("x-padding", "a".repeat(16 * 1024))
+        .send();
+    let _ = tokio::join!(send, fixture.next("/fixture-probe"));
+}
+
+#[tokio::test]
 async fn five_redirects_succeed_and_the_sixth_is_refused() {
     let mut fixture = Fixture::new().await;
     for redirects in [5, 6] {
