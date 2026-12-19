@@ -82,3 +82,6 @@ pub(crate) mod test_support;
 #[cfg(test)]
 #[allow(hidden_glob_reexports)]
 mod tests;
+
+#[cfg(test)]
+mod url_fetch_tests;
