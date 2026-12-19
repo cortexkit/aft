@@ -1,13 +1,13 @@
-use super::{
-    file_type, fstat_fd, open_directory_no_symlinks, open_relative_no_symlinks, OpenedRulePath,
-};
-use crate::cli::sandbox_launch::{paths_overlap, REMOTE_PROTECTED_GRANT};
+use super::{paths_overlap, REMOTE_PROTECTED_GRANT};
 use aft::sandbox_profile::SandboxProfile;
 use aft::sandbox_spawn::checkout_controls::protected_paths;
+use cortexkit_sandbox::landlock::{
+    fstat_fd, open_directory_no_symlinks, open_relative_no_symlinks, OpenedRulePath,
+};
 use std::{
     ffi::OsStr,
     fs, io,
-    os::fd::AsRawFd,
+    os::fd::{AsFd, AsRawFd},
     path::{Path, PathBuf},
 };
 
@@ -42,7 +42,7 @@ pub(super) fn prepare(
         if controls.iter().any(|deny| paths_overlap(&path, deny)) {
             continue;
         }
-        let fd = match open_relative_no_symlinks(root.as_raw_fd(), &name, false) {
+        let fd = match open_relative_no_symlinks(root.as_fd(), &name, false) {
             Ok(fd) => fd,
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound
@@ -75,6 +75,10 @@ pub(super) fn prepare(
         )
         .map_err(|error| error.to_string())?;
     Ok(grants)
+}
+
+fn file_type(metadata: &libc::stat) -> libc::mode_t {
+    metadata.st_mode & libc::S_IFMT
 }
 
 fn directory_entries(fd: std::os::fd::RawFd) -> io::Result<fs::ReadDir> {
