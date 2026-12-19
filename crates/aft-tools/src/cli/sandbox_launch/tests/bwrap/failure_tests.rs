@@ -72,8 +72,13 @@ fn bwrap_failures_child() {
         // The launcher as bubblewrap re-enters it, given the shared launch
         // envelope the outer launcher writes. Descriptor 4 is its setup channel.
         "inner" => {
+            let mut shared = native_profile(&profile, NativeBackend::Linux).unwrap();
+            // A mount-only canary as the outer launcher would declare it.
+            if let Some(path) = std::env::var_os("DENIED_WHEN_MOUNTS_APPLY") {
+                shared.denied_when_mounts_apply.push(PathBuf::from(path));
+            }
             let envelope = serde_json::json!({
-                "profile": native_profile(&profile, NativeBackend::Linux).unwrap(),
+                "profile": shared,
                 "unenforced": [],
                 "signals": {"ignore_int": false, "ignore_quit": false},
             });
@@ -638,6 +643,98 @@ fn bwrap_failures_inner_failure_and_payload_exit_78_have_distinct_markers() {
     // The payload checked that the setup descriptor (4) closed on exec.
     assert_eq!(fs::read(&fd_contents).unwrap(), b"C");
     assert_eq!(fs::read_to_string(&sentinel).unwrap(), "started\n");
+}
+
+/// Inside bubblewrap the mount-only canary must be denied once the mounts
+/// apply; a readable one is refused by AFT's own check, before the payload.
+#[test]
+fn bwrap_failures_inner_refuses_a_readable_mount_only_canary() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let profile = fixture(root, SandboxMode::Credentials);
+    let canary = root.join("jail/canary");
+    seed(&canary);
+    let marker = root.join("marker");
+    let fd_contents = root.join("fd");
+    let sentinel = root.join("started");
+    let mut cmd = child("inner", &profile, &marker, &fd_payload("4", &sentinel, "0"));
+    cmd.env("DENIED_WHEN_MOUNTS_APPLY", &canary);
+    install_marker(&mut cmd, &fd_contents, 4);
+    let output = cmd.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(SANDBOX_UNAVAILABLE_EXIT_CODE),
+        "{stderr}"
+    );
+    assert!(
+        stderr.lines().any(|line| line
+            == format!(
+                "sandbox_unavailable: the worker jail does not deny its gh-shim canary {} (Readable); refusing to start an unfenced worker shell",
+                canary.display()
+            )),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&fd_contents).unwrap(), b"F");
+    assert!(!sentinel.exists());
+}
+
+/// AFT's own preparation runs once bubblewrap is chosen and before the mount
+/// snapshot; its refusals reach the caller with AFT's wording and marker.
+#[test]
+fn bwrap_failures_live_before_bubblewrap_refuses_with_aft_wording() {
+    let Some(launcher) = enforcing_launcher() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sentinel = root.join("started");
+
+    // A Credentials worker always carries an unenforced gh fence; without it
+    // the re-entered launcher would print a wrong mount line.
+    let mut uncarried = fixture(root, SandboxMode::Credentials);
+    uncarried.worker_jail = true;
+    uncarried.linux_mounts = Some(LinuxMountPolicy::default());
+
+    // A worker may restore only its own GitHub read broker endpoint.
+    let mut wrong_socket = fixture(root, SandboxMode::Strict);
+    wrong_socket.worker_jail = true;
+    let socket = root.join("fedcba543210.gh-read.sock");
+    wrong_socket.linux_mounts = Some(LinuxMountPolicy {
+        worker_read_broker_socket: Some(socket.clone()),
+        ..Default::default()
+    });
+
+    for (name, profile, line) in [
+        (
+            "fence",
+            uncarried,
+            "sandbox_unavailable: the credentials profile's worker gh fence state cannot be reported inside bubblewrap".to_string(),
+        ),
+        (
+            "socket",
+            wrong_socket,
+            format!(
+                "sandbox_unavailable: invalid worker GitHub read broker socket: {}",
+                socket.display()
+            ),
+        ),
+    ] {
+        let marker = root.join(format!("{name}.marker"));
+        let fd_contents = root.join(format!("{name}.fd"));
+        let mut cmd = launch(&launcher, &profile);
+        cmd.arg("--failure-marker").arg(&marker).args(["--failure-fd", "4"]);
+        install_marker(&mut cmd, &fd_contents, 4);
+        let output = cmd
+            .arg("--")
+            .args(fd_payload("4", &sentinel, "0"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.lines().any(|candidate| candidate == line), "{name}: {stderr}");
+        expect_refusal(output, &marker, &fd_contents, &line);
+        assert!(!sentinel.exists(), "{name}");
+    }
 }
 
 #[test]
