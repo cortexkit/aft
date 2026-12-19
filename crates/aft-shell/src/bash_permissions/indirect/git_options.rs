@@ -240,6 +240,38 @@ const LOG: Options = Options {
     )
 };
 
+/// Keep the ordinary permission question for literal revisions and attached
+/// line ranges, without admitting unknown options such as external diff code.
+pub(super) fn plain_log_options(mut args: Words<'_>) -> bool {
+    while let Some((arg, rest)) = args.split_first() {
+        let Some(arg) = arg.as_deref() else {
+            return false;
+        };
+        if arg == "--" {
+            return true;
+        }
+        if let Some(range) = arg.strip_prefix("-L") {
+            // The path must be in the same word so the protected-path scan
+            // can see it as an attached option suffix.
+            if !range.split_once(':').is_some_and(|(lines, path)| {
+                !lines.is_empty()
+                    && lines.bytes().all(|b| b.is_ascii_digit() || b == b',')
+                    && !path.is_empty()
+            }) {
+                return false;
+            }
+            args = rest;
+        } else {
+            match LOG.take_option(&mut args) {
+                Ok(true) => {}
+                Ok(false) => args = rest,
+                Err(()) => return false,
+            }
+        }
+    }
+    true
+}
+
 const CLONE: Options = Options {
     checked_short: "c",
     checked_long: &["config"],

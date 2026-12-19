@@ -53,6 +53,11 @@ impl<'a> Source<'a> {
         String::from_utf16_lossy(self.units(start, end))
     }
 
+    pub fn byte_distance(&self, start: usize, end: usize) -> usize {
+        // The delimiter and the start of its word are both character boundaries.
+        self.byte_offsets[end].unwrap() - self.byte_offsets[start].unwrap()
+    }
+
     pub(super) fn suffix(&self, at: usize) -> &str {
         self.byte_offsets
             .get(at)
