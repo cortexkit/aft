@@ -233,12 +233,12 @@ pub(super) fn cancel(registry: &BgTaskRegistry, task: &Arc<BgTask>) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn arm_now_for_test(registry: &BgTaskRegistry, task: &Arc<BgTask>) {
     watch_and_schedule(registry, task, Some(Instant::now()));
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn armed_remaining_for_test(task: &Arc<BgTask>) -> Option<Duration> {
     let timer = timer()?;
     let deadlines = timer.deadlines.lock().unwrap();
@@ -246,7 +246,7 @@ pub(super) fn armed_remaining_for_test(task: &Arc<BgTask>) -> Option<Duration> {
     Some(at.saturating_duration_since(Instant::now()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn is_armed_for_test(task: &Arc<BgTask>) -> bool {
     armed_remaining_for_test(task).is_some()
 }

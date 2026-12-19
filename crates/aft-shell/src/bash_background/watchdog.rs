@@ -359,20 +359,20 @@ pub(super) fn schedule_timeout_kill(
 
 /// A one-shot full-queue result for one task, without occupying the real
 /// process-wide workers or affecting kills for other tasks running in tests.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) struct FullTimeoutKillQueueForTest {
     task_id: String,
     used: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl FullTimeoutKillQueueForTest {
     pub(super) fn was_used(&self) -> bool {
         self.used.load(Ordering::SeqCst)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Drop for FullTimeoutKillQueueForTest {
     fn drop(&mut self) {
         FULL_TIMEOUT_KILL_QUEUES_FOR_TEST
@@ -387,7 +387,7 @@ static FULL_TIMEOUT_KILL_QUEUES_FOR_TEST: std::sync::LazyLock<
     std::sync::Mutex<HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn fill_timeout_kill_queue_once_for_test(task_id: &str) -> FullTimeoutKillQueueForTest {
     let used = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     FULL_TIMEOUT_KILL_QUEUES_FOR_TEST
@@ -794,7 +794,7 @@ fn timeout_check_stalled_for_test(_registry: &BgTaskRegistry) -> bool {
 
 /// Makes the watchdog's passes over `registry` skip the hard-kill check until
 /// the returned guard is dropped.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn stall_timeout_checks_for_test(registry: &BgTaskRegistry) -> impl Drop {
     struct Unstall(usize);
     impl Drop for Unstall {
