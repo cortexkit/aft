@@ -370,6 +370,9 @@ Omit an optional setting instead of using `null`.
   // Harness blocks and project config can only add names; a project cannot
   // disable aft_safety or a host tool slot. Unknown names are kept and
   // reported once per load. Pi/OMP have no apply_patch or glob tools.
+  // In the CortexKit stack (runner sessions) AFT applies none of this list,
+  // the built-in default included: the persona picks each session's tools.
+  // The OpenCode and Pi plugins keep it.
   "disabled_tools": ["aft_move", "aft_delete"],
 
   // Background indexes. Each defaults on and builds independently of which
