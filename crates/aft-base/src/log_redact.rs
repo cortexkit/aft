@@ -529,7 +529,7 @@ fn mask_tool_passwords(command: &str) -> Cow<'_, str> {
         return Cow::Borrowed(command);
     }
     let mut masks = Vec::new();
-    let scanned = crate::compress::generic::floor_char_boundary(
+    let scanned = crate::text_boundary::floor_char_boundary(
         command,
         command.len().min(MAX_SCANNED_COMMAND_BYTES),
     );
@@ -899,15 +899,13 @@ pub fn shells_ticket_range(
     let mut output = String::new();
     let mut from = range.start;
     while from < range.end {
-        let to = crate::compress::generic::floor_char_boundary(
+        let to = crate::text_boundary::floor_char_boundary(
             text,
             (from + SHELL_TICKET_RANGE_BYTES).min(range.end),
         );
-        let start = crate::compress::generic::floor_char_boundary(
-            text,
-            from.saturating_sub(TICKET_HALO_BYTES),
-        );
-        let end = crate::compress::generic::ceil_char_boundary(
+        let start =
+            crate::text_boundary::floor_char_boundary(text, from.saturating_sub(TICKET_HALO_BYTES));
+        let end = crate::text_boundary::ceil_char_boundary(
             text,
             (to + TICKET_HALO_BYTES).min(text.len()),
         );
