@@ -28,9 +28,12 @@ impl HeldSpawnLock {
 /// them. Return the child from the callback before waiting, reading output, or
 /// delivering a password; the lock remains held until the callback returns.
 pub fn with_spawn_lock<T>(create: impl FnOnce(&mut HeldSpawnLock) -> T) -> T {
-    // Darwin sets CLOEXEC after pipe creation; another fork in between could
-    // inherit an end of sudo's password pipe. Linux sets it atomically, and
-    // Windows handles are non-inheritable unless requested otherwise.
+    // Pipes created without an atomic close-on-exec flag (macOS has no
+    // `pipe2`) get it only afterwards; another thread's fork in between could
+    // inherit an end of sudo's password pipe or a raw output pipe, so macOS
+    // creates those pipes under this lock. Linux, Android and FreeBSD callers
+    // must create such pipes with `pipe2(O_CLOEXEC)` instead, because the lock
+    // is a no-op there. Windows handles are non-inheritable unless requested.
     #[cfg(target_os = "macos")]
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let mut held = HeldSpawnLock {

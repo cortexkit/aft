@@ -405,21 +405,36 @@ fn start_pipe_reader(
     Ok(())
 }
 
+/// Creates the pipe that carries a task's raw, unmasked output. Where the
+/// platform offers `pipe2`, both ends are close-on-exec from the moment they
+/// exist, so a child forked by another thread at any time cannot inherit them.
+/// macOS has no `pipe2`: there `output_pipe` sets close-on-exec afterwards,
+/// and its caller holds the process-start lock so no fork can happen between.
 #[cfg(unix)]
-fn output_pipe() -> io::Result<(std::fs::File, std::fs::File)> {
-    use std::os::fd::FromRawFd;
+fn raw_output_pipe() -> io::Result<[std::os::fd::OwnedFd; 2]> {
+    use std::os::fd::{FromRawFd, OwnedFd};
     let mut fds = [-1; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    let created = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+    let created = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if created != 0 {
         return Err(io::Error::last_os_error());
     }
-    let read = unsafe { std::fs::File::from_raw_fd(fds[0]) };
-    let write = unsafe { std::fs::File::from_raw_fd(fds[1]) };
-    for fd in fds {
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+    Ok(unsafe { [OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])] })
+}
+
+#[cfg(unix)]
+fn output_pipe() -> io::Result<(std::fs::File, std::fs::File)> {
+    let [read, write] = raw_output_pipe()?;
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+    for fd in [&read, &write] {
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
             return Err(io::Error::last_os_error());
         }
     }
-    Ok((read, write))
+    Ok((std::fs::File::from(read), std::fs::File::from(write)))
 }
 
 #[cfg(unix)]
@@ -485,6 +500,33 @@ mod tests {
     use subc_protocol::scope::{ScopeKind, ScopeStamp};
     const ID: &str = "0123456789abcdef0123456789abcdef";
     const PASSWORD: &[u8] = b"session-password-987";
+
+    #[cfg(unix)]
+    fn close_on_exec(fd: &impl std::os::fd::AsRawFd) -> bool {
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(flags, -1, "{}", io::Error::last_os_error());
+        flags & libc::FD_CLOEXEC != 0
+    }
+
+    // The pipe carries unmasked output. Where the process-start lock does not
+    // run (Linux and the other pipe2 platforms), the bare creation result must
+    // already be close-on-exec: setting it later leaves a window in which a
+    // fork on another thread inherits the raw stream.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    #[test]
+    fn raw_output_pipe_ends_are_close_on_exec_when_created() {
+        let [read, write] = raw_output_pipe().unwrap();
+        assert!(close_on_exec(&read), "read end inheritable at creation");
+        assert!(close_on_exec(&write), "write end inheritable at creation");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_pipe_ends_are_close_on_exec() {
+        let (read, write) = output_pipe().unwrap();
+        assert!(close_on_exec(&read), "read end inheritable");
+        assert!(close_on_exec(&write), "write end inheritable");
+    }
 
     fn scope() -> ScopeStamp {
         serde_json::from_value(serde_json::json!({
