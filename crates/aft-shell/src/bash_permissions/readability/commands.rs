@@ -499,10 +499,12 @@ impl Checker<'_> {
             passes_input_tail,
             self.names,
             time_keyword,
+            self.check_escape_argv,
         );
         if result.unreadable {
             return None;
         }
+        self.readable.argv_needs_permission |= result.argv_needs_permission;
         if !result.scripts.is_empty() {
             self.may_change_cwd = true;
             self.readable.changes_cwd = true;
