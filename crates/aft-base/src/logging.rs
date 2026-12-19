@@ -303,7 +303,8 @@ fn canonical_slog_target(target: &str) -> std::borrow::Cow<'_, str> {
     match target.split_once("::") {
         Some((
             "aft_base" | "aft_db" | "aft_parse" | "aft_engine" | "aft_tools" | "aft_subc"
-            | "aft_edit" | "aft_index" | "aft_inspect" | "aft_github" | "aft_shell",
+            | "aft_edit" | "aft_index" | "aft_inspect" | "aft_github" | "aft_shell"
+            | "aft_compress" | "aft_net",
             module,
         )) => format!("aft::{module}").into(),
         _ => target.into(),
@@ -2352,12 +2353,12 @@ pub fn take_slow_tool_call_logs_for_test() -> Vec<String> {
 /// Log level for a tool call that exceeded `SLOW_TOOL_CALL_THRESHOLD`.
 ///
 /// Plugin plumbing calls (completion drains, status polls, detach checks) run
-/// in the background and made up about half of all slow-call warnings, which
+/// in the background and made up about half of all slow-call records, which
 /// buried the slow calls an agent actually waited on. They still log at debug
 /// so a slow drain can be investigated with debug logging on.
 fn slow_tool_call_level(caller: ToolCallCaller) -> log::Level {
     match caller {
-        ToolCallCaller::Agent => log::Level::Warn,
+        ToolCallCaller::Agent => log::Level::Info,
         ToolCallCaller::Plumbing => log::Level::Debug,
     }
 }
@@ -2436,6 +2437,22 @@ pub fn note_tool_call_trace(
         if let Some(edit_phases) = phases.edit_phases.as_deref() {
             detail.push_str(" edit_phases=");
             detail.push_str(edit_phases);
+        }
+        use std::fmt::Write as _;
+        let _ = write!(
+            detail,
+            " pre_dispatch_ms={:.3} pre_dispatch_other_ms={:.3}",
+            duration_millis_f64(phases.pre_dispatch),
+            duration_millis_f64(phases.pre_dispatch_other),
+        );
+        if !phases.pre_dispatch_stages.is_empty() {
+            detail.push_str(" pre_dispatch_stages_ms=");
+            for (index, (stage, elapsed)) in phases.pre_dispatch_stages.iter().enumerate() {
+                if index != 0 {
+                    detail.push(',');
+                }
+                let _ = write!(detail, "{stage}:{:.3}", duration_millis_f64(*elapsed));
+            }
         }
         let queue_detail = phases
             .queue_observation
@@ -3174,7 +3191,7 @@ pub mod tests {
         tx.send(LogMessage::Flush(done))
             .expect("writer still running");
         reply
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("writer must survive a failed log write and answer flush requests")
     }
 
@@ -3323,7 +3340,7 @@ pub mod tests {
             thread::spawn(move || run_file_writer(shared, rx, worker_health, Duration::ZERO));
         tx.send(LogMessage::Write(b"in flight\n".to_vec())).unwrap();
         entering
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("worker entered sink I/O");
 
         let caller_health = Arc::clone(&health);
@@ -3337,7 +3354,7 @@ pub mod tests {
             finished.send(caller_health.snapshot()).unwrap();
         });
         let while_stalled = finishing
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("log caller and health must finish while sink I/O is still stalled");
         assert_eq!(while_stalled["dropped_lines_total"], 2);
         proceed.send(()).unwrap();
@@ -3598,6 +3615,9 @@ pub mod tests {
 
     fn slow_phases() -> ToolCallPhaseDurations {
         ToolCallPhaseDurations {
+            pre_dispatch: Duration::ZERO,
+            pre_dispatch_other: Duration::ZERO,
+            pre_dispatch_stages: Vec::new(),
             cpu: crate::tool_progress::ToolCallPhaseCpu::default(),
             queue: Duration::ZERO,
             queue_observation: None,
@@ -3665,7 +3685,7 @@ pub mod tests {
     }
 
     #[test]
-    fn slow_plumbing_call_logs_at_debug_while_slow_agent_call_warns() {
+    fn slow_plumbing_call_logs_at_debug_while_slow_agent_call_logs_at_info() {
         assert_eq!(
             slow_call_levels("bash_drain_completions", ToolCallCaller::Plumbing),
             vec![log::Level::Debug]
@@ -3676,16 +3696,16 @@ pub mod tests {
         );
         assert_eq!(
             slow_call_levels("bash_status", ToolCallCaller::Agent),
-            vec![log::Level::Warn]
+            vec![log::Level::Info]
         );
         assert_eq!(
             slow_call_levels("read", ToolCallCaller::Agent),
-            vec![log::Level::Warn]
+            vec![log::Level::Info]
         );
     }
 
     #[test]
-    fn slow_intentional_wait_excludes_execution_but_warns_for_overhead() {
+    fn slow_intentional_wait_excludes_execution_but_logs_overhead() {
         let mut phases = slow_phases();
         phases.intentional_wait = true;
         phases.execute = Duration::from_secs(120);
@@ -3715,7 +3735,7 @@ pub mod tests {
         );
         let lines = SLOW_TOOL_CALL_CAPTURE.with(|captured| captured.take());
         assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].0, log::Level::Warn);
+        assert_eq!(lines[0].0, log::Level::Info);
 
         phases.intentional_wait = false;
         phases.queue = Duration::ZERO;
@@ -3731,7 +3751,7 @@ pub mod tests {
         );
         let lines = SLOW_TOOL_CALL_CAPTURE.with(|captured| captured.take());
         assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].0, log::Level::Warn);
+        assert_eq!(lines[0].0, log::Level::Info);
     }
 
     #[test]

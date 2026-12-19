@@ -3,6 +3,8 @@ use super::*;
 use std::sync::Weak;
 use tokio::task::JoinSet;
 
+const PROJECT_GET_RETRY_BASE_MS: [u32; 4] = [100, 200, 400, 800];
+
 #[derive(Default)]
 pub(super) struct Projects(parking_lot::Mutex<HashMap<String, Weak<Project>>>);
 
@@ -90,7 +92,7 @@ impl Project {
         }
         let mut input = ConfigGetRequest::new();
         input.project_id = Some(self.id.clone());
-        let reply: ConfigGetReply = match request_reply(control, &input).await {
+        let reply = match request_project_view(control, &input).await {
             Ok(reply) => reply,
             Err(ControlError::Refused { code, .. }) if code == "unknown_project" => {
                 self.registered.store(false, Ordering::Release);
@@ -229,6 +231,41 @@ impl Drop for Project {
     }
 }
 
+async fn request_project_view(
+    control: &readiness::DaemonControl,
+    input: &ConfigGetRequest,
+) -> Result<ConfigGetReply, readiness::ControlError> {
+    use readiness::ControlError;
+    use tokio::time::Instant;
+
+    // All attempts and backoff share the original settings request budget.
+    let deadline = Instant::now() + CONFIG_TIMEOUT;
+    tokio::time::timeout_at(deadline, async {
+        let mut delays = PROJECT_GET_RETRY_BASE_MS.into_iter();
+        loop {
+            match control.config_request(input).await {
+                Err(ControlError::Refused { code, .. })
+                    if matches!(
+                        code.as_str(),
+                        "config_busy" | "project_registry_unavailable"
+                    ) => {}
+                outcome => return outcome,
+            }
+            // These refusals mean the get wasn't served. Each retry gets a fresh correlation.
+            let Some(base_ms) = delays.next() else {
+                return Err(ControlError::Timeout);
+            };
+            let jitter_ms = getrandom::u32().unwrap_or_default() % (base_ms / 2 + 1);
+            tokio::time::sleep(Duration::from_millis(u64::from(base_ms + jitter_ms))).await;
+            if Instant::now() >= deadline {
+                return Err(ControlError::Timeout);
+            }
+        }
+    })
+    .await
+    .unwrap_or(Err(ControlError::Timeout))
+}
+
 fn project_tier(schema: &Schema, view: &ConfigView) -> Result<ConfigTier, &'static str> {
     // Before approvals are enabled, the daemon checks the schema but does not
     // ask AFT to review files. Check AFT's additional rules before using the view.
@@ -255,7 +292,7 @@ fn project_tier(schema: &Schema, view: &ConfigView) -> Result<ConfigTier, &'stat
     .map_err(|_| "invalid_settings_view")?;
     let mut effective = view.effective.clone();
     prioritize_layers_over_harnesses(&mut effective, &view.sources);
-    validate_user(&effective).map_err(|_| "invalid_settings_view")
+    validate_effective(&effective, &view.sources).map_err(|_| "invalid_settings_view")
 }
 
 fn prioritize_layers_over_harnesses(

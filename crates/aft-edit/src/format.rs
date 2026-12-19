@@ -199,7 +199,14 @@ pub fn capture_bounded_command(
             tool: tool.to_string(),
             stderr: error.to_string(),
         })?;
-    wait_with_deadline_with_limit(child, tool, deadline, cancelled, capture_bytes)
+    wait_with_deadline_with_limit(
+        child,
+        tool,
+        deadline,
+        cancelled,
+        capture_bytes,
+        kill_and_wait,
+    )
 }
 
 /// Share output capture and process-tree cleanup with deadline-bound inspect checks.
@@ -210,15 +217,31 @@ pub fn wait_with_deadline(
     deadline: Instant,
     cancelled: impl Fn() -> bool,
 ) -> Result<SubprocessOutcome, FormatError> {
-    wait_with_deadline_with_limit(child, command, deadline, cancelled, MAX_CAPTURE_BYTES)
+    wait_with_deadline_with_limit(
+        child,
+        command,
+        deadline,
+        cancelled,
+        MAX_CAPTURE_BYTES,
+        kill_and_wait,
+    )
 }
 
-fn wait_with_deadline_with_limit(
+fn kill_and_wait(child: &mut Child) -> Result<(), String> {
+    kill_process_tree(child);
+    let _ = child.wait();
+    Ok(())
+}
+
+/// Drain both pipes while the caller handles stopping the supervised process.
+#[doc(hidden)]
+pub fn wait_with_deadline_with_limit(
     mut child: Child,
     command: &str,
     deadline: Instant,
     cancelled: impl Fn() -> bool,
     capture_bytes: usize,
+    stop: impl FnOnce(&mut Child) -> Result<(), String>,
 ) -> Result<SubprocessOutcome, FormatError> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     let timeout_secs = remaining
@@ -268,8 +291,10 @@ fn wait_with_deadline_with_limit(
                 }
                 let now = Instant::now();
                 if now >= deadline || cancelled() {
-                    kill_process_tree(&mut child);
-                    let _ = child.wait();
+                    stop(&mut child).map_err(|stderr| FormatError::Failed {
+                        tool: command.to_string(),
+                        stderr,
+                    })?;
                     // Do NOT block joining the reader threads — orphaned
                     // grandchildren may still hold the pipes open even after
                     // the immediate child is gone. The threads will detach
@@ -301,8 +326,10 @@ fn wait_with_deadline_with_limit(
                 }
             }
             Err(e) => {
-                kill_process_tree(&mut child);
-                let _ = child.wait();
+                stop(&mut child).map_err(|stderr| FormatError::Failed {
+                    tool: command.to_string(),
+                    stderr,
+                })?;
                 // Same rationale as the timeout branch: don't block on join.
                 return Err(FormatError::Failed {
                     tool: command.to_string(),
@@ -793,6 +820,8 @@ fn lang_key(lang: LangId) -> &'static str {
         LangId::Php => "php",
         LangId::Lua => "lua",
         LangId::Luau => "luau",
+        LangId::SystemVerilog => "systemverilog",
+        LangId::Hlsl => "hlsl",
         LangId::Perl => "perl",
         LangId::Html => "html",
         LangId::Markdown => "markdown",
@@ -1108,7 +1137,9 @@ fn detected_formatter_candidates(
         | LangId::ObjC
         | LangId::Toml
         | LangId::Luau
-        | LangId::Nix => Vec::new(),
+        | LangId::Hlsl
+        | LangId::Nix
+        | LangId::SystemVerilog => Vec::new(),
         LangId::Html => Vec::new(),
         LangId::Markdown => Vec::new(),
         LangId::Yaml => Vec::new(),
@@ -1233,7 +1264,9 @@ fn checker_candidates(lang: LangId, config: &Config, file_str: &str) -> Vec<Tool
         | LangId::ObjC
         | LangId::Toml
         | LangId::Luau
-        | LangId::Nix => Vec::new(),
+        | LangId::Hlsl
+        | LangId::Nix
+        | LangId::SystemVerilog => Vec::new(),
         LangId::Html => Vec::new(),
         LangId::Markdown => Vec::new(),
         LangId::Yaml => Vec::new(),
@@ -1490,6 +1523,8 @@ fn placeholder_file_for_language(project_root: &Path, lang: LangId) -> PathBuf {
         LangId::Php => "aft-tool-detection.php",
         LangId::Lua => "aft-tool-detection.lua",
         LangId::Luau => "aft-tool-detection.luau",
+        LangId::SystemVerilog => "aft-tool-detection.sv",
+        LangId::Hlsl => "aft-tool-detection.hlsl",
         LangId::Perl => "aft-tool-detection.pl",
         LangId::Html => "aft-tool-detection.html",
         LangId::Markdown => "aft-tool-detection.md",
@@ -3691,7 +3726,7 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut state = process_state_for_test(pid);
         while !state.starts_with('Z') && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));

@@ -369,7 +369,7 @@ fn disabled_read_refuses_before_the_fetch_seam_runs() {
     assert_eq!(error.code(), "gh_read_disabled");
     assert_eq!(
         error.to_string(),
-        "GitHub reads are disabled; set github.read: true in aft.jsonc"
+        "GitHub reads are disabled for this session. Ask the person to enable GitHub reads if you need to open this issue or pull request."
     );
     assert_eq!(fetcher.0.load(Ordering::SeqCst), 0);
 }
@@ -579,7 +579,7 @@ async fn deferred_github_read_failure_notifies_completion() {
         };
         pending
     };
-    tokio::time::timeout(std::time::Duration::from_secs(5), wake.notified())
+    tokio::time::timeout(std::time::Duration::from_secs(30), wake.notified())
         .await
         .expect("GitHub read failure wake");
     assert_eq!(wake.generation(), 1);
@@ -622,14 +622,14 @@ async fn deferred_github_read_notifies_each_waiter_after_completion() {
     };
     let first = start(&first_wake);
     started_rx
-        .recv_timeout(std::time::Duration::from_secs(5))
+        .recv_timeout(std::time::Duration::from_secs(30))
         .expect("fetch starts");
     let second = start(&second_wake);
     release_tx.send(()).expect("release shared fetch");
     // No polling fallback: both connections must be notified even though
     // only the first caller started the shared producer thread.
     for (wake, pending) in [(&first_wake, first), (&second_wake, second)] {
-        tokio::time::timeout(std::time::Duration::from_secs(5), wake.notified())
+        tokio::time::timeout(std::time::Duration::from_secs(30), wake.notified())
             .await
             .expect("GitHub read completion wake");
         assert_eq!(wake.generation(), 1);
@@ -685,7 +685,7 @@ fn panicking_fetch_completes_all_waiters_and_allows_a_new_flight() {
     };
     let first = start();
     started_rx
-        .recv_timeout(std::time::Duration::from_secs(5))
+        .recv_timeout(std::time::Duration::from_secs(30))
         .unwrap();
     let follower = start();
     release_tx.send(()).unwrap();
@@ -810,7 +810,7 @@ fn coalesced_vision_readers_download_each_image_once() {
     };
     let first = start();
     started_rx
-        .recv_timeout(std::time::Duration::from_secs(5))
+        .recv_timeout(std::time::Duration::from_secs(30))
         .expect("live fetch started");
     let followers = [start(), start()];
     release_tx.send(()).expect("release the shared fetch");

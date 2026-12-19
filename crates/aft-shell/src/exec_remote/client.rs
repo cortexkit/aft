@@ -1,4 +1,5 @@
 use super::{types::*, *};
+use aft_base::protocol::catalog_presence::{advertises, is_present, CatalogPresence};
 use serde::Serialize;
 use serde_json::json;
 use std::{
@@ -104,6 +105,8 @@ struct SharedRoute {
 struct OpenedRoute {
     handle: RouteHandle,
     module_id: String,
+    catalog_epoch: u64,
+    presence: Mutex<CatalogPresence>,
     /// Capability checks on the same route share one successful catalog read.
     /// A replacement route checks again before sending a job.
     provided: OnceLock<Arc<[String]>>,
@@ -132,7 +135,34 @@ impl OpenedRoute {
         identity: BindIdentity,
         deadline: Option<Deadline>,
     ) -> Result<Self, CallError> {
-        let module_id = consumer.resolve_provider(CAPABILITY).await?;
+        let catalog_epoch = consumer.current_epoch();
+        let catalog = consumer.catalog_list().await?;
+        let mut claimants: Vec<_> = catalog
+            .modules
+            .into_iter()
+            .filter(|entry| advertises(entry, CAPABILITY))
+            .collect();
+        let module_id = match claimants.as_slice() {
+            [] => {
+                return Err(CallError::CapabilityUnprovided {
+                    capability: CAPABILITY.into(),
+                });
+            }
+            [entry] => entry.module_id.clone(),
+            _ => {
+                let mut claimants: Vec<_> =
+                    claimants.into_iter().map(|entry| entry.module_id).collect();
+                claimants.sort();
+                return Err(CallError::CapabilityAmbiguous {
+                    capability: CAPABILITY.into(),
+                    claimants,
+                });
+            }
+        };
+        let mut presence = CatalogPresence::default();
+        if consumer.current_epoch() == catalog_epoch {
+            presence.update(&mut claimants);
+        }
         let mut options = CallOptions::default();
         if let Some(deadline) = deadline {
             options.timeout = deadline.saturating_duration_since(Deadline::now());
@@ -149,6 +179,8 @@ impl OpenedRoute {
         Ok(Self {
             handle,
             module_id,
+            catalog_epoch,
+            presence: Mutex::new(presence),
             provided: OnceLock::new(),
         })
     }
@@ -175,7 +207,7 @@ impl ExecRemoteClient {
     }
 
     pub async fn connect(connection_file: &Path, identity: BindIdentity) -> Result<Self, Error> {
-        let consumer = crate::fleet_status::connect_subc_consumer(
+        let consumer = aft_base::registration::connect_consumer(
             "exec_remote",
             connection_file,
             ConsumerOptions::default(),
@@ -412,12 +444,29 @@ impl ExecRemoteClient {
         if let Some(provided) = route.provided.get() {
             return Ok(Arc::clone(provided));
         }
-        let catalog = self.consumer.catalog_list().await?;
+        let mut presence = route.presence.lock().await;
+        if let Some(provided) = route.provided.get() {
+            return Ok(Arc::clone(provided));
+        }
+        let mut catalog = match self.consumer.catalog_list().await {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                *presence = CatalogPresence::default();
+                return Err(error);
+            }
+        };
+        if self.consumer.current_epoch() != route.catalog_epoch {
+            *presence = CatalogPresence::default();
+        }
+        catalog
+            .modules
+            .retain(|entry| entry.module_id == route.module_id);
+        presence.update(&mut catalog.modules);
         let mut listed = false;
         let provided: Arc<[String]> = catalog
             .modules
             .iter()
-            .filter(|module| module.module_id == route.module_id)
+            .filter(|module| is_present(module))
             .inspect(|_| listed = true)
             .filter_map(|module| module.capabilities.as_ref())
             .flat_map(|capabilities| capabilities.provides.iter().cloned())
@@ -427,6 +476,7 @@ impl ExecRemoteClient {
             // again): it advertises nothing now, and the next check looks again.
             return Ok(provided);
         }
+        *presence = CatalogPresence::default();
         Ok(Arc::clone(route.provided.get_or_init(|| provided)))
     }
 
@@ -582,6 +632,7 @@ impl ExecRemoteClient {
         Ok(RemoteStream {
             subscription,
             consumer,
+            lookahead: None,
             finished: false,
             received_frame: false,
             attached,
@@ -695,6 +746,7 @@ type PendingReturnRetry =
 pub struct RemoteStream {
     subscription: Subscription,
     consumer: StreamConsumer,
+    lookahead: Option<Vec<u8>>,
     finished: bool,
     received_frame: bool,
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -739,6 +791,22 @@ impl RemoteStream {
     /// There is no response deadline here: request timeout bounds remote run
     /// time only, and the executor owns queue waiting and reconnects to runner.
     pub async fn next<S: OutputSink>(&mut self, sink: &mut S) -> Result<StreamProgress, Error> {
+        self.next_inner(sink, false).await
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn next_output_pass<S: OutputSink>(
+        &mut self,
+        sink: &mut S,
+    ) -> Result<StreamProgress, Error> {
+        self.next_inner(sink, true).await
+    }
+
+    async fn next_inner<S: OutputSink>(
+        &mut self,
+        sink: &mut S,
+        batch_output: bool,
+    ) -> Result<StreamProgress, Error> {
         loop {
             if let Some(retry) = self.pending_return_retry.as_mut() {
                 // `next` can be dropped while waiting. Keep the one permitted
@@ -756,8 +824,25 @@ impl RemoteStream {
             if self.finished {
                 return self.consumer.finish().map(StreamProgress::Complete);
             }
-            if let Some(bytes) = self.subscription.events().recv().await {
-                match self.consumer.consume_frame(&bytes, sink) {
+            let bytes = match self.lookahead.take() {
+                Some(bytes) => Some(bytes),
+                None => self.subscription.events().recv().await,
+            };
+            if let Some(bytes) = bytes {
+                let result = if batch_output {
+                    // Never wait to fill an output pass. A lone record must be
+                    // visible even if the runner has nothing else to send.
+                    let events = self.subscription.events();
+                    self.consumer.consume_frame_pass(
+                        bytes,
+                        || events.try_recv().ok(),
+                        &mut self.lookahead,
+                        sink,
+                    )
+                } else {
+                    self.consumer.consume_frame(&bytes, sink)
+                };
+                match result {
                     Ok(false) => return Ok(StreamProgress::AdmissionProgress),
                     Ok(true) => self.received_frame = true,
                     Err(error) => {

@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Background task status and pattern-watch polls reuse an observation while the task's files are unchanged, instead of re-resolving the task layout and re-decoding its record each poll. No search ranking changes."
+}

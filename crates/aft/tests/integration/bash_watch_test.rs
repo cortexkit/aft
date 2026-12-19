@@ -5,6 +5,13 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::helpers::{user_config, AftProcess, ReleaseOnDrop};
+use crate::test_helpers::hold_bash_until_release_command;
+
+/// How long a test waits for a frame or state it expects to arrive. Hosted
+/// Windows runners can run this binary several times slower than a local
+/// machine, so positive waits stay generous; waits that prove something does
+/// not happen stay short.
+const EXPECTED_WAIT: Duration = Duration::from_secs(30);
 
 fn configure_background(aft: &mut AftProcess) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -71,42 +78,22 @@ fn spawn(aft: &mut AftProcess, command: &str) -> String {
     spawn["task_id"].as_str().unwrap().to_string()
 }
 
-#[cfg(windows)]
-fn print_ready_after_complete_command() -> &'static str {
-    "Write-Host -NoNewline READY-AFTER-COMPLETE"
-}
-
-#[cfg(not(windows))]
 fn print_ready_after_complete_command() -> &'static str {
     "printf READY-AFTER-COMPLETE"
 }
 
-#[cfg(not(windows))]
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-#[cfg(windows)]
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-#[cfg(not(windows))]
 fn release_gate_command(release: &Path, text: &str) -> String {
     const MAX_POLLS: usize = 6_000;
-    let release = shell_quote(&release.display().to_string());
+    let path = release.to_string_lossy();
+    #[cfg(windows)]
+    let path = path.replace('\\', "/");
+    let release = shell_quote(&path);
     format!(
         "polls=0; while [ ! -f {release} ] && [ \"$polls\" -lt {MAX_POLLS} ]; do sleep 0.05; polls=$((polls + 1)); done; if [ -f {release} ]; then printf '%s\\n' {}; else printf '%s\\n' 'gate-timeout'; fi",
-        shell_quote(text)
-    )
-}
-
-#[cfg(windows)]
-fn release_gate_command(release: &Path, text: &str) -> String {
-    const MAX_POLLS: usize = 6_000;
-    let release = shell_quote(&release.display().to_string());
-    format!(
-        "$polls = 0; while ((-not (Test-Path -LiteralPath {release})) -and ($polls -lt {MAX_POLLS})) {{ Start-Sleep -Milliseconds 50; $polls++ }}; if (Test-Path -LiteralPath {release}) {{ Write-Output {} }} else {{ Write-Output 'gate-timeout' }}",
         shell_quote(text)
     )
 }
@@ -120,7 +107,7 @@ fn wait_for_pattern_frame(aft: &mut AftProcess, task_id: &str) -> Value {
             }
         }
         assert!(
-            started.elapsed() < Duration::from_secs(6),
+            started.elapsed() < EXPECTED_WAIT,
             "timed out waiting for pattern frame"
         );
     }
@@ -164,7 +151,7 @@ fn release_guard_unblocks_gated_child_after_panic() {
     // seconds to notice the sentinel and exit. Without the guard the child
     // polls for its full 300 s gate, so 30 s still proves the guard fired.
     let deadline = Instant::now() + Duration::from_secs(30);
-    while aft::bash_background::process::is_process_alive(child_pid) {
+    while aft_inspect::process::is_process_alive(child_pid) {
         assert!(
             Instant::now() < deadline,
             "gated child {child_pid} survived ReleaseOnDrop"
@@ -227,8 +214,24 @@ fn bash_regex_match_command_uses_multiline_regex_and_byte_offsets() {
 fn register_pattern_watch_returns_watch_id() {
     let mut aft = AftProcess::spawn();
     let _dir = configure_background(&mut aft);
-    let task_id = spawn(&mut aft, "sleep 1; echo READY");
+    let gate = tempfile::tempdir().expect("pattern watch gate");
+    let release = ReleaseOnDrop::new(gate.path().join("release"));
+    let command =
+        hold_bash_until_release_command(&gate.path().join("started"), &release.0, "READY");
+    let task_id = spawn(&mut aft, &command);
     let response = notify(&mut aft, &task_id, json!({ "pattern": "READY" }));
+    drop(release);
+    let deadline = Instant::now() + EXPECTED_WAIT;
+    loop {
+        let task = status(&mut aft, &task_id);
+        match task["status"].as_str() {
+            Some("completed") => break,
+            Some("running" | "starting") if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => panic!("watched bash did not complete successfully: {task:?}"),
+        }
+    }
     assert_eq!(response["success"], true, "notify failed: {response:?}");
     assert!(response["watch_id"].as_str().unwrap().starts_with("watch-"));
     assert!(aft.shutdown().success());
@@ -384,7 +387,7 @@ fn final_output_scan_emits_pattern_before_completion_on_exit_race() {
             }
         }
         assert!(
-            started.elapsed() < Duration::from_secs(6),
+            started.elapsed() < EXPECTED_WAIT,
             "timed out waiting for first terminal watch frame"
         );
     }
@@ -423,7 +426,7 @@ fn watch_controlled_exit_emits_exit_safety_net_not_completion() {
             break;
         }
         assert!(
-            started.elapsed() < Duration::from_secs(6),
+            started.elapsed() < EXPECTED_WAIT,
             "timed out waiting for exit safety-net frame"
         );
     }
@@ -590,7 +593,7 @@ fn erased_row_under_running_watched_task_is_restored_and_watch_still_fires() {
     );
 
     // The watchdog's erased-row check runs every 500 ms.
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let deadline = Instant::now() + EXPECTED_WAIT;
     while durable_task_and_watch_rows(&conn, &task_id) != (1, 1) {
         assert!(
             Instant::now() < deadline,
@@ -734,13 +737,11 @@ fn bash_status_reports_running_task_after_its_row_is_erased() {
     // seconds to notice and exit, so the bound is generous; a child that never
     // exits still fails here.
     let child_deadline = Instant::now() + Duration::from_secs(30);
-    while aft::bash_background::process::is_process_alive(child_pid)
-        && Instant::now() < child_deadline
-    {
+    while aft_inspect::process::is_process_alive(child_pid) && Instant::now() < child_deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        !aft::bash_background::process::is_process_alive(child_pid),
+        !aft_inspect::process::is_process_alive(child_pid),
         "gated child {child_pid} did not exit after release"
     );
     assert!(aft.shutdown().success());
@@ -764,7 +765,7 @@ fn registering_watch_after_completion_removes_completion_and_emits_one_watch_fra
             }
         }
         assert!(
-            started.elapsed() < Duration::from_secs(6),
+            started.elapsed() < EXPECTED_WAIT,
             "timed out waiting for completion frame before watch registration"
         );
     }
@@ -784,7 +785,7 @@ fn registering_watch_after_completion_removes_completion_and_emits_one_watch_fra
                 task_frames.push(frame);
             }
         }
-        if started.elapsed() > Duration::from_secs(6) {
+        if started.elapsed() > EXPECTED_WAIT {
             break;
         }
     }

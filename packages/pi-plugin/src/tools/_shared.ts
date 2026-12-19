@@ -347,8 +347,8 @@ export function canPromptForOutsideAccess(
  * engine's ask itself. Approving itself is the behaviour from before AFT
  * asked at all: outside access is allowed, and the engine's floors
  * (credentials, AFT's data folder, `sandbox.read_deny`) and a configured
- * `restrict_to_project_root` still refuse, because those are denials, never
- * asks. AFT asks only on plain Pi, with `pi.external_access_ask` on, in Pi's
+ * `file_access.outside_project: refuse` still deny access instead of asking.
+ * AFT asks only on plain Pi, with `pi.external_access_ask` on, in Pi's
  * own terminal UI; print, JSON and RPC sessions are never asked, so nothing
  * waits on an answer.
  */
@@ -455,7 +455,7 @@ export async function withOutsidePermissions<T extends Record<string, unknown>>(
         }>
       | undefined;
     // Only outside-path asks are answered here, and only they are ever
-    // approved without a prompt. Any other ask (a bash rule, an escalation, a
+    // approved without a prompt. Any other ask (a bash rule, a
     // kind a later engine adds) goes back to the caller untouched, so it can
     // never be approved silently.
     if (!asks?.length || !asks.every(isOutsideAccessAsk)) {

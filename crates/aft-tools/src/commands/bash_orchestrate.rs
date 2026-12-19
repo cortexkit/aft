@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 use crate::bash_background::registry::remote::{RemotePhase, RemoteProgress};
 use crate::bash_background::registry::{BgTaskSnapshot, HardKillDeadline, HardKillSource};
+use crate::bash_background::BashHintNames;
 use crate::bash_rewrite::bash_hints::split_reply_tail;
 use crate::context::AppContext;
 use crate::protocol::BgTaskStatus;
@@ -38,21 +39,19 @@ struct BashOrchestrateParams {
     background: bool,
     pty: bool,
     timeout: Option<u64>,
+    /// The caller also wants the finished task's structured result.
+    structured_output: bool,
 }
 
 /// Foreground output and terminal diagnostics, including a status fallback when
 /// no exit diagnostic can explain a failed or killed task.
 pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
+    let reason = snapshot.info.status_reason.as_deref();
+    let kill_label = crate::bash_background::registry::scope_end_label(reason)
+        .or_else(|| crate::bash_background::registry::person_stop_label(reason));
     let terminal_status = match snapshot.info.status {
         BgTaskStatus::Failed if snapshot.exit_code.is_none_or(|code| code == 0) => Some("failed"),
-        BgTaskStatus::Killed
-            if crate::bash_background::registry::scope_end_label(
-                snapshot.info.status_reason.as_deref(),
-            )
-            .is_none() =>
-        {
-            Some("killed")
-        }
+        BgTaskStatus::Killed if kill_label.is_none() => Some("killed"),
         _ => None,
     };
     let mut rendered = if let Some(status) = terminal_status {
@@ -91,9 +90,7 @@ pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
         }
     }
     if snapshot.info.status == BgTaskStatus::Killed {
-        if let Some(label) = crate::bash_background::registry::scope_end_label(
-            snapshot.info.status_reason.as_deref(),
-        ) {
+        if let Some(label) = kill_label {
             rendered.push_str(&format!("\n[killed ({label})]"));
         }
     }
@@ -104,6 +101,9 @@ pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
         if let Some(reason) = snapshot.info.status_reason.as_deref() {
             rendered.push(' ');
             rendered.push_str(reason);
+        }
+        if let Some(warning) = snapshot.timeout_cleanup_warning() {
+            push_line(&mut rendered, warning);
         }
     }
     if let Some(exit) = snapshot.exit_code.filter(|exit| *exit != 0) {
@@ -122,7 +122,9 @@ pub fn format_background_handoff_tail(
     task_id: &str,
     worker_session: bool,
     bash_watch_available: bool,
+    hints: BashHintNames,
 ) -> String {
+    let task_arg = hints.task_id;
     if worker_session {
         let waiting = if bash_watch_available {
             "wait for it before you report a result"
@@ -130,11 +132,11 @@ pub fn format_background_handoff_tail(
             "check whether it has finished before you report a result"
         };
         return format!(
-            "{task_id}. It won't wake you when it finishes, so {waiting}; use bash_status({{ taskId: \"{task_id}\" }}) to inspect output or bash_kill({{ taskId: \"{task_id}\" }}) to terminate."
+            "{task_id}. It won't wake you when it finishes, so {waiting}; use bash_status({{ {task_arg}: \"{task_id}\" }}) to inspect output or bash_kill({{ {task_arg}: \"{task_id}\" }}) to terminate."
         );
     }
     format!(
-        "{task_id}. A completion reminder will be delivered automatically; use bash_status({{ taskId: \"{task_id}\" }}) to inspect output or bash_kill({{ taskId: \"{task_id}\" }}) to terminate."
+        "{task_id}. A completion reminder will be delivered automatically; use bash_status({{ {task_arg}: \"{task_id}\" }}) to inspect output or bash_kill({{ {task_arg}: \"{task_id}\" }}) to terminate."
     )
 }
 
@@ -172,7 +174,14 @@ fn kill_deadline_sentence_at(
         HardKillSource::Timeout => "(the `timeout` you passed)".to_string(),
         HardKillSource::Scope => "(its fixed Linux task scope limit; waits cannot extend this limit)".to_string(),
         HardKillSource::ScopedDefault if worker_session => "(its default background limit; worker waits can extend this deadline, but cannot extend the fixed Linux task scope limit)".to_string(),
-        HardKillSource::Default if worker_session => "(its default background limit), but each wait you make on it moves that kill to at least the worker wait limit (`bash.worker_wait_max_ms`) after the wait, so it is not killed while you keep waiting; pass a `timeout` to set your own limit".to_string(),
+        HardKillSource::Default if worker_session => {
+            let remaining = if deadline_at <= now_ms {
+                "The kill deadline has passed.".to_string()
+            } else {
+                format!("About {} remain.", format_approximate_remaining(deadline_at - now_ms))
+            };
+            return format!("AFT kills this task {when} (its current deadline). Keep watching to extend it, or set a longer `timeout` when launching a future command. {remaining}");
+        }
         HardKillSource::Default | HardKillSource::ScopedDefault => "(its default background limit) unless you pass a longer `timeout`".to_string(),
     };
     let remaining = if deadline_at <= now_ms {
@@ -244,16 +253,35 @@ pub fn kill_deadline_note_from_parts(
     )
 }
 
+#[derive(Clone, Copy)]
+pub enum WaitLimitCaller {
+    Primary,
+    PluginWorker,
+    RunnerWorker,
+}
+
+impl WaitLimitCaller {
+    pub fn new(worker_session: bool, runner_session: bool) -> Self {
+        match (worker_session, runner_session) {
+            (false, _) => Self::Primary,
+            (true, false) => Self::PluginWorker,
+            (true, true) => Self::RunnerWorker,
+        }
+    }
+
+    pub fn is_worker(self) -> bool {
+        !matches!(self, Self::Primary)
+    }
+}
+
 /// Reply to a caller whose blocking call (`wait: true`, or
 /// `block_to_completion`) reached the configured wait limit
 /// (`bash.worker_wait_max_ms`). The command was moved to the background,
 /// not killed: the caller must get control back so it can notice a stuck
 /// command, but a long build it still wants must keep running. This names
 /// `bash_watch` only when the caller's catalog includes it; otherwise it points
-/// the caller at `bash_status` to inspect the task. A delegated worker
-/// (`worker_session`) is told the task won't wake it; a primary session is
-/// promised the automatic completion reminder instead. The host plugins append any
-/// additional guidance they provide.
+/// the caller at `bash_status` to inspect the task. Runner workers receive
+/// completion notices even after their turn; plugin workers should keep waiting.
 ///
 /// `ran_ms` is how long the command has run and `tail` its most recent
 /// output, so the caller can judge whether it is stuck.
@@ -265,37 +293,41 @@ pub fn format_worker_wait_limit_message(
     // reply prepared ahead of time so it needs no task lock). Saying "No output
     // yet" there would be a false claim about a command that may have printed.
     tail: Option<&str>,
-    worker_session: bool,
+    caller: WaitLimitCaller,
     bash_watch_available: bool,
+    hints: BashHintNames,
 ) -> String {
+    let task_arg = hints.task_id;
     let limit = format_wait_limit(limit_ms);
     let ran = format_seconds(ran_ms);
     let output = match tail.map(str::trim_end) {
         None => format!(
-            "Its output was not read for this reply; use bash_status({{ taskId: \"{task_id}\" }}) to see it."
+            "Its output was not read for this reply; use bash_status({{ {task_arg}: \"{task_id}\" }}) to see it."
         ),
         Some("") => "No output yet.".to_string(),
         Some(tail) => format!("Recent output:\n{tail}"),
     };
     let next_step = if bash_watch_available {
         format!(
-            "Wait for it again to keep waiting (each wait lasts up to {limit}, and while you keep waiting it is not killed for running long), inspect it with bash_status({{ taskId: \"{task_id}\" }})"
+            "Wait for it again to keep waiting (each wait lasts up to {limit}, and while you keep waiting it is not killed for running long), inspect it with bash_status({{ {task_arg}: \"{task_id}\" }})"
         )
-    } else if worker_session {
+    } else if caller.is_worker() {
         format!(
-            "Use bash_status({{ taskId: \"{task_id}\" }}) to check whether it has finished or inspect output"
+            "Use bash_status({{ {task_arg}: \"{task_id}\" }}) to check whether it has finished or inspect output"
         )
     } else {
-        format!("Inspect its output with bash_status({{ taskId: \"{task_id}\" }})")
+        format!("Inspect its output with bash_status({{ {task_arg}: \"{task_id}\" }})")
     };
-    if worker_session {
-        format!(
-            "The command is still running after {limit}, the worker wait limit (bash.worker_wait_max_ms), so it now runs in the background as {task_id}; it was not killed. It has run for {ran}. It won't wake you when it finishes. {next_step}, or stop it with bash_kill({{ taskId: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
-        )
-    } else {
-        format!(
-            "The command is still running after {limit}, the wait limit (bash.worker_wait_max_ms), so it now runs in the background as {task_id}; it was not killed. It has run for {ran}. A completion reminder will be delivered automatically when it finishes; don't poll bash_status. {next_step}, or stop it with bash_kill({{ taskId: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
-        )
+    match caller {
+        WaitLimitCaller::RunnerWorker => format!(
+            "The command is still running after {limit}, so it now runs in the background as {task_id}; it was not killed. Its result reaches you when it ends, even after you end your turn. It has run for {ran}. {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
+        ),
+        WaitLimitCaller::PluginWorker => format!(
+            "The command is still running after {limit}, so it now runs in the background as {task_id}; it was not killed. It has run for {ran}. It won't wake you when it finishes. {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
+        ),
+        WaitLimitCaller::Primary => format!(
+            "The wait ended; the command is still running in the background as {task_id}. A completion notice will bring the result. It has run for {ran}. Don't poll bash_status. {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
+        ),
     }
 }
 
@@ -306,6 +338,7 @@ pub fn format_promotion_message(
     wait_window_ms: u64,
     worker_session: bool,
     bash_watch_available: bool,
+    hints: BashHintNames,
 ) -> String {
     let waited = timeout
         .map(|timeout| timeout.min(wait_window_ms))
@@ -313,7 +346,7 @@ pub fn format_promotion_message(
     format!(
         "Foreground bash didn't finish within {} and was promoted to background: {}",
         format_seconds(waited),
-        format_background_handoff_tail(task_id, worker_session, bash_watch_available)
+        format_background_handoff_tail(task_id, worker_session, bash_watch_available, hints)
     )
 }
 
@@ -321,10 +354,11 @@ pub fn format_wait_detach_message(
     task_id: &str,
     worker_session: bool,
     bash_watch_available: bool,
+    hints: BashHintNames,
 ) -> String {
     format!(
         "Foreground bash is running in background as {}\nDetached because a user message arrived.",
-        format_background_handoff_tail(task_id, worker_session, bash_watch_available)
+        format_background_handoff_tail(task_id, worker_session, bash_watch_available, hints)
     )
 }
 
@@ -332,10 +366,11 @@ pub fn format_module_drain_detach_message(
     task_id: &str,
     worker_session: bool,
     bash_watch_available: bool,
+    hints: BashHintNames,
 ) -> String {
     format!(
         "Foreground bash is running in background as {}\nDetached because AFT is restarting; the command keeps running.",
-        format_background_handoff_tail(task_id, worker_session, bash_watch_available)
+        format_background_handoff_tail(task_id, worker_session, bash_watch_available, hints)
     )
 }
 
@@ -346,15 +381,18 @@ pub fn format_background_launch(
     pty: bool,
     worker_session: bool,
     bash_watch_available: bool,
+    hints: BashHintNames,
 ) -> String {
+    let task_arg = hints.task_id;
     if pty {
+        let output_mode = hints.output_mode;
         let tail = if worker_session {
             "It won't wake you when it exits."
         } else {
             "A completion reminder fires automatically when the task exits."
         };
         return format!(
-            "PTY task started: {task_id}. Use bash_status({{ taskId: \"{task_id}\", outputMode: \"screen\" }}) to see the visible terminal, bash_write({{ taskId: \"{task_id}\", input: ... }}) to send keystrokes. {tail}"
+            "PTY task started: {task_id}. Use bash_status({{ {task_arg}: \"{task_id}\", {output_mode}: \"screen\" }}) to see the visible terminal, bash_write({{ {task_arg}: \"{task_id}\", input: ... }}) to send keystrokes. {tail}"
         );
     }
     if worker_session {
@@ -364,7 +402,7 @@ pub fn format_background_launch(
             );
         }
         return format!(
-            "Background task started: {task_id}. It won't wake you when it finishes, so use bash_status({{ taskId: \"{task_id}\" }}) to check whether it has finished before you report a result, or bash_kill({{ taskId: \"{task_id}\" }}) to stop it."
+            "Background task started: {task_id}. It won't wake you when it finishes, so use bash_status({{ {task_arg}: \"{task_id}\" }}) to check whether it has finished before you report a result, or bash_kill({{ {task_arg}: \"{task_id}\" }}) to stop it."
         );
     }
     format!(
@@ -517,10 +555,15 @@ pub fn build_bash_outcome_with_wake(
 
     let params = parse_params(req).unwrap_or_default();
     let worker_session = req.worker_session();
+    let wait_limit_caller = WaitLimitCaller::new(
+        worker_session,
+        ctx.harness_opt() == Some(crate::harness::Harness::Runner),
+    );
     // Direct OpenCode/Pi worker requests use the host plugins' own
     // `bash_watch` tool. Catalog consumers override this on their separate
     // deferred path with the tool present in their resolved preset.
     let bash_watch_available = worker_session;
+    let hints = BashHintNames::for_call(|| ctx.harness_opt());
     let Some(task_id) = spawn_response
         .data
         .get("task_id")
@@ -544,6 +587,7 @@ pub fn build_bash_outcome_with_wake(
             is_pty,
             worker_session,
             bash_watch_available,
+            hints,
             &kill_deadline_note(
                 ctx.bash_background(),
                 &task_id,
@@ -612,6 +656,7 @@ pub fn build_bash_outcome_with_wake(
     let command_for_hint = params.command.clone();
     let workdir_for_hint = params.workdir.clone();
     let shell_tool_for_hint = req.host_tool_names().shell().to_string();
+    let structured_output = params.structured_output;
     let mut progress = ctx.request_handles_progress(&req.id).then(|| {
         crate::bash_background::progress::BashProgressPump::new(
             ctx,
@@ -661,6 +706,7 @@ pub fn build_bash_outcome_with_wake(
                     &request_id_for_poll,
                     worker_session,
                     bash_watch_available,
+                    hints,
                 ))
             } else if let Some(waited_ms) = remote_handback
                 .filter(|(at, _)| wait_clock.now() >= *at)
@@ -678,6 +724,7 @@ pub fn build_bash_outcome_with_wake(
                     waited_ms,
                     worker_session,
                     bash_watch_available,
+                    hints,
                 ))
             } else {
                 match decide_bash_step(
@@ -700,9 +747,10 @@ pub fn build_bash_outcome_with_wake(
                         timeout,
                         wait_window_ms,
                         &request_id_for_poll,
-                        worker_session,
+                        wait_limit_caller,
                         bash_watch_available,
                         worker_cap_ms.is_some(),
+                        hints,
                     )),
                     BashStep::Wait => None,
                 }
@@ -725,6 +773,14 @@ pub fn build_bash_outcome_with_wake(
                     &shell_tool_for_hint,
                 ) {
                     crate::bash_rewrite::bash_hints::append_nudge(&mut response, &hint);
+                }
+                if structured_output && response.success {
+                    attach_structured_output(
+                        ctx,
+                        &mut response,
+                        &task_id_for_poll,
+                        &session_id_for_poll,
+                    );
                 }
             }
             append_bash_reply_notices(
@@ -824,10 +880,26 @@ pub fn promote_bash(
     timeout: Option<u64>,
     wait_window_ms: u64,
     request_id: &str,
-    worker_session: bool,
+    wait_limit_caller: WaitLimitCaller,
     bash_watch_available: bool,
     capped_worker_wait: bool,
+    hints: BashHintNames,
 ) -> Response {
+    let worker_session = wait_limit_caller.is_worker();
+    // The cap can expire between checking the remote and generic deadlines.
+    // Use the remote handback even then so the caller still gets the job phase.
+    if capped_worker_wait && ctx.bash_background().is_remote_task(task_id, session_id) {
+        return handback_remote_bash(
+            ctx,
+            task_id,
+            session_id,
+            request_id,
+            remote_block_handback_ms(timeout, Some(wait_window_ms)),
+            worker_session,
+            bash_watch_available,
+            hints,
+        );
+    }
     let response = match ctx.bash_background().promote_typed(task_id, session_id) {
         Ok(_) if capped_worker_wait => {
             if worker_session {
@@ -862,8 +934,9 @@ pub fn promote_bash(
                             wait_window_ms,
                             ran_ms,
                             Some(tail),
-                            worker_session,
+                            wait_limit_caller,
                             bash_watch_available,
+                            hints,
                         )
                     ),
                     "duration_ms": ran_ms,
@@ -879,6 +952,7 @@ pub fn promote_bash(
             wait_window_ms,
             worker_session,
             bash_watch_available,
+            hints,
             &kill_deadline_note(ctx.bash_background(), task_id, session_id, worker_session),
         ),
         Err(message) if message.is_missing_task() => Response::error(
@@ -899,6 +973,7 @@ pub fn detach_wait_mode_bash(
     request_id: &str,
     worker_session: bool,
     bash_watch_available: bool,
+    hints: BashHintNames,
 ) -> Response {
     let response = match ctx.bash_background().promote_typed(task_id, session_id) {
         Ok(_) => wait_detach_response(
@@ -906,6 +981,7 @@ pub fn detach_wait_mode_bash(
             task_id,
             worker_session,
             bash_watch_available,
+            hints,
             &kill_deadline_note(ctx.bash_background(), task_id, session_id, worker_session),
         ),
         Err(message) if message.is_missing_task() => Response::error(
@@ -948,11 +1024,12 @@ pub(crate) fn format_remote_handback_message(
     progress: Option<&RemoteProgress>,
     worker_session: bool,
     bash_watch_available: bool,
+    hints: BashHintNames,
 ) -> String {
     format!(
         "The remote command did not finish within {}, the longest this call waits, so it now runs in the background as {}\nIt was not killed. {} Its `timeout` counts from when it starts running on ck-motor; a job that waits too long in ck-motor's queue is refused without running.",
         format_wait_limit(waited_ms),
-        format_background_handoff_tail(task_id, worker_session, bash_watch_available),
+        format_background_handoff_tail(task_id, worker_session, bash_watch_available, hints),
         remote_job_sentence(progress),
     )
 }
@@ -978,6 +1055,7 @@ pub fn handback_remote_bash(
     waited_ms: u64,
     worker_session: bool,
     bash_watch_available: bool,
+    hints: BashHintNames,
 ) -> Response {
     let response = match ctx.bash_background().promote_typed(task_id, session_id) {
         Ok(_) => {
@@ -990,6 +1068,7 @@ pub fn handback_remote_bash(
                     progress.as_ref(),
                     worker_session,
                     bash_watch_available,
+                    hints,
                 ),
                 kill_deadline_note(ctx.bash_background(), task_id, session_id, worker_session),
             );
@@ -1201,10 +1280,14 @@ pub fn foreground_result_response(request_id: &str, snapshot: BgTaskSnapshot) ->
                 crate::sandbox_spawn::SANDBOX_UNAVAILABLE_EXIT_CODE,
             ))
     {
+        #[cfg(windows)]
+        let message = crate::sandbox_spawn::windows_mxc::START_FAILED;
+        #[cfg(not(windows))]
+        let message = "The command did not run because sandbox setup failed. Ask the person to repair sandboxing or authorize a safe alternative.";
         return Response::error_with_data(
             request_id,
             "sandbox_unavailable",
-            "native sandbox failed before the command could run; select sandbox.profile off to disable native sandboxing",
+            message,
             json!({
                 "task_id": snapshot.info.task_id,
                 "exit_code": snapshot.exit_code,
@@ -1254,6 +1337,32 @@ pub fn foreground_result_response(request_id: &str, snapshot: BgTaskSnapshot) ->
 /// caller can still find the task with bash_status. It follows the bracketed
 /// diagnostics `format_foreground_result` adds, and comes before any
 /// list-envelope trailer, which must stay last.
+/// Add `structured_output` to a finished task's reply for callers that consume
+/// the result as data: the combined output up to 1 MiB, whether it was cut, and
+/// the file holding all of it (or why none can be named). Left out when the
+/// task's captures cannot be read.
+pub fn attach_structured_output(
+    ctx: &AppContext,
+    response: &mut Response,
+    task_id: &str,
+    session_id: &str,
+) {
+    let Some(structured) = ctx.bash_background().structured_output(task_id, session_id) else {
+        return;
+    };
+    let mut value = json!({
+        "output": structured.output,
+        "truncated": structured.truncated,
+    });
+    if let Some(path) = structured.full_output_path {
+        value["full_output_path"] = json!(path);
+    }
+    if let Some(error) = structured.full_output_error {
+        value["full_output_error"] = json!(error);
+    }
+    response.data["structured_output"] = value;
+}
+
 pub(crate) fn foreground_task_line(snapshot: &BgTaskSnapshot) -> String {
     match &snapshot.remote_job_id {
         Some(job_id) => format!("[task {} (job {job_id})]", snapshot.info.task_id),
@@ -1325,12 +1434,13 @@ fn background_launch_response(
     is_pty: bool,
     worker_session: bool,
     bash_watch_available: bool,
+    hints: BashHintNames,
     deadline_note: &str,
 ) -> Response {
     Response::success(
         request_id,
         json!({
-            "output": format!("{}{deadline_note}", format_background_launch(task_id, is_pty, worker_session, bash_watch_available)),
+            "output": format!("{}{deadline_note}", format_background_launch(task_id, is_pty, worker_session, bash_watch_available, hints)),
             "task_id": task_id,
             "status": "running",
             "mode": if is_pty { "pty" } else { "pipes" },
@@ -1345,6 +1455,7 @@ fn promotion_response(
     wait_window_ms: u64,
     worker_session: bool,
     bash_watch_available: bool,
+    hints: BashHintNames,
     deadline_note: &str,
 ) -> Response {
     Response::success(
@@ -1358,6 +1469,7 @@ fn promotion_response(
                     wait_window_ms,
                     worker_session,
                     bash_watch_available,
+                    hints,
                 )
             ),
             "task_id": task_id,
@@ -1371,12 +1483,13 @@ fn wait_detach_response(
     task_id: &str,
     worker_session: bool,
     bash_watch_available: bool,
+    hints: BashHintNames,
     deadline_note: &str,
 ) -> Response {
     Response::success(
         request_id,
         json!({
-            "output": format!("{}{deadline_note}", format_wait_detach_message(task_id, worker_session, bash_watch_available)),
+            "output": format!("{}{deadline_note}", format_wait_detach_message(task_id, worker_session, bash_watch_available, hints)),
             "task_id": task_id,
             "status": "running",
         }),
@@ -1435,6 +1548,46 @@ mod tests {
     use crate::bash_background::BgTaskInfo;
     use aft_engine::test_bridge::bash_remote::ReplyBudgetTestExt as _;
 
+    const CATALOG: BashHintNames = BashHintNames::CATALOG;
+
+    #[test]
+    fn bash_hint_names_in_pty_launch_follow_the_configured_harness() {
+        use crate::harness::Harness;
+
+        let project = tempfile::tempdir().unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(project.path().into()),
+                storage_dir: Some(project.path().into()),
+                ..Default::default()
+            },
+        );
+        let req: RawRequest = serde_json::from_value(json!({
+            "id": "pty-launch", "command": "bash", "params": {"pty": true}
+        }))
+        .unwrap();
+        for (harness, task_arg, mode_arg) in [
+            (Harness::Pi, "task_id", "output_mode"),
+            (Harness::Opencode, "taskId", "outputMode"),
+            (Harness::Runner, "taskId", "outputMode"),
+        ] {
+            ctx.set_harness(harness);
+            let spawn = Response::success(
+                &req.id,
+                json!({
+                    "task_id": "bash-1", "status": "running", "mode": "pty"
+                }),
+            );
+            let DispatchOutcome::Immediate(reply) = build_bash_outcome(&req, &ctx, spawn) else {
+                panic!("a PTY launch must reply immediately");
+            };
+            assert_eq!(reply.data["output"], format!(
+                "PTY task started: bash-1. Use bash_status({{ {task_arg}: \"bash-1\", {mode_arg}: \"screen\" }}) to see the visible terminal, bash_write({{ {task_arg}: \"bash-1\", input: ... }}) to send keystrokes. A completion reminder fires automatically when the task exits.\nThis task has no kill deadline."
+            ));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn quick_terminal_spawn_replies_are_complete() {
@@ -1470,7 +1623,9 @@ mod tests {
             );
             if background || pty {
                 assert!(
-                    text.contains(&format_background_launch(&task_id, pty, false, false)),
+                    text.contains(&format_background_launch(
+                        &task_id, pty, false, false, CATALOG
+                    )),
                     "launch must include task guidance: {text}"
                 );
             } else {
@@ -1508,7 +1663,7 @@ mod tests {
                     "mode": if pty { "pty" } else { "pipes" },
                     "_bash_duplicate_warning": "Duplicate running command: earlier-task",
                     "_bash_env_keys": {"lines": [
-                        "Configured bash.env keys applied (values not shown): BUILD_LABEL (user)."
+                        "Applied these environment variables; values are hidden: BUILD_LABEL (user)."
                     ]},
                 }),
             );
@@ -1523,7 +1678,8 @@ mod tests {
                     "finished-task",
                     pty,
                     false,
-                    false
+                    false,
+                    CATALOG,
                 )),
                 "{output}"
             );
@@ -1533,13 +1689,23 @@ mod tests {
             );
             assert!(
                 output.contains(
-                    "Configured bash.env keys applied (values not shown): BUILD_LABEL (user)."
+                    "Applied these environment variables; values are hidden: BUILD_LABEL (user)."
                 ),
                 "{output}"
             );
             assert!(response.data.get("_bash_duplicate_warning").is_none());
             assert!(response.data.get("_bash_env_keys").is_none());
         }
+    }
+
+    #[test]
+    fn foreground_person_stop_names_the_person_before_the_exit_code() {
+        let mut task = snapshot("output", false, None, BgTaskStatus::Killed, Some(137));
+        task.info.status_reason = Some("stopped_by_person".into());
+        assert_eq!(
+            format_foreground_result(&task),
+            "output\n[killed (stopped by the person)]\n[exit code: 137]"
+        );
     }
 
     #[test]
@@ -1601,7 +1767,11 @@ mod tests {
                 duration_ms: Some(1),
                 status_reason: None,
             },
+            display_command: None,
+            description: None,
+            finished_at: None,
             exit_code,
+            timeout_cleanup: None,
             child_pid: None,
             workdir: "/tmp".to_string(),
             output_preview: output_preview.to_string(),
@@ -1720,11 +1890,11 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("sandbox_unavailable")
         );
-        assert!(response
-            .data
-            .get("message")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|message| message.contains("sandbox.profile off")));
+        #[cfg(windows)]
+        let expected = "AFT couldn't start the Windows sandbox, so the command didn't run.";
+        #[cfg(not(windows))]
+        let expected = "The command did not run because sandbox setup failed. Ask the person to repair sandboxing or authorize a safe alternative.";
+        assert_eq!(response.data["message"].as_str(), Some(expected));
     }
 
     #[test]
@@ -1958,16 +2128,31 @@ mod tests {
             5_400_000,
             5_401_000,
             Some("line 1\nline 2\n"),
+            WaitLimitCaller::RunnerWorker,
             true,
-            true,
+            CATALOG,
         );
         assert!(text.contains("It has run for 5401s"), "{text}");
         assert!(text.ends_with("Recent output:\nline 1\nline 2"), "{text}");
-        assert!(
-            format_worker_wait_limit_message("bash-cap", 60_000, 60_000, Some(""), true, true)
-                .ends_with("No output yet.")
+        assert!(format_worker_wait_limit_message(
+            "bash-cap",
+            60_000,
+            60_000,
+            Some(""),
+            WaitLimitCaller::RunnerWorker,
+            true,
+            CATALOG,
+        )
+        .ends_with("No output yet."));
+        let unread = format_worker_wait_limit_message(
+            "bash-cap",
+            60_000,
+            60_000,
+            None,
+            WaitLimitCaller::RunnerWorker,
+            true,
+            CATALOG,
         );
-        let unread = format_worker_wait_limit_message("bash-cap", 60_000, 60_000, None, true, true);
         assert!(
             unread.ends_with(
                 "Its output was not read for this reply; use bash_status({ taskId: \"bash-cap\" }) to see it."
@@ -1976,9 +2161,12 @@ mod tests {
         );
         assert!(!unread.contains("No output yet"), "{unread}");
         assert!(text.contains("still running after 90 minutes"), "{text}");
-        assert!(text.contains("bash.worker_wait_max_ms"), "{text}");
+        assert!(!text.contains("bash.worker_wait_max_ms"), "{text}");
         assert!(text.contains("it was not killed"), "{text}");
-        assert!(text.contains("won't wake you"), "{text}");
+        assert!(
+            text.contains("Its result reaches you when it ends, even after you end your turn."),
+            "{text}"
+        );
         assert!(
             text.contains("bash_kill({ taskId: \"bash-cap\" })"),
             "{text}"
@@ -1994,19 +2182,26 @@ mod tests {
     /// reply must promise one instead of saying the task won't wake it.
     #[test]
     fn main_session_wait_limit_reply_promises_completion_reminder() {
-        let text =
-            format_worker_wait_limit_message("bash-main", 120_000, 120_100, Some(""), false, false);
+        let text = format_worker_wait_limit_message(
+            "bash-main",
+            120_000,
+            120_100,
+            Some(""),
+            WaitLimitCaller::Primary,
+            false,
+            CATALOG,
+        );
         assert!(
             !text.contains("won't wake you"),
             "main-session reply must not say the task won't wake it: {text}"
         );
         assert!(
-            text.contains("A completion reminder will be delivered automatically when it finishes; don't poll bash_status."),
+            text.contains("A completion notice will bring the result."),
             "main-session reply must promise the reminder: {text}"
         );
         assert!(
             !text.contains("the worker wait limit"),
-            "main-session reply names the wait limit without the worker prefix: {text}"
+            "main-session reply must not name the worker wait limit: {text}"
         );
         assert!(
             text.contains("Inspect its output with bash_status({ taskId: \"bash-main\" })"),
@@ -2014,31 +2209,33 @@ mod tests {
         );
     }
 
-    /// The worker wording stays byte-identical: it names the worker wait
-    /// limit and says the task won't wake the worker.
+    /// Keep the elapsed time and task controls when passing the worker
+    /// a still-running command.
     #[test]
-    fn worker_wait_limit_message_stays_byte_identical() {
+    fn worker_wait_limit_message_preserves_task_controls_and_elapsed_time() {
         assert_eq!(
             format_worker_wait_limit_message(
                 "bash-cap",
                 5_400_000,
                 5_401_000,
                 Some("line 1\nline 2\n"),
+                WaitLimitCaller::RunnerWorker,
                 true,
-                true,
+                CATALOG,
             ),
-            "The command is still running after 90 minutes, the worker wait limit (bash.worker_wait_max_ms), so it now runs in the background as bash-cap; it was not killed. It has run for 5401s. It won't wake you when it finishes. Wait for it again to keep waiting (each wait lasts up to 90 minutes, and while you keep waiting it is not killed for running long), inspect it with bash_status({ taskId: \"bash-cap\" }), or stop it with bash_kill({ taskId: \"bash-cap\" }) if it should have finished by now. Don't report a result until it finishes.\nRecent output:\nline 1\nline 2"
+            "The command is still running after 90 minutes, so it now runs in the background as bash-cap; it was not killed. Its result reaches you when it ends, even after you end your turn. It has run for 5401s. Wait for it again to keep waiting (each wait lasts up to 90 minutes, and while you keep waiting it is not killed for running long), inspect it with bash_status({ taskId: \"bash-cap\" }), or stop it with bash_kill({ taskId: \"bash-cap\" }) if it should have finished by now. Don't report a result until it finishes.\nRecent output:\nline 1\nline 2"
         );
         assert_eq!(
             format_worker_wait_limit_message(
                 "bash-1",
-                1_800_000,
-                1_800_000,
+                60_000,
+                60_000,
                 Some(""),
-                true,
+                WaitLimitCaller::PluginWorker,
                 false,
+                CATALOG,
             ),
-            "The command is still running after 30 minutes, the worker wait limit (bash.worker_wait_max_ms), so it now runs in the background as bash-1; it was not killed. It has run for 1800s. It won't wake you when it finishes. Use bash_status({ taskId: \"bash-1\" }) to check whether it has finished or inspect output, or stop it with bash_kill({ taskId: \"bash-1\" }) if it should have finished by now. Don't report a result until it finishes.\nNo output yet."
+            "The command is still running after 1 minute, so it now runs in the background as bash-1; it was not killed. It has run for 60s. It won't wake you when it finishes. Use bash_status({ taskId: \"bash-1\" }) to check whether it has finished or inspect output, or stop it with bash_kill({ taskId: \"bash-1\" }) if it should have finished by now. Don't report a result until it finishes.\nNo output yet."
         );
     }
 
@@ -2053,14 +2250,15 @@ mod tests {
                 120_000,
                 120_100,
                 Some("line 1"),
-                false,
+                WaitLimitCaller::Primary,
                 true,
+                CATALOG,
             ),
-            "The command is still running after 2 minutes, the wait limit (bash.worker_wait_max_ms), so it now runs in the background as bash-main; it was not killed. It has run for 120.1s. A completion reminder will be delivered automatically when it finishes; don't poll bash_status. Wait for it again to keep waiting (each wait lasts up to 2 minutes, and while you keep waiting it is not killed for running long), inspect it with bash_status({ taskId: \"bash-main\" }), or stop it with bash_kill({ taskId: \"bash-main\" }) if it should have finished by now. Don't report a result until it finishes.\nRecent output:\nline 1"
+            "The wait ended; the command is still running in the background as bash-main. A completion notice will bring the result. It has run for 120.1s. Don't poll bash_status. Wait for it again to keep waiting (each wait lasts up to 2 minutes, and while you keep waiting it is not killed for running long), inspect it with bash_status({ taskId: \"bash-main\" }), or stop it with bash_kill({ taskId: \"bash-main\" }) if it should have finished by now. Don't report a result until it finishes.\nRecent output:\nline 1"
         );
         assert_eq!(
-            format_worker_wait_limit_message("bash-main", 120_000, 120_100, None, false, false),
-            "The command is still running after 2 minutes, the wait limit (bash.worker_wait_max_ms), so it now runs in the background as bash-main; it was not killed. It has run for 120.1s. A completion reminder will be delivered automatically when it finishes; don't poll bash_status. Inspect its output with bash_status({ taskId: \"bash-main\" }), or stop it with bash_kill({ taskId: \"bash-main\" }) if it should have finished by now. Don't report a result until it finishes.\nIts output was not read for this reply; use bash_status({ taskId: \"bash-main\" }) to see it."
+            format_worker_wait_limit_message("bash-main", 120_000, 120_100, None, WaitLimitCaller::Primary, false, CATALOG),
+            "The wait ended; the command is still running in the background as bash-main. A completion notice will bring the result. It has run for 120.1s. Don't poll bash_status. Inspect its output with bash_status({ taskId: \"bash-main\" }), or stop it with bash_kill({ taskId: \"bash-main\" }) if it should have finished by now. Don't report a result until it finishes.\nIts output was not read for this reply; use bash_status({ taskId: \"bash-main\" }) to see it."
         );
     }
 
@@ -2169,8 +2367,9 @@ mod tests {
         task.output_preview = format!("line 1\nline 2\n{trailer}");
         task.bash_output_list_envelope = Some(envelope);
         let mut response = foreground_result_response("req", task);
-        let keys =
-            ["Configured bash.env keys applied (values not shown): API_KEY (user).".to_string()];
+        let keys = [
+            "Applied these environment variables; values are hidden: API_KEY (user).".to_string(),
+        ];
 
         append_bash_reply_notices(
             &mut response,
@@ -2183,7 +2382,7 @@ mod tests {
             output,
             format!(
                 "line 1\nline 2\nSame command as the previous call.\n\
-                 Configured bash.env keys applied (values not shown): API_KEY (user).\n\
+                 Applied these environment variables; values are hidden: API_KEY (user).\n\
                  [task bash-test]\n{trailer}"
             )
         );
@@ -2228,7 +2427,7 @@ mod tests {
     #[test]
     fn promotion_message_matches_opencode_copy() {
         assert_eq!(
-            format_promotion_message("bash-123", Some(5_500), 8_000, false, false),
+            format_promotion_message("bash-123", Some(5_500), 8_000, false, false, CATALOG),
             "Foreground bash didn't finish within 5.5s and was promoted to background: bash-123. A completion reminder will be delivered automatically; use bash_status({ taskId: \"bash-123\" }) to inspect output or bash_kill({ taskId: \"bash-123\" }) to terminate."
         );
     }
@@ -2236,7 +2435,7 @@ mod tests {
     #[test]
     fn wait_detach_message_mentions_user_message() {
         assert_eq!(
-            format_wait_detach_message("bash-123", false, false),
+            format_wait_detach_message("bash-123", false, false, CATALOG),
             "Foreground bash is running in background as bash-123. A completion reminder will be delivered automatically; use bash_status({ taskId: \"bash-123\" }) to inspect output or bash_kill({ taskId: \"bash-123\" }) to terminate.\nDetached because a user message arrived."
         );
     }
@@ -2244,11 +2443,11 @@ mod tests {
     #[test]
     fn background_launch_messages_match_opencode_copy() {
         assert_eq!(
-            format_background_launch("bash-bg", false, false, false),
+            format_background_launch("bash-bg", false, false, false, CATALOG),
             "Background task started: bash-bg. A completion reminder will be delivered automatically; don't poll bash_status."
         );
         assert_eq!(
-            format_background_launch("bash-pty", true, false, false),
+            format_background_launch("bash-pty", true, false, false, CATALOG),
             "PTY task started: bash-pty. Use bash_status({ taskId: \"bash-pty\", outputMode: \"screen\" }) to see the visible terminal, bash_write({ taskId: \"bash-pty\", input: ... }) to send keystrokes. A completion reminder fires automatically when the task exits."
         );
     }
@@ -2259,19 +2458,11 @@ mod tests {
     #[test]
     fn hand_off_texts_are_worded_per_role() {
         let worker = [
-            format_background_launch("bash-bg", false, true, true),
-            format_background_launch("bash-pty", true, true, true),
-            format_promotion_message("bash-123", None, 8_000, true, true),
-            format_wait_detach_message("bash-123", true, true),
-            format_module_drain_detach_message("bash-123", true, true),
-            format_worker_wait_limit_message(
-                "bash-123",
-                1_800_000,
-                1_800_000,
-                Some(""),
-                true,
-                true,
-            ),
+            format_background_launch("bash-bg", false, true, true, CATALOG),
+            format_background_launch("bash-pty", true, true, true, CATALOG),
+            format_promotion_message("bash-123", None, 8_000, true, true, CATALOG),
+            format_wait_detach_message("bash-123", true, true, CATALOG),
+            format_module_drain_detach_message("bash-123", true, true, CATALOG),
         ];
         for text in &worker {
             assert!(!text.contains("completion reminder"), "{text}");
@@ -2279,11 +2470,11 @@ mod tests {
             assert!(text.contains("won't wake you"), "{text}");
         }
         let primary = [
-            format_background_launch("bash-bg", false, false, false),
-            format_background_launch("bash-pty", true, false, false),
-            format_promotion_message("bash-123", None, 8_000, false, false),
-            format_wait_detach_message("bash-123", false, false),
-            format_module_drain_detach_message("bash-123", false, false),
+            format_background_launch("bash-bg", false, false, false, CATALOG),
+            format_background_launch("bash-pty", true, false, false, CATALOG),
+            format_promotion_message("bash-123", None, 8_000, false, false, CATALOG),
+            format_wait_detach_message("bash-123", false, false, CATALOG),
+            format_module_drain_detach_message("bash-123", false, false, CATALOG),
         ];
         for text in &primary {
             assert!(text.contains("completion reminder"), "{text}");
@@ -2293,11 +2484,19 @@ mod tests {
     #[test]
     fn worker_handoffs_name_bash_watch_only_when_the_catalog_serves_it() {
         let without_watch = [
-            format_background_launch("bash-1", false, true, false),
-            format_promotion_message("bash-1", None, 15_000, true, false),
-            format_wait_detach_message("bash-1", true, false),
-            format_module_drain_detach_message("bash-1", true, false),
-            format_worker_wait_limit_message("bash-1", 1_800_000, 1_800_000, Some(""), true, false),
+            format_background_launch("bash-1", false, true, false, CATALOG),
+            format_promotion_message("bash-1", None, 15_000, true, false, CATALOG),
+            format_wait_detach_message("bash-1", true, false, CATALOG),
+            format_module_drain_detach_message("bash-1", true, false, CATALOG),
+            format_worker_wait_limit_message(
+                "bash-1",
+                1_800_000,
+                1_800_000,
+                Some(""),
+                WaitLimitCaller::PluginWorker,
+                false,
+                CATALOG,
+            ),
         ];
         for text in &without_watch {
             assert!(!text.contains("bash_watch"), "{text}");
@@ -2326,11 +2525,19 @@ mod tests {
         );
 
         let with_watch = [
-            format_background_launch("bash-1", false, true, true),
-            format_promotion_message("bash-1", None, 15_000, true, true),
-            format_wait_detach_message("bash-1", true, true),
-            format_module_drain_detach_message("bash-1", true, true),
-            format_worker_wait_limit_message("bash-1", 1_800_000, 1_800_000, Some(""), true, true),
+            format_background_launch("bash-1", false, true, true, CATALOG),
+            format_promotion_message("bash-1", None, 15_000, true, true, CATALOG),
+            format_wait_detach_message("bash-1", true, true, CATALOG),
+            format_module_drain_detach_message("bash-1", true, true, CATALOG),
+            format_worker_wait_limit_message(
+                "bash-1",
+                1_800_000,
+                1_800_000,
+                Some(""),
+                WaitLimitCaller::PluginWorker,
+                true,
+                CATALOG,
+            ),
         ];
         for text in &with_watch {
             assert!(!text.contains("completion reminder"), "{text}");

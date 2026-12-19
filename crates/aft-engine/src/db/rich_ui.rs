@@ -13,11 +13,11 @@ mod tests {
     use aft_db::db::rich_ui::tests::*;
 
     use super::*;
-    use rusqlite::Connection;
 
     #[test]
     fn rich_ui_presets_retention_tick_removes_only_older_than_thirty_days() {
-        let mut conn = Connection::open_in_memory().unwrap();
+        let mut conn =
+            crate::db::TrackedConnection::open_in_memory(crate::db::SqliteStore::AftDb).unwrap();
         super::super::run_migrations(&mut conn).unwrap();
         let now = 40 * 24 * 60 * 60 * 1000;
         let cutoff = now - 30 * 24 * 60 * 60 * 1000;

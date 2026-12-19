@@ -293,7 +293,9 @@ impl BgTaskRegistry {
         fs::read_dir(storage.join("bash-tasks"))
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    // Only the test-support bridge resets these counters; no test in this
+    // crate calls it directly, so plain test builds leave it unused.
+    #[cfg(feature = "test-support")]
     pub(crate) fn reset_task_access_work(&self) {
         self.inner
             .task_access_work
@@ -309,7 +311,8 @@ impl BgTaskRegistry {
             .store(0, Ordering::Relaxed);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    // Only the test-support bridge reads these counters; see above.
+    #[cfg(feature = "test-support")]
     pub(crate) fn task_access_work(&self) -> (usize, usize, usize) {
         let work = &self.inner.task_access_work;
         (
@@ -384,7 +387,17 @@ impl BgTaskRegistry {
         let Ok(requested) = fs::canonicalize(path) else {
             return false;
         };
-        if !crate::task_temp_reads::is_scratch(&requested) {
+        self.is_session_owned_scratch_at_resolved_path(session, &requested)
+    }
+
+    /// Check an already canonical path. Recheck a positive match before using it to grant access.
+    #[doc(hidden)]
+    pub fn is_session_owned_scratch_at_resolved_path(
+        &self,
+        session: &str,
+        requested: &Path,
+    ) -> bool {
+        if !crate::task_temp_reads::is_scratch(requested) {
             return false;
         }
         self.task_arcs().iter().any(|task| {
@@ -403,8 +416,8 @@ impl BgTaskRegistry {
             crate::sandbox_spawn::is_managed_task_temp_dir(&root)
                 && requested.starts_with(&root)
                 && fs::canonicalize(&root).is_ok_and(|current| current == root)
-                && !crate::project_content::is_sqlite_or_metadata(&requested)
-                && fs::symlink_metadata(&requested).is_ok_and(|metadata| {
+                && !crate::project_content::is_sqlite_or_metadata(requested)
+                && fs::symlink_metadata(requested).is_ok_and(|metadata| {
                     metadata.is_dir() || metadata.is_file() && !has_multiple_hard_links(&metadata)
                 })
         })

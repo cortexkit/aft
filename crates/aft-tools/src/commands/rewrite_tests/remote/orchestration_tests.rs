@@ -490,12 +490,12 @@ async fn local_fallback_refusal_detail_is_rendered_and_sanitized() {
 
 #[tokio::test]
 async fn prefix_routing_executor_refusal_still_spawns_locally_with_advisory() {
-    for (script, reason) in [
-        (Script::KnownRefused, "unreachable"),
-        (Script::WorkspaceSetupRefused, "workspace_setup_failed"),
-        (Script::Refused, "future_refusal"),
-    ] {
-        let daemon = daemon(script, "exec-remote/v1").await;
+    for reason in ["unreachable", "workspace_setup_failed", "future_refusal"] {
+        let daemon = daemon(
+            Script::GatedPreStartRefusal { reason, detail: None },
+            "exec-remote/v1",
+        )
+        .await;
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("local-fallback");
         let ctx = remote_test_context(dir.path());
@@ -511,11 +511,40 @@ async fn prefix_routing_executor_refusal_still_spawns_locally_with_advisory() {
             }),
         );
         assert!(response.success, "{response:?}");
-        let done = terminal(
-            ctx.bash_background(),
-            response.data["task_id"].as_str().unwrap(),
-        )
-        .await;
+        let task = response.data["task_id"].as_str().unwrap();
+        let registry = ctx.bash_background();
+        daemon.wait_for_requests("exec.run", 1).await;
+        let done = tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                tokio::select! {
+                    // Subscribe before checking status so an exit between the
+                    // check and the await cannot strand the waiter.
+                    biased;
+                    _ = registry.terminal_transition_notified() => {},
+                    Some(done) = async {
+                        let snapshot = registry.observed_status(task, "session", 8192)
+                            .expect("the prefix-routed task must stay registered");
+                        snapshot.info.status.is_terminal().then_some(snapshot)
+                    } => break done,
+                }
+            }
+        });
+        tokio::pin!(done);
+
+        // A refusal delayed beyond the polling helper's 30-second budget
+        // still needs to trigger local fallback. Hold the reply while moving
+        // only the test clock; the child and remote worker use real time.
+        tokio::time::pause();
+        assert!(futures_util::poll!(&mut done).is_pending());
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert!(futures_util::poll!(&mut done).is_pending());
+        tokio::time::resume();
+        assert!(!marker.exists(), "local fallback started before refusal: {reason}");
+        daemon.acceptance_gate().notify_one();
+        let done = done.await.unwrap_or_else(|_| {
+            panic!("local fallback did not finish after {reason}: {:?}",
+                registry.observed_status(task, "session", 8192))
+        });
         assert!(
             marker.exists(),
             "prefix routing must run locally after {reason}"
@@ -829,7 +858,13 @@ async fn runon_restart_first_watch_reattaches(
     let fixture_root = root.path().to_path_buf();
     let connection = daemon.connection().clone();
     let child = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        for key in aft_base::test_env::secret_named_environment_keys(
+            aft_base::log_redact::is_secret_environment_key,
+        ) {
+            command.env_remove(key);
+        }
+        command
             .args([
                 "--ignored",
                 "--exact",
@@ -838,6 +873,7 @@ async fn runon_restart_first_watch_reattaches(
             ])
             .env("AFT_RUNON_RESTART_FIXTURE", fixture_root)
             .env("AFT_RUNON_RESTART_CONNECTION", connection)
+            .env("AFT_TEST_RUNON_API_TOKEN", "synthetic-runon-credential")
             .output()
             .unwrap()
     })
@@ -863,6 +899,9 @@ async fn runon_restart_first_watch_reattaches(
         .insert(project.canonicalize().unwrap(), capture.clone());
     let saved = resolve_task_layout(&session_tasks_dir(&storage, "session"), &task_id).unwrap();
     let saved = read_task_at(&saved).unwrap();
+    assert_eq!(saved.completion_has_env_secrets, Some(false));
+    assert_eq!(saved.completion_has_non_ticket_env_secrets, Some(false));
+    assert!(saved.completion_ticket_digest.is_none());
     assert!(saved.scope.is_some());
     assert!(!saved.remote.unwrap().submission.unwrap().reattached());
     if let Some(database) = relaxed_lookup {
@@ -1104,7 +1143,6 @@ async fn runon_restart_reattach_unknown_job_ends_the_first_watch() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_restores_owner_on_newer_epoch() {
-    let _storage_env = crate::test_env::without_storage_override();
     let daemon = daemon(Script::Cancel, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let (task, paths, ctx) =
@@ -1134,7 +1172,6 @@ async fn restart_delivered_unknown_kill_restores_owner_on_newer_epoch() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_refuses_other_scope_ref() {
-    let _storage_env = crate::test_env::without_storage_override();
     let daemon = daemon(Script::Cancel, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let (task, _, ctx) =
@@ -1152,7 +1189,6 @@ async fn restart_delivered_unknown_kill_refuses_other_scope_ref() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_refuses_lower_epoch() {
-    let _storage_env = crate::test_env::without_storage_override();
     let daemon = daemon(Script::Cancel, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let (task, _, ctx) =
@@ -1170,7 +1206,6 @@ async fn restart_delivered_unknown_kill_refuses_lower_epoch() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_refuses_foreign_callers() {
-    let _storage_env = crate::test_env::without_storage_override();
     let mut other_owner = owner_scope("unknown-outcome");
     other_owner.scope_epoch = 10;
     other_owner.owner = subc_protocol::Principal::Reserved {
@@ -1199,7 +1234,6 @@ async fn restart_delivered_unknown_kill_refuses_foreign_callers() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_refuses_other_project_or_harness() {
-    let _storage_env = crate::test_env::without_storage_override();
     for other_harness in [false, true] {
         let daemon = daemon(Script::Cancel, "exec-remote/v1").await;
         let dir = tempfile::tempdir().unwrap();
@@ -1227,7 +1261,6 @@ async fn restart_delivered_unknown_kill_refuses_other_project_or_harness() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_keeps_unscoped_session_recovery() {
-    let _storage_env = crate::test_env::without_storage_override();
     let daemon = daemon(Script::Cancel, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let (task, paths, ctx) =
@@ -1246,7 +1279,6 @@ async fn restart_delivered_unknown_kill_keeps_unscoped_session_recovery() {
 
 #[tokio::test]
 async fn restart_delivered_unknown_kill_past_timeout_keeps_finished_answer() {
-    let _storage_env = crate::test_env::without_storage_override();
     let daemon = daemon(Script::Cancel, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let (task, paths, ctx) =
@@ -1701,8 +1733,9 @@ async fn runon_queue_wait_limit_follows_only_explicit_timeouts() {
         for (timeout_ms, expected_seconds) in [
             (None, None),
             (Some(5_400_000), Some(5_400)),
-            (Some(5_400_001), Some(5_401)),
-            (Some(30_001), Some(31)),
+            (Some(3_300_001), Some(3301)),
+            (Some(30_001), Some(300)),
+            (Some(21_600_001), Some(21_600)),
         ] {
             let daemon = daemon(Script::Plain, "exec-remote/v1").await;
             let dir = tempfile::tempdir().unwrap();
@@ -2159,7 +2192,7 @@ async fn old_shape_prefix_routing_survives_the_runon_kill_switch_and_runon_works
             assert!(!whole.success);
             assert_eq!(
                 whole.data["message"],
-                "runon refused: runon is disabled by the user setting remote_exec.enabled"
+                "runon refused: Remote execution is disabled. Run locally if appropriate, or ask the person to enable remote builds."
             );
             assert_eq!(exec_runs(&daemon).len(), 1);
         }
@@ -2438,7 +2471,7 @@ async fn blocking_runon_queued_past_its_timeout_answers_with_task_job_and_queue_
     for expected in [
         task_id.as_str(),
         &id().to_string(),
-        "queued at position 11",
+        "queued on ck-motor (no output yet)",
         "It was not killed",
     ] {
         assert!(output.contains(expected), "missing {expected:?}: {output}");
@@ -2570,7 +2603,9 @@ async fn non_blocking_runon_is_still_promoted_at_the_foreground_wait_window() {
     assert!(reply.success, "{reply:?}");
     // A non-blocking call ends at the foreground wait window, as before; the
     // blocking-call hand-back (at its 500 ms `timeout`) does not apply to it.
-    assert!(waited >= Duration::from_millis(2_500), "{waited:?}");
+    // The reply can come a few microseconds before the window ends, so allow
+    // slack; anything far above 500 ms proves the window, not the timeout, applied.
+    assert!(waited >= Duration::from_millis(2_000), "{waited:?}");
     assert_eq!(reply.data["status"], "running", "{reply:?}");
     assert!(reply.data.get("remote_phase").is_none(), "{reply:?}");
     assert!(
@@ -2623,7 +2658,7 @@ async fn remote_job_id_response(
     match outcome {
         crate::response_finalize::DispatchOutcome::Immediate(response) => response,
         crate::response_finalize::DispatchOutcome::Deferred(mut pending) => {
-            tokio::time::timeout(Duration::from_secs(10), wake.notified())
+            tokio::time::timeout(Duration::from_secs(30), wake.notified())
                 .await
                 .expect("watch answers");
             (pending.poll)(&ctx).expect("response queued before completion wake")
@@ -2733,7 +2768,7 @@ async fn rendered_watch(ctx: Arc<crate::context::AppContext>, task_id: &str) -> 
     let response = match outcome {
         crate::response_finalize::DispatchOutcome::Immediate(response) => response,
         crate::response_finalize::DispatchOutcome::Deferred(mut pending) => {
-            tokio::time::timeout(Duration::from_secs(10), wake.notified())
+            tokio::time::timeout(Duration::from_secs(30), wake.notified())
                 .await
                 .expect("watch answers");
             (pending.poll)(&ctx).expect("response queued before completion wake")

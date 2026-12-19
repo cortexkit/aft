@@ -117,7 +117,7 @@ fn delete_does_not_enumerate_project_root_parent() {
     std::fs::create_dir(&root).unwrap();
     let mut config = crate::config::Config::default();
     config.project_root = Some(root.clone());
-    config.restrict_to_project_root = true;
+    config.file_access.outside_project = aft_base::config::OutsideProject::Refuse;
     config.storage_dir = Some(ancestor.join("store"));
     config.backup.enabled = Some(false);
     let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
@@ -144,7 +144,7 @@ fn delete_context(root: &Path) -> AppContext {
     config.project_root = Some(root.to_path_buf());
     // Unrestricted validation hands the target path itself to the first
     // helper (the access-policy identity check), so the test gate can key on it.
-    config.restrict_to_project_root = false;
+    config.file_access.outside_project = aft_base::config::OutsideProject::Ask;
     config.storage_dir = Some(root.join(".store"));
     config.backup.enabled = Some(false);
     crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config)
@@ -391,7 +391,7 @@ fn audit1432_round2_nonempty_search_keeps_independent_honesty_with_skips() {
 fn round2_context(root: &Path) -> AppContext {
     let mut config = crate::config::Config::default();
     config.project_root = Some(root.to_path_buf());
-    config.restrict_to_project_root = false;
+    config.file_access.outside_project = aft_base::config::OutsideProject::Ask;
     config.storage_dir = Some(root.join(".store"));
     config.backup.enabled = Some(false);
     crate::test_context(Box::new(crate::language::StubProvider), config)

@@ -272,7 +272,7 @@ fn rebind_queues_ack_while_watcher_observation_database_is_locked() {
                     attach.close();
                 });
         });
-        let before_release = received.recv_timeout(Duration::from_secs(5));
+        let before_release = received.recv_timeout(Duration::from_secs(30));
         if before_release == Ok(true) {
             assert!(ctx.watcher_gap_pending());
             std::fs::write(

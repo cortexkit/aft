@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Reuses SystemVerilog classification trees, reports skipped metrics files, and bounds files-mode outline parsing without changing search ranking or routing."
+}

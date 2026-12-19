@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "The daemon catalog watch now gates whether newly fetched bash catalogs offer runon. This does not change search ranking or routing."
+}

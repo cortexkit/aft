@@ -14,7 +14,9 @@ import {
   bashToolDescription,
   classifyBashHostFallbackError,
   coerceBoolean,
-  escalationAskText,
+  ESCAPE_SANDBOX_DESCRIPTION,
+  ESCAPE_SANDBOX_NO_CARD,
+  ESCAPE_SANDBOX_UNAVAILABLE,
   formatBashOutputPages,
   formatUnknownPtyExit,
   groupBashPermissionAsks,
@@ -36,6 +38,7 @@ import { trackBgTask } from "../bg-notifications.js";
 import { remoteRunsOffered, resolveBashConfig, toolEnabled } from "../config.js";
 import { flushLog, sessionLog } from "../logger.js";
 import { normalizeToolArgSchemas } from "../normalize-schemas.js";
+import { v1BashRestrictions } from "../permissions/bash-policy.js";
 import { tagUnreadableCommand } from "../permissions/unreadable.js";
 import { resolveIsSubagent, resolveSubagentStatus } from "../shared/subagent-detect.js";
 import type { PluginContext } from "../types.js";
@@ -49,7 +52,7 @@ import {
 } from "./_shared.js";
 import { metadataUpdater } from "./metadata.js";
 import { withHostPermissionGrants } from "./outside-permissions.js";
-import { runAsk } from "./permissions.js";
+import { permissionRuleDenial, runAsk } from "./permissions.js";
 
 const z = tool.schema;
 export const BASH_LOCAL_SECRET_DESCRIPTION =
@@ -243,13 +246,12 @@ export function bashCompanionRegistered(
   return resolveBashConfig(config).background && toolEnabled(config, companion);
 }
 
-
 type BridgeCaller = typeof callBashBridge;
 
 async function withPermissionLoop(
   ctx: PluginContext,
-  runtime: ToolContext,
-  params: Record<string, unknown>,
+  runtime: ToolContext & Pick<ToolRuntime, "hostVersion">,
+  params: Record<string, unknown> & { command: string },
   bridgeCall: BridgeCaller,
   options?: BridgeRequestOptions,
 ): ReturnType<BridgeCaller> {
@@ -259,27 +261,33 @@ async function withPermissionLoop(
     approve: async (asks: readonly BashPermissionAsk[]) => {
       for (const ask of groupBashPermissionAsks(asks)) {
         const permission = ask.kind === "external_directory" ? "external_directory" : "bash";
-        const escalation = ask.kind === "escalation";
+        const unreadable = ask.kind === "bash" && ask.unreadable;
+        const runon = params.runon !== undefined;
+        if (
+          unreadable &&
+          !runon &&
+          runtime.hostVersion !== 2 &&
+          (await v1BashRestrictions(ctx.client, runtime))
+        ) {
+          throw new Error(permissionRuleDenial(permission));
+        }
+        // OpenCode 2.4.4 treats metadata.reason as a sign its shell scanner
+        // could not analyze the command. AFT's shell scanner still checks
+        // deny rules when the working directory is unknown.
+        const reasonKey =
+          runtime.hostVersion === 2 && ask.kind === "bash" && !unreadable ? "aftReason" : "reason";
         const request = {
           permission,
-          patterns: escalation ? [escalationAskText(ask)] : (ask.patterns ?? []),
-          always: escalation ? [] : (ask.always ?? []),
-          metadata: escalation
-            ? {
-                command: ask.command ?? "",
-                cwd: ask.cwd ?? "",
-                grant_id: ask.grant_id ?? "",
-                unsandboxed: true,
-              }
-            : ask.reason
-              ? { reason: ask.reason }
-              : {},
+          patterns: ask.patterns ?? [],
+          always: ask.always ?? [],
+          metadata: {
+            ...(ask.reason ? { [reasonKey]: ask.reason } : {}),
+            ...(unreadable && runtime.hostVersion === 2
+              ? { input: { command: params.command } }
+              : {}),
+          },
         };
-        await runAsk(
-          runtime.ask(
-            ask.kind === "bash" && ask.unreadable ? tagUnreadableCommand(request) : request,
-          ),
-        );
+        await runAsk(runtime.ask(unreadable ? tagUnreadableCommand(request, runon) : request));
       }
     },
   });
@@ -297,18 +305,22 @@ function ptyDriveParamSentence(statusRegistered: boolean, writeRegistered: boole
   return "";
 }
 
-/**
- * Whether the native bash sandbox is on for this configuration. The `sandbox`
- * argument only asks to leave that sandbox for one command, so it is offered
- * only when there is a sandbox to leave.
- */
-export function nativeSandboxEnabled(config: PluginContext["config"]): boolean {
+function sandboxConfigured(config: PluginContext["config"]): boolean {
   return config.sandbox?.profile?.head !== undefined && config.sandbox.profile.head !== "off";
+}
+
+export function sandboxEscapeAvailable(config: PluginContext["config"]): boolean {
+  return (
+    (process.platform === "darwin" || process.platform === "linux") &&
+    sandboxConfigured(config) &&
+    Boolean(config.subc?.connection_file?.trim())
+  );
 }
 
 export function createBashTool(
   ctx: PluginContext,
   aftSearchRegisteredOverride?: boolean,
+  schemaKind: "live" | "runner" = "live",
 ): ToolDefinition {
   const initialBashCfg = resolveBashConfig(ctx.config);
   // Companion names appear in argument text only when the model can call them.
@@ -321,21 +333,16 @@ export function createBashTool(
   // Each optional argument exists only while the feature it controls is on, so
   // a model is never offered a knob that does nothing: `wait`, `background` and
   // the PTY arguments need `bash.background`, `compressed` needs
-  // `bash.compress`, and `sandbox` needs `sandbox.profile.head`. The set is fixed
-  // when the tool is built; a stale call that still sends a removed argument is
-  // ignored in `execute` rather than rejected.
+  // `bash.compress`. In a live session, `escape_sandbox` needs a non-Off
+  // head sandbox and a daemon to file the approval card.
+  // These keys are fixed when the tool is built. A stale escape request is
+  // refused rather than running the command normally.
   const waitArg = initialBashCfg.background
     ? { wait: z.boolean().optional().describe(BASH_WAIT_DESCRIPTION) }
     : {};
-  const sandboxArg = nativeSandboxEnabled(ctx.config)
-    ? {
-        sandbox: z
-          .literal("host")
-          .optional()
-          .describe(
-            "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
-          ),
-      }
+  const escapeOffered = schemaKind === "runner" || sandboxEscapeAvailable(ctx.config);
+  const escapeArg = escapeOffered
+    ? { escape_sandbox: z.string().optional().describe(ESCAPE_SANDBOX_DESCRIPTION) }
     : {};
   const compressedArg = initialBashCfg.compress
     ? {
@@ -363,7 +370,7 @@ export function createBashTool(
           .boolean()
           .optional()
           .describe(
-            `When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically.${initialBashCfg.subagent_background ? "" : " Unavailable in subagent sessions because bash.subagent_background is false."}${ptyDriveParamSentence(statusRegistered, writeRegistered)}`,
+            `When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically.${initialBashCfg.subagent_background ? "" : " Unavailable to delegated sessions here; run the command without a PTY."}${ptyDriveParamSentence(statusRegistered, writeRegistered)}`,
           ),
         ptyRows: optionalInt(1, 60).describe(
           "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
@@ -398,8 +405,8 @@ export function createBashTool(
         "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
       ),
     description: z.string().describe(BASH_DESCRIPTION),
+    ...escapeArg,
     ...waitArg,
-    ...sandboxArg,
     ...backgroundFlagArg,
     ...compressedArg,
     ...ptyArgs,
@@ -454,6 +461,16 @@ export function createBashTool(
       }).args;
     },
     execute: async (args, context) => {
+      if (args.escape_sandbox !== undefined) {
+        if (
+          (await resolveSubagentStatus(ctx.client, context.sessionID, context.directory)) !== false
+        ) {
+          throw new Error(ESCAPE_SANDBOX_NO_CARD);
+        }
+        if (!escapeOffered || !sandboxEscapeAvailable(ctx.config)) {
+          throw new Error(ESCAPE_SANDBOX_UNAVAILABLE);
+        }
+      }
       const bashCfg = resolveBashConfig(ctx.config);
       const startedEpoch = v2StopEpoch(ctx.client, context.sessionID);
       const ctxAftSearchRegistered =
@@ -513,7 +530,7 @@ export function createBashTool(
         // subagent can drive a PTY through bash_status and bash_write like a
         // primary session. Same rule and wording as the Pi plugin.
         throw new Error(
-          "pty:true is unavailable in this subagent session because bash.subagent_background is false; run the command without pty.",
+          "Interactive terminals are unavailable to this delegated session. Run the command without `pty`.",
         );
       }
       const blockToCompletion = subagentForcedForeground || backgroundDisabled || requestedWait;
@@ -541,7 +558,7 @@ export function createBashTool(
       const returnPaths = args.return_paths;
       if (runon !== undefined && !remoteRunsOffered(ctx.config)) {
         throw new Error(
-          "runon refused: remote_exec.enabled is off or remote execution is unavailable in this session",
+          "Remote execution is unavailable for this session. Run locally if appropriate, or ask the person to provide remote build access.",
         );
       }
       const foregroundWaitMs = resolveForegroundWaitMs(bashCfg.foreground_wait_window_ms);
@@ -587,7 +604,7 @@ export function createBashTool(
             foreground_orchestrate: true,
             block_to_completion: blockToCompletion,
             wait: requestedWait,
-            sandbox: args.sandbox,
+            escape_sandbox: args.escape_sandbox,
             ...(runon !== undefined ? { runon } : {}),
             ...(returnPaths !== undefined ? { return_paths: returnPaths } : {}),
             ...(args.sudo !== undefined ? { sudo: args.sudo } : {}),
@@ -625,6 +642,13 @@ export function createBashTool(
         }
         if (args.sudo !== undefined) {
           throw refuseAftModuleOptionWithoutFallback(error, "sudo", BASH_HOST_FALLBACK_REFUSAL);
+        }
+        if (args.escape_sandbox !== undefined) {
+          throw refuseAftModuleOptionWithoutFallback(
+            error,
+            "escape_sandbox",
+            BASH_HOST_FALLBACK_REFUSAL,
+          );
         }
         if (!backgroundDisabled && rawRequestedBackground) {
           throw refuseAftModuleOptionWithoutFallback(
@@ -776,15 +800,25 @@ export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
           })
         : await bashStatusSnapshot(ctx, context, taskId, outputMode);
       if (data.success === false) throw new Error(String(data.message ?? "bash_status failed"));
-      if (paging) return formatBashOutputPages(data, true);
-      const isSubagent = await resolveIsSubagent(ctx.client, context.sessionID, context.directory);
-      return await formatBashStatusText(
-        context,
-        taskId,
-        data,
-        outputMode,
-        isSubagent ? "worker" : "primary",
-      );
+      let text: string;
+      if (paging) {
+        text = formatBashOutputPages(data, true);
+      } else {
+        const isSubagent = await resolveIsSubagent(
+          ctx.client,
+          context.sessionID,
+          context.directory,
+        );
+        text = await formatBashStatusText(
+          context,
+          taskId,
+          data,
+          outputMode,
+          isSubagent ? "worker" : "primary",
+        );
+      }
+      const warning = data.timeout_cleanup_warning;
+      return typeof warning === "string" ? [text, warning].filter(Boolean).join("\n") : text;
     },
   };
 }
@@ -859,10 +893,13 @@ async function formatBashStatusText(
   role: WatchCallerRole,
 ): Promise<string> {
   const status = data.status as string;
+  const personStopped = data.status_reason === "stopped_by_person";
+  const stopped = status === "killed" && personStopped ? " (stopped by the person)" : "";
   const exit = typeof data.exit_code === "number" ? ` (exit ${data.exit_code})` : "";
   const dur =
     typeof data.duration_ms === "number" ? ` ${Math.round(data.duration_ms / 1000)}s` : "";
-  let text = formatUnknownPtyExit(taskId, data) ?? `Task ${taskId}: ${status}${exit}${dur}`;
+  let text =
+    formatUnknownPtyExit(taskId, data) ?? `Task ${taskId}: ${status}${stopped}${exit}${dur}`;
   if (typeof data.live_descendants_summary === "string") {
     text += ` · ${data.live_descendants_summary}`;
   }
@@ -875,9 +912,10 @@ async function formatBashStatusText(
   if (typeof data.remote_phase_note === "string") {
     text += ` · ${data.remote_phase_note}`;
   }
+  if (status === "fate_unknown" && personStopped) text += "\n[stopped by the person]";
   if (data.output_incomplete === true || (status === "failed" && data.status_reason)) {
     const reason =
-      typeof data.status_reason === "string" && data.status_reason
+      !personStopped && typeof data.status_reason === "string" && data.status_reason
         ? data.status_reason
         : "PTY output may be incomplete";
     text += `\n[${reason}]`;

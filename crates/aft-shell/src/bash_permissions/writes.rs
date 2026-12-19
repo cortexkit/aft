@@ -5,7 +5,10 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use tree_sitter::{Node, Parser};
 
-use super::scan::walk_shell_commands;
+use super::{readability::bare_comparison_word, scan::walk_shell_commands};
+
+mod coverage;
+pub(crate) use coverage::complete_write_paths;
 
 #[derive(Clone, Copy)]
 enum Shape {
@@ -22,7 +25,7 @@ enum Shape {
 
 pub(crate) struct LiteralWriteTarget {
     pub path: PathBuf,
-    pub formatter_directory: bool,
+    pub allows_returned_descendants: bool,
 }
 
 // All command-shape classification lives here. Commands not listed, and
@@ -55,6 +58,13 @@ const SHAPES: &[(&str, Shape)] = &[
     ("python3", Shape::Interpreter),
     ("node", Shape::Interpreter),
 ];
+
+fn shape(program: &str) -> Option<Shape> {
+    SHAPES
+        .iter()
+        .find(|(name, _)| *name == program)
+        .map(|(_, shape)| *shape)
+}
 
 fn literal(raw: &str) -> Option<String> {
     shell_word(raw, &HashMap::new())
@@ -100,6 +110,40 @@ fn shell_word(mut raw: &str, bindings: &HashMap<&str, String>) -> Option<String>
         }
     }
     quote.is_none().then_some(text)
+}
+
+/// A redirect target with each backslash escape outside quotes rewritten as
+/// the quoted character, so `a\ b` reads as `a' 'b`, and a line continuation
+/// removed. This module runs only on Unix, where a backslash outside quotes
+/// is always an escape. Escapes inside double quotes are left for
+/// [`shell_word`] to refuse.
+fn escapes_as_quotes(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut quote = None;
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (None, '\\') => match chars.next()? {
+                '\n' => {}
+                '\'' => out.push_str("\"'\""),
+                escaped => {
+                    out.push('\'');
+                    out.push(escaped);
+                    out.push('\'');
+                }
+            },
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                out.push(ch);
+            }
+            (Some(open), close) if open == close => {
+                quote = None;
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    Some(out)
 }
 
 fn preceding_bindings<'a>(source: &'a str, mut node: Node<'_>) -> HashMap<&'a str, String> {
@@ -216,23 +260,23 @@ fn redirected(
     out: &mut Vec<String>,
 ) {
     if node.kind() == "file_redirect" {
-        let mut cursor = node.walk();
-        let writes = node
-            .children(&mut cursor)
-            .any(|child| matches!(child.kind(), ">" | ">>" | "&>" | "&>>" | ">|"));
-        if writes {
-            let words = shell_words(
-                source,
-                node.children_by_field_name("destination", &mut cursor),
-            );
-            if let Some(path) = words.first().and_then(|word| shell_word(word, bindings)) {
+        if let Some((operator, Some(word))) = file_redirect_parts(source, node) {
+            let target = escapes_as_quotes(word).and_then(|word| shell_word(&word, bindings));
+            if let Some(path) =
+                target.filter(|path| redirect_writes(operator, Some(path)) == Some(true))
+            {
                 out.push(path);
             }
         }
         return;
     }
-    // Heredoc bodies are code/data, never shell redirect destinations.
+    // Heredoc bodies are code/data, never shell redirect destinations, but a
+    // file redirect written after the opener applies to the command.
     if node.kind() == "heredoc_redirect" {
+        let mut cursor = node.walk();
+        for redirect in node.children_by_field_name("redirect", &mut cursor) {
+            redirected(source, redirect, bindings, out);
+        }
         return;
     }
     let mut cursor = node.walk();
@@ -240,6 +284,34 @@ fn redirected(
         if child.kind() != "command" {
             redirected(source, child, bindings, out);
         }
+    }
+}
+
+fn file_redirect_parts<'a>(
+    source: &'a str,
+    node: Node<'_>,
+) -> Option<(&'static str, Option<&'a str>)> {
+    let mut cursor = node.walk();
+    let operator = node.children(&mut cursor).find(|child| !child.is_named())?;
+    // Only the first word is the target; later words are arguments.
+    let words = shell_words(
+        source,
+        node.children_by_field_name("destination", &mut cursor),
+    );
+    Some((operator.kind(), words.first().copied()))
+}
+
+fn redirect_writes(operator: &str, target: Option<&str>) -> Option<bool> {
+    match operator {
+        ">" | ">>" | "&>" | "&>>" | ">|" => Some(true),
+        "<" | "<&" | ">&-" | "<&-" => Some(false),
+        // `>& file` sends both output streams to a file, but `>& 2`, `>&2-`
+        // and `>&-` copy, move or close a descriptor.
+        ">&" => target.map(|word| {
+            let digits = word.strip_suffix('-').unwrap_or(word);
+            word != "-" && (digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()))
+        }),
+        _ => None,
     }
 }
 
@@ -479,7 +551,12 @@ fn inline_paths(code: &str, javascript: bool) -> Vec<String> {
     paths
 }
 
-fn command_writes(source: &str, node: Node<'_>, cwd: Option<&Path>) -> Vec<LiteralWriteTarget> {
+fn command_writes(
+    source: &str,
+    node: Node<'_>,
+    cwd: Option<&Path>,
+    compounds_within: &[std::ops::Range<usize>],
+) -> Vec<LiteralWriteTarget> {
     let mut wrapper = node;
     while let Some(parent) = wrapper.parent() {
         if matches!(parent.kind(), "redirected_statement" | "list" | "pipeline") {
@@ -500,15 +577,39 @@ fn command_writes(source: &str, node: Node<'_>, cwd: Option<&Path>) -> Vec<Liter
     let bindings = preceding_bindings(source, node);
     let mut paths = Vec::new();
     redirected(source, wrapper, &bindings, &mut paths);
+    // Also the redirects bash applies to this command that the walk above
+    // can miss: those before its name and after a `!`. A compound command's
+    // redirects are read once, where it starts (see `compound_writes`),
+    // except for compound commands inside `compounds_within`, which the
+    // directory walk does not visit.
+    for redirect in super::redirect_args::owned(node).into_iter().chain(
+        super::redirect_args::compound_redirects(node)
+            .into_iter()
+            .filter(|redirect| {
+                compounds_within
+                    .iter()
+                    .any(|range| range.contains(&redirect.start_byte()))
+            }),
+    ) {
+        redirected(source, redirect, &bindings, &mut paths);
+    }
     let mut cursor = node.walk();
-    let parts = shell_words(
-        source,
-        node.children(&mut cursor).filter(|child| {
-            (child.is_named() || child.kind() == "$")
+    let mut words: Vec<_> = node
+        .children(&mut cursor)
+        .filter(|child| {
+            (child.is_named() || child.kind() == "$" || bare_comparison_word(*child, source))
                 && !child.kind().contains("redirect")
                 && child.kind() != "variable_assignment"
-        }),
+        })
+        .collect();
+    // Words after a file redirect's target are arguments of the command.
+    words.extend(
+        super::redirect_args::owned(node)
+            .into_iter()
+            .flat_map(super::redirect_args::trailing),
     );
+    words.sort_by_key(Node::start_byte);
+    let parts = shell_words(source, words.into_iter());
     // Keep unknown operands in position so they cannot turn an input into a
     // destination; the sentinel is discarded by literal() before resolution.
     let words: Vec<_> = parts
@@ -533,15 +634,13 @@ fn command_writes(source: &str, node: Node<'_>, cwd: Option<&Path>) -> Vec<Liter
             .filter_map(|p| resolve(p, cwd))
             .map(|path| LiteralWriteTarget {
                 path,
-                formatter_directory: false,
+                allows_returned_descendants: false,
             })
             .collect();
     };
     let args = &words[1..];
-    let shape = SHAPES
-        .iter()
-        .find(|(name, _)| *name == head)
-        .map(|(_, shape)| *shape);
+    let shape = shape(head);
+    let mut copy_or_move_directory = false;
     let targets: Vec<String> = match shape {
         Some(Shape::Tee) => operands(args, &[]).into_iter().map(str::to_owned).collect(),
         Some(Shape::Remove) => operands(
@@ -593,6 +692,12 @@ fn command_writes(source: &str, node: Node<'_>, cwd: Option<&Path>) -> Vec<Liter
                         })
                         .collect()
                 } else {
+                    // A directory created by the job might not exist here yet.
+                    // A lone destination without directory syntax could be a file.
+                    copy_or_move_directory = matches!(head, "cp" | "mv")
+                        && (destination.ends_with('/')
+                            || target_dir.is_some()
+                            || operands.len() > 2);
                     vec![destination.to_owned()]
                 }
             } else {
@@ -718,18 +823,16 @@ fn command_writes(source: &str, node: Node<'_>, cwd: Option<&Path>) -> Vec<Liter
         }
         _ => Vec::new(),
     };
+    let descendant_eligible = copy_or_move_directory || matches!(shape, Some(Shape::Formatter));
     paths
         .iter()
         .map(|path| (path, false))
-        .chain(
-            targets
-                .iter()
-                .map(|path| (path, matches!(shape, Some(Shape::Formatter)))),
-        )
-        .filter_map(|(path, formatter)| {
+        .chain(targets.iter().map(|path| (path, descendant_eligible)))
+        .filter_map(|(path, descendant_eligible)| {
             let path = literal(path).and_then(|path| resolve(&path, cwd))?;
             Some(LiteralWriteTarget {
-                formatter_directory: formatter && path.is_dir(),
+                allows_returned_descendants: descendant_eligible
+                    && (copy_or_move_directory || path.is_dir()),
                 path,
             })
         })
@@ -742,15 +845,150 @@ pub(crate) fn literal_write_targets(
     known_directory: &dyn Fn(&Path) -> bool,
 ) -> Vec<LiteralWriteTarget> {
     let mut paths: Vec<LiteralWriteTarget> = Vec::new();
-    walk_shell_commands(command, cwd, known_directory, &mut |node, cwd| {
-        for target in command_writes(command, node, cwd) {
+    let mut add = |targets: Vec<LiteralWriteTarget>| {
+        for target in targets {
             if let Some(existing) = paths.iter_mut().find(|entry| entry.path == target.path) {
-                // A formatter must not loosen another command's write to the same path.
-                existing.formatter_directory &= target.formatter_directory;
+                // Every write to a path must qualify for the directory exemption.
+                existing.allows_returned_descendants &= target.allows_returned_descendants;
             } else {
                 paths.push(target);
             }
         }
+    };
+    walk_shell_commands(command, cwd, known_directory, &mut |node, cwd| {
+        // A compound command's redirects open once, before it runs, in the
+        // directory it starts in.
+        add(compound_writes(command, node, cwd));
+        if !matches!(node.kind(), "command" | "redirected_statement") {
+            return;
+        }
+        add(command_writes(command, node, cwd, &[]));
+        // The grammar nests what follows a heredoc opener on its line, as in
+        // `cat <<E | tee out`, under the opener, where the walk doesn't go.
+        // Those commands all run in this command's directory, and so do the
+        // compound commands among them.
+        let heredocs: Vec<_> = super::redirect_args::owned(node)
+            .into_iter()
+            .filter(|redirect| redirect.kind() == "heredoc_redirect")
+            .map(|redirect| redirect.byte_range())
+            .collect();
+        for nested in heredoc_line_commands(command, node) {
+            add(command_writes(command, nested, cwd, &heredocs));
+        }
     });
+    if let Some(tree) = super::scan::parse_tree_best_effort(command) {
+        // A function's redirects open in the directory it is called from,
+        // which is the starting one only if nothing changes directory.
+        let root = tree.root_node();
+        let call_cwd = (!changes_directory(command, root)).then_some(cwd);
+        let mut targets = Vec::new();
+        for redirect in super::redirect_args::function_redirects(root) {
+            redirected(command, redirect, &HashMap::new(), &mut targets);
+        }
+        add(targets
+            .iter()
+            .filter_map(|path| resolve(path, call_cwd))
+            .map(|path| LiteralWriteTarget {
+                path,
+                allows_returned_descendants: false,
+            })
+            .collect());
+    }
     paths
+}
+
+/// Files the redirects of compound commands written around `node` write,
+/// such as `out` in `( cd sub && x ) > out`. Bash opens them just before
+/// `node` runs, in `cwd`.
+fn compound_writes(source: &str, node: Node<'_>, cwd: Option<&Path>) -> Vec<LiteralWriteTarget> {
+    let bindings = preceding_bindings(source, node);
+    let mut paths = Vec::new();
+    for statement in super::redirect_args::compound_statements_of(node) {
+        let mut cursor = statement.walk();
+        for redirect in statement.children_by_field_name("redirect", &mut cursor) {
+            redirected(source, redirect, &bindings, &mut paths);
+        }
+    }
+    paths
+        .iter()
+        .filter_map(|path| resolve(path, cwd))
+        .map(|path| LiteralWriteTarget {
+            path,
+            allows_returned_descendants: false,
+        })
+        .collect()
+}
+
+/// Commands written after a heredoc opener on its line, which bash runs in
+/// the same directory as the command with the heredoc. Empty when one of
+/// them may change directory first, since their directory is then unknown.
+fn heredoc_line_commands<'tree>(source: &str, command: Node<'tree>) -> Vec<Node<'tree>> {
+    let mut nested = Vec::new();
+    for redirect in super::redirect_args::owned(command) {
+        if redirect.kind() == "heredoc_redirect" {
+            let mut cursor = redirect.walk();
+            for child in redirect.named_children(&mut cursor) {
+                collect_commands(child, &mut nested);
+            }
+        }
+    }
+    if nested.iter().any(|node| changes_directory(source, *node)) {
+        return Vec::new();
+    }
+    nested
+}
+
+fn collect_commands<'tree>(node: Node<'tree>, out: &mut Vec<Node<'tree>>) {
+    if node.kind() == "heredoc_body" {
+        return;
+    }
+    if node.kind() == "command" {
+        out.push(node);
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_commands(child, out);
+    }
+}
+
+/// Whether any command in `node` starts with a builtin that can change
+/// directory, or with a word that is not a literal.
+fn changes_directory(source: &str, node: Node<'_>) -> bool {
+    let mut commands = Vec::new();
+    collect_commands(node, &mut commands);
+    commands.iter().any(|command| {
+        command
+            .child_by_field_name("name")
+            .and_then(|name| literal(name.utf8_text(source.as_bytes()).ok()?))
+            .is_none_or(|name| {
+                matches!(
+                    name.as_str(),
+                    "cd" | "pushd" | "popd" | "source" | "." | "eval" | "builtin" | "command"
+                )
+            })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::literal_write_targets;
+
+    #[test]
+    fn bare_comparison_arguments_are_write_targets() {
+        let project = tempfile::tempdir().unwrap();
+        // macOS temp folders sit behind the /var -> /private/var link, and
+        // the scanner reports resolved paths.
+        let root = &project.path().canonicalize().unwrap();
+        for (command, operator) in [("rm a == b", "=="), ("(rm a =~ b )", "=~")] {
+            let targets = literal_write_targets(command, root, &Path::is_dir);
+            let paths: Vec<_> = targets.into_iter().map(|target| target.path).collect();
+            assert_eq!(
+                paths,
+                [root.join("a"), root.join(operator), root.join("b")],
+                "{command}"
+            );
+        }
+    }
 }

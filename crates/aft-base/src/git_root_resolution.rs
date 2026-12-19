@@ -15,13 +15,17 @@ pub enum GitRootResolutionError {
 pub enum SearchPath {
     Root(PathBuf),
     ProjectFolder(PathBuf),
+    ExternalFolder { path: PathBuf, root: PathBuf },
     File { path: PathBuf, root: PathBuf },
 }
 
 impl SearchPath {
     fn into_root(self) -> PathBuf {
         match self {
-            Self::Root(root) | Self::ProjectFolder(root) | Self::File { root, .. } => root,
+            Self::Root(root)
+            | Self::ProjectFolder(root)
+            | Self::ExternalFolder { root, .. }
+            | Self::File { root, .. } => root,
         }
     }
 }
@@ -129,6 +133,11 @@ fn resolve_search_path_with_homes(
                 })
             } else if project_folder && local_checkout {
                 Ok(SearchPath::ProjectFolder(git_base))
+            } else if narrow_scope && existing.is_dir() && existing != normalized_git_root {
+                Ok(SearchPath::ExternalFolder {
+                    path: existing,
+                    root,
+                })
             } else {
                 Ok(SearchPath::Root(root))
             }

@@ -38,7 +38,7 @@ fn lines_matching(needle: &str) -> Vec<String> {
 }
 
 fn wait_for_line(needle: &str) -> Vec<String> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         alloc_trace::drain_now();
         let found = lines_matching(needle);

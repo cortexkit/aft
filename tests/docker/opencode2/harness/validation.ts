@@ -147,7 +147,6 @@ export const V2_SCHEMA_PROJECTION_EXCLUSIONS = {
 function canonicalToolName(name: string): string {
   const aliases: Record<string, string> = {
     aft_delete: "delete",
-    aft_import: "import",
     aft_move: "move",
     aft_safety: "safety",
     aft_callgraph: "callgraph",
@@ -615,7 +614,7 @@ function ownerForCommand(command: string): string {
   return canonicalToolName(command === "semantic_search" ? "search" : command);
 }
 
-const LIST_SURFACE_CRATE = "aft-base";
+const LIST_SURFACE_CRATE = "aft-index";
 
 async function surfaceRequirement(repoRoot: string, body: string): Promise<string | null> {
   const requirement = body.match(/requires:\s*(None|Some\(([^)]+)\))/);
@@ -628,7 +627,7 @@ async function surfaceRequirement(repoRoot: string, body: string): Promise<strin
   }
   const parts = expression.split("::").slice(1);
   const name = parts.pop();
-  const module = join(repoRoot, "crates", LIST_SURFACE_CRATE, "src", ...parts);
+  const module = join(repoRoot, "crates", "aft-base", "src", ...parts);
   const path = await firstExisting([`${module}.rs`, join(module, "mod.rs")]);
   if (!path) fail("matrix_invalid", `list surface requirement module is missing: ${expression}`);
   const source = await readFile(path, "utf8");

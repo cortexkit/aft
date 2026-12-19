@@ -19,7 +19,7 @@ fn configure_restricted(aft: &mut AftProcess, root: &Path) {
             "command": "configure",
             "harness": "opencode",
             "project_root": root.display().to_string(),
-            "config": user_config(serde_json::json!({ "restrict_to_project_root": true })),
+            "config": user_config(serde_json::json!({ "file_access": {"outside_project": "refuse"} })),
         }))
         .unwrap(),
     );

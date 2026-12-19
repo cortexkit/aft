@@ -67,6 +67,7 @@ pub(super) fn row(task_id: &str, kind: &str, worker: bool) -> Row {
         },
         exit: None,
         end_reason: None,
+        stopped_by: None,
     }
 }
 
@@ -83,6 +84,42 @@ fn ended(mut row: Row) -> Row {
         remote.phase = "ended".into();
     }
     row
+}
+
+fn stop_samples() -> Vec<Case<StopReply>> {
+    let task_id = "bash-3f2a9c1d0e4b7a65";
+    let finished = ended(row(task_id, "background", true));
+    let mut stopped = finished.clone();
+    stopped.end_reason = Some("killed".into());
+    stopped.exit.as_mut().unwrap().code = Some(137);
+    stopped.stopped_by = Some("person".into());
+    let mut lost = stopped.clone();
+    lost.end_reason = Some("lost".into());
+    lost.exit = None;
+    let mut pending = row("bash-6123456789abcdef", "remote", false);
+    pending.remote = Some(Remote {
+        job_id: "019a667b-1733-7b62-8291-e39d84af4567".into(),
+        host: Some("first_party/ovh-1".into()),
+        phase: "running".into(),
+    });
+    [
+        (task_id, StopReply::Stopped { row: stopped }),
+        (task_id, StopReply::AlreadyFinished { row: finished }),
+        (
+            "bash-6123456789abcdef",
+            StopReply::StopPending { row: pending },
+        ),
+        (task_id, StopReply::StopUnconfirmed { row: lost }),
+        (
+            task_id,
+            StopReply::NotFound {
+                task_id: task_id.into(),
+            },
+        ),
+    ]
+    .into_iter()
+    .map(|(task_id, reply)| Case::new("shells.stop", serde_json::json!({"task_id":task_id}), reply))
+    .collect()
 }
 
 fn status() -> Status {
@@ -396,6 +433,7 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
         unknown_agent: ListReply,
         shell_not_found: Error,
         invalid_params: Error,
+        shells_read_only: Error,
     }
     let refused = Refusals {
         agent_scoped_route: error(
@@ -409,6 +447,7 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
         },
         shell_not_found: error("shell_not_found", "shell is not listed"),
         invalid_params: error("invalid_params", "shells.output needs a task_id"),
+        shells_read_only: super::admission::shells_read_only(),
     };
     vec![
         (
@@ -426,6 +465,7 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
         ),
         ("output.json", bytes(&output)),
         ("errors.json", bytes(&refused)),
+        ("stop.json", bytes(&stop_samples())),
     ]
 }
 

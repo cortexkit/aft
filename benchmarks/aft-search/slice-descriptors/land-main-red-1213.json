@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Two Windows test fixes (outline probe-count budget, Nix compile scaling) and an LSP admission race fix; no search code changes."
+}

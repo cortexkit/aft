@@ -290,8 +290,34 @@ async fn stop_session_idempotency_leaves_new_work_running_on_another_route() {
 }
 
 #[cfg(unix)]
+fn stop_fifo(path: &Path) -> (std::fs::File, std::fs::File) {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // The CString is NUL-terminated and mkfifo does not retain the pointer.
+    let made = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(
+        made,
+        0,
+        "mkfifo {path:?}: {}",
+        std::io::Error::last_os_error()
+    );
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .unwrap();
+    let writer = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    (reader, writer)
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn stop_session_ends_a_foreground_shell_while_the_call_is_waiting() {
+    use std::io::{Read, Write};
+    use tokio::io::{unix::AsyncFd, Interest};
+
     let subject = Subject::head();
     let dir = tempfile::tempdir().unwrap();
     let process = subject.spawn(dir.path()).await.unwrap();
@@ -299,10 +325,17 @@ async fn stop_session_ends_a_foreground_shell_while_the_call_is_waiting() {
         .await
         .unwrap();
     let ready = dir.path().join("project/foreground-ready");
+    let release = dir.path().join("project/foreground-release");
     let finished = dir.path().join("project/foreground-finished");
+    let (ready_reader, ready_writer) = stop_fifo(&ready);
+    let ready_reader = AsyncFd::new(ready_reader).unwrap();
+    // Keep a read end so release can be sent even after the shell is gone.
+    let (_release_reader, mut release_writer) = stop_fifo(&release);
+    let quote = |path: &Path| path.display().to_string().replace('\'', "'\\''");
     let command = format!(
-        "{}; sleep 30; {}",
-        marker_command(&ready),
+        "exec 4< '{}' && exec 3> '{}' && printf R >&3 && read -r _ <&4 && {}",
+        quote(&release),
+        quote(&ready),
         marker_command(&finished)
     );
     let mut foreground = route
@@ -310,10 +343,23 @@ async fn stop_session_ends_a_foreground_shell_while_the_call_is_waiting() {
             "command":command, "description":"Wait in the foreground", "wait":true, "timeout":32000
         }}))
         .await;
-    wait_for_file(&ready).await;
+    let mut signal = [0];
+    let read = tokio::time::timeout(
+        Duration::from_secs(15),
+        ready_reader.async_io(Interest::READABLE, |mut fd| fd.read(&mut signal)),
+    )
+    .await
+    .expect("foreground shell never opened the gate")
+    .unwrap();
+    assert_eq!((read, signal), (1, [b'R']));
+    // Now only the shell holds the write end. EOF will confirm it has exited.
+    drop(ready_writer);
     assert!(
-        foreground.rx.try_recv().is_err(),
-        "foreground call already responded"
+        matches!(
+            foreground.rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ),
+        "foreground call is no longer waiting"
     );
 
     let reply = stop(&route, "stop-running-foreground").await;
@@ -323,7 +369,19 @@ async fn stop_session_ends_a_foreground_shell_while_the_call_is_waiting() {
         "{reply}"
     );
     assert_eq!(reply["items"][0]["outcome"], "stopped", "{reply}");
+    release_writer.write_all(b"release\n").unwrap();
     foreground.terminal(Duration::from_secs(8)).await;
+    // The terminal call reply alone does not prove that the payload closed its
+    // descriptor. Wait for EOF so a surviving shell cannot write the marker
+    // after the assertion.
+    let read = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready_reader.async_io(Interest::READABLE, |mut fd| fd.read(&mut signal)),
+    )
+    .await
+    .expect("foreground shell still holds the gate after stop")
+    .unwrap();
+    assert_eq!(read, 0, "unexpected data after the ready byte");
     assert!(
         !finished.exists(),
         "foreground shell reached its last command"

@@ -1,0 +1,10 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "crates/aft-tools/src/lib.rs"
+  ],
+  "note": "The cumulative PR diff retains the existing fence hit in crates/aft-tools/src/lib.rs, where only the cfg on the pinned_dir re-export narrows to tests. The Hashline move diff change adds no fenced paths: it compares the original source and final destination bytes for completed moves. No search code, query routing or ranking rule changes; ranked rows must remain identical to the committed reference."
+}

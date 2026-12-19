@@ -18,30 +18,30 @@ use super::{legacy_file_path_digests, served_tools, CallerRole, CatalogPreset, S
 const PUBLISH_TOOL_VERSIONS: bool = true;
 const INITIAL: ToolVersion = ToolVersion::new(1, 0, 0);
 const VERSIONS: &[(&str, ToolVersion)] = &[
-    ("ast_replace", INITIAL),
-    ("ast_search", INITIAL),
-    ("bash", ToolVersion::new(1, 4, 0)),
+    ("ast_replace", ToolVersion::new(1, 1, 0)),
+    ("ast_search", ToolVersion::new(1, 1, 0)),
+    // Bash briefly served major 2 and rolled it back. Do not revive its pins.
+    ("bash", ToolVersion::new(3, 1, 0)),
     ("bash_kill", INITIAL),
     ("bash_status", INITIAL),
-    ("bash_watch", INITIAL),
+    ("bash_watch", ToolVersion::new(1, 1, 0)),
     ("bash_write", INITIAL),
-    ("callgraph", INITIAL),
-    ("conflicts", ToolVersion::new(1, 1, 0)),
-    ("delete", INITIAL),
-    ("edit", INITIAL),
+    ("callgraph", ToolVersion::new(1, 1, 0)),
+    ("conflicts", ToolVersion::new(1, 2, 0)),
+    ("delete", ToolVersion::new(1, 1, 0)),
+    ("edit", ToolVersion::new(1, 1, 0)),
     ("glob", ToolVersion::new(1, 1, 0)),
     ("grep", ToolVersion::new(1, 1, 0)),
-    ("import", INITIAL),
-    ("inspect", INITIAL),
-    ("move", INITIAL),
-    ("outline", ToolVersion::new(1, 1, 0)),
-    ("patch", INITIAL),
-    ("powershell", INITIAL),
+    ("inspect", ToolVersion::new(1, 3, 0)),
+    ("move", ToolVersion::new(1, 1, 0)),
+    ("outline", ToolVersion::new(1, 2, 0)),
+    ("patch", ToolVersion::new(1, 2, 0)),
+    ("powershell", ToolVersion::new(2, 0, 0)),
     ("read", INITIAL),
-    ("safety", INITIAL),
-    ("search", ToolVersion::new(1, 2, 0)),
+    ("safety", ToolVersion::new(1, 1, 0)),
+    ("search", ToolVersion::new(1, 4, 0)),
     ("write", INITIAL),
-    ("zoom", INITIAL),
+    ("zoom", ToolVersion::new(1, 1, 0)),
 ];
 
 // This history is frozen independently of today's schemas and version table.
@@ -82,6 +82,18 @@ fn legacy_admission_major(pin: &str) -> Option<u64> {
     })
 }
 
+/// Bash 1.1 reused the short-lived major-two schemas. Calls with their legacy
+/// pins still use major one; historical display records also use these digests.
+pub(in crate::subc) fn was_bash_1_1_legacy_pin(pin: &SchemaPin) -> bool {
+    pin.tool == "bash"
+        && pin.semantics == super::super::tool_views::BASH_SEMANTICS
+        && matches!(
+            pin.schema_digest.as_str(),
+            "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0"
+                | "b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629"
+        )
+}
+
 /// Current schemas across presets, including schemas offered only on some routes.
 pub(in crate::subc) fn current_pin_tools() -> impl Iterator<Item = &'static CatalogTool> {
     let head = [
@@ -99,6 +111,12 @@ pub(in crate::subc) fn current_pin_tools() -> impl Iterator<Item = &'static Cata
                 tool.with_runon.as_ref(),
                 tool.with_local_secrets[0].as_ref(),
                 tool.with_local_secrets[1].as_ref(),
+                tool.without_escape.as_ref().map(|(local, _)| local),
+                tool.without_escape
+                    .as_ref()
+                    .and_then(|(_, remote)| remote.as_ref()),
+                tool.without_escape_local_secrets[0].as_ref(),
+                tool.without_escape_local_secrets[1].as_ref(),
             ]
             .into_iter()
             .flatten()
@@ -205,22 +223,18 @@ pub(super) fn admit_pin(
         served.with_ref.as_ref(),
         served.with_local_secrets[0].as_ref(),
         served.with_local_secrets[1].as_ref(),
+        served.without_escape.as_ref().map(|(local, _)| local),
+        served
+            .without_escape
+            .as_ref()
+            .and_then(|(_, remote)| remote.as_ref()),
+        served.without_escape_local_secrets[0].as_ref(),
+        served.without_escape_local_secrets[1].as_ref(),
     ];
     let major = match &pin {
         VersionedSchemaPin::Tp2(pin) => pin.major,
+        VersionedSchemaPin::Tp1(pin) if call.name == "bash" && was_bash_1_1_legacy_pin(pin) => 1,
         VersionedSchemaPin::Tp1(pin) => {
-            // The required-description bash schema briefly shipped as major 2
-            // (#1536, 2026-11-28) before bash returned to major 1. Resolve
-            // exact tp1 matches in the current catalog first; keep the frozen
-            // major for historical view lookup.
-            if call.name == "bash"
-                && pin.tool == "bash"
-                && candidates.iter().flatten().any(|tool| {
-                    tool.schema_digest == pin.schema_digest && tool.semantics == pin.semantics
-                })
-            {
-                return Ok(());
-            }
             // The head-only watch grammar is not a worker tool, and the
             // hashline edit grammar is only available on a hashline route.
             let other_grammar = (head_watch.is_none()
@@ -280,6 +294,15 @@ fn legacy_refusal(
     let head_watch = head_watch.filter(|entry| entry.schema_digest == pin.schema_digest);
     if pin.schema_digest == validator_tool.schema_digest
         || pin.schema_digest == served.catalog.schema_digest
+        || served
+            .without_escape
+            .as_ref()
+            .is_some_and(|(local, remote)| {
+                pin.schema_digest == local.schema_digest
+                    || remote
+                        .as_ref()
+                        .is_some_and(|remote| pin.schema_digest == remote.schema_digest)
+            })
         || legacy_file_path_digests(&pin.tool).contains(&pin.schema_digest)
         || head_watch.is_some()
     {

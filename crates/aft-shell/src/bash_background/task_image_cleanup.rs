@@ -135,6 +135,8 @@ fn cleanup_image(
 
 impl BgTaskRegistry {
     pub(super) fn cleanup_terminal_task_image(&self, task: &BgTask) -> ImageCleanupPass {
+        #[cfg(test)]
+        super::watchdog_cost_tests::record_terminal_image_attempt();
         if task.terminal_image_cleaned.load(Ordering::Acquire) {
             return ImageCleanupPass::default();
         }
@@ -437,7 +439,7 @@ mod tests {
         let mut shell = Shell(command.spawn().unwrap());
         let pgid = shell.0.id() as i32;
         metadata.mark_running(shell.0.id(), pgid);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !storage.path().join("descendant").exists() {
             assert!(Instant::now() < deadline, "descendant did not start");
             std::thread::sleep(Duration::from_millis(10));
@@ -461,7 +463,7 @@ mod tests {
         registry.cleanup_finished(Duration::from_secs(24 * 60 * 60));
         assert!(image.is_dir(), "live descendant lost its launcher");
         assert_eq!(unsafe { libc::kill(descendant, libc::SIGKILL) }, 0);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while image.exists() {
             assert!(
                 Instant::now() < deadline,

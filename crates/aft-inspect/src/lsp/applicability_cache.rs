@@ -7,16 +7,111 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::{Condvar, Mutex};
 
+use super::applicability_snapshot::{CompactSnapshot, WatchInputs};
 use super::manager::{ApplicabilityResolutionError, ApplicabilityWalk};
 use crate::config::Config;
 
-type Key = (PathBuf, Vec<u8>);
+#[path = "applicability_budget.rs"]
+mod budget;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "applicability_heap_probe.rs"]
+mod heap_probe;
+#[cfg(test)]
+#[path = "applicability_snapshot_tests.rs"]
+mod snapshot_tests;
+pub use budget::{track_bound_applicability_route, BoundApplicabilityRoute};
+use budget::{CacheBudget, FlightLease};
+
+type Key = (PathBuf, Arc<DiscoveryKey>);
+
+/// The configuration used to select servers and their workspace roots. Key the
+/// grammar's effective storage root, not each field used to resolve it.
+#[derive(PartialEq, Eq, Hash)]
+struct DiscoveryKey {
+    project_root: Option<PathBuf>,
+    lsp_servers: Vec<u8>,
+    disabled_lsp: Vec<String>,
+    experimental_lsp_ty: bool,
+    #[cfg(feature = "wasm-grammars")]
+    grammar_storage_root: PathBuf,
+}
+
+impl DiscoveryKey {
+    fn new(config: &Config) -> Self {
+        let mut servers = serde_json::to_value(&config.lsp_servers).expect("servers serialize");
+        // Environment and option object order is immaterial. Server lists,
+        // argument lists and marker priority must retain their given order.
+        servers.sort_all_objects();
+        let mut disabled_lsp: Vec<_> = config.disabled_lsp.iter().cloned().collect();
+        disabled_lsp.sort_unstable();
+        Self {
+            project_root: config.project_root.clone(),
+            lsp_servers: serde_json::to_vec(&servers).expect("servers serialize"),
+            disabled_lsp,
+            experimental_lsp_ty: config.experimental_lsp_ty,
+            #[cfg(feature = "wasm-grammars")]
+            grammar_storage_root: aft_base::cache_location::cache_root(config),
+        }
+    }
+
+    fn fingerprint(&self) -> KeyFingerprint {
+        KeyFingerprint {
+            project_root: self
+                .project_root
+                .as_ref()
+                .map(|path| blake3::hash(path.as_os_str().as_encoded_bytes())),
+            lsp_servers: blake3::hash(&self.lsp_servers),
+            disabled_lsp: blake3::hash(
+                &serde_json::to_vec(&self.disabled_lsp).expect("server names serialize"),
+            ),
+            experimental_lsp_ty: self.experimental_lsp_ty,
+            #[cfg(feature = "wasm-grammars")]
+            grammar_storage_root: blake3::hash(
+                self.grammar_storage_root.as_os_str().as_encoded_bytes(),
+            ),
+        }
+    }
+}
+
+/// Only used for miss attribution, never to decide whether to reuse a walk.
+/// Keeps values such as server arguments and environment out of the logs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct KeyFingerprint {
+    project_root: Option<blake3::Hash>,
+    lsp_servers: blake3::Hash,
+    disabled_lsp: blake3::Hash,
+    experimental_lsp_ty: bool,
+    #[cfg(feature = "wasm-grammars")]
+    grammar_storage_root: blake3::Hash,
+}
+
+impl KeyFingerprint {
+    fn changed_fields(self, previous: Self) -> Vec<&'static str> {
+        [
+            ("project_root", self.project_root != previous.project_root),
+            ("lsp_servers", self.lsp_servers != previous.lsp_servers),
+            ("disabled_lsp", self.disabled_lsp != previous.disabled_lsp),
+            (
+                "experimental_lsp_ty",
+                self.experimental_lsp_ty != previous.experimental_lsp_ty,
+            ),
+            #[cfg(feature = "wasm-grammars")]
+            (
+                "grammar_storage_root",
+                self.grammar_storage_root != previous.grammar_storage_root,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, changed)| changed.then_some(name))
+        .collect()
+    }
+}
 
 const INITIAL_INCOMPLETE_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_INCOMPLETE_BACKOFF: Duration = Duration::from_secs(10 * 60);
@@ -75,8 +170,8 @@ pub struct ApplicabilityMetrics {
     pub absorbed_triggers: u64,
 }
 
-#[derive(PartialEq, Eq)]
-enum PathState {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PathState {
     Missing,
     Present {
         identity: Option<(u64, u64)>,
@@ -157,6 +252,7 @@ struct Dependencies {
     paths: HashMap<PathBuf, PathState>,
     inputs: HashSet<PathBuf>,
     input_identities: HashSet<(u64, u64)>,
+    unloaded_systemverilog_grammar: bool,
 }
 
 thread_local! {
@@ -204,6 +300,27 @@ pub(super) fn observe_path(path: &Path) {
             }
         }
     });
+}
+
+/// A grammar may finish loading after its artifact has already been published.
+/// The artifact's filesystem metadata alone cannot detect that transition.
+#[cfg(feature = "wasm-grammars")]
+pub(super) fn observe_unloaded_systemverilog_grammar() {
+    DEPENDENCIES.with_borrow_mut(|capture| {
+        if let Some(capture) = capture {
+            capture.unloaded_systemverilog_grammar = true;
+        }
+    });
+}
+
+fn grammar_unchanged(unloaded_systemverilog_grammar: bool) -> bool {
+    #[cfg(feature = "wasm-grammars")]
+    if unloaded_systemverilog_grammar {
+        return aft_parse::grammar::registry("systemverilog")
+            .is_none_or(|registry| registry.status_snapshot().is_some());
+    }
+    let _ = unloaded_systemverilog_grammar;
+    true
 }
 
 pub(super) fn capture_id() -> Option<u64> {
@@ -257,22 +374,21 @@ impl Capture {
             paths: HashMap::new(),
             inputs: HashSet::new(),
             input_identities: HashSet::new(),
+            unloaded_systemverilog_grammar: false,
         })))
     }
 
-    fn finish(
-        self,
-    ) -> (
-        HashMap<PathBuf, PathState>,
-        HashSet<PathBuf>,
-        HashSet<(u64, u64)>,
-    ) {
+    fn finish(self) -> (WatchInputs, bool) {
         DEPENDENCIES.with_borrow_mut(|capture| {
             let capture = capture.as_mut().expect("active capture");
             (
-                std::mem::take(&mut capture.paths),
-                std::mem::take(&mut capture.inputs),
-                std::mem::take(&mut capture.input_identities),
+                WatchInputs {
+                    dependencies: std::mem::take(&mut capture.paths),
+                    inputs: std::mem::take(&mut capture.inputs),
+                    identities: std::mem::take(&mut capture.input_identities),
+                    directories: HashSet::new(),
+                },
+                capture.unloaded_systemverilog_grammar,
             )
         })
     }
@@ -284,8 +400,8 @@ impl Drop for Capture {
     }
 }
 
-fn unchanged(paths: &HashMap<PathBuf, PathState>) -> bool {
-    paths.iter().all(|(path, state)| {
+fn unchanged<'a>(paths: impl IntoIterator<Item = (impl AsRef<Path>, &'a PathState)>) -> bool {
+    paths.into_iter().all(|(path, state)| {
         matches!(
             state,
             PathState::Missing
@@ -293,22 +409,25 @@ fn unchanged(paths: &HashMap<PathBuf, PathState>) -> bool {
                     identity: Some(_),
                     ..
                 }
-        ) && *state == PathState::read(path)
+        ) && *state == PathState::read(path.as_ref())
     })
 }
 
 #[derive(Default)]
 struct State {
     generation: u64,
+    // Advances when the cache absorbs a create, remove, or rename batch without a walk.
+    topology_revision: u64,
     pending_triggers: u64,
     running: Option<Arc<RunningScan>>,
     result: Option<ApplicabilityWalk>,
     // This is a failed walk, never a partial applicability snapshot. Checks of
     // cached inputs and changes absorbed from watcher batches cannot certify it.
     incomplete: Option<IncompleteWalk>,
-    dependencies: HashMap<PathBuf, PathState>,
-    inputs: HashSet<PathBuf>,
-    input_identities: HashSet<(u64, u64)>,
+    // Keep watcher membership for an invalidated flight until it is pruned
+    // or replaced, even though its result can no longer be reused.
+    snapshot: Option<Arc<CompactSnapshot>>,
+    unloaded_systemverilog_grammar: bool,
     marker_names: HashSet<String>,
     cause: Option<InvalidationCause>,
     // Only a positively matched selection input is named. Topology batches
@@ -319,9 +438,7 @@ struct State {
     /// The configuration the cached result was walked with, for resolving
     /// created files the same way the walk would.
     config: Option<Arc<Config>>,
-    /// In-root directories that hold a recorded input. They include every
-    /// directory the walk visited, because each one records its ignore files.
-    input_dirs: Arc<HashSet<PathBuf>>,
+    config_bytes: usize,
     /// Entries that batches kept since the walk may have added: each present
     /// file they reported and each unvisited parent directory of one. Some
     /// existed already or are counted twice; counting them all against the
@@ -333,14 +450,35 @@ struct State {
 /// What a create, remove or rename batch is checked against for one cached
 /// (root, configuration) result, copied out so filesystem probes run without
 /// the cache locks.
-struct TopologyBasis {
-    flight: Arc<Flight>,
+struct TopologyBasis<'a> {
+    flight: &'a Flight,
     generation: u64,
+    topology_revision: u64,
     root: PathBuf,
     walk: ApplicabilityWalk,
     config: Arc<Config>,
-    input_dirs: Arc<HashSet<PathBuf>>,
+    snapshot: Arc<CompactSnapshot>,
     absorbed_entries: usize,
+}
+
+impl<'a> TopologyBasis<'a> {
+    fn capture(flight: &'a Flight, root: &Path, state: &State) -> Option<Self> {
+        Some(Self {
+            flight,
+            generation: state.generation,
+            topology_revision: state.topology_revision,
+            root: crate::path_identity::normalize_path(root),
+            walk: state.result.clone()?,
+            config: Arc::clone(state.config.as_ref()?),
+            snapshot: Arc::clone(state.snapshot.as_ref()?),
+            absorbed_entries: state.absorbed_entries,
+        })
+    }
+}
+
+// Ancestor and descendant routes can see the same changes through different watchers.
+fn related_roots(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }
 
 /// Ignore-rule files and repository markers the walker reads by itself. Those
@@ -371,17 +509,14 @@ fn input_directories(root: &Path, inputs: &HashSet<PathBuf>) -> HashSet<PathBuf>
 #[derive(Default)]
 struct Flight {
     state: Mutex<State>,
-    /// A different key for this root was resident when this flight was created.
-    had_other_config: bool,
     /// Different configurations need different answers, but must not walk the
     /// same physical root concurrently.
     root_scan: Arc<Mutex<()>>,
     /// Cache-wide use counter of the latest lookup, for capacity eviction.
     last_used: AtomicU64,
+    key_bytes: usize,
+    retained_bytes: AtomicUsize,
 }
-
-/// Cached (root, configuration) snapshots kept before an idle one is dropped.
-pub(super) const MAX_CACHED_SNAPSHOTS: usize = 64;
 
 #[derive(Default)]
 struct Completion {
@@ -418,33 +553,28 @@ impl Drop for ScanGuard<'_> {
 }
 
 #[derive(Default)]
+struct RootMetrics {
+    counters: ApplicabilityMetrics,
+    /// The most recent walk and why its entry disappeared, if it was removed.
+    last_walk: Option<(KeyFingerprint, Option<RemovedFlight>)>,
+}
+
+#[derive(Clone, Copy)]
+enum RemovedFlight {
+    Evicted { retained_bytes: usize },
+    Invalidated(InvalidationCause),
+}
+
+#[derive(Default)]
 pub(super) struct ApplicabilityCache {
     entries: Mutex<HashMap<Key, Arc<Flight>>>,
     uses: AtomicU64,
-    metrics: Mutex<HashMap<PathBuf, ApplicabilityMetrics>>,
+    metrics: Mutex<HashMap<PathBuf, RootMetrics>>,
+    budget: CacheBudget,
     #[cfg(test)]
     waiter_joined: (Mutex<bool>, Condvar),
     #[cfg(test)]
     queued: (Mutex<(bool, usize)>, Condvar),
-}
-
-/// Make room for one new key. Only the least recently used idle snapshots go:
-/// dropping every idle one at the cap also discarded warm snapshots of roots in
-/// active use, so their next lookup paid a full walk.
-fn evict_least_recently_used(entries: &mut HashMap<Key, Arc<Flight>>) {
-    while entries.len() >= MAX_CACHED_SNAPSHOTS {
-        // Never evict a flight with a caller: doing so would admit a second
-        // concurrent scan of that root and configuration.
-        let Some(oldest) = entries
-            .iter()
-            .filter(|(_, flight)| Arc::strong_count(flight) == 1)
-            .min_by_key(|(_, flight)| flight.last_used.load(Ordering::Relaxed))
-            .map(|(key, _)| key.clone())
-        else {
-            return;
-        };
-        entries.remove(&oldest);
-    }
 }
 
 pub(super) fn shared() -> &'static ApplicabilityCache {
@@ -454,7 +584,11 @@ pub(super) fn shared() -> &'static ApplicabilityCache {
 
 impl ApplicabilityCache {
     pub(super) fn metrics(&self, root: &Path) -> ApplicabilityMetrics {
-        self.metrics.lock().get(root).cloned().unwrap_or_default()
+        self.metrics
+            .lock()
+            .get(root)
+            .map(|record| record.counters.clone())
+            .unwrap_or_default()
     }
 
     fn record_invalidation(&self, root: &Path, cause: InvalidationCause) {
@@ -462,9 +596,42 @@ impl ApplicabilityCache {
         *metrics
             .entry(root.into())
             .or_default()
+            .counters
             .invalidations
             .entry(cause.label())
             .or_default() += 1;
+    }
+
+    fn record_removal(&self, root: &Path, key: &DiscoveryKey, reason: RemovedFlight) {
+        if let Some((fingerprint, removed)) = self
+            .metrics
+            .lock()
+            .get_mut(root)
+            .and_then(|record| record.last_walk.as_mut())
+        {
+            if *fingerprint == key.fingerprint() {
+                *removed = Some(reason);
+            }
+        }
+    }
+
+    /// Pin the related flights before releasing the map lock. Waiting for or
+    /// updating their state must not hold up lookups for unrelated roots.
+    fn lease_related_flights<'a>(
+        &'a self,
+        entries: &HashMap<Key, Arc<Flight>>,
+        root: &Path,
+    ) -> Vec<(PathBuf, FlightLease<'a>)> {
+        entries
+            .iter()
+            .filter(|((cached_root, _), _)| related_roots(cached_root, root))
+            .map(|((cached_root, _), flight)| {
+                (
+                    cached_root.clone(),
+                    FlightLease::new(self, Arc::clone(flight)),
+                )
+            })
+            .collect()
     }
 
     pub(super) fn invalidate_batch(
@@ -476,7 +643,6 @@ impl ApplicabilityCache {
         if paths.is_empty() {
             return None;
         }
-        let mut known = false;
         let mut changed_input = paths
             .iter()
             .find(|path| super::typescript_project::path_affects_typescript_selection(path));
@@ -494,60 +660,61 @@ impl ApplicabilityCache {
         } else {
             Vec::new()
         };
-        let mut bases = Vec::new();
-        {
+        let flights = {
             let mut entries = self.entries.lock();
             // Invalidated snapshots from configurations nobody is using must
             // not keep an otherwise warm configuration from retaining edits.
-            entries.retain(|(cached_root, _), flight| {
-                if !(cached_root.starts_with(root) || root.starts_with(cached_root))
-                    || Arc::strong_count(flight) > 1
-                {
+            entries.retain(|(cached_root, key), flight| {
+                if !related_roots(cached_root, root) {
                     return true;
                 }
-                let state = flight.state.lock();
-                state.result.is_some() || state.incomplete.is_some() || state.running.is_some()
-            });
-            for ((cached_root, _), flight) in entries.iter() {
-                if cached_root.starts_with(root) || root.starts_with(cached_root) {
-                    known = true;
-                    roots.insert(cached_root.clone());
-                    let state = flight.state.lock();
-                    if state.result.is_some()
-                        || state.incomplete.is_some()
-                        || state.running.is_some()
-                        || Arc::strong_count(flight) > 1
-                    {
-                        active_configurations += 1;
-                        ready &= state.result.is_some() && state.running.is_none();
-                    }
-                    changed_input = changed_input.or_else(|| {
-                        normalized_paths.iter().find(|&path| {
-                            state.inputs.contains(path)
-                                || state
-                                    .marker_names
-                                    .iter()
-                                    .any(|marker| path.ends_with(marker))
-                        })
-                    });
-                    changed_input = changed_input.or_else(|| normalized_paths.iter().zip(&file_states).find_map(|(path, state_of_path)| {
-                        matches!(state_of_path, PathState::Present { identity: Some(identity), is_file: true, .. }
-                            if state.input_identities.contains(identity))
-                            .then_some(path)
-                    }));
-                    if let (Some(walk), Some(config)) = (&state.result, &state.config) {
-                        bases.push(TopologyBasis {
-                            flight: Arc::clone(flight),
-                            generation: state.generation,
-                            root: crate::path_identity::normalize_path(cached_root),
-                            walk: walk.clone(),
-                            config: Arc::clone(config),
-                            input_dirs: Arc::clone(&state.input_dirs),
-                            absorbed_entries: state.absorbed_entries,
-                        });
-                    }
+                let Some(idle) = Arc::get_mut(flight) else {
+                    return true;
+                };
+                let state = idle.state.get_mut();
+                let keep =
+                    state.result.is_some() || state.incomplete.is_some() || state.running.is_some();
+                if let Some(cause) = state.cause.filter(|_| !keep) {
+                    self.record_removal(cached_root, key, RemovedFlight::Invalidated(cause));
                 }
+                if !keep {
+                    self.forget_flight_size(idle);
+                }
+                keep
+            });
+            self.lease_related_flights(&entries, root)
+        };
+        let known = !flights.is_empty();
+        let mut bases = Vec::new();
+        for (cached_root, flight) in &flights {
+            roots.insert(cached_root.clone());
+            let state = flight.state.lock();
+            if state.result.is_some()
+                || state.incomplete.is_some()
+                || state.running.is_some()
+                || flight.has_other_lease()
+            {
+                active_configurations += 1;
+                ready &= state.result.is_some() && state.running.is_none();
             }
+            changed_input = changed_input.or_else(|| {
+                normalized_paths.iter().find(|&path| {
+                    state
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.contains_input(path))
+                        || state
+                            .marker_names
+                            .iter()
+                            .any(|marker| path.ends_with(marker))
+                })
+            });
+            changed_input = changed_input.or_else(|| normalized_paths.iter().zip(&file_states).find_map(|(path, state_of_path)| {
+                matches!(state_of_path, PathState::Present { identity: Some(identity), is_file: true, .. }
+                    if state.snapshot.as_ref().is_some_and(|snapshot| snapshot.contains_identity(identity)))
+                    .then_some(path)
+            }));
+            bases.extend(TopologyBasis::capture(flight, cached_root, &state));
         }
         let input_changed = changed_input.is_some();
         // Only a positively identified data modification is safe. Missing paths,
@@ -569,6 +736,7 @@ impl ApplicabilityCache {
                     .lock()
                     .entry(root)
                     .or_default()
+                    .counters
                     .retained_content_batches += 1;
             }
             return None;
@@ -577,11 +745,15 @@ impl ApplicabilityCache {
             && active_configurations > 0
             && ready
             && !input_changed
-            && Self::absorb_topology_batch(paths, &normalized_paths, &bases)
+            && self.absorb_topology_batch(paths, &normalized_paths, &bases)
         {
             let mut metrics = self.metrics.lock();
             for root in roots {
-                metrics.entry(root).or_default().retained_topology_batches += 1;
+                metrics
+                    .entry(root)
+                    .or_default()
+                    .counters
+                    .retained_topology_batches += 1;
             }
             return None;
         }
@@ -608,6 +780,7 @@ impl ApplicabilityCache {
     /// ignore rules, directories, unreadable paths, removed visited
     /// directories and removed recorded files still need a walk.
     fn absorb_topology_batch(
+        &self,
         paths: &[PathBuf],
         normalized_paths: &[PathBuf],
         bases: &[TopologyBasis],
@@ -651,7 +824,7 @@ impl ApplicabilityCache {
                         for dir in path.ancestors().skip(1) {
                             // Visited directories form a tree up to the root.
                             if dir == basis.root
-                                || basis.input_dirs.contains(dir)
+                                || basis.snapshot.contains_directory(dir)
                                 || !new_dirs.insert(dir.to_path_buf())
                             {
                                 break;
@@ -667,7 +840,9 @@ impl ApplicabilityCache {
                     }
                     PathState::Present { .. } => {}
                     PathState::Missing => {
-                        if basis.input_dirs.contains(path) || !check.survives_removed_path(path) {
+                        if basis.snapshot.contains_directory(path)
+                            || !check.survives_removed_path(path)
+                        {
                             return false;
                         }
                     }
@@ -680,30 +855,53 @@ impl ApplicabilityCache {
             {
                 return false;
             }
-            drop(check);
-            absorbed.push((added, capture.finish()));
+            absorbed.push((added, check.finish(), capture.finish()));
         }
-        for (basis, (added, (dependencies, inputs, input_identities))) in bases.iter().zip(absorbed)
+        for (basis, (added, mut walk, (mut watch, unloaded_grammar))) in bases.iter().zip(absorbed)
         {
-            let new_dirs: Vec<_> = input_directories(&basis.root, &inputs)
-                .into_iter()
-                .filter(|dir| !basis.input_dirs.contains(dir))
-                .collect();
+            // Rebuilding the compact index sorts every recorded path. Work from
+            // the captured snapshot so invalidation can proceed during the rebuild.
+            watch.directories = input_directories(&basis.root, &watch.inputs);
+            let snapshot = &basis.snapshot;
+            let replacement =
+                if !walk.shares_index(snapshot) || !snapshot.covers_watch_inputs(&watch) {
+                    let mut merged = snapshot.unpack_watch_inputs();
+                    // Keep a state recorded earlier: if it differs from the one
+                    // read now, the next lookup's validation walks again.
+                    for (path, path_state) in watch.dependencies {
+                        merged.dependencies.entry(path).or_insert(path_state);
+                    }
+                    merged.inputs.extend(watch.inputs);
+                    merged.directories.extend(watch.directories);
+                    merged.identities.extend(watch.identities);
+                    let snapshot = Arc::new(CompactSnapshot::new(
+                        &basis.root,
+                        &merged,
+                        &walk.files_for_compaction(),
+                    ));
+                    walk.use_compact_index(Arc::clone(&snapshot));
+                    Some(snapshot)
+                } else {
+                    None
+                };
             let mut state = basis.flight.state.lock();
-            // A newer generation was invalidated or walked after these events.
-            if state.generation == basis.generation {
-                state.absorbed_entries += added;
-                // Keep a state recorded earlier: if it differs from the one
-                // read now, the next lookup's validation walks again.
-                for (path, path_state) in dependencies {
-                    state.dependencies.entry(path).or_insert(path_state);
-                }
-                if !new_dirs.is_empty() {
-                    Arc::make_mut(&mut state.input_dirs).extend(new_dirs);
-                }
-                state.inputs.extend(inputs);
-                state.input_identities.extend(input_identities);
+            if state.generation != basis.generation {
+                // Invalidation already made a full walk responsible for this batch.
+                continue;
             }
+            if state.topology_revision != basis.topology_revision {
+                // A competing batch may have kept different edits.
+                // Invalidate rather than overwrite those edits with stale data.
+                return false;
+            }
+            if let Some(snapshot) = replacement {
+                state.snapshot = Some(snapshot);
+            }
+            state.result = Some(walk);
+            state.absorbed_entries += added;
+            state.unloaded_systemverilog_grammar |= unloaded_grammar;
+            state.topology_revision = state.topology_revision.wrapping_add(1);
+            self.refresh_flight_size(basis.flight, &state);
         }
         true
     }
@@ -776,50 +974,31 @@ impl ApplicabilityCache {
         retry_clock: impl Fn() -> Instant,
         mut scan: impl FnMut() -> Result<ApplicabilityWalk, ApplicabilityResolutionError>,
     ) -> Result<ApplicabilityWalk, ApplicabilityResolutionError> {
-        // Configuration controls custom markers, disabled servers and ignores.
-        // Key the full snapshot so no future selector can silently escape the key.
-        let mut config_key = serde_json::to_value(config).expect("config serializes");
-        // Only these fields are sets. Server arguments, marker priority and
-        // other ordered lists must retain their configured order.
-        for field in [
-            "disabled_lsp",
-            "lsp_auto_install_binaries",
-            "lsp_inflight_installs",
-        ] {
-            if let Some(serde_json::Value::Array(values)) = config_key.get_mut(field) {
-                values.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-            }
-        }
-        config_key.sort_all_objects();
-        let key = (
-            root.to_path_buf(),
-            serde_json::to_vec(&config_key).expect("config serializes"),
-        );
+        let discovery = Arc::new(DiscoveryKey::new(config));
+        let key = (root.to_path_buf(), Arc::clone(&discovery));
         let flight = {
             let mut entries = self.entries.lock();
-            let had_other_config = if !entries.contains_key(&key) {
-                let found = entries.keys().any(|(cached_root, _)| cached_root == root);
-                evict_least_recently_used(&mut entries);
-                found
+            let flight = if let Some(flight) = entries.get(&key) {
+                Arc::clone(flight)
             } else {
-                false
-            };
-            let root_scan = entries
-                .iter()
-                .find(|((cached_root, _), _)| cached_root == root)
-                .map(|(_, flight)| Arc::clone(&flight.root_scan))
-                .unwrap_or_default();
-            let flight = Arc::clone(entries.entry(key).or_insert_with(|| {
-                Arc::new(Flight {
-                    had_other_config,
+                let root_scan = entries
+                    .iter()
+                    .find(|((cached_root, _), _)| cached_root == root)
+                    .map(|(_, flight)| Arc::clone(&flight.root_scan))
+                    .unwrap_or_default();
+                let flight = Arc::new(Flight {
                     root_scan,
+                    key_bytes: Self::entry_bytes(&key),
                     ..Flight::default()
-                })
-            }));
+                });
+                self.refresh_flight_size(&flight, &State::default());
+                entries.insert(key, Arc::clone(&flight));
+                flight
+            };
             flight
                 .last_used
                 .store(self.uses.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
-            flight
+            FlightLease::new(self, flight)
         };
         loop {
             let mut state = flight.state.lock();
@@ -833,14 +1012,19 @@ impl ApplicabilityCache {
             }
             if let Some(result) = &state.result {
                 let start = Instant::now();
-                let valid = unchanged(&state.dependencies);
+                let snapshot = state
+                    .snapshot
+                    .as_ref()
+                    .expect("completed walk has an index");
+                let valid = unchanged(snapshot.dependencies())
+                    && grammar_unchanged(state.unloaded_systemverilog_grammar);
                 {
-                    let mut metrics = self.metrics.lock();
-                    let metrics = metrics.entry(root.into()).or_default();
+                    let mut by_root = self.metrics.lock();
+                    let metrics = &mut by_root.entry(root.into()).or_default().counters;
                     metrics.warm_validations += 1;
                     metrics.warm_validation_micros += start.elapsed().as_micros() as u64;
-                    metrics.warm_validation_dependency_count = state.dependencies.len();
-                    metrics.dependency_count = state.inputs.len();
+                    metrics.warm_validation_dependency_count = snapshot.dependency_len();
+                    metrics.dependency_count = snapshot.input_len();
                     metrics.hits += u64::from(valid);
                 }
                 if valid {
@@ -853,6 +1037,7 @@ impl ApplicabilityCache {
                 state.trigger_path_candidates = 0;
                 state.generation = state.generation.wrapping_add(1);
                 state.pending_triggers += 1;
+                self.refresh_flight_size(&flight, &state);
             }
             if let Some(running) = &state.running {
                 let running = Arc::clone(running);
@@ -878,6 +1063,7 @@ impl ApplicabilityCache {
                         .lock()
                         .entry(root.into())
                         .or_default()
+                        .counters
                         .coalesced_hits += 1;
                     return result.clone();
                 }
@@ -886,6 +1072,7 @@ impl ApplicabilityCache {
             let running = Arc::new(RunningScan::default());
             state.running = Some(Arc::clone(&running));
             state.marker_names = super::registry::applicability_marker_names(config);
+            self.refresh_flight_size(&flight, &state);
             if state.cause.is_none() {
                 state.pending_triggers += 1;
             }
@@ -914,7 +1101,6 @@ impl ApplicabilityCache {
                 let generation = state.generation;
                 let absorbed_triggers = std::mem::take(&mut state.pending_triggers);
                 let invalidation = state.cause.take();
-                let cause = invalidation.map_or("cold_or_config", InvalidationCause::label);
                 let retry_incomplete = state.incomplete.is_some();
                 let first_flight_scan = !std::mem::replace(&mut state.has_scanned, true);
                 let trigger_path = serde_json::to_string(
@@ -929,39 +1115,82 @@ impl ApplicabilityCache {
                 let start = Instant::now();
                 let capture = Capture::start(root);
                 observe_ancestor_ignores(root);
-                let root_walk_number = {
-                    let mut metrics = self.metrics.lock();
-                    let metrics = metrics.entry(root.into()).or_default();
-                    metrics.misses += 1;
-                    metrics.full_walks += 1;
-                    metrics.full_walks
+                let fingerprint = discovery.fingerprint();
+                let (root_walk_number, last_walk) = {
+                    let mut by_root = self.metrics.lock();
+                    let record = by_root.entry(root.into()).or_default();
+                    let last_walk = record.last_walk.replace((fingerprint, None));
+                    record.counters.misses += 1;
+                    record.counters.full_walks += 1;
+                    (record.counters.full_walks, last_walk)
                 };
-                let result = scan();
+                let mut result = scan();
                 let elapsed = start.elapsed();
-                let (dependencies, inputs, input_identities) = capture.finish();
+                let (mut watch, unloaded_grammar) = capture.finish();
                 {
-                    let mut metrics = self.metrics.lock();
-                    let metrics = metrics.entry(root.into()).or_default();
+                    let mut by_root = self.metrics.lock();
+                    let metrics = &mut by_root.entry(root.into()).or_default().counters;
                     metrics.full_walk_micros += elapsed.as_micros() as u64;
-                    metrics.dependency_count = inputs.len();
+                    metrics.dependency_count = watch.inputs.len();
                     metrics.absorbed_triggers += absorbed_triggers;
                 }
-                crate::slog_info!(
-                "LSP applicability full walk root={} cause={} root_walk_number={} duration_micros={} dependencies={} success={} absorbed_triggers={} trigger_path={} trigger_path_candidates={}",
-                root.display(), cause, root_walk_number, elapsed.as_micros(), inputs.len(), result.is_ok(), absorbed_triggers, trigger_path, trigger_path_candidates
-            );
-                let debug_cause = || match invalidation {
-                    Some(InvalidationCause::DependencyValidation) => "dependency_validation".into(),
-                    Some(reason) => format!("watcher_event watcher_reason={}", reason.label()),
-                    None if retry_incomplete => "incomplete_retry".into(),
-                    None if root_walk_number == 1 => "new_checkout".into(),
-                    None if first_flight_scan && flight.had_other_config => {
-                        let bytes = serde_json::to_vec(&config_key).expect("config serializes");
-                        let key = blake3::hash(&bytes).to_hex();
-                        format!("config_key_changed key={}", &key[..16])
+                // Batch processing can prune an already invalidated entry before
+                // the next request. Carry its cause across that cache miss.
+                let invalidation = invalidation.or_else(|| match last_walk {
+                    Some((previous, Some(RemovedFlight::Invalidated(reason))))
+                        if first_flight_scan && previous == fingerprint =>
+                    {
+                        Some(reason)
                     }
-                    None if first_flight_scan => "cache_entry_missing".into(),
-                    None => "unknown".into(),
+                    _ => None,
+                });
+                let cause = invalidation.map_or("cold_or_config", InvalidationCause::label);
+                let miss_reason = match invalidation {
+                    Some(InvalidationCause::DependencyValidation) => "dependency_validation",
+                    Some(_) => "watcher_invalidated",
+                    None if retry_incomplete => "incomplete_retry",
+                    None if root_walk_number == 1 => "first_walk",
+                    None if first_flight_scan => match last_walk {
+                        Some((previous, _)) if previous != fingerprint => "config_key_changed",
+                        Some((_, Some(RemovedFlight::Evicted { .. }))) => "evicted",
+                        _ => "cache_entry_missing",
+                    },
+                    None => "snapshot_not_reusable",
+                };
+                let eviction = if let (
+                    "evicted",
+                    Some((_, Some(RemovedFlight::Evicted { retained_bytes }))),
+                ) = (miss_reason, last_walk)
+                {
+                    format!(
+                        " eviction_budget_bytes={} evicted_retained_bytes={retained_bytes}",
+                        self.budget.limit()
+                    )
+                } else {
+                    String::new()
+                };
+                crate::slog_info!(
+                    "LSP applicability full walk root={} cause={} root_walk_number={} duration_micros={} dependencies={} success={} absorbed_triggers={} miss_reason={}{} trigger_path={} trigger_path_candidates={}",
+                    root.display(), cause, root_walk_number, elapsed.as_micros(), watch.inputs.len(), result.is_ok(), absorbed_triggers, miss_reason, eviction, trigger_path, trigger_path_candidates
+                );
+                let debug_cause = || match miss_reason {
+                    "first_walk" => "new_checkout".into(),
+                    "watcher_invalidated" => format!(
+                        "watcher_event watcher_reason={}",
+                        invalidation
+                            .expect("a watcher invalidation has a reason")
+                            .label()
+                    )
+                    .into(),
+                    "config_key_changed" => format!(
+                        "config_key_changed fields={}",
+                        fingerprint
+                            .changed_fields(last_walk.expect("a key change has a previous walk").0)
+                            .join(",")
+                    )
+                    .into(),
+                    "evicted" => format!("evicted{eviction}").into(),
+                    reason => std::borrow::Cow::Borrowed(reason),
                 };
                 crate::slog_debug!(
                     "LSP applicability walk miss root={root:?} cause={} entries={} elapsed_ms={:.3}",
@@ -975,10 +1204,18 @@ impl ApplicabilityCache {
                     },
                     elapsed.as_secs_f64() * 1000.0,
                 );
-                let input_dirs = Arc::new(input_directories(
-                    &crate::path_identity::normalize_path(root),
-                    &inputs,
-                ));
+                let normalized_root = crate::path_identity::normalize_path(root);
+                let prepared = result.as_ref().ok().map(|walk| {
+                    // Sorting all the paths can take time on a large checkout.
+                    // Keep the flight available for watcher invalidations and
+                    // check its generation again before publishing the index.
+                    watch.directories = input_directories(&normalized_root, &watch.inputs);
+                    Arc::new(CompactSnapshot::new(
+                        &normalized_root,
+                        &watch,
+                        &walk.files_for_compaction(),
+                    ))
+                });
                 let mut state = flight.state.lock();
                 // Entry-limit failures throttle retries even if watcher events
                 // arrived during the scan. They never certify applicability.
@@ -1003,19 +1240,24 @@ impl ApplicabilityCache {
                     "language-server applicability walk incomplete: root={} entries={} retry_in_seconds={}",
                     root.display(), entries, backoff.as_secs()
                 );
-                } else if let Ok(walk) = &result {
+                } else if let Ok(walk) = &mut result {
                     state.incomplete = None;
                     // Only unchanged complete scans become applicability snapshots.
-                    if state.generation == generation && unchanged(&dependencies) {
-                        state.input_dirs = input_dirs;
+                    if state.generation == generation
+                        && unchanged(&watch.dependencies)
+                        && grammar_unchanged(unloaded_grammar)
+                    {
+                        let snapshot = prepared.expect("prepared a completed walk");
+                        walk.use_compact_index(Arc::clone(&snapshot));
+                        state.snapshot = Some(snapshot);
                         state.config = Some(Arc::new(config.clone()));
+                        state.config_bytes = Self::config_bytes(config);
                         state.absorbed_entries = 0;
                         state.result = Some(walk.clone());
-                        state.dependencies = dependencies;
-                        state.inputs = inputs;
-                        state.input_identities = input_identities;
+                        state.unloaded_systemverilog_grammar = unloaded_grammar;
                     }
                 }
+                self.refresh_flight_size(&flight, &state);
                 if result.is_ok() && state.generation != generation {
                     // All triggers received during this scan share one next scan.
                     // Its generation is captured only after settling, so none of
@@ -1045,21 +1287,18 @@ impl ApplicabilityCache {
         trigger_path: Option<&Path>,
         trigger_path_candidates: usize,
     ) {
-        let mut affected = std::collections::HashSet::new();
-        affected.insert(root.to_path_buf());
-        for ((cached_root, _), flight) in self.entries.lock().iter() {
-            // Nested routes can observe the same change through different
-            // watchers. Ancestor/descendant invalidation covers both routes.
-            if cached_root.starts_with(root) || root.starts_with(cached_root) {
-                let mut state = flight.state.lock();
-                state.generation = state.generation.wrapping_add(1);
-                state.pending_triggers += 1;
-                state.result = None;
-                state.cause = Some(cause);
-                state.trigger_path = trigger_path.map(crate::inspect::job::normalize_path);
-                state.trigger_path_candidates = trigger_path_candidates;
-                affected.insert(cached_root.clone());
-            }
+        let flights = self.lease_related_flights(&self.entries.lock(), root);
+        let mut affected = HashSet::from([root.to_path_buf()]);
+        for (cached_root, flight) in &flights {
+            let mut state = flight.state.lock();
+            state.generation = state.generation.wrapping_add(1);
+            state.pending_triggers += 1;
+            state.result = None;
+            state.cause = Some(cause);
+            state.trigger_path = trigger_path.map(crate::inspect::job::normalize_path);
+            state.trigger_path_candidates = trigger_path_candidates;
+            self.refresh_flight_size(flight, &state);
+            affected.insert(cached_root.clone());
         }
         for root in affected {
             self.record_invalidation(&root, cause);

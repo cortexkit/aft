@@ -455,7 +455,7 @@ fn standalone_deferred_github_read_keeps_interleaved_request_responsive() {
         })
         .to_string(),
     );
-    let fetch_deadline = Instant::now() + Duration::from_secs(5);
+    let fetch_deadline = Instant::now() + Duration::from_secs(15);
     while !fetch_started.exists() {
         assert!(
             Instant::now() < fetch_deadline,

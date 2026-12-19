@@ -38,9 +38,10 @@ pub mod diagnostics_category {
         producer_failures: &[ApplicableServerFailure],
         not_applicable: &[NotApplicableServer],
         expected_producers: &[ServerKey],
-        indexing_gaps: &[(ServerKey, String)],
+        producer_wait_gaps: &[(ServerKey, InspectProducerWaitGap)],
         sweep_deadline: Option<Instant>,
         rust_checks: Vec<InspectRustCheck>,
+        include_tests: bool,
     ) -> JobOutcome {
         aft_inspect::inspect::diagnostics_category::run_diagnostics_category(
             ctx,
@@ -52,9 +53,10 @@ pub mod diagnostics_category {
             producer_failures,
             not_applicable,
             expected_producers,
-            indexing_gaps,
+            producer_wait_gaps,
             sweep_deadline,
             rust_checks,
+            include_tests,
         )
     }
 }

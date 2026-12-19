@@ -11,7 +11,6 @@ pub enum Tool {
     Batch,
     Patch,
     Ast,
-    Import,
     Append,
     Symbol,
 }
@@ -38,10 +37,6 @@ pub fn request(tool: Tool, path: &Path, number: usize) -> RawRequest {
             "ast_replace",
             json!({"paths": [path], "lang": "typescript", "pattern": "const value = 1;", "rewrite": format!("const value = {number};"), "dry_run": false}),
         ),
-        Tool::Import => (
-            "add_import",
-            json!({"file": path, "module": format!("module-{number}"), "names": [format!("Thing{number}")]}),
-        ),
         Tool::Append => (
             "edit_match",
             json!({"file": path, "op": "append", "append_content": format!("// writer {number}\n")}),
@@ -61,15 +56,6 @@ pub fn request(tool: Tool, path: &Path, number: usize) -> RawRequest {
 pub fn assert_winner(tool: Tool, path: &Path, number: usize) {
     let content = std::fs::read_to_string(path).unwrap();
     match tool {
-        Tool::Import => {
-            assert!(content.contains(&format!("module-{number}")), "{content}");
-            assert!(content.contains(&format!("Thing{number}")), "{content}");
-            assert!(
-                !content.contains(&format!("module-{}", 5 - number)),
-                "{content}"
-            );
-            assert!(content.ends_with(ORIGINAL), "{content}");
-        }
         Tool::Append => assert_eq!(content, format!("{ORIGINAL}// writer {number}\n")),
         _ => assert_eq!(content, format!("export const value = {number};\n")),
     }

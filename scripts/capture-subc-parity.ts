@@ -21,7 +21,6 @@ import { createBashKillTool, createBashStatusTool, createBashTool } from "../pac
 import { conflictTools } from "../packages/opencode-plugin/src/tools/conflicts.ts";
 import { createReadTool, hoistedTools } from "../packages/opencode-plugin/src/tools/hoisted.ts";
 import { inspectTools } from "../packages/opencode-plugin/src/tools/inspect.ts";
-import { importTools } from "../packages/opencode-plugin/src/tools/imports.ts";
 import { navigationTools } from "../packages/opencode-plugin/src/tools/navigation.ts";
 import { readingTools } from "../packages/opencode-plugin/src/tools/reading.ts";
 import { safetyTools } from "../packages/opencode-plugin/src/tools/safety.ts";
@@ -58,7 +57,6 @@ type BareToolName =
   | "ast_replace"
   | "delete"
   | "move"
-  | "import"
   | "safety";
 
 interface BridgeCall {
@@ -147,23 +145,6 @@ function makeRuntime(): Parameters<ToolDefinition["execute"]>[1] {
   return runtime as unknown as Parameters<ToolDefinition["execute"]>[1];
 }
 
-
-function translateAftImportToolCall(rawArgs: Record<string, unknown>): BridgeCall {
-  const op = rawArgs.op;
-  const command = op === "add" ? "add_import" : op === "remove" ? "remove_import" : "organize_imports";
-  const params: Record<string, unknown> = { file: rawArgs.filePath };
-  if (rawArgs.module !== undefined) params.module = rawArgs.module;
-  if (rawArgs.names !== undefined) params.names = rawArgs.names;
-  if (rawArgs.defaultImport !== undefined) params.default_import = rawArgs.defaultImport;
-  if (rawArgs.namespace !== undefined) params.namespace = rawArgs.namespace;
-  if (rawArgs.alias !== undefined) params.alias = rawArgs.alias;
-  if (rawArgs.modifiers !== undefined) params.modifiers = rawArgs.modifiers;
-  if (rawArgs.importKind !== undefined) params.import_kind = rawArgs.importKind;
-  if (rawArgs.typeOnly !== undefined) params.type_only = rawArgs.typeOnly;
-  if (rawArgs.removeName !== undefined) params.name = rawArgs.removeName;
-  if (rawArgs.validate !== undefined) params.validate = rawArgs.validate;
-  return { command, params };
-}
 function translateAftSafetyToolCall(rawArgs: Record<string, unknown>): BridgeCall {
   const op = rawArgs.op;
   const command =
@@ -264,11 +245,6 @@ function makeCtx(
               calls.push(translated);
               return responseForCall(translated.command, translated.params);
             }
-            if (name === "import") {
-              const translated = translateAftImportToolCall(rawArgs);
-              calls.push(translated);
-              return responseForCall(translated.command, translated.params);
-            }
             if (name === "safety") {
               const translated = translateAftSafetyToolCall(rawArgs);
               calls.push(translated);
@@ -332,7 +308,6 @@ function tools(ctx: PluginContext): Record<BareToolName, ToolDefinition | undefi
     ast_replace: ast.ast_grep_replace ?? ast.aft_ast_replace,
     delete: hoisted.aft_delete,
     move: hoisted.aft_move,
-    import: importTools(ctx).aft_import,
     safety: safetyTools(ctx).aft_safety,
   };
 }
@@ -534,11 +509,6 @@ const TRANSLATE_CASES: TranslateCase[] = [
   { name: "delete_translate_files_recursive", tool_name: "delete", agent_args: { files: [`${PROJECT_ROOT}/src/delete-me.ts`, `${PROJECT_ROOT}/docs/delete-me.md`], recursive: "true" } },
   { name: "delete_empty_files", tool_name: "delete", expected_error: "delete: 'files' must be a non-empty array of paths", agent_args: { files: [] } },
   { name: "move_translate_paths", tool_name: "move", agent_args: { filePath: "src/move-from.ts", destination: "src/move-to.ts" } },
-  { name: "import_add_translate_full", tool_name: "import", agent_args: { op: "add", filePath: `${PROJECT_ROOT}/src/main.ts`, module: "pkg", names: ["alpha"], defaultImport: "DefaultImport", namespace: "ns", alias: "Alias", modifiers: ["type"], importKind: "function", typeOnly: true, validate: "syntax" } },
-  { name: "import_remove_translate_name", tool_name: "import", agent_args: { op: "remove", filePath: `${PROJECT_ROOT}/src/main.ts`, module: "pkg", removeName: "alpha" } },
-  { name: "import_organize_translate", tool_name: "import", agent_args: { op: "organize", filePath: `${PROJECT_ROOT}/src/main.ts` } },
-  { name: "import_add_missing_module", tool_name: "import", expected_error: "'module' is required for 'add' op", agent_args: { op: "add", filePath: `${PROJECT_ROOT}/src/main.ts` } },
-  { name: "import_missing_file_path", tool_name: "import", expected_error: "aft_import: missing required param 'filePath'", agent_args: { op: "organize" } },
   { name: "safety_undo_file", tool_name: "safety", agent_args: { op: "undo", path: `${PROJECT_ROOT}/src/main.ts` } },
   { name: "safety_history_file", tool_name: "safety", agent_args: { op: "history", path: `${PROJECT_ROOT}/src/main.ts` } },
   { name: "safety_checkpoint_files", tool_name: "safety", agent_args: { op: "checkpoint", name: "before-edit", files: [`${PROJECT_ROOT}/src/main.ts`, `${PROJECT_ROOT}/docs/guide.md`] } },
@@ -593,6 +563,8 @@ const ZOOM_AMBIGUITY_MENU = [
   "- `Worker.run` — run(): Promise<void> (lines 9-11)",
 ].join("\n");
 
+const CALLGRAPH_BUILDING_MESSAGE = "The call graph for this folder is still being built. Retry in about a minute; meanwhile zoom on the symbol or grep for its name, which don't give resolved callers.";
+
 const FORMAT_CASES: FormatCase[] = [
   {
     name: "bash_kill_unknown_outcome",
@@ -640,30 +612,6 @@ const FORMAT_CASES: FormatCase[] = [
       native_response_json: { id: "1", success: true, task_id: "bash-unknown", status: "fate_unknown", mode: "pipes", output_preview: output },
     },
   ]),
-  {
-    name: "import_add_added", tool_name: "import",
-    agent_args: { op: "add", filePath: `${PROJECT_ROOT}/src/main.ts`, module: "pkg" },
-    native_response_json: { id: "1", success: true, file: `${PROJECT_ROOT}/src/main.ts`, module: "pkg", added: true, group: "External" },
-    server_text: `added pkg\nfile ${PROJECT_ROOT}/src/main.ts\ngroup External`,
-  },
-  {
-    name: "import_add_already_present", tool_name: "import",
-    agent_args: { op: "add", filePath: `${PROJECT_ROOT}/src/main.ts`, module: "react" },
-    native_response_json: { id: "1", success: true, file: `${PROJECT_ROOT}/src/main.ts`, module: "react", added: false, already_present: true },
-    server_text: `already present react\nfile ${PROJECT_ROOT}/src/main.ts\ngroup —`,
-  },
-  {
-    name: "import_add_partial_names", tool_name: "import",
-    agent_args: { op: "add", filePath: `${PROJECT_ROOT}/src/main.ts`, module: "@cortexkit/anthropic-auth-core", names: ["PrimeManager", "LogTestRecord"], typeOnly: true },
-    native_response_json: { id: "fixture", success: true, file: `${PROJECT_ROOT}/src/main.ts`, module: "@cortexkit/anthropic-auth-core", added: true, group: "external", added_names: ["PrimeManager"], already_imported_names: ["LogTestRecord"] },
-    server_text: `added PrimeManager; LogTestRecord already imported\nfile ${PROJECT_ROOT}/src/main.ts\ngroup external`,
-  },
-  {
-    name: "import_add_all_names_present", tool_name: "import",
-    agent_args: { op: "add", filePath: `${PROJECT_ROOT}/src/main.ts`, module: "pkg", names: ["Value", "X as LocalX"], typeOnly: true },
-    native_response_json: { id: "fixture", success: true, file: `${PROJECT_ROOT}/src/main.ts`, module: "pkg", added: false, already_present: true, added_names: [], already_imported_names: ["Value", "X as LocalX"] },
-    server_text: `Value, X as LocalX already imported\nfile ${PROJECT_ROOT}/src/main.ts\ngroup —`,
-  },
   { name: "status_text", tool_name: "status", agent_args: {}, native_response_json: { id: "1", success: true, text: "indexes ready" } },
   { name: "read_truncated_footer", tool_name: "read", agent_args: { filePath: "README.md" }, native_response_json: { id: "1", success: true, content: "1: hello\n", truncated: true, start_line: 1, end_line: 100, total_lines: 250 } },
   { name: "read_range_no_footer", tool_name: "read", agent_args: { filePath: "README.md", startLine: 1 }, native_response_json: { id: "1", success: true, content: "1: hello\n", truncated: true, start_line: 1, end_line: 100, total_lines: 250 } },
@@ -719,7 +667,7 @@ const FORMAT_CASES: FormatCase[] = [
   { name: "glob_tool_path_scoped_text", tool_name: "glob", agent_args: { pattern: "**/*.ts", path: "src" }, native_response_json: { id: "1", success: true, text: "1 file matching **/*.ts\n\nsrc/main.ts", files: ["src/main.ts"], total: 1, truncated: false } },
   { name: "glob_time_limit_partial_text", tool_name: "glob", agent_args: { pattern: "**/*.ts" }, native_response_json: { id: "1", success: true, text: "1 file matching **/*.ts\n\nsrc/main.ts\n\n(Fallback directory walk reached its time limit after examining 3 entries; results may be incomplete.)\n\nshown 1 of ≥1 files (time limit) · narrow: path", files: ["src/main.ts"], total: 1, complete: false, truncated: false, walk_truncated: true, walk_entries_examined: 3, files_list_envelope: { shown: 1, total: { kind: "at_least", value: 1 }, unit: "files", reason: "time_limit", causes: ["time_limit"], narrow: ["path"] } } },
   { name: "conflicts_tool_no_conflicts_text", tool_name: "conflicts", agent_args: {}, native_response_json: { id: "1", success: true, text: `No merge conflicts found.\nChecked repo root: ${PROJECT_ROOT}`, file_count: 0, conflict_count: 0, checked_root: PROJECT_ROOT } },
-  { name: "conflicts_tool_with_conflicts_text", tool_name: "conflicts", agent_args: {}, native_response_json: { id: "1", success: true, text: `1 file, 1 conflict\nChecked repo root: ${PROJECT_ROOT}\n\n── src/main.ts [1 conflict] ──\n   1: before\n   2: <<<<<<< HEAD\n   3: ours\n   4: =======\n   5: theirs\n   6: >>>>>>> branch\n   7: after`, file_count: 1, conflict_count: 1, checked_root: PROJECT_ROOT } },
+  { name: "conflicts_tool_with_conflicts_text", tool_name: "conflicts", agent_args: {}, native_response_json: { id: "1", success: true, text: `1 file, 1 conflict\nChecked repo root: ${PROJECT_ROOT}\n\n── src/main.ts [1 conflict] ──\n── Lines 2-6 (ours: 1 line, theirs: 1 line) ──\n   1: before\n   2: <<<<<<< HEAD\n   3: ours\n   4: =======\n   5: theirs\n   6: >>>>>>> branch\n   7: after`, file_count: 1, conflict_count: 1, checked_root: PROJECT_ROOT } },
   { name: "conflicts_tool_error", tool_name: "conflicts", agent_args: { path: "missing" }, native_response_json: { id: "1", success: false, code: "not_a_git_repository", message: `path is not inside a git repository: ${PROJECT_ROOT}/missing` } },
   { name: "ast_search_found_with_meta_vars", tool_name: "ast_search", agent_args: { pattern: "console.log($MSG)", lang: "typescript", paths: ["src/main.ts"] }, native_response_json: { id: "1", success: true, matches: [{ file: "src/main.ts", line: 3, text: "console.log(\"alpha\")", meta_variables: { $MSG: "\"alpha\"" } }, { file: "src/main.ts", line: 8, text: "console.log(value)", meta_variables: { $MSG: "value" } }], total_matches: 2, files_with_matches: 1, files_searched: 4, complete: true, skipped_files: [] } },
   { name: "ast_search_zero_match_with_hint", tool_name: "ast_search", agent_args: { pattern: "function $NAME", lang: "typescript" }, native_response_json: { id: "1", success: true, matches: [], total_matches: 0, files_with_matches: 0, files_searched: 4, complete: true, skipped_files: [], scope_warnings: ["src/generated → no files"], hint: "Hint: JS/TS function patterns need params and body. Try: \"function $NAME($$$) { $$$ }\" (or `export async function ...`)." } },
@@ -738,6 +686,24 @@ const FORMAT_CASES: FormatCase[] = [
   { name: "inspect_text_diagnostics", tool_name: "inspect", agent_args: {}, native_response_json: { id: "1", success: true, text: "todos: 2", summary: { diagnostics: { errors: 1, warnings: 2, info: 0, hints: 0 } }, details: { diagnostics: [{ file: "src/main.ts", line: 1, column: 2, severity: "error", message: "boom", source: "tsserver" }] } } },
   { name: "inspect_no_text_fallback", tool_name: "inspect", agent_args: {}, native_response_json: { id: "1", success: true, summary: { diagnostics: { errors: 0, warnings: 1, info: 0, hints: 0 } } } },
   { name: "inspect_duplicate_guard", tool_name: "inspect", agent_args: {}, native_response_json: { id: "1", success: true, text: "summary\nDiagnostics: already rendered", summary: { diagnostics: { errors: 1, warnings: 0, info: 0, hints: 0 } } } },
+  {
+    name: "inspect_scoped_project_check_partial",
+    tool_name: "inspect",
+    agent_args: { scope: "src", sections: "duplicates" },
+    native_response_json: {
+      id: "1", success: true, complete: false, inspect_terminal: "partial",
+      text: "PARTIAL: Duplicates: not checked for this scope; run aft_inspect without scope.\n\nscope: 1 root, 1 file\n\nNot checked:\n- Duplicates: not checked for this scope; run aft_inspect without scope.",
+    },
+  },
+  {
+    name: "inspect_graph_language_coverage",
+    tool_name: "inspect",
+    agent_args: { sections: ["cycles", "unused_exports"] },
+    native_response_json: {
+      id: "1", success: true, complete: true, inspect_terminal: "fresh",
+      text: "FRESH\n\nImport cycles: 0 (JavaScript and TypeScript only)\nUnused exports: 0 (JavaScript and TypeScript only)",
+    },
+  },
   { name: "edit_error_message_only", tool_name: "edit", agent_args: { filePath: "src/main.ts", oldString: "x", newString: "y" }, native_response_json: { id: "1", success: false, code: "invalid_request", message: "edit failed clearly" } },
   { name: "zoom_url_format", tool_name: "zoom", agent_args: { url: "https://example.com/doc", symbols: "Features" }, content_files: [], native_response_json: { id: "1", success: true, text: `https://example.com/doc:5-7 [heading Features]\n\n3: Intro paragraph for the document.\n4: \n5: ## Features\n6: \n7: Feature details live here.\n8: ### Fast Path`, name: "Features", kind: "heading", range: { start_line: 5, end_line: 7 }, content: "## Features\n\nFeature details live here.", context_before: ["Intro paragraph for the document.", ""], context_after: ["### Fast Path"], annotations: { calls_out: [], called_by: [] } } },
   { name: "zoom_single_symbol_callgraph_format", tool_name: "zoom", agent_args: { path: "src/main.ts", symbols: "run", callgraph: true }, content_files: [`${PROJECT_ROOT}/src/main.ts`], native_response_json: { id: "1", success: true, name: "run", kind: "function", range: { start_line: 10, end_line: 12 }, text: `src/main.ts:10-12 [function run]\n\n 9: const value = 1;\n10: function run() {\n11:   helper();\n12: }\n13: run();\n\n──── calls_out\n  helper (line 11) +2\n\n──── called_by (this file)\n  main (line 20)`, content: "function run() {\n  helper();\n}", context_before: ["const value = 1;"], context_after: ["run();"], annotations: { calls_out: [{ name: "helper", line: 11, extra_count: 2 }], called_by: [{ name: "main", line: 20 }] } } },
@@ -758,7 +724,7 @@ const FORMAT_CASES: FormatCase[] = [
   { name: "callgraph_trace_data_format", tool_name: "callgraph", agent_args: { op: "trace_data", filePath: "src/main.ts", symbol: "run", expression: "value" }, native_response_json: { id: "1", success: true, depth_limited: true, hops: [{ variable: "value", flow_type: "origin", symbol: "run", file: `${PROJECT_ROOT}/src/main.ts`, line: 2 }, { variable: "input", flow_type: "param", symbol: "helper", file: `${PROJECT_ROOT}/src/helper.ts`, line: 7, approximate: true, resolved_by: "name_match" }] } },
   { name: "callgraph_symbol_not_found_error", tool_name: "callgraph", agent_args: { op: "callers", filePath: "src/main.ts", symbol: "missing" }, native_response_json: { id: "1", success: false, code: "symbol_not_found", message: "callers: symbol 'missing' not found" } },
   { name: "callgraph_ambiguous_target_error", tool_name: "callgraph", agent_args: { op: "trace_to_symbol", filePath: "src/main.ts", symbol: "run", toSymbol: "leaf" }, native_response_json: { id: "1", success: false, code: "ambiguous_target", message: "trace_to_symbol: target symbol 'leaf' exists in multiple files; pass 'toPath' to disambiguate", candidates: [{ file: `${PROJECT_ROOT}/src/leaf.ts`, line: 3, symbol: "leaf" }, { file: `${PROJECT_ROOT}/src/other_leaf.ts`, line: 9, symbol: "leaf" }] } },
-  { name: "callgraph_building_error", tool_name: "callgraph", agent_args: { op: "callers", filePath: "src/main.ts", symbol: "run" }, native_response_json: { id: "1", success: false, code: "callgraph_building", message: "Call graph is building in the background. Use zoom on the symbol or grep for its name; neither gives a resolved call graph." } },
+  { name: "callgraph_building_error", tool_name: "callgraph", agent_args: { op: "callers", filePath: "src/main.ts", symbol: "run" }, native_response_json: { id: "1", success: false, code: "callgraph_building", message: CALLGRAPH_BUILDING_MESSAGE }, server_text: `callers: callgraph_building — ${CALLGRAPH_BUILDING_MESSAGE}` },
   { name: "inspect_phase_failed_terminal", tool_name: "inspect", agent_args: {}, native_response_json: { id: "1", success: false, inspect_terminal: "phase_failed", completed_phases: [{ id: "stat_verification" }], failure_reason: "inspect_not_fresh", failure_detail: "metrics did not complete", text: "request failed" } },
   { name: "inspect_interrupted_terminal", tool_name: "inspect", agent_args: {}, native_response_json: { id: "1", success: false, inspect_terminal: "interrupted", completed_phases: [{ id: "lsp_quiescence" }], text: "request failed" } },
 ];

@@ -5,6 +5,7 @@ pub struct PathFilters {
     excludes: Option<GlobSet>,
     directory: Option<PathBuf>,
     file: Option<PathBuf>,
+    filter_root: Option<PathBuf>,
 }
 
 #[doc(hidden)]
@@ -14,6 +15,7 @@ pub fn build_path_filters(include: &[String], exclude: &[String]) -> Result<Path
         excludes: build_globset(exclude)?,
         directory: None,
         file: None,
+        filter_root: None,
     })
 }
 
@@ -24,6 +26,14 @@ pub(crate) fn relative_to_root(root: &Path, path: &Path) -> PathBuf {
 }
 
 impl PathFilters {
+    /// Resolve include/exclude globs against the caller's scope, not the
+    /// repository whose index supplied the candidates.
+    #[doc(hidden)]
+    pub fn with_filter_root(mut self, root: &Path) -> Self {
+        self.filter_root = Some(root.to_path_buf());
+        self
+    }
+
     #[doc(hidden)]
     pub fn with_directory(mut self, directory: Option<&Path>) -> Self {
         self.directory = directory.map(normalize_path);
@@ -73,7 +83,7 @@ impl PathFilters {
         // indexed entries may carry the Windows `\\?\` form, and a raw
         // strip_prefix between the two forms fails, which read as "no match".
         let relative = to_glob_path(&relative_to_root(
-            &lexical_normalize(root),
+            &lexical_normalize(self.filter_root.as_deref().unwrap_or(root)),
             &lexical_normalize(path),
         ));
         if self

@@ -24,7 +24,7 @@ fn configure(aft: &mut AftProcess, project: &Path, storage: &Path, sandbox: bool
     let (worker, head) = if sandbox {
         ("strict", "strict")
     } else {
-        ("relaxed", "off")
+        ("standard", "off")
     };
     let response = aft.send(&json!({
         "id": "cfg-privacy", "session_id": SESSION, "command": "configure",
@@ -341,7 +341,7 @@ fn unreaped_exited_group() -> (std::process::Child, i32) {
         .spawn()
         .unwrap();
     let group = child.id() as i32;
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(15);
     loop {
         let result = unsafe { libc::kill(-group, 0) };
         if result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {

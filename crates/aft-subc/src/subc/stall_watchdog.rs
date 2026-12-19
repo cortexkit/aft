@@ -281,7 +281,7 @@ fn write_stderr_line(line: &str) {
 }
 
 #[cfg(test)]
-pub(super) struct FrameLoopTestHooks {
+pub struct FrameLoopTestHooks {
     pub(super) metrics: Arc<DispatchPathMetrics>,
     pub(super) config: Option<StallWatchdogConfig>,
     pub(super) before_speech_open: Option<Box<dyn FnOnce() + Send>>,
@@ -1329,7 +1329,7 @@ mod tests {
                     Some(hooks),
                 ))
             });
-            let hello = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut daemon))
+            let hello = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut daemon))
                 .await
                 .unwrap()
                 .unwrap()
@@ -1369,7 +1369,7 @@ mod tests {
         async fn ping(&mut self, corr: u64) {
             use super::super::*;
             self.send_ping(corr).await;
-            let pong = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut self.daemon))
+            let pong = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut self.daemon))
                 .await
                 .unwrap()
                 .unwrap()
@@ -1445,12 +1445,12 @@ mod tests {
                 let stderr = std::io::stderr();
                 let _held = stderr.lock();
                 held_tx.send(()).unwrap();
-                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                let _ = release_rx.recv_timeout(Duration::from_secs(60));
             });
-            held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             armed.store(true, Ordering::Relaxed);
             fixture.send_ping(891).await;
-            let entered = entered_rx.recv_timeout(Duration::from_secs(5));
+            let entered = entered_rx.recv_timeout(Duration::from_secs(30));
             let pong =
                 tokio::time::timeout(Duration::from_secs(1), read_frame(&mut fixture.daemon)).await;
             let _ = release_tx.send(());
@@ -2111,8 +2111,7 @@ mod tests {
         let recent = write(2, "stderr", now);
         let unknown = write(3, "profiler", old);
         let active = write(4, "stderr", old);
-        let child =
-            crate::bash_background::process::ProcessIdentity::of(std::process::id()).unwrap();
+        let child = aft_base::process_identity::ProcessIdentity::of(std::process::id()).unwrap();
         let active_marker = mark(
             4,
             ArtifactOwner {

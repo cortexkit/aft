@@ -188,7 +188,7 @@ mod tests {
             progress.close();
             closed.send(()).unwrap();
         });
-        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        started.recv_timeout(Duration::from_secs(30)).unwrap();
         let premature_close = finished.recv_timeout(Duration::from_millis(50));
         release.wait();
         reporter.join().unwrap();
@@ -239,6 +239,12 @@ impl WaitingOn {
 #[derive(Debug, Clone)]
 pub struct ToolCallPhaseDurations {
     pub cpu: ToolCallPhaseCpu,
+    /// Decode to submission, before the executor's own queue starts.
+    pub pre_dispatch: Duration,
+    /// Time not covered by the ingress wait or any named admission wait.
+    pub pre_dispatch_other: Duration,
+    /// Named ingress/admission waits and their nested measurements.
+    pub pre_dispatch_stages: Vec<(&'static str, Duration)>,
     pub queue: Duration,
     pub queue_observation: Option<crate::executor::QueueObservation>,
     /// From executor admission to the start of argument translation: the

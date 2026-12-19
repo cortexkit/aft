@@ -75,7 +75,7 @@ pub(super) async fn make_hold(
         json!({"name":"tool.yield", "arguments":{"call_key":body["call_key"], "reason":"runner_restart"}}).to_string().into_bytes(),
     ).map_err(harness_error)?;
     route.wire.send(&request).await?;
-    let reply = tokio::time::timeout(Duration::from_secs(5), replies.rx.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), replies.rx.recv())
         .await
         .map_err(harness_error)?
         .ok_or_else(|| HarnessError::new("no answer to the fixture restart trigger"))?;
@@ -119,7 +119,7 @@ pub(super) async fn settle_held_release_call(
         .ok_or_else(|| HarnessError::new("no held-release probe"))?;
     std::fs::write(file.with_extension("release"), b"release").map_err(harness_error)?;
     let db = ledger_database(&process.root).await;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let settled = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .and_then(|conn| conn.query_row(

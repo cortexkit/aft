@@ -346,18 +346,25 @@ faults with `split_candidate_required`, and every split predicate applies.
 Every split row also runs **prose-only**, at the same scoring depth and page
 profile. Paged replays verify invariance for both forms. The score carries the
 prose requests, paths, metrics and `paired_mrr_delta`; the runner prints the
-per-row deltas. The ranking predicate fails if **any concept-answer row** has
-lower MRR@10 with its pattern than without it, regardless of aggregate gains.
+per-row deltas. By default, the ranking predicate fails if **any concept-answer
+row** has lower MRR@10 with its pattern than without it, regardless of aggregate gains.
 Definition answers are not protected by that paired rule. R1 additionally needs
 rank 1, R3 hit@5, R4 both answers hit@3, and R6 a hit with `complete: false`.
 R5 compares the actual result arrays with prose-only, not just their scores.
+
+A repository maintainer may approve a known loss by recording its paired MRR@10
+floor and approval in the committed gate code, never in a branch descriptor.
+The gate compares the candidate's measured split-minus-prose delta with that
+floor: the same loss or an improvement passes the paired check, a larger loss
+fails, and a missing or changed split row is an input fault. Unlisted rows still
+allow no paired harm, and the absolute split predicates are unchanged.
 
 A `ranking` descriptor may name split rows that no pattern design can satisfy
 in `unreachable_split_rows`: a list of `{episode_id, predicate, reason}`, where
 `predicate` is one of the absolute split predicates (`split_rank1_required`,
 `split_hit5_required`, `split_hit3_required`, `split_partial_hit_required`) and
-must be the one that judges the row's split kind. `split_paired_harm` and every
-non-split predicate can never be waived, and a malformed entry faults the gate.
+must be the one that judges the row's split kind. A descriptor can never waive
+`split_paired_harm` or any non-split predicate, and a malformed entry faults the gate.
 The gate honours an entry only after checking the run's own data: (a) the row's
 split rank equals its prose-only rank, so the pattern did not move the answer,
 and (b) no line of the gold answer file at the evidence pin matches the row's

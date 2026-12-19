@@ -37,20 +37,18 @@ impl Storage {
         self.root.join("grammars")
     }
 
-    fn directory(&self, create: bool) -> io::Result<PinnedDir> {
-        let folder = self.folder();
-        crate::cache_location::refuse_durable_cache_write(&folder)?;
-        if create && (self.fault == StorageFault::Admit || self.fault == StorageFault::Create) {
+    fn publication_directory(&self) -> io::Result<(PinnedDir, bool)> {
+        crate::cache_location::refuse_durable_cache_write(&self.folder())?;
+        if self.fault == StorageFault::Admit || self.fault == StorageFault::Create {
             return Err(io::Error::other("injected grammar storage failure"));
         }
-        if create {
-            crate::private_storage::create_dir_all(&folder)?;
-        }
-        if let Some(access) = crate::cache_location::pin_cache_path(&folder)? {
-            access.directory(false)
-        } else {
-            PinnedDir::repair_open_path(&folder)
-        }
+        crate::cache_location::pin_grammar_directory_for_publication(&self.root)
+    }
+
+    fn read_directory(&self) -> io::Result<PinnedDir> {
+        let folder = self.folder();
+        crate::cache_location::refuse_durable_cache_write(&folder)?;
+        crate::cache_location::pin_cache_child_directory_for_verified_read(&folder)
     }
 
     fn read_at(&self, dir: &PinnedDir, manifest: &GrammarManifest) -> io::Result<Option<Vec<u8>>> {
@@ -108,7 +106,7 @@ impl Storage {
     }
 
     pub fn read(&self, manifest: &GrammarManifest) -> io::Result<Option<Vec<u8>>> {
-        match self.directory(false) {
+        match self.read_directory() {
             Ok(dir) => self.read_at(&dir, manifest),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
@@ -118,7 +116,7 @@ impl Storage {
     /// Publish verified bytes atomically. Return only bytes
     /// re-read and verified from storage, never the download buffer.
     pub fn publish(&self, manifest: &GrammarManifest, bytes: &[u8]) -> io::Result<Vec<u8>> {
-        let dir = self.directory(true)?;
+        let (dir, linked) = self.publication_directory()?;
         if !verified(manifest, bytes) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -130,8 +128,9 @@ impl Storage {
         let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
         let temp = format!(".{}.{}.{nonce}.tmp", manifest.sha256, std::process::id());
         let dest = artifact_name(manifest);
+        // A failed exclusive create does not give us a staging entry to remove.
+        let mut file = dir.repair_new_file(OsStr::new(&temp))?;
         let result = (|| {
-            let mut file = dir.repair_new_file(OsStr::new(&temp))?;
             if self.fault == StorageFault::Write {
                 file.write_all(&bytes[..bytes.len().min(1)])?;
                 return Err(io::Error::other("injected grammar write failure"));
@@ -154,25 +153,29 @@ impl Storage {
                         dir.path().join(&dest).display()
                     ),
                 )
-            })?;
-            drop(file);
-            self.read_at(&dir, manifest)?.ok_or_else(|| {
-                io::Error::other(format!(
-                    "stored grammar is unavailable: {}",
-                    dir.path().join(&dest).display()
-                ))
             })
         })();
-        let _ = dir.repair_remove_file(OsStr::new(&temp));
-        result
+        drop(file);
+        if let Err(error) = result {
+            let _ = dir.repair_remove_file(OsStr::new(&temp));
+            return Err(error);
+        }
+        if linked {
+            log::info!("published grammar through directory link to {}", dir.path().display());
+        }
+        self.read_at(&dir, manifest)?.ok_or_else(|| {
+            io::Error::other(format!(
+                "stored grammar is unavailable: {}",
+                dir.path().join(&dest).display()
+            ))
+        })
     }
 }
 
-#[cfg(any(any(test, feature = "test-support"), feature = "test-hooks"))]
 pub fn stored_path(root: &std::path::Path, manifest: &GrammarManifest) -> PathBuf {
     root.join("grammars")
         .join(artifact_name(manifest))
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests;

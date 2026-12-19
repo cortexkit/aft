@@ -424,6 +424,53 @@ fn inline_probe_total_budget_caps_two_hanging_candidates() {
 }
 
 #[test]
+fn cache_hit_does_not_start_a_refresh_helper_for_warmup() {
+    let fixture = tempfile::tempdir().unwrap();
+    let storage = fixture.path().join("storage");
+    let home = fixture.path().join("home");
+    let shell = fixture.path().join("bash");
+    let marker = fixture.path().join("shell-ran");
+    fs::create_dir_all(&home).unwrap();
+    write_executable(
+        &shell,
+        "#!/bin/sh\nprintf x > \"$AFT_TEST_PATH_MARKER\"\neval \"$2\"\n",
+    );
+    write_cache(&storage, &shell, &home, Some("/usr/bin:/bin"));
+
+    // Missing --root makes warmup exit immediately after startup, without
+    // giving a detached refresh time to finish as a side effect of indexing.
+    let child = Command::new(aft_binary())
+        .arg("warmup")
+        .env("AFT_CACHE_DIR", &storage)
+        .env("AFT_TEST_RAW_PATH", "0")
+        .env("AFT_TEST_PATH_MARKER", &marker)
+        .env_remove("AFT_TEST_LOGIN_SHELL_CANDIDATES")
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("SHELL", &shell)
+        .env("RUST_LOG", "info")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn aft warmup");
+    let output = wait_with_liveness_ceiling(child, LIVENESS_CEILING);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("missing required --root"), "{stderr}");
+    assert!(
+        stderr.contains("login-shell PATH probe: source=cache"),
+        "{stderr}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        assert!(!marker.exists(), "warmup started a detached PATH refresh");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn cache_hit_starts_a_detached_refresh_helper_in_production() {
     let fixture = tempfile::tempdir().unwrap();
     let storage = fixture.path().join("storage");

@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::cache_freshness::{self, FileFreshness};
 use crate::inspect::cache::Tier1FileMemo;
-use crate::parser::{detect_language, LangId};
+use crate::parser::{detect_language_any, downloaded, FileParser, LangId};
 
 #[derive(Debug, Clone, Default, Serialize)]
 struct MetricCounts {
@@ -43,7 +43,7 @@ struct FileMetric {
     path: PathBuf,
     language: &'static str,
     symbol_count: usize,
-    /// False when the parse cache had no current entry for this file.
+    /// False when no current symbol table could be obtained for the file.
     symbols_counted: bool,
     loc: usize,
 }
@@ -59,14 +59,22 @@ static METRICS_MEMO: OnceLock<Tier1FileMemo<CachedFileMetric>> = OnceLock::new()
 
 /// Rows in `top_files_by_loc`.
 const TOP_FILES_LIMIT: usize = 20;
+const ANALYSIS_INCOMPLETE: &str = "analysis did not finish";
 
 #[cfg(debug_assertions)]
 static FILE_READS: super::read_counts::FileReadCounts = super::read_counts::FileReadCounts::new();
 
 pub fn run_metrics_scan(job: &crate::inspect::InspectJob) -> crate::inspect::InspectResult {
+    run_metrics_scan_until(job, None)
+}
+
+pub(crate) fn run_metrics_scan_until(
+    job: &crate::inspect::InspectJob,
+    deadline: Option<Instant>,
+) -> crate::inspect::InspectResult {
     #[cfg(debug_assertions)]
     wait_at_metrics_gate_for_debug(&job.project_root);
-    run_metrics_scan_with_memo(job, metrics_memo())
+    run_metrics_scan_with_memo(job, metrics_memo(), deadline)
 }
 
 #[cfg(debug_assertions)]
@@ -96,14 +104,38 @@ fn wait_at_metrics_gate_for_debug(project_root: &Path) {
 fn run_metrics_scan_with_memo(
     job: &crate::inspect::InspectJob,
     memo: &Tier1FileMemo<CachedFileMetric>,
+    deadline: Option<Instant>,
 ) -> crate::inspect::InspectResult {
     let started = Instant::now();
     memo.reserve_for_scan(job.scope_files.len());
     let progress = crate::tool_progress::FileProgress::current();
+    let generation = job.symbol_cache.read().ok().map(|cache| cache.generation());
     let cached_files = job
         .scope_files
         .par_iter()
-        .map(|path| memo.get_or_insert_with(path, scan_file))
+        .map(|path| {
+            let mut hdl_symbols = None;
+            let cached = memo.get_or_insert_with(path, |path| {
+                scan_file(path, deadline, |source, metadata, tree| {
+                    hdl_symbols = Some(within_deadline(deadline, || {
+                        FileParser::with_symbol_cache_generation(
+                            job.symbol_cache.clone(),
+                            Some(generation?),
+                        )
+                        .count_symbols_from_hdl_tree(path, source, metadata?, tree)
+                        .ok()
+                    }));
+                })
+            });
+            let symbols = if cached.vanished || cached.skipped_reason.is_some() {
+                None
+            } else if cached.language == "unknown" && downloaded::ambiguous_hdl_path(path) {
+                Some(0)
+            } else {
+                hdl_symbols.unwrap_or_else(|| symbol_count(&cached.path, job, generation, deadline))
+            };
+            (cached, symbols)
+        })
         .inspect(|_| {
             if let Some(progress) = &progress {
                 progress.finished();
@@ -116,7 +148,7 @@ fn run_metrics_scan_with_memo(
     let mut skipped_files = Vec::new();
     let per_file = cached_files
         .into_iter()
-        .filter_map(|cached| {
+        .filter_map(|(cached, symbol_count)| {
             if cached.vanished {
                 return None;
             }
@@ -124,7 +156,12 @@ fn run_metrics_scan_with_memo(
                 skipped_files.push((display_path(&job.project_root, &cached.path), reason));
                 return None;
             }
-            let symbol_count = cached_symbol_count(&cached.path, job);
+            if symbol_count.is_none() {
+                skipped_files.push((
+                    display_path(&job.project_root, &cached.path),
+                    ANALYSIS_INCOMPLETE.to_string(),
+                ));
+            }
             Some(FileMetric {
                 symbol_count: symbol_count.unwrap_or(0),
                 symbols_counted: symbol_count.is_some(),
@@ -135,6 +172,9 @@ fn run_metrics_scan_with_memo(
         })
         .collect::<Vec<_>>();
     let mut aggregate = aggregate_metrics(&job.project_root, &per_file);
+    if !skipped_files.is_empty() {
+        aggregate["symbols_complete"] = serde_json::Value::Bool(false);
+    }
     super::source_text::write_skipped_files(&mut aggregate, skipped_files, None);
     let success = crate::inspect::InspectScanSuccess {
         scanned_files: per_file.iter().map(|file| file.path.clone()).collect(),
@@ -149,26 +189,53 @@ fn metrics_memo() -> &'static Tier1FileMemo<CachedFileMetric> {
     METRICS_MEMO.get_or_init(Tier1FileMemo::default)
 }
 
-fn scan_file(path: &Path) -> (Option<FileFreshness>, CachedFileMetric) {
+fn scan_file(
+    path: &Path,
+    deadline: Option<Instant>,
+    on_hdl: impl FnOnce(String, Option<&fs::Metadata>, tree_sitter::Tree),
+) -> (Option<FileFreshness>, CachedFileMetric) {
     let metadata = fs::metadata(path).ok();
     let _permit =
         super::source_text::source_scan_permit(metadata.as_ref().map_or(0, fs::Metadata::len));
     let mut metric = CachedFileMetric {
         path: path.to_path_buf(),
-        language: language_key(path),
+        language: "unknown",
         loc: 0,
         skipped_reason: None,
         vanished: false,
     };
-    // Only a file whose bytes were read is memoised. A skip or a vanished file
-    // is rechecked on the next scan: a permission change alters neither mtime
-    // nor size, so a memoised failure would outlive the fix.
+    // Only successful reads with a definitive language verdict are memoised.
+    // Read access and grammar availability can change without a file edit.
     let freshness = match read_file_bytes(path) {
         MetricRead::Bytes(bytes) => {
             metric.loc = line_count_bytes(&bytes);
-            metadata
+            let freshness = metadata
                 .as_ref()
-                .map(|metadata| freshness_from_metadata(metadata, Some(&bytes)))
+                .map(|metadata| freshness_from_metadata(metadata, Some(&bytes)));
+            let lang = detect_language_any(path, cfg!(feature = "wasm-grammars"));
+            if lang == Some(LangId::SystemVerilog) && downloaded::ambiguous_hdl_path(path) {
+                let Ok(source) = String::from_utf8(bytes) else {
+                    metric.skipped_reason = Some(ANALYSIS_INCOMPLETE.to_string());
+                    return (None, metric);
+                };
+                let verdict = within_deadline(deadline, || {
+                    downloaded::classify_hdl_source(path, &source).ok()
+                });
+                match verdict {
+                    Some(Some(tree)) => {
+                        metric.language = "systemverilog";
+                        on_hdl(source, metadata.as_ref(), tree);
+                    }
+                    Some(None) => (),
+                    None => {
+                        metric.skipped_reason = Some(ANALYSIS_INCOMPLETE.to_string());
+                        return (None, metric);
+                    }
+                }
+            } else {
+                metric.language = language_key(lang);
+            }
+            freshness
         }
         MetricRead::Skipped(reason) => {
             metric.skipped_reason = Some(reason);
@@ -219,13 +286,65 @@ fn read_file_bytes(path: &Path) -> MetricRead {
     }
 }
 
-/// Symbols come from the session's parse cache, so a file nobody has parsed
-/// yet has no count. `None` keeps that apart from a file with zero symbols.
-fn cached_symbol_count(path: &Path, job: &crate::inspect::InspectJob) -> Option<usize> {
+/// Prefer the session's outline table. On a miss, use the same extractor and
+/// keep each completed table so another request can pick up where this one left off.
+fn symbol_count(
+    path: &Path,
+    job: &crate::inspect::InspectJob,
+    generation: Option<u64>,
+    deadline: Option<Instant>,
+) -> Option<usize> {
     let metadata = fs::metadata(path).ok()?;
-    let mtime = metadata.modified().ok()?;
-    let cache = job.symbol_cache.read().ok()?;
-    cache.symbol_count_if_metadata_matches(path, mtime, metadata.len())
+    let mtime = metadata.modified().unwrap_or(UNIX_EPOCH);
+    let count = job
+        .symbol_cache
+        .read()
+        .ok()?
+        .symbol_count_if_metadata_matches(path, mtime, metadata.len());
+    if let Some(count) = count {
+        return Some(count);
+    }
+    let dynamic = cfg!(feature = "wasm-grammars");
+    if crate::parser::language_for_extension(path).is_none()
+        && crate::parser::dynamic_language_for_extension(path, dynamic).is_none()
+    {
+        // Files without an outline grammar have no navigation symbols.
+        return Some(0);
+    }
+    let parse = || {
+        let _permit = super::source_text::source_scan_permit(metadata.len());
+        if aft_base::work_deadline::expired() {
+            return None;
+        }
+        FileParser::with_symbol_cache_generation(job.symbol_cache.clone(), Some(generation?))
+            .with_dynamic_languages(dynamic)
+            .count_symbols_with_reader(path, read_symbol_source)
+            .ok()
+    };
+    within_deadline(deadline, parse)
+}
+
+fn within_deadline<T>(deadline: Option<Instant>, work: impl FnOnce() -> Option<T>) -> Option<T> {
+    match deadline {
+        Some(deadline) => aft_base::work_deadline::run(deadline, work).ok().flatten(),
+        None => work(),
+    }
+}
+
+fn read_symbol_source(path: &Path) -> std::io::Result<String> {
+    use super::source_text::{read_source_bytes, SourceBytes};
+    use std::io::{Error, ErrorKind};
+
+    match read_source_bytes(path)? {
+        SourceBytes::Bytes(bytes) => {
+            String::from_utf8(bytes).map_err(|error| Error::new(ErrorKind::InvalidData, error))
+        }
+        SourceBytes::TooLarge => Err(Error::new(
+            ErrorKind::InvalidData,
+            super::source_text::TOO_LARGE,
+        )),
+        SourceBytes::Vanished => Err(ErrorKind::NotFound.into()),
+    }
 }
 
 /// Same rule as `source_text::count_lines_bounded`: a trailing newline ends
@@ -265,8 +384,7 @@ fn aggregate_metrics(project_root: &Path, per_file: &[FileMetric]) -> serde_json
     serde_json::json!({
         "files": totals.file_count,
         "symbols": totals.symbol_count,
-        // `symbols` is a lower bound unless every counted file had a current
-        // parse-cache entry.
+        // `symbols` is a lower bound unless every file had a current table.
         "symbols_complete": symbols_counted_files == per_file.len(),
         "symbols_counted_files": symbols_counted_files,
         "loc": totals.loc,
@@ -326,8 +444,8 @@ fn display_path(project_root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn language_key(path: &Path) -> &'static str {
-    match detect_language(path) {
+fn language_key(lang: Option<LangId>) -> &'static str {
+    match lang {
         Some(LangId::TypeScript) => "typescript",
         Some(LangId::Tsx) => "tsx",
         Some(LangId::JavaScript) => "javascript",
@@ -356,6 +474,8 @@ fn language_key(path: &Path) -> &'static str {
         Some(LangId::Php) => "php",
         Some(LangId::Lua) => "lua",
         Some(LangId::Luau) => "luau",
+        Some(LangId::SystemVerilog) => "systemverilog",
+        Some(LangId::Hlsl) => "hlsl",
         Some(LangId::Perl) => "perl",
         Some(LangId::Pascal) => "pascal",
         Some(LangId::R) => "r",
@@ -407,6 +527,25 @@ mod tests {
             (b"a\nb".as_slice(), 2),
         ] {
             assert_eq!(line_count_bytes(content), expected, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn downloaded_grammar_files_count_under_their_own_language() {
+        let expected = if cfg!(feature = "wasm-grammars") {
+            ["hlsl", "luau", "systemverilog"]
+        } else {
+            ["unknown"; 3]
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for (filename, expected) in ["lit.hlsl", "init.luau", "design.sv"]
+            .into_iter()
+            .zip(expected)
+        {
+            let path = dir.path().join(filename);
+            fs::write(&path, "").unwrap();
+            let (_, metric) = scan_file(&path, None, |_, _, _| {});
+            assert_eq!(metric.language, expected, "{filename}");
         }
     }
 
@@ -551,12 +690,90 @@ mod tests {
         fs::write(&present, "fn present() {}\n").unwrap();
         let gone = project.path().join("gone.rs");
         let job = metrics_job(project.path(), vec![present.clone(), gone]);
-        let success = run_metrics_scan_with_memo(&job, &Tier1FileMemo::default())
+        let success = run_metrics_scan_with_memo(&job, &Tier1FileMemo::default(), None)
             .outcome
             .unwrap();
         assert_eq!(success.scanned_files, vec![present]);
         assert_eq!(success.aggregate["files"], 1);
         assert!(success.aggregate.get("skipped_files").is_none());
+    }
+
+    #[cfg(feature = "wasm-grammars")]
+    #[test]
+    fn metrics_skips_ambiguous_hdl_files_with_invalid_utf8() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let paths = [root.join("invalid.v"), root.join("invalid.vh")];
+        for path in &paths {
+            fs::write(path, b"module invalid; //\xff\nendmodule\n").unwrap();
+        }
+        let job = metrics_job(root, paths.to_vec());
+        let result = run_metrics_scan_with_memo(&job, &Tier1FileMemo::default(), None)
+            .outcome
+            .unwrap();
+        assert_eq!(
+            result.aggregate["symbols_complete"], false,
+            "{:?}",
+            result.aggregate
+        );
+        assert!(
+            result.scanned_files.is_empty(),
+            "{:?}",
+            result.scanned_files
+        );
+        assert_eq!(result.aggregate["files"], 0);
+        assert_eq!(result.aggregate["symbols_counted_files"], 0);
+        assert_eq!(
+            result.aggregate["skipped_files"],
+            serde_json::json!([
+                {"file": "invalid.v", "reason": "analysis did not finish"},
+                {"file": "invalid.vh", "reason": "analysis did not finish"},
+            ])
+        );
+    }
+
+    #[test]
+    fn metrics_expired_deadline_names_the_uncounted_file_until_retry() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let warm = root.join("warm.ts");
+        fs::write(&warm, "export function alpha() {}\n").unwrap();
+        let mut job = metrics_job(root, vec![warm]);
+        let memo = Tier1FileMemo::default();
+        let scan = |job: &InspectJob, deadline: Instant| {
+            run_metrics_scan_with_memo(job, &memo, Some(deadline))
+                .outcome
+                .unwrap()
+                .aggregate
+        };
+        let time_left = || Instant::now() + std::time::Duration::from_secs(30);
+        assert_eq!(scan(&job, time_left())["symbols"], 1);
+
+        let cold = root.join("cold.ts");
+        fs::write(
+            &cold,
+            "export function beta() {}\nexport function gamma() {}\n",
+        )
+        .unwrap();
+        job.scope_files.push(cold);
+        let expired = scan(&job, Instant::now());
+        assert_eq!(expired["loc"], 3);
+        assert_eq!(expired["symbols"], 1);
+        assert_eq!(expired["symbols_counted_files"], 1);
+        assert_eq!(expired["symbols_complete"], false);
+        assert_eq!(expired["complete"], false);
+        assert_eq!(expired["skipped_files"][0]["file"], "cold.ts");
+        assert_eq!(
+            expired["skipped_files"][0]["reason"],
+            "analysis did not finish"
+        );
+
+        let retry = scan(&job, time_left());
+        assert_eq!(retry["symbols"], 3);
+        assert_eq!(retry["symbols_complete"], true);
+        assert!(retry.get("skipped_files").is_none());
+        // Even a scan without time to parse can now use both tables.
+        assert_eq!(scan(&job, Instant::now()), retry);
     }
 
     #[cfg(unix)]
@@ -572,7 +789,9 @@ mod tests {
         let job = metrics_job(project.path(), vec![readable.clone(), unreadable.clone()]);
         let memo = Tier1FileMemo::default();
 
-        let success = run_metrics_scan_with_memo(&job, &memo).outcome.unwrap();
+        let success = run_metrics_scan_with_memo(&job, &memo, None)
+            .outcome
+            .unwrap();
         assert_eq!(success.scanned_files, vec![readable.clone()]);
         assert_eq!(success.aggregate["files"], 1);
         assert_eq!(success.aggregate["loc"], 1);
@@ -591,7 +810,9 @@ mod tests {
         // counts its lines.
         fs::remove_file(&unreadable).unwrap();
         fs::write(&unreadable, "a\nb\nc\n").unwrap();
-        let success = run_metrics_scan_with_memo(&job, &memo).outcome.unwrap();
+        let success = run_metrics_scan_with_memo(&job, &memo, None)
+            .outcome
+            .unwrap();
         assert_eq!(success.aggregate["files"], 2);
         assert_eq!(success.aggregate["loc"], 4);
         assert!(success.aggregate.get("skipped_files").is_none());
@@ -613,9 +834,13 @@ mod tests {
         let job = metrics_job(project.path(), files);
         let memo = Tier1FileMemo::default();
 
-        assert!(run_metrics_scan_with_memo(&job, &memo).outcome.is_ok());
+        assert!(run_metrics_scan_with_memo(&job, &memo, None)
+            .outcome
+            .is_ok());
         reset_file_read_count_for_debug(project.path());
-        assert!(run_metrics_scan_with_memo(&job, &memo).outcome.is_ok());
+        assert!(run_metrics_scan_with_memo(&job, &memo, None)
+            .outcome
+            .is_ok());
 
         assert_eq!(
             file_read_count_for_debug(project.path()),

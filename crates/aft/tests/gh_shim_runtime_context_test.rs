@@ -321,6 +321,42 @@ fn write_upstream_gh(bin: &Path) {
     .expect("write fake upstream gh");
 }
 
+fn write_upstream_gh_for_same_repo_rerun(bin: &Path, require_audit: bool) {
+    fs::create_dir_all(bin).expect("create fake upstream bin directory");
+    let (before_reads, write_result) = if require_audit {
+        (
+            "[ -s \"$GH_SHIM_TEST_AUDIT\" ] || exit 74\n",
+            "printf 'audited-operator\\n'\n",
+        )
+    } else {
+        ("", "printf 'r2-passthrough\\n'\n")
+    };
+    // The guard resolves the implicit repository, optionally resolves a job
+    // to its run, and checks that the run's source repository matches.
+    let script = [
+        "#!/bin/sh\n",
+        before_reads,
+        r#"printf '%s\n' "$*" >> "$GH_SHIM_TEST_RECORD"
+case "$*" in
+  'repo view --json nameWithOwner,url')
+    printf '%s\n' '{"nameWithOwner":"cortexkit/aft","url":"https://github.com/cortexkit/aft"}'
+    exit 0 ;;
+  'api repos/cortexkit/aft/actions/jobs/17 --hostname github.com')
+    printf '%s\n' '{"id":17,"run_id":123}'
+    exit 0 ;;
+  'api repos/cortexkit/aft/actions/runs/123 --hostname github.com')
+    printf '%s\n' '{"id":123,"head_repository":{"full_name":"cortexkit/aft"}}'
+    exit 0 ;;
+esac
+"#,
+        write_result,
+        "exit 73\n",
+    ]
+    .concat();
+    test_helpers::executable_cache::write_executable(&bin.join("gh"), script.as_bytes())
+        .expect("write fake upstream gh with same-repository run metadata");
+}
+
 fn write_user_config(config_home: &Path, connection_file: &Path, enabled: Option<bool>) {
     write_config(
         config_home,
@@ -424,6 +460,33 @@ fn assert_status_provenance(report: &Value) {
 
 const TEST_GH_SHIM_TICKET: &str = "00112233445566778899aabbccddeeff";
 
+fn write_speech_start_view(root: &Path, state_home: &Path, version: u64) -> PathBuf {
+    use sha2::Digest;
+
+    let envelope =
+        fs::read(state_home.join("cortexkit/aft/gh-shim/gh-routing-manifest.json")).unwrap();
+    let ticket: Vec<u8> = (0..TEST_GH_SHIM_TICKET.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&TEST_GH_SHIM_TICKET[index..index + 2], 16).unwrap())
+        .collect();
+    let view = root.join("speech-start.json");
+    fs::write(
+        &view,
+        serde_json::to_vec(&json!({
+            "ticket_digest": blake3::derive_key("aft-gh-speech-ticket-v1", &ticket).to_vec(),
+            "policy": {
+                "artifact_id": "gh-routing-manifest",
+                "version": version,
+                "digest": sha2::Sha256::digest(&envelope).to_vec(),
+                "signed_envelope": envelope,
+            },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    view
+}
+
 fn shim_command(
     args: &[&str],
     project: &Path,
@@ -482,6 +545,76 @@ mod environment_secret_stdin;
 
 #[path = "gh_shim/variable_stdin.rs"]
 mod variable_stdin;
+
+#[test]
+fn gh_shim_governed_latch_refuses_bot_commands_across_restarts() {
+    let temp = tempfile::tempdir().expect("create test root");
+    let config = temp.path().join("config");
+    let home = temp.path().join("home");
+    let state = temp.path().join("state");
+    let root = state.join("cortexkit/aft/gh-shim");
+    let project = write_project_repo(temp.path());
+    let upstream = temp.path().join("upstream-bin");
+    let recorder = temp.path().join("upstream-invocations.txt");
+    write_upstream_gh(&upstream);
+    write_user_config(&config, &write_dead_connection_file(temp.path()), None);
+
+    let run = |args: &[&str], ticket: bool| {
+        let mut command =
+            shim_command(args, &project, &config, &state, &home, &upstream, &recorder);
+        if !ticket {
+            command.env_remove("AFT_GH_SHIM_TICKET");
+        }
+        command.output().expect("spawn a new gh shim process")
+    };
+    let write = ["issue", "comment", "42", "--body", "test"];
+    let read = ["issue", "view", "42"];
+    assert_eq!(run(&write, true).status.code(), Some(73));
+    assert_eq!(run(&read, true).status.code(), Some(73));
+
+    write_fresh_manifest_from_fixture(
+        &state,
+        unix_seconds(),
+        include_str!("fixtures/gh_shim/v20-manifest.json"),
+        20,
+    );
+    assert_eq!(run(&["--version"], false).status.code(), Some(73));
+    let marker = root.join("ever-governed");
+    assert!(
+        marker.is_file(),
+        "accepting a signed manifest must latch governance"
+    );
+    let read_with_manifest = run(&read, true);
+    assert_eq!(read_with_manifest.status.code(), Some(73));
+    for entry in fs::read_dir(&root).unwrap().map(Result::unwrap) {
+        if entry.path() != marker {
+            if entry.file_type().unwrap().is_dir() {
+                fs::remove_dir_all(entry.path()).unwrap();
+            } else {
+                fs::remove_file(entry.path()).unwrap();
+            }
+        }
+    }
+    fs::remove_file(&recorder).unwrap();
+
+    let refused = run(&write, true);
+    assert_eq!(refused.status.code(), Some(86));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("gh_shim_manifest_unavailable: GitHub writes are refused because this machine's signed routing manifest is missing or invalid"));
+    let worker_read = shim_command(
+        &read, &project, &config, &state, &home, &upstream, &recorder,
+    )
+    .env_remove("AFT_GH_SHIM_TICKET")
+    .env("AFT_GH_SHIM_WORKER", "1")
+    .output()
+    .expect("spawn a worker read after restart");
+    assert_eq!(worker_read.status.code(), Some(86));
+    assert!(
+        !recorder.exists(),
+        "bot commands went through the operator's gh"
+    );
+    assert_eq!(run(&read, true).status.code(), Some(73));
+    assert_eq!(run(&read, false).status.code(), Some(73));
+}
 
 #[test]
 fn gh_shim_child_override_leaves_operator_state_canary_untouched() {
@@ -1309,9 +1442,75 @@ fn gh_shim_v10_comment_edit_last_is_governed_but_raw_comment_patch_is_unclassifi
 }
 
 #[test]
-fn gh_shim_provisioned_head_operator_admin_bypass_is_audited() {
-    use sha2::Digest;
+fn gh_shim_provisioned_head_runs_local_text_but_worker_version_stays_refused() {
+    let temp = tempfile::tempdir().expect("create test root");
+    let config_home = temp.path().join("config");
+    let state_home = temp.path().join("state");
+    let home = temp.path().join("home");
+    let project = write_project_repo(temp.path());
+    let connection_file = write_dead_connection_file(temp.path());
+    let upstream_bin = temp.path().join("upstream-bin");
+    let recorder = temp.path().join("upstream-invocations.txt");
+    write_upstream_gh(&upstream_bin);
+    write_fresh_v10_manifest(&state_home, unix_seconds(), 10);
+    write_user_config(&config_home, &connection_file, None);
+    let view = write_speech_start_view(temp.path(), &state_home, 10);
+    let shim = |args: &[&str], cwd: &Path| {
+        shim_command(
+            args,
+            cwd,
+            &config_home,
+            &state_home,
+            &home,
+            &upstream_bin,
+            &recorder,
+        )
+    };
 
+    // Outside the project checkout, the shim reaches its last check before running native gh.
+    let worker = shim(&["version"], temp.path())
+        .env_remove("AFT_GH_SPEECH_PROVISIONED")
+        .env_remove("AFT_GH_SPEECH_START_VIEW")
+        .env_remove("AFT_GH_SHIM_TICKET")
+        .env("AFT_GH_SHIM_WORKER", "1")
+        .env("AFT_GH_WORKER_WRITE_POLICY", "1")
+        .output()
+        .expect("spawn worker gh shim");
+    assert_eq!(worker.status.code(), Some(86));
+    assert!(worker.stdout.is_empty());
+    assert_eq!(String::from_utf8_lossy(&worker.stderr), "gh-shim: gh_shim_worker_native_gh: operator gh is not available to worker-marked shells; use governed reads or bot speech\n");
+    assert!(!recorder.exists());
+
+    for args in [
+        &["version"][..],
+        &["--version"][..],
+        &["help", "issue"][..],
+        &["completion", "zsh"][..],
+    ] {
+        let output = shim(args, &project)
+            .env("AFT_GH_SPEECH_PROVISIONED", "1")
+            .env("AFT_GH_SPEECH_START_VIEW", &view)
+            .env_remove("AFT_GH_SHIM_WORKER")
+            .env_remove("AFT_GH_WORKER_WRITE_POLICY")
+            .output()
+            .expect("spawn provisioned head gh shim");
+        assert_eq!(
+            output.status.code(),
+            Some(73),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"r2-passthrough\n");
+        assert!(output.stderr.is_empty(), "{args:?}");
+    }
+    assert_eq!(
+        fs::read_to_string(&recorder).unwrap(),
+        "version\n--version\nhelp issue\ncompletion zsh\n"
+    );
+}
+
+#[test]
+fn gh_shim_provisioned_head_operator_admin_bypass_is_audited() {
     let temp = tempfile::tempdir().expect("create test root");
     let config_home = temp.path().join("config");
     let state_home = temp.path().join("state");
@@ -1326,34 +1525,9 @@ fn gh_shim_provisioned_head_operator_admin_bypass_is_audited() {
     write_user_config(&config_home, &connection_file, None);
 
     let shim_state = state_home.join("cortexkit/aft/gh-shim");
-    let envelope = fs::read(shim_state.join("gh-routing-manifest.json")).unwrap();
-    let ticket: Vec<u8> = (0..TEST_GH_SHIM_TICKET.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(&TEST_GH_SHIM_TICKET[index..index + 2], 16).unwrap())
-        .collect();
-    let view = temp.path().join("speech-start.json");
-    fs::write(
-        &view,
-        serde_json::to_vec(&json!({
-            "ticket_digest": blake3::derive_key("aft-gh-speech-ticket-v1", &ticket).to_vec(),
-            "policy": {
-                "artifact_id": "gh-routing-manifest",
-                "version": 10,
-                "digest": sha2::Sha256::digest(&envelope).to_vec(),
-                "signed_envelope": envelope,
-            },
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
+    let view = write_speech_start_view(temp.path(), &state_home, 10);
     let audit_path = shim_state.join("operator-bypass.jsonl");
-    fs::create_dir_all(&upstream_bin).unwrap();
-    test_helpers::executable_cache::write_executable(
-        &upstream_bin.join("gh"),
-        b"#!/bin/sh\n[ -s \"$GH_SHIM_TEST_AUDIT\" ] || exit 74\nprintf '%s\\n' \"$*\" >> \"$GH_SHIM_TEST_RECORD\"\nprintf 'audited-operator\\n'\nexit 73\n",
-    )
-    .unwrap();
+    write_upstream_gh_for_same_repo_rerun(&upstream_bin, true);
     let commands = [
         ("run rerun", vec!["run", "rerun", "123", "--failed"]),
         ("pr merge", vec!["pr", "merge", "7", "--squash"]),
@@ -1400,7 +1574,12 @@ fn gh_shim_provisioned_head_operator_admin_bypass_is_audited() {
     }
     assert_eq!(
         fs::read_to_string(recorder).unwrap(),
-        "run rerun 123 --failed\npr merge 7 --squash\n"
+        concat!(
+            "repo view --json nameWithOwner,url\n",
+            "api repos/cortexkit/aft/actions/runs/123 --hostname github.com\n",
+            "run rerun --repo github.com/cortexkit/aft 123 --failed\n",
+            "pr merge 7 --squash\n",
+        )
     );
     let audit = fs::read_to_string(audit_path)
         .unwrap()
@@ -1424,7 +1603,7 @@ fn gh_shim_v10_run_rerun_is_operator_bypassed_reads_passthrough_and_cancel_is_re
     let connection_file = write_dead_connection_file(temp.path());
     let upstream_bin = temp.path().join("upstream-bin");
     let recorder = temp.path().join("upstream-invocations.txt");
-    write_upstream_gh(&upstream_bin);
+    write_upstream_gh_for_same_repo_rerun(&upstream_bin, false);
     let now = unix_seconds();
     // The signed test manifest includes `run rerun` and `run cancel`, so this
     // test reaches the code-side review decision instead of failing earlier
@@ -1464,7 +1643,12 @@ fn gh_shim_v10_run_rerun_is_operator_bypassed_reads_passthrough_and_cancel_is_re
     .env("GH_SHIM_BYPASS", "operator")
     .output()
     .expect("spawn operator-bypassed rerun");
-    assert_eq!(rerun_with_bypass.status.code(), Some(73));
+    assert_eq!(
+        rerun_with_bypass.status.code(),
+        Some(73),
+        "{}",
+        String::from_utf8_lossy(&rerun_with_bypass.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&rerun_with_bypass.stdout),
         "r2-passthrough\n"
@@ -1521,7 +1705,14 @@ fn gh_shim_v10_run_rerun_is_operator_bypassed_reads_passthrough_and_cancel_is_re
 
     assert_eq!(
         fs::read_to_string(recorder).expect("read upstream invocation record"),
-        "run rerun 123 --job 17\nrun view 123\nrun watch 123\n"
+        concat!(
+            "repo view --json nameWithOwner,url\n",
+            "api repos/cortexkit/aft/actions/jobs/17 --hostname github.com\n",
+            "api repos/cortexkit/aft/actions/runs/123 --hostname github.com\n",
+            "run rerun --repo github.com/cortexkit/aft 123 --job 17\n",
+            "run view 123\n",
+            "run watch 123\n",
+        )
     );
 }
 
@@ -2077,28 +2268,30 @@ fn shim_invoked_as_gh_skips_its_managed_path_entry_and_execs_upstream_once() {
     )
     .expect("build shim PATH");
 
-    let output = Command::new(shims.join("gh"))
-        .args(["issue", "list"])
-        .current_dir(project)
-        .env("PATH", path)
-        .env("AFT_GH_SHIMS_DIR", &shims)
-        .env(
-            "AFT_GH_SHIM_STATE_DIR",
-            temp.path().join("state/cortexkit/aft/gh-shim"),
-        )
-        .env("GH_SHIM_TEST_RECORD", &recorder)
-        .env("XDG_CONFIG_HOME", temp.path().join("config"))
-        .env("XDG_STATE_HOME", temp.path().join("state"))
-        .env("HOME", temp.path().join("home"))
-        .output()
-        .expect("spawn managed gh entry");
+    for args in [["issue", "list"], ["--help", "--status"]] {
+        let output = Command::new(shims.join("gh"))
+            .args(args)
+            .current_dir(&project)
+            .env("PATH", &path)
+            .env("AFT_GH_SHIMS_DIR", &shims)
+            .env(
+                "AFT_GH_SHIM_STATE_DIR",
+                temp.path().join("state/cortexkit/aft/gh-shim"),
+            )
+            .env("GH_SHIM_TEST_RECORD", &recorder)
+            .env("XDG_CONFIG_HOME", temp.path().join("config"))
+            .env("XDG_STATE_HOME", temp.path().join("state"))
+            .env("HOME", temp.path().join("home"))
+            .output()
+            .expect("spawn managed gh entry");
 
-    assert_eq!(output.status.code(), Some(73));
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "r2-passthrough\n");
-    assert!(output.stderr.is_empty());
+        assert_eq!(output.status.code(), Some(73), "{args:?}: {output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "r2-passthrough\n");
+        assert!(output.stderr.is_empty());
+    }
     assert_eq!(
         fs::read_to_string(recorder).expect("read upstream invocation record"),
-        "issue list\n"
+        "issue list\n--help --status\n"
     );
 }
 
@@ -2763,39 +2956,31 @@ fn gh_shim_cached_unbound_repository_does_not_poison_bound_governed_write() {
     let rung_path = state_home.join("cortexkit/aft/gh-shim/rung-cache.json");
 
     for explicit_target in [false, true] {
-        // A mechanical read reaches determination on an unbound repository;
-        // an unbound write would refuse before it could seed the shared cache.
-        let read = shim_command(
-            &["issue", "list"],
-            &unbound,
-            &config_home,
-            &state_home,
-            &home,
-            &upstream_bin,
-            &recorder,
-        )
-        .output()
-        .expect("spawn unbound read");
-        assert_eq!(
-            read.status.code(),
-            Some(73),
-            "mechanical read passes through"
-        );
-        assert!(
-            recorder.exists(),
-            "mechanical read delegates to upstream gh"
-        );
-        fs::remove_file(&recorder).expect("clear read invocation");
-        let cached: Value = serde_json::from_slice(&fs::read(&rung_path).unwrap()).unwrap();
-        assert_eq!(cached["rung"], "R2");
-        assert_eq!(cached["inputs"]["agent_binding_unavailable"], "failed");
-        assert_eq!(cached["recorded_by_repo_key"], "cortexkit/motor");
-        assert!(unix_seconds().saturating_sub(cached["as_of_unix_secs"].as_u64().unwrap()) < 15);
-
         let mut args = vec!["issue", "comment", "1", "--body", "bound bot comment"];
         if explicit_target {
             args.extend(["--repo", "cortexkit/aft"]);
         }
+        // An unbound read can pass through without recording its governance
+        // state if the 2 s discovery deadline expires on a loaded runner. The
+        // cached_unbound_repository_does_not_poison_bound_governed_write unit
+        // test in aft-github covers persisting R2 for a missing binding. Seed
+        // that record here so each bound write starts with a fresh cache entry
+        // from the other repository.
+        fs::write(
+            &rung_path,
+            serde_json::to_vec(&json!({
+                "rung": "R2",
+                "as_of_unix_secs": unix_seconds(),
+                "inputs": {
+                    "connection_file": "ready",
+                    "agent_binding_unavailable": "failed"
+                },
+                "manifest_version": 1,
+                "recorded_by_repo_key": "cortexkit/motor"
+            }))
+            .expect("serialize unbound R2 rung cache"),
+        )
+        .expect("seed unbound R2 rung cache");
         let output = shim_command(
             &args,
             if explicit_target { &unbound } else { &bound },
@@ -3319,11 +3504,7 @@ fn gh_shim_write_with_an_undeterminable_target_is_refused() {
 }
 
 #[test]
-fn gh_shim_unknown_verbs_on_an_unbound_target_are_refused_and_run_audited_under_the_bypass() {
-    let fixture = UnboundTargetFixture::new();
-    // `codespace create` has no entry in any of the shim's verb tables, and
-    // `agent-task create` stands in for a verb a future gh might add. Neither
-    // is known to be safe, so neither may run as the operator unapproved.
+fn gh_shim_unclassified_built_in_write_on_unbound_target_can_run_audited() {
     let cases: [(&[&str], &str, Option<&str>); 2] = [
         (
             &["codespace", "create", "--repo", "earendil-works/pi"],
@@ -3331,12 +3512,13 @@ fn gh_shim_unknown_verbs_on_an_unbound_target_are_refused_and_run_audited_under_
             Some("earendil-works/pi"),
         ),
         (
-            &["agent-task", "create", "fix the build"],
-            "`agent-task create` has no determinable target repository (no --repo, repository URL or GH_REPO names one, and the working directory has no github.com origin remote), so it cannot be shown to be a bot-bound repository",
+            &["codespace", "create"],
+            "`codespace create` has no determinable target repository (no --repo, repository URL or GH_REPO names one, and the working directory has no github.com origin remote), so it cannot be shown to be a bot-bound repository",
             None,
         ),
     ];
     for (args, subject, repository) in cases {
+        let fixture = UnboundTargetFixture::new();
         let refused = fixture.run(args, &fixture.outside, false);
         assert_eq!(refused.status.code(), Some(86), "{args:?}");
         assert!(refused.stdout.is_empty());
@@ -3358,29 +3540,27 @@ fn gh_shim_unknown_verbs_on_an_unbound_target_are_refused_and_run_audited_under_
         assert_eq!(records.len(), 1);
         assert_eq!(
             audit_action(records[0].clone(), &fixture.outside),
-            json!({ "tuple": format!("{} {}", args[0], args[1]), "repository": repository })
+            json!({"tuple":"codespace create","repository":repository})
         );
-        fs::remove_file(&fixture.recorder).expect("reset the upstream record");
-        fs::remove_file(
-            fixture
-                .state_home
-                .join("cortexkit/aft/gh-shim/operator-bypass.jsonl"),
-        )
-        .expect("reset the audit log");
     }
+}
 
-    // An extension or alias runs code the shim cannot inspect, so running
-    // one on an unbound target is refused the same way.
+#[test]
+fn gh_shim_unrecognized_verbs_and_extension_exec_do_not_run_under_bypass() {
+    let fixture = UnboundTargetFixture::new();
     for args in [
+        &["agent-task", "create", "fix the build"][..],
         &["extension", "exec", "gh-ext", "--repo", "earendil-works/pi"][..],
         &["co", "7", "--repo", "earendil-works/pi"],
     ] {
-        let refused = fixture.run(args, &fixture.outside, false);
-        assert_eq!(refused.status.code(), Some(86), "{args:?}");
-        assert!(String::from_utf8_lossy(&refused.stderr)
-            .starts_with("gh-shim: gh_shim_unbound_target: "));
+        for bypass in [false, true] {
+            let refused = fixture.run(args, &fixture.outside, bypass);
+            assert_eq!(refused.status.code(), Some(86), "{args:?}");
+            assert_eq!(String::from_utf8_lossy(&refused.stderr), "gh-shim: gh_shim_unclassified: the shim only runs recognized built-in gh commands; aliases and extensions are not allowed\n");
+        }
     }
     assert_eq!(fixture.upstream_runs(), None, "upstream gh must not run");
+    assert!(fixture.audit_records().is_empty());
 }
 
 #[test]
@@ -3508,15 +3688,18 @@ fn gh_shim_auth_token_is_refused_in_bound_and_unbound_places_and_runs_audited_un
         );
     }
     for subcommand in ["login", "logout", "refresh", "switch", "setup-git"] {
-        let refused = fixture.run(&["auth", subcommand], &fixture.bound_project, false);
-        assert_eq!(refused.status.code(), Some(86), "auth {subcommand}");
-        assert_eq!(
-            String::from_utf8_lossy(&refused.stderr),
-            operator_credentials_refusal(
-                &format!("auth {subcommand}"),
-                "changes the operator's gh login or git credential configuration"
-            )
-        );
+        for bypass in [false, true] {
+            let refused = fixture.run(&["auth", subcommand], &fixture.bound_project, bypass);
+            assert_eq!(
+                refused.status.code(),
+                Some(86),
+                "auth {subcommand}, bypass={bypass}"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&refused.stderr),
+                "gh-shim: gh_shim_operator_credentials: gh configuration changes are not available through the shim with the operator bypass; ask the operator to manage gh configuration outside the shim\n"
+            );
+        }
     }
     assert_eq!(fixture.upstream_runs(), None, "upstream gh must not run");
     assert!(fixture.audit_records().is_empty());

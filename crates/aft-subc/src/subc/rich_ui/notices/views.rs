@@ -6,7 +6,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::Kind;
-use crate::subc::tool_views::current::{redeclare, with_bash_title};
+use crate::subc::tool_views::current::{
+    redeclare, with_bash_title, CATALOG_DIGEST, PREVIOUS_CATALOG_DIGEST,
+};
 
 #[derive(Deserialize)]
 struct Published {
@@ -19,8 +21,8 @@ static VIEWS: LazyLock<BTreeMap<String, NoticeView>> = LazyLock::new(|| {
     // All notice kinds started with the same schema and templates.
     let mut published: Published =
         serde_json::from_str(include_str!("shipped.json")).expect("committed notice view");
-    redeclare(&mut published.template.row);
-    redeclare(&mut published.template.page);
+    redeclare(&mut published.template.row, PREVIOUS_CATALOG_DIGEST);
+    redeclare(&mut published.template.page, PREVIOUS_CATALOG_DIGEST);
     Kind::ALL
         .into_iter()
         .map(|kind| {
@@ -32,6 +34,11 @@ static VIEWS: LazyLock<BTreeMap<String, NoticeView>> = LazyLock::new(|| {
                 update_terminal_templates(&mut template, matches!(kind, Kind::Finished));
                 revision += 1;
             }
+            // Each catalog migration gets its own revision, even when the
+            // notice source stays the same.
+            redeclare(&mut template.row, CATALOG_DIGEST);
+            redeclare(&mut template.page, CATALOG_DIGEST);
+            revision += 3;
             let view = NoticeView::new(
                 NoticeViewDefinition::new(
                     kind.name(),

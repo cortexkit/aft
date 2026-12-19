@@ -1,4 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+
+pub(crate) mod capture;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -6,7 +8,7 @@ use serde::Serialize;
 use super::url_resolution::resolve_file_or_url;
 use crate::commands::read::{handle_github_zoom, is_github_read_target};
 use crate::commands::symbol_render::{
-    build_container_outline, might_have_container_members, qualified_symbol_name,
+    build_container_outline, might_have_container_members, qualified_symbol_name_with_separator,
     render_container_member_menu, should_return_member_menu, symbol_kind_string,
 };
 use crate::context::AppContext;
@@ -18,6 +20,10 @@ use crate::protocol::{RawRequest, Response};
 use crate::revision_read::RevisionSession;
 use crate::symbols::{Range, Symbol, SymbolKind, SymbolMatch};
 use crate::url_fetch::is_http_url;
+
+mod declaration_name;
+mod definition_hint;
+mod swift;
 
 /// A reference to a called/calling function.
 #[derive(Debug, Clone, Serialize)]
@@ -134,6 +140,7 @@ struct ZoomAnalysisMemo {
     // Use the same key as the read cache. Two aliases may have been read at
     // different times, so never use a tree from another source snapshot.
     json: HashMap<String, JsonZoomParse>,
+    swift_trees: HashMap<String, tree_sitter::Tree>,
 }
 
 type JsonZoomParse = Result<(tree_sitter::Tree, LangId), crate::error::AftError>;
@@ -306,7 +313,15 @@ fn resolve_zoom_file(
 
     #[cfg(test)]
     ZOOM_FILE_READS.with(|count| count.set(count.get() + 1));
-    let source = crate::bounded_io::read_to_string(&path).map_err(|error| {
+    crate::parser::downloaded::check_file_size(&path).map_err(|error| {
+        crate::data_layer::grammar::error_response_for_path(&req.id, &error, &path)
+    })?;
+    let read = if crate::grammar::manifest_for_path(&path).is_some() {
+        crate::parser::read_source(&path)
+    } else {
+        crate::bounded_io::read_to_string(&path)
+    };
+    let source = read.map_err(|error| {
         Response::error(
             &req.id,
             "file_not_found",
@@ -467,6 +482,7 @@ fn zoom_target_symbol_names(
     // A fetched URL's cache path carries its actual document language. Parsing
     // before resolution would split comma-bearing headings at extensionless URLs.
     let (path, _) = &memo.files[file];
+    capture::resolved_target(path);
     let names = parse_zoom_symbol_names(&target_req.params, detect_language(path))?;
     if names.is_empty() {
         return Err(Response::error(
@@ -512,13 +528,16 @@ fn handle_zoom_targets(
         ..ZoomTargetMemo::default()
     };
     for (index, target) in targets.iter().enumerate() {
+        capture::batch_target(index, target, entries.len());
         match zoom_target_fields(target, index) {
             Ok((file, symbols, target_label)) => {
                 any_usable = true;
                 match zoom_target_symbol_names(req, ctx, file, symbols, &mut memo) {
                     Ok(names) => {
+                        capture::parsed(file, &names);
                         crate::run_tool_call::read_trace::note_symbols(names.len());
                         for name in names {
+                            capture::leaf(entries.len());
                             let mut response = zoom_one_target_response(
                                 req,
                                 ctx,
@@ -597,6 +616,7 @@ fn handle_zoom_targets(
                 }));
             }
         }
+        capture::batch_target_end(entries.len());
     }
     if !any_usable {
         if let Some(message) = first_refusal {
@@ -656,7 +676,9 @@ fn same_file_zoom_targets(req: &RawRequest, file: &str) -> Vec<serde_json::Value
 /// signature text stays intact.
 pub fn handle_zoom(req: &RawRequest, ctx: &AppContext) -> Response {
     let _fetch_temp = super::url_resolution::FetchTempScope::enter();
-    super::url_output::cap_zoom_response(req, ctx, handle_zoom_inner(req, ctx))
+    capture::run(req, ctx, || {
+        super::url_output::cap_zoom_response(req, ctx, handle_zoom_inner(req, ctx))
+    })
 }
 
 fn handle_zoom_inner(req: &RawRequest, ctx: &AppContext) -> Response {
@@ -709,6 +731,7 @@ fn handle_zoom_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     };
     let mut response =
         finalize_zoom_read_paths(req, ctx, zoom_at(req, ctx, Some(&session)), Some(&session));
+    capture::use_logical_paths(&session);
     session.annotate(&mut response);
     response
 }
@@ -723,15 +746,7 @@ fn finalize_zoom_read_paths(
     mut response: Response,
     revision: Option<&RevisionSession>,
 ) -> Response {
-    let excluded: HashSet<PathBuf> = req
-        .params
-        .get("_exclude_read_paths")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
-        .map(PathBuf::from)
-        .collect();
+    let excluded = excluded_read_paths(req).collect();
     let manifest_paths = super::read_manifest::ReadManifestPaths::for_context(ctx);
     match finalize_zoom_read_data(
         req,
@@ -744,6 +759,16 @@ fn finalize_zoom_read_paths(
         Ok(_) => response,
         Err(refusal) => refusal,
     }
+}
+
+fn excluded_read_paths(req: &RawRequest) -> impl Iterator<Item = PathBuf> + '_ {
+    req.params
+        .get("_exclude_read_paths")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(PathBuf::from)
 }
 
 fn finalize_zoom_read_data(
@@ -898,6 +923,7 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
             );
         }
     };
+    capture::single_target(file);
 
     if is_github_read_target(file) {
         if revision.is_some() {
@@ -907,6 +933,7 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
             Ok(selector) => selector,
             Err(response) => return response,
         };
+        capture::selector(&selector);
         crate::run_tool_call::read_trace::note_symbols(1);
         return handle_github_zoom(req, ctx, file, &selector);
     }
@@ -927,6 +954,7 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
         Ok(file) => file,
         Err(resp) => return resp,
     };
+    capture::resolved_target(&path);
 
     if is_http_url(file)
         && detect_language(&path) == Some(LangId::Json)
@@ -1000,6 +1028,7 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
                 );
             }
 
+            capture::line_range(start, end);
             let content = lines[start_idx..=end_idx].join("\n");
             crate::run_tool_call::read_trace::note_symbols(0);
             let ctx_start = start_idx.saturating_sub(context_lines);
@@ -1066,6 +1095,7 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
         Ok(names) => names,
         Err(resp) => return resp,
     };
+    capture::parsed(file, &symbol_names);
     crate::run_tool_call::read_trace::note_symbols(symbol_names.len());
 
     if symbol_names.is_empty() {
@@ -1174,13 +1204,12 @@ fn outline_symbol_name(symbol: &Symbol, is_heading: bool) -> String {
 /// tokens without adding addressability - the long-standing suggestion
 /// contract strips it.
 fn format_outline_symbol_labeled(symbol: &Symbol, is_heading: bool) -> String {
+    format_outline_selector(symbol, &outline_symbol_name(symbol, is_heading))
+}
+
+fn format_outline_selector(symbol: &Symbol, name: &str) -> String {
     let start = symbol.range.start_line.saturating_add(1);
     let end = symbol.range.end_line.saturating_add(1).max(start);
-    let name = if is_heading {
-        normalize_heading_label(&symbol.name)
-    } else {
-        symbol.name.clone()
-    };
     format!("`{name}` (lines {start}-{end})")
 }
 
@@ -1189,6 +1218,7 @@ fn nearest_outline_symbols(
     all_symbols: &[Symbol],
     is_heading: bool,
     k: usize,
+    preferred: Vec<(&Symbol, String)>,
 ) -> Vec<String> {
     let normalized_query = if is_heading {
         normalize_heading_label(query)
@@ -1199,20 +1229,26 @@ fn nearest_outline_symbols(
         return Vec::new();
     }
 
-    let candidates: Vec<(&Symbol, String)> = all_symbols
-        .iter()
-        .filter(|symbol| !is_heading || symbol.kind == SymbolKind::Heading)
-        .map(|symbol| (symbol, outline_symbol_name(symbol, is_heading)))
-        .filter(|(_, name)| !name.is_empty())
-        .collect();
-    let available: Vec<String> = candidates.iter().map(|(_, name)| name.clone()).collect();
-    let names = suggest_close_symbols(&normalized_query, &available, k);
+    let (candidates, names) = if preferred.is_empty() {
+        let candidates: Vec<_> = all_symbols
+            .iter()
+            .filter(|symbol| !is_heading || symbol.kind == SymbolKind::Heading)
+            .map(|symbol| (symbol, outline_symbol_name(symbol, is_heading)))
+            .filter(|(_, name)| !name.is_empty())
+            .collect();
+        let available: Vec<_> = candidates.iter().map(|(_, name)| name.clone()).collect();
+        let names = suggest_close_symbols(&normalized_query, &available, k);
+        (candidates, names)
+    } else {
+        let names = preferred.iter().map(|(_, name)| name.clone()).collect();
+        (preferred, names)
+    };
     let mut suggestions = Vec::with_capacity(names.len());
 
     for name in names {
         for (symbol, candidate_name) in &candidates {
             if candidate_name == &name {
-                let rendered = format_outline_symbol_labeled(symbol, is_heading);
+                let rendered = format_outline_selector(symbol, candidate_name);
                 if !suggestions.contains(&rendered) {
                     suggestions.push(rendered);
                 }
@@ -1261,27 +1297,99 @@ fn closest_outline_symbol<'a>(
         })
 }
 
-fn symbol_not_found_message(symbol_name: &str, all_symbols: &[Symbol], is_heading: bool) -> String {
+fn preferred_declaration_suggestions<'a>(
+    query: &str,
+    all_symbols: &'a [Symbol],
+    lang: Option<LangId>,
+    swift_root: Option<tree_sitter::Node<'_>>,
+    source: &str,
+) -> Vec<(&'a Symbol, String)> {
+    let Some(lang @ (LangId::Rust | LangId::TypeScript | LangId::Tsx | LangId::Swift)) = lang
+    else {
+        return Vec::new();
+    };
+    let query = split_zoom_line_anchor(query).0;
+    let name = declaration_name::strip_prefix(query, Some(lang)).unwrap_or(query);
+    let Some(declaration) = declaration_name::parse(name).filter(|d| d.parameters.is_some()) else {
+        return Vec::new();
+    };
+    let base = declaration.member().replace("::", ".");
+    let mut candidates: Vec<_> = all_symbols
+        .iter()
+        .filter_map(|symbol| {
+            let qualified = qualified_symbol_name_with_separator(symbol, ".");
+            let name =
+                outline_owner_alias(symbol, lang).map(|owner| format!("{owner}.{}", symbol.name));
+            if lang == LangId::Swift {
+                if base != symbol.name
+                    && base != qualified
+                    && name.as_deref() != Some(base.as_str())
+                {
+                    return None;
+                }
+                let node = swift::declaration(swift_root?, source, symbol)?;
+                return Some((symbol, swift::format_selector(source, node, &qualified)?));
+            }
+            let matches_member = base == symbol.name
+                || base
+                    .strip_suffix(&symbol.name)
+                    .is_some_and(|owner| owner.ends_with('.'));
+            if matches_member && matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method) {
+                Some((symbol, name.unwrap_or(qualified)))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut counts = HashMap::new();
+    for (_, name) in &candidates {
+        *counts.entry(name.clone()).or_insert(0usize) += 1;
+    }
+    for (symbol, name) in &mut candidates {
+        if lang != LangId::Swift || counts[name.as_str()] > 1 {
+            *name = format!("{name}#L{}", symbol.range.start_line.saturating_add(1));
+        }
+    }
+    candidates
+}
+
+fn symbol_not_found_message(
+    symbol_name: &str,
+    all_symbols: &[Symbol],
+    is_heading: bool,
+    preferred: Vec<(&Symbol, String)>,
+    definition_hint: impl FnOnce() -> Option<String>,
+) -> String {
     let item_label = if is_heading { "heading" } else { "symbol" };
     let suggestions = nearest_outline_symbols(
         symbol_name,
         all_symbols,
         is_heading,
         MAX_ZOOM_SYMBOL_SUGGESTIONS,
+        preferred,
     );
+    let definition_hint = definition_hint();
     if !suggestions.is_empty() {
         let outline_label = if is_heading {
             "document outline"
         } else {
             "file outline"
         };
-        return deterministic_zoom_refusal(
+        let similar_names = deterministic_zoom_refusal(
             format!("{item_label} '{symbol_name}' not found"),
             &format!(
                 "Choose one of these names from the {outline_label}: {}.",
                 suggestions.join(", ")
             ),
         );
+        return match definition_hint {
+            Some(hint) => format!("{hint}\n{similar_names}"),
+            None => similar_names,
+        };
+    }
+
+    if let Some(hint) = definition_hint {
+        return hint;
     }
 
     let symbol_count = all_symbols
@@ -1329,8 +1437,8 @@ fn parse_stringified_symbol_array(raw: &str) -> Option<Vec<String>> {
 
 /// Normalize `symbol` / `symbols` into one or more lookup names.
 ///
-/// For code files, a string is split at top-level commas and whitespace. Separators
-/// inside a signature's parentheses, brackets, or generic arguments stay intact.
+/// For code files, a string is split at top-level commas and whitespace. A
+/// declaration's prefix and groups within its signature stay intact.
 /// A pasted menu entry keeps only its selector before lookup. Markdown/HTML headings
 /// keep the full string (headings may contain spaces).
 fn parse_zoom_symbol_names(
@@ -1380,14 +1488,14 @@ fn parse_zoom_symbol_names(
         return Ok(vec![trimmed.to_string()]);
     }
 
-    Ok(split_zoom_symbol_list(raw))
+    Ok(split_zoom_symbol_list(raw, lang))
 }
 
-fn split_zoom_symbol_list(raw: &str) -> Vec<String> {
+fn split_zoom_symbol_list(raw: &str, lang: Option<LangId>) -> Vec<String> {
     let Some(raw) = normalize_zoom_symbol_entry(raw) else {
         return Vec::new();
     };
-    split_zoom_symbol_string(&raw)
+    declaration_name::split_symbol_string(&raw, lang)
         .iter()
         .filter_map(|name| normalize_zoom_symbol_entry(name))
         .collect()
@@ -1407,44 +1515,6 @@ fn normalize_zoom_symbol_entry(raw: &str) -> Option<String> {
     (!entry.is_empty()).then(|| entry.to_string())
 }
 
-fn split_zoom_symbol_string(raw: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut start = None;
-    let (mut parentheses, mut brackets, mut angles) = (0usize, 0usize, 0usize);
-
-    for (index, ch) in raw.char_indices() {
-        let nested = parentheses > 0 || brackets > 0 || angles > 0;
-        if !nested && (ch == ',' || ch.is_whitespace()) {
-            if let Some(segment_start) = start.take() {
-                let name = raw[segment_start..index].trim();
-                if !name.is_empty() {
-                    names.push(name.to_string());
-                }
-            }
-            continue;
-        }
-
-        start.get_or_insert(index);
-        match ch {
-            '(' => parentheses += 1,
-            ')' => parentheses = parentheses.saturating_sub(1),
-            '[' => brackets += 1,
-            ']' => brackets = brackets.saturating_sub(1),
-            '<' => angles += 1,
-            '>' => angles = angles.saturating_sub(1),
-            _ => {}
-        }
-    }
-
-    if let Some(segment_start) = start {
-        let name = raw[segment_start..].trim();
-        if !name.is_empty() {
-            names.push(name.to_string());
-        }
-    }
-    names
-}
-
 fn zoom_batch_symbols(
     req: &RawRequest,
     ctx: &AppContext,
@@ -1461,6 +1531,7 @@ fn zoom_batch_symbols(
     let mut analysis = ZoomAnalysisMemo::default();
 
     for name in symbol_names {
+        capture::leaf(entries.len());
         let resp = zoom_one_symbol(
             req,
             ctx,
@@ -1595,7 +1666,7 @@ fn zoom_one_symbol_inner(
 ) -> Response {
     // Keep raw heading labels for outline display. Zoom resolves heading names in tiers:
     // exact raw text, normalized text, case-insensitive normalized text, then anchor slugs.
-    // Code symbols continue through the provider's exact resolver.
+    // Code lookups start with the provider's symbol names.
     let lang = detect_language(path);
     let is_heading = is_heading_zoom_language(lang);
 
@@ -1619,10 +1690,18 @@ fn zoom_one_symbol_inner(
         );
     }
 
-    if let Err(error) = crate::data_layer::grammar::prepare(ctx, path) {
+    if let Err(error) = crate::data_layer::grammar::prepare_for_read(ctx, path) {
         return crate::data_layer::grammar::error_response_for_path(&req.id, &error, path);
     }
-    let matches = match resolve_zoom_symbol(ctx.provider(), path, symbol_name, is_heading) {
+    let matches = match resolve_zoom_symbol(
+        ctx.provider(),
+        path,
+        symbol_name,
+        lang,
+        source,
+        file,
+        analysis,
+    ) {
         Ok(matches) => matches,
         Err(e) => return crate::data_layer::grammar::error_response_for_path(&req.id, &e, path),
     };
@@ -1644,20 +1723,63 @@ fn zoom_one_symbol_inner(
             .map(|candidate| PathBuf::from(&candidate.file)),
     );
     if matches.len() > 1 {
-        let suggestions = ambiguous_symbol_selectors(&matches);
+        let separator = match crate::data_layer::grammar::downloaded_language(path) {
+            Some("systemverilog") => "::",
+            _ => ".",
+        };
+        let names = ambiguous_symbol_selectors(&matches, lang, symbol_name, separator);
+        let mut suggestions = Vec::with_capacity(names.len());
+        for (candidate, name) in matches.iter().zip(names) {
+            let mut selector = name;
+            let selectable = loop {
+                let resolved = match resolve_zoom_symbol(
+                    ctx.provider(),
+                    path,
+                    &selector,
+                    lang,
+                    source,
+                    file,
+                    analysis,
+                ) {
+                    Ok(resolved) => resolved,
+                    Err(e) => {
+                        return crate::data_layer::grammar::error_response_for_path(
+                            &req.id, &e, path,
+                        )
+                    }
+                };
+                if resolved.len() == 1
+                    && resolved[0].file == candidate.file
+                    && resolved[0].symbol.range == candidate.symbol.range
+                {
+                    break true;
+                }
+                if split_zoom_line_anchor(&selector).1.is_some() {
+                    break false;
+                }
+                selector = format!(
+                    "{selector}#L{}",
+                    candidate.symbol.range.start_line.saturating_add(1)
+                );
+            };
+            suggestions.push(selectable.then_some(selector));
+        }
         let content = render_ambiguous_symbol_menu(symbol_name, &matches, &suggestions);
         let candidates = matches
             .iter()
             .zip(suggestions.iter())
             .map(|(candidate, selector)| {
                 let sym = &candidate.symbol;
-                serde_json::json!({
+                let mut value = serde_json::json!({
                     "name": sym.name.clone(),
-                    "qualified_name": selector,
                     "kind": symbol_kind_string(&sym.kind),
                     "range": sym.range.clone(),
                     "signature": sym.signature.clone(),
-                })
+                });
+                if let Some(selector) = selector {
+                    value["qualified_name"] = serde_json::json!(selector);
+                }
+                value
             })
             .collect::<Vec<_>>();
 
@@ -1681,7 +1803,29 @@ fn zoom_one_symbol_inner(
             path,
             cfg!(feature = "wasm-grammars"),
         ) {
-            Ok(all_symbols) => symbol_not_found_message(symbol_name, &all_symbols, is_heading),
+            Ok(all_symbols) => {
+                let swift_root = analysis
+                    .swift_trees
+                    .get(file)
+                    .map(tree_sitter::Tree::root_node);
+                let preferred = preferred_declaration_suggestions(
+                    symbol_name,
+                    &all_symbols,
+                    lang,
+                    swift_root,
+                    source,
+                );
+                symbol_not_found_message(symbol_name, &all_symbols, is_heading, preferred, || {
+                    // This index describes the working checkout, not a URL or Git revision.
+                    if is_heading
+                        || is_http_url(file)
+                        || crate::revision_read::requested_ref(req).is_some()
+                    {
+                        return None;
+                    }
+                    definition_hint::for_miss(req, ctx, path, symbol_name, content_files)
+                })
+            }
             Err(error) if crate::data_layer::grammar::is_grammar_error(&error) => {
                 return crate::data_layer::grammar::error_response_for_path(&req.id, &error, path)
             }
@@ -1699,6 +1843,7 @@ fn zoom_one_symbol_inner(
 
     // When re-export following resolved to a different file, re-read that file's lines.
     let resolved_file_path = std::path::Path::new(&matches[0].file);
+    capture::followed_path(path, resolved_file_path);
     let resolved_source = if resolved_file_path != path {
         std::fs::read_to_string(resolved_file_path).ok()
     } else {
@@ -1731,7 +1876,12 @@ fn zoom_one_symbol_inner(
         let zoom_enabled = ctx.tool_enabled("aft_zoom");
         let menu = format!(
             "{}. {} Pick one of the listed member names and {} it for its body.",
-            render_container_member_menu(target, container_outline.as_ref().unwrap(), zoom_enabled,),
+            render_container_member_menu(
+                target,
+                container_outline.as_ref().unwrap(),
+                zoom_enabled,
+                resolved_lang
+            ),
             RETRY_UNCHANGED_ZOOM_MESSAGE,
             if zoom_enabled { "zoom" } else { "read" },
         );
@@ -2015,13 +2165,18 @@ fn empty_annotations() -> serde_json::Value {
 fn render_ambiguous_symbol_menu(
     symbol_name: &str,
     matches: &[SymbolMatch],
-    suggestions: &[String],
+    suggestions: &[Option<String>],
 ) -> String {
     let mut lines = vec![format!(
-        "symbol '{symbol_name}' is ambiguous ({} candidates) and cannot choose a body. {} Pick one of these qualified names and pass the backticked name as `symbols`:",
+        "symbol '{symbol_name}' is ambiguous ({} candidates) and cannot choose a body. {}",
         suggestions.len(),
         RETRY_UNCHANGED_ZOOM_MESSAGE,
     )];
+    if suggestions.iter().any(Option::is_some) {
+        lines[0].push_str(
+            " Pick one of these qualified names and pass the backticked name as `symbols`:",
+        );
+    }
 
     for (candidate, selector) in matches.iter().zip(suggestions) {
         let signature = candidate
@@ -2032,19 +2187,36 @@ fn render_ambiguous_symbol_menu(
             .unwrap_or(&candidate.symbol.name);
         let start_line = candidate.symbol.range.start_line.saturating_add(1);
         let end_line = candidate.symbol.range.end_line.saturating_add(1);
-        lines.push(format!(
-            "- `{selector}` — {signature} (lines {start_line}-{end_line})"
-        ));
+        if let Some(selector) = selector {
+            lines.push(format!(
+                "- `{selector}` — {signature} (lines {start_line}-{end_line})"
+            ));
+        } else {
+            lines.push(format!("- {signature} (lines {start_line}-{end_line})"));
+        }
     }
 
     lines.join("\n")
 }
 
-fn ambiguous_symbol_selectors(matches: &[SymbolMatch]) -> Vec<String> {
+fn ambiguous_symbol_selectors(
+    matches: &[SymbolMatch],
+    lang: Option<LangId>,
+    query: &str,
+    separator: &str,
+) -> Vec<String> {
     let qualified_names = matches
         .iter()
-        .map(|candidate| qualified_symbol_name(&candidate.symbol))
+        .map(|candidate| ambiguity_qualified_name(&candidate.symbol, lang, separator))
         .collect::<Vec<_>>();
+    // Dropping a Swift argument filter or resolving an outline owner alias can
+    // admit additional declarations on retry, even if the name is unique here.
+    let needs_anchor = (lang == Some(LangId::Swift) && query.contains('('))
+        || lang.is_some_and(|lang| {
+            matches
+                .iter()
+                .any(|m| outline_owner_alias(&m.symbol, lang).is_some())
+        });
     let mut counts = HashMap::new();
     for name in &qualified_names {
         *counts.entry(name.clone()).or_insert(0usize) += 1;
@@ -2054,7 +2226,7 @@ fn ambiguous_symbol_selectors(matches: &[SymbolMatch]) -> Vec<String> {
         .iter()
         .zip(qualified_names)
         .map(|(candidate, name)| {
-            if counts[name.as_str()] > 1 {
+            if needs_anchor || counts[name.as_str()] > 1 {
                 format!(
                     "{name}#L{}",
                     candidate.symbol.range.start_line.saturating_add(1)
@@ -2064,6 +2236,15 @@ fn ambiguous_symbol_selectors(matches: &[SymbolMatch]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+fn ambiguity_qualified_name(symbol: &Symbol, lang: Option<LangId>, separator: &str) -> String {
+    if lang == Some(LangId::Rust) {
+        if let Some(parent) = rust_outline_impl_parent(symbol) {
+            return format!("{parent}.{}", symbol.name);
+        }
+    }
+    qualified_symbol_name_with_separator(symbol, separator)
 }
 
 #[cfg(test)]
@@ -2163,16 +2344,185 @@ fn resolve_zoom_symbol(
     provider: &dyn LanguageProvider,
     path: &Path,
     query: &str,
-    is_heading: bool,
+    lang: Option<LangId>,
+    source: &str,
+    file: &str,
+    analysis: &mut ZoomAnalysisMemo,
 ) -> Result<Vec<SymbolMatch>, crate::error::AftError> {
     let (name, anchor_line) = split_zoom_line_anchor(query);
-    let matches = if is_heading {
-        resolve_heading_symbols(provider, path, name)?
-    } else if crate::data_layer::grammar::downloaded_language(path).is_some() {
+    if is_heading_zoom_language(lang) {
+        let mut matches = resolve_heading_symbols(provider, path, name)?;
+        retain_zoom_line(&mut matches, anchor_line);
+        return Ok(matches);
+    }
+
+    let downloaded = crate::data_layer::grammar::downloaded_language(path);
+    // Swift argument labels can identify a method even when a same-line
+    // top-level function is an exact match for the unqualified base name.
+    let defer_exact = lang == Some(LangId::Swift) && name.contains('(');
+    let lookup_exact = |name: &str| {
+        let matches = resolve_code_zoom_name(provider, path, name, lang, downloaded, anchor_line)?;
+        Ok::<_, crate::error::AftError>(if defer_exact {
+            matches
+        } else {
+            prefer_exact_qualified_name(matches, name, lang, anchor_line)
+        })
+    };
+    let lookup = |name: &str| {
+        let mut matches = lookup_exact(name)?;
+        // Only the owner path takes part; generic and parameter text keep
+        // their separators.
+        let owner_name = name.find(['(', '<']).map_or(name, |end| &name[..end]);
+        // The built-in provider matches all-dot or all-`::` names. Retry
+        // mixed separators (and downloaded grammars) with dotted owners.
+        if matches.is_empty()
+            && owner_name.contains("::")
+            && (downloaded.is_some() || owner_name.contains('.'))
+        {
+            let dotted = format!(
+                "{}{}",
+                owner_name.replace("::", "."),
+                &name[owner_name.len()..]
+            );
+            matches = lookup_exact(&dotted)?;
+        }
+        Ok::<_, crate::error::AftError>(matches)
+    };
+
+    let mut matches = lookup(name)?;
+    if !matches.is_empty() {
+        return Ok(matches);
+    }
+    let name = if let Some(signature) = declaration_name::strip_prefix(name, lang) {
+        matches = lookup(signature)?;
+        if !matches.is_empty() {
+            return Ok(matches);
+        }
+        signature
+    } else {
+        name
+    };
+    // Every retry keeps the requested member: the last segment before the
+    // parameter list. A name that cannot be split that way gets no retry,
+    // because a cut in the wrong place could look up the member's owner.
+    let Some(declared) = declaration_name::parse(name) else {
+        return Ok(matches);
+    };
+    let without_generics = declared.without_generics();
+    if without_generics != name {
+        matches = lookup(&without_generics)?;
+        if !matches.is_empty() {
+            return Ok(matches);
+        }
+    }
+
+    let base = declared.member();
+    let swift_arguments = declared
+        .parameters
+        .filter(|_| lang == Some(LangId::Swift))
+        .map(|parameters| &parameters[1..]);
+    if let Some(text) = swift_arguments {
+        matches = lookup(base)?;
+        if matches.is_empty() {
+            return Ok(matches);
+        }
+        // Pasted text can distinguish overloads that have the same labels.
+        // Only discard that detail if no declaration matches the literal prefix.
+        if let Some(prefix) = swift::signature_prefix(text) {
+            let root = swift_zoom_tree(analysis, file, path, source)?.root_node();
+            let literal: Vec<_> = matches
+                .iter()
+                .filter(|candidate| {
+                    swift::declaration(root, source, &candidate.symbol)
+                        .is_some_and(|node| swift::matches_signature_prefix(source, node, prefix))
+                })
+                .cloned()
+                .collect();
+            if !literal.is_empty() {
+                return Ok(prefer_exact_qualified_name(
+                    literal,
+                    base,
+                    lang,
+                    anchor_line,
+                ));
+            }
+        }
+        if let Some(arguments) = swift::parse_selector(base, text) {
+            if arguments.is_empty_prefix() {
+                return Ok(prefer_exact_qualified_name(
+                    matches,
+                    base,
+                    lang,
+                    anchor_line,
+                ));
+            }
+            let root = swift_zoom_tree(analysis, file, path, source)?.root_node();
+            let declarations = matches.iter().filter_map(|candidate| {
+                swift::declaration(root, source, &candidate.symbol).map(|node| (candidate, node))
+            });
+            let selected: Vec<_> = declarations
+                .clone()
+                .filter(|(_, node)| arguments.matches(source, *node))
+                .map(|(candidate, _)| candidate.clone())
+                .collect();
+            if !selected.is_empty() {
+                return Ok(prefer_exact_qualified_name(
+                    selected,
+                    base,
+                    lang,
+                    anchor_line,
+                ));
+            }
+            if arguments.allows_base_fallback() {
+                return Ok(prefer_exact_qualified_name(
+                    matches,
+                    base,
+                    lang,
+                    anchor_line,
+                ));
+            }
+            // A wrong label can still identify one in-file declaration by its
+            // name. Don't choose between overloads or return a same-named property.
+            if anchor_line.is_none() {
+                let mut in_file =
+                    declarations.filter(|(candidate, _)| Path::new(&candidate.file) == path);
+                if let (Some((only, _)), None) = (in_file.next(), in_file.next()) {
+                    return Ok(vec![only.clone()]);
+                }
+            }
+            return Ok(selected);
+        }
+        return Ok(prefer_exact_qualified_name(
+            matches,
+            base,
+            lang,
+            anchor_line,
+        ));
+    }
+
+    if base == name || base == without_generics {
+        return Ok(matches);
+    }
+    lookup(base)
+}
+
+fn resolve_code_zoom_name(
+    provider: &dyn LanguageProvider,
+    path: &Path,
+    name: &str,
+    lang: Option<LangId>,
+    downloaded: Option<&str>,
+    anchor_line: Option<u32>,
+) -> Result<Vec<SymbolMatch>, crate::error::AftError> {
+    let mut matches = if let Some(language) = downloaded {
         crate::parser::list_symbols_shared(provider, path, true)?
             .iter()
             .filter(|symbol| {
                 symbol.name == name
+                    || (language == "systemverilog"
+                        && symbol.scope_chain.iter().try_fold(name, |rest, scope| {
+                            rest.strip_prefix(scope.as_str())?.strip_prefix("::")
+                        }) == Some(symbol.name.as_str()))
                     || symbol.parent.as_ref().is_some_and(|parent| {
                         format!("{parent}.{}", symbol.name) == name
                             || format!("{parent}:{}", symbol.name) == name
@@ -2190,14 +2540,94 @@ fn resolve_zoom_symbol(
             result => result?,
         }
     };
-    Ok(if let Some(line) = anchor_line {
-        matches
-            .into_iter()
-            .filter(|candidate| candidate.symbol.range.start_line.saturating_add(1) == line)
-            .collect()
-    } else {
-        matches
+    if let Some(lang @ (LangId::Rust | LangId::Swift)) = lang {
+        add_outline_owner_matches(provider, path, name, lang, &mut matches)?;
+    }
+    retain_zoom_line(&mut matches, anchor_line);
+    Ok(matches)
+}
+
+fn prefer_exact_qualified_name(
+    mut matches: Vec<SymbolMatch>,
+    name: &str,
+    lang: Option<LangId>,
+    anchor_line: Option<u32>,
+) -> Vec<SymbolMatch> {
+    if anchor_line.is_some() && matches.len() > 1 {
+        let mut exact = matches.iter().enumerate().filter(|(_, candidate)| {
+            ambiguity_qualified_name(&candidate.symbol, lang, ".") == name
+                || ambiguity_qualified_name(&candidate.symbol, lang, "::") == name
+        });
+        if let (Some((index, _)), None) = (exact.next(), exact.next()) {
+            return vec![matches.swap_remove(index)];
+        }
+    }
+    matches
+}
+
+fn retain_zoom_line(matches: &mut Vec<SymbolMatch>, anchor_line: Option<u32>) {
+    if let Some(line) = anchor_line {
+        matches.retain(|candidate| candidate.symbol.range.start_line.saturating_add(1) == line);
+    }
+}
+
+fn swift_zoom_tree<'a>(
+    analysis: &'a mut ZoomAnalysisMemo,
+    file: &str,
+    path: &Path,
+    source: &str,
+) -> Result<&'a tree_sitter::Tree, crate::error::AftError> {
+    use std::collections::hash_map::Entry;
+    Ok(match analysis.swift_trees.entry(file.to_string()) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(zoom_parse_source(path, source)?.0),
     })
+}
+
+fn rust_outline_impl_parent(symbol: &Symbol) -> Option<&str> {
+    // The Rust parser stores the full impl target in scope_chain but outlines
+    // use its base type (parent). Ordinary module paths have no such alias.
+    match (symbol.scope_chain.as_slice(), symbol.parent.as_deref()) {
+        ([scope], Some(parent)) if scope != parent => Some(parent),
+        _ => None,
+    }
+}
+
+fn add_outline_owner_matches(
+    provider: &dyn LanguageProvider,
+    path: &Path,
+    name: &str,
+    lang: LangId,
+    matches: &mut Vec<SymbolMatch>,
+) -> Result<(), crate::error::AftError> {
+    let Some((parent, member)) = name.rsplit_once('.').or_else(|| name.rsplit_once("::")) else {
+        return Ok(());
+    };
+    let symbols =
+        crate::parser::list_symbols_shared(provider, path, cfg!(feature = "wasm-grammars"))?;
+    matches.extend(
+        symbols
+            .iter()
+            .filter(|symbol| {
+                symbol.name == member && outline_owner_alias(symbol, lang) == Some(parent)
+            })
+            .cloned()
+            .map(|symbol| SymbolMatch {
+                file: path.display().to_string(),
+                symbol,
+            }),
+    );
+    Ok(())
+}
+
+fn outline_owner_alias(symbol: &Symbol, lang: LangId) -> Option<&str> {
+    match lang {
+        LangId::Rust => rust_outline_impl_parent(symbol),
+        // A nested Swift type can be visible under its short name in the
+        // outline even though the provider expects the entire scope chain.
+        LangId::Swift if symbol.scope_chain.len() > 1 => symbol.parent.as_deref(),
+        _ => None,
+    }
 }
 
 /// Parse the 1-based `#L<n>` suffix used to distinguish equal qualified names.
@@ -2764,7 +3194,26 @@ fn match_heading_identity(
     query: &str,
     anchors: &[HeadingAnchor],
 ) -> Vec<SymbolMatch> {
+    // Tier 1: full-name match with the explicit id included. A query that names
+    // a heading exactly (for example `FAQ [#first]`) selects only that heading,
+    // even when other headings share the same stripped title.
+    let full: Vec<_> = headings
+        .iter()
+        .filter(|candidate| heading_identity_is_full_name(&candidate.symbol, query))
+        .cloned()
+        .collect();
+    if !full.is_empty() {
+        return full;
+    }
+
     if let Some(anchor_query) = query.strip_prefix('#') {
+        // Tier 2: explicit-id match for `#id`, unioned with the slug fallback.
+        // Heading anchors from the provider and trailing explicit ids
+        // (`[#id]` / `{#id}`) join the slug matches so a duplicated id stays
+        // ambiguous and an explicit id colliding with another heading's text
+        // slug stays ambiguous too. Slug matches that carry a different
+        // explicit id are left out: they already have their own anchor and
+        // must not make another heading's anchor ambiguous.
         let mut matches: Vec<_> = headings
             .iter()
             .filter(|candidate| {
@@ -2777,21 +3226,70 @@ fn match_heading_identity(
             .cloned()
             .collect();
 
-        let normalized_query = normalize_heading_label(query);
-        let query_slug = slugify_heading_label(&normalized_query);
-        if !query_slug.is_empty() {
-            for candidate in headings
-                .iter()
-                .filter(|candidate| heading_identity_has_slug(&candidate.symbol, &query_slug))
-            {
-                if !matches.iter().any(|existing| {
-                    existing.file == candidate.file && existing.symbol == candidate.symbol
-                }) {
-                    matches.push(candidate.clone());
-                }
+        for candidate in headings.iter().filter(|candidate| {
+            explicit_heading_anchor_id(&candidate.symbol.name).as_deref() == Some(anchor_query)
+        }) {
+            if !matches.iter().any(|existing| {
+                existing.file == candidate.file && existing.symbol == candidate.symbol
+            }) {
+                matches.push(candidate.clone());
             }
         }
+
+        let normalized_query = normalize_heading_label(query);
+        let query_slug = slugify_heading_label(&normalized_query);
+        if query_slug.is_empty() {
+            return matches;
+        }
+        let explicit_present = !matches.is_empty();
+        for candidate in headings
+            .iter()
+            .filter(|candidate| heading_identity_has_slug(&candidate.symbol, &query_slug))
+        {
+            if matches.iter().any(|existing| {
+                existing.file == candidate.file && existing.symbol == candidate.symbol
+            }) {
+                continue;
+            }
+            if explicit_present
+                && heading_has_conflicting_explicit_id(candidate, anchors, anchor_query)
+            {
+                continue;
+            }
+            matches.push(candidate.clone());
+        }
         return matches;
+    }
+
+    // Tier 2 for queries carrying their own trailing explicit id: when the raw
+    // full name missed (for example extra spacing), a whitespace-normalized
+    // full-name match still names one heading, so it runs before the id-only
+    // fallback that would otherwise select every heading sharing the id as
+    // ambiguous.
+    if let Some((_, query_id)) = split_trailing_explicit_anchor(query) {
+        let normalized_full_query = normalize_heading_label(query);
+        let normalized_full: Vec<_> = headings
+            .iter()
+            .filter(|candidate| {
+                normalize_heading_label(&candidate.symbol.name) == normalized_full_query
+                    || normalize_heading_label(&qualified_heading_name(&candidate.symbol))
+                        == normalized_full_query
+            })
+            .cloned()
+            .collect();
+        if !normalized_full.is_empty() {
+            return normalized_full;
+        }
+        let id_matches: Vec<_> = headings
+            .iter()
+            .filter(|candidate| {
+                explicit_heading_anchor_id(&candidate.symbol.name).as_deref() == Some(query_id)
+            })
+            .cloned()
+            .collect();
+        if !id_matches.is_empty() {
+            return id_matches;
+        }
     }
 
     let exact: Vec<_> = headings
@@ -2846,26 +3344,148 @@ fn qualified_heading_name(symbol: &Symbol) -> String {
     format!("{}.{}", symbol.scope_chain.join("."), symbol.name)
 }
 
-fn heading_identity_is_exact(symbol: &Symbol, query: &str) -> bool {
+/// Splits a trailing explicit anchor suffix (`[#id]` or `{#id}`) into its base
+/// title and id. This single parser backs both the title-stripping and the
+/// id-matching helpers so the two cannot disagree about what counts as a suffix.
+fn split_trailing_explicit_anchor(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim_end();
+    for (open, close) in [('[', ']'), ('{', '}')] {
+        if !trimmed.ends_with(close) {
+            continue;
+        }
+        let open_pos = trimmed.rfind(open)?;
+        let inner = trimmed[open_pos + open.len_utf8()..trimmed.len() - close.len_utf8()].trim();
+        let rest = inner.strip_prefix('#')?.trim();
+        let id = rest.split_whitespace().next().unwrap_or("");
+        if id.is_empty() {
+            continue;
+        }
+        let prefix = trimmed[..open_pos].trim_end();
+        return Some((prefix, id));
+    }
+    None
+}
+
+fn strip_trailing_heading_anchor_suffix(input: &str) -> &str {
+    let mut current = input.trim_end();
+    loop {
+        let Some((base, _)) = split_trailing_explicit_anchor(current) else {
+            return current;
+        };
+        if base.is_empty() {
+            return current;
+        }
+        current = base;
+    }
+}
+
+fn explicit_heading_anchor_id(name: &str) -> Option<String> {
+    split_trailing_explicit_anchor(name).map(|(_, id)| id.to_string())
+}
+
+/// True when a slug candidate carries an explicit anchor id different from the
+/// `#id` query. Such a heading already has its own anchor, so it must not join
+/// the slug fallback and make another heading's anchor ambiguous. Headings
+/// with no explicit id, or whose explicit id equals the query, are kept.
+fn heading_has_conflicting_explicit_id(
+    candidate: &SymbolMatch,
+    anchors: &[HeadingAnchor],
+    anchor_query: &str,
+) -> bool {
+    let trailing = explicit_heading_anchor_id(&candidate.symbol.name);
+    if trailing.as_deref() == Some(anchor_query) {
+        return false;
+    }
+    let mut has_provider_anchor = false;
+    for anchor in anchors.iter().filter(|anchor| {
+        anchor.start_line == candidate.symbol.range.start_line
+            && anchor.start_col == candidate.symbol.range.start_col
+    }) {
+        has_provider_anchor = true;
+        if anchor.id == anchor_query {
+            return false;
+        }
+    }
+    trailing.is_some() || has_provider_anchor
+}
+
+fn qualified_heading_base_name(symbol: &Symbol) -> String {
+    if symbol.scope_chain.is_empty() {
+        return strip_trailing_heading_anchor_suffix(&symbol.name).to_string();
+    }
+    let mut parts: Vec<&str> = symbol
+        .scope_chain
+        .iter()
+        .map(|scope| strip_trailing_heading_anchor_suffix(scope))
+        .collect();
+    parts.push(strip_trailing_heading_anchor_suffix(&symbol.name));
+    parts.join(".")
+}
+
+fn normalize_heading_base_label(input: &str) -> String {
+    normalize_heading_label(strip_trailing_heading_anchor_suffix(input))
+}
+
+fn normalize_qualified_heading_base(symbol: &Symbol) -> String {
+    normalize_heading_label(&qualified_heading_base_name(symbol))
+}
+
+/// Raw full-name equality with the explicit id included. This is the first
+/// match tier: it selects one heading even when several share a stripped title.
+fn heading_identity_is_full_name(symbol: &Symbol, query: &str) -> bool {
     symbol.name == query || qualified_heading_name(symbol) == query
 }
 
+fn heading_identity_is_exact(symbol: &Symbol, query: &str) -> bool {
+    if symbol.name == query || qualified_heading_name(symbol) == query {
+        return true;
+    }
+    let query_base = strip_trailing_heading_anchor_suffix(query);
+    let symbol_base = strip_trailing_heading_anchor_suffix(&symbol.name);
+    if !symbol_base.is_empty() && (symbol_base == query || symbol_base == query_base) {
+        return true;
+    }
+    let qualified_base = qualified_heading_base_name(symbol);
+    !qualified_base.is_empty() && (qualified_base == query || qualified_base == query_base)
+}
+
 fn heading_identity_is_normalized(symbol: &Symbol, query: &str) -> bool {
-    normalize_heading_label(&symbol.name) == query
+    if normalize_heading_label(&symbol.name) == query
         || normalize_heading_label(&qualified_heading_name(symbol)) == query
+    {
+        return true;
+    }
+    let query_base = normalize_heading_label(strip_trailing_heading_anchor_suffix(query));
+    normalize_heading_base_label(&symbol.name) == query
+        || normalize_qualified_heading_base(symbol) == query
+        || normalize_heading_base_label(&symbol.name) == query_base
+        || normalize_qualified_heading_base(symbol) == query_base
 }
 
 fn heading_identity_is_case_insensitive(symbol: &Symbol, query: &str) -> bool {
-    normalize_heading_label(&symbol.name).to_lowercase() == query
+    if normalize_heading_label(&symbol.name).to_lowercase() == query
         || normalize_heading_label(&qualified_heading_name(symbol)).to_lowercase() == query
+    {
+        return true;
+    }
+    let query_base = normalize_heading_label(strip_trailing_heading_anchor_suffix(query));
+    let query_base = query_base.to_lowercase();
+    normalize_heading_base_label(&symbol.name).to_lowercase() == query
+        || normalize_qualified_heading_base(symbol).to_lowercase() == query
+        || normalize_heading_base_label(&symbol.name).to_lowercase() == query_base
+        || normalize_qualified_heading_base(symbol).to_lowercase() == query_base
 }
 
 fn heading_identity_has_slug(symbol: &Symbol, query_slug: &str) -> bool {
-    slugify_heading_label(&normalize_heading_label(&symbol.name)) == query_slug
+    if slugify_heading_label(&normalize_heading_label(&symbol.name)) == query_slug
         || slugify_heading_label(&normalize_heading_label(&qualified_heading_name(symbol)))
             == query_slug
+    {
+        return true;
+    }
+    slugify_heading_label(&normalize_heading_base_label(&symbol.name)) == query_slug
+        || slugify_heading_label(&normalize_qualified_heading_base(symbol)) == query_slug
 }
-
 fn normalize_heading_label(input: &str) -> String {
     let mut value = collapse_heading_whitespace(&strip_markdown_links(input));
 
@@ -3221,6 +3841,239 @@ mod tests {
         crate::test_context(Box::new(TreeSitterProvider::new()), Config::default())
     }
 
+    fn zoom_fixture(ctx: &AppContext, path: &Path, symbol: &str) -> serde_json::Value {
+        let req = make_zoom_request("zoom-fixture", path.to_str().unwrap(), symbol, None);
+        serde_json::to_value(handle_zoom(&req, ctx)).unwrap()
+    }
+
+    #[test]
+    fn zoom_swift_selectors_match_arity_and_external_labels() {
+        let ctx = make_ctx();
+        let path = fixture_path("zoom_selectors.swift");
+        for (selector, declaration) in [
+            ("DataRequest.validate()", "func validate()"),
+            ("validate(statusCode:)", "func validate(statusCode:"),
+            ("validate(contentType:)", "func validate(contentType value:"),
+            ("resume()", "func resume()"),
+            ("task(for:using:)", "for input: String,"),
+            ("task(_:using:)", "func task(_ input:"),
+            (
+                "perform(_ request: Request",
+                "func perform(_ request: Request)",
+            ),
+            (
+                "URLRequestConvertible.asURLRequest()",
+                "func asURLRequest() throws -> String",
+            ),
+            ("ConcreteRequest.asURLRequest()", "return \"concrete\""),
+            ("RequestConvertible.asURLRequest()", "return \"nested\""),
+        ] {
+            let response = zoom_fixture(&ctx, &path, selector);
+            assert_eq!(response["success"], true, "{selector}: {response}");
+            assert!(
+                response["content"].as_str().unwrap().contains(declaration),
+                "{selector}: {response}"
+            );
+        }
+        assert_eq!(
+            zoom_fixture(&ctx, &path, "URLRequestConvertible.asURLRequest()")["content"]
+                .as_str()
+                .unwrap()
+                .trim(),
+            "func asURLRequest() throws -> String"
+        );
+        for selector in [
+            "task(using:for:)",
+            "task(for:)",
+            "task()",
+            "validate(value:)",
+        ] {
+            let response = zoom_fixture(&ctx, &path, selector);
+            assert_eq!(
+                response["code"], "symbol_not_found",
+                "{selector}: {response}"
+            );
+        }
+    }
+
+    #[test]
+    fn zoom_swift_same_line_anchored_selectors_filter_labels_before_qualified_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("owners.swift");
+        let source = "struct Views { func held(using x: Int) {} }; func held(other x: Int) {}\n";
+        std::fs::write(&path, source).unwrap();
+        let ctx = make_ctx();
+        for (selector, declaration) in [
+            ("held(using:)#L1", "func held(using"),
+            ("held(other:)#L1", "func held(other"),
+        ] {
+            let result = zoom_fixture(&ctx, &path, selector);
+            assert_eq!(result["success"], true, "{selector}: {result}");
+            assert_ne!(result["kind"], "ambiguous_symbol", "{selector}: {result}");
+            assert_eq!(
+                result["range"]["start_col"],
+                source.find(declaration).unwrap() + 1,
+                "{selector}: {result}"
+            );
+        }
+
+        let same_labels =
+            "struct Views { func held(using x: Int) {} }; func held(using x: Int) {}\n";
+        let same_labels_path = dir.path().join("same_labels.swift");
+        std::fs::write(&same_labels_path, same_labels).unwrap();
+        let result = zoom_fixture(&ctx, &same_labels_path, "held(using:)#L1");
+        assert_eq!(result["success"], true, "{result}");
+        assert_eq!(
+            result["range"]["start_col"],
+            same_labels.rfind("func held(using").unwrap() + 1,
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn zoom_swift_normalizes_pasted_declarations_in_order() {
+        let ctx = make_ctx();
+        let path = fixture_path("zoom_selectors.swift");
+        for (paste, expected) in [
+            ("_response<Serializer", "_response(queue:using:)"),
+            (
+                "validate<S: Sequence>(statusCode acceptableStatusCodes",
+                "validate(statusCode:)",
+            ),
+            ("task(_ request:using:)", "task(_:using:)"),
+            ("task<T>(for input", "task(for:using:)"),
+            ("task<T>(for:", "task(for:using:)"),
+            (
+                "task<T: Sequence<Map<A, B>>>(for value: [String: (Int, Int)], using callback: (String) -> T)",
+                "Session::task(for:using:)",
+            ),
+            ("Transport::Packet.send()", "Transport.Packet.send()"),
+        ] {
+            let expected = zoom_fixture(&ctx, &path, expected);
+            let response = zoom_fixture(&ctx, &path, paste);
+            assert_eq!(response["success"], true, "{paste}: {response}");
+            assert_eq!(response["range"], expected["range"], "{paste}: {response}");
+            assert_eq!(response["content"], expected["content"], "{paste}: {response}");
+        }
+
+        let no_label = zoom_fixture(&ctx, &path, "task(wrong:");
+        assert_eq!(no_label["code"], "symbol_not_found", "{no_label}");
+        let fallback = zoom_fixture(&ctx, &path, "task(wrong label: Int)");
+        assert_eq!(fallback["kind"], "ambiguous_symbol", "{fallback}");
+        assert_eq!(
+            fallback["candidates"].as_array().unwrap().len(),
+            2,
+            "{fallback}"
+        );
+    }
+
+    #[test]
+    fn zoom_swift_preserves_pasted_types_that_distinguish_overloads() {
+        let ctx = make_ctx();
+        let path = fixture_path("zoom_selectors.swift");
+        for (paste, declaration) in [
+            ("check(using value: Int", "func check(using value: Int)"),
+            (
+                "check(using value: String)",
+                "func check(using value: String)",
+            ),
+            (
+                "InitializerExample.init(using value: Int",
+                "init(using value: Int)",
+            ),
+        ] {
+            let response = zoom_fixture(&ctx, &path, paste);
+            assert_eq!(response["success"], true, "{paste}: {response}");
+            let content = response["content"].as_str().unwrap();
+            assert_eq!(content.trim(), format!("{declaration} {{}}"), "{paste}");
+        }
+    }
+
+    #[test]
+    fn zoom_swift_mismatched_selectors_suggest_pasteable_overloads() {
+        let ctx = make_ctx();
+        let path = fixture_path("zoom_selectors.swift");
+        for (miss, expected) in [
+            (
+                "DataRequest.validate(_:)",
+                vec![
+                    "DataRequest.validate(statusCode:)",
+                    "DataRequest.validate(contentType:)",
+                    "DataRequest.validate()",
+                ],
+            ),
+            (
+                "check(wrong:)",
+                vec!["check(using:)#L36", "check(using:)#L37"],
+            ),
+        ] {
+            let response = zoom_fixture(&ctx, &path, miss);
+            assert_eq!(response["code"], "symbol_not_found", "{response}");
+            let message = response["message"].as_str().unwrap();
+            let selectors: Vec<_> = message.split('`').skip(1).step_by(2).collect();
+            assert_eq!(selectors, expected, "{response}");
+            for selector in selectors {
+                let retry = zoom_fixture(&ctx, &path, selector);
+                assert_eq!(retry["success"], true, "{selector}: {retry}");
+                assert_ne!(retry["kind"], AMBIGUOUS_SYMBOL_KIND, "{selector}: {retry}");
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_swift_overload_anchors_round_trip() {
+        let ctx = make_ctx();
+        let path = fixture_path("zoom_selectors.swift");
+        for (query, expected) in [
+            ("DataRequest.validate", 3),
+            ("validate()", 2),
+            ("check(using:)", 2),
+        ] {
+            let menu = zoom_fixture(&ctx, &path, query);
+            assert_eq!(menu["kind"], "ambiguous_symbol", "{menu}");
+            let candidates = menu["candidates"].as_array().unwrap();
+            assert_eq!(candidates.len(), expected, "{menu}");
+            for candidate in candidates {
+                let selector = candidate["qualified_name"].as_str().unwrap();
+                assert!(selector.contains("#L"), "{menu}");
+                let response = zoom_fixture(&ctx, &path, selector);
+                assert_eq!(response["success"], true, "{selector}: {response}");
+                assert_eq!(
+                    response["range"], candidate["range"],
+                    "{selector}: {response}"
+                );
+            }
+        }
+
+        let response = zoom_fixture(&ctx, &path, "DataRequest.validate#L4");
+        assert_eq!(response["success"], true, "{response}");
+        let content = response["content"].as_str().unwrap();
+        assert!(
+            content.contains("/// Validates a status code."),
+            "{content}"
+        );
+        assert!(content.contains("@discardableResult"), "{content}");
+        assert!(content.contains("func validate(statusCode:"), "{content}");
+    }
+
+    #[test]
+    fn zoom_swift_nested_owner_alias_anchors_round_trip() {
+        let ctx = make_ctx();
+        let path = fixture_path("zoom_selectors.swift");
+        let menu = zoom_fixture(&ctx, &path, "Packet.send");
+        assert_eq!(menu["kind"], "ambiguous_symbol", "{menu}");
+        let candidates = menu["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2, "{menu}");
+        for candidate in candidates {
+            let selector = candidate["qualified_name"].as_str().unwrap();
+            let response = zoom_fixture(&ctx, &path, selector);
+            assert_eq!(
+                response["range"], candidate["range"],
+                "{selector}: {response}"
+            );
+        }
+    }
+
     #[test]
     fn reply_quality_zoom_counts_ambiguity_without_numbering_the_menu() {
         let ctx = make_ctx();
@@ -3424,7 +4277,9 @@ mod tests {
                 Box::new(TreeSitterProvider::new()),
                 Config {
                     project_root: Some(configured_root.clone()),
-                    restrict_to_project_root: true,
+                    file_access: aft_base::config::FileAccessConfig {
+                        outside_project: aft_base::config::OutsideProject::Refuse,
+                    },
                     ..Config::default()
                 },
             );
@@ -3461,7 +4316,9 @@ mod tests {
             Box::new(TreeSitterProvider::new()),
             Config {
                 project_root: Some(root.to_path_buf()),
-                restrict_to_project_root: true,
+                file_access: aft_base::config::FileAccessConfig {
+                    outside_project: aft_base::config::OutsideProject::Refuse,
+                },
                 ..Config::default()
             },
         )
@@ -4804,6 +5661,474 @@ def local():
     }
 
     #[test]
+    fn zoom_heading_plain_text_matches_trailing_explicit_id() {
+        let ctx = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("converted.md");
+        let url = "https://example.com/docs";
+        let source = "# What Nuance Live is [#what-it-is]\n\nintro\n\n## FAQ [#faq]\n\nfaq body\n\n## Guide {#guide}\n\nguide body\n";
+        std::fs::write(&path, source).unwrap();
+        let lines = source.lines().collect::<Vec<_>>();
+        let req = make_zoom_request("heading-explicit-id", url, "FAQ", None);
+        let ask = |name: &str| {
+            zoom_one_symbol(
+                &req,
+                &ctx,
+                &path,
+                url,
+                source,
+                &lines,
+                name,
+                0,
+                false,
+                &mut ZoomAnalysisMemo::default(),
+            )
+        };
+
+        for plain in ["FAQ", "What Nuance Live is", "Guide"] {
+            let found = ask(plain);
+            assert!(found.success, "{plain}: {found:?}");
+            assert_eq!(found.data["kind"], "heading", "{plain}");
+        }
+        for anchor in ["#faq", "#what-it-is", "#guide"] {
+            let found = ask(anchor);
+            assert!(found.success, "{anchor}: {found:?}");
+            assert_eq!(found.data["kind"], "heading", "{anchor}");
+        }
+        for full in [
+            "FAQ [#faq]",
+            "What Nuance Live is [#what-it-is]",
+            "Guide {#guide}",
+        ] {
+            let found = ask(full);
+            assert!(found.success, "{full}: {found:?}");
+        }
+
+        // The outline keeps the raw names with their explicit ids.
+        let names: Vec<String> = ctx
+            .provider()
+            .list_symbols(&path)
+            .unwrap()
+            .iter()
+            .map(|symbol| symbol.name.clone())
+            .collect();
+        assert!(names.contains(&"FAQ [#faq]".to_string()), "{names:?}");
+        assert!(
+            names.contains(&"What Nuance Live is [#what-it-is]".to_string()),
+            "{names:?}"
+        );
+        assert!(names.contains(&"Guide {#guide}".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn zoom_heading_plain_text_keeps_ambiguity_across_explicit_ids() {
+        let ctx = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("converted.md");
+        let url = "https://example.com/docs";
+        let source = "## FAQ [#first]\n\nfirst body\n\n## FAQ [#second]\n\nsecond body\n";
+        std::fs::write(&path, source).unwrap();
+        let lines = source.lines().collect::<Vec<_>>();
+        let req = make_zoom_request("heading-explicit-ambiguous", url, "FAQ", None);
+        let ask = |name: &str| {
+            zoom_one_symbol(
+                &req,
+                &ctx,
+                &path,
+                url,
+                source,
+                &lines,
+                name,
+                0,
+                false,
+                &mut ZoomAnalysisMemo::default(),
+            )
+        };
+
+        let ambiguous = ask("FAQ");
+        assert_eq!(ambiguous.data["kind"], "ambiguous_symbol", "{ambiguous:?}");
+        let first = ask("#first");
+        assert!(first.success, "#first: {first:?}");
+        let second = ask("#second");
+        assert!(second.success, "#second: {second:?}");
+    }
+
+    #[test]
+    fn zoom_heading_full_name_selects_single_explicit_id() {
+        let ctx = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("converted.md");
+        let url = "https://example.com/docs";
+        let source = "## FAQ [#first]\n\nfirst body\n\n## FAQ [#second]\n\nsecond body\n";
+        std::fs::write(&path, source).unwrap();
+        let lines = source.lines().collect::<Vec<_>>();
+        let req = make_zoom_request("heading-full-name", url, "FAQ", None);
+        let ask = |name: &str| {
+            zoom_one_symbol(
+                &req,
+                &ctx,
+                &path,
+                url,
+                source,
+                &lines,
+                name,
+                0,
+                false,
+                &mut ZoomAnalysisMemo::default(),
+            )
+        };
+
+        // The plain title stays ambiguous, but each full name with its
+        // explicit id selects exactly one heading.
+        let ambiguous = ask("FAQ");
+        assert_eq!(ambiguous.data["kind"], "ambiguous_symbol", "{ambiguous:?}");
+        let first = ask("FAQ [#first]");
+        assert!(first.success, "FAQ [#first]: {first:?}");
+        assert_eq!(first.data["kind"], "heading", "{first:?}");
+        assert!(
+            first.data["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("first body"),
+            "{first:?}"
+        );
+        let second = ask("FAQ [#second]");
+        assert!(second.success, "FAQ [#second]: {second:?}");
+        assert_eq!(second.data["kind"], "heading", "{second:?}");
+        assert!(
+            second.data["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("second body"),
+            "{second:?}"
+        );
+    }
+
+    #[test]
+    fn zoom_heading_normalized_full_name_wins_over_shared_explicit_id() {
+        // The raw full-name tier misses when only spacing differs
+        // (`First  topic` vs `First topic`), so without a normalized full-name
+        // tier the id-only fallback selects both headings sharing `[#shared]`
+        // as ambiguous instead of the one the query names.
+        fn heading(name: &str, start_line: u32) -> SymbolMatch {
+            SymbolMatch {
+                file: "shared-explicit-id.md".to_string(),
+                symbol: Symbol {
+                    name: name.to_string(),
+                    kind: SymbolKind::Heading,
+                    range: Range {
+                        start_line,
+                        start_col: 0,
+                        end_line: start_line,
+                        end_col: 1,
+                    },
+                    signature: None,
+                    scope_chain: Vec::new(),
+                    exported: false,
+                    parent: None,
+                },
+            }
+        }
+
+        let headings = vec![
+            heading("First  topic [#shared]", 1),
+            heading("Second topic [#shared]", 3),
+        ];
+        let matched = match_heading_identity(&headings, "First topic [#shared]", &[]);
+        assert_eq!(
+            matched.len(),
+            1,
+            "normalized full name must select one heading: {matched:?}"
+        );
+        assert_eq!(matched[0].symbol.name, "First  topic [#shared]");
+    }
+
+    #[test]
+    fn zoom_heading_plain_text_selects_bare_over_id_suffix() {
+        let ctx = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("converted.md");
+        let url = "https://example.com/docs";
+        let source = "## FAQ\n\nbare body\n\n## FAQ [#second]\n\nsecond body\n";
+        std::fs::write(&path, source).unwrap();
+        let lines = source.lines().collect::<Vec<_>>();
+        let req = make_zoom_request("heading-mixed-bare-id", url, "FAQ", None);
+        let ask = |name: &str| {
+            zoom_one_symbol(
+                &req,
+                &ctx,
+                &path,
+                url,
+                source,
+                &lines,
+                name,
+                0,
+                false,
+                &mut ZoomAnalysisMemo::default(),
+            )
+        };
+
+        // The outline lists `FAQ` and `FAQ [#second]`; each listed name must
+        // select its heading, so the exact raw-name tier wins for the bare
+        // title instead of leaving it ambiguous with no selecting name.
+        let bare = ask("FAQ");
+        assert!(bare.success, "FAQ: {bare:?}");
+        assert_eq!(bare.data["kind"], "heading", "{bare:?}");
+        assert!(
+            bare.data["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("bare body"),
+            "{bare:?}"
+        );
+        // The full name with its explicit id still selects exactly one heading.
+        let second = ask("FAQ [#second]");
+        assert!(second.success, "FAQ [#second]: {second:?}");
+        assert_eq!(second.data["kind"], "heading", "{second:?}");
+        assert!(
+            second.data["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("second body"),
+            "{second:?}"
+        );
+        let anchor = ask("#second");
+        assert!(anchor.success, "#second: {anchor:?}");
+        assert_eq!(anchor.data["kind"], "heading", "{anchor:?}");
+        assert!(
+            anchor.data["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("second body"),
+            "{anchor:?}"
+        );
+    }
+
+    #[test]
+    fn zoom_heading_hash_text_beats_anchor_match() {
+        let ctx = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("converted.md");
+        let url = "https://example.com/docs";
+        let source = "## #include\n\ninclude body\n\n## Other\n\nother body\n";
+        std::fs::write(&path, source).unwrap();
+        let lines = source.lines().collect::<Vec<_>>();
+        let req = make_zoom_request("heading-hash-text", url, "#include", None);
+        let ask = |name: &str| {
+            zoom_one_symbol(
+                &req,
+                &ctx,
+                &path,
+                url,
+                source,
+                &lines,
+                name,
+                0,
+                false,
+                &mut ZoomAnalysisMemo::default(),
+            )
+        };
+
+        // The leading `#` also starts anchor matching, but the exact raw-name
+        // tier runs first so `#include` selects the heading with that text.
+        let found = ask("#include");
+        assert!(found.success, "#include: {found:?}");
+        assert_eq!(found.data["kind"], "heading", "{found:?}");
+        assert!(
+            found.data["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("include body"),
+            "{found:?}"
+        );
+        let other = ask("Other");
+        assert!(other.success, "Other: {other:?}");
+        assert_eq!(other.data["kind"], "heading", "{other:?}");
+        assert!(
+            other.data["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("other body"),
+            "{other:?}"
+        );
+    }
+
+    #[test]
+    fn zoom_heading_anchor_id_wins_over_slug_collision() {
+        let ctx = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("converted.md");
+        let url = "https://example.com/docs";
+        let source = "## FAQ [#faq]\n\nfaq body\n\n## FAQ [#other]\n\nother body\n";
+        std::fs::write(&path, source).unwrap();
+        let lines = source.lines().collect::<Vec<_>>();
+        let req = make_zoom_request("heading-anchor-slug", url, "FAQ", None);
+        let ask = |name: &str| {
+            zoom_one_symbol(
+                &req,
+                &ctx,
+                &path,
+                url,
+                source,
+                &lines,
+                name,
+                0,
+                false,
+                &mut ZoomAnalysisMemo::default(),
+            )
+        };
+
+        // Both stripped titles slug to `faq`, so the slug fallback alone would
+        // stay ambiguous. The explicit id tier must win for `#faq`.
+        let ambiguous = ask("FAQ");
+        assert_eq!(ambiguous.data["kind"], "ambiguous_symbol", "{ambiguous:?}");
+        let faq = ask("#faq");
+        assert!(faq.success, "#faq: {faq:?}");
+        assert_eq!(faq.data["kind"], "heading", "{faq:?}");
+        assert!(
+            faq.data["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("faq body"),
+            "{faq:?}"
+        );
+        let other = ask("#other");
+        assert!(other.success, "#other: {other:?}");
+        assert_eq!(other.data["kind"], "heading", "{other:?}");
+        assert!(
+            other.data["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("other body"),
+            "{other:?}"
+        );
+    }
+
+    #[test]
+    fn zoom_heading_explicit_anchor_collision_stays_ambiguous() {
+        // Mirrors the HTML integration fixture without needing the daemon: two
+        // headings share one explicit id, and another explicit id collides with
+        // a different heading's text slug. Both `#` lookups must stay ambiguous.
+        fn heading(name: &str, start_line: u32) -> SymbolMatch {
+            SymbolMatch {
+                file: "anchor-collisions.html".to_string(),
+                symbol: Symbol {
+                    name: name.to_string(),
+                    kind: SymbolKind::Heading,
+                    range: Range {
+                        start_line,
+                        start_col: 0,
+                        end_line: start_line,
+                        end_col: 1,
+                    },
+                    signature: None,
+                    scope_chain: Vec::new(),
+                    exported: false,
+                    parent: None,
+                },
+            }
+        }
+
+        let headings = vec![
+            heading("First Duplicate", 1),
+            heading("Second Duplicate", 3),
+            heading("Explicit Owner", 5),
+            heading("Collision", 7),
+        ];
+        let anchors = vec![
+            HeadingAnchor {
+                start_line: 1,
+                start_col: 0,
+                id: "duplicate".to_string(),
+            },
+            HeadingAnchor {
+                start_line: 3,
+                start_col: 0,
+                id: "duplicate".to_string(),
+            },
+            HeadingAnchor {
+                start_line: 5,
+                start_col: 0,
+                id: "collision".to_string(),
+            },
+        ];
+
+        let duplicates = match_heading_identity(&headings, "#duplicate", &anchors);
+        assert_eq!(
+            duplicates.len(),
+            2,
+            "duplicated explicit id must stay ambiguous: {duplicates:?}"
+        );
+        let collisions = match_heading_identity(&headings, "#collision", &anchors);
+        assert_eq!(
+            collisions.len(),
+            2,
+            "explicit id colliding with another heading's slug must stay ambiguous: {collisions:?}"
+        );
+        let names: Vec<&str> = collisions
+            .iter()
+            .map(|candidate| candidate.symbol.name.as_str())
+            .collect();
+        assert!(names.contains(&"Explicit Owner"), "{names:?}");
+        assert!(names.contains(&"Collision"), "{names:?}");
+    }
+
+    #[test]
+    fn zoom_heading_ambiguity_menu_names_round_trip() {
+        let ctx = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("converted.md");
+        let source = "## FAQ [#first]\n\nfirst body\n\n## FAQ [#second]\n\nsecond body\n";
+        std::fs::write(&path, source).unwrap();
+        let ambiguous = zoom_fixture(&ctx, &path, "FAQ");
+        assert_eq!(ambiguous["kind"], "ambiguous_symbol", "{ambiguous:?}");
+        let content = ambiguous["content"].as_str().expect("ambiguity content");
+        let suggestions = content
+            .lines()
+            .filter_map(|line| {
+                let (_, rest) = line.split_once("- `")?;
+                let (selector, _) = rest.split_once('`')?;
+                Some(selector)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            suggestions,
+            ["FAQ [#first]", "FAQ [#second]"],
+            "ambiguity menu must suggest full names with explicit ids: {content}"
+        );
+        let candidates = ambiguous["candidates"].as_array().expect("candidates");
+        for (suggestion, candidate) in suggestions.iter().zip(candidates.iter()) {
+            let retry = zoom_fixture(&ctx, &path, suggestion);
+            assert_eq!(retry["success"], true, "{suggestion}: {retry}");
+            assert_ne!(retry["kind"], "ambiguous_symbol", "{suggestion}: {retry}");
+            assert_eq!(candidate["qualified_name"], *suggestion);
+            assert_eq!(retry["range"], candidate["range"]);
+        }
+        // Mixed bare-plus-id page: the outline lists `FAQ` and `FAQ [#second]`
+        // with no ambiguity menu for the bare title, so check directly that
+        // every listed name (plus the anchor alone) selects exactly one heading.
+        let mixed_path = dir.path().join("mixed.md");
+        std::fs::write(
+            &mixed_path,
+            "## FAQ\n\nbare body\n\n## FAQ [#second]\n\nsecond body\n",
+        )
+        .unwrap();
+        for (selector, body) in [
+            ("FAQ", "bare body"),
+            ("FAQ [#second]", "second body"),
+            ("#second", "second body"),
+        ] {
+            let retry = zoom_fixture(&ctx, &mixed_path, selector);
+            assert_eq!(retry["success"], true, "{selector}: {retry}");
+            assert_ne!(retry["kind"], "ambiguous_symbol", "{selector}: {retry}");
+            assert!(
+                retry["content"].as_str().unwrap_or_default().contains(body),
+                "{selector}: {retry}"
+            );
+        }
+    }
+
+    #[test]
     fn zoom_missing_file_steers_to_a_replacement_path() {
         let ctx = make_ctx();
         let path = fixture_path("does-not-exist.ts");
@@ -4836,6 +6161,44 @@ def local():
             "expected ambiguous-name menu, got: {content}"
         );
         assert!(content.contains("pass the backticked name as `symbols`"));
+    }
+
+    #[test]
+    fn zoom_ambiguous_selectors_keep_systemverilog_scopes_and_rust_impl_owners() {
+        let candidate = |file: &str, scopes: &[&str], parent: &str, line| SymbolMatch {
+            file: file.into(),
+            symbol: Symbol {
+                name: "run".into(),
+                kind: SymbolKind::Method,
+                range: Range {
+                    start_line: line,
+                    start_col: 0,
+                    end_line: line,
+                    end_col: 0,
+                },
+                signature: None,
+                scope_chain: scopes.iter().map(|name| (*name).into()).collect(),
+                exported: false,
+                parent: Some(parent.into()),
+            },
+        };
+        let systemverilog = [
+            candidate("design.sv", &["p", "A"], "A", 1),
+            candidate("design.sv", &["p", "B"], "B", 3),
+        ];
+        assert_eq!(
+            ambiguous_symbol_selectors(&systemverilog, Some(LangId::SystemVerilog), "run", "::"),
+            ["p::A::run", "p::B::run"]
+        );
+
+        let rust = [
+            candidate("owners.rs", &["A<u8>"], "A", 2),
+            candidate("owners.rs", &["B<u8>"], "B", 4),
+        ];
+        assert_eq!(
+            ambiguous_symbol_selectors(&rust, Some(LangId::Rust), "run", "."),
+            ["A.run#L3", "B.run#L5"]
+        );
     }
 
     #[test]
@@ -4891,6 +6254,197 @@ def local():
             assert_eq!(response["range"], candidate["range"]);
             assert!(response["content"].as_str().unwrap().contains(marker));
         }
+    }
+
+    #[test]
+    fn zoom_ambiguous_rust_function_and_method_selectors_round_trip() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("owners.rs");
+        std::fs::write(
+            &path,
+            "struct Views;\nimpl Views {\n    fn held(&self) { let method_marker = 1; }\n}\n\nfn held() { let function_marker = 2; }\n",
+        )
+        .unwrap();
+        let ctx = make_ctx();
+        let ambiguous = zoom_fixture(&ctx, &path, "held");
+        assert_eq!(ambiguous["kind"], "ambiguous_symbol", "{ambiguous}");
+        let candidates = ambiguous["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2);
+        for (selector, marker) in [
+            ("Views.held", "method_marker"),
+            ("held#L6", "function_marker"),
+        ] {
+            let candidate = candidates
+                .iter()
+                .find(|c| c["qualified_name"] == selector)
+                .unwrap();
+            assert!(ambiguous["content"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("`{selector}`")));
+            let result = zoom_fixture(&ctx, &path, selector);
+            assert_eq!(result["success"], true, "{selector}: {result}");
+            assert_ne!(result["kind"], "ambiguous_symbol", "{selector}: {result}");
+            assert_eq!(result["range"], candidate["range"]);
+            assert!(
+                result["content"].as_str().unwrap().contains(marker),
+                "{selector}: {result}"
+            );
+        }
+    }
+
+    #[test]
+    fn zoom_same_line_rust_function_and_method_selectors_round_trip() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("owners.rs");
+        std::fs::write(&path, "struct Views; impl Views { fn held(&self) { let method_marker = 1; } } fn held() { let function_marker = 2; }\n").unwrap();
+        let ctx = make_ctx();
+        let ambiguous = zoom_fixture(&ctx, &path, "held");
+        assert_eq!(ambiguous["kind"], "ambiguous_symbol", "{ambiguous}");
+        let candidates = ambiguous["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2);
+        for (selector, marker) in [
+            ("Views.held", "method_marker"),
+            ("held#L1", "function_marker"),
+        ] {
+            let candidate = candidates
+                .iter()
+                .find(|c| c["qualified_name"] == selector)
+                .unwrap();
+            let result = zoom_fixture(&ctx, &path, selector);
+            assert_eq!(result["success"], true, "{selector}: {result}");
+            assert_ne!(result["kind"], "ambiguous_symbol", "{selector}: {result}");
+            assert_eq!(result["range"], candidate["range"]);
+            assert!(
+                result["content"].as_str().unwrap().contains(marker),
+                "{selector}: {result}"
+            );
+        }
+    }
+
+    struct SameLineProvider(Vec<Symbol>);
+
+    impl LanguageProvider for SameLineProvider {
+        fn resolve_symbol(
+            &self,
+            file: &Path,
+            name: &str,
+        ) -> Result<Vec<SymbolMatch>, crate::error::AftError> {
+            Ok(self
+                .0
+                .iter()
+                .filter(|symbol| {
+                    symbol.name == name || qualified_symbol_name_with_separator(symbol, ".") == name
+                })
+                .cloned()
+                .map(|symbol| SymbolMatch {
+                    file: file.display().to_string(),
+                    symbol,
+                })
+                .collect())
+        }
+
+        fn list_symbols(&self, _file: &Path) -> Result<Vec<Symbol>, crate::error::AftError> {
+            Ok(self.0.clone())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn same_line_ctx(parents: &[Option<&str>]) -> AppContext {
+        let symbols = parents
+            .iter()
+            .enumerate()
+            .map(|(index, parent)| Symbol {
+                name: "held".into(),
+                kind: if parent.is_some() {
+                    SymbolKind::Method
+                } else {
+                    SymbolKind::Function
+                },
+                range: Range {
+                    start_line: 0,
+                    start_col: index as u32 * 10,
+                    end_line: 0,
+                    end_col: index as u32 * 10 + 9,
+                },
+                signature: Some("fn held()".into()),
+                scope_chain: parent.iter().map(|name| (*name).to_string()).collect(),
+                exported: false,
+                parent: parent.map(str::to_string),
+            })
+            .collect();
+        crate::test_context(Box::new(SameLineProvider(symbols)), Config::default())
+    }
+
+    #[test]
+    fn zoom_same_line_duplicate_names_are_not_offered_as_selectors() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("duplicates.rs");
+        std::fs::write(
+            &path,
+            "fn held() { let first = 1; } fn held() { let second = 2; }\n",
+        )
+        .unwrap();
+        let ctx = same_line_ctx(&[None, None]);
+        for query in ["held", "held#L1"] {
+            let ambiguous = zoom_fixture(&ctx, &path, query);
+            assert_eq!(ambiguous["kind"], "ambiguous_symbol", "{ambiguous}");
+            let candidates = ambiguous["candidates"].as_array().unwrap();
+            assert_eq!(candidates.len(), 2);
+            assert!(candidates
+                .iter()
+                .all(|candidate| candidate.get("qualified_name").is_none()));
+            let content = ambiguous["content"].as_str().unwrap();
+            assert!(
+                !content.contains("Pick one of these qualified names"),
+                "{content}"
+            );
+            assert!(!content.contains("`held#L1`"), "{content}");
+            assert_eq!(content.matches("(lines 1-1)").count(), 2, "{content}");
+        }
+    }
+
+    #[test]
+    fn zoom_mixed_selectable_and_unselectable_candidates() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("owners.rs");
+        std::fs::write(&path, "struct Views; impl Views { fn held(&self) {} fn held(&self) {} } fn held() { let module_marker = 1; }\n").unwrap();
+        let ctx = same_line_ctx(&[Some("Views"), Some("Views"), None]);
+        let ambiguous = zoom_fixture(&ctx, &path, "held");
+        assert_eq!(ambiguous["kind"], "ambiguous_symbol", "{ambiguous}");
+        let candidates = ambiguous["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 3);
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|c| c.get("qualified_name").is_none())
+                .count(),
+            2
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|c| c["qualified_name"] == "held#L1")
+                .count(),
+            1
+        );
+        let content = ambiguous["content"].as_str().unwrap();
+        assert!(
+            content.contains("Pick one of these qualified names"),
+            "{content}"
+        );
+        assert!(!content.contains("`Views.held#L1`"), "{content}");
+        let result = zoom_fixture(&ctx, &path, "held#L1");
+        assert!(
+            result["content"]
+                .as_str()
+                .unwrap()
+                .contains("module_marker"),
+            "{result}"
+        );
     }
 
     #[test]

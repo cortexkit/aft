@@ -592,7 +592,13 @@ fn session_reads_refuse_a_link_into_a_denied_folder_whether_or_not_its_target_ex
         ]
     };
     for restricted in [false, true] {
-        ctx.update_config(|config| config.restrict_to_project_root = restricted);
+        ctx.update_config(|config| {
+            config.file_access.outside_project = if restricted {
+                aft_base::config::OutsideProject::Refuse
+            } else {
+                aft_base::config::OutsideProject::Ask
+            }
+        });
         for (len, present, absent) in &pairs {
             for (present, absent) in responses(present).into_iter().zip(responses(absent)) {
                 assert!(
@@ -643,7 +649,13 @@ fn session_reads_refuse_links_at_a_denied_location_even_if_the_target_is_allowed
         )
     };
     for restricted in [false, true] {
-        ctx.update_config(|config| config.restrict_to_project_root = restricted);
+        ctx.update_config(|config| {
+            config.file_access.outside_project = if restricted {
+                aft_base::config::OutsideProject::Refuse
+            } else {
+                aft_base::config::OutsideProject::Ask
+            }
+        });
         assert!(read(&public).success);
         assert!(trace_to_file(&ctx, &public, &public).success);
         for dir in [&secret, &via_alias] {
@@ -685,7 +697,13 @@ fn session_callgraph_refuses_directory_links_in_denied_folders() {
     settled(|| callers(&ctx, &public));
 
     for restricted in [false, true] {
-        ctx.update_config(|config| config.restrict_to_project_root = restricted);
+        ctx.update_config(|config| {
+            config.file_access.outside_project = if restricted {
+                aft_base::config::OutsideProject::Refuse
+            } else {
+                aft_base::config::OutsideProject::Ask
+            }
+        });
         for name in ["absent.rs", "public.rs"] {
             let path = link.join(name);
             let absent = read_and_trace(&ctx, &public, &path);
@@ -716,7 +734,13 @@ fn session_callgraph_refuses_middle_links_in_denied_folders() {
     settled(|| callers(&ctx, &public));
 
     for restricted in [false, true] {
-        ctx.update_config(|config| config.restrict_to_project_root = restricted);
+        ctx.update_config(|config| {
+            config.file_access.outside_project = if restricted {
+                aft_base::config::OutsideProject::Refuse
+            } else {
+                aft_base::config::OutsideProject::Ask
+            }
+        });
         let absent = read_and_trace(&ctx, &public, &first);
         for target in ["../public.rs", "../absent.rs"] {
             std::os::unix::fs::symlink(target, &middle).unwrap();
@@ -742,7 +766,13 @@ fn session_callgraph_refuses_outside_links_like_other_outside_paths() {
     settled(|| callers(&ctx, &public));
 
     for (restricted, code) in [(false, "denied_floor"), (true, "path_outside_root")] {
-        ctx.update_config(|config| config.restrict_to_project_root = restricted);
+        ctx.update_config(|config| {
+            config.file_access.outside_project = if restricted {
+                aft_base::config::OutsideProject::Refuse
+            } else {
+                aft_base::config::OutsideProject::Ask
+            }
+        });
         let absent = read_and_trace(&ctx, &public, &path);
         std::fs::write(&path, "pub fn goal() {}\n").unwrap();
         let regular = read_and_trace(&ctx, &public, &path);

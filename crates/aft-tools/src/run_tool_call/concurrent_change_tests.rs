@@ -25,7 +25,9 @@ impl Fixture {
             Box::new(crate::parser::TreeSitterProvider::new()),
             crate::config::Config {
                 project_root: Some(root.clone()),
-                restrict_to_project_root: true,
+                file_access: aft_base::config::FileAccessConfig {
+                    outside_project: aft_base::config::OutsideProject::Refuse,
+                },
                 storage_dir: Some(root.join("storage")),
                 ..Default::default()
             },

@@ -6,6 +6,7 @@ By default, this script captures the current workspace inventory from `cargo tes
 `scripts/rust-test-gate.sh`:
 
 * `cargo nextest list --features test-hooks --workspace --lib --bins`
+  (including the split aft-subc targets on Windows)
 * `cargo nextest list --features test-hooks --workspace -E 'kind(test) - binary(=watcher_integration)'`
 * `cargo test --features test-hooks -p agent-file-tools --test watcher_integration`
 
@@ -21,12 +22,14 @@ contains doctest cases.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +39,13 @@ HASH_SUFFIX_RE = re.compile(r"-[0-9a-f]+(?:\.exe)?$")
 RUNNING_RE = re.compile(r"^\s*Running (.+) \((.+)\)$")
 COUNT_RE = re.compile(r"^(\d+) tests?, \d+ benchmarks?$")
 TEST_LINE_RE = re.compile(r"^(.*): test$")
+
+
+def suite_key(suite: str) -> str:
+    # Cargo names a binary's test executable after the crate-style name
+    # (aft_mxc_launch-<hash>), while nextest reports the bin target name
+    # (aft-mxc-launch). Compare suites with hyphens folded to underscores.
+    return suite.replace("-", "_")
 
 
 @dataclass(frozen=True)
@@ -48,8 +58,8 @@ class CargoEntry:
     @property
     def key(self) -> str:
         if self.kind in {"lib", "bin", "test"}:
-            return f"{self.kind}|{self.suite}|{self.name}"
-        return f"{self.kind}|{self.suite}|{self.source}|{self.name}"
+            return f"{self.kind}|{suite_key(self.suite)}|{self.name}"
+        return f"{self.kind}|{suite_key(self.suite)}|{self.source}|{self.name}"
 
 
 @dataclass(frozen=True)
@@ -60,7 +70,7 @@ class NextestEntry:
 
     @property
     def key(self) -> str:
-        return f"{self.kind}|{self.suite}|{self.name}"
+        return f"{self.kind}|{suite_key(self.suite)}|{self.name}"
 
 
 def resolve_shell_command(command: list[str]) -> list[str]:
@@ -180,13 +190,19 @@ def verify_cargo_list_windows_source_paths() -> None:
         "    Locking 1 package to latest compatible version\n"
         "Running unittests src\\lib.rs (target/debug/deps/aft-0123456789abcdef.exe)\n"
         "Running unittests src\\main.rs (target/debug/deps/aft-0123456789abcdef.exe)\n"
+        "Running tests\\consent\\main.rs (target/debug/deps/consent-0123456789abcdef.exe)\n"
     )
-    stdout = "library_path_case: test\n1 test, 0 benchmarks\nbinary_path_case: test\n1 test, 0 benchmarks\n"
+    stdout = (
+        "library_path_case: test\n1 test, 0 benchmarks\n"
+        "binary_path_case: test\n1 test, 0 benchmarks\n"
+        "subc::consent::tests::integration_path_case: test\n1 test, 0 benchmarks\n"
+    )
     entries = parse_cargo_list(stdout, stderr)
     actual = {(entry.kind, entry.suite, entry.name) for entry in entries}
     expected = {
         ("lib", "aft", "library_path_case"),
         ("bin", "aft", "binary_path_case"),
+        ("test", "consent", "subc::consent::tests::integration_path_case"),
     }
     if actual != expected:
         raise RuntimeError(
@@ -226,6 +242,17 @@ def parse_nextest_list(
 # Integration shards run through .github/actions/integration-shard, which pins
 # three hash partitions on every platform.
 INTEGRATION_PARTITION_COUNT = 3
+
+
+def shard_filters() -> tuple[str, set[str], str]:
+    # Match rust-test-gate.sh: only the unit shards run the split aft-subc
+    # targets on Windows.
+    unit, kinds = "kind(lib) | kind(bin)", {"lib", "bin"}
+    integration = "kind(test) - binary(=watcher_integration)"
+    if os.environ.get("AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS") == "1":
+        split = "(package(=aft-subc) & kind(test) & (binary(=consent) | binary(=health_status)))"
+        return f"{unit} | {split}", kinds | {"test"}, f"{integration} - {split}"
+    return unit, kinds, integration
 
 
 def unit_partition_count() -> int:
@@ -289,6 +316,91 @@ def summarize(counter: Counter[str]) -> list[str]:
     return [f"{bucket}={counter[bucket]}" for bucket in sorted(counter)]
 
 
+def archive_stamp(path: Path) -> dict:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return {"commit": run_command(["git", "rev-parse", "HEAD"]).strip(), "sha256": digest.hexdigest()}
+
+
+def require_exact_keys(label, expected, actual):
+    wanted, found = Counter(expected), Counter(actual)
+    if wanted != found:
+        missing, extra = wanted - found, found - wanted
+        raise ValueError(f"{label}: missing {sum(missing.values())} {list(missing)[:10]}, "
+                         f"extra/repeated {sum(extra.values())} {list(extra)[:10]}")
+
+
+def verify_combined_archive(archive_path: Path, source_path: Path) -> None:
+    source = json.loads(source_path.read_text(encoding="utf-8"))
+    stamp = json.loads(archive_path.with_suffix(".json").read_text(encoding="utf-8"))
+    if stamp != archive_stamp(archive_path) or stamp["commit"] != source["commit"]:
+        raise ValueError("nextest archive or source inventory does not match this checkout")
+    if not source["all"] or len(source["unit"]) != unit_partition_count() or len(source["integration"]) != INTEGRATION_PARTITION_COUNT:
+        raise ValueError("source inventory is empty or uses the wrong partition count")
+
+    common = ["cargo", "nextest", "list", "--workspace-remap", str(ROOT), "--profile", "gate", "-T", "json"]
+    # Extract the archive once. Each hash partition lists the same test executables.
+    # Windows can keep a just-listed test executable locked for a moment after
+    # its process exits, so a failed cleanup of this job-local directory must
+    # not fail a proof that already passed.
+    with tempfile.TemporaryDirectory(dir=archive_path.parent, ignore_cleanup_errors=True) as extraction:
+        archive_entries = parse_nextest_list(run_command([
+            *common, "--archive-file", str(archive_path), "--extract-to", extraction,
+        ]), {"lib", "bin", "test"})
+        require_exact_keys("archive inventory", source["all"], (entry.key for entry in archive_entries))
+        target = Path(extraction) / "target"
+        reused = [*common, "--cargo-metadata", str(target / "nextest/cargo-metadata.json"),
+                  "--binaries-metadata", str(target / "nextest/binaries-metadata.json"),
+                  "--target-dir-remap", str(target)]
+        unit_filter, unit_kinds, integration_filter = shard_filters()
+        unit = partition_nextest_entries([
+            *reused, "-E", unit_filter, "--",
+            "--skip", "platform_verifier_tls_client_subprocess",
+            "--skip", "panic_hook_preserves_default_backtrace_behavior_and_persists",
+        ], unit_kinds, unit_partition_count())
+        integration = partition_nextest_entries([
+            *reused, "-E", integration_filter,
+        ])
+        for bucket, partitions in (("unit", unit), ("integration", integration)):
+            for index, (expected, actual) in enumerate(zip(source[bucket], partitions), 1):
+                require_exact_keys(f"{bucket} archive hash:{index}/{len(partitions)}", expected,
+                                   (entry.key for entry in actual))
+    print(f"Archive inventory and hash partitions match {len(source['all'])} source tests exactly.")
+
+
+def require_consent_suite(entries: list[NextestEntry]) -> None:
+    # Exact comparisons cannot detect a target that both listings left out.
+    families = (
+        "subc::access_grants::sweep::tests::",
+        "subc::access_grants::tests::",
+        "subc::consent::tests::",
+        "subc::secret_consent::tests::",
+    )
+    names = {entry.name for entry in entries if entry.kind == "test" and entry.suite == "consent"}
+    missing = [family for family in families if not any(name.startswith(family) for name in names)]
+    if missing:
+        raise ValueError(f"aft-subc consent integration inventory is missing families: {', '.join(missing)}")
+    print(f"aft-subc consent integration inventory lists {len(names)} tests.")
+
+
+def require_health_status_suite(entries: list[NextestEntry]) -> None:
+    families = (
+        "subc::health::tests::",
+        "subc::health::dependencies::tests::",
+        "subc::perf_sweep::tests::",
+        "subc::push::tests::status_push_",
+        "subc::installed_routes::tests::status_kv_tracks_installed_routes_and_channel_replacement",
+        "subc::tool_provider::route_tests::legacy_decoding_preserves_base_commit_identity",
+    )
+    names = {entry.name for entry in entries if entry.kind == "test" and entry.suite == "health_status"}
+    missing = [family for family in families if not any(name.startswith(family) for name in names)]
+    if missing:
+        raise ValueError(f"aft-subc health_status integration inventory is missing families: {', '.join(missing)}")
+    print(f"aft-subc health_status integration inventory lists {len(names)} tests.")
+
+
 def verify_split_archives(
     lib_archive_path: str,
     bin_archive_path: str,
@@ -320,6 +432,8 @@ def verify_split_archives(
     bin_entries = parse_nextest_list(bin_source_output, {"bin"})
     integration_source_output = Path(integration_source_inventory_path).read_text()
     integration_entries = parse_nextest_list(integration_source_output, {"test"})
+    require_consent_suite(parse_nextest_list(integration_source_output, matching_tests_only=True))
+    require_health_status_suite(parse_nextest_list(integration_source_output, matching_tests_only=True))
 
     lib_archive_all = parse_nextest_list(
         run_command(archive_command(lib_archive_path)),
@@ -620,11 +734,22 @@ if any(
     sys.exit(0)
 
 
+archive_path = os.environ.get("AFT_NEXTEST_ARCHIVE_FILE")
+if os.environ.get("AFT_PROOF_STAMP_ARCHIVE") == "1":
+    path = Path(os.environ["AFT_NEXTEST_ARCHIVE_FILE"])
+    path.with_suffix(".json").write_text(json.dumps(archive_stamp(path)), encoding="utf-8")
+    sys.exit(0)
+if source_path := os.environ.get("AFT_PROOF_VERIFY_INVENTORY"):
+    verify_combined_archive(Path(os.environ["AFT_NEXTEST_ARCHIVE_FILE"]), Path(source_path))
+    sys.exit(0)
+
 run_command(["bash", str(ROOT / "scripts/check-cmake.sh")])
 baseline_entries = run_cargo_list(
     ["cargo", "test", "--workspace", "--features", "wasm-grammars,test-hooks", "--", "--list"]
 )
 
+unit_filter, unit_kinds, integration_filter = shard_filters()
+unit_bin_targets = ["-E", unit_filter] if "test" in unit_kinds else ["--lib", "--bins"]
 unit_bin_command = [
     "cargo",
     "nextest",
@@ -636,14 +761,13 @@ unit_bin_command = [
     "--features",
     "wasm-grammars,test-hooks",
     "--workspace",
-    "--lib",
-    "--bins",
+    *unit_bin_targets,
     "-T",
     "json",
     "--cargo-quiet",
 ]
 unit_bin_output = run_command(unit_bin_command)
-unit_bin_entries = parse_nextest_list(unit_bin_output, {"lib", "bin"})
+unit_bin_entries = parse_nextest_list(unit_bin_output, unit_kinds)
 unit_bin_partition_command = [
     *unit_bin_command,
     "--",
@@ -654,11 +778,11 @@ unit_bin_partition_command = [
 ]
 unit_bin_partition_output = run_command(unit_bin_partition_command)
 unit_bin_shardable_entries = parse_nextest_list(
-    unit_bin_partition_output, {"lib", "bin"}, matching_tests_only=True
+    unit_bin_partition_output, unit_kinds, matching_tests_only=True
 )
 unit_bin_partitions_total = unit_partition_count()
 unit_bin_partitions = partition_nextest_entries(
-    unit_bin_partition_command, {"lib", "bin"}, unit_bin_partitions_total
+    unit_bin_partition_command, unit_kinds, unit_bin_partitions_total
 )
 serial_tls_candidates = [
     entry
@@ -694,7 +818,7 @@ nextest_command = [
     "gate",
     "--workspace",
     "-E",
-    "kind(test) - binary(=watcher_integration)",
+    integration_filter,
     "-T",
     "json",
     "--cargo-quiet",
@@ -702,9 +826,11 @@ nextest_command = [
 nextest_output = run_command(nextest_command)
 nextest_entries = parse_nextest_list(nextest_output)
 nextest_shardable_entries = parse_nextest_list(nextest_output, matching_tests_only=True)
+subc_split_lane = unit_bin_shardable_entries if "test" in unit_kinds else nextest_shardable_entries
+require_consent_suite(subc_split_lane)
+require_health_status_suite(subc_split_lane)
 nextest_partitions = partition_nextest_entries(nextest_command)
 
-archive_path = os.environ.get("AFT_NEXTEST_ARCHIVE_FILE")
 archive_entries: list[NextestEntry] | None = None
 if archive_path:
     archive_output = run_command(
@@ -893,3 +1019,10 @@ if (
     sys.exit(1)
 
 print("\nInventory proof passed: every baseline test is covered exactly once.")
+if output := os.environ.get("AFT_PROOF_CAPTURE_INVENTORY"):
+    Path(output).write_text(json.dumps({
+        "commit": run_command(["git", "rev-parse", "HEAD"]).strip(),
+        "all": sorted(entry.key for entry in unit_bin_entries + nextest_entries),
+        "unit": [sorted(entry.key for entry in part) for part in unit_bin_partitions],
+        "integration": [sorted(entry.key for entry in part) for part in nextest_partitions],
+    }), encoding="utf-8")

@@ -83,8 +83,8 @@ pub struct Executed {
 // PROFILE observes the statements the production functions actually execute,
 // including uncached statements, so replacing their SQL cannot bypass the test.
 pub fn record<T>(
-    conn: &mut Connection,
-    run: impl FnOnce(&mut Connection) -> T,
+    conn: &mut crate::db::TrackedConnection,
+    run: impl FnOnce(&mut crate::db::TrackedConnection) -> T,
 ) -> (T, Vec<Executed>) {
     unsafe extern "C" fn profile(
         _: u32,

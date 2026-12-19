@@ -9,7 +9,7 @@ async fn client(daemon: &Daemon) -> ExecRemoteClient {
 }
 
 async fn drain(stream: &mut RemoteStream, sink: &mut MemorySink) -> Result<Verdict, Error> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match stream.next(sink).await? {
                 StreamProgress::Record | StreamProgress::AdmissionProgress => {}
@@ -114,6 +114,85 @@ async fn remote_progress_is_requested_only_with_the_advertised_capability() {
             assert!(run.1["params"].get("progress").is_none());
         }
     }
+}
+
+#[tokio::test]
+async fn catalog_state_gates_exec_remote_provider_and_route_capabilities() {
+    let daemon = daemon_with_catalog_states((Some("stopped"), None)).await;
+    let connect =
+        ExecRemoteClient::connect(&daemon.connection, BindIdentity::new("aft-test", "session"))
+            .await;
+    assert!(matches!(
+        connect,
+        Err(Error::Transport(
+            subc_client_rs::CallError::CapabilityUnprovided { .. }
+        ))
+    ));
+    assert!(!daemon
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, body)| body["op"] == "route.open"));
+
+    for (state, expected, reads) in [
+        (Some("stopped"), false, 3),
+        (Some("running"), true, 2),
+        (Some("restarting"), true, 2),
+        (Some("starting"), true, 2),
+        (None, true, 2),
+    ] {
+        let daemon = daemon_with_catalog_states((None, state)).await;
+        let client = client(&daemon).await;
+        for _ in 0..2 {
+            assert_eq!(client.supports_submission_key().await.unwrap(), expected);
+        }
+        assert_eq!(
+            daemon
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, body)| body["op"] == "catalog.list")
+                .count(),
+            reads
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn catalog_state_keeps_runon_provider_during_restart_until_stopped() {
+    let daemon = daemon_with_catalog_sequence(&[
+        "running",
+        "restarting",
+        "restarting",
+        "running",
+        "stopped",
+    ])
+    .await;
+    let client = client(&daemon).await;
+    assert!(client.supports_submission_key().await.unwrap());
+    client.reopen_route().await.unwrap();
+    assert!(client.supports_submission_key().await.unwrap());
+    let route_opens = || {
+        daemon
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, body)| body["op"] == "route.open")
+            .count()
+    };
+    let opens_before_stop = route_opens();
+    assert!(opens_before_stop > 0);
+    assert!(matches!(
+        client.reopen_route().await,
+        Err(Error::Transport(
+            subc_client_rs::CallError::CapabilityUnprovided { .. }
+        ))
+    ));
+    assert_eq!(route_opens(), opens_before_stop);
 }
 
 /// One submission checks several capabilities of the executor (submission

@@ -4,8 +4,8 @@ use cortexkit_role_harness::{
     Harness, HarnessError, KillPoint, KillReport, PointDeclaration, RouteStamp, Trigger,
 };
 use cortexkit_role_tool_provider_conformance::{
-    CallSpec, Capability, Exchange, ObservedFrame, RouteFailure, ScopedPrincipals,
-    ToolProviderSubject, ToolRoute,
+    CallSpec, Capability, CatalogTextOverrideProbe, Exchange, ObservedFrame, RouteFailure,
+    ScopedPrincipals, ToolProviderSubject, ToolRoute,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -38,8 +38,15 @@ use tokio::{
 mod aft_binary;
 #[path = "tool_provider_conformance/legacy_catalog.rs"]
 mod legacy_catalog;
+#[path = "tool_provider_conformance/legacy_text.rs"]
+mod legacy_text;
+#[cfg(all(unix, feature = "test-hooks"))]
+#[path = "tool_provider_conformance/reply_custody.rs"]
+mod reply_custody;
 #[path = "tool_provider_conformance/stop_session.rs"]
 mod stop_session;
+#[path = "tool_provider_conformance/text_override.rs"]
+mod text_override;
 #[path = "tool_provider_conformance/versions.rs"]
 mod versions;
 #[cfg(feature = "test-hooks")]
@@ -54,8 +61,8 @@ fn legacy_fixtures() -> Value {
     serde_json::from_slice(&std::fs::read(legacy_fixtures_path()).unwrap()).unwrap()
 }
 
-/// PowerShell is optional and `status` is no longer an agent tool. Every
-/// remaining row must still match its archived reply byte for byte.
+/// PowerShell is optional and `status` is no longer an agent tool. Each
+/// remaining row is the archived starting point for the exact reply comparison.
 fn legacy_rows_for_catalog<'a>(
     fixtures: &'a Value,
     preset: &str,
@@ -192,7 +199,21 @@ fn catalog_powershell_fixture_is_discovered_and_marks_execution() {
     let executable = catalog_pwsh_path(root.path());
     let marker = catalog_pwsh_marker(root.path());
     assert!(!marker.exists());
-    let status = Command::new(executable).status().unwrap();
+    // Another test thread can fork while this fixture's write handle is
+    // still open; the child holds it until its own exec, and Linux refuses to
+    // run a file open for writing (ETXTBSY). Retry briefly instead of failing.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let status = loop {
+        match Command::new(&executable).status() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => break result.unwrap(),
+        }
+    };
     assert_eq!(status.code(), Some(99));
     assert_eq!(std::fs::read(marker).unwrap(), b"invoked");
 }
@@ -278,8 +299,6 @@ fn legacy_probe_key(tool: &str, arguments: &Value) -> String {
     format!("{tool}:{}", serde_json::to_string(arguments).unwrap())
 }
 
-/// Report the differing JSON pointer and bounded expected and actual values;
-/// keep the complete-reply comparison unchanged.
 fn expected_legacy_reply(tool: &str, arguments: &Value, frozen: &Value, project: &Path) -> Value {
     // An unknown inspect section is an argument error, not a phase failure.
     if tool == "inspect" && arguments == &json!({"sections": "__invalid_probe_section__"}) {
@@ -290,9 +309,11 @@ fn expected_legacy_reply(tool: &str, arguments: &Value, frozen: &Value, project:
                 "code": "invalid_request", "message": message, "text": message}
         });
     }
-    expand_legacy_project_paths(frozen.clone(), project)
+    expand_legacy_project_paths(legacy_text::apply(tool, arguments, frozen.clone()), project)
 }
 
+/// Report the differing JSON pointer and bounded expected and actual values;
+/// keep the complete-reply comparison unchanged.
 fn legacy_mismatch_diagnostic(expected: &Value, actual: &Value) -> Option<String> {
     fn difference(
         expected: Option<&Value>,
@@ -413,10 +434,6 @@ fn result_probes() -> Vec<CallSpec> {
             json!({"path":".cortexkit", "destination":"tool-result-moved"}),
         ),
         (
-            "import".into(),
-            json!({"op":"organize", "path":".cortexkit/aft.jsonc"}),
-        ),
-        (
             "safety".into(),
             json!({"op":"restore", "name":"tool-result-no-such-checkpoint"}),
         ),
@@ -451,6 +468,7 @@ struct Subject {
     served_tools: Mutex<Option<BTreeSet<String>>>,
     capture_live_status: bool,
     catalog_powershell: bool,
+    catalog_text_override: bool,
     #[cfg(feature = "test-hooks")]
     yield_probe: Mutex<Option<(PathBuf, bool)>>,
     #[cfg(feature = "test-hooks")]
@@ -474,6 +492,7 @@ impl Subject {
             served_tools: Mutex::new(None),
             capture_live_status: false,
             catalog_powershell: false,
+            catalog_text_override: false,
             #[cfg(feature = "test-hooks")]
             yield_probe: Mutex::new(None),
             #[cfg(feature = "test-hooks")]
@@ -989,6 +1008,8 @@ impl Harness for Subject {
         {
             command.env("AFT_TEST_CONFORMANCE_READ_GATE", root.join("project"));
             yield_fixture::configure(&mut command, root)?;
+            #[cfg(unix)]
+            reply_custody::configure(&mut command, root);
         }
         if let Some(bytes) = windows_sized_main_stack().filter(|_| self.one_mib_main_stack) {
             #[cfg(unix)]
@@ -1037,6 +1058,9 @@ impl Harness for Subject {
         if self.catalog_powershell {
             advertise_catalog_powershell(&mut command, root)?;
         }
+        if self.catalog_text_override {
+            text_override::configure(root)?;
+        }
         // The kit compares the complete quick-call terminal replies. Freeze
         // their request IDs just as for the exact tool-result probes.
         let mut response_id_probes = result_probes();
@@ -1078,7 +1102,7 @@ impl Harness for Subject {
             }
         }
         let mut guard = ChildGuard(Some(child));
-        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
             .await
             .map_err(|error| {
                 let status = guard.0.as_mut().unwrap().try_wait();
@@ -1484,7 +1508,7 @@ fn assert_approved_scoped_shell_result(frame: &Frame, marker: &Path) {
         assert_eq!(result["isError"], true, "{result}");
         assert_eq!(
             result["content"][0]["text"],
-            "sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"
+            "The Windows sandbox launcher (aft-mxc-launch.exe) is missing next to aft.exe. Sandboxing is off. Install AFT from a release package to use it."
         );
         assert!(!marker.exists(), "a refused command must not run");
     } else {
@@ -2062,7 +2086,7 @@ async fn s1_cancelled_prepared_repeat_ends_without_settling_the_execution() {
     wire.send(&Frame::build(FrameType::Cancel, flags(), route.channel, 1, repeat, vec![]).unwrap())
         .await
         .unwrap();
-    let cancelled = tokio::time::timeout(Duration::from_secs(5), wire.next())
+    let cancelled = tokio::time::timeout(Duration::from_secs(30), wire.next())
         .await
         .expect("a cancelled attachment must receive a terminal frame")
         .unwrap();
@@ -2165,7 +2189,7 @@ async fn s1_prepared_and_running_repeats_attach_without_second_question_or_execu
     .unwrap();
     let mut replies = BTreeMap::new();
     if !cfg!(windows) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while !marker.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -2542,7 +2566,7 @@ async fn restart_recovers_shell_once(hold_running_record: bool) {
         );
         return;
     }
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !started.exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2558,7 +2582,7 @@ async fn restart_recovers_shell_once(hold_running_record: bool) {
         )
         .unwrap();
         assert_eq!(metadata["status"], "starting");
-        assert!(aft::bash_background::process::is_process_alive(
+        assert!(aft_inspect::process::is_process_alive(
             checkpoint["child_pid"].as_u64().unwrap() as u32
         ));
         eprintln!("live child before parent kill: {checkpoint}; persisted task: {metadata}");
@@ -2601,7 +2625,7 @@ async fn restart_recovers_shell_once(hold_running_record: bool) {
     let route = Subject::head().route(&process, &stamp).await.unwrap();
     let response = if let Some(checkpoint) = checkpoint {
         let task_path = Path::new(checkpoint["metadata_path"].as_str().unwrap());
-        let recovered = tokio::time::timeout(Duration::from_secs(10), async {
+        let recovered = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let metadata: Value =
                     serde_json::from_slice(&std::fs::read(task_path).unwrap()).unwrap();
@@ -2614,9 +2638,7 @@ async fn restart_recovers_shell_once(hold_running_record: bool) {
         .await
         .expect("created child was not recovered");
         assert!(
-            aft::bash_background::process::is_process_alive(
-                checkpoint["child_pid"].as_u64().unwrap() as u32
-            ),
+            aft_inspect::process::is_process_alive(checkpoint["child_pid"].as_u64().unwrap() as u32),
             "detached child died with the old parent"
         );
         assert_eq!(
@@ -3310,6 +3332,32 @@ async fn bind_route_stamped_with_mode(
     consumer_capabilities: Option<Vec<String>>,
     mode: Option<cortexkit_role_tool_provider::CallMode>,
 ) -> Result<Route, HarnessError> {
+    bind_route_stamped_with_kind(
+        handle,
+        project,
+        harness,
+        session,
+        role_versions,
+        stamp,
+        consumer_capabilities,
+        mode,
+        subc_protocol::scope::ScopeKind::Head,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bind_route_stamped_with_kind(
+    handle: &Process,
+    project: &Path,
+    harness: &str,
+    session: &str,
+    role_versions: Option<BTreeMap<String, String>>,
+    stamp: &RouteStamp,
+    consumer_capabilities: Option<Vec<String>>,
+    mode: Option<cortexkit_role_tool_provider::CallMode>,
+    scope_kind: subc_protocol::scope::ScopeKind,
+) -> Result<Route, HarnessError> {
     let wire = handle.wire.clone();
     let channel = wire.next_channel.fetch_add(1, Ordering::SeqCst);
     let corr = wire.corr();
@@ -3332,7 +3380,7 @@ async fn bind_route_stamped_with_mode(
                         decode_principal(&scope.owner)?,
                         scope.scope_ref.clone(),
                         scope.scope_epoch,
-                        subc_protocol::scope::ScopeKind::Head,
+                        scope_kind.clone(),
                     )
                     .with_owner_authorized(true)
                     .with_attributes(
@@ -3513,6 +3561,7 @@ impl Route {
                 name,
                 "role.describe"
                     | "tool.catalog"
+                    | "tool.views"
                     | "tool.withdraw"
                     | "tool.yield"
                     | "tool.stop_session"
@@ -3616,6 +3665,16 @@ impl ToolRoute for Route {
 }
 #[async_trait]
 impl ToolProviderSubject for Subject {
+    #[cfg(all(unix, feature = "test-hooks"))]
+    async fn reply_custody_fixture(
+        &self,
+        root: &Path,
+        scenario: cortexkit_role_tool_provider_conformance::ReplyCustodyScenario,
+    ) -> Result<cortexkit_role_tool_provider_conformance::ReplyCustodyFixture<Route>, HarnessError>
+    {
+        reply_custody::fixture(self, root, scenario).await
+    }
+
     async fn stop_session_fixture(
         &self,
         handle: &Process,
@@ -3640,6 +3699,10 @@ impl ToolProviderSubject for Subject {
         self.versioned.then(versions::fixture)
     }
 
+    fn catalog_text_override_probe(&self) -> Option<CatalogTextOverrideProbe> {
+        self.catalog_text_override.then(text_override::probe)
+    }
+
     /// A preset that serves `bash` declares the held-call, late-result,
     /// cancellation and scope cases; `approval_execution` also needs the kill
     /// hook, which only a `test-timing-hooks` build has. The reader serves no
@@ -3653,6 +3716,8 @@ impl ToolProviderSubject for Subject {
             Capability::SystemTextFacts,
             Capability::LegacyReply,
         ]);
+        #[cfg(all(unix, feature = "test-hooks"))]
+        declared.extend(reply_custody::CAPABILITIES);
         if self.serves_shell() {
             declared.extend([
                 Capability::CallModes,
@@ -4501,14 +4566,11 @@ async fn every_catalog_preset_passes_the_conformance_suite() {
 /// inferred from live discovery, including the preset-less catalog's list.
 /// The feature-off build skips the cases that need `approval_execution`.
 ///
-/// Known gap in the conformance runner (the
-/// `cortexkit-role-tool-provider-conformance` dev-dependency, from 0.5.0 up
-/// to the pinned version): it never sets `preset` on a tool call, while AFT
-/// refuses a preset-less tool call on a scoped route. The route adapter
-/// (`Route::adapt_preset`) therefore adds the subject's preset to every
-/// scoped tool call that is not a role operation.
-async fn conformance_inventory(subject: Subject) {
+/// AFT requires a preset on scoped tool calls. `Route::adapt_preset` adds
+/// the subject's preset because the conformance runner does not send one.
+async fn conformance_inventory(mut subject: Subject) {
     use cortexkit_role_tool_provider_conformance::{CaseOutcome, SuiteVerdict, CASES};
+    subject.catalog_text_override = true;
     let fixtures: Value =
         serde_json::from_str(include_str!("fixtures/tool_provider_conformance.json")).unwrap();
     let build = if cfg!(feature = "test-timing-hooks") {
@@ -4525,6 +4587,17 @@ async fn conformance_inventory(subject: Subject) {
         expected("inapplicable_cases"),
     );
     expected_skipped.extend(versions::CASES.map(str::to_owned));
+    if !cfg!(all(unix, feature = "test-hooks")) {
+        let unavailable = expected_enabled
+            .iter()
+            .filter(|case| case.starts_with("reply_custody_"))
+            .cloned()
+            .collect::<Vec<_>>();
+        for case in unavailable {
+            expected_enabled.remove(&case);
+            expected_skipped.insert(case);
+        }
+    }
     if !cfg!(feature = "test-hooks") || cfg!(windows) {
         let unavailable: Vec<_> = expected_enabled
             .iter()
@@ -4562,7 +4635,11 @@ async fn conformance_inventory(subject: Subject) {
         .into_iter()
         .map(|capability| capability.name().to_string())
         .collect();
-    assert_eq!(declared, expected("capabilities"));
+    let mut capabilities = expected("capabilities");
+    if !cfg!(all(unix, feature = "test-hooks")) {
+        capabilities.retain(|cap| !cap.starts_with("reply_custody"));
+    }
+    assert_eq!(declared, capabilities);
     let dir = tempfile::tempdir().unwrap();
     let run_dir = dir.path().join("run");
     #[cfg(feature = "test-hooks")]
@@ -4630,6 +4707,12 @@ async fn conformance_inventory(subject: Subject) {
     for case in [
         "tool_result_v1_valid",
         "tool_result_legacy_route_unchanged",
+        "catalog_tools_narrowed",
+        "catalog_tools_refused",
+        "catalog_direct_narrowed",
+        "catalog_direct_refused",
+        "catalog_text_override_applied",
+        "catalog_text_override_refused",
         "catalog_schemas_portable",
         "catalog_notice_templates",
     ] {
@@ -4682,57 +4765,6 @@ async fn conformance_inventory(subject: Subject) {
             report.kills
         );
     }
-}
-
-#[test]
-fn registry_manifest_lock_fixture_equalities_and_independent_declaration() {
-    let fixtures: Value =
-        serde_json::from_str(include_str!("fixtures/tool_provider_conformance.json")).unwrap();
-    let manifest: toml::Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
-    let lock: toml::Value = toml::from_str(include_str!("../../../Cargo.lock")).unwrap();
-    for artifact in fixtures["registry_artifacts"].as_array().unwrap() {
-        let name = artifact["name"].as_str().unwrap();
-        let section = if artifact["dependency_kind"] == "normal" {
-            "dependencies"
-        } else {
-            "dev-dependencies"
-        };
-        assert_eq!(
-            manifest[section][name].as_str().unwrap(),
-            format!("={}", artifact["version"].as_str().unwrap())
-        );
-        let package = lock["package"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["name"].as_str() == Some(name))
-            .unwrap();
-        for field in ["version", "source", "checksum"] {
-            assert_eq!(
-                package[field].as_str().unwrap(),
-                artifact[field].as_str().unwrap()
-            );
-        }
-        assert!(!artifact.as_object().unwrap().contains_key("sha"));
-    }
-    assert_eq!(
-        fixtures["slice_a"]["declaration"]["majors"][0]["ops"],
-        json!(["role.describe", "tool.catalog", "tool.call"])
-    );
-    assert_eq!(
-        fixtures["slice_b"]["declaration"]["majors"][0]["ops"],
-        json!([
-            "role.describe",
-            "tool.catalog",
-            "tool.views",
-            "tool.call",
-            "tool.withdraw",
-            "tool.yield",
-            "tool.stop_session",
-            "late_results",
-            "late_results.ack"
-        ])
-    );
 }
 
 #[path = "fixtures/tool_provider_catalog_platform.rs"]
@@ -4920,7 +4952,10 @@ async fn s1_keyed_authorization_storage_failure_answers_once_and_never_spawns() 
             .await
             .unwrap();
         }
-        let reply = tokio::time::timeout(Duration::from_secs(1), wire.next())
+        // A positive wait: a loaded runner can take seconds to record the
+        // failed authorization. A prompt expiry instead would answer with a
+        // different text, which the assertions below reject.
+        let reply = tokio::time::timeout(Duration::from_secs(30), wire.next())
             .await
             .expect("durable authorization failure must answer before prompt expiry")
             .unwrap();

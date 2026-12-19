@@ -1,83 +1,200 @@
-//! Windows-specific bash behavior. These tests run as part of the standard
-//! `cargo test` suite, but their bodies are gated to `#[cfg(target_os = "windows")]`
-//! so they only execute on Windows builders. On Unix builders they compile to
-//! empty test bodies and pass trivially.
-//!
-//! Why this file exists separately from `bash_test.rs`:
-//!   - The Windows shell is `powershell.exe`, not `/bin/sh`. Process spawn
-//!     overhead is materially higher (typically 200-2000ms cold, vs <50ms on
-//!     Unix). Issue #26 reported bash timing out at 65s; the bridge transport
-//!     timeout is `max(30s, requested+5s)`, which leaves only 5s of headroom
-//!     for spawn + initial read on top of the requested timeout.
-//!   - PowerShell quoting differs from sh; verify our shell_command() shape
-//!     handles common command syntax without escaping bugs.
-//!   - The blocked_env_var() check uses case-insensitive comparison ONLY on
-//!     Windows (per #[cfg(windows)] in commands/bash.rs:183) — this test
-//!     locks that contract in.
+//! Native Windows coverage for bash shell selection, spawn and transport
+//! latency, wrapper paths, and case-insensitive environment filtering.
 
-#![allow(unused_imports)]
-
-use super::helpers::{user_config, AftProcess};
-use serde_json::json;
-use serde_json::Value;
+use super::helpers::{user_config, AftProcess, ReleaseOnDrop};
+use crate::test_helpers::test_gate;
+use serde_json::{json, Value};
 use std::time::{Duration, Instant};
+
+fn completed_bash_reply(aft: &mut AftProcess, response: Value) -> Value {
+    assert_eq!(response["success"], true, "{response}");
+    if !response["exit_code"].is_null() {
+        return response;
+    }
+
+    // A cold Git Bash start can outlast the foreground reply window.
+    let task_id = response["task_id"].as_str().expect("running task id");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = aft.send(
+            &json!({"id":"win-bash-status","command":"bash_status","params":{"task_id":task_id}})
+                .to_string(),
+        );
+        assert_eq!(status["success"], true, "{status}");
+        if status["status"] != "running" {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "bash did not finish: {status}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
 
 /// Sanity check: a trivial echo on Windows must complete well under the
 /// transport timeout budget. If this regresses to multiple seconds, it
 /// would explain the issue #26 class of failures (every bash call paying
 /// real cost just for spawn overhead).
 #[test]
-#[cfg(target_os = "windows")]
 fn windows_bash_echo_completes_quickly() {
     let mut aft = AftProcess::spawn();
 
     let started = Instant::now();
     let frames = aft.send_until(
-        r#"{"id":"win-bash-1","method":"bash","params":{"command":"Write-Output hello"}}"#,
+        r#"{"id":"win-bash-1","method":"bash","params":{"command":"echo hello"}}"#,
         |value| value["id"] == "win-bash-1",
     );
-    let elapsed = started.elapsed();
-
     let response = frames
-        .iter()
+        .into_iter()
         .find(|frame| frame["id"] == "win-bash-1")
         .expect("expected response for win-bash-1");
-    assert_eq!(response["success"], true, "bash command should succeed");
+    let response = completed_bash_reply(&mut aft, response);
+    let elapsed = started.elapsed();
+    assert_eq!(response["exit_code"], 0, "{response}");
 
-    // Be generous — Windows runners (esp. GH Actions) can be slow under load.
-    // The point isn't to assert a specific upper bound; it's to catch a
-    // regression where echo takes 30s+ (which is the issue #26 failure mode).
+    // Allow cold starts on hosted Windows runners, but require completion
+    // within the bridge's 30-second transport budget.
     assert!(
-        elapsed < Duration::from_secs(15),
+        elapsed < Duration::from_secs(30),
         "trivial echo took {}ms — investigate Windows bash spawn overhead",
         elapsed.as_millis()
     );
 }
 
-/// PowerShell + cmd-style command separators should both work. The shell
-/// command wrapper uses `-Command` which expects PowerShell syntax; this
-/// guards against accidentally switching to `cmd.exe /c` and breaking
-/// existing user invocations.
+/// With Git for Windows installed, Bash syntax must work without setting $SHELL.
 #[test]
-#[cfg(target_os = "windows")]
-fn windows_bash_handles_powershell_pipe() {
-    let mut aft = AftProcess::spawn();
+fn windows_bash_prefers_git_bash_for_posix_pipe() {
+    let mut aft = AftProcess::spawn_with_env(&[("SHELL", std::ffi::OsStr::new(""))]);
 
     let frames = aft.send_until(
-        r#"{"id":"win-pipe","method":"bash","params":{"command":"Write-Output hello | Select-String hello"}}"#,
+        r#"{"id":"win-pipe","method":"bash","params":{"command":"[[ -n ${BASH_VERSION:-} ]] && printf '%s\\n' hello | grep -Fx hello"}}"#,
         |value| value["id"] == "win-pipe",
     );
 
     let response = frames
-        .iter()
+        .into_iter()
         .find(|frame| frame["id"] == "win-pipe")
         .expect("expected response for win-pipe");
-    assert_eq!(response["success"], true);
-    let output = response["data"]["output"].as_str().unwrap_or_default();
+    let response = completed_bash_reply(&mut aft, response);
+    assert_eq!(response["exit_code"], 0, "{response}");
+    let output = response["output"]
+        .as_str()
+        .or_else(|| response["output_preview"].as_str())
+        .unwrap_or_default();
     assert!(
-        output.contains("hello"),
-        "expected pipe output to contain 'hello', got: {output}"
+        output.lines().any(|line| line == "hello"),
+        "expected a pipe output line of 'hello', got: {output}"
     );
+}
+
+#[test]
+fn windows_bash_detached_task_does_not_hold_standalone_pipes_open() {
+    let project = tempfile::tempdir().unwrap();
+    let release = ReleaseOnDrop::new(project.path().join("release"));
+    let mut aft = AftProcess::spawn_with_env(&[("SHELL", std::ffi::OsStr::new(""))]);
+    aft.configure(project.path());
+
+    // Keep Git Bash alive until after shutdown. The gate also ends if the
+    // temp directory disappears during test cleanup or the watchdog expires.
+    let gate = test_gate::gate_with_limit("release", "sleep 0.1", 45, "-f");
+    let command = format!("printf started > started; {gate}; printf finished > finished");
+    let response = aft.send_with_timeout(
+        &json!({"id":"win-bash-detach","command":"bash",
+            "params":{"command":command,"workdir":project.path(),"background":true}})
+        .to_string(),
+        Duration::from_secs(10),
+    );
+    assert_eq!(response["success"], true, "{response}");
+    let wait_for = |name| {
+        let path = project.path().join(name);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !path.exists() {
+            assert!(Instant::now() < deadline, "Git Bash did not write {name}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    wait_for("started");
+    assert!(aft.shutdown().success());
+    assert!(!project.path().join("finished").exists());
+    drop(release);
+    wait_for("finished");
+}
+
+#[test]
+fn windows_bash_job_reopens_after_aft_restart() {
+    use std::ffi::OsStr;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{
+        JobObjectBasicAccountingInformation, OpenJobObjectW, QueryInformationJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    };
+
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let release = ReleaseOnDrop::new(project.path().join("release"));
+    let start = || {
+        AftProcess::spawn_with_env(&[
+            ("SHELL", OsStr::new("")),
+            ("AFT_STORAGE_DIR", storage.path().as_os_str()),
+        ])
+    };
+    let mut aft = start();
+    aft.configure(project.path());
+    let gate = test_gate::gate_with_limit("release", "sleep 0.1", 60, "-f");
+    let command = format!("printf started > started; {gate}; printf finished > finished");
+    let response = aft.send(
+        &json!({"id":"win-job-detach","command":"bash",
+        "params":{"command":command,"workdir":project.path(),"background":true}})
+        .to_string(),
+    );
+    assert_eq!(response["success"], true, "{response}");
+    let task_id = response["task_id"].as_str().expect("task ID");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !project.path().join("started").exists() {
+        assert!(Instant::now() < deadline, "Git Bash did not reach its gate");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(aft.shutdown().success());
+
+    // The test held no job handle across shutdown. Only the gated root can
+    // have kept the name alive for a new AFT process.
+    let name: Vec<u16> = format!("Local\\AFT-shell-{task_id}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let job = unsafe { OpenJobObjectW(0x0004, 0, name.as_ptr()) };
+    assert!(
+        !job.is_null(),
+        "detached job could not be reopened: {}",
+        std::io::Error::last_os_error()
+    );
+    let job = unsafe { OwnedHandle::from_raw_handle(job) };
+    let mut aft = start();
+    aft.configure(project.path());
+    let killed = aft.send(
+        &json!({"id":"win-job-kill","command":"bash_kill",
+        "params":{"task_id":task_id}})
+        .to_string(),
+    );
+    assert_eq!(killed["success"], true, "{killed}");
+    assert_eq!(killed["status"], "killed", "{killed}");
+    let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    assert_ne!(
+        unsafe {
+            QueryInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                std::mem::size_of_val(&accounting) as u32,
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    assert_eq!(
+        accounting.ActiveProcesses, 0,
+        "kill reply preceded job settlement"
+    );
+    drop(release);
+    assert!(!project.path().join("finished").exists());
 }
 
 /// Issue #26 protection: a 30-second sleep with a 60-second user-timeout
@@ -97,13 +214,12 @@ fn windows_bash_handles_powershell_pipe() {
 /// test is a faster local canary for the same failure mode.
 #[test]
 #[ignore]
-#[cfg(target_os = "windows")]
 fn windows_bash_30s_sleep_completes_under_transport_budget() {
     let mut aft = AftProcess::spawn();
 
     let started = Instant::now();
     let frames = aft.send_until(
-        r#"{"id":"win-sleep-30","method":"bash","params":{"command":"Start-Sleep -Seconds 30; Write-Output done","timeout":60000}}"#,
+        r#"{"id":"win-sleep-30","method":"bash","params":{"command":"Start-Sleep -Seconds 30; Write-Output done","shell":"powershell","timeout":60000}}"#,
         |value| value["id"] == "win-sleep-30",
     );
     let elapsed = started.elapsed();
@@ -136,7 +252,6 @@ fn windows_bash_30s_sleep_completes_under_transport_budget() {
 /// in — we don't want a future change that "fixes" the case sensitivity
 /// inconsistency without realizing it breaks Windows.
 #[test]
-#[cfg(target_os = "windows")]
 fn windows_bash_blocks_path_env_case_insensitively() {
     let mut aft = AftProcess::spawn();
 
@@ -144,7 +259,7 @@ fn windows_bash_blocks_path_env_case_insensitively() {
     // the canonical blocklist entry is `PATH`. Sending it should produce a
     // permission/error response, not let the user override PATH silently.
     let frames = aft.send_until(
-        r#"{"id":"win-env-block","method":"bash","params":{"command":"Write-Output ok","env":{"path":"C:\\evil"}}}"#,
+        r#"{"id":"win-env-block","method":"bash","params":{"command":"echo ok","env":{"path":"C:\\evil"}}}"#,
         |value| value["id"] == "win-env-block",
     );
 
@@ -174,8 +289,7 @@ fn windows_bash_blocks_path_env_case_insensitively() {
 }
 
 #[test]
-#[cfg(target_os = "windows")]
-fn windows_cmd_background_wrapper_allows_bang_in_path() {
+fn windows_bash_background_wrapper_allows_bang_in_path() {
     let parent = tempfile::tempdir().unwrap();
     let project = parent.path().join("project!bang");
     std::fs::create_dir_all(&project).unwrap();
@@ -202,7 +316,7 @@ fn windows_cmd_background_wrapper_allows_bang_in_path() {
         &json!({
             "id":"spawn-win-bang",
             "command":"bash",
-            "params":{"command":"cmd /D /C exit /B 0","background":true}
+            "params":{"command":"exit 0","background":true}
         })
         .to_string(),
     );
@@ -231,12 +345,4 @@ fn windows_cmd_background_wrapper_allows_bang_in_path() {
     }
 
     assert!(aft.shutdown().success());
-}
-
-/// Compile-time stub for non-Windows builds so this file isn't empty in
-/// the test binary on Linux/macOS (avoids dead-test-file warnings).
-#[test]
-#[cfg(not(target_os = "windows"))]
-fn windows_bash_tests_skipped_on_non_windows() {
-    // Intentionally trivial — tests in this file only run on Windows.
 }

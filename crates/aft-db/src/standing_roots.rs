@@ -130,6 +130,16 @@ impl StandingBuildAdmission {
     pub fn strict_mark_revision(&self) -> u64 {
         *self.lifecycle.strict_marks.lock()
     }
+
+    /// Delay rechecking a current root while its selection, ownership, and
+    /// strict-mark revision still match the completed proof.
+    pub fn defer_current_verification(&self, strict_revision: u64, until: std::time::Instant) {
+        *self.lifecycle.current_verification.lock() = Some(CurrentVerification {
+            admission_epoch: self.publication.admission_epoch,
+            strict_revision,
+            recheck_at: until,
+        });
+    }
 }
 
 impl Drop for StandingBuildAdmission {
@@ -185,6 +195,14 @@ struct ArtifactLifecycle {
     /// only while the count still equals the one it captured at admission,
     /// so a mark made during the pass is never undone by it.
     strict_marks: Mutex<u64>,
+    current_verification: Mutex<Option<CurrentVerification>>,
+}
+
+#[derive(Clone, Copy)]
+struct CurrentVerification {
+    admission_epoch: u64,
+    strict_revision: u64,
+    recheck_at: std::time::Instant,
 }
 
 #[derive(Default)]
@@ -195,6 +213,8 @@ struct ArtifactLifecycleState {
     active_builds: usize,
     cancellation_requested: bool,
     checkpoint_acknowledged: bool,
+    #[cfg(test)]
+    entered_checkpoint_wait: bool,
 }
 
 impl Default for ArtifactLifecycle {
@@ -207,6 +227,7 @@ impl Default for ArtifactLifecycle {
             checkpoint_acknowledged: Condvar::new(),
             admission_epoch: AtomicU64::new(0),
             strict_marks: Mutex::new(0),
+            current_verification: Mutex::new(None),
         }
     }
 }
@@ -310,6 +331,10 @@ impl ArtifactLifecycle {
         let mut state = self.state.lock();
         if state.checkpoint_acknowledged {
             return true;
+        }
+        #[cfg(test)]
+        {
+            state.entered_checkpoint_wait = true;
         }
         self.checkpoint_acknowledged.wait_for(&mut state, timeout);
         state.checkpoint_acknowledged
@@ -568,13 +593,43 @@ impl StandingRoots {
     /// Admit a standing build and capture its lifecycle epoch. The caller must
     /// carry `publication.admission_epoch` through its Standing limiter permit.
     pub fn admit_build(&self, literal_path: &str) -> Option<StandingBuildAdmission> {
+        self.admit_build_matching(literal_path, |_| true)
+    }
+
+    /// Admit a queued verification only if it still describes the selected root.
+    pub fn admit_build_for_entry(
+        &self,
+        expected: &StandingRootEntry,
+    ) -> Option<StandingBuildAdmission> {
+        self.admit_build_matching(&expected.literal_path, |entry| entry == expected)
+    }
+
+    fn admit_build_matching(
+        &self,
+        literal_path: &str,
+        matches_entry: impl FnOnce(&StandingRootEntry) -> bool,
+    ) -> Option<StandingBuildAdmission> {
         self.inner
             .state
             .lock()
             .entries
             .get(literal_path)
-            .filter(|entry| !entry.refused)
+            .filter(|entry| !entry.refused && matches_entry(&entry.entry))
             .and_then(|entry| entry.lifecycle.admit())
+    }
+
+    /// Whether a root is outside its current-proof cooldown. Admission still
+    /// checks that the root is selected and not owned by a session.
+    pub fn verification_due(&self, literal_path: &str, now: std::time::Instant) -> bool {
+        let Ok(lifecycle) = self.lifecycle(literal_path) else {
+            return true;
+        };
+        let proof = *lifecycle.current_verification.lock();
+        proof.is_none_or(|proof| {
+            now >= proof.recheck_at
+                || proof.admission_epoch != lifecycle.admission_epoch.load(Ordering::SeqCst)
+                || proof.strict_revision != *lifecycle.strict_marks.lock()
+        })
     }
 
     /// Begin a session bind by revoking standing admissions, advancing the
@@ -763,7 +818,7 @@ fn counted_resolve_standing_root(
 ) -> Result<ResolvedStandingRoot, crate::scoped_key::ScopedKeyError> {
     #[cfg(any(test, feature = "test-support"))]
     ROOT_RESOLUTIONS.with(|count| count.set(count.get() + 1));
-    crate::scoped_key::resolve_standing_root_with_recheck(path, storage, true, force)
+    crate::scoped_key::resolve_standing_root_with_recheck(path, storage, true, force, None)
 }
 
 fn resolve_entries(
@@ -1567,10 +1622,11 @@ mod tests {
         let state = lifecycle.state.lock();
         assert_eq!(state.active_builds, 1);
         assert!(!state.checkpoint_acknowledged);
+        assert!(state.entered_checkpoint_wait);
     }
 
     #[test]
-    fn bind_revokes_admission_and_checkpoint_join_is_bounded() {
+    fn bind_revokes_admission_without_waiting_for_checkpoint() {
         let storage = tempdir().unwrap();
         let root_dir = tempdir().unwrap();
         let roots = StandingRoots::default();
@@ -1579,21 +1635,23 @@ mod tests {
             vec![root(root_dir.path(), vec![IndexKind::Search])],
         );
         roots.reconcile(&cfg).unwrap();
-        let build = roots
-            .admit_build(root_dir.path().to_str().unwrap())
-            .unwrap();
-        let before = std::time::Instant::now();
-        roots
-            .begin_case_a_bind(root_dir.path().to_str().unwrap())
-            .unwrap();
+        let literal = root_dir.path().to_str().unwrap();
+        let build = roots.admit_build(literal).unwrap();
+        roots.begin_case_a_bind(literal).unwrap();
+        assert!(roots.admit_build(literal).is_none());
+        {
+            // The build cannot acknowledge cancellation until this thread reaches
+            // its checkpoint. The marker also catches a join that already timed out.
+            let state = build.lifecycle.state.lock();
+            assert!(!state.checkpoint_acknowledged);
+            assert!(
+                !state.entered_checkpoint_wait,
+                "starting the bind must not wait for the build's checkpoint"
+            );
+        }
         assert!(build.checkpoint());
-        assert!(roots
-            .wait_for_case_a_checkpoint(root_dir.path().to_str().unwrap())
-            .unwrap());
-        assert!(before.elapsed() < Duration::from_secs(2));
-        assert!(roots
-            .admit_build(root_dir.path().to_str().unwrap())
-            .is_none());
+        assert!(roots.wait_for_case_a_checkpoint(literal).unwrap());
+        assert!(!build.lifecycle.state.lock().entered_checkpoint_wait);
     }
 }
 

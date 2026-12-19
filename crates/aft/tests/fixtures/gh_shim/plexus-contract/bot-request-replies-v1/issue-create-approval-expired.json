@@ -1,0 +1,33 @@
+{
+  "github_reads": [],
+  "name": "issue-create-approval-expired",
+  "reply": {
+    "repo_binding_generation": 1,
+    "result": {
+      "refusal_code": "approval_expired",
+      "retry_same_nonce": false,
+      "status": "refused"
+    }
+  },
+  "request": {
+    "action": "issue create",
+    "body": {
+      "body": "Filed by the bot.",
+      "labels": [
+        "bug",
+        "p1"
+      ],
+      "title": "A governed issue"
+    },
+    "gh_route_schema": 1,
+    "manifest_version": 14,
+    "metadata": {
+      "agent_id": "alfonso-aft",
+      "pid": 6331
+    },
+    "operation": "gh.route",
+    "repository": "org/repo",
+    "rung_as_of_unix_secs": 1790209661,
+    "target": {}
+  }
+}

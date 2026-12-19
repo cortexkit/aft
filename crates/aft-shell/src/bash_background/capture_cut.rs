@@ -23,8 +23,8 @@ use std::ffi::OsString;
 use std::io::{self, Read};
 
 use super::persistence::{
-    randomized_atomic_replace, resolve_task_layout, sample_task_artifact, ResolvedTask,
-    TaskArtifact, TaskLayout, TaskPaths,
+    randomized_atomic_replace, sample_task_artifact_with_layout, ResolvedTask, TaskArtifact,
+    TaskLayout, TaskPaths, ValidatedArtifact,
 };
 
 pub const ARTIFACT_PAGE_BYTES: usize = 64 * 1024;
@@ -108,13 +108,16 @@ pub(super) fn record_cut(
     randomized_atomic_replace(&resolved.dirs.io, &name, record.encode().as_bytes())
 }
 
-/// The removed count for a capture now `len` bytes long. A record that cannot
-/// be read counts as none.
-fn removed_prefix(paths: &TaskPaths, artifact: TaskArtifact, len: u64) -> u64 {
-    resolve_task_layout(&paths.session_dir, &paths.task_id)
-        .ok()
-        .and_then(|resolved| read_record(&resolved, artifact))
-        .map_or(0, |record| record.removed_at(len))
+pub(super) fn sample_with_cut(
+    paths: &TaskPaths,
+    artifact: TaskArtifact,
+) -> io::Result<(ValidatedArtifact, u64, u64)> {
+    let (file, len, resolved) = sample_task_artifact_with_layout(paths, artifact)?;
+    // Read the removal record beside the sampled capture. Resolving the layout
+    // again could pick up a different bundle if the I/O directory was just replaced.
+    let removed_prefix =
+        read_record(&resolved, artifact).map_or(0, |record| record.removed_at(len));
+    Ok((file, len, removed_prefix))
 }
 
 /// Read up to [`ARTIFACT_PAGE_BYTES`] of a capture from `offset`, a position
@@ -126,8 +129,7 @@ pub fn read_page_with(
     offset: u64,
     after_sample: impl FnOnce(),
 ) -> io::Result<ArtifactPage> {
-    let (mut file, len) = sample_task_artifact(paths, artifact)?;
-    let removed_prefix = removed_prefix(paths, artifact, len);
+    let (mut file, len, removed_prefix) = sample_with_cut(paths, artifact)?;
     after_sample();
     let start = offset.min(len);
     let requested = len.saturating_sub(start).min(ARTIFACT_PAGE_BYTES as u64);

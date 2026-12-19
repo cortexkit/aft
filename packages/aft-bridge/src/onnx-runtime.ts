@@ -73,7 +73,7 @@ interface OrtPlatformInfo {
 
 // Pins are of the exact entries extracted from Microsoft's Microsoft.ML.OnnxRuntime
 // NuGet package (ORT_PACKAGE_URL). A Rust test checks these against the loader's
-// pins in crates/aft-base/src/ort_pin.rs, including the older macOS tarball build
+// pins in crates/aft-index/src/ort_pin.rs, including the older macOS tarball build
 // accepted for existing managed caches.
 const LEGACY_MACOS_LIBRARY_SHA256 =
   "872533f130f1839a5bc01788ddb4f75c83a189763441ba1178788ed965449289";
@@ -914,10 +914,8 @@ function readOnnxInstalledMeta(installDir: string): OnnxInstalledMeta | null {
 /* ─────────────────────────── install lock ─────────────────────────── */
 
 /**
- * Acquire a process-exclusive lock. Atomic O_EXCL create with PID-aware
- * stale-lock recovery. Mirrors `acquireInstallLock` in lsp-cache.ts but
- * lives here because the ONNX install dir is keyed on `storageDir`,
- * not `lspPackageDir`.
+ * Acquire a process-exclusive lock using atomic exclusive file creation with
+ * PID-aware stale-lock recovery.
  */
 function acquireLock(lockPath: string): boolean {
   const tryClaim = (): boolean => {

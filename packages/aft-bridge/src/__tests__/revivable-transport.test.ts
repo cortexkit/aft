@@ -149,7 +149,7 @@ describe("RevivableTransportPool", () => {
     });
     const transport = owner.getBridge(TEST_PROJECT_ROOT);
     owner.setConfigureOverride("edit_slot_survives", true);
-    await owner.reconfigure(TEST_PROJECT_ROOT, { lsp_paths_extra: ["/cache"] });
+    await owner.reconfigure(TEST_PROJECT_ROOT, { _ort_dylib_dir: "/cache/ort" });
     await owner.closeSession(TEST_PROJECT_ROOT, "unused");
     expect(owner.activeBridges()).toEqual([]);
     expect(owner.getActiveBridgeForRoot(TEST_PROJECT_ROOT)).toBeNull();
@@ -163,7 +163,7 @@ describe("RevivableTransportPool", () => {
     expect(created).toBe(1);
     expect(overrides).toEqual([
       ["edit_slot_survives", true],
-      ["lsp_paths_extra", ["/cache"]],
+      ["_ort_dylib_dir", "/cache/ort"],
     ]);
     await owner.shutdown();
     expect(client.closed).toBe(1);
@@ -228,9 +228,9 @@ describe("RevivableTransportPool", () => {
     // shape of an aborted background install finishing mid-shutdown) must not
     // install a live replacement pool behind the completed shutdown.
     const shuttingDown = owner.shutdown("host quit");
-    await owner.reconfigure(TEST_PROJECT_ROOT, { lsp_paths_extra: ["/cache/a"] });
+    await owner.reconfigure(TEST_PROJECT_ROOT, { _ort_dylib_dir: "/cache/a" });
     await shuttingDown;
-    await owner.reconfigure(TEST_PROJECT_ROOT, { lsp_paths_extra: ["/cache/b"] });
+    await owner.reconfigure(TEST_PROJECT_ROOT, { _ort_dylib_dir: "/cache/b" });
 
     expect(created).toBe(0);
     expect(owner.isShutdown()).toBe(true);
@@ -238,7 +238,7 @@ describe("RevivableTransportPool", () => {
     // Real demand still revives, and the replacement carries the latest paths.
     await transport.toolCall("after-shutdown", "read", {});
     expect(created).toBe(1);
-    expect(revivedOverrides).toContainEqual(["lsp_paths_extra", ["/cache/b"]]);
+    expect(revivedOverrides).toContainEqual(["_ort_dylib_dir", "/cache/b"]);
     await owner.shutdown();
   });
 

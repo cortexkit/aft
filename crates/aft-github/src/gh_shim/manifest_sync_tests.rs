@@ -2,6 +2,14 @@ use super::super::manifest_wire::Envelope;
 use super::*;
 
 #[test]
+fn health_reports_persisted_governance_without_a_manifest() {
+    let temp = tempfile::tempdir().unwrap();
+    super::super::governed_state::record(temp.path()).unwrap();
+    assert_eq!(health_at(temp.path())["governed"], true);
+    assert!(!temp.path().join("gh-routing-manifest.json").exists());
+}
+
+#[test]
 fn gh_shim_manifest_sync_notes_missing_vault_list_once_per_log_level() {
     let mut notice = MissingListNotice::default();
     assert_eq!(notice.observe(ListEvent::Missing), (true, false));

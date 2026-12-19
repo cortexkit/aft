@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Unit tests for GitHub Actions branch-filter glob semantics."""
+"""Unit tests for GitHub Actions workflow policies."""
 
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import importlib.util
 import json
@@ -63,6 +64,88 @@ def workflow_job(job_id: str) -> str:
     if match is None:
         raise AssertionError(f"workflow job {job_id!r} is missing")
     return match.group(1)
+
+
+# Match Cargo invocations in shell steps, including the repository's indirect
+# entry points. Keep the wrapper list current when CI adds a Cargo runner.
+CARGO_STEP = re.compile(
+    r"(?<![\w.-])(?:cargo(?:\.exe)?(?:[ \t]+\+\S+)?|cargo-nextest(?:\.exe)?|cross)[ \t]+"
+    r"(?:build|check|clippy|doc|fetch|fmt|install|list|locate-project|metadata|nextest|"
+    r"package|publish|run|rustc|test|tree|update|verify-project|[bcrt]|-[vV]|--config|--version)\b"
+    r"|(?:scripts|checks)/(?:check-(?:crate-source-paths\.py|path-deps\.py|secret-test-fake\.sh|"
+    r"shell-registration\.py)|ci-(?:real-daemon-tests\.sh|workspace-cache\.py)|dependency-direction\.py|"
+    r"publish-crates\.sh|rust-test-gate\.sh|rust-test-inventory-proof\.py)\b"
+    r"|\bbun run (?:build:all|build:rust|format(?::check)?|test:rust)(?![\w:-])"
+)
+CARGO_INCREMENTAL = "CARGO_INCREMENTAL"
+
+
+def cargo_incremental_violations(workflow: dict, actions: dict) -> list[str]:
+    def cargo_steps(steps, inherited, ancestors=()):
+        for step in steps:
+            effective = (step.get("env") or {}).get(CARGO_INCREMENTAL, inherited)
+            run = step.get("run") or ""
+            if CARGO_STEP.search(run):
+                yield " -> ".join((*ancestors, step.get("name") or run.splitlines()[0])), effective
+            action = (step.get("uses") or "").removeprefix("./")
+            # The crates retry job checks its automation out under this path.
+            action = action.removeprefix("automation/")
+            if action in actions:
+                if action in ancestors:
+                    raise AssertionError(f"recursive composite action: {action}")
+                yield from cargo_steps(actions[action], effective, (*ancestors, action))
+
+    # A reusable workflow has its own env, not the caller's. Each workflow is
+    # scanned on its own, while local composite actions inherit the calling step.
+    workflow_value = (workflow.get("env") or {}).get(CARGO_INCREMENTAL)
+    violations = []
+    for job_id, job in workflow["jobs"].items():
+        job_value = (job.get("env") or {}).get(CARGO_INCREMENTAL, workflow_value)
+        for step, effective in cargo_steps(job.get("steps") or [], job_value):
+            if job_value != "0":
+                violations.append(f"{job_id}: set CARGO_INCREMENTAL=0 in job or workflow env ({step})")
+                break
+            if effective != "0":
+                violations.append(f"{job_id}: {step} overrides CARGO_INCREMENTAL=0")
+    return violations
+
+
+class CargoIncrementalWorkflowTests(unittest.TestCase):
+    def test_cargo_jobs_disable_incremental_compilation(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        github = root / ".github"
+        actions = {}
+        violations = []
+        for pattern in ("action.yml", "action.yaml"):
+            for path in (github / "actions").rglob(pattern):
+                runs = workflow_gates.parse_workflow(str(path))["runs"]
+                if runs.get("using") == "composite":
+                    actions[path.parent.relative_to(root).as_posix()] = runs["steps"]
+        for path in sorted((github / "workflows").glob("*.y*ml")):
+            workflow = workflow_gates.parse_workflow(str(path))
+            violations.extend(f"{path.name}: {issue}" for issue in cargo_incremental_violations(workflow, actions))
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_finds_cargo_steps_in_local_composites_and_checks_env_precedence(self) -> None:
+        actions = {
+            ".github/actions/outer": [{"uses": "./.github/actions/inner"}],
+            ".github/actions/inner": [{"run": "bash ../automation/scripts/publish-crates.sh"}],
+        }
+        direct = {"run": "time cargo +stable build", "env": {CARGO_INCREMENTAL: "0"}}
+        composite: dict = {"uses": "./.github/actions/outer"}
+        workflow = {"jobs": {"build": {"steps": [direct]}, "publish": {"steps": [composite]}}}
+        self.assertEqual([issue.split(":")[0] for issue in cargo_incremental_violations(workflow, actions)],
+                         ["build", "publish"])
+
+        workflow["jobs"]["build"]["env"] = {CARGO_INCREMENTAL: "0"}
+        self.assertRegex(cargo_incremental_violations(workflow, actions)[0], r"^publish: set CARGO_INCREMENTAL=0")
+        workflow["env"] = {CARGO_INCREMENTAL: "0"}
+        self.assertEqual(cargo_incremental_violations(workflow, actions), [])
+        workflow["jobs"]["build"]["env"] = {CARGO_INCREMENTAL: "1"}
+        self.assertRegex(cargo_incremental_violations(workflow, actions)[0], r"^build: set CARGO_INCREMENTAL=0")
+        workflow["jobs"]["build"]["env"][CARGO_INCREMENTAL] = "0"
+        composite["env"] = {CARGO_INCREMENTAL: "1"}
+        self.assertRegex(cargo_incremental_violations(workflow, actions)[0], r"^publish: .* overrides CARGO_INCREMENTAL=0")
 
 
 class BunSetupWorkflowTests(unittest.TestCase):
@@ -250,49 +333,95 @@ class BunSetupWorkflowTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", second, "a failed retry must fail the job")
 
 
-class ReleaseNarliWindowTests(unittest.TestCase):
+class ReleaseMacMiniWindowTests(unittest.TestCase):
     def setUp(self) -> None:
         path = Path(__file__).resolve().parents[2] / ".github/workflows/release.yml"
         self.jobs = workflow_gates.parse_workflow(str(path))["jobs"]
 
-    def test_gate_uses_run_attempt_start_and_window_boundaries(self) -> None:
-        gate = self.jobs["narli-window"]
+    def test_scheduled_gate_samples_utc_once_and_reports_skipped_checks(self) -> None:
+        gate = self.jobs["mac-mini-window"]
+        self.assertNotIn("if", gate)
         self.assertEqual(gate["runs-on"], "ubuntu-latest")
-        self.assertEqual(gate["permissions"]["actions"], "read")
+        self.assertNotIn("needs", gate)
         self.assertEqual(gate["outputs"]["allowed"], "${{ steps.window.outputs.allowed }}")
         script = next(step["run"] for step in gate["steps"] if step.get("id") == "window")
-        fake_gh = '''gh() {
-  printf '%s\\n' "$*" > "$GH_CALL"
+        fake_date = '''date() {
+  printf '%s\\n' "$*" >> "$DATE_CALLS"
   printf '%s\\n' "$STARTED_AT"
 }
 '''
         cases = [
-            ("schedule", "2026-01-01T01:59:59Z", "false"),
-            ("schedule", "2026-01-01T02:00:00Z", "true"),
-            ("schedule", "2026-01-01T05:59:59Z", "true"),
-            ("schedule", "2026-01-01T06:00:00Z", "false"),
-            ("schedule", "2026-01-01T19:34:00Z", "false"),
-            ("workflow_dispatch", "2026-01-01T19:34:00Z", "true"),
-            ("push", "2026-01-01T19:34:00Z", "true"),
+            ("schedule", "00:59", "false"),
+            ("schedule", "01:00", "true"),
+            ("schedule", "05:59", "true"),
+            ("schedule", "06:00", "false"),
+            ("schedule", "19:34", "false"),
+            ("push", "19:34", "true"),
+            ("workflow_dispatch", "19:34", "true"),
         ]
-        summary = "Windows builds skipped: the scheduled run started outside 02:00-06:00 UTC (narli is shared)\n"
         for event, timestamp, expected in cases:
             with self.subTest(event=event, timestamp=timestamp), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                output, step_summary, call = (root / name for name in ("output", "summary", "call"))
-                env = dict(os.environ, GITHUB_EVENT_NAME=event, STARTED_AT=timestamp,
-                           GITHUB_REPOSITORY="owner/repo", GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2",
-                           GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(step_summary), GH_CALL=str(call))
-                subprocess.run(["bash", "-eo", "pipefail", "-c", fake_gh + script], env=env, check=True)
-                self.assertEqual(output.read_text(), f"allowed={expected}\n")
-                self.assertEqual(step_summary.read_text() if step_summary.exists() else "",
-                                 summary if expected == "false" else "")
+                output, summary, calls = (root / name for name in ("output", "summary", "calls"))
+                env = dict(os.environ, GITHUB_EVENT_NAME=event, STARTED_AT=timestamp, DATE_CALLS=str(calls),
+                           GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(summary))
+                subprocess.run(["bash", "-eo", "pipefail", "-c", fake_date + script], env=env, check=True)
                 if event == "schedule":
-                    self.assertEqual(call.read_text(), "api repos/owner/repo/actions/runs/123/attempts/2 --jq .run_started_at\n")
+                    self.assertEqual(calls.read_text().splitlines(), ["-u +%H:%M"])
                 else:
-                    self.assertFalse(call.exists())
+                    self.assertFalse(calls.exists())
+                self.assertEqual(output.read_text(), f"allowed={expected}\n")
+                if expected == "true":
+                    self.assertFalse(summary.exists())
+                else:
+                    line, = summary.read_text().splitlines()
+                    self.assertTrue(line.startswith(
+                        f"Mac mini builds skipped: scheduled run started at {timestamp}Z, outside 01:00-06:00 UTC."
+                    ))
+                    self.assertIn("macOS E2E and the full packaging rehearsal", line)
 
-    def test_hosted_windows_jobs_ignore_narli_window_but_gate_artifact_consumers(self) -> None:
+    def test_mac_mini_call_needs_the_window_result_and_uses_the_allowlisted_ref(self) -> None:
+        call = self.jobs["build-macos"]
+        self.assertEqual(call["needs"], "mac-mini-window")
+        self.assertEqual(call["if"], "needs.mac-mini-window.outputs.allowed == 'true'")
+        self.assertEqual(call["uses"], "cortexkit/aft/.github/workflows/_release-macos.yml@main")
+        self.assertNotIn("secrets", call)
+
+    def test_all_reusable_jobs_reject_other_repositories_and_non_release_events(self) -> None:
+        path = Path(__file__).resolve().parents[2] / ".github/workflows/_release-macos.yml"
+        workflow = workflow_gates.parse_workflow(str(path))
+        self.assertEqual(set(workflow["on"]), {"workflow_call"})
+        self.assertEqual(set(workflow["jobs"]), {"build-darwin-arm64", "build-darwin-x64"})
+        for name, job in workflow["jobs"].items():
+            with self.subTest(job=name):
+                self.assertEqual(
+                    job["if"],
+                    "github.repository == 'cortexkit/aft' && "
+                    "((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || "
+                    "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')",
+                )
+
+
+class ReleaseWindowsRunnerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        path = Path(__file__).resolve().parents[2] / ".github/workflows/release.yml"
+        self.jobs = workflow_gates.parse_workflow(str(path))["jobs"]
+
+    def test_narli_rehearsal_window_is_gone(self) -> None:
+        # Windows release builds stay on GitHub-hosted runners, so the narli
+        # rehearsal-window gate and every edge on it are gone.
+        self.assertNotIn("narli-window", self.jobs)
+        for name, job in self.jobs.items():
+            with self.subTest(job=name):
+                needs = job.get("needs", [])
+                if isinstance(needs, str):
+                    needs = [needs]
+                self.assertNotIn("narli-window", needs)
+                self.assertNotIn("narli-window", job.get("if", ""))
+                for step in job.get("steps", []):
+                    self.assertNotIn("needs.narli-window", step.get("run", ""))
+
+    def test_hosted_windows_jobs_run_without_gating_but_gate_artifact_consumers(self) -> None:
         narli = {name for name, job in self.jobs.items() if job.get("runs-on") == ["self-hosted", "narli"]}
         self.assertFalse(narli)
         for name in ("build-win32-arm64", "build-win32-x64", "e2e-win32-x64"):
@@ -304,8 +433,6 @@ class ReleaseNarliWindowTests(unittest.TestCase):
         rehearsal = self.jobs["rehearse-publish"]
         self.assertTrue({"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"} <= set(rehearsal["needs"]))
         self.assertNotIn("always()", rehearsal["if"])
-        for name in ("build-js-packages", "build-darwin-arm64", "build-darwin-x64", "build-linux-arm64", "build-linux-x64"):
-            self.assertNotIn("narli-window", self.jobs[name].get("needs", []), name)
 
     def test_hosted_windows_jobs_do_not_acquire_or_release_machine_holds(self) -> None:
         for name in ("build-win32-arm64", "build-win32-x64", "e2e-win32-x64"):
@@ -346,7 +473,15 @@ class ReleaseDebugArtifactWorkflowTests(unittest.TestCase):
         for arch, target in (("x64", "x86_64"), ("arm64", "aarch64")):
             with self.subTest(arch=arch):
                 steps = self.jobs[f"build-win32-{arch}"]["steps"]
-                builds = [step for step in steps if re.search(r"cargo (build|rustc) --release", step.get("run", ""))]
+                # The PDB must match the shipped aft.exe, so every release build of the
+                # aft package keeps its symbols. Other binaries built in the job (the MXC
+                # launcher) ship without a PDB and are not checked here.
+                builds = [
+                    step
+                    for step in steps
+                    if re.search(r"cargo (build|rustc) --release", step.get("run", ""))
+                    and "-p agent-file-tools" in step["run"]
+                ]
                 self.assertTrue(builds)
                 self.assertTrue(all("profile.release.strip=false" in step["run"] for step in builds))
                 verify_index = next(i for i, step in enumerate(steps) if step.get("name") == "Verify and package Windows PDB")
@@ -424,6 +559,43 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         expected = subprocess.check_output([binary, "--version"], text=True).rstrip("\n")
         self.assertEqual(manifest["binaries"], {"ck-aft": {"reports": expected}})
 
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("zip", "shasum", "sha256sum")), "requires release host ZIP and checksum tools")
+    def test_release_workflow_publishes_each_windows_launcher_and_checksum(self) -> None:
+        steps = workflow_gates.parse_workflow(str(self.root / ".github/workflows/release.yml"))["jobs"]["github-release"]["steps"]
+        scripts = {step.get("name"): step.get("run") for step in steps}
+        for target in self.TARGETS:
+            if target.startswith("windows-"):
+                platform = target.replace("windows-", "win32-")
+                path = self.workdir / "artifacts" / platform
+                path.mkdir(parents=True)
+                (path / "aft.exe").write_bytes(f"{target} binary".encode())
+                (path / "aft-mxc-launch.exe").write_bytes(f"{target} launcher".encode())
+            elif target in ("darwin-x64", "linux-arm64"):
+                path = self.workdir / "artifacts" / target
+                path.mkdir(parents=True)
+                (path / "aft").write_bytes(b"fixture binary")
+            else:
+                (self.output / f"aft-{target}").write_bytes(b"fixture binary")
+        dsym = self.workdir / "artifacts/darwin-x64-dsym"
+        dsym.mkdir()
+        (dsym / "aft-darwin-x64-dsym.zip").touch()
+
+        for step in ("Prepare release assets", "Package alpha distribution zips", "Generate checksums"):
+            result = subprocess.run(["bash", "-e", "-c", scripts[step]], cwd=self.workdir, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        checksums = set((self.output / "checksums.sha256").read_text().splitlines())
+        for arch in ("x64", "arm64"):
+            target = f"windows-{arch}"
+            with self.subTest(target=target), zipfile.ZipFile(self.stage / f"ck-aft-{target}.zip") as archive:
+                self.assertCountEqual(archive.namelist(), ["ck-aft.exe", "aft-mxc-launch.exe"])
+                self.assertEqual(archive.read("ck-aft.exe"), f"{target} binary".encode())
+                launcher = f"{target} launcher".encode()
+                self.assertEqual(archive.read("aft-mxc-launch.exe"), launcher)
+                name = f"aft-mxc-launch-win32-{arch}.exe"
+                self.assertEqual((self.output / name).read_bytes(), launcher)
+                self.assertIn(f"{hashlib.sha256(launcher).hexdigest()}  {name}", checksums)
+
     def write_sidecar(self, path: Path) -> None:
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         path.with_suffix(".zip.sha256").write_text(f"{digest}  {path.name}\n")
@@ -436,6 +608,8 @@ class InstallerReleaseAssetTests(unittest.TestCase):
             member.external_attr = 0o100755 << 16
             with zipfile.ZipFile(path, "w") as archive:
                 archive.writestr(member, linux_x64_payload if target == "linux-x64" else b"fixture binary bytes")
+                if target.startswith("windows-"):
+                    archive.writestr("aft-mxc-launch.exe", b"fixture launcher bytes")
             self.write_sidecar(path)
         return self.stage / "ck-aft-darwin-x64.zip"
 
@@ -475,7 +649,15 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         with zipfile.ZipFile(path, "a") as archive:
             archive.writestr("extra", b"unexpected bytes")
         self.write_sidecar(path)
-        self.assert_assembly_refused("expected only a nonempty ck-aft at the ZIP root")
+        self.assert_assembly_refused("expected only nonempty files at the ZIP root: ck-aft")
+
+    def test_assembly_rejects_windows_zip_missing_the_launcher_with_matching_digest(self) -> None:
+        self.stage_assets()
+        path = self.stage / "ck-aft-windows-x64.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("ck-aft.exe", b"fixture binary bytes")
+        self.write_sidecar(path)
+        self.assert_assembly_refused("expected only nonempty files at the ZIP root: aft-mxc-launch.exe and ck-aft.exe")
 
     def test_assembly_rejects_corrupt_zip_with_matching_digest(self) -> None:
         path = self.stage_assets()
@@ -725,9 +907,9 @@ class LightPREventGateTests(unittest.TestCase):
         for job, step in wrappers:
             platform, shard = step["with"]["platform"], step["with"]["shard"]
             label, runner, timeout = {
-                "linux": ("Linux", "ubuntu-22.04", "20"),
+                "linux": ("Linux", "ubuntu-22.04", "45"),
                 "macos": ("macOS", "macos-26", "70"),
-                "windows": ("Windows", WINDOWS_UNIT_RUNNER, "25"),
+                "windows": ("Windows", WINDOWS_UNIT_RUNNER, "30"),
             }[platform]
             with self.subTest(platform=platform, shard=shard):
                 self.assertEqual(job["name"], f"Cargo integration shard {shard}/3 ({label})")
@@ -745,8 +927,18 @@ class LightPREventGateTests(unittest.TestCase):
                     self.assertEqual(work[1], WINDOWS_UNIT_NATIVE_STATE_SETUP if platform == "windows" else NATIVE_STATE_SETUP)
                     self.assertEqual(work[2]["uses"], "./.github/actions/setup-bun")
                     self.assertEqual(work[3]["uses"], "actions/setup-node@v5")
-                    self.assertEqual(work[4], step)
-                    self.assertEqual(work[-1], step)
+                    setup = [{"uses": WINDOWS_PAGEFILE_ACTION}] if platform == "windows" else []
+                    # Hosted macOS shards save filtered system logs when they fail.
+                    diagnostics = [{
+                        "uses": "./.github/actions/macos-failure-diagnostics",
+                        "if": "${{ failure() && runner.environment == 'github-hosted' && steps.integration-shard.outcome == 'failure' }}",
+                        "timeout-minutes": "5",
+                        "with": {
+                            "gate-log": f"${{{{ runner.temp }}}}/macos-integration-shard-{shard}.log",
+                            "artifact-name": f"macos-integration-shard-{shard}-kernel-log",
+                        },
+                    }] if platform == "macos" else []
+                    self.assertEqual(work[4:], [*setup, step, *diagnostics])
         action = workflow_gates.parse_workflow(str(root / ".github/actions/integration-shard/action.yml"))
         self.assertEqual(action["runs"]["using"], "composite")
         steps = action["runs"]["steps"]
@@ -762,6 +954,21 @@ class LightPREventGateTests(unittest.TestCase):
         self.assertEqual(download["with"]["name"],
                          "${{ inputs.platform == 'windows' && runner.arch == 'ARM64' && 'windows-arm64' || inputs.platform }}-nextest-archive")
 
+    def test_windows_integration_installs_rust_src_before_nextest(self) -> None:
+        action = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/actions/integration-shard/action.yml"))
+        steps = action["runs"]["steps"]
+        windows = "inputs.platform == 'windows'"
+        toolchain = next(step for step in steps if step.get("uses") == "./.github/actions/windows-unit-rust")
+        nextest = next(step for step in steps if step.get("if") == windows and
+                       "./scripts/rust-test-gate.sh" in step.get("run", ""))
+        installs = [step for step in steps if "rustup component add rust-src" in step.get("run", "")]
+        self.assertEqual(len(installs), 1)
+        install = installs[0]
+        self.assertEqual(install["if"], windows + " && runner.environment == 'github-hosted'")
+        self.assertLess(steps.index(toolchain), steps.index(install))
+        self.assertLess(steps.index(install), steps.index(nextest))
+        self.assertIn("/lib/rustlib/src/rust/library/Cargo.lock", install["run"])
+
 
 class CISpeedWorkflowTests(unittest.TestCase):
     def test_cross_checks_cmake_in_its_build_image_and_dev_rebuild_enables_grammars(self) -> None:
@@ -772,6 +979,8 @@ class CISpeedWorkflowTests(unittest.TestCase):
             build = next(step for step in job["steps"] if step.get("run", "").startswith("cross build"))
             self.assertEqual(build["env"][f"CROSS_TARGET_{target}_UNKNOWN_LINUX_GNU_PRE_BUILD"], "scripts/check-cmake.sh")
             self.assertEqual(build["env"]["CROSS_BUILD_OPTS"], "--no-cache")
+            effective_env = workflow["env"] | build["env"]
+            self.assertIn("CARGO_INCREMENTAL", effective_env["CROSS_BUILD_ENV_PASSTHROUGH"].split())
             self.assertFalse(any(step.get("name") == "Check CMake for wasm-grammars" for step in job["steps"]))
         self.assertIn("cargo build --release -p agent-file-tools --features wasm-grammars", (root / "scripts/dev-rebuild.sh").read_text())
 
@@ -961,7 +1170,7 @@ class CISpeedWorkflowTests(unittest.TestCase):
             for job in unit["jobs"].values()
             for step in job.get("steps", [])
         ]
-        self.assertEqual(uses.count("./.github/actions/setup-nextest"), 16)
+        self.assertEqual(uses.count("./.github/actions/setup-nextest"), 23)
         shard = workflow_gates.parse_workflow(str(github / "actions/integration-shard/action.yml"))
         self.assertEqual(
             sum(step.get("uses") == "./.github/actions/setup-nextest" for step in shard["runs"]["steps"]),
@@ -1061,6 +1270,7 @@ class RustPRAdvisoryWorkflowTests(unittest.TestCase):
             "unit-macos-nextest-archive", "unit-macos-libtest-archive", "unit-macos-bin-archive",
             "unit-macos-nextest", "unit-macos-nextest-2", "unit-macos-nextest-3",
             "unit-macos-libtest-shard", "unit-windows-nextest-archive", "unit-windows-libtest-shard",
+            "unit-macos-native-checks", "unit-windows-native-inputs", "unit-windows-inventory-proof",
             "unit-windows-cargo", "unit-windows-cargo-2", "unit-windows-cargo-3",
         )
         for job_id in platform_jobs:
@@ -1192,6 +1402,8 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
                   printf '%s [aft] WARN cookie-unseen\n' "$stamp"
                 } > "$TMPDIR/.tmpfake/logs/aft.stderr.log"
                 printf "thread 'case' (42) panicked at crates/aft/tests/tool_provider_subc_e2e.rs:1:2:\\nmodule_warming live=false cookie-unseen\\n" >&2
+                printf "thread 'cookie-unseen' (42) panicked at /cookie-unseen/crates/aft/tests/rest/../tool_provider_subc_e2e/hosted_meaning.rs:83:9:\\ncookie-unseen\\n" >&2
+                printf "thread 'case' (42) panicked at crates/aft/tests/tool_provider_subc_e2e/cookie-unseen.rs:1:2:\\ncookie-unseen\\n" >&2
                 exit "$FIXTURE_EXIT"
                 '''))
             cargo = base / "cargo"
@@ -1215,6 +1427,8 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
             self.assertEqual(set(logs), {"daemon.log", "modules.log", "test.stderr.log", "timeline.log"})
             self.assertIn("route.open accepted", logs["daemon.log"])
             self.assertIn("panic at tool_provider_subc_e2e.rs:1:2", logs["test.stderr.log"])
+            self.assertIn("panic at tool_provider_subc_e2e/hosted_meaning.rs:83:9 (message omitted)",
+                          logs["test.stderr.log"])
             self.assertIn("module_warming", logs["test.stderr.log"])
             self.assertIn("aft_stderr WARN (details omitted)", logs["modules.log"])
             for phase in ("test_start", "image_deploy_start", "daemon_connection_published", "aft_authenticated",
@@ -1244,12 +1458,18 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
         archive = self.jobs["unit-linux-nextest-archive"]
         commands = "\n".join(step.get("run", "") for step in archive["steps"])
         self.assertIn("(kind(lib) | kind(bin) | kind(test)) - binary(=watcher_integration)", commands)
-        proof = next(step for step in archive["steps"] if step.get("run") == "python3 scripts/rust-test-inventory-proof.py")
+        proofs = self.jobs["unit-linux-inventory-proof"]
+        self.assertEqual(proofs["needs"], ["unit-linux-nextest-archive", "unit-linux-native-inputs"])
+        proof = next(step for step in proofs["steps"] if step.get("run") == "python3 scripts/rust-test-inventory-proof.py")
         self.assertEqual(proof["env"]["AFT_NEXTEST_ARCHIVE_FILE"], "${{ runner.temp }}/linux-nextest.tar.zst")
+        self.assertEqual(proof["env"]["AFT_PROOF_VERIFY_INVENTORY"], "${{ runner.temp }}/linux-source-inventory.json")
+        probes = self.jobs["unit-linux-archive-probes"]
+        self.assertEqual(probes["needs"], "unit-linux-nextest-archive")
         for probe in ("platform_verifier_tls_client_subprocess", "panic_hook_preserves_default_backtrace_behavior_and_persists"):
-            steps = [step for step in archive["steps"] if probe in step.get("run", "")]
+            self.assertNotIn(probe, commands)
+            steps = [step for step in probes["steps"] if probe in step.get("run", "")]
             self.assertEqual(len(steps), 1)
-            self.assertIn('cargo nextest run --archive-file "$LINUX_NEXTEST_ARCHIVE"', steps[0]["run"])
+            self.assertIn('cargo nextest run --archive-file "$RUNNER_TEMP/linux-nextest.tar.zst"', steps[0]["run"])
             self.assertNotIn("--partition", steps[0]["run"])
 
     def test_linux_unit_shards_only_execute_archive_partitions(self) -> None:
@@ -1273,6 +1493,9 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
         self.assertEqual(set(summary["needs"]), {
             "unit-linux", "unit-linux-nextest-archive", "unit-linux-libtest-shard",
             "unit-linux-nextest", "unit-linux-nextest-2", "unit-linux-nextest-3",
+            "unit-linux-native-inputs", "unit-linux-default-guards",
+            "unit-linux-archive-probes", "unit-linux-inventory-proof",
+            "unit-linux-windows-gnu-check",
         })
         check = next(step for step in summary["steps"] if "needs" in step.get("env", {}).get("NEEDS", ""))
         self.assertIn("result", check["run"])
@@ -1290,14 +1513,78 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
         self.assertEqual(gate["env"]["AFT_GATE_PHASES"], "watcher,conformance")
 
 
+WINDOWS_PAGEFILE_ACTION = "./.github/actions/windows-ci-pagefile"
+HOSTED_WINDOWS_LABEL = re.compile(r"\bwindows-(?:latest|\d+)(?:-[\w-]+)?\b")
+
+
+def uses_hosted_windows(job: dict) -> bool:
+    runner = job.get("runs-on", "")
+    if isinstance(runner, dict):
+        runner = runner.get("labels", "")
+    if "self-hosted" in runner:
+        return False
+    if HOSTED_WINDOWS_LABEL.search(str(runner)):
+        return True
+    matrix = (job.get("strategy") or {}).get("matrix") or {}
+    if not isinstance(matrix, dict):
+        return False
+    for axis in re.findall(r"\bmatrix\.(\w+)", str(runner)):
+        labels = [matrix.get(axis, []), *(row.get(axis, "") for row in matrix.get("include", []))]
+        if HOSTED_WINDOWS_LABEL.search(str(labels)):
+            return True
+    return False
+
+
+def step_uses_hosted_cargo(step: dict) -> bool:
+    for nested in expanded_steps([step]):
+        condition = nested.get("if") or ""
+        if "runner.environment == 'self-hosted'" in condition and "||" not in condition:
+            continue
+        if CARGO_STEP.search(nested.get("run") or ""):
+            return True
+        if (nested.get("uses") or "").startswith("Swatinem/rust-cache@"):
+            return True
+    return False
+
+
 class WindowsUnitWorkflowTests(unittest.TestCase):
+    def test_windows_pagefile_setup_precedes_cargo_in_every_hosted_workflow(self) -> None:
+        # Reusable workflows own their runner and steps; scanning them directly also
+        # covers jobs reached through Tests, the advisory workflow, and the nightly soak.
+        for path in sorted((REPO_ROOT / ".github/workflows").glob("*.y*ml")):
+            workflow = workflow_gates.parse_workflow(str(path))
+            for name, job in workflow["jobs"].items():
+                if not uses_hosted_windows(job):
+                    continue
+                steps = job.get("steps") or []
+                first_cargo = next((i for i, step in enumerate(steps) if step_uses_hosted_cargo(step)), None)
+                if first_cargo is None:
+                    continue
+                with self.subTest(workflow=path.name, job=name):
+                    calls = [i for i, step in enumerate(steps) if step.get("uses") == WINDOWS_PAGEFILE_ACTION]
+                    self.assertEqual(len(calls), 1, "expected one shared Windows pagefile setup step")
+                    pagefile = calls[0]
+                    self.assertLess(pagefile, first_cargo, "configure the pagefile before Cargo")
+                    self.assertIn(steps[pagefile].get("if"), (None, "runner.os == 'Windows'"))
+                    self.assertNotIn("continue-on-error", steps[pagefile])
+
+    def test_windows_pagefile_setup_is_restricted_to_disposable_windows_runners(self) -> None:
+        path = REPO_ROOT / WINDOWS_PAGEFILE_ACTION.removeprefix("./") / "action.yml"
+        runs = workflow_gates.parse_workflow(str(path))["runs"]
+        self.assertEqual(runs["using"], "composite")
+        steps = runs["steps"]
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0]["if"], "runner.os == 'Windows' && runner.environment == 'github-hosted'")
+        self.assertEqual(steps[0]["shell"], "pwsh")
+        self.assertNotIn("continue-on-error", steps[0])
+
     def test_windows_defender_tuning_is_shared_and_hosted_only(self) -> None:
         root = Path(__file__).resolve().parents[2]
         path = root / ".github/actions/windows-ci-defender/action.yml"
         action = workflow_gates.parse_workflow(str(path))
         self.assertEqual(action["runs"]["using"], "composite")
         steps = action["runs"]["steps"]
-        self.assertEqual(len(steps), 1)
+        self.assertEqual(len(steps), 2)
         self.assertEqual(steps[0]["shell"], "pwsh")
         self.assertEqual(steps[0]["if"], "runner.environment == 'github-hosted'")
         script = steps[0]["run"]
@@ -1310,6 +1597,11 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
         self.assertIn("Set-MpPreference -DisableRealtimeMonitoring $true", script)
         self.assertIn("Get-MpComputerStatus", script)
         self.assertNotIn("SilentlyContinue", script)
+        # The second step starts Windows PowerShell once on hosted runners so
+        # tests that launch powershell.exe don't pay the image's first start.
+        warm = steps[1]
+        self.assertEqual(warm["if"], "runner.environment == 'github-hosted'")
+        self.assertIn("powershell.exe -NoProfile -NonInteractive", warm["run"])
 
     def test_every_windows_ci_lane_retains_the_hosted_only_defender_action(self) -> None:
         root = Path(__file__).resolve().parents[2]
@@ -1332,6 +1624,7 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
                     calls.append(name)
         self.assertEqual(set(calls), {
             "unit-windows-nextest-archive", "unit-windows-libtest-shard", "unit-windows-watcher",
+            "unit-windows-native-inputs", "unit-windows-inventory-proof",
             "unit-windows-check", "unit-windows-bash", "e2e-windows",
         })
         shared = workflow_gates.parse_workflow(str(root / ".github/actions/integration-shard/action.yml"))
@@ -1348,20 +1641,22 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
         build = next(i for i, command in enumerate(commands) if command.startswith("cargo nextest archive "))
         self.assertIn("--workspace", commands[build].split())
         self.assertIn("kind(lib)", commands[build])
-        proof = commands.index("python scripts/rust-test-inventory-proof.py")
+        upload = next(i for i, step in enumerate(archive["steps"]) if step.get("uses") == UPLOAD_RETRY)
 
         for probe in ("tls", "backtrace"):
             command = f'python scripts/ci-windows-probes.py --archive-file "$env:WINDOWS_NEXTEST_ARCHIVE" --probe {probe}'
             matches = [i for i, script in enumerate(commands) if command in script.splitlines()]
             self.assertEqual(len(matches), 1, f"archive must run {probe} exactly once")
             self.assertLess(build, matches[0])
-            self.assertLess(matches[0], proof)
+            self.assertLess(matches[0], upload)
             for job_id in suite["jobs"]:
                 if job_id.startswith("unit-windows-") and job_id != "unit-windows-nextest-archive":
                     self.assertNotIn("ci-windows-probes.py", workflow_job(job_id))
         for command in commands:
             self.assertEqual(cargo_test_execution_lines(command), [], command)
-        audit = next(step for step in archive["steps"] if step.get("name") == "Audit native engine compiler inputs (Windows)")
+        native = suite["jobs"]["unit-windows-native-inputs"]
+        self.assertNotIn("needs", native)
+        audit = next(step for step in native["steps"] if step.get("name") == "Audit native engine compiler inputs (Windows)")
         lines = audit["run"].splitlines()
         self.assertIsNotNone(ENGINE_SOURCE_AUDIT.fullmatch("\n".join(lines[-4:-2])))
         self.assertEqual(lines[-2:], [
@@ -1390,7 +1685,7 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
         gate = next(step for step in shard["steps"] if "./scripts/rust-test-gate.sh" in step.get("run", ""))
         self.assertEqual(gate["env"]["AFT_GATE_PHASES"], "lib-shard")
         self.assertEqual(gate["env"]["AFT_UNIT_TEST_RUNNER"], "nextest")
-        self.assertEqual(gate["env"]["AFT_NEXTEST_PARTITION"], "hash:${{ matrix.shard }}/6")
+        self.assertEqual(gate["env"]["AFT_NEXTEST_PARTITION"], "hash:${{ matrix.shard }}/9")
         self.assertEqual(gate["env"]["AFT_NEXTEST_ARCHIVE_FILE"], "${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst")
         self.assertEqual(shard["needs"], "unit-windows-nextest-archive")
 
@@ -1400,6 +1695,7 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
         jobs = suite["jobs"]
         hosted = {name: jobs[name] for name in (
             "unit-windows-nextest-archive", "unit-windows-libtest-shard", "unit-windows-watcher",
+            "unit-windows-native-inputs", "unit-windows-inventory-proof",
             "unit-windows-cargo", "unit-windows-cargo-2", "unit-windows-cargo-3",
             "unit-windows-check", "unit-windows-bash",
         )}
@@ -1417,6 +1713,7 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
 
         for name in (
             "unit-windows-nextest-archive", "unit-windows-libtest-shard", "unit-windows-watcher",
+            "unit-windows-native-inputs",
             "unit-windows-check", "unit-windows-bash", "e2e-windows",
         ):
             with self.subTest(job=name, setting="hosted compiler cache"):
@@ -1425,7 +1722,10 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
                 self.assertEqual(job["env"]["RUSTC_WRAPPER"], "sccache")
                 uses = [step.get("uses", "") for step in job["steps"]]
                 self.assertTrue(any("mozilla-actions/sccache-action" in action for action in uses))
-                self.assertTrue(any("Swatinem/rust-cache" in action for action in uses))
+                if name in ("unit-windows-nextest-archive", "unit-windows-native-inputs"):
+                    self.assertIn("./.github/actions/workspace-cache-restore", uses)
+                elif name != "unit-windows-libtest-shard":
+                    self.assertTrue(any("Swatinem/rust-cache" in action for action in uses))
 
         warning_checks = [
             step for step in hosted["unit-windows-check"]["steps"]
@@ -1494,6 +1794,7 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
 class WindowsArm64WorkflowTests(unittest.TestCase):
     LANES = {
         "unit-windows-nextest-archive", "unit-windows-libtest-shard", "unit-windows-watcher",
+        "unit-windows-native-inputs", "unit-windows-inventory-proof",
         "unit-windows-cargo", "unit-windows-cargo-2", "unit-windows-cargo-3",
         "unit-windows-check", "unit-windows-bash",
     }
@@ -1503,7 +1804,7 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
 
     def test_watcher_has_extra_time_only_on_arm64(self) -> None:
         self.assertEqual(self.suite["jobs"]["unit-windows-watcher"]["timeout-minutes"],
-                         "${{ inputs.windows_arm64_only && 30 || 20 }}")
+                         "${{ inputs.windows_arm64_only && 30 || 25 }}")
 
     def test_tests_calls_arm64_without_masking_failures_or_duplicating_main_runs(self) -> None:
         self.assertFalse((REPO_ROOT / ".github/workflows/windows-arm64.yml").exists())
@@ -1530,15 +1831,25 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
         outputs = self.suite["on"]["workflow_call"]["outputs"]
         step = aggregate["steps"][0]
         self.assertEqual(step["env"]["ARM64_SUITE"], "${{ needs.unit-windows-arm64.result }}")
-        for lane, output, job in (
-            ("X64_ARCHIVE", "windows_archive_result", "unit-windows-nextest-archive"),
-            ("X64_LIBTEST", "windows_libtest_result", "unit-windows-libtest-shard"),
-            ("X64_WATCHER", "windows_watcher_result", "unit-windows-watcher"),
+        collector = self.suite["jobs"]["unit-windows-results"]
+        self.assertEqual(set(collector["needs"]), {
+            "unit-windows-nextest-archive", "unit-windows-libtest-shard", "unit-windows-watcher",
+            "unit-windows-native-inputs", "unit-windows-inventory-proof",
+        })
+        self.assertIn("always()", collector["if"])
+        for lane, output, collected in (
+            ("X64_ARCHIVE", "windows_archive_result", "archive"),
+            ("X64_LIBTEST", "windows_libtest_result", "libtest"),
+            ("X64_WATCHER", "windows_watcher_result", "watcher"),
+            ("X64_ARCHIVE_CHECKS", "windows_archive_checks_result", "checks"),
         ):
-            self.assertEqual(outputs[output]["value"], f"${{{{ jobs.{job}.result }}}}")
+            self.assertEqual(outputs[output]["value"], f"${{{{ jobs.unit-windows-results.outputs.{collected} }}}}")
             self.assertEqual(step["env"][lane], f"${{{{ needs.unit.outputs.{output} }}}}")
+        self.assertEqual(collector["outputs"]["checks"],
+                         "${{ needs.unit-windows-native-inputs.result == 'success' && needs.unit-windows-inventory-proof.result == 'success' && 'success' || 'failure' }}")
         green = dict.fromkeys(step["env"], "success")
-        for overrides, expected in (({}, 0), ({"ARM64_SUITE": "failure"}, 1), ({"X64_LIBTEST": ""}, 1)):
+        for overrides, expected in (({}, 0), ({"ARM64_SUITE": "failure"}, 1), ({"X64_LIBTEST": ""}, 1),
+                                    ({"X64_ARCHIVE_CHECKS": "failure"}, 1)):
             with self.subTest(overrides=overrides):
                 result = subprocess.run(["bash", "-c", step["run"]], env={**os.environ, **green, **overrides},
                                         capture_output=True, text=True)
@@ -1548,6 +1859,7 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
         jobs = self.suite["jobs"]
         for job_id, action, name in (
             ("unit-windows-nextest-archive", UPLOAD_RETRY, WINDOWS_ARCHIVE_ARTIFACT),
+            ("unit-windows-inventory-proof", DOWNLOAD_RETRY, WINDOWS_ARCHIVE_ARTIFACT),
             ("unit-windows-libtest-shard", DOWNLOAD_RETRY, WINDOWS_ARCHIVE_ARTIFACT),
             ("unit-windows-libtest-shard", UPLOAD_RETRY,
              "${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-libtest-shard-${{ matrix.shard }}-log"),
@@ -1555,12 +1867,14 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
              "${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-watcher-conformance-log"),
         ):
             with self.subTest(job=job_id, action=action):
-                names = [step["with"]["name"] for step in jobs[job_id]["steps"] if step.get("uses") == action]
+                names = [step["with"]["name"] for step in jobs[job_id]["steps"] if step.get("uses") == action
+                         and not step["with"]["name"].endswith("-source-inventory")]
                 self.assertEqual(names, [name])
 
     def test_arm64_mode_runs_every_windows_unit_lane_and_no_other_jobs(self) -> None:
         jobs = self.suite["jobs"]
-        self.assertEqual({name for name, job in jobs.items() if SKIP_ON_ARM64 not in job["if"]}, self.LANES)
+        self.assertEqual({name for name, job in jobs.items() if SKIP_ON_ARM64 not in job["if"]},
+                         self.LANES | {"unit-windows-results"})
         for name in self.LANES:
             with self.subTest(job=name):
                 job = jobs[name]
@@ -1588,9 +1902,16 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
                 self.assertEqual(node["with"]["package-manager-cache"], "false")
                 if any(step.get("uses") == "./.github/actions/integration-shard" for step in steps):
                     continue
-                rust_cache = next(step for step in steps if step.get("uses", "").startswith("Swatinem/rust-cache@"))
-                self.assertEqual(rust_cache["with"]["prefix-key"],
-                                 "${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}")
+                if name == "unit-windows-inventory-proof":
+                    continue
+                if name in ("unit-windows-nextest-archive", "unit-windows-native-inputs"):
+                    rust_cache = next(step for step in steps if step.get("uses") == "./.github/actions/workspace-cache-restore")
+                    self.assertEqual(rust_cache["with"]["lane"],
+                                     "${{ inputs.windows_arm64_only && 'windows-arm64-archive' || 'windows-x64-archive' }}")
+                elif name != "unit-windows-libtest-shard":
+                    rust_cache = next(step for step in steps if step.get("uses", "").startswith("Swatinem/rust-cache@"))
+                    self.assertEqual(rust_cache["with"]["prefix-key"],
+                                     "${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}")
                 sccache = next(step for step in steps if step.get("uses", "").startswith("mozilla-actions/sccache-action@"))
                 self.assertEqual(sccache["with"]["version"], "${{ inputs.windows_arm64_only && 'v0.19.0' || '' }}")
                 self.assertEqual(job["env"]["SCCACHE_GHA_VERSION"],
@@ -1608,9 +1929,11 @@ class UnitShardPartitionCountTests(unittest.TestCase):
 
     # (libtest shard job, job whose step runs the inventory proof)
     LANES = (
-        ("unit-linux-libtest-shard", "unit-linux-nextest-archive"),
+        ("unit-linux-libtest-shard", "unit-linux-native-inputs"),
+        ("unit-linux-libtest-shard", "unit-linux-inventory-proof"),
         ("unit-macos-libtest-shard", "unit-macos-inventory-proof"),
-        ("unit-windows-libtest-shard", "unit-windows-nextest-archive"),
+        ("unit-windows-libtest-shard", "unit-windows-native-inputs"),
+        ("unit-windows-libtest-shard", "unit-windows-inventory-proof"),
     )
 
     def setUp(self) -> None:
@@ -1636,6 +1959,60 @@ class UnitShardPartitionCountTests(unittest.TestCase):
                     if "scripts/rust-test-inventory-proof.py" in step.get("run", "")
                 )
                 self.assertEqual(proof["env"].get("AFT_UNIT_PARTITION_COUNT"), str(count))
+
+    def test_split_subc_targets_share_a_lane_with_the_windows_inventory_proof(self) -> None:
+        key = "AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS"
+        for job, marker in (
+            ("unit-windows-libtest-shard", "AFT_NEXTEST_PARTITION"),
+            ("unit-windows-native-inputs", "AFT_PROOF_CAPTURE_INVENTORY"),
+            ("unit-windows-inventory-proof", "AFT_PROOF_VERIFY_INVENTORY"),
+        ):
+            env = next(step["env"] for step in self.jobs[job]["steps"] if marker in step.get("env", {}))
+            self.assertEqual(env.get(key), "1", job)
+        action = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/actions/integration-shard/action.yml"))
+        steps = {step["if"]: step for step in action["runs"]["steps"] if "./scripts/rust-test-gate.sh" in step.get("run", "")}
+        self.assertEqual(steps["inputs.platform == 'windows'"]["env"].get(key), "1")
+        self.assertNotIn(key, steps["inputs.platform != 'windows'"]["env"])
+
+    def test_combined_archive_requires_its_source_capture_and_stamp(self) -> None:
+        for platform, python in (("linux", "python3"), ("windows", "python")):
+            with self.subTest(platform=platform):
+                archive_job = f"unit-{platform}-nextest-archive"
+                source_job = f"unit-{platform}-native-inputs"
+                proof = self.jobs[f"unit-{platform}-inventory-proof"]
+                self.assertEqual(proof["needs"], [archive_job, source_job])
+                self.assertNotIn("needs", self.jobs[source_job])
+                capture = next(step for step in self.jobs[source_job]["steps"]
+                               if "AFT_PROOF_CAPTURE_INVENTORY" in step.get("env", {}))
+                stamp = next(step for step in self.jobs[archive_job]["steps"]
+                             if "AFT_PROOF_STAMP_ARCHIVE" in step.get("env", {}))
+                compare = next(step for step in proof["steps"]
+                               if "AFT_PROOF_VERIFY_INVENTORY" in step.get("env", {}))
+                for step in (capture, stamp, compare):
+                    self.assertEqual(step["run"], f"{python} scripts/rust-test-inventory-proof.py")
+                    self.assertNotIn("continue-on-error", step)
+                self.assertEqual(capture["env"]["AFT_PROOF_CAPTURE_INVENTORY"], compare["env"]["AFT_PROOF_VERIFY_INVENTORY"])
+                self.assertEqual(stamp["env"]["AFT_NEXTEST_ARCHIVE_FILE"], compare["env"]["AFT_NEXTEST_ARCHIVE_FILE"])
+
+    def test_combined_archive_refuses_different_provenance_and_test_multiplicity(self) -> None:
+        import ast
+
+        names = {"require_exact_keys", "verify_combined_archive"}
+        nodes: list[ast.stmt] = [node for node in ast.parse(PROOF_TEXT).body
+                                 if isinstance(node, ast.FunctionDef) and node.name in names]
+        stamp = {"commit": "1" * 40, "sha256": "a" * 64}
+        namespace = {"Counter": Counter, "Path": Path, "json": json, "archive_stamp": lambda _: stamp}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "rust-test-inventory-proof.py", "exec"), namespace)
+        compare = namespace["require_exact_keys"]
+        with self.assertRaisesRegex(ValueError, "extra/repeated 1"):
+            compare("archive", ["lib|aft|case"], ["lib|aft|case", "lib|aft|case"])
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "combined.tar.zst"
+            source = Path(tmp) / "source.json"
+            source.write_text(json.dumps({"commit": "2" * 40}), encoding="utf-8")
+            archive.with_suffix(".json").write_text(json.dumps(stamp), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "does not match this checkout"):
+                namespace["verify_combined_archive"](archive, source)
 
     def _proof_partition_functions(self, list_calls: list[list[str]]) -> dict:
         """Load the proof's partition helpers with cargo replaced by a recorder."""
@@ -1803,10 +2180,16 @@ case "$*" in
   *' -p aft-tools --lib '*) count=1 ;;
   *) echo "unexpected test selection: $*" >&2; exit 9 ;;
 esac
+if [[ $* == *' -p aft-shell --lib '* && $* != *'--skip bwrap_composition_memory_uses_the_real_task_scope'* ]]; then
+  echo 'bubblewrap memory case must be skipped here' >&2; exit 9
+fi
 if [[ $* == *' --list' ]]; then
   if [[ ${EMPTY_TASK_SCOPE_FIXTURE:-0} == 1 && $* == *' -p aft-tools --lib '* ]]; then count=0; fi
   for ((i=0; i<count; i++)); do printf 'task_scope_case_%s: test\n' "$i"; done
 else
+  if [[ ${SKIP_LINE_FIXTURE:-0} == 1 && $* == *' -p aft-engine --lib '* ]]; then
+    echo 'skipped active composition oracle: AFT_TEST_BWRAP_AFT does not name a built aft binary'
+  fi
   if [[ $count == 19 ]]; then
     echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out'
   fi
@@ -1824,6 +2207,10 @@ fi
                                     capture_output=True, text=True, timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("aft-tools: expected 1 systemd user-manager tests, found 0", result.stderr)
+            result = subprocess.run(command, cwd=REPO_ROOT, env={**env, "SKIP_LINE_FIXTURE": "1"},
+                                    capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("aft-engine: a selected test skipped its check", result.stderr)
 
     def test_proof_remaps_every_archive_list_and_partition_to_the_consumer(self) -> None:
         import ast
@@ -1879,17 +2266,22 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
             job["env"].get("LIBTEST_CARGO_CONFIG"),
             "profile.test.package.agent-file-tools.codegen-units=256",
         )
-        self.assertEqual(job["env"]["CARGO_INCREMENTAL"], "0")
+        self.assertEqual((suite["env"] | job["env"])["CARGO_INCREMENTAL"], "0")
         self.assertNotIn("CARGO_PROFILE_TEST_CODEGEN_UNITS", job["env"])
         # Leave room for the cold build on the hosted runner.
         self.assertEqual(job["timeout-minutes"], "140")
         cargo_steps = [step["run"] for step in job["steps"] if "run" in step]
         build_steps = [command for command in cargo_steps if re.search(r"\bcargo (nextest|test)\b", command)]
-        self.assertEqual(len(build_steps), 4)
-        for command in build_steps:
+        self.assertEqual(len(build_steps), 2)
+        native = suite["jobs"]["unit-macos-native-checks"]
+        self.assertNotIn("needs", native)
+        self.assertEqual(native["env"]["LIBTEST_CARGO_CONFIG"], job["env"]["LIBTEST_CARGO_CONFIG"])
+        probe_steps = [step["run"] for step in native["steps"] if "cargo test " in step.get("run", "")]
+        self.assertEqual(len(probe_steps), 2)
+        for command in build_steps + probe_steps:
             self.assertIn('--config "$LIBTEST_CARGO_CONFIG"', command)
-        audit = next(step for step in job["steps"] if step.get("name") == "Audit native compiler inputs (macOS)")
-        self.assertIn(audit["run"], build_steps)
+        audit = next(step for step in native["steps"] if step.get("name") == "Audit native compiler inputs (macOS)")
+        self.assertEqual(audit["if"], "matrix.check == 'inputs'")
         lines = audit["run"].splitlines()
         self.assertIsNotNone(ENGINE_SOURCE_AUDIT.fullmatch("\n".join(lines[-4:-2])))
         self.assertEqual(lines[-2:], [
@@ -1915,6 +2307,13 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         suite = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_unit-suite.yml"))
         e2e = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_e2e-suite.yml"))
         tests = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/tests.yml"))
+        acceptance_path = ".github/workflows/sandbox-acceptance.yml"
+        acceptance = workflow_gates.parse_workflow(str(REPO_ROOT / acceptance_path))
+        caller = tests["jobs"]["sandbox-acceptance"]
+        self.assertEqual(caller["uses"], f"./{acceptance_path}")
+        self.assertEqual(caller["if"], "${{ github.event_name != 'pull_request' }}")
+        self.assertEqual(acceptance["jobs"]["macos"]["runs-on"], "macos-26")
+        self.assertNotIn("if", acceptance["jobs"]["macos"])
         jobs = suite["jobs"]
         hosted = {name: jobs[name] for name in jobs["unit-macos"]["needs"]}
         hosted["e2e-macos"] = e2e["jobs"]["e2e-macos"]
@@ -1924,7 +2323,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
                 self.assertEqual(job["env"]["CARGO_BUILD_JOBS"], "2")
                 self.assertNotIn("AFT_CI_TARGET_DIR", str(job))
                 self.assertNotIn("steps.macos-hold", str(job))
-        for workflow in (tests, suite, e2e):
+        for workflow in (tests, suite, e2e, acceptance):
             for name, job in workflow["jobs"].items():
                 with self.subTest(job=name):
                     self.assertNotIn("mac-mini", str(job.get("runs-on", "")))
@@ -1935,21 +2334,23 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         producer = jobs["unit-macos-libtest-archive"]
         self.assertEqual(producer["name"], "Cargo libtest archive (macOS)")
         shards = jobs["unit-macos-libtest-shard"]
-        self.assertEqual(shards["name"], "Cargo libtest shard ${{ matrix.shard }}/5 (macOS)")
-        self.assertEqual(shards["strategy"]["matrix"]["shard"], ["1", "2", "3", "4", "5"])
+        self.assertEqual(shards["name"], "Cargo libtest shard ${{ matrix.shard }}/8 (macOS)")
+        self.assertEqual(shards["strategy"]["matrix"]["shard"], [str(shard) for shard in range(1, 9)])
         for job in (producer, shards):
             self.assertIn("github.event_name", job["if"])
             self.assertNotIn("github.ref", job["if"])
 
     def test_release_builds_and_nightly_cost_gate_stay_on_the_mac_mini(self) -> None:
         release = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/release.yml"))
+        macos = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_release-macos.yml"))
         cost = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/cost-gate.yml"))
         for arch, name in (("arm64", "Build macOS ARM64"), ("x64", "Build macOS x64")):
-            job = release["jobs"][f"build-darwin-{arch}"]
+            job = macos["jobs"][f"build-darwin-{arch}"]
             self.assertEqual(job["name"], name)
             self.assertEqual(job["runs-on"], ["self-hosted", "mac-mini"], name)
         self.assertEqual(release["jobs"]["e2e-darwin-arm64"]["runs-on"], "macos-26")
         self.assertEqual(cost["jobs"]["cost-gate"]["runs-on"], ["self-hosted", "mac-mini"])
+        self.assertEqual(set(cost["on"]), {"schedule", "workflow_dispatch"})
         self.assertFalse(any("blacksmith" in str(job.get("runs-on", "")).lower() for job in release["jobs"].values()))
 
     def test_macos_libtest_timing_summaries_survive_success_and_failure(self) -> None:
@@ -1966,7 +2367,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
                     summary = Path(tmp) / "summary.md"
                     result = subprocess.run(
                         ["bash", "-e", "-o", "pipefail", "-c", prelude + f"exit {status}\n"],
-                        env={**os.environ, "GITHUB_STEP_SUMMARY": str(summary), "RUNNER_NAME": "test-runner", "AFT_NEXTEST_PARTITION": "hash:2/5"},
+                        env={**os.environ, "GITHUB_STEP_SUMMARY": str(summary), "RUNNER_NAME": "test-runner", "AFT_NEXTEST_PARTITION": "hash:2/8"},
                         capture_output=True, text=True,
                     )
                     self.assertEqual(result.returncode, status, result.stderr)
@@ -1986,7 +2387,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         cleanup_margin_minutes = 5  # GitHub's cancellation grace period
         self.assertLessEqual(lease_minutes, 180)
 
-        jobs = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/release.yml"))["jobs"]
+        jobs = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_release-macos.yml"))["jobs"]
         held_jobs = {name: job for name, job in jobs.items() if job.get("runs-on") == ["self-hosted", "mac-mini"]}
         self.assertEqual(held_jobs.keys(), work_budgets.keys())
 
@@ -2001,9 +2402,12 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
                     "with": {"phase": "python"},
                 })
                 acquire, release = steps[2], steps[-1]
-                for step, phase in ((acquire, "acquire"), (release, "release")):
+                for step in (acquire, release):
                     self.assertEqual(step["uses"], "./.github/actions/macos-hold")
-                    self.assertEqual(step["with"], {"phase": phase})
+                self.assertEqual(acquire["with"], {"phase": "acquire", "release-window": "true"})
+                self.assertEqual(acquire["id"], "hold")
+                self.assertEqual(job["outputs"]["hold_granted"], "${{ steps.hold.outputs.granted }}")
+                self.assertEqual(release["with"], {"phase": "release"})
                 self.assertNotIn("if", acquire)
                 self.assertEqual(release["if"], "always() && steps.python-preflight.outcome == 'success'")
                 work_budget = work_budgets[name]
@@ -2013,6 +2417,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
                 # All release work must be inside a separately timed step.
                 arch = name.removeprefix("build-darwin-")
                 self.assertEqual(steps[3]["uses"], f"./.github/actions/release-darwin-{arch}")
+                self.assertEqual(steps[3]["if"], "steps.hold.outputs.granted == 'true'")
                 self.assertEqual(int(steps[3]["timeout-minutes"]), work_budget)
 
     def test_unit_archive_compilation_isolated_and_real_cli_is_retained(self) -> None:
@@ -2030,6 +2435,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
             "unit-macos-libtest-archive",
             "unit-macos-bin-archive",
             "unit-macos-inventory-proof",
+            "unit-macos-native-checks",
             "unit-macos-libtest-shard",
             "unit-macos-nextest",
             "unit-macos-nextest-2",
@@ -2088,10 +2494,10 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         self.assertIn("unit-macos-bin-archive", libtest)
         self.assertIn("macos-libtest-archive", libtest)
         self.assertIn("macos-bin-archive", libtest)
-        self.assertIn("max-parallel: 5", libtest)
+        self.assertIn("max-parallel: 8", libtest)
         self.assertIn("AFT_NEXTEST_ARCHIVE_BIN_FILE", libtest)
         self.assertIn("AFT_GATE_PHASES: ${{ matrix.shard == 1 && 'lib,lib-shard' || 'lib-shard' }}", libtest)
-        self.assertIn("AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/5", libtest)
+        self.assertIn("AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/8", libtest)
         self.assertIn("AFT_NEXTEST_EXTRACT_TO: ${{ github.workspace }}", libtest)
 
         integration = workflow_job("unit-macos-nextest")
@@ -2201,12 +2607,15 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
                     self.assertNotIn("continue-on-error", download)
                     self.assertLess(steps.index(download), consumer)
 
-    def test_macos_backtrace_probe_runs_once_in_archive_builder_not_shards(self) -> None:
+    def test_macos_backtrace_probe_runs_once_with_local_objects_outside_archive_and_shards(self) -> None:
         probe = "cargo test --features wasm-grammars -p agent-file-tools -p aft-base -p aft-db --features test-hooks --lib panic_hook_preserves_default_backtrace_behavior_and_persists"
         archive = workflow_job("unit-macos-libtest-archive")
         shard = workflow_job("unit-macos-libtest-shard")
 
-        self.assertEqual(archive.count(probe), 1)
+        native = workflow_job("unit-macos-native-checks")
+        self.assertEqual(native.count(probe), 1)
+        self.assertIn("if: matrix.check == 'backtrace'", native)
+        self.assertNotIn(probe, archive)
         self.assertNotIn(probe, shard)
         self.assertIn(probe, GATE_TEXT)
         self.assertIn('"$(uname)" != "Darwin"', GATE_TEXT)
@@ -2412,7 +2821,7 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
 
     def test_hosted_native_jobs_prepare_job_local_state_without_machine_cleanup(self) -> None:
         jobs = self.native_jobs()
-        self.assertEqual(len(jobs), 20)
+        self.assertEqual(len(jobs), 23)
         for name, job in jobs:
             with self.subTest(job=name):
                 steps = job["steps"]
@@ -2565,7 +2974,7 @@ while [[ "$1" != --output ]]; do shift; done
         for name, job in self.native_jobs():
             for step in job["steps"]:
                 for key, value in step.get("env", {}).items():
-                    if "ARCHIVE" in key or "INVENTORY" in key:
+                    if ("ARCHIVE" in key or "INVENTORY" in key) and key != "AFT_PROOF_STAMP_ARCHIVE":
                         self.assertTrue(value.startswith("${{ env.AFT_CI_ARCHIVE_DIR }}/"), (name, key, value))
         action = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/actions/integration-shard/action.yml"))
         for step in action["runs"]["steps"]:
@@ -3022,7 +3431,7 @@ while [[ "$1" != --output ]]; do shift; done
 
     def test_self_hosted_workflows_validate_system_python_instead_of_running_its_installer(self) -> None:
         suites = self.suites + [workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows" / name))
-                                for name in ("tests.yml", "release.yml")]
+                                for name in ("tests.yml", "release.yml", "_release-macos.yml")]
         checked = 0
         for suite in suites:
             for name, job in suite["jobs"].items():
@@ -3202,12 +3611,12 @@ class CortexkitTrackingGateTests(unittest.TestCase):
                 ".cortexkit/internal-docs/investigations/note.md",
                 ".cortexkit/scripts/tool.sh",
                 ".cortexkit/new-private-folder/file.txt",
+                ".cortexkit/skills/example/SKILL.md",
             ):
                 with self.subTest(private=path):
                     self.assertTrue(ignored(path))
             for path in (
                 ".cortexkit/release-notes/v1.0.0.md",
-                ".cortexkit/skills/example/SKILL.md",
                 ".cortexkit/rules/example.md",
                 ".cortexkit/WORKER.md",
                 ".cortexkit/aft.jsonc",
@@ -3251,6 +3660,19 @@ class CortexkitTrackingGateTests(unittest.TestCase):
             self.assertIn(".cortexkit/notes.md", red.stderr)
             self.assertIn("outside the .cortexkit/ allowlist", red.stderr)
 
+    def test_check_rejects_a_force_added_legacy_skill(self) -> None:
+        # Skills now live in .agents/skills; .cortexkit/skills is no longer shared.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._fixture(Path(tmp))
+            legacy = repo / ".cortexkit/skills/example/SKILL.md"
+            legacy.parent.mkdir(parents=True)
+            legacy.write_text("skill\n")
+            self._git(repo, "add", "-f", ".cortexkit/skills/example/SKILL.md")
+
+            red = self._check(repo)
+            self.assertEqual(red.returncode, 1, red.stdout + red.stderr)
+            self.assertIn(".cortexkit/skills/example/SKILL.md", red.stderr)
+
     def test_check_rejects_jsonc_settings_in_subfolders(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = self._fixture(Path(tmp))
@@ -3282,7 +3704,6 @@ class CortexkitTrackingGateTests(unittest.TestCase):
         for path in (
             ".cortexkit/release-notes/v1.0.0.md",
             ".cortexkit/release-notes/日本語.md",
-            ".cortexkit/skills/example/SKILL.md",
             ".cortexkit/rules/example.md",
             ".cortexkit/WORKER.md",
             ".cortexkit/aft.jsonc",
@@ -3331,10 +3752,7 @@ class CortexkitTrackingGateTests(unittest.TestCase):
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UPLOAD_RETRY = "./.github/actions/upload-artifact-retry"
 DOWNLOAD_RETRY = "./.github/actions/download-artifact-retry"
-RETRY_ACTIONS = {
-    UPLOAD_RETRY: "actions/upload-artifact@v4",
-    DOWNLOAD_RETRY: "actions/download-artifact@v4",
-}
+RETRY_ACTIONS = (UPLOAD_RETRY, DOWNLOAD_RETRY)
 DIRECT_ARTIFACT_PREFIXES = ("actions/upload-artifact@", "actions/download-artifact@")
 
 # Direct, single-attempt artifact steps that a required check may still run,
@@ -3433,30 +3851,45 @@ class ArtifactRetryTests(unittest.TestCase):
         ):
             self.assertIn(expected, files)
 
-    def test_download_verification_rejects_a_truncated_zstd_frame(self) -> None:
+    def test_download_action_delegates_to_the_bounded_downloader(self) -> None:
         document = workflow_gates.parse_workflow(str(_local_target(DOWNLOAD_RETRY)))
-        steps = document["runs"]["steps"]
-        verifications = [step for step in steps if str(step.get("id", "")).startswith("verify-")]
-        self.assertEqual(len(verifications), 3)
-        self.assertEqual([step.get("continue-on-error") for step in verifications], ["true", "true", None])
-        for index, verify in enumerate(verifications, 1):
-            with self.subTest(attempt=index):
-                self.assertEqual(verify["id"], f"verify-{index}")
-                self.assertIn(f"steps.attempt-{index}.outcome == 'success'", verify["if"])
-                self.assertIn("inputs.verify-zstd != ''", verify["if"])
-                self.assertEqual(verify["env"]["ARCHIVE_PATH"], "${{ inputs.path }}/${{ inputs.verify-zstd }}")
-                self.assertLess(steps.index(next(step for step in steps if step.get("id") == f"attempt-{index}")),
-                                steps.index(verify))
-                with tempfile.TemporaryDirectory() as temp:
-                    archive = Path(temp) / "archive with spaces.tar.zst"
-                    compressed = subprocess.run(["zstd", "-q", "-c"], input=b"nextest test executable" * 1000,
-                                                capture_output=True, check=True).stdout
-                    env = dict(os.environ, ARCHIVE_PATH=str(archive))
-                    for payload, valid in ((compressed, True), (compressed[:-1], False)):
-                        archive.write_bytes(payload)
-                        result = subprocess.run(["bash", "-c", verify["run"]], env=env,
-                                                text=True, capture_output=True, check=False)
-                        self.assertEqual(result.returncode == 0, valid, result.stdout + result.stderr)
+        self.assertEqual(document["runs"]["using"], "composite")
+        step, = document["runs"]["steps"]
+        self.assertEqual(step["if"], "${{ !cancelled() }}")
+        self.assertNotIn("continue-on-error", step)
+        self.assertNotIn("uses", step)
+        self.assertIn("scripts/ci-download-artifact.py", step["run"])
+        self.assertEqual(step["env"], {
+            "GITHUB_TOKEN": "${{ github.token }}",
+            "ARTIFACT_NAME": f"{ARTIFACT_PREFIX}${{{{ inputs.name }}}}",
+            "ARTIFACT_DEST": "${{ inputs.path }}",
+            "ARTIFACT_ZSTD": "${{ inputs.verify-zstd }}",
+        })
+
+    def test_artifact_consumers_get_actions_read_through_reusable_workflows(self) -> None:
+        unit = "./.github/workflows/_unit-suite.yml"
+        e2e = "./.github/workflows/_e2e-suite.yml"
+        for path in ("tests.yml", "rust-pr-advisory.yml"):
+            workflow = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows" / path))
+            for name, job in workflow["jobs"].items():
+                if job.get("uses") in (unit, e2e):
+                    with self.subTest(workflow=path, job=name):
+                        self.assertEqual(job["permissions"]["actions"], "read")
+
+    def test_nextest_archive_uploads_include_the_producer_size(self) -> None:
+        archives = set()
+        for relative, _, step in self.calls(UPLOAD_RETRY):
+            if relative != ".github/workflows/_unit-suite.yml":
+                continue
+            paths = step["with"]["path"].splitlines()
+            for path in paths:
+                if path.endswith("-nextest.tar.zst"):
+                    archives.add(path.rsplit("/", 1)[-1])
+                    self.assertIn(f"{path}.size", paths)
+        self.assertEqual(archives, {
+            "linux-nextest.tar.zst", "macos-nextest.tar.zst", "macos-libtest-nextest.tar.zst",
+            "macos-bin-nextest.tar.zst", "windows-nextest.tar.zst",
+        })
 
     def test_required_check_artifact_steps_use_the_retrying_actions(self) -> None:
         wrappers = {str(_local_target(action).relative_to(REPO_ROOT)) for action in RETRY_ACTIONS}
@@ -3497,44 +3930,33 @@ class ArtifactRetryTests(unittest.TestCase):
                 self.assertIn(name, by_name)
                 self.assertEqual(by_name[name]["with"].get("if-no-files-found"), "error")
 
-    def test_retry_actions_try_three_times_with_growing_pauses(self) -> None:
-        for action, inner in RETRY_ACTIONS.items():
-            with self.subTest(action=action):
-                document = workflow_gates.parse_workflow(str(_local_target(action)))
-                self.assertEqual(document["runs"]["using"], "composite")
-                steps = document["runs"]["steps"]
-                transfer_steps = [step for step in steps if not str(step.get("id", "")).startswith("verify-")]
-                kinds = ["attempt" if step.get("uses") == inner else step.get("run") for step in transfer_steps]
-                self.assertEqual(kinds, ["attempt", "sleep 60", "attempt", "sleep 120", "attempt"])
-                attempts = [step for step in steps if step.get("uses") == inner]
-                self.assertEqual([step["id"] for step in attempts], ["attempt-1", "attempt-2", "attempt-3"])
-                self.assertEqual(attempts[0]["if"], "${{ !cancelled() }}")
-                for index in (1, 2):
-                    failure = f"steps.attempt-{index}.outcome == 'failure'"
-                    if action == DOWNLOAD_RETRY:
-                        failure = f"({failure} || steps.verify-{index}.outcome == 'failure')"
-                    retry_if = f"${{{{ !cancelled() && {failure} }}}}"
-                    self.assertEqual(attempts[index]["if"], retry_if)
-                    self.assertEqual(transfer_steps[2 * index - 1]["if"], retry_if)
-                    self.assertEqual(transfer_steps[2 * index - 1]["shell"], "bash")
-                # Only the last attempt may fail the action: that is what keeps
-                # a missing artifact failing the job.
-                self.assertEqual([step.get("continue-on-error") for step in attempts], ["true", "true", None])
-                inputs = document["inputs"]
-                for step in attempts:
-                    for name in inputs:
-                        if name == "verify-zstd":
-                            continue
-                        prefix = ARTIFACT_PREFIX if name == "name" else ""
-                        self.assertEqual(step["with"][name], f"{prefix}${{{{ inputs.{name} }}}}")
-                if action == UPLOAD_RETRY:
-                    self.assertEqual(inputs["if-no-files-found"]["default"], "warn")
-                    self.assertNotIn("overwrite", attempts[0]["with"])
-                    self.assertEqual([step["with"].get("overwrite") for step in attempts[1:]], ["true", "true"])
+    def test_upload_action_tries_three_times_with_growing_pauses(self) -> None:
+        document = workflow_gates.parse_workflow(str(_local_target(UPLOAD_RETRY)))
+        self.assertEqual(document["runs"]["using"], "composite")
+        steps = document["runs"]["steps"]
+        a1, w2, a2, w3, a3 = steps
+        attempts = [a1, a2, a3]
+        self.assertEqual([step.get("uses") for step in attempts], ["actions/upload-artifact@v4"] * 3)
+        self.assertEqual([step["id"] for step in attempts], ["attempt-1", "attempt-2", "attempt-3"])
+        self.assertEqual(a1["if"], "${{ !cancelled() }}")
+        for index, wait, pause in ((1, w2, 60), (2, w3, 120)):
+            retry_if = f"${{{{ !cancelled() && steps.attempt-{index}.outcome == 'failure' }}}}"
+            self.assertEqual(wait["if"], retry_if)
+            self.assertEqual(wait["shell"], "bash")
+            self.assertEqual(wait["run"].splitlines()[0], f"sleep {pause}")
+            self.assertEqual(attempts[index]["if"], retry_if)
+        self.assertEqual([step.get("continue-on-error") for step in attempts], ["true", "true", None])
+        inputs = document["inputs"]
+        for step in attempts:
+            for name in inputs:
+                prefix = ARTIFACT_PREFIX if name == "name" else ""
+                self.assertEqual(step["with"][name], f"{prefix}${{{{ inputs.{name} }}}}")
+        self.assertEqual(inputs["if-no-files-found"]["default"], "warn")
+        self.assertNotIn("overwrite", a1["with"])
+        self.assertEqual([step["with"].get("overwrite") for step in attempts[1:]], ["true", "true"])
 
 
-# Time a job must keep after its inner caps for a retrying artifact transfer:
-# the retry actions pause 60 s + 120 s and make up to three attempts.
+# Leave time outside the known caps for a retrying upload or other job steps.
 RETRY_MARGIN_MINUTES = 5.0
 
 # The word `timeout` followed by a duration, as the coreutils command is
@@ -3587,9 +4009,9 @@ def expanded_steps(steps: list) -> list[dict]:
 
 
 def retry_job_budgets() -> list[tuple[str, str, float, float]]:
-    """(file, job, job timeout, inner caps before the job's last retrying
-    artifact step) for every job that uses a retry action, in tests.yml and
-    the reusable workflows it calls."""
+    """Collect job timeouts, including capped steps before the last artifact
+    transfer and the full download retry budgets."""
+    downloader = runpy.run_path(str(REPO_ROOT / "scripts/ci-download-artifact.py"))
     files = sorted({
         relative for relative, _, _ in required_check_steps()
         if relative.startswith(".github/workflows/")
@@ -3605,6 +4027,15 @@ def retry_job_budgets() -> list[tuple[str, str, float, float]]:
             if not retries:
                 continue
             caps = sum(step_cap_minutes(step) for step in steps[: retries[-1]])
+            runner = str(job.get("runs-on", ""))
+            archive_cap = "LINUX_ARCHIVE_SECONDS"
+            if "ubuntu-" not in runner and ("macos-" in runner or "windows-" in runner):
+                archive_cap = "OTHER_ARCHIVE_SECONDS"
+            pauses = downloader["RETRY_PAUSES"]
+            for step in steps:
+                if step.get("uses") == DOWNLOAD_RETRY:
+                    cap = archive_cap if step["with"].get("verify-zstd") else "SMALL_ARTIFACT_SECONDS"
+                    caps += (len(pauses) + 1) * downloader[cap] / 60 + sum(pauses) / 60
             # GitHub's default job timeout is 360 minutes.
             raw_timeout = job.get("timeout-minutes", "360")
             arm64_switch = re.fullmatch(r"\$\{\{ inputs\.windows_arm64_only && (\d+) \|\| (\d+) \}\}", raw_timeout)
@@ -3631,9 +4062,10 @@ class ArtifactRetryTimeBudgetTests(unittest.TestCase):
     def test_budget_scan_sees_the_capped_opencode2_matrix(self) -> None:
         budgets = {(relative, job_id): caps for relative, job_id, _, caps in retry_job_budgets()}
         self.assertGreaterEqual(len(budgets), 15)
-        self.assertAlmostEqual(budgets[(".github/workflows/_e2e-suite.yml", "e2e-opencode2-linux")], 22.5)
-        # The integration-shard action's download is found through the composite.
-        self.assertIn((".github/workflows/_unit-suite.yml", "unit-macos-nextest"), budgets)
+        self.assertAlmostEqual(budgets[(".github/workflows/_e2e-suite.yml", "e2e-opencode2-linux")], 28.5)
+        # A nested download and a job with multiple sequential downloads both count.
+        self.assertEqual(budgets[(".github/workflows/_unit-suite.yml", "unit-macos-nextest")], 15)
+        self.assertEqual(budgets[(".github/workflows/_unit-suite.yml", "unit-macos-inventory-proof")], 51)
 
     def test_step_caps_read_timeout_commands_and_step_limits(self) -> None:
         for step, minutes in (

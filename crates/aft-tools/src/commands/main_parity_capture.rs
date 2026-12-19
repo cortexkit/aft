@@ -387,6 +387,25 @@ fn align_callback_counts_as_set(expected: &Value, actual: &mut Value) {
 }
 
 fn align_intended_deltas(name: &str, reference: &Value, found: &mut Value) {
+    let todo_scope = match name {
+        "clean/inspect-todos" => Some(3),
+        "invalid-utf8/inspect-todos" => Some(4),
+        _ => None,
+    };
+    if let Some(files) = todo_scope {
+        let text = format!(
+            concat!(
+                "FRESH\n\nscope: 1 root, {} files\n\n",
+                "TODOs: 1 (BUG 0, FIXME 0, HACK 0, TODO 1, XXX 0)\n",
+                "  a.ts:1 TODO parity marker\n\n",
+                "Not checked:\n- Diagnostics: off for this project.",
+            ),
+            files
+        );
+        align_inspect_text(name, reference, found, &text);
+        return;
+    }
+
     // Inspect no longer counts the extra line at EOF (3dfbb334a8).
     const LOC: &str = "/summary/metrics/loc";
     let (pointer, before, after) = match name {
@@ -402,6 +421,128 @@ fn align_intended_deltas(name: &str, reference: &Value, found: &mut Value) {
         .expect("expected field to compare");
     assert_eq!(*actual, json!(after), "{name}");
     *actual = json!(before);
+
+    let symbols_complete = match name {
+        "clean/inspect-dead-code" => true,
+        "invalid-utf8/inspect-dead-code" => false,
+        _ => return,
+    };
+    // The pinned recording predates reporting symbol-count completeness in
+    // the metrics fields and gaps.
+    let mut additions = json!({
+        "symbols_complete": symbols_complete,
+        "symbols_counted_files": 3,
+    });
+    if !symbols_complete {
+        let mut gap = json!({
+            "kind": "analysis_incomplete",
+            "reason": "1 file skipped (analysis did not finish)",
+        });
+        additions["complete"] = json!(false);
+        additions["gaps"] = json!([gap.clone()]);
+        additions["skipped_files"] = json!([{"file": "b.rs", "reason": "analysis did not finish"}]);
+        additions["skipped_files_count"] = json!(1);
+        gap["categories"] = json!(["metrics"]);
+        let gaps = found["gaps"].as_array_mut().expect("expected inspect gaps");
+        assert_eq!(gaps.first(), Some(&gap), "{name}: metrics gap");
+        gaps.remove(0);
+    }
+    let metrics = found["summary"]["metrics"]
+        .as_object_mut()
+        .expect("expected inspect metrics");
+    let additions = additions.as_object().unwrap();
+    for (key, value) in additions {
+        assert!(
+            reference["summary"]["metrics"].get(key).is_none(),
+            "{name}: pinned metrics {key}"
+        );
+        assert_eq!(metrics.get(key), Some(value), "{name}: metrics {key}");
+    }
+    metrics.retain(|key, _| !additions.contains_key(key));
+
+    // The pinned recording also predates the flag that marks a
+    // JavaScript-and-TypeScript-only section in a project holding other
+    // languages. Only the invalid-UTF-8 case adds such a file (b.rs).
+    let flagged = remove_coverage_flags(found);
+    let expected_flags = if symbols_complete {
+        vec![]
+    } else {
+        vec![
+            "/summary/unused_exports/includes_other_source_languages",
+            "/summary/cycles/includes_other_source_languages",
+        ]
+    };
+    assert_eq!(flagged, expected_flags, "{name}: language coverage flags");
+    // The count line names the languages the check covers only when the
+    // fixture also holds a file it doesn't cover (the invalid-UTF-8 case adds
+    // a Rust file).
+    let unused_exports = if symbols_complete {
+        "Unused exports: 1:\n"
+    } else {
+        "Unused exports: 1 (JavaScript and TypeScript only)\n"
+    };
+    let findings = format!(
+        concat!(
+            "Duplicates: 0 duplicated lines (0.0% of 6 analyzed lines) across 0 files, 0 groups\n",
+            "Complexity: 0 functions at 10 or more.\n",
+            "Dead code: 1 (TypeScript 1):\n  a.ts::origin\n",
+            "{unused_exports}  a.ts::origin\n",
+            "TODOs: 1 (BUG 0, FIXME 0, HACK 0, TODO 1, XXX 0)\n\n",
+            "Not checked:\n",
+        ),
+        unused_exports = unused_exports,
+    );
+    let (header, gaps) = if symbols_complete {
+        ("FRESH", "")
+    } else {
+        (
+            "PARTIAL: Complexity: 1 file couldn't be read. 2 more gaps at the end.",
+            concat!(
+                "- Complexity: 1 file couldn't be read: b.rs.\n",
+                "- Duplicates: 1 file couldn't be read: b.rs.\n",
+                "- Metrics: 1 file couldn't be read: b.rs.\n",
+            ),
+        )
+    };
+    let inspect_text = format!("{header}\n\n{findings}{gaps}- Diagnostics: off for this project.");
+    align_inspect_text(name, reference, found, &inspect_text);
+}
+
+/// Removes every `includes_other_source_languages: true` from a reply and
+/// returns the JSON pointers of the removed fields in traversal order.
+fn remove_coverage_flags(value: &mut Value) -> Vec<String> {
+    fn visit(value: &mut Value, pointer: &str, removed: &mut Vec<String>) {
+        const FLAG: &str = "includes_other_source_languages";
+        match value {
+            Value::Object(map) => {
+                if map.get(FLAG) == Some(&Value::Bool(true)) {
+                    map.shift_remove(FLAG);
+                    removed.push(format!("{pointer}/{FLAG}"));
+                }
+                for (key, value) in map {
+                    let key = key.replace('~', "~0").replace('/', "~1");
+                    visit(value, &format!("{pointer}/{key}"), removed);
+                }
+            }
+            Value::Array(items) => {
+                for (index, value) in items.iter_mut().enumerate() {
+                    visit(value, &format!("{pointer}/{index}"), removed);
+                }
+            }
+            _ => (),
+        }
+    }
+
+    let mut removed = Vec::new();
+    visit(value, "", &mut removed);
+    removed
+}
+
+fn align_inspect_text(name: &str, reference: &Value, found: &mut Value, text: &str) {
+    assert_eq!(found["text"].as_str(), Some(text), "{name}");
+    // The rest still uses the pinned main
+    // response, including the structured details and the order of its fields.
+    found["text"] = reference["text"].clone();
 }
 
 fn compare_recordings(expected: &str, actual: &str) -> Vec<String> {

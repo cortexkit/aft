@@ -516,7 +516,7 @@ describe("pi.external_access_ask", () => {
     }
   });
 
-  test("an engine refusal (floor or restrict_to_project_root) is never retried or asked about", async () => {
+  test("an engine refusal (floor or outside_project: refuse) is never retried or asked about", async () => {
     // Floors and a configured restriction are engine denials, not asks: no
     // mode turns them into an approval.
     const refusal = { success: false, code: "path_outside_root", message: "refused" };

@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Test-only: the Windows pipe-spawn environment test uses a native witness instead of a PowerShell child. No search ranking changes."
+}

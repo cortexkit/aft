@@ -10,7 +10,7 @@ pub(super) mod sweep;
 /// default policy allows the path, the source is `head_policy`. When the
 /// head's authority is a saved grant that a person gave the head, it is
 /// `head_grant`. Anything else is `unknown`.
-pub(super) fn answer_source(
+pub fn answer_source(
     conn: &rusqlite::Connection,
     identity: &RouteIdentity,
     by_user: bool,
@@ -26,7 +26,7 @@ pub(super) fn answer_source(
 
 // Capability checks can probe the filesystem. Launch validation calls this
 // with the database lock released, then classifies saved authority under lock.
-pub(super) fn head_default_allows(head: Option<&AccessPolicy>, grant: &AccessGrant) -> bool {
+pub fn head_default_allows(head: Option<&AccessPolicy>, grant: &AccessGrant) -> bool {
     if let Some(head) = head {
         let mut policy_only = head.clone();
         policy_only.grants.clear();
@@ -62,7 +62,7 @@ fn refusal(code: &str, message: impl Into<String>) -> subc_protocol::ErrorBody {
     subc_protocol::ErrorBody::new(code, message.into())
 }
 
-pub(super) fn scope_key(identity: &RouteIdentity) -> ScopeKey {
+pub fn scope_key(identity: &RouteIdentity) -> ScopeKey {
     if let Some(stamp) = identity
         .scope
         .as_ref()
@@ -90,7 +90,7 @@ pub(super) fn scope_key(identity: &RouteIdentity) -> ScopeKey {
 /// grant checks on the attested owner identity instead of copying grants into
 /// the run, so revocation remains effective and ending a run retains its
 /// owner's grants.
-pub(super) fn policy_scope_key(identity: &RouteIdentity) -> ScopeKey {
+pub fn policy_scope_key(identity: &RouteIdentity) -> ScopeKey {
     // A codemode call runs on its owner route's policy, read from that route
     // exactly as the owner's direct calls read it.
     if let Some(owner) = identity.run_owner.as_ref() {
@@ -131,7 +131,7 @@ const SAVED_GRANT_SESSION_HOSTS: &[&str] = &[
     "reserved:thalamus-pi",
 ];
 
-pub(super) fn scope_grants_denial(
+pub fn scope_grants_denial(
     identity: &RouteIdentity,
 ) -> Option<crate::access_policy::ScopeGrantsDenial> {
     scope_grants_denial_for_parent(
@@ -223,7 +223,7 @@ pub(super) fn worker_catalog_sibling_grants_denial(
     }
 }
 
-pub(super) fn register(
+pub fn register(
     identity: &RouteIdentity,
     ctx: &AppContext,
 ) -> Result<(), subc_protocol::ErrorBody> {
@@ -309,7 +309,7 @@ fn register_scope_rows(
     Ok(())
 }
 
-pub(super) fn operation(
+pub fn operation(
     body: Value,
     op: &str,
     identity: &RouteIdentity,
@@ -431,7 +431,7 @@ pub(super) fn operation(
     }
 }
 
-fn alfonso(stamp: &subc_protocol::scope::ScopeStamp) -> bool {
+pub fn alfonso(stamp: &subc_protocol::scope::ScopeStamp) -> bool {
     stamp.owner_authorized
         && crate::access_policy::prefrontal::is_principal(&stamp.owner)
         && matches!(
@@ -442,7 +442,7 @@ fn alfonso(stamp: &subc_protocol::scope::ScopeStamp) -> bool {
         )
 }
 
-pub(super) fn head_scope(identity: &RouteIdentity) -> Option<ScopeKey> {
+pub fn head_scope(identity: &RouteIdentity) -> Option<ScopeKey> {
     let stamp = identity.scope.as_ref().filter(|s| alfonso(s))?;
     let own = ScopeKey::for_grants(stamp);
     match stamp.kind {
@@ -462,7 +462,7 @@ pub(super) fn head_scope(identity: &RouteIdentity) -> Option<ScopeKey> {
 /// scope, or an `Ephemeral` (run) scope that names a parent. A codemode call
 /// is judged by its owner route instead: an agent run's call is never a
 /// worker's, and a worker run's call is exactly its worker's.
-pub(super) fn alfonso_worker(identity: &RouteIdentity) -> bool {
+pub fn alfonso_worker(identity: &RouteIdentity) -> bool {
     // An agent run's codemode call acts for a head agent, never as a worker; a
     // worker run's call is exactly its worker's.
     if let Some(owner) = identity.run_owner.as_ref() {
@@ -478,10 +478,45 @@ pub(super) fn alfonso_worker(identity: &RouteIdentity) -> bool {
     })
 }
 
+pub fn rust_analyzer_session(
+    identity: &RouteIdentity,
+    role: super::tool_provider::CallerRole,
+    plugin_worker: bool,
+) -> Option<crate::lsp::manager::RustAnalyzerSession> {
+    use super::tool_provider::{CallerRole, RouteRole};
+    use crate::lsp::manager::RustAnalyzerSession;
+    use subc_protocol::scope::ScopeKind;
+
+    if super::carrier_read_only::restricted(identity) {
+        return None;
+    }
+    if alfonso_worker(identity) {
+        return Some(RustAnalyzerSession::Worker);
+    }
+    // The role requested by a tool call does not change the caller's identity.
+    // Use the program owner's bound scope instead of the program's own scope.
+    let owner = identity
+        .run_owner
+        .as_ref()
+        .map_or(identity, |owner| &owner.owner_route);
+    match owner.scope.as_ref() {
+        Some(stamp) if stamp.kind == ScopeKind::Head && stamp.owner_authorized => {
+            Some(RustAnalyzerSession::Head)
+        }
+        Some(stamp) if stamp.kind == ScopeKind::Worker => Some(RustAnalyzerSession::Worker),
+        None if plugin_worker => Some(RustAnalyzerSession::Worker),
+        _ if role.is_worker() => Some(RustAnalyzerSession::Worker),
+        None if owner.role == RouteRole::Legacy && role == CallerRole::Head => {
+            Some(RustAnalyzerSession::Head)
+        }
+        _ => None,
+    }
+}
+
 /// Routes attested as Prefrontal heads, workers or runs send access asks
 /// to Cingulate, the consent service, never to a plugin prompt. Other routes
 /// use their plugin UI or reverse elicitation, never the consent service.
-pub(super) fn ask_route(identity: &RouteIdentity) -> crate::access_policy::AskRoute {
+pub fn ask_route(identity: &RouteIdentity) -> crate::access_policy::AskRoute {
     // A rich UI read has nobody to answer a permission question.
     if super::carrier_read_only::restricted(identity) {
         return crate::access_policy::AskRoute::Deny;
@@ -569,7 +604,7 @@ pub(super) fn consent_head(
     }
 }
 
-pub(super) fn launch_key(
+pub fn launch_key(
     identity: &RouteIdentity,
     preset: &str,
 ) -> Option<crate::db::remote_exec::PolicyKey> {
@@ -583,21 +618,25 @@ pub(super) fn launch_key(
 /// Build a scope's policy while holding the connection's lock throughout.
 /// Production paths take a `PolicySnapshot` under the lock and resolve it
 /// after releasing the lock instead; tests use this as a shorthand.
-#[cfg(test)]
-pub(super) fn policy_for_scope(
+#[cfg(feature = "test-hooks")]
+pub fn policy_for_scope(
     conn: &rusqlite::Connection,
     key: &ScopeKey,
     ctx: &AppContext,
 ) -> rusqlite::Result<Option<AccessPolicy>> {
-    Ok(policy_snapshot(conn, key)?.map(|snapshot| snapshot.resolve(&ctx.storage_dir())))
+    Ok(
+        policy_snapshot(conn, key, ctx.grant_revoke_gate().hold_person(), None)?
+            .map(|snapshot| snapshot.resolve(&ctx.storage_dir())),
+    )
 }
 
 #[derive(Clone)]
-pub(super) struct PolicySnapshot {
+pub struct PolicySnapshot {
     config: Config,
     mode: crate::access_policy::ApprovalMode,
     grants: Vec<AccessGrant>,
     worker: bool,
+    pub(super) person_could_cover: bool,
 }
 
 /// Two snapshots are equal when they hold the same stored authority. `Config`
@@ -609,6 +648,7 @@ impl PartialEq for PolicySnapshot {
         self.mode == other.mode
             && self.worker == other.worker
             && self.grants == other.grants
+            && self.person_could_cover == other.person_could_cover
             && match (
                 serde_json::to_value(&self.config),
                 serde_json::to_value(&other.config),
@@ -620,25 +660,33 @@ impl PartialEq for PolicySnapshot {
 }
 
 /// Copy database-backed authority without probing any filesystem paths.
-pub(super) fn policy_snapshot(
+pub fn policy_snapshot(
     conn: &rusqlite::Connection,
     key: &ScopeKey,
+    hold_person: bool,
+    requested: Option<&AccessGrant>,
 ) -> rusqlite::Result<Option<PolicySnapshot>> {
     let Some(config) = store::scope_config(conn, key)? else {
         return Ok(None);
     };
+    let rows = store::list_for_policy(conn, key, hold_person, |grant| {
+        requested.is_some_and(|request| {
+            grant.covers_kind(request.operation, &request.path, request.kind)
+        })
+    })?;
     Ok(Some(PolicySnapshot {
         config,
         mode: store::mode(conn, key)?,
-        grants: store::list(conn, key)?,
+        grants: rows.grants,
         worker: store::is_worker(conn, key)?,
+        person_could_cover: rows.person_could_cover,
     }))
 }
 
 impl PolicySnapshot {
     /// Resolve filesystem-backed path identities separately from the database snapshot.
-    pub(super) fn resolve(self, storage: &Path) -> AccessPolicy {
-        #[cfg(test)]
+    pub fn resolve(self, storage: &Path) -> AccessPolicy {
+        #[cfg(any(test, feature = "test-hooks"))]
         unlocked_hook::run(unlocked_hook::Point::Resolve);
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
@@ -662,13 +710,13 @@ impl PolicySnapshot {
 /// Tests observe the steps that run with the aft.db lock released, on their
 /// own thread: to check that the lock really is free there, or to change the
 /// stored policy at that moment as a concurrent route could.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(super) mod unlocked_hook {
     use std::cell::RefCell;
 
     /// Where the hook was called from.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(in crate::subc) enum Point {
+    pub enum Point {
         /// `PolicySnapshot::resolve`, before it probes the filesystem.
         Resolve,
         /// `catalog`, after it read the stored launch parameters and before
@@ -681,15 +729,18 @@ pub(super) mod unlocked_hook {
     }
 
     /// Removes the hook when dropped.
-    pub(in crate::subc) struct Installed(());
+    #[cfg(feature = "test-hooks")]
+    pub struct Installed(());
 
+    #[cfg(feature = "test-hooks")]
     impl Drop for Installed {
         fn drop(&mut self) {
             HOOK.with(|hook| hook.borrow_mut().take());
         }
     }
 
-    pub(in crate::subc) fn install(hook: impl Fn(Point) + 'static) -> Installed {
+    #[cfg(feature = "test-hooks")]
+    pub fn install(hook: impl Fn(Point) + 'static) -> Installed {
         HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
         Installed(())
     }
@@ -713,8 +764,14 @@ pub(super) struct HeadSnapshot {
 
 impl HeadSnapshot {
     /// Probes the filesystem: call it with the aft.db lock released.
-    pub(super) fn resolve(&self, storage: &Path) -> Option<AccessPolicy> {
+    pub fn resolve(&self, storage: &Path) -> Option<AccessPolicy> {
         self.policy.clone().map(|policy| policy.resolve(storage))
+    }
+
+    pub(super) fn person_could_cover(&self) -> bool {
+        self.policy
+            .as_ref()
+            .is_some_and(|policy| policy.person_could_cover)
     }
 }
 
@@ -722,11 +779,13 @@ impl HeadSnapshot {
 pub(super) fn consent_head_snapshot(
     conn: &rusqlite::Connection,
     identity: &RouteIdentity,
+    hold_person: bool,
+    requested: &AccessGrant,
 ) -> rusqlite::Result<HeadSnapshot> {
     let Some(key) = consent_head(conn, identity)? else {
         return Ok(HeadSnapshot::default());
     };
-    let policy = policy_snapshot(conn, &key)?;
+    let policy = policy_snapshot(conn, &key, hold_person, Some(requested))?;
     Ok(HeadSnapshot {
         key: Some(key),
         policy,
@@ -783,7 +842,7 @@ fn param_refused(
 
 /// Launch entries are subtree capabilities. Checking only the entry's root would
 /// silently delegate a denied or not-held descendant to the worker.
-pub(super) fn validate(
+pub fn validate(
     raw: &Value,
     head: Option<&AccessPolicy>,
     head_key: Option<&ScopeKey>,
@@ -828,11 +887,8 @@ pub(super) fn validate(
         if !Path::new(path).is_absolute() {
             return Err(param_refused(index, path_value, "not_absolute", head_key));
         }
-        let grant = AccessGrant {
-            path: policy_path(Path::new(path)),
-            kind: GrantKind::Subtree,
-            operation: mode,
-        };
+        // A catalog preview without a project has no head policy to authorize
+        // grants. Refuse before path resolution can block on filesystem I/O.
         let Some(head) = head else {
             return Err(param_refused(
                 index,
@@ -840,6 +896,11 @@ pub(super) fn validate(
                 "head_policy_unknown",
                 head_key,
             ));
+        };
+        let grant = AccessGrant {
+            path: policy_path(Path::new(path)),
+            kind: GrantKind::Subtree,
+            operation: mode,
         };
         if let Some(floor) = head.capability_floor(mode, GrantKind::Subtree, &grant.path) {
             let mut error = param_refused(index, path_value, "denied_floor", head_key);
@@ -963,8 +1024,8 @@ fn restorable_launch_target(
 /// Revived workers do not fetch another catalog. Validate only saved launch
 /// entries against current head authority, dropping invalid siblings. Filesystem
 /// probes run unlocked; the install transaction rechecks all stored inputs.
-#[cfg(test)]
-pub(super) fn restore_launch(
+#[cfg(feature = "test-hooks")]
+pub fn restore_launch(
     identity: &RouteIdentity,
     ctx: &AppContext,
     preset: &str,
@@ -995,7 +1056,7 @@ pub(super) fn restore_refusal(
     )
 }
 
-pub(super) fn restore_launch_before(
+pub fn restore_launch_before(
     identity: &RouteIdentity,
     ctx: &AppContext,
     preset: &str,
@@ -1018,13 +1079,13 @@ pub(super) fn restore_launch_before(
     let Some(key) = launch_key(identity, preset) else {
         return Ok(store::LaunchRestore::NoParams);
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     ctx.note_launch_restore_attempt();
-    let db = ctx
-        .db()
+    use super::persistence::timing;
+    let db = timing::slot(|| ctx.db())
         .ok_or_else(|| refusal("grants_unavailable", "scope persistence unavailable"))?;
     let lock = || {
-        db.lock()
+        timing::connection(|| db.lock())
             .map_err(|_| refusal("grants_unavailable", "grant database lock poisoned"))
     };
     let head_key = head_scope(identity);
@@ -1033,7 +1094,14 @@ pub(super) fn restore_launch_before(
             .as_ref()
             .map(|key| {
                 store::head_policy_scope(conn, key)?
-                    .map(|resolved| policy_snapshot(conn, &resolved))
+                    .map(|resolved| {
+                        policy_snapshot(
+                            conn,
+                            &resolved,
+                            ctx.grant_revoke_gate().hold_person(),
+                            None,
+                        )
+                    })
                     .transpose()
                     .map(Option::flatten)
             })
@@ -1059,7 +1127,7 @@ pub(super) fn restore_launch_before(
         let Some(raw) = raw else {
             return Ok(store::LaunchRestore::NoParams);
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if snapshot.is_some() {
             unlocked_hook::run(unlocked_hook::Point::Resolve);
         }
@@ -1096,7 +1164,7 @@ pub(super) fn restore_launch_before(
                             continue;
                         }
                         *resolution_progress.lock().unwrap_or_else(|e| e.into_inner()) = grant.path.clone();
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-hooks"))]
                         launch_state.note_probe(&grant.path);
                         if !restorable_launch_target(entry, &grant)? {
                             launch_state.mark_absent(&saved_key, grant);
@@ -1185,7 +1253,7 @@ pub(super) fn restore_launch_before(
 /// but this fetch did not save: a plan preflight's, such as a head checking a
 /// worker plan before the worker exists. A fetch that saved its grants returns
 /// none, so its callers read them from the session like any other saved grant.
-pub(super) fn catalog(
+pub fn catalog(
     raw: Option<&Value>,
     identity: &RouteIdentity,
     ctx: &AppContext,
@@ -1218,7 +1286,14 @@ pub(super) fn catalog(
             .as_ref()
             .map(|key| {
                 store::head_policy_scope(conn, key)?
-                    .map(|resolved| policy_snapshot(conn, &resolved))
+                    .map(|resolved| {
+                        policy_snapshot(
+                            conn,
+                            &resolved,
+                            ctx.grant_revoke_gate().hold_person(),
+                            None,
+                        )
+                    })
                     .transpose()
                     .map(Option::flatten)
             })
@@ -1260,7 +1335,7 @@ pub(super) fn catalog(
         let empty = json!([]);
         let stored_inputs = stored.as_ref().map(launch_inputs);
         let chosen = stored_inputs.as_ref().or(raw).unwrap_or(&empty);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         unlocked_hook::run(unlocked_hook::Point::LaunchValidation);
         let mut grants = validate(chosen, head.as_ref(), head_key.as_ref())?;
         if let Some(stored) = &stored {
@@ -1330,11 +1405,7 @@ pub(super) fn catalog(
     }
 }
 
-#[cfg(test)]
-#[path = "access_grants_tests.rs"]
-mod tests;
-
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 use aft_engine::test_bridge::display_data::AppContextTestExt as _;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 use aft_engine::test_bridge::display_data::LaunchGrantStateTestExt as _;

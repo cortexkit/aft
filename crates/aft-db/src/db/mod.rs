@@ -24,18 +24,25 @@ pub mod call_ledger;
 pub mod catalog_edit_modes;
 pub mod codemode_owners;
 pub mod compression_events;
-#[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
+#[cfg(any(
+    debug_assertions,
+    feature = "test-timing-hooks",
+    feature = "test-hooks"
+))]
 pub mod contention_probe;
 pub mod deferred_checkpoint;
 pub mod display_records;
 pub mod gh_speech;
 pub mod github_read_cache;
+mod grant_ids;
+pub mod program_grants;
 pub mod remote_audit_rows;
 pub mod remote_exec;
 pub mod remote_grant_rows;
 pub mod removal;
 pub mod rich_ui;
 pub mod runner_harness_keys;
+pub mod sandbox_escape_records;
 pub mod standing_roots;
 pub mod state;
 
@@ -734,12 +741,16 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
 
     if mode == OpenMode::SingleAttempt {
         // Request-path retries must not repeat the deferred ten-second wait.
+        #[cfg(feature = "test-hooks")]
+        contention_probe::wait_for_single_attempt_release();
         let mut conn = TrackedConnection::open(path, SqliteStore::AftDb)?;
         apply_pragmas_with_timeout(&conn, TOOL_RETRY_BUSY_WAIT)?;
         run_migrations(&mut conn)?;
         ensure_additive_indexes(&conn)?;
         call_ledger::ensure_first_reply_held(&conn)?;
         display_records::install(&conn)?;
+        sandbox_escape_records::install(&conn)?;
+        program_grants::install(&conn)?;
         codemode_owners::install(&conn)?;
         access_scope_ends::install(&conn)?;
         clear_stored_compression_commands(&mut conn)?;
@@ -777,6 +788,8 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
             ensure_additive_indexes(&conn)?;
             call_ledger::ensure_first_reply_held(&conn)?;
             display_records::install(&conn)?;
+            sandbox_escape_records::install(&conn)?;
+            program_grants::install(&conn)?;
             codemode_owners::install(&conn)?;
             access_scope_ends::install(&conn)?;
             clear_stored_compression_commands(&mut conn)?;
@@ -1386,6 +1399,7 @@ pub mod tests {
         "rich_ui_cursor_key",
         "rich_ui_session_presets",
         "display_records",
+        "sandbox_escape_records",
         "codemode_owners",
         "local_secret_pending_cards",
         "local_secret_source_a_rules",
@@ -1416,6 +1430,8 @@ pub mod tests {
         "idx_write_ledger_minutes_window",
         "idx_write_ledger_unmeasurable_window",
         "idx_rich_ui_session_presets_recorded",
+        "idx_sandbox_escape_records_retention",
+        "idx_sandbox_escape_records_task",
     ];
 
     /// Opens `aft.db` twice: the first connection plays this process's shared
@@ -2188,6 +2204,22 @@ pub mod tests {
                 indexes.contains(&index.to_string()),
                 "missing v6 index {index}"
             );
+        }
+    }
+    #[cfg(test)]
+    #[test]
+    fn writer_sqlite_sync_pragmas() {
+        let dir = tempdir().unwrap();
+        let conn = open(&dir.path().join("aft.db")).unwrap();
+        for (pragma, expected) in [
+            ("checkpoint_fullfsync", i64::from(cfg!(target_os = "macos"))),
+            ("fullfsync", 0),
+            ("synchronous", 1), // NORMAL
+        ] {
+            let actual: i64 = conn
+                .pragma_query_value(None, pragma, |row| row.get(0))
+                .unwrap();
+            assert_eq!(actual, expected, "{pragma}");
         }
     }
     #[cfg(test)]

@@ -1,0 +1,45 @@
+export const kind = (view.completion.readKind ?? view.record.readKind)
+
+export const github = kind == "github_issue" || kind == "github_pull_request"
+
+export const path = (view.completion.path ?? view.record.path) ?? input.path ?? ""
+
+export const issueNumber = (view.completion.number ?? view.record.number)
+
+export const title = github && issueNumber != null ? (kind == "github_issue" ? $W{issue} : $W{pull_request}) + Text(issueNumber) : FileName(path)
+
+export const second = github ? (view.completion.repository ?? view.record.repository) : Folder(path)
+
+export const total = (view.completion.totalLines ?? view.record.totalLines)
+
+export const shownFirst = (view.completion.shownStart ?? view.record.shownStart)
+
+export const shownLast = (view.completion.shownEnd ?? view.record.shownEnd)
+
+export const askedFirst = (view.completion.askedStart ?? view.record.askedStart)
+
+export const part = shownFirst != null && shownLast != null && (askedFirst != null || shownFirst > 1 || (total != null && shownLast < total))
+
+export const lineRange = shownFirst == shownLast ? $W{line} + " " + FormatNumber(shownFirst ?? 0, 0, true) : $W{lines} + " " + FormatNumber(shownFirst ?? 0, 0, true) + $W{range_dash} + FormatNumber(shownLast ?? 0, 0, true)
+
+export const lineCount = total != null ? FormatNumber(total, 0, true) + " " + (total == 1 ? $W{line} : $W{lines}) : null
+
+export const width = (view.completion.widthPx ?? view.record.widthPx)
+
+export const height = (view.completion.heightPx ?? view.record.heightPx)
+
+export const size = width != null && height != null ? Text(width) + $W{size_times} + Text(height) : null
+
+export const entriesExact = (view.completion.totalEntries ?? view.record.totalEntries)
+
+export const entries = entriesExact ?? (view.completion.totalEntriesLowerBound ?? view.record.totalEntriesLowerBound)
+
+export const entryCount = entries != null ? FormatNumber(entries, 0, true) + (entriesExact == null ? $W{at_least} : "") + " " + (entries == 1 && entriesExact != null ? $W{entry} : $W{entries}) : null
+
+export const comments = (view.completion.commentCount ?? view.record.commentCount)
+
+export const commentCount = comments != null ? FormatNumber(comments, 0, true) + " " + (comments == 1 ? $W{comment} : $W{comments}) : null
+
+export const ended = kind == "text" ? (part ? lineRange : lineCount) : kind == "picture" ? size : kind == "folder" ? entryCount : github ? commentCount : null
+
+export const warn = false

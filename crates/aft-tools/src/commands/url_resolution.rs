@@ -13,8 +13,29 @@ use crate::url_fetch::{
 
 /// Refusal for a placeholder fetch made outside an outline or zoom call, which
 /// would have no call end to delete its private document at.
-const SECRET_FETCH_NEEDS_CALL: &str =
-    "Secret placeholder URLs can only be fetched with aft_outline or aft_zoom; nothing was fetched.";
+fn secret_fetch_needs_call() -> String {
+    use aft_base::host_tool_names::reply_tool_name;
+    format!(
+        "Secret placeholder URLs can only be fetched with {} or {}; nothing was fetched.",
+        reply_tool_name("aft_outline"),
+        reply_tool_name("aft_zoom")
+    )
+}
+
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_secret_fetch_refusal() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let names = if bare {
+                "outline or zoom"
+            } else {
+                "aft_outline or aft_zoom"
+            };
+            assert_eq!(super::secret_fetch_needs_call(), format!("Secret placeholder URLs can only be fetched with {names}; nothing was fetched."), "{catalog}");
+        });
+    }
+}
 
 pub(super) fn resolve_file_or_url(
     req: &RawRequest,
@@ -157,7 +178,7 @@ fn resolve_secret_fetch(
             vault.as_ref(),
             labels,
             "url_fetch_failed",
-            SECRET_FETCH_NEEDS_CALL,
+            &secret_fetch_needs_call(),
         ));
     }
     #[allow(unused_mut)]
@@ -171,7 +192,7 @@ fn resolve_secret_fetch(
 
     let mut authorization = None;
     if let Some(first) = labels.first() {
-        let scopes = match crate::context::call_context::current_call_scopes() {
+        let scopes = match aft_net::secret::call_context::current_call_scopes() {
             Ok((scopes, _)) => scopes,
             Err(reason) => {
                 let outcome = crate::secret::refuse_ineligible(first, reason);
@@ -266,7 +287,7 @@ fn secret_fetch_refusal(
     code: &str,
     message: &str,
 ) -> Response {
-    let scope = crate::context::call_context::current_secret_audit_scope()
+    let scope = aft_net::secret::call_context::current_secret_audit_scope()
         .map(|scope| scope.to_scope_ref());
     for label in labels {
         let record = secret_rules::audit::AuditRecordV1::new(

@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["bash-task-gc-quiet-sessions", "bash-task-gc-aborted-local-launches"],
+  "note": "Persisted bash task garbage collection and its tests only. No search ranking or routing paths changed."
+}

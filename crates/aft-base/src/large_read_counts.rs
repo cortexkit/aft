@@ -152,10 +152,19 @@ pub fn allow_whole(site: Site, path: &std::path::Path, size: u64) -> std::io::Re
 }
 
 pub fn skip(site: Site, path: &std::path::Path) {
+    count_skip(site);
+    crate::bounded_io::note_large_read_skip(path);
+}
+
+pub fn skip_with_reason(site: Site, path: &std::path::Path, reason: &str) {
+    count_skip(site);
+    crate::bounded_io::note_skipped_file(path, reason);
+}
+
+fn count_skip(site: Site) {
     with_counter(site, |counter| {
         counter.skipped.fetch_add(1, Ordering::Relaxed);
     });
-    crate::bounded_io::note_large_read_skip(path);
 }
 
 pub fn is_ceiling_error(error: &std::io::Error) -> bool {

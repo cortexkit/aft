@@ -181,7 +181,33 @@ fn write_publish_diagnostics_versioned(
     )
 }
 
+fn pyright_internal_error() -> Value {
+    json!([{
+        "range": {
+            "start": {"line": 0, "character": 0},
+            "end": {"line": 0, "character": 0}
+        },
+        "severity": 1,
+        "source": "Pyright",
+        "message": "An internal error occurred while type checking file \"broken.py\": TypeError: Cannot read properties of undefined (reading 'isStubFile')"
+    }])
+}
+
 fn opened_diagnostics() -> Value {
+    match std::env::var("AFT_FAKE_LSP_PYRIGHT_DIAGNOSTIC").as_deref() {
+        Ok("internal-error") => return pyright_internal_error(),
+        Ok("type-error") => return json!([{
+            "range": {
+                "start": {"line": 0, "character": 13},
+                "end": {"line": 0, "character": 20}
+            },
+            "severity": 1,
+            "code": "reportAssignmentType",
+            "source": "Pyright",
+            "message": "Type \"Literal['wrong']\" is not assignable to declared type \"int\""
+        }]),
+        _ => {}
+    }
     let server_status_mode = std::env::var("AFT_FAKE_LSP_SERVER_STATUS").ok();
     if server_status_mode.as_deref() == Some("empty_then_quiescent") {
         return json!([]);
@@ -219,6 +245,9 @@ fn opened_diagnostics() -> Value {
 }
 
 fn changed_diagnostics() -> Value {
+    if std::env::var_os("AFT_FAKE_LSP_CLEAN_AFTER_CHANGE").is_some() {
+        return json!([]);
+    }
     json!([
         {
             "range": {
@@ -432,12 +461,16 @@ fn read_raw_frame(reader: &mut impl io::BufRead) -> io::Result<Option<(Vec<u8>, 
 /// AFT_FAKE_LSP_PROXY_QUIESCENCE_RELEASE_FILE holds the first quiescent
 /// status until the release file appears. A sibling `.ready` file marks the
 /// held status. The check delay does not start until that status is sent.
+/// AFT_FAKE_LSP_PROXY_CHECK_RELEASE_FILE holds check progress and diagnostics
+/// until the release file appears, even after any configured check delay.
 fn run_proxy(program: std::ffi::OsString) -> io::Result<()> {
     use std::sync::{Arc, Condvar, Mutex};
     let delay = std::env::var("AFT_FAKE_LSP_PROXY_CHECK_DELAY_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .map(std::time::Duration::from_millis);
+    let mut check_release =
+        std::env::var_os("AFT_FAKE_LSP_PROXY_CHECK_RELEASE_FILE").map(std::path::PathBuf::from);
     let mut quiescence_release = std::env::var_os("AFT_FAKE_LSP_PROXY_QUIESCENCE_RELEASE_FILE")
         .map(std::path::PathBuf::from);
     let mut child = std::process::Command::new(program)
@@ -508,7 +541,7 @@ fn run_proxy(program: std::ffi::OsString) -> io::Result<()> {
             }
             continue;
         }
-        if let Some(delay) = delay {
+        if delay.is_some() || check_release.is_some() {
             let begins_check = check_progress
                 && message
                     .pointer("/params/value/kind")
@@ -519,11 +552,19 @@ fn run_proxy(program: std::ffi::OsString) -> io::Result<()> {
                 state.active = true;
                 let hold = Arc::clone(&hold);
                 let quiescence_sent = Arc::clone(&quiescence_sent);
+                let check_release = check_release.take();
                 std::thread::spawn(move || {
                     let state = hold.lock().expect("hold lock");
                     drop(quiescence_sent.wait_while(state, |state| !state.quiescence_released)
                         .expect("hold lock"));
-                    std::thread::sleep(delay);
+                    if let Some(delay) = delay {
+                        std::thread::sleep(delay);
+                    }
+                    if let Some(release) = check_release {
+                        while !release.is_file() {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                    }
                     let mut state = hold.lock().expect("hold lock");
                     let mut stdout = io::stdout().lock();
                     for frame in state.queue.drain(..) {
@@ -550,6 +591,27 @@ pub(crate) fn main() -> io::Result<()> {
             Some("check") => {
                 if let Some(marker) = std::env::var_os("AFT_FAKE_CARGO_CHECK_MARKER") {
                     std::fs::write(marker, "checked\n")?;
+                }
+                if let Ok(file) = std::env::var("AFT_FAKE_CARGO_CHECK_ERROR_FILE") {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "reason": "compiler-message",
+                            "message": {
+                                "level": "error",
+                                "message": "mismatched types",
+                                "spans": [{
+                                    "file_name": file,
+                                    "line_start": 1,
+                                    "column_start": 1,
+                                    "is_primary": true
+                                }]
+                            }
+                        })
+                    );
+                    println!("{{\"reason\":\"build-finished\",\"success\":false}}");
+                    io::stdout().flush()?;
+                    std::process::exit(101);
                 }
                 println!("{{\"reason\":\"build-finished\",\"success\":true}}");
                 return Ok(());
@@ -629,8 +691,17 @@ pub(crate) fn main() -> io::Result<()> {
         let stdin = io::stdin();
         let mut reader = BufReader::new(stdin.lock());
         let freeze_release = std::env::var_os("AFT_FAKE_LSP_FREEZE_AFTER_OPEN");
+        let method_log = std::env::var_os("AFT_FAKE_LSP_METHOD_LOG").map(|path| {
+            std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap()
+        });
         loop {
             let message = read_message(&mut reader);
+            if let (Some(mut log), Ok(Some(ServerMessage::Request { method, .. } | ServerMessage::Notification { method, .. }))) =
+                (method_log.as_ref(), &message)
+            {
+                use std::io::Write;
+                writeln!(log, "{method}").unwrap();
+            }
             let freeze = freeze_release.is_some()
                 && matches!(&message,
                 Ok(Some(ServerMessage::Notification { method, .. })) if method == "textDocument/didOpen");
@@ -759,8 +830,22 @@ pub(crate) fn main() -> io::Result<()> {
     let mut client_dynamic_pull = false;
     let mut client_disables_pull = false;
     let mut diagnostic_registered = false;
+    let mut pyright_restart_progress = false;
     let mut open_documents: std::collections::BTreeMap<String, (Value, Value)> =
         std::collections::BTreeMap::new();
+    // AFT_FAKE_LSP_PYRIGHT_REOPEN_CRASH=1 models Pyright 1.1.414 after a
+    // document outside its program is closed and opened again: from then on,
+    // until this process exits, every pull for that document answers with
+    // Pyright's stored internal-error record. A new process answers normally.
+    let reopen_crash = std::env::var_os("AFT_FAKE_LSP_PYRIGHT_REOPEN_CRASH").is_some();
+    // AFT_FAKE_LSP_START_LOG=<path>: one line per server process, so a test
+    // can count restarts.
+    if let Some(path) = std::env::var_os("AFT_FAKE_LSP_START_LOG") {
+        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        writeln!(log, "start")?;
+    }
+    let mut closed_uris = std::collections::BTreeSet::<String>::new();
+    let mut crashed_uris = std::collections::BTreeSet::<String>::new();
     // The text the client last synced for each open document, so
     // AFT_FAKE_LSP_PULL_FROM_CONTENT=1 can answer a pull from what the server
     // was actually told, as a real language server does.
@@ -1007,6 +1092,8 @@ pub(crate) fn main() -> io::Result<()> {
                         .and_then(Value::as_str)
                         .and_then(|uri| url::Url::parse(uri).ok())
                         .and_then(|uri| uri.to_file_path().ok());
+                    pyright_restart_progress = std::env::var_os("AFT_FAKE_LSP_PYRIGHT_RESTART_PROGRESS").is_some()
+                        && workspace_root.as_ref().is_some_and(|root| root.join("pyrightconfig.json").is_file());
                     let workspace_pull =
                         std::env::var("AFT_FAKE_LSP_WORKSPACE").ok().as_deref() == Some("1");
                     let no_watched_files = std::env::var("AFT_FAKE_LSP_NO_WATCHED_FILES")
@@ -1052,12 +1139,15 @@ pub(crate) fn main() -> io::Result<()> {
                                 != Some("1");
                     }
 
-                    if pull_enabled {
+                    if pull_enabled || pyright_restart_progress {
                         capabilities["diagnosticProvider"] = json!({
                             "interFileDependencies": true,
                             "workspaceDiagnostics": workspace_pull,
                             "identifier": "fake-lsp"
                         });
+                    }
+                    if pyright_restart_progress {
+                        capabilities["executeCommandProvider"] = json!({"commands": ["pyright.restartserver"]});
                     }
 
                     write_response(
@@ -1114,6 +1204,13 @@ pub(crate) fn main() -> io::Result<()> {
                 }
                 "workspace/executeCommand" => {
                     let params = params.as_ref().unwrap();
+                    if pyright_restart_progress && params["command"] == "pyright.restartserver" {
+                        // Keep workspace analysis running without blocking document pulls.
+                        write_request(&mut writer, 20_000, "window/workDoneProgress/create", json!({"token": 17}))?;
+                        write_notification(&mut writer, &Notification::new("$/progress", Some(json!({"token": 17, "value": {"kind": "begin", "title": "Analyzing workspace"}}))))?;
+                        write_response(&mut writer, id, Value::Null)?;
+                        continue;
+                    }
                     if let Some(path) = std::env::var_os("AFT_FAKE_LSP_TYPESCRIPT_SYNC_LOG") {
                         let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
                         writeln!(log, "{params}")?;
@@ -1359,6 +1456,17 @@ pub(crate) fn main() -> io::Result<()> {
                             write_json_message(&mut writer, &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"document diagnostics were not registered"}}))?;
                             continue;
                         }
+                        if crashed_uris.contains(&request_document_uri_string(&params)) {
+                            record_pull_event("pull crash-record")?;
+                            write_response(&mut writer, id, json!({"kind":"full","resultId":"pyright-crash","items":pyright_internal_error()}))?;
+                            continue;
+                        }
+                        if std::env::var_os("AFT_FAKE_LSP_PYRIGHT_DIAGNOSTIC").is_some() {
+                            let locale = std::env::var("VSCODE_NLS_CONFIG").unwrap_or_default();
+                            record_pull_event(&format!("locale={locale}"))?;
+                            write_response(&mut writer, id, json!({"kind":"full","resultId":"pyright-result","items":opened_diagnostics()}))?;
+                            continue;
+                        }
                         if open_documents.get(&request_document_uri_string(&params)).is_some_and(|(items, _)| items.as_array().is_some_and(|items| items.is_empty())) {
                             write_response(&mut writer, id, json!({"kind":"full","resultId":"fake-clean-result","items":[]}))?;
                             continue;
@@ -1531,11 +1639,21 @@ pub(crate) fn main() -> io::Result<()> {
                                 })
                             })
                             .collect::<Vec<_>>();
-                        write_response(
-                            &mut writer,
-                            id,
-                            json!({ "kind": "full", "items": items }),
-                        )?;
+                        if std::env::var_os("AFT_FAKE_LSP_STALE_RESULT_ON_CHANGE").is_some() {
+                            // Model a server still treating a cached diagnostic result as current
+                            // when the client asks to reuse it after sending different text.
+                            let response = if params.as_ref().and_then(|p| p["previousResultId"].as_str())
+                                == Some("broken-content")
+                            {
+                                json!({"kind": "unchanged", "resultId": "broken-content"})
+                            } else {
+                                let result_id = if items.is_empty() { "clean-content" } else { "broken-content" };
+                                json!({"kind": "full", "resultId": result_id, "items": items})
+                            };
+                            write_response(&mut writer, id, response)?;
+                        } else {
+                            write_response(&mut writer, id, json!({ "kind": "full", "items": items }))?;
+                        }
                     } else {
                         write_response(
                             &mut writer,
@@ -1859,6 +1977,9 @@ pub(crate) fn main() -> io::Result<()> {
                     ) {
                         document_texts.insert(uri.to_string(), text.to_string());
                     }
+                    if let Some(uri) = uri.as_str().filter(|uri| reopen_crash && closed_uris.contains(*uri)) {
+                        crashed_uris.insert(uri.to_string());
+                    }
                     if dynamic_pull {
                         if let Some(uri) = uri.as_str() { open_documents.insert(uri.to_string(), (opened_diagnostics(), version.clone())); }
                         record_pull_event(&format!("open {uri}"))?;
@@ -2122,6 +2243,7 @@ pub(crate) fn main() -> io::Result<()> {
                     if let Some(uri) = uri.as_str() {
                         open_documents.remove(uri);
                         document_texts.remove(uri);
+                        closed_uris.insert(uri.to_string());
                     }
                     write_custom_notification(
                         &mut writer,

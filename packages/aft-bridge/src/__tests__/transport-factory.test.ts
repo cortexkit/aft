@@ -1,9 +1,18 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  type BindIdentity,
+  type ControlPush,
+  type RouteHandle,
+  type RouteOpenOptions,
+  type RouteTarget,
+  SubcClient,
+} from "@cortexkit/subc-client";
 
 import { RevivableTransportPool } from "../revivable-transport.js";
+import type { SubcClientLike } from "../subc-transport.js";
 import { createAftTransportPool } from "../transport-factory.js";
 
 describe("createAftTransportPool", () => {
@@ -45,6 +54,75 @@ describe("createAftTransportPool", () => {
     expect(pool).toBeInstanceOf(RevivableTransportPool);
     await pool.shutdown();
   });
+
+  for (const harness of ["opencode", "pi"]) {
+    test(`${harness} opens only unscoped AFT tool and background routes`, async () => {
+      const connectionFile = join(dir, "subc-connection.json");
+      writeFileSync(connectionFile, "{}");
+      const opens: Array<{ target: RouteTarget; identity: BindIdentity; opts?: RouteOpenOptions }> =
+        [];
+      const requestedChannels: number[] = [];
+      const subscribed = Promise.withResolvers<number>();
+      const closed = Promise.withResolvers<void>();
+      let onControlPush: ((push: ControlPush) => void) | undefined;
+      const client: SubcClientLike = {
+        async routeOpen(target, identity, opts) {
+          opens.push({ target, identity, opts });
+          return { channel: opens.length, epoch: 1 } as RouteHandle;
+        },
+        async request(route) {
+          requestedChannels.push(route.channel);
+          return { structuredContent: { success: true, text: "ok" } };
+        },
+        subscribe(route) {
+          subscribed.resolve(route.channel);
+          return { closed: closed.promise, unsubscribe: closed.resolve };
+        },
+        async closeRouteChannel() {},
+        close() {},
+      };
+      const connect = spyOn(SubcClient, "connect").mockImplementation(async (opts) => {
+        onControlPush = opts.onControlPush;
+        return client as unknown as SubcClient;
+      });
+      try {
+        const pool = await createAftTransportPool({
+          harness,
+          binaryPath: null,
+          poolOptions: {},
+          configOverrides: {},
+          subcConnectionFile: connectionFile,
+          subcConsumerIdentity: null,
+          onBgEventsNudge: () => {},
+        });
+        try {
+          const bridge = pool.getBridge(dir);
+          await bridge.toolCall("head", "read", {});
+          const bgChannel = await subscribed.promise;
+          expect(opens).toHaveLength(2);
+          expect(requestedChannels).toHaveLength(1);
+          const [toolChannel] = requestedChannels;
+          expect(toolChannel).not.toBe(bgChannel);
+
+          // A daemon route-close push still retires the affected cached tool route.
+          expect(onControlPush).toBeDefined();
+          onControlPush?.({ op: "route.closed", body: { channels: [toolChannel] } });
+          await bridge.toolCall("head", "read", {});
+          expect(requestedChannels).toEqual([toolChannel, 3]);
+
+          for (const open of opens) {
+            expect(open.target).toEqual({ kind: "tool_provider", module_id: "aft" });
+            expect(open.identity).toMatchObject({ harness, session: "head" });
+            expect(open.opts).toEqual({ consumerIdentity: null });
+          }
+        } finally {
+          await pool.shutdown();
+        }
+      } finally {
+        connect.mockRestore();
+      }
+    });
+  }
 
   test("present but MISSING connection file ⇒ FAILS LOUD (no silent downgrade)", async () => {
     const missing = join(dir, "does-not-exist.json");

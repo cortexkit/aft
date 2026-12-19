@@ -33,19 +33,7 @@ mod tests {
 
     #[test]
     fn managed_path_and_task_environment_decisions_match_the_original_policy() {
-        let _env = crate::test_env::process_env_lock();
-        struct RestoreCache(Option<std::ffi::OsString>);
-        impl Drop for RestoreCache {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(value) => std::env::set_var("AFT_CACHE_DIR", value),
-                    None => std::env::remove_var("AFT_CACHE_DIR"),
-                }
-            }
-        }
         let root = tempfile::tempdir().unwrap();
-        let _restore = RestoreCache(std::env::var_os("AFT_CACHE_DIR"));
-        std::env::set_var("AFT_CACHE_DIR", root.path().join("cache"));
         let project = root.path().join("project");
         let storage = root.path().join("storage");
         let home = root.path().join("home");

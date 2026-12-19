@@ -16,9 +16,9 @@ pub(in crate::subc) const BUS_DETAIL: &str =
     "AFT has been unable to reach the message bus for at least 60 seconds.";
 
 #[derive(Clone, Copy)]
-pub(in crate::subc) struct MissingFeature {
+pub struct MissingFeature {
     kind: &'static str,
-    pub(in crate::subc) name: &'static str,
+    pub name: &'static str,
 }
 
 impl MissingFeature {
@@ -30,24 +30,21 @@ impl MissingFeature {
     }
 }
 
-pub(in crate::subc) enum Condition {
+pub enum Condition {
     BusUnreachable(Duration),
     MissingDaemonFeature(MissingFeature),
 }
 
 #[derive(Default)]
-pub(in crate::subc) struct Dependencies {
+pub struct Dependencies {
     missing: Vec<MissingFeature>,
-    agent_commands: bool,
+    pub agent_commands: bool,
     governance: Option<Weak<manifest_sync::Worker>>,
     bus: Option<ConnectionHealth>,
 }
 
 impl Dependencies {
-    pub(in crate::subc) fn from_hello_ack(
-        ack: Option<&ModuleHelloAckBody>,
-        manage_settings: bool,
-    ) -> Self {
+    pub fn from_hello_ack(ack: Option<&ModuleHelloAckBody>, manage_settings: bool) -> Self {
         let mut health = Self::default();
         let Some(ack) = ack else { return health };
         for name in [
@@ -89,7 +86,7 @@ impl Dependencies {
         self
     }
 
-    pub(in crate::subc) fn conditions(&self) -> impl Iterator<Item = Condition> + '_ {
+    pub fn conditions(&self) -> impl Iterator<Item = Condition> + '_ {
         self.conditions_for(
             self.bus
                 .as_ref()
@@ -97,7 +94,7 @@ impl Dependencies {
         )
     }
 
-    fn conditions_for(
+    pub fn conditions_for(
         &self,
         reconnecting_for: Option<Duration>,
     ) -> impl Iterator<Item = Condition> + '_ {
@@ -123,7 +120,10 @@ impl Dependencies {
         Self::apply_conditions(self.conditions(), report);
     }
 
-    fn apply_conditions(conditions: impl Iterator<Item = Condition>, report: &mut HealthReport) {
+    pub fn apply_conditions(
+        conditions: impl Iterator<Item = Condition>,
+        report: &mut HealthReport,
+    ) {
         for condition in conditions {
             let detail = match condition {
                 Condition::BusUnreachable(_) => {
@@ -162,71 +162,5 @@ impl HealthRollupCache {
 
     pub(in crate::subc) fn dependency_conditions(&self) -> impl Iterator<Item = Condition> + '_ {
         self.dependencies.conditions()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn fleet_health_bus_degrades_at_sixty_seconds_and_recovers() {
-        let dependencies = Dependencies::default();
-        let report_at = |secs: Option<u64>| {
-            let mut report = HealthReport::ok();
-            report.metrics = Some(json!({"bus": {}}));
-            Dependencies::apply_conditions(
-                dependencies.conditions_for(secs.map(Duration::from_secs)),
-                &mut report,
-            );
-            report
-        };
-        let before = report_at(Some(59));
-        assert_eq!(before.status, HealthStatus::Ok);
-        assert_eq!(before.detail, None);
-        let after = report_at(Some(60));
-        assert_eq!(after.status, HealthStatus::Degraded);
-        assert_eq!(after.metrics.unwrap()["bus"]["reason"], "bus_unreachable");
-        let reconnected = report_at(None);
-        assert_eq!(reconnected.status, HealthStatus::Ok);
-        assert_eq!(reconnected.detail, None);
-    }
-
-    #[test]
-    fn fleet_health_checks_only_features_used_in_the_current_mode() {
-        let ack = ModuleHelloAckBody {
-            negotiated_ver: subc_protocol::PROTOCOL_VERSION,
-            subc_ops: [MODULE_TO_SUBC_OP_CATALOG_UPDATE, SCOPE_DESCRIBE_OP]
-                .map(str::to_owned)
-                .into(),
-            subc_capabilities: vec![CONFIG_GATE_CAPABILITY.into()],
-            storage: None,
-            machine_id: None,
-            resume_token: None,
-        };
-        let missing = |deps: Dependencies| {
-            deps.conditions()
-                .filter_map(|condition| match condition {
-                    Condition::MissingDaemonFeature(feature) => Some(feature.name),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            missing(Dependencies::from_hello_ack(Some(&ack), false)),
-            [subc_control::ops::SCOPE_WATCH]
-        );
-        assert_eq!(
-            missing(Dependencies {
-                agent_commands: true,
-                ..Dependencies::from_hello_ack(Some(&ack), true)
-            }),
-            [
-                subc_control::ops::SCOPE_WATCH,
-                AGENT_COMMANDS_OP,
-                PROJECT_SETTINGS_CAPABILITY
-            ]
-        );
     }
 }

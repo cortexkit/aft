@@ -1,9 +1,12 @@
-import { homedir } from "node:os";
+import { existsSync } from "node:fs";
+import { homedir, constants as osConstants } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 import { error, getActiveLogger, getLogFilePath, log, warn } from "./active-logger.js";
+import { versionedCacheTag } from "./binary-cache.js";
 import { binaryContentHash, binaryStampKey, peekBinaryContentHash } from "./binary-identity.js";
+import { getAftBinaryCacheDir } from "./cache-paths.js";
 import { type ChildProcess, spawn } from "./child-process.js";
 import {
   isPassiveCommand,
@@ -12,7 +15,14 @@ import {
 } from "./command-timeouts.js";
 import type { Logger, LogMeta } from "./logger.js";
 import { withPathPrepended } from "./path-env.js";
-import { type BgCompletion, isTerminalBashStatus, type StatusCompression } from "./protocol.js";
+import {
+  type BashLongRunningFrame,
+  type BgCompletion,
+  isTerminalBashStatus,
+  type StatusCompression,
+} from "./protocol.js";
+import { findBinary } from "./resolver.js";
+import { compareSemver } from "./semver.js";
 import type {
   AftProjectTransport,
   ToolCallArguments,
@@ -27,6 +37,40 @@ import {
   WaitClock,
   waitForSharedWork,
 } from "./wait-clock.js";
+
+/**
+ * External termination signals that indicate an intentional kill rather than a
+ * crash. On Unix, the Rust `aft` binary catches SIGINT and SIGTERM so it can
+ * detach background bash jobs and kill LSP children before exiting with
+ * `128 + signal` (e.g. `code=143, signal=null` for SIGTERM; `code=130,
+ * signal=null` for SIGINT). Recognize both raw signal deaths and those
+ * conventional `128 + signal` exit codes so the avalanche guard (issue #14)
+ * still suppresses auto-restart when `aft` handles the signal itself.
+ */
+const EXTERNAL_TERMINATION_SIGNALS = ["SIGTERM", "SIGKILL", "SIGHUP", "SIGINT"] as const;
+// Only SIGINT and SIGTERM are caught by the Rust `aft` binary (which cleans up
+// and exits with `128 + signal`, so Node observes `code=130/143, signal=null`).
+// SIGKILL cannot be caught and SIGHUP is not caught, so keep numeric exit code
+// mapping narrow to avoid misclassifying unrelated non-zero exit codes.
+const CAUGHT_SIGNAL_EXIT_NAMES = ["SIGTERM", "SIGINT"] as const;
+
+export function externalTerminationSignal(
+  code: number | null,
+  signal: NodeJS.Signals | null,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.Signals | null {
+  if (signal !== null && (EXTERNAL_TERMINATION_SIGNALS as readonly string[]).includes(signal)) {
+    return signal;
+  }
+  if (platform === "win32" || signal !== null || code === null) return null;
+  for (const name of CAUGHT_SIGNAL_EXIT_NAMES) {
+    const signum = osConstants.signals[name];
+    if (typeof signum === "number" && code === 128 + signum) {
+      return name;
+    }
+  }
+  return null;
+}
 
 const DEFAULT_BRIDGE_TIMEOUT_MS = 30_000;
 const MUTATION_TIMEOUT_GUIDANCE =
@@ -188,54 +232,7 @@ export function shouldSurfaceStderrLine(line: string): boolean {
   );
 }
 
-export function compareSemver(a: string, b: string): number {
-  const parse = (version: string): { core: string[]; pre: string[] } => {
-    const match =
-      /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(
-        version,
-      );
-    const pre = match?.[4]?.split(".") ?? [];
-    if (!match || pre.some((id) => /^\d+$/.test(id) && id.length > 1 && id[0] === "0")) {
-      throw new Error(`Invalid semantic version: ${version}`);
-    }
-    return { core: match.slice(1, 4), pre };
-  };
-  // Compare numeric identifiers as strings so even large valid identifiers
-  // retain their order without Number rounding or overflow.
-  const numeric = (a: string, b: string): number =>
-    a.length !== b.length ? a.length - b.length : a === b ? 0 : a < b ? -1 : 1;
-  const left = parse(a);
-  const right = parse(b);
-  for (let i = 0; i < 3; i++) {
-    const diff = numeric(left.core[i], right.core[i]);
-    if (diff !== 0) return diff;
-  }
-  if (left.pre.length === 0 || right.pre.length === 0) {
-    return left.pre.length === right.pre.length ? 0 : left.pre.length === 0 ? 1 : -1;
-  }
-  for (let i = 0; i < Math.max(left.pre.length, right.pre.length); i++) {
-    const ai = left.pre[i];
-    const bi = right.pre[i];
-    if (ai === undefined) return -1;
-    if (bi === undefined) return 1;
-    const aNum = /^\d+$/.test(ai);
-    const bNum = /^\d+$/.test(bi);
-    const diff =
-      aNum && bNum
-        ? numeric(ai, bi)
-        : aNum !== bNum
-          ? aNum
-            ? -1
-            : 1
-          : ai === bi
-            ? 0
-            : ai < bi
-              ? -1
-              : 1;
-    if (diff !== 0) return diff;
-  }
-  return 0;
-}
+export { compareSemver } from "./semver.js";
 
 /** Opaque handle returned by {@link BridgeClock.setTimeout}. */
 export type BridgeTimer = unknown;
@@ -494,6 +491,8 @@ export interface BridgeOptions {
   maxRestarts?: number;
   /** Minimum binary version required (semver). If the binary is older, onVersionMismatch is called. */
   minVersion?: string;
+  /** Plugin package named in install instructions if binary recovery fails. */
+  pluginPackageName?: string;
   /**
    * Called when binary version is older than minVersion. Receives (binaryVersion, minVersion).
    * Return a replacement binary path to coordinate a one-shot retry, null to abort, or void for
@@ -525,13 +524,7 @@ export interface BashCompletedPayload extends BgCompletion {
   session_id: string;
 }
 
-export interface BashLongRunningPayload {
-  type: "bash_long_running";
-  task_id: string;
-  session_id: string;
-  command: string;
-  elapsed_ms: number;
-}
+export type BashLongRunningPayload = BashLongRunningFrame;
 
 export interface BashWatchLineBatch {
   retry_gap?: {
@@ -712,6 +705,7 @@ export class BinaryBridge implements AftProjectTransport {
     { lastEmittedAt: number; suppressed: number }
   >();
   private minVersion: string | undefined;
+  private readonly pluginPackageName: string | undefined;
   private onVersionMismatch: VersionMismatchCallback | undefined;
   private onConfigureWarnings:
     | ((context: ConfigureWarningsContext) => void | Promise<void>)
@@ -819,6 +813,7 @@ export class BinaryBridge implements AftProjectTransport {
       this.editSlotSurvivesCaptured = true;
     }
     this.minVersion = options?.minVersion;
+    this.pluginPackageName = options?.pluginPackageName;
     this.onVersionMismatch = options?.onVersionMismatch;
     this.onConfigureWarnings = options?.onConfigureWarnings;
     this.onBashCompletion = options?.onBashCompletion;
@@ -1255,7 +1250,16 @@ export class BinaryBridge implements AftProjectTransport {
           ? params.session_id
           : undefined;
 
-      this.ensureSpawned(requestSessionId);
+      const spawning = this.ensureSpawned(requestSessionId);
+      if (spawning) {
+        await waitForSharedWork(
+          spawning,
+          this.clock,
+          () => deadline.remaining(),
+          admissionTimeout,
+          options?.abortSignal,
+        );
+      }
       requireTimeToDispatch();
 
       // Auto-configure project root + plugin config on first command, then check version.
@@ -1752,7 +1756,7 @@ export class BinaryBridge implements AftProjectTransport {
     });
   }
 
-  private ensureSpawned(triggeringSessionId?: string): void {
+  private ensureSpawned(triggeringSessionId?: string): void | Promise<void> {
     if (this.isAlive() && this.process?.stdin?.writable) return;
     if (this.crashCooldown && this.waitClock.now() < this.crashCooldown.until) {
       throw this.crashCooldown.error;
@@ -1762,10 +1766,37 @@ export class BinaryBridge implements AftProjectTransport {
         new BridgeTransportUnavailableError(`${this.errorPrefix} Child stdin is not writable`),
       );
     }
-    this.spawnProcess(triggeringSessionId);
+    return this.spawnProcess(triggeringSessionId);
   }
 
-  private spawnProcess(triggeringSessionId?: string): void {
+  private binaryRecovery: Promise<void> | null = null;
+
+  private spawnProcess(triggeringSessionId?: string): void | Promise<void> {
+    if (this.binaryRecovery) return this.binaryRecovery;
+    if (!existsSync(this.binaryPath)) {
+      const tag = versionedCacheTag(getAftBinaryCacheDir(), this.binaryPath);
+      if (tag) {
+        // Another host can prune a path this bridge has held since an earlier spawn.
+        this.binaryRecovery = findBinary(tag.slice(1), this.pluginPackageName)
+          .then((path) => {
+            if (this._shuttingDown) {
+              throw new BridgeTransportUnavailableError(
+                `${this.errorPrefix} Bridge is shutting down`,
+              );
+            }
+            this.binaryPath = path;
+            this.spawnResolvedProcess(triggeringSessionId);
+          })
+          .finally(() => {
+            this.binaryRecovery = null;
+          });
+        return this.binaryRecovery;
+      }
+    }
+    this.spawnResolvedProcess(triggeringSessionId);
+  }
+
+  private spawnResolvedProcess(triggeringSessionId?: string): void {
     this.clearRestartTimer();
     this.crashCooldown = null;
     this._retiringDueToBinaryChange = false;
@@ -1920,18 +1951,19 @@ export class BinaryBridge implements AftProjectTransport {
       // down, OS shutdown, or the user killing the host. Auto-restarting here
       // produces process avalanches (issue #14): N bridges all receive SIGTERM
       // simultaneously, each "auto-restarts", spawning N fresh processes that
-      // reload ONNX + semantic + trigram indexes. Real Rust panics/crashes exit
-      // with a non-null `code` and `signal === null`; those still restart.
-      if (
-        signal === "SIGTERM" ||
-        signal === "SIGKILL" ||
-        signal === "SIGHUP" ||
-        signal === "SIGINT"
-      ) {
+      // reload ONNX + semantic + trigram indexes. The Rust binary catches
+      // SIGTERM/SIGINT to detach background bash jobs and clean up LSP children,
+      // then exits with `128 + signal` (`code=143`/`130`, `signal=null`), so
+      // check both raw signals and conventional `128 + signal` exit codes. Real
+      // Rust panics/crashes exit with other non-zero codes and still restart.
+      const terminationSignal = externalTerminationSignal(code, signal, this.platform);
+      if (terminationSignal !== null) {
         this.process = null;
         this.forgetDeadChildState();
         this.rejectAllPending(
-          new BridgeTransportUnknownOutcomeError(`${this.errorPrefix} Binary killed by ${signal}`),
+          new BridgeTransportUnknownOutcomeError(
+            `${this.errorPrefix} Binary killed by ${terminationSignal}`,
+          ),
         );
         return;
       }
@@ -2566,11 +2598,11 @@ export class BinaryBridge implements AftProjectTransport {
       this._restartCount++;
       this.logVia(`Auto-restart #${this._restartCount} in ${delay}ms`);
 
-      this.restartTimer = setTimeout(() => {
+      this.restartTimer = setTimeout(async () => {
         this.restartTimer = null;
         if (!this._shuttingDown && !this.isAlive()) {
           try {
-            this.spawnProcess();
+            await this.spawnProcess();
           } catch (err) {
             this.errorVia(`Failed to restart: ${(err as Error).message}`);
           }

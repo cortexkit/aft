@@ -1,0 +1,16 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "crates/aft-index/src/search_state/memo.rs",
+    "crates/aft-index/src/search_state/rerank/remote.rs",
+    "crates/aft-index/src/search_state/rerank/synapse.rs",
+    "crates/aft-index/src/semantic_index.rs",
+    "crates/aft-index/src/semantic_index/model.rs",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs"
+  ],
+  "slices": ["test-positive-wait-budgets"],
+  "note": "The ranking fence hits are search_state/memo.rs, search_state/rerank/{remote,synapse}.rs, semantic_index.rs, semantic_index/model.rs, and commands/semantic_search/mod.rs. Only test-only wait budgets change; no search code, query routing, or ranking rules change. Ranked rows must remain byte-identical to the committed reference."
+}

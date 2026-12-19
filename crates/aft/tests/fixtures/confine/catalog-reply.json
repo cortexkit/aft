@@ -1,6 +1,6 @@
 {
-  "generation": "4716c47be1d7386620d5be151e9688491fe06ce24e4ce3d0813bdd111f4e5d5b",
-  "catalog_digest": "4716c47be1d7386620d5be151e9688491fe06ce24e4ce3d0813bdd111f4e5d5b",
+  "generation": "e67df7a397afd321ed8e882f6808b705837e92f08a5ecee2215e3414a79db40b",
+  "catalog_digest": "e67df7a397afd321ed8e882f6808b705837e92f08a5ecee2215e3414a79db40b",
   "tools": [
     {
       "read_only": true,
@@ -19,6 +19,7 @@
         "append"
       ],
       "result_format": "tool-result/v1",
+      "execution_mode": "pure",
       "capabilities": [
         "code.read/v1"
       ],
@@ -74,6 +75,7 @@
         "flow"
       ],
       "result_format": "tool-result/v1",
+      "execution_mode": "pure",
       "capabilities": [
         "code.search/v1"
       ],
@@ -117,8 +119,9 @@
         "flow"
       ],
       "result_format": "tool-result/v1",
+      "execution_mode": "pure",
       "capabilities": [
-        "code.search/v1"
+        "code.files/v1"
       ],
       "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
       "input_schema": {
@@ -140,20 +143,21 @@
     {
       "read_only": true,
       "remote": true,
-      "name": "aft_outline",
+      "name": "outline",
       "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
       "semantics": 1,
-      "version": "1.1.0",
+      "version": "1.2.0",
       "modes": [
         "classic",
         "codemode",
         "flow"
       ],
       "result_format": "tool-result/v1",
+      "execution_mode": "pure",
       "capabilities": [
         "code.outline/v1"
       ],
-      "description": "Structural outline of source code, documentation files, or remote URLs. For code, returns symbols (functions, classes, types) with line ranges. For Markdown and HTML, returns heading hierarchy. With `files: true`, the outline is breadth-first with directory rollups; drill in by outlining a subdirectory. Rows show language, symbol count, and line count.\n\nUse aft_outline on a whole directory only for high-level structure mapping.\n\nPass a single `target`:\n  • file path → outline that file (with signatures)\n  • directory path → outline source files under it\n  • URL (http:// or https://) → fetch and outline a remote HTML/Markdown document\n  • array of paths → outline files and directories in one call; with files:true, every path must be a directory\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+      "description": "Structural outline of source code, documentation files, or remote URLs. For code, returns symbols (functions, classes, types) with line ranges. For Markdown and HTML, returns heading hierarchy. With `files: true`, the outline is breadth-first with directory rollups; drill in by outlining a subdirectory. Rows show language, symbol count, and line count.\n\nUse outline on a whole directory only for high-level structure mapping.\n\nPass a single `target`:\n  • file path → outline that file (with signatures)\n  • directory path → outline source files under it\n  • URL (http:// or https://) → fetch and outline a remote HTML/Markdown document\n  • array of paths → outline files and directories in one call; with files:true, every path must be a directory\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -188,6 +192,8 @@
     }
   ],
   "capabilities": {
-    "late_results": true
+    "late_results": true,
+    "call_key": true,
+    "reply_custody": true
   }
 }

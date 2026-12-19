@@ -1,13 +1,14 @@
-//! Durable card identities and the in-memory lifetime of a typed-card key.
+//! Durable card identities for pending local-secret approval cards.
 //!
-//! The approval broker calls recovery before filing cards, and calls `lost` on
-//! stop or disconnect. No database lock should be held across the withdrawal.
+//! The approval broker calls recovery before filing cards. The broker's open
+//! card, which also holds any typed-card key, records and settles rows here and
+//! withdraws a lost card through `withdraw_one`. No database lock is held
+//! across a withdrawal.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
-use aft_base::local_secret::sealed_text::SealedText;
-pub use aft_base::local_secret::{AuthorizationStamp, PendingCard, Withdrawal};
+pub use aft_base::local_secret_types::{AuthorizationStamp, PendingCard, Withdrawal};
 use rusqlite::{params, Connection};
 
 pub type CardDb = Arc<Mutex<crate::db::TrackedConnection>>;
@@ -95,7 +96,9 @@ where
     Ok(recovery)
 }
 
-async fn withdraw_one<F, Fut>(
+/// Withdraw one card and settle its row once the withdrawal has a reply or the
+/// card has expired. Returns whether the row ended.
+pub async fn withdraw_one<F, Fut>(
     db: &CardDb,
     card: PendingCard,
     now_ms: i64,
@@ -115,51 +118,6 @@ where
     Ok(ended)
 }
 
-/// Owns the only recipient key while a typed card is open. Approvals for the
-/// user's ssh agent or git credential helper use the same lifetime without a
-/// typed key. Dropping the card drops any key it holds.
-pub struct OpenCard {
-    card: PendingCard,
-    key: Option<SealedText>,
-}
-
-impl OpenCard {
-    pub fn record(
-        conn: &Connection,
-        card: PendingCard,
-        key: Option<SealedText>,
-    ) -> rusqlite::Result<Self> {
-        record(conn, &card)?;
-        Ok(Self { card, key })
-    }
-
-    pub fn pending(&self) -> &PendingCard {
-        &self.card
-    }
-
-    /// Remove a settled row before giving the one-shot key back to the broker
-    /// to open an approved answer or end a declined/expired card.
-    pub fn settle(mut self, conn: &Connection) -> rusqlite::Result<Option<SealedText>> {
-        settle(conn, &self.card.elicitation_id)?;
-        Ok(self.key.take())
-    }
-
-    /// Stop and disconnect both lose the key before any withdrawal can wait.
-    /// A failed cleanup must not turn the lost card into an approved call.
-    pub async fn lost<F, Fut>(mut self, db: &CardDb, now_ms: i64, mut withdraw: F) -> CardLost
-    where
-        F: FnMut(PendingCard) -> Fut,
-        Fut: Future<Output = Withdrawal>,
-    {
-        if let Some(key) = self.key.take() {
-            key.end();
-        }
-        CardLost {
-            cleanup: withdraw_one(db, self.card, now_ms, &mut withdraw).await,
-        }
-    }
-}
-
 async fn on_db<T: Send + 'static>(
     db: &CardDb,
     action: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
@@ -171,18 +129,6 @@ async fn on_db<T: Send + 'static>(
     })
     .await
     .map_err(|_| rusqlite::Error::InvalidQuery)?
-}
-
-#[derive(Debug)]
-pub struct CardLost {
-    /// Whether the row ended; false means recovery must retry until expiry.
-    pub cleanup: rusqlite::Result<bool>,
-}
-
-impl CardLost {
-    pub fn code(&self) -> &'static str {
-        "secret_card_lost"
-    }
 }
 
 pub(super) fn encode(value: &impl serde::Serialize) -> rusqlite::Result<String> {
@@ -235,15 +181,8 @@ pub(super) mod tests {
         let db = database(&path);
         {
             let conn = db.lock().unwrap();
-            // The old process loses its key without settling, just as on crash.
-            drop(
-                OpenCard::record(
-                    &conn,
-                    card("el_old", 7, 1000),
-                    Some(SealedText::new("password", "Password", 1024).unwrap()),
-                )
-                .unwrap(),
-            );
+            // The old process stops without settling, just as on crash.
+            record(&conn, &card("el_old", 7, 1000)).unwrap();
             record(&conn, &card("el_other", 9, 1000)).unwrap();
         }
         drop(db);
@@ -294,44 +233,11 @@ pub(super) mod tests {
         assert!(pending(&db.lock().unwrap()).unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn stop_and_disconnect_end_keys_with_card_lost_even_when_withdrawal_fails() {
-        for _cause in ["stop", "disconnect"] {
-            for typed in [false, true] {
-                for reply in [Withdrawal::Replied, Withdrawal::Unavailable] {
-                    let root = tempfile::tempdir().unwrap();
-                    let db = database(&root.path().join("aft.db"));
-                    let key = typed.then(|| SealedText::new("password", "Password", 1024).unwrap());
-                    let open =
-                        OpenCard::record(&db.lock().unwrap(), card("lost", 5, 100), key).unwrap();
-                    let mut calls = 0;
-                    let lost = open
-                        .lost(&db, 1, |card| {
-                            assert_eq!(card.elicitation_id, "lost");
-                            assert_eq!(card.scope.scope_epoch, 5);
-                            assert!(db.try_lock().is_ok());
-                            calls += 1;
-                            std::future::ready(reply)
-                        })
-                        .await;
-                    assert_eq!(calls, 1);
-                    assert_eq!(lost.code(), "secret_card_lost");
-                    assert_eq!(lost.cleanup.unwrap(), reply == Withdrawal::Replied);
-                    assert_eq!(
-                        pending(&db.lock().unwrap()).unwrap().len(),
-                        usize::from(reply == Withdrawal::Unavailable)
-                    );
-                }
-            }
-        }
-    }
-
     #[test]
     fn settled_cards_delete_the_row_and_storage_has_only_identity_metadata() {
         let root = tempfile::tempdir().unwrap();
         let conn = crate::db::open(&root.path().join("aft.db")).unwrap();
-        let key = SealedText::new("password", "Never persist this label", 1024).unwrap();
-        let open = OpenCard::record(&conn, card("settled", u64::MAX, 100), Some(key)).unwrap();
+        record(&conn, &card("settled", u64::MAX, 100)).unwrap();
         assert_eq!(pending(&conn).unwrap()[0].scope.scope_epoch, u64::MAX);
         let columns: Vec<String> = conn
             .prepare("PRAGMA table_info(local_secret_pending_cards)")
@@ -358,7 +264,7 @@ pub(super) mod tests {
             .collect();
         fields.sort();
         assert_eq!(fields, ["kind", "owner", "scope_epoch", "scope_ref"]);
-        open.settle(&conn).unwrap().unwrap().end();
+        settle(&conn, "settled").unwrap();
         assert!(pending(&conn).unwrap().is_empty());
         settle(&conn, "settled").unwrap();
     }

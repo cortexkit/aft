@@ -33,6 +33,7 @@ fi
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
+python3 scripts/check-aft-tools-test-env.py
 
 # A test that exercises the plugin-less storage fallback must never inherit the
 # operator's real data root. Keep the whole gate hermetic, including test binaries
@@ -555,8 +556,8 @@ if phase_enabled lib; then
 
   if phase_enabled lib-shard \
     && [[ -n "${AFT_NEXTEST_ARCHIVE_FILE:-}" && "$(uname)" != "Darwin" ]]; then
-    # Windows needs its local PDB for the child backtrace; the macOS archive job
-    # runs this probe before upload while its linked debug objects are present.
+    # Windows needs its local debug-symbol file (the .pdb next to the test binary) for the child backtrace.
+    # A separate macOS job builds and runs this probe with its own debug objects.
     run_phase "cargo test --features wasm-grammars -p agent-file-tools -p aft-base -p aft-db --features test-hooks --lib panic_hook_preserves_default_backtrace_behavior_and_persists --quiet (serial: child backtrace needs the local PDB)" \
       gate_cargo test --features wasm-grammars -p agent-file-tools -p aft-base -p aft-db --features test-hooks --lib panic_hook_preserves_default_backtrace_behavior_and_persists --quiet
   fi
@@ -591,6 +592,15 @@ if phase_enabled lib; then
   fi
 fi
 
+unit_filter='kind(lib) | kind(bin)'
+integration_filter='kind(test) - binary(=watcher_integration)'
+if [[ "${AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS:-}" == "1" ]]; then
+  # On Windows, run the split aft-subc targets only in the unit shards.
+  subc_split='(package(=aft-subc) & kind(test) & (binary(=consent) | binary(=health_status)))'
+  unit_filter+=" | $subc_split"
+  integration_filter+=" - $subc_split"
+fi
+
 if phase_enabled lib-shard; then
   if [[ "$unit_runner" != "nextest" ]]; then
     gate_error "The lib-shard phase requires AFT_UNIT_TEST_RUNNER=nextest"
@@ -613,9 +623,9 @@ if phase_enabled lib-shard; then
         -E 'kind(bin)' \
         --partition "$AFT_NEXTEST_PARTITION"
   else
-    run_phase "cargo nextest run from unit archive inventory -E 'kind(lib) | kind(bin)' --partition $AFT_NEXTEST_PARTITION --profile gate" \
+    run_phase "cargo nextest run from unit archive inventory -E '$unit_filter' --partition $AFT_NEXTEST_PARTITION --profile gate" \
       gate_cargo nextest run "${lib_archive_args[@]}" --profile gate \
-        -E 'kind(lib) | kind(bin)' \
+        -E "$unit_filter" \
         --partition "$AFT_NEXTEST_PARTITION" \
         -- \
           --skip platform_verifier_tls_client_subprocess \
@@ -645,7 +655,7 @@ if phase_enabled nextest; then
       extract_nextest_archive_for_prewarm
     run_phase "warm macOS extracted test binaries" \
       ./scripts/warm-macos-nextest-archive.sh
-    nextest_label="cargo nextest run from extracted archive metadata -E kind(test) - binary(=watcher_integration)"
+    nextest_label="cargo nextest run from extracted archive metadata"
     nextest_args+=(
       --cargo-metadata "$AFT_NEXTEST_EXTRACT_TO/target/nextest/cargo-metadata.json"
       --binaries-metadata "$AFT_NEXTEST_EXTRACT_TO/target/nextest/binaries-metadata.json"
@@ -653,13 +663,14 @@ if phase_enabled nextest; then
       --workspace-remap "$PWD"
     )
   elif [[ -n "${AFT_NEXTEST_ARCHIVE_FILE:-}" ]]; then
-    nextest_label="cargo nextest run --archive-file $AFT_NEXTEST_ARCHIVE_FILE -E kind(test) - binary(=watcher_integration)"
+    nextest_label="cargo nextest run --archive-file $AFT_NEXTEST_ARCHIVE_FILE"
     nextest_args+=(--archive-file "$AFT_NEXTEST_ARCHIVE_FILE" --workspace-remap "$PWD")
   else
-    nextest_label="cargo nextest run --features wasm-grammars,test-hooks --workspace -E kind(test) - binary(=watcher_integration)"
+    nextest_label="cargo nextest run --features wasm-grammars,test-hooks --workspace"
     nextest_args+=(--workspace --features wasm-grammars,test-hooks)
   fi
-  nextest_args+=(-E 'kind(test) - binary(=watcher_integration)')
+  nextest_label+=" -E $integration_filter"
+  nextest_args+=(-E "$integration_filter")
   if [[ -n "${AFT_NEXTEST_PARTITION:-}" ]]; then
     nextest_label+=" --partition $AFT_NEXTEST_PARTITION"
     nextest_args+=(--partition "$AFT_NEXTEST_PARTITION")

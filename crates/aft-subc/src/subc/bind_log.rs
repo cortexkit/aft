@@ -41,7 +41,6 @@ mod tests {
                 reliable_tx,
                 lossy_overflow: Arc::new(push::LossyOverflow::default()),
                 lossy_seq: Arc::new(AtomicU64::new(0)),
-                fleet_status_client: FleetStatusClient::channel(1).0,
             };
             let request = {
                 let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {

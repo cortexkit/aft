@@ -28,7 +28,7 @@ impl Fixture {
             ],
             vec!["worktree", "add", "-q", "--detach", "pin", "HEAD"],
         ] {
-            let output = std::process::Command::new("git")
+            let output = crate::git_test_support::git_command()
                 .args(args)
                 .current_dir(&root)
                 .output()
@@ -48,7 +48,9 @@ impl Fixture {
         std::os::unix::fs::symlink("../live/sentinel.rs", pin.join("escape-file")).unwrap();
         let storage = tempfile::tempdir().unwrap();
         let ctx = context(&pin, storage.path(), None);
-        ctx.update_config(|config| config.restrict_to_project_root = false);
+        ctx.update_config(|config| {
+            config.file_access.outside_project = aft_base::config::OutsideProject::Ask
+        });
         let route = identity(&pin, "designer", 7, true);
         catalog(
             json!({"preset":"worker", "params":{"confine":"root"}}),
@@ -129,11 +131,24 @@ fn confined_escape_matrix() {
 
 #[test]
 fn confined_never_asks() {
+    use aft_base::config::OutsideProject;
+
     let f = Fixture::new();
     let before = aft_engine::test_bridge::display_data::context::confinement::ask_calls();
-    for name in ["read", "grep", "glob", "outline"] {
-        let response = f.call(name, arguments(name, "../live/sentinel.rs"));
-        assert_eq!(response.data["code"], "path_outside_confined_root");
+    for has_root in [true, false] {
+        f.ctx
+            .update_config(|config| config.project_root = has_root.then(|| f.pin.clone()));
+        let run = |setting| {
+            f.ctx
+                .update_config(|config| config.file_access.outside_project = setting);
+            ["read", "grep", "glob", "outline"].map(|name| {
+                let response = f.call(name, arguments(name, "../live/sentinel.rs"));
+                assert!(!response.success);
+                assert_eq!(response.data["code"], "path_outside_confined_root");
+                response.data
+            })
+        };
+        assert_eq!(run(OutsideProject::Allow), run(OutsideProject::Ask));
     }
     assert_eq!(
         aft_engine::test_bridge::display_data::context::confinement::ask_calls(),
@@ -320,7 +335,6 @@ fn confined_call_time_tool_check() {
         "apply_patch",
         "delete",
         "move",
-        "import",
         "safety",
         "ast_search",
         "ast_replace",
@@ -532,6 +546,12 @@ fn with_outline_outside_ignores(f: impl FnOnce(&Fixture)) {
 #[test]
 fn confined_outline_files_ignores_no_outside_rules() {
     with_outline_outside_ignores(|f| {
+        // The unrestricted outline walker reads the global rule itself, even
+        // though the Git process that set up the worktree did not read it.
+        let unrestricted = crate::commands::outline::discover_outline_paths_for_test(&f.pin, true);
+        assert!(unrestricted.iter().any(|path| path.ends_with("/only.rs")));
+        assert!(!unrestricted.iter().any(|path| path.ends_with("/global.rs")));
+
         let response = f.call("outline", json!({"target":".", "files":true}));
         assert!(response.success, "{response:?}");
         assert_eq!(response.data["complete"], true, "{response:?}");
@@ -1030,7 +1050,9 @@ fn confined_grep_rayon_scans_inherit_fence() {
 
 fn read_on_filesystem_helper(f: &Fixture, input: &str) -> Response {
     let ctx = Arc::new(context(&f.pin, f.storage.path(), None));
-    ctx.update_config(|config| config.restrict_to_project_root = false);
+    ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask
+    });
     let request = crate::protocol::RawRequest {
         id: "confine-helper".into(),
         command: "read".into(),

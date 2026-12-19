@@ -15,14 +15,26 @@ fn configure(
     command: Vec<String>,
     watch: &[&str],
 ) {
+    configure_level(aft, project, storage, command, watch, "strict", true);
+}
+
+fn configure_level(
+    aft: &mut AftProcess,
+    project: &Path,
+    storage: &Path,
+    command: Vec<String>,
+    watch: &[&str],
+    level: &str,
+    bash_permissions: bool,
+) {
     let result = aft.send(
         &json!({
             "id":"provider-config", "command":"configure", "harness":"opencode",
-            "project_root":project, "storage_dir":storage, "bash_permissions":true,
+            "project_root":project, "storage_dir":storage, "bash_permissions":bash_permissions,
             "config":user_config(json!({
                 "git":{"co_author":"off"},
                 "bash":{"background":true},
-                "sandbox":{"profile":{"head":"strict", "worker":"strict"}},
+                "sandbox":{"profile":{"head":level, "worker":level}},
                 "shell":{"env_provider":{"kind":"custom", "command":command, "watch":watch}}
             }))
         })
@@ -87,27 +99,40 @@ fn shell_env_provider_native_shell_sees_path_and_removes_variables() {
 
 #[test]
 fn shell_env_provider_native_cache_ignores_temp_keys_but_never_replays_temp_values() {
-    for echo_temp in [false, true] {
+    for (export, expected_runs, check) in [
+        (
+            "printf '{\"GIT_AUTHOR_NAME\":\"Stable Author\"}'",
+            1,
+            "test \"$GIT_AUTHOR_NAME\" = 'Stable Author'",
+        ),
+        (
+            "printf '{\"PROJECT_TEMP\":\"%s\"}' \"$TMPDIR\"",
+            2,
+            "test -n \"$PROJECT_TEMP\" && test \"$PROJECT_TEMP\" = \"$TMPDIR\"",
+        ),
+        (
+            "printf '{\"PROJECT_GRADLE_HOME\":\"%s\"}' \"$GRADLE_USER_HOME\"",
+            2,
+            "test \"$GRADLE_USER_HOME\" = \"$TMPDIR/gradle-home\" && test \"$PROJECT_GRADLE_HOME\" = \"$GRADLE_USER_HOME\"",
+        ),
+    ] {
         let (fixture, mut aft) = fixture();
-        let script = if echo_temp {
-            "printf 'run\\n' >> provider-runs; printf '{\"PROJECT_TEMP\":\"%s\"}' \"$TMPDIR\""
-        } else {
-            "printf 'run\\n' >> provider-runs; printf '{\"GIT_AUTHOR_NAME\":\"Stable Author\"}'"
-        };
+        let script = format!("printf 'run\\n' >> provider-runs; {export}");
         configure(
             &mut aft,
             &fixture.path().join("project"),
             &fixture.path().join("storage"),
-            vec!["/bin/sh".into(), "-c".into(), script.into()],
+            vec!["/bin/sh".into(), "-c".into(), script],
             &["project.env"],
         );
         for id in ["provider-cache-first", "provider-cache-second"] {
             let result = call(
                 &mut aft,
                 id,
-                json!({"command":"printf '%s' \"${PROJECT_TEMP-$GIT_AUTHOR_NAME}\"", "foreground_orchestrate":true, "compressed":false}),
+                json!({"command":format!("{check} && printf 'current task environment'") , "foreground_orchestrate":true, "compressed":false}),
             );
             assert_eq!(result["status"], "completed", "{result}");
+            assert!(result["output"].as_str().unwrap().contains("current task environment"), "{result}");
         }
         let runs = std::fs::read_to_string(fixture.path().join("project/provider-runs"))
             .unwrap()
@@ -115,24 +140,84 @@ fn shell_env_provider_native_cache_ignores_temp_keys_but_never_replays_temp_valu
             .count();
         assert_eq!(
             runs,
-            if echo_temp { 2 } else { 1 },
-            "private temp values must not survive into a subsequent call"
+            expected_runs,
+            "the provider must cache stable exports without replaying task-private paths: {export}"
         );
         assert!(aft.shutdown().success());
     }
 }
 
 #[test]
+fn shell_env_provider_cache_distinguishes_private_gradle_home_from_unset() {
+    let (fixture, mut aft) = fixture();
+    let project = fixture.path().join("project");
+    let storage = fixture.path().join("storage");
+    let provider = "printf 'run\\n' >> provider-runs; case ${GRADLE_USER_HOME+x} in \
+                    x) printf '{\"GRADLE_HOME_KIND\":\"private\"}';; \
+                    *) printf '{\"GRADLE_HOME_KIND\":\"unset\"}';; esac";
+    for (phase, (level, expected)) in [
+        ("credentials", "unset"),
+        ("strict", "private"),
+        ("credentials", "unset"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        configure_level(
+            &mut aft,
+            &project,
+            &storage,
+            vec!["/bin/sh".into(), "-c".into(), provider.into()],
+            &["project.env"],
+            level,
+            false,
+        );
+        for call_number in 0..2 {
+            let result = call(
+                &mut aft,
+                &format!("provider-gradle-{phase}-{call_number}"),
+                json!({"command":"printf 'provider selected %s' \"$GRADLE_HOME_KIND\"", "foreground_orchestrate":true, "compressed":false}),
+            );
+            assert_eq!(result["status"], "completed", "{level}: {result}");
+            assert!(
+                result["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("provider selected {expected}")),
+                "{level}: {result}"
+            );
+        }
+    }
+    let runs = std::fs::read_to_string(project.join("provider-runs")).unwrap();
+    assert_eq!(
+        runs.lines().count(),
+        2,
+        "one provider run per Gradle home kind"
+    );
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn shell_env_provider_host_approval_freezes_environment_and_refuses_changed_input() {
     let (fixture, mut aft) = fixture();
-    let params = json!({"command":"project-node; printf '%s' \"$GIT_AUTHOR_NAME\"", "sandbox":"host", "foreground_orchestrate":true, "compressed":false});
-    let asked = call(&mut aft, "provider-host-ask", params.clone());
-    assert_eq!(asked["code"], "permission_required", "{asked}");
-    let grant = asked["asks"][0]["grant_id"].as_str().unwrap();
+    let params = json!({"command":"project-node; printf '%s' \"$GIT_AUTHOR_NAME\"", "escape_sandbox":"Read the provider environment once.", "foreground_orchestrate":true, "compressed":false});
+    // The escape card and the command scanner are separate authorization boundaries.
+    // Cover both printf spellings: the scanner checks the command as written
+    // and the form with the literal format string unquoted.
+    let grants = |grant: &str| {
+        json!([
+            grant,
+            "project-node",
+            r#"printf %s "$GIT_AUTHOR_NAME""#,
+            r#"printf '%s' "$GIT_AUTHOR_NAME""#,
+        ])
+    };
     let mut retry = params.clone();
-    // Escalation and the command scanner are separate authorization boundaries.
-    retry["permissions_granted"] =
-        json!([grant, "project-node", "printf '%s' \"$GIT_AUTHOR_NAME\""]);
+    retry["permissions_granted"] = grants("");
+    let asked = call(&mut aft, "provider-host-ask", retry.clone());
+    assert_eq!(asked["code"], "sandbox_escape_required", "{asked}");
+    let grant = asked["sandbox_escape"]["grant_id"].as_str().unwrap();
+    retry["permissions_granted"] = grants(grant);
     let ran = call(&mut aft, "provider-host-retry", retry);
     assert_eq!(ran["status"], "completed", "{ran}");
     assert!(
@@ -154,11 +239,11 @@ fn shell_env_provider_host_approval_freezes_environment_and_refuses_changed_inpu
         1,
         "the retry must use the approved environment without rerunning custom provider"
     );
-    let asked = call(&mut aft, "provider-host-ask-changed", params.clone());
-    let grant = asked["asks"][0]["grant_id"].as_str().unwrap();
     let mut changed = params;
-    changed["permissions_granted"] =
-        json!([grant, "project-node", "printf '%s' \"$GIT_AUTHOR_NAME\""]);
+    changed["permissions_granted"] = grants("");
+    let asked = call(&mut aft, "provider-host-ask-changed", changed.clone());
+    let grant = asked["sandbox_escape"]["grant_id"].as_str().unwrap();
+    changed["permissions_granted"] = grants(grant);
     changed["env"] = json!({"EXTRA":"changed after approval"});
     let refused = call(&mut aft, "provider-host-changed", changed);
     assert_eq!(refused["code"], "sandbox_escalation_denied", "{refused}");
@@ -189,9 +274,9 @@ fn shell_env_provider_host_temp_layout_lives_only_until_the_approved_task_ends()
         } else {
             "printf '%s' \"$GIT_AUTHOR_NAME\""
         };
-        let mut params = json!({"command":command, "sandbox":"host", "foreground_orchestrate":true, "compressed":false});
+        let mut params = json!({"command":command, "escape_sandbox":"Read the provider environment once.", "foreground_orchestrate":true, "compressed":false});
         let asked = call(&mut aft, "provider-temp-ask", params.clone());
-        assert_eq!(asked["code"], "permission_required", "{asked}");
+        assert_eq!(asked["code"], "sandbox_escape_required", "{asked}");
         let path = std::path::PathBuf::from(
             std::fs::read_to_string(fixture.path().join("project/preflight-path")).unwrap(),
         );
@@ -200,7 +285,7 @@ fn shell_env_provider_host_temp_layout_lives_only_until_the_approved_task_ends()
             references_temp,
             "only an exported scratch path needs a retained layout"
         );
-        params["permissions_granted"] = json!([asked["asks"][0]["grant_id"]]);
+        params["permissions_granted"] = json!([asked["sandbox_escape"]["grant_id"]]);
         let result = call(&mut aft, "provider-temp-retry", params);
         assert_eq!(result["status"], "completed", "{result}");
         assert!(

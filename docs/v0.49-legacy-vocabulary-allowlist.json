@@ -143,7 +143,7 @@
       "line": 1401,
       "column": 25,
       "token": "filePath",
-      "text": "json!({\"filePath\": \"edge.ts\", \"relativePath\": \"edge.ts\", \"type\": \"update\", \"patch\": \"Index: edge.ts\\n===================================================================\\n--- edge.ts\\n+++ edge.ts\\n@@ -1 +1 @@\\n-original\\n+\u00e9\\n\", \"additions\": 1, \"deletions\": 1})",
+      "text": "json!({\"filePath\": \"edge.ts\", \"relativePath\": \"edge.ts\", \"type\": \"update\", \"patch\": \"Index: edge.ts\\n===================================================================\\n--- edge.ts\\n+++ edge.ts\\n@@ -1 +1 @@\\n-original\\n+é\\n\", \"additions\": 1, \"deletions\": 1})",
       "location": "line 1401, column 25",
       "ordinal": 1,
       "class": "rust-compatibility",
@@ -209,7 +209,7 @@
       "line": 205,
       "column": 21,
       "token": "filePath",
-      "text": "/// Params: `file`/`filePath` (string, optional) \u2014 when provided, previews that per-file stack;",
+      "text": "/// Params: `file`/`filePath` (string, optional) — when provided, previews that per-file stack;",
       "location": "line 205, column 21",
       "ordinal": 1,
       "class": "rust-compatibility",
@@ -227,7 +227,7 @@
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-base/src/compress/biome.rs",
+      "path": "crates/aft-compress/src/compress/biome.rs",
       "line": 183,
       "column": 47,
       "token": "filePath",
@@ -238,7 +238,7 @@
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-base/src/compress/eslint.rs",
+      "path": "crates/aft-compress/src/compress/eslint.rs",
       "line": 73,
       "column": 39,
       "token": "filePath",
@@ -249,7 +249,7 @@
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-base/src/compress/eslint.rs",
+      "path": "crates/aft-compress/src/compress/eslint.rs",
       "line": 132,
       "column": 40,
       "token": "filePath",
@@ -260,7 +260,7 @@
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-base/src/compress/eslint.rs",
+      "path": "crates/aft-compress/src/compress/eslint.rs",
       "line": 394,
       "column": 28,
       "token": "filePath",
@@ -271,7 +271,7 @@
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-base/src/compress/mod.rs",
+      "path": "crates/aft-compress/src/compress/mod.rs",
       "line": 1902,
       "column": 23,
       "token": "filePath",
@@ -282,7 +282,7 @@
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-base/src/compress/mod.rs",
+      "path": "crates/aft-compress/src/compress/mod.rs",
       "line": 2238,
       "column": 19,
       "token": "filePath",
@@ -368,6 +368,17 @@
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
+    },
+    {
+      "path": "crates/aft-edit/src/hashline/integration/mod.rs",
+      "line": 496,
+      "column": 18,
+      "token": "filePath",
+      "text": "\"filePath\": path, \"relativePath\": path, \"type\": \"update\", \"patch\": patch,",
+      "location": "line 496, column 18",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "Pins the existing host-only key in a byte-for-byte metadata comparison."
     },
     {
       "path": "crates/aft-edit/src/hashline/integration/mod.rs",
@@ -513,12 +524,12 @@
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-subc/src/subc/access_grants_tests.rs",
-      "line": 398,
+      "path": "crates/aft-subc/tests/consent/subc/access_grants/tests.rs",
+      "line": 1434,
       "column": 27,
       "token": "filePath",
       "text": "\"arguments\":{\"filePath\":target}",
-      "location": "line 398, column 27",
+      "location": "line 1434, column 27",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
@@ -535,78 +546,78 @@
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-subc/src/subc/consent_rust_sources_tests.rs",
-      "line": 272,
+      "path": "crates/aft-subc/tests/consent/subc/consent/consent_rust_sources_tests.rs",
+      "line": 273,
       "column": 18,
       "token": "filePath",
       "text": "\"filePath\": path, \"content\": \"changed\\n\",",
-      "location": "line 272, column 18",
+      "location": "line 273, column 18",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-subc/src/subc/consent_tests.rs",
-      "line": 482,
+      "path": "crates/aft-subc/tests/consent/subc/consent/tests.rs",
+      "line": 1311,
       "column": 50,
       "token": "filePath",
       "text": "self.send_tool(identity, \"read\", json!({\"filePath\": path}), corr, dispatch)",
-      "location": "line 482, column 50",
+      "location": "line 1311, column 50",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-subc/src/subc/consent_tests.rs",
-      "line": 690,
+      "path": "crates/aft-subc/tests/consent/subc/consent/tests.rs",
+      "line": 1892,
       "column": 73,
       "token": "filePath",
       "text": "&json!({\"name\":\"read\", \"preset\":\"worker\", \"arguments\":{\"filePath\":target}}),",
-      "location": "line 690, column 73",
+      "location": "line 1892, column 73",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-subc/src/subc/consent_tests.rs",
-      "line": 892,
+      "path": "crates/aft-subc/tests/consent/subc/consent/scope_cases.rs",
+      "line": 104,
       "column": 21,
       "token": "filePath",
       "text": "json!({\"filePath\": target, \"content\": \"changed\"}),",
-      "location": "line 892, column 21",
+      "location": "line 104, column 21",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-subc/src/subc/consent_tests.rs",
-      "line": 2336,
+      "path": "crates/aft-subc/tests/consent/subc/consent/relay_and_platform_cases.rs",
+      "line": 984,
       "column": 28,
       "token": "filePath",
       "text": "arguments: json!({\"filePath\":outside}),",
-      "location": "line 2336, column 28",
+      "location": "line 984, column 28",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-subc/src/subc/consent_tests.rs",
-      "line": 3117,
+      "path": "crates/aft-subc/tests/consent/subc/consent/relay_and_platform_cases.rs",
+      "line": 2206,
       "column": 32,
       "token": "filePath",
       "text": "arguments: json!({\"filePath\":path}),",
-      "location": "line 3117, column 32",
+      "location": "line 2206, column 32",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-subc/src/subc/consent_tests.rs",
-      "line": 3633,
+      "path": "crates/aft-subc/tests/consent/subc/consent/relay_and_platform_cases.rs",
+      "line": 2713,
       "column": 21,
       "token": "filePath",
       "text": "json!({\"filePath\": roots[0].join(\"scratch.rs\"), \"content\": \"overwrite\"}),",
-      "location": "line 3633, column 21",
+      "location": "line 2713, column 21",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
@@ -667,34 +678,34 @@
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-subc/src/subc/mod.rs",
-      "line": 18829,
-      "column": 26,
+      "path": "crates/aft-subc/src/subc/route_bind_tests.rs",
+      "line": 2245,
+      "column": 22,
       "token": "filePath",
       "text": "\"filePath\": fixture.dir.path().join(\"module_0.rs\")",
-      "location": "line 18829, column 26",
+      "location": "line 2245, column 22",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-subc/src/subc/mod.rs",
-      "line": 20078,
-      "column": 50,
+      "path": "crates/aft-subc/src/subc/admission_mechanism_tests.rs",
+      "line": 18,
+      "column": 46,
       "token": "filePath",
       "text": "br#\"{\"name\":\"read\",\"arguments\":{\"filePath\":\"README.md\"}}\"#.to_vec(),",
-      "location": "line 20078, column 50",
+      "location": "line 18, column 46",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-subc/src/subc/mod.rs",
-      "line": 20087,
-      "column": 78,
+      "path": "crates/aft-subc/src/subc/admission_mechanism_tests.rs",
+      "line": 27,
+      "column": 74,
       "token": "filePath",
       "text": "decoded.parsed_body.into_inner().unwrap().unwrap()[\"arguments\"][\"filePath\"],",
-      "location": "line 20087, column 78",
+      "location": "line 27, column 74",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
@@ -1064,17 +1075,6 @@
     },
     {
       "path": "crates/aft-tools/src/subc_format.rs",
-      "line": 99,
-      "column": 80,
-      "token": "filePath",
-      "text": "import_file_arg: import_string_arg_for_call(bare_name, arguments, \"filePath\"),",
-      "location": "line 99, column 80",
-      "ordinal": 1,
-      "class": "rust-compatibility",
-      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
-    },
-    {
-      "path": "crates/aft-tools/src/subc_format.rs",
       "line": 101,
       "column": 76,
       "token": "filePath",
@@ -1218,44 +1218,55 @@
     },
     {
       "path": "crates/aft-tools/src/subc_translate.rs",
-      "line": 258,
-      "column": 58,
+      "line": 310,
+      "column": 38,
       "token": "filePath",
-      "text": "normalize_path_alias_pair(&mut map, \"path\", \"filePath\", false)?;",
-      "location": "line 258, column 58",
+      "text": "\"target\" | \"path\" | \"filePath\" | \"url\" | \"symbol\" | \"symbols\"",
+      "location": "line 310, column 38",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "Zoom batch argument normalization recognizes the legacy target alias before translating the entry."
+    },
+    {
+      "path": "crates/aft-tools/src/subc_translate.rs",
+      "line": 381,
+      "column": 53,
+      "token": "filePath",
+      "text": "normalize_path_alias_pair(map, \"path\", \"filePath\", false)?;",
+      "location": "line 381, column 53",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
       "path": "crates/aft-tools/src/subc_translate.rs",
-      "line": 263,
-      "column": 58,
+      "line": 386,
+      "column": 53,
       "token": "filePath",
-      "text": "normalize_path_alias_pair(&mut map, \"path\", \"filePath\", false)?;",
-      "location": "line 263, column 58",
+      "text": "normalize_path_alias_pair(map, \"path\", \"filePath\", false)?;",
+      "location": "line 386, column 53",
       "ordinal": 2,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
       "path": "crates/aft-tools/src/subc_translate.rs",
-      "line": 264,
-      "column": 60,
+      "line": 387,
+      "column": 55,
       "token": "toFile",
-      "text": "normalize_path_alias_pair(&mut map, \"toPath\", \"toFile\", false)?;",
-      "location": "line 264, column 60",
+      "text": "normalize_path_alias_pair(map, \"toPath\", \"toFile\", false)?;",
+      "location": "line 387, column 55",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
       "path": "crates/aft-tools/src/subc_translate.rs",
-      "line": 266,
-      "column": 66,
+      "line": 389,
+      "column": 61,
       "token": "filePath",
-      "text": "\"safety\" => normalize_path_alias_pair(&mut map, \"path\", \"filePath\", false)?,",
-      "location": "line 266, column 66",
+      "text": "\"safety\" => normalize_path_alias_pair(map, \"path\", \"filePath\", false)?,",
+      "location": "line 389, column 61",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
@@ -1339,33 +1350,11 @@
     },
     {
       "path": "crates/aft-tools/src/subc_translate.rs",
-      "line": 2194,
-      "column": 77,
-      "token": "filePath",
-      "text": ".ok_or_else(|| invalid_request(\"aft_import: missing required param 'filePath'\"))?;",
-      "location": "line 2194, column 77",
-      "ordinal": 1,
-      "class": "rust-compatibility",
-      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
-    },
-    {
-      "path": "crates/aft-tools/src/subc_translate.rs",
       "line": 2686,
       "column": 35,
       "token": "filePath",
       "text": "&& blank(obj.get(\"filePath\"))",
       "location": "line 2686, column 35",
-      "ordinal": 1,
-      "class": "rust-compatibility",
-      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
-    },
-    {
-      "path": "crates/aft-tools/src/subc_translate.rs",
-      "line": 2901,
-      "column": 59,
-      "token": "filePath",
-      "text": "let mut args = serde_json::json!({ \"op\": op, \"filePath\": \"src/main.ts\" });",
-      "location": "line 2901, column 59",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
@@ -1408,7 +1397,7 @@
       "line": 3091,
       "column": 62,
       "token": "filePath",
-      "text": "let equal = serde_json::json!({\"path\": \"src/\ud83d\ude00.ts\", \"filePath\": \"src/\ud83d\ude00.ts\"});",
+      "text": "let equal = serde_json::json!({\"path\": \"src/😀.ts\", \"filePath\": \"src/😀.ts\"});",
       "location": "line 3091, column 62",
       "ordinal": 1,
       "class": "rust-compatibility",
@@ -1736,55 +1725,6 @@
       "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
     },
     {
-      "path": "crates/aft/tests/fixtures/subc_parity/format/import_add_added/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "crates/aft/tests/fixtures/subc_parity/format/import_add_all_names_present/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "crates/aft/tests/fixtures/subc_parity/format/import_add_already_present/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "crates/aft/tests/fixtures/subc_parity/format/import_add_partial_names/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "crates/aft/tests/fixtures/subc_parity/format/import_organize_groups/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "crates/aft/tests/fixtures/subc_parity/format/import_remove_not_present/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "crates/aft/tests/fixtures/subc_parity/format/import_remove_removed_name/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
       "path": "crates/aft/tests/fixtures/subc_parity/format/move_summary/input.json",
       "token": "filePath",
       "location": "file-level",
@@ -1981,41 +1921,6 @@
       "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
     },
     {
-      "path": "crates/aft/tests/fixtures/subc_parity/translate/import_add_missing_module/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "crates/aft/tests/fixtures/subc_parity/translate/import_add_translate_full/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "crates/aft/tests/fixtures/subc_parity/translate/import_missing_file_path/expected.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "crates/aft/tests/fixtures/subc_parity/translate/import_organize_translate/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "crates/aft/tests/fixtures/subc_parity/translate/import_remove_translate_name/input.json",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
       "path": "crates/aft/tests/fixtures/subc_parity/translate/move_translate_paths/input.json",
       "token": "filePath",
       "location": "file-level",
@@ -2051,6 +1956,17 @@
       "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
     },
     {
+      "path": "crates/aft/tests/integration/apply_patch_leaf_test.rs",
+      "line": 493,
+      "column": 32,
+      "token": "filePath",
+      "text": "let json_path = json_file[\"filePath\"].as_str().unwrap().replace('\\\\', \"/\");",
+      "location": "line 493, column 32",
+      "ordinal": 1,
+      "class": "internal-compatibility",
+      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
+    },
+    {
       "path": "crates/aft/tests/integration/github_comment_write.rs",
       "line": 240,
       "column": 27,
@@ -2079,17 +1995,6 @@
       "token": "filePath",
       "text": "json!({ \"filePath\": \"issue://owner/repo/7\", \"content\": \"tool call body\" }),",
       "location": "line 447, column 18",
-      "ordinal": 1,
-      "class": "internal-compatibility",
-      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
-    },
-    {
-      "path": "crates/aft/tests/integration/import_test.rs",
-      "line": 3829,
-      "column": 31,
-      "token": "filePath",
-      "text": "\"op\": \"add\", \"filePath\": file, \"module\": module,",
-      "location": "line 3829, column 31",
       "ordinal": 1,
       "class": "internal-compatibility",
       "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
@@ -2393,17 +2298,6 @@
     },
     {
       "path": "crates/aft/tests/integration/subc_bridge_test.rs",
-      "line": 13610,
-      "column": 14,
-      "token": "filePath",
-      "text": "\"filePath\": root1.join(\"src/import-target.ts\").to_string_lossy(),",
-      "location": "line 13610, column 14",
-      "ordinal": 1,
-      "class": "internal-compatibility",
-      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
-    },
-    {
-      "path": "crates/aft/tests/integration/subc_bridge_test.rs",
       "line": 15686,
       "column": 25,
       "token": "filePath",
@@ -2541,39 +2435,6 @@
       "token": "filePath",
       "text": "&json!({ \"filePath\": \"src/main.ts\", \"oldString\": \"1\", \"newString\": \"2\" }),",
       "location": "line 600, column 19",
-      "ordinal": 1,
-      "class": "internal-compatibility",
-      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
-    },
-    {
-      "path": "crates/aft/tests/integration/subc_translate_test.rs",
-      "line": 650,
-      "column": 14,
-      "token": "filePath",
-      "text": "\"filePath\": \"src/import-target.ts\",",
-      "location": "line 650, column 14",
-      "ordinal": 1,
-      "class": "internal-compatibility",
-      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
-    },
-    {
-      "path": "crates/aft/tests/integration/subc_translate_test.rs",
-      "line": 668,
-      "column": 14,
-      "token": "filePath",
-      "text": "\"filePath\": \"src/import-target.ts\",",
-      "location": "line 668, column 14",
-      "ordinal": 2,
-      "class": "internal-compatibility",
-      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
-    },
-    {
-      "path": "crates/aft/tests/integration/subc_translate_test.rs",
-      "line": 689,
-      "column": 36,
-      "token": "filePath",
-      "text": "json!({ \"op\": \"organize\", \"filePath\": \"src/import-target.ts\" }),",
-      "location": "line 689, column 36",
       "ordinal": 1,
       "class": "internal-compatibility",
       "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
@@ -3482,34 +3343,12 @@
     },
     {
       "path": "docs/v0.49-unified-tool-surface-inventory.json",
-      "line": 144,
-      "column": 20,
-      "token": "filePath",
-      "text": "\"legacy\": \"filePath\",",
-      "location": "line 144, column 20",
-      "ordinal": 7,
-      "class": "normative_inventory",
-      "reason": "The S0 inventory records canonical/legacy pairs and baseline spellings as contract data."
-    },
-    {
-      "path": "docs/v0.49-unified-tool-surface-inventory.json",
-      "line": 146,
-      "column": 31,
-      "token": "filePath",
-      "text": "\"baseline_property\": \"filePath\"",
-      "location": "line 146, column 31",
-      "ordinal": 6,
-      "class": "normative_inventory",
-      "reason": "The S0 inventory records canonical/legacy pairs and baseline spellings as contract data."
-    },
-    {
-      "path": "docs/v0.49-unified-tool-surface-inventory.json",
       "line": 156,
       "column": 20,
       "token": "filePath",
       "text": "\"legacy\": \"filePath\",",
       "location": "line 156, column 20",
-      "ordinal": 8,
+      "ordinal": 7,
       "class": "normative_inventory",
       "reason": "The S0 inventory records canonical/legacy pairs and baseline spellings as contract data."
     },
@@ -3520,7 +3359,7 @@
       "token": "filePath",
       "text": "\"baseline_property\": \"filePath\"",
       "location": "line 158, column 31",
-      "ordinal": 7,
+      "ordinal": 6,
       "class": "normative_inventory",
       "reason": "The S0 inventory records canonical/legacy pairs and baseline spellings as contract data."
     },
@@ -4212,7 +4051,7 @@
       "line": 78,
       "column": 47,
       "token": "filePath",
-      "text": "* `targetLabel` is what the agent passed in (filePath or url) \u2014 used for the",
+      "text": "* `targetLabel` is what the agent passed in (filePath or url) — used for the",
       "location": "line 78, column 47",
       "ordinal": 1,
       "class": "internal-compatibility",
@@ -4436,27 +4275,6 @@
     },
     {
       "path": "packages/opencode-plugin/src/__tests__/e2e/helpers.ts",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "packages/opencode-plugin/src/__tests__/e2e/honest-reporting.test.ts",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "packages/opencode-plugin/src/__tests__/e2e/import-canonicalization.test.ts",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "packages/opencode-plugin/src/__tests__/e2e/import.test.ts",
       "token": "filePath",
       "location": "file-level",
       "class": "compatibility-fixture",
@@ -5207,7 +5025,7 @@
       "line": 712,
       "column": 10,
       "token": "filePath",
-      "text": "// filePath, not path: host UI header contract \u2014 see createReadTool.",
+      "text": "// filePath, not path: host UI header contract — see createReadTool.",
       "location": "line 712, column 10",
       "ordinal": 1,
       "class": "host-display-contract",
@@ -5361,7 +5179,7 @@
       "line": 972,
       "column": 10,
       "token": "filePath",
-      "text": "// filePath, not path: host UI header contract \u2014 see createReadTool.",
+      "text": "// filePath, not path: host UI header contract — see createReadTool.",
       "location": "line 972, column 10",
       "ordinal": 2,
       "class": "host-display-contract",
@@ -5649,61 +5467,6 @@
       "token": "filePath",
       "text": "filePath: args.path as string,",
       "location": "line 1480, column 9",
-      "ordinal": 1,
-      "class": "compatibility-boundary",
-      "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
-    },
-    {
-      "path": "packages/opencode-plugin/src/tools/imports.ts",
-      "line": 96,
-      "column": 15,
-      "token": "filePath",
-      "text": "const filePath = await resolvePathArg(ctx, context, args.path as string);",
-      "location": "line 96, column 15",
-      "ordinal": 1,
-      "class": "compatibility-boundary",
-      "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
-    },
-    {
-      "path": "packages/opencode-plugin/src/tools/imports.ts",
-      "line": 100,
-      "column": 80,
-      "token": "filePath",
-      "text": "const denial = await assertExternalDirectoryPermission(ctx, context, filePath);",
-      "location": "line 100, column 80",
-      "ordinal": 1,
-      "class": "compatibility-boundary",
-      "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
-    },
-    {
-      "path": "packages/opencode-plugin/src/tools/imports.ts",
-      "line": 106,
-      "column": 44,
-      "token": "filePath",
-      "text": "[resolveRelativePattern(context, filePath)],",
-      "location": "line 106, column 44",
-      "ordinal": 1,
-      "class": "compatibility-boundary",
-      "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
-    },
-    {
-      "path": "packages/opencode-plugin/src/tools/imports.ts",
-      "line": 107,
-      "column": 23,
-      "token": "filePath",
-      "text": "{ filepath: filePath },",
-      "location": "line 107, column 23",
-      "ordinal": 1,
-      "class": "compatibility-boundary",
-      "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
-    },
-    {
-      "path": "packages/opencode-plugin/src/tools/imports.ts",
-      "line": 111,
-      "column": 56,
-      "token": "filePath",
-      "text": "const rawArgs: Record<string, unknown> = { op, filePath };",
-      "location": "line 111, column 56",
       "ordinal": 1,
       "class": "compatibility-boundary",
       "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
@@ -6006,13 +5769,6 @@
       "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
     },
     {
-      "path": "packages/pi-plugin/src/__tests__/e2e/import.test.ts",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
       "path": "packages/pi-plugin/src/__tests__/e2e/navigate.test.ts",
       "token": "filePath",
       "location": "file-level",
@@ -6077,20 +5833,6 @@
     },
     {
       "path": "packages/pi-plugin/src/__tests__/hoisted.test.ts",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "packages/pi-plugin/src/__tests__/imports-renderers.test.ts",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
-      "path": "packages/pi-plugin/src/__tests__/imports.test.ts",
       "token": "filePath",
       "location": "file-level",
       "class": "compatibility-fixture",
@@ -6294,17 +6036,6 @@
     },
     {
       "path": "packages/pi-plugin/src/tools/hoisted.ts",
-      "line": 771,
-      "column": 55,
-      "token": "filePath",
-      "text": "throw githubWriteDisabledError(\"write\", filePathArg);",
-      "location": "line 771, column 55",
-      "ordinal": 1,
-      "class": "compatibility-boundary",
-      "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
-    },
-    {
-      "path": "packages/pi-plugin/src/tools/hoisted.ts",
       "line": 789,
       "column": 17,
       "token": "filePath",
@@ -6330,7 +6061,7 @@
       "line": 790,
       "column": 59,
       "token": "filePath",
-      "text": "await assertExternalDirectoryPermission(extCtx, filePath, {",
+      "text": "await assertExternalDirectoryPermission(ctx, extCtx, filePath, {",
       "location": "line 790, column 59",
       "ordinal": 1,
       "class": "compatibility-boundary",
@@ -6393,22 +6124,11 @@
     },
     {
       "path": "packages/pi-plugin/src/tools/hoisted.ts",
-      "line": 910,
-      "column": 62,
+      "line": 951,
+      "column": 23,
       "token": "filePath",
-      "text": "const rawArgs: Record<string, unknown> = { path: filePathArg, edits };",
-      "location": "line 910, column 62",
-      "ordinal": 1,
-      "class": "compatibility-boundary",
-      "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
-    },
-    {
-      "path": "packages/pi-plugin/src/tools/hoisted.ts",
-      "line": 912,
-      "column": 54,
-      "token": "filePath",
-      "text": "throw githubWriteDisabledError(\"edit\", filePathArg);",
-      "location": "line 912, column 54",
+      "text": "{ path: filePathArg, edits },",
+      "location": "line 951, column 23",
       "ordinal": 1,
       "class": "compatibility-boundary",
       "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
@@ -6440,7 +6160,7 @@
       "line": 936,
       "column": 59,
       "token": "filePath",
-      "text": "await assertExternalDirectoryPermission(extCtx, filePath, {",
+      "text": "await assertExternalDirectoryPermission(ctx, extCtx, filePath, {",
       "location": "line 936, column 59",
       "ordinal": 2,
       "class": "compatibility-boundary",
@@ -6487,39 +6207,6 @@
       "text": "? theme.fg(\"accent\", shortenPath(filePath))",
       "location": "line 1187, column 38",
       "ordinal": 2,
-      "class": "compatibility-boundary",
-      "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
-    },
-    {
-      "path": "packages/pi-plugin/src/tools/imports.ts",
-      "line": 202,
-      "column": 15,
-      "token": "filePath",
-      "text": "const filePath = await resolvePathArg(extCtx.cwd, params.path as string);",
-      "location": "line 202, column 15",
-      "ordinal": 1,
-      "class": "compatibility-boundary",
-      "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
-    },
-    {
-      "path": "packages/pi-plugin/src/tools/imports.ts",
-      "line": 203,
-      "column": 57,
-      "token": "filePath",
-      "text": "await assertExternalDirectoryPermission(extCtx, filePath, {",
-      "location": "line 203, column 57",
-      "ordinal": 1,
-      "class": "compatibility-boundary",
-      "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
-    },
-    {
-      "path": "packages/pi-plugin/src/tools/imports.ts",
-      "line": 207,
-      "column": 67,
-      "token": "filePath",
-      "text": "const rawArgs: Record<string, unknown> = { op: params.op, filePath };",
-      "location": "line 207, column 67",
-      "ordinal": 1,
       "class": "compatibility-boundary",
       "reason": "The spelling is retained only for raw-input compatibility or an internal bridge payload."
     },
@@ -7042,17 +6729,6 @@
     },
     {
       "path": "scripts/capture-subc-parity.ts",
-      "line": 152,
-      "column": 59,
-      "token": "filePath",
-      "text": "const params: Record<string, unknown> = { file: rawArgs.filePath };",
-      "location": "line 152, column 59",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/capture-subc-parity.ts",
       "line": 185,
       "column": 24,
       "token": "filePath",
@@ -7196,61 +6872,6 @@
     },
     {
       "path": "scripts/capture-subc-parity.ts",
-      "line": 511,
-      "column": 86,
-      "token": "filePath",
-      "text": "{ name: \"import_add_translate_full\", tool_name: \"import\", agent_args: { op: \"add\", filePath: `${PROJECT_ROOT}/src/main.ts`, module: \"pkg\", names: [\"alpha\"], defaultImport: \"DefaultImport\", namespace: \"ns\", alias: \"Alias\", modifiers: [\"type\"], importKind: \"function\", typeOnly: true, validate: \"syntax\" } },",
-      "location": "line 511, column 86",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/capture-subc-parity.ts",
-      "line": 512,
-      "column": 92,
-      "token": "filePath",
-      "text": "{ name: \"import_remove_translate_name\", tool_name: \"import\", agent_args: { op: \"remove\", filePath: `${PROJECT_ROOT}/src/main.ts`, module: \"pkg\", removeName: \"alpha\" } },",
-      "location": "line 512, column 92",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/capture-subc-parity.ts",
-      "line": 513,
-      "column": 91,
-      "token": "filePath",
-      "text": "{ name: \"import_organize_translate\", tool_name: \"import\", agent_args: { op: \"organize\", filePath: `${PROJECT_ROOT}/src/main.ts` } },",
-      "location": "line 513, column 91",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/capture-subc-parity.ts",
-      "line": 514,
-      "column": 139,
-      "token": "filePath",
-      "text": "{ name: \"import_add_missing_module\", tool_name: \"import\", expected_error: \"'module' is required for 'add' op\", agent_args: { op: \"add\", filePath: `${PROJECT_ROOT}/src/main.ts` } },",
-      "location": "line 514, column 139",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/capture-subc-parity.ts",
-      "line": 515,
-      "column": 113,
-      "token": "filePath",
-      "text": "{ name: \"import_missing_file_path\", tool_name: \"import\", expected_error: \"aft_import: missing required param 'filePath'\", agent_args: { op: \"organize\" } },",
-      "location": "line 515, column 113",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/capture-subc-parity.ts",
       "line": 548,
       "column": 95,
       "token": "filePath",
@@ -7322,50 +6943,6 @@
       "token": "filePath",
       "text": "{ name: \"callgraph_trace_data_translate\", tool_name: \"callgraph\", agent_args: { op: \"trace_data\", filePath: \"src/main.ts\", symbol: \"run\", expression: \"value\", depth: 2 } },",
       "location": "line 553, column 101",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/capture-subc-parity.ts",
-      "line": 593,
-      "column": 30,
-      "token": "filePath",
-      "text": "agent_args: { op: \"add\", filePath: `${PROJECT_ROOT}/src/main.ts`, module: \"pkg\" },",
-      "location": "line 593, column 30",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/capture-subc-parity.ts",
-      "line": 599,
-      "column": 30,
-      "token": "filePath",
-      "text": "agent_args: { op: \"add\", filePath: `${PROJECT_ROOT}/src/main.ts`, module: \"react\" },",
-      "location": "line 599, column 30",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/capture-subc-parity.ts",
-      "line": 605,
-      "column": 30,
-      "token": "filePath",
-      "text": "agent_args: { op: \"add\", filePath: `${PROJECT_ROOT}/src/main.ts`, module: \"@cortexkit/anthropic-auth-core\", names: [\"PrimeManager\", \"LogTestRecord\"], typeOnly: true },",
-      "location": "line 605, column 30",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/capture-subc-parity.ts",
-      "line": 611,
-      "column": 30,
-      "token": "filePath",
-      "text": "agent_args: { op: \"add\", filePath: `${PROJECT_ROOT}/src/main.ts`, module: \"pkg\", names: [\"Value\", \"X as LocalX\"], typeOnly: true },",
-      "location": "line 611, column 30",
       "ordinal": 1,
       "class": "audit-implementation",
       "reason": "The audit or capture implementation names the vocabulary it checks."
@@ -7551,7 +7128,7 @@
       "line": 704,
       "column": 106,
       "token": "filePath",
-      "text": "{ name: \"callgraph_trace_to_lower_bound_format\", tool_name: \"callgraph\", agent_args: { op: \"trace_to\", filePath: \"src/main.ts\", symbol: \"leaf\" }, native_response_json: { id: \"1\", success: true, total_paths: 61, total_paths_is_lower_bound: true, entry_points_found: 3, hub_summary: { message: \"Next: at least 61 paths \u2014 showing 15; traversal capped; narrow with scope\" }, paths: [] } },",
+      "text": "{ name: \"callgraph_trace_to_lower_bound_format\", tool_name: \"callgraph\", agent_args: { op: \"trace_to\", filePath: \"src/main.ts\", symbol: \"leaf\" }, native_response_json: { id: \"1\", success: true, total_paths: 61, total_paths_is_lower_bound: true, entry_points_found: 3, hub_summary: { message: \"Next: at least 61 paths — showing 15; traversal capped; narrow with scope\" }, paths: [] } },",
       "location": "line 704, column 106",
       "ordinal": 1,
       "class": "audit-implementation",
@@ -7606,7 +7183,7 @@
       "line": 709,
       "column": 92,
       "token": "filePath",
-      "text": "{ name: \"callgraph_building_error\", tool_name: \"callgraph\", agent_args: { op: \"callers\", filePath: \"src/main.ts\", symbol: \"run\" }, native_response_json: { id: \"1\", success: false, code: \"callgraph_building\", message: \"Call graph is building in the background. Use zoom on the symbol or grep for its name; neither gives a resolved call graph.\" } },",
+      "text": "{ name: \"callgraph_building_error\", tool_name: \"callgraph\", agent_args: { op: \"callers\", filePath: \"src/main.ts\", symbol: \"run\" }, native_response_json: { id: \"1\", success: false, code: \"callgraph_building\", message: CALLGRAPH_BUILDING_MESSAGE }, server_text: `callers: callgraph_building \u2014 ${CALLGRAPH_BUILDING_MESSAGE}` },",
       "location": "line 709, column 92",
       "ordinal": 1,
       "class": "audit-implementation",
@@ -7664,138 +7241,6 @@
       "text": "return { path: filePath, changes };",
       "location": "line 123, column 18",
       "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 126,
-      "column": 26,
-      "token": "filePath",
-      "text": "function updateCargoToml(filePath, version, dryRun) {",
-      "location": "line 126, column 26",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 127,
-      "column": 32,
-      "token": "filePath",
-      "text": "const content = readFileSync(filePath, \"utf-8\");",
-      "location": "line 127, column 32",
-      "ordinal": 2,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 135,
-      "column": 20,
-      "token": "filePath",
-      "text": "return { path: filePath, changes: [\" WARNING: could not find version field\"] };",
-      "location": "line 135, column 20",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 139,
-      "column": 20,
-      "token": "filePath",
-      "text": "return { path: filePath, changes: [\" (already at target version)\"] };",
-      "location": "line 139, column 20",
-      "ordinal": 2,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 146,
-      "column": 19,
-      "token": "filePath",
-      "text": "writeFileSync(filePath, updated, \"utf-8\");",
-      "location": "line 146, column 19",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 149,
-      "column": 18,
-      "token": "filePath",
-      "text": "return { path: filePath, changes };",
-      "location": "line 149, column 18",
-      "ordinal": 2,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 163,
-      "column": 29,
-      "token": "filePath",
-      "text": "function updateCargoPathDep(filePath, depName, version, dryRun) {",
-      "location": "line 163, column 29",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 164,
-      "column": 32,
-      "token": "filePath",
-      "text": "const content = readFileSync(filePath, \"utf-8\");",
-      "location": "line 164, column 32",
-      "ordinal": 3,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 175,
-      "column": 13,
-      "token": "filePath",
-      "text": "path: filePath,",
-      "location": "line 175, column 13",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 181,
-      "column": 20,
-      "token": "filePath",
-      "text": "return { path: filePath, changes: [` (${depName} dep already at target version)`] };",
-      "location": "line 181, column 20",
-      "ordinal": 1,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 188,
-      "column": 19,
-      "token": "filePath",
-      "text": "writeFileSync(filePath, updated, \"utf-8\");",
-      "location": "line 188, column 19",
-      "ordinal": 2,
-      "class": "audit-implementation",
-      "reason": "The audit or capture implementation names the vocabulary it checks."
-    },
-    {
-      "path": "scripts/version-sync.mjs",
-      "line": 191,
-      "column": 18,
-      "token": "filePath",
-      "text": "return { path: filePath, changes };",
-      "location": "line 191, column 18",
-      "ordinal": 3,
       "class": "audit-implementation",
       "reason": "The audit or capture implementation names the vocabulary it checks."
     },
@@ -8318,28 +7763,6 @@
     },
     {
       "path": "tests/pi-rpc/aft-tools.test.ts",
-      "line": 552,
-      "column": 13,
-      "token": "filePath",
-      "text": "filePath: \"import-add.ts\",",
-      "location": "line 552, column 13",
-      "ordinal": 1,
-      "class": "internal-compatibility",
-      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
-    },
-    {
-      "path": "tests/pi-rpc/aft-tools.test.ts",
-      "line": 560,
-      "column": 40,
-      "token": "filePath",
-      "text": "arguments: { op: \"organize\", filePath: \"import-organize.ts\", validate: \"syntax\" },",
-      "location": "line 560, column 40",
-      "ordinal": 1,
-      "class": "internal-compatibility",
-      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
-    },
-    {
-      "path": "tests/pi-rpc/aft-tools.test.ts",
       "line": 565,
       "column": 24,
       "token": "filePath",
@@ -8603,77 +8026,11 @@
       "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
     },
     {
-      "path": "crates/aft-subc/src/subc/consent_tests.rs",
-      "line": 996,
-      "column": 28,
-      "token": "filePath",
-      "text": "arguments: json!({\"filePath\":outside}),",
-      "location": "line 996, column 28",
-      "ordinal": 1,
-      "class": "rust-compatibility",
-      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
-    },
-    {
-      "path": "crates/aft-subc/src/subc/consent_tests.rs",
-      "line": 1743,
-      "column": 32,
-      "token": "filePath",
-      "text": "arguments: json!({\"filePath\":path}),",
-      "location": "line 1743, column 32",
-      "ordinal": 1,
-      "class": "rust-compatibility",
-      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
-    },
-    {
-      "path": "crates/aft-tools/src/subc_translate.rs",
-      "line": 2909,
-      "column": 59,
-      "token": "filePath",
-      "text": "let mut args = serde_json::json!({ \"op\": op, \"filePath\": \"src/main.ts\" });",
-      "location": "line 2909, column 59",
-      "ordinal": 1,
-      "class": "rust-compatibility",
-      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
-    },
-    {
-      "path": "crates/aft/tests/integration/subc_translate_test.rs",
-      "line": 650,
-      "column": 14,
-      "token": "filePath",
-      "text": "\"filePath\": \"src/import-target.ts\",",
-      "location": "line 650, column 14",
-      "ordinal": 1,
-      "class": "rust-compatibility",
-      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
-    },
-    {
-      "path": "crates/aft/tests/integration/subc_translate_test.rs",
-      "line": 689,
-      "column": 36,
-      "token": "filePath",
-      "text": "json!({ \"op\": \"organize\", \"filePath\": \"src/import-target.ts\" }),",
-      "location": "line 689, column 36",
-      "ordinal": 1,
-      "class": "rust-compatibility",
-      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
-    },
-    {
-      "path": "crates/aft/tests/integration/subc_translate_test.rs",
-      "line": 668,
-      "column": 14,
-      "token": "filePath",
-      "text": "\"filePath\": \"src/import-target.ts\",",
-      "location": "line 668, column 14",
-      "ordinal": 2,
-      "class": "rust-compatibility",
-      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
-    },
-    {
       "path": "crates/aft-tools/src/commands/apply_patch.rs",
       "line": 1072,
       "column": 25,
       "token": "filePath",
-      "text": "json!({\"filePath\": \"edge.ts\", \"relativePath\": \"edge.ts\", \"type\": \"update\", \"patch\": \"Index: edge.ts\\n===================================================================\\n--- edge.ts\\n+++ edge.ts\\n@@ -1 +1 @@\\n-original\\n+\u00e9\\n\", \"additions\": 1, \"deletions\": 1})",
+      "text": "json!({\"filePath\": \"edge.ts\", \"relativePath\": \"edge.ts\", \"type\": \"update\", \"patch\": \"Index: edge.ts\\n===================================================================\\n--- edge.ts\\n+++ edge.ts\\n@@ -1 +1 @@\\n-original\\n+é\\n\", \"additions\": 1, \"deletions\": 1})",
       "location": "line 1072, column 25",
       "ordinal": 1,
       "class": "rust-compatibility",
@@ -8702,45 +8059,45 @@
       "reason": "The confinement test helper builds an existing legacy read call to exercise boundary enforcement; this spelling is test input, not a new agent argument."
     },
     {
-      "path": "crates/aft-subc/src/subc/consent_tests.rs",
-      "line": 2055,
+      "path": "crates/aft-subc/tests/consent/subc/consent/relay_and_platform_cases.rs",
+      "line": 29,
       "column": 22,
       "token": "filePath",
       "text": "\"filePath\": target, \"permissions_granted\": [grant]",
-      "location": "line 2055, column 22",
+      "location": "line 29, column 22",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "The approved retry exercises read's existing served V1 filePath wire, not a new agent-facing argument."
     },
     {
-      "path": "crates/aft-subc/src/subc/consent_tests.rs",
-      "line": 2104,
+      "path": "crates/aft-subc/tests/consent/subc/consent/relay_and_platform_cases.rs",
+      "line": 526,
       "column": 21,
       "token": "filePath",
       "text": "json!({\"filePath\": target}),",
-      "location": "line 2104, column 21",
+      "location": "line 526, column 21",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "The reverse-elicitation request exercises read's existing served V1 filePath wire, not a new agent-facing argument."
     },
     {
-      "path": "crates/aft-subc/src/subc/consent_tests.rs",
-      "line": 2149,
+      "path": "crates/aft-subc/tests/consent/subc/consent/relay_and_platform_cases.rs",
+      "line": 571,
       "column": 21,
       "token": "filePath",
       "text": "json!({\"filePath\": target}),",
-      "location": "line 2149, column 21",
+      "location": "line 571, column 21",
       "ordinal": 2,
       "class": "rust-compatibility",
       "reason": "The later call proves single-use approval using read's existing served V1 filePath wire."
     },
     {
-      "path": "crates/aft-subc/src/subc/consent_tests.rs",
-      "line": 2174,
+      "path": "crates/aft-subc/tests/consent/subc/consent/relay_and_platform_cases.rs",
+      "line": 684,
       "column": 21,
       "token": "filePath",
       "text": "json!({\"filePath\": f.head_root.join(\"shared.txt\")}),",
-      "location": "line 2174, column 21",
+      "location": "line 684, column 21",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "The denial fixture exercises read's existing served V1 filePath wire without authorizing outside content."
@@ -8777,6 +8134,17 @@
       "ordinal": 1,
       "class": "internal-compatibility",
       "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
+    },
+    {
+      "path": "crates/aft-subc/src/subc/queued_call.rs",
+      "line": 57,
+      "column": 61,
+      "token": "filePath",
+      "text": "const LOCATION_KEYS: [&str; 5] = [\"target\", \"url\", \"path\", \"filePath\", \"file\"];",
+      "location": "line 57, column 61",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
       "path": "crates/aft-subc/src/subc/tool_provider/ledger_edge_tests.rs",
@@ -8898,6 +8266,39 @@
       "ordinal": 1,
       "class": "internal-compatibility",
       "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
+    },
+    {
+      "path": "crates/aft-subc/tests/consent/subc/consent/rich_ui_records.rs",
+      "line": 103,
+      "column": 21,
+      "token": "filePath",
+      "text": "json!({\"filePath\":path}),",
+      "location": "line 103, column 21",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
+    },
+    {
+      "path": "crates/aft-subc/src/subc/rich_ui/records/read.rs",
+      "line": 45,
+      "column": 20,
+      "token": "filePath",
+      "text": "let target = [\"filePath\", \"path\", \"file\"]",
+      "location": "line 45, column 20",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "The read record finds the target under whichever argument name the caller used, including the legacy wire spelling."
+    },
+    {
+      "path": "crates/aft-subc/src/subc/rich_ui/records/read.rs",
+      "line": 201,
+      "column": 32,
+      "token": "filePath",
+      "text": "let args = json!({\"filePath\":params[\"file\"], \"ref\":params[\"ref\"]});",
+      "location": "line 201, column 32",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "A test drives read through the legacy wire spelling that the record must still accept."
     }
   ]
 }

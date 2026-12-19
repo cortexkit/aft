@@ -40,6 +40,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   # Two runs over five repositories can use the full budget without making a
   # single slow repository consume an unbounded scheduled-run allocation.
   AFT_COST_GATE_BUDGET_MIN: "15"
@@ -58,6 +59,9 @@ jobs:
       AFT_STRESS: "1"
     steps:
       - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/windows-ci-pagefile
+        if: runner.os == 'Windows'
 
       - uses: dtolnay/rust-toolchain@stable
       - name: Check CMake for wasm-grammars
@@ -89,7 +93,9 @@ jobs:
     name: OSS index cost gate (Mac mini)
     if: ${{ github.event_name == 'schedule' || inputs.runner != 'linux' }}
     runs-on: [self-hosted, mac-mini]
-    timeout-minutes: 180
+    # A dispatch at 02:00 UTC can measure until 05:00; the extra half hour
+    # covers releasing the hold and uploading results after the window.
+    timeout-minutes: 210
     steps:
       - uses: actions/checkout@v5
 

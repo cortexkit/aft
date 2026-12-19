@@ -7,11 +7,25 @@ inputs:
   shard:
     description: Matrix shard, when multiple jobs share a job ID
     default: ""
+  release-window:
+    description: Enforce quiet hours for scheduled release builds
+    default: "false"
+outputs:
+  granted:
+    description: Whether an acquire with release-window enabled granted the hold
+    value: ${{ steps.hold.outputs.granted }}
 runs:
   using: composite
   steps:
     - shell: bash
+      id: hold
       env:
         AFT_HOLD_PHASE: ${{ inputs.phase }}
         AFT_HOLD_SHARD: ${{ inputs.shard }}
-      run: python3 -B "$GITHUB_WORKSPACE/scripts/ci/macos-hold.py" "$AFT_HOLD_PHASE" --shard "$AFT_HOLD_SHARD"
+        AFT_HOLD_RELEASE_WINDOW: ${{ inputs.release-window }}
+      run: |
+        args=("$AFT_HOLD_PHASE" --shard "$AFT_HOLD_SHARD")
+        if [[ "$AFT_HOLD_RELEASE_WINDOW" == true ]]; then
+          args+=(--release-window)
+        fi
+        python3 -B "$GITHUB_WORKSPACE/scripts/ci/macos-hold.py" "${args[@]}"

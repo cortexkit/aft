@@ -1,0 +1,7 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["crates/aft/tests/integration/tool_call_parity_test.rs"],
+  "note": "Only edit symbol resolution opts into stored grammars. The default parser and symbol resolution used by search are unchanged."
+}

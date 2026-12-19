@@ -1,6 +1,7 @@
 import { mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
+import { HarnessError } from "./errors.js";
 import type { RecordedMockExchange, ScenarioDefinition } from "./types.js";
 
 /**
@@ -114,6 +115,11 @@ export class ScenarioForensics {
       error instanceof Error
         ? { name: error.name, message: error.message, stack: error.stack }
         : { name: "NonError", message: String(error) };
-    await this.writeJson("failure.json", record);
+    await this.writeJson(
+      "failure.json",
+      error instanceof HarnessError
+        ? { ...record, code: error.code, details: error.details, unsuppressible: error.unsuppressible }
+        : record,
+    );
   }
 }

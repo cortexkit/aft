@@ -3,7 +3,6 @@
 //! the checkout's view when the data layer is on, through the same result
 //! builders that answer from today's store.
 
-use crate::data_layer::query::READ_WAIT;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -17,6 +16,7 @@ use crate::data_layer::runtime::{DataCheckout, Fresh, SideCopyFamily};
 use crate::protocol::RawRequest;
 
 mod answer;
+pub(super) use answer::folder_readable;
 pub(super) mod scope;
 
 /// The data layer's call-graph reader.
@@ -43,7 +43,7 @@ pub(crate) enum Access {
 }
 
 /// The data layer's call graph for `ctx`'s root, once no recorded edit
-/// waits for it, or [`Access::Building`] after [`READ_WAIT`].
+/// waits for it, or [`Access::Building`] if the wait expires.
 pub(crate) fn access(ctx: &AppContext) -> Access {
     if ctx.watcher_gap_pending() && ctx.config().indexes.callgraph {
         return Access::Building;
@@ -60,7 +60,7 @@ pub(crate) fn access(ctx: &AppContext) -> Access {
 }
 
 fn fresh_graph(checkout: &DataCheckout) -> Access {
-    match checkout.fresh_view(READ_WAIT) {
+    match checkout.fresh_callgraph_view() {
         Fresh::Ready(view) => Access::Ready(view.callgraph(), view, None),
         Fresh::Building => Access::Building,
         Fresh::Failed(failure) => Access::Failed(
@@ -186,7 +186,8 @@ pub(super) fn ops_graph<'a>(
         }
     }
     let graph = match &target.side {
-        Some(side) => access_side_copy(ctx, side),
+        Some(scope::External::SideCopy(side)) => access_side_copy(ctx, side),
+        Some(scope::External::Held { reader, .. }) => access_held(reader),
         None => access(ctx),
     };
     match graph {
@@ -211,6 +212,9 @@ pub(super) fn ops_graph<'a>(
             let view = graph.view();
             for file in std::iter::once(target.path.as_path()).chain(destination) {
                 if let Some(response) = grammar_gap(req_id, view, file) {
+                    return Err(graph.answer(|| response));
+                }
+                if let Some(response) = graph.coverage_refusal(req_id, file) {
                     return Err(graph.answer(|| response));
                 }
                 if !covers(view, file) {
@@ -248,6 +252,27 @@ pub(super) fn ops_graph<'a>(
             };
             Err(index_refusal_response(req_id, operation, ctx, &access))
         }
+    }
+}
+
+fn access_held(reader: &AppContext) -> Access {
+    if !reader.config().indexes.callgraph {
+        return Access::Off;
+    }
+    let Some(checkout) = reader.project_folder_checkout() else {
+        return Access::Building;
+    };
+    match fresh_graph(&checkout) {
+        Access::Ready(graph, view, _) => Access::Ready(
+            graph,
+            view,
+            Some(Arc::new(SideCallgraph {
+                checkout,
+                read_counts: reader.session_callgraph_read_counts(),
+            })),
+        ),
+        Access::Failed(..) => Access::SideUnavailable,
+        state => state,
     }
 }
 

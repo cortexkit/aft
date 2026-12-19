@@ -18,3 +18,22 @@ Local-secret output masks are shared by the shell registries under one `App`.
 The engine gives daemon startup an existing database handle for card recovery
 only when there may be pending cards. Card recovery, approval and process
 launch remain with their respective owners.
+`aft-compress` owns shell output compression and the filter registry. `aft-index`
+owns the list-envelope surface registry and adapters, query classification
+(`query_shape`), and ONNX Runtime library pinning (`ort_pin`). `aft-net` owns
+`url_fetch`, `secret`, and `secret_proxy`. `aft-github` owns the worker-jail
+canary (`worker_jail_canary`). The engine re-exports these modules to preserve
+their public import paths; workspace callers use the owning crates directly.
+`aft-inspect` owns process-group supervision (`process`). The engine's existing
+`bash_background::process` path exposes the shell module, which re-exports
+the shared process helpers from `aft-inspect`.
+
+The engine owns `engram_catalog`, which describes the storage root for ENGRAM
+backup. Harness folder labels come from `aft-base::harness`, where cache
+location code also uses them.
+
+The engine owns the language server install coordinator and publishes the set of
+usable cache folders. `aft-lsp-install` owns installation and cache verification;
+it depends on `aft-base` and third-party crates only. Language server managers
+in `aft-inspect` consume the shared installer state without depending on the
+installer crate.

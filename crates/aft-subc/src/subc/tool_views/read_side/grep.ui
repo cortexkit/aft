@@ -1,0 +1,19 @@
+export const title = input.pattern ?? ""
+
+export const second = input.path != null ? (view.completion.folder ?? view.record.folder) ?? input.path : null
+
+export const hitsExact = (view.completion.totalHits ?? view.record.totalHits)
+
+export const hits = hitsExact ?? (view.completion.totalHitsLowerBound ?? view.record.totalHitsLowerBound)
+
+export const filesExact = (view.completion.totalFiles ?? view.record.totalFiles)
+
+export const files = filesExact ?? (view.completion.totalFilesLowerBound ?? view.record.totalFilesLowerBound)
+
+export const hitCount = FormatNumber(hits ?? 0, 0, true) + (hitsExact == null ? $W{at_least} : "") + " " + (hits == 1 && hitsExact != null ? $W{match} : $W{matches})
+
+export const fileCount = FormatNumber(files ?? 0, 0, true) + (filesExact == null ? $W{at_least} : "") + " " + (files == 1 && filesExact != null ? $W{file} : $W{files})
+
+export const ended = hitsExact == 0 ? $W{no_matches} : hits == null ? null : files == null ? hitCount : hitCount + " " + $W{in} + " " + fileCount
+
+export const warn = false

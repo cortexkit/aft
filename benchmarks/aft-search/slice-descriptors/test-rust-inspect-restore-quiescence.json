@@ -1,0 +1,12 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "slices": [
+    "rust-inspect-restored-check"
+  ],
+  "note": "Test-only flake fixes: Rust inspect restore waits for rust-analyzer quiescence; standing-root bind checkpoint ordering without a wall clock; standalone database retry test waits for the reopen. No search ranking or routing changes."
+}

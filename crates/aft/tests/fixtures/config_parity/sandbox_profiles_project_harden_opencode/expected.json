@@ -7,16 +7,18 @@
   "experimental_bash_background": true,
   "experimental_bash_compress": true,
   "experimental_bash_rewrite": true,
+  "file_access": {
+    "outside_project": "ask"
+  },
   "indexes": {
     "callgraph": true,
     "semantic": true,
     "trigram": true
   },
-  "restrict_to_project_root": false,
   "sandbox": {
     "profile": {
-      "head": "relaxed",
-      "worker": "strict"
+      "head": "credentials",
+      "worker": "standard"
     }
   }
 }

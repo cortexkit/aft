@@ -1,9 +1,6 @@
 //! Notices use the same bounded pull cache and durable store as tool records.
 
-use std::{
-    sync::TryLockError,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use super::{Writer, SENDER};
 use crate::late_result_bus::{NoticeViewsReady, NOTICE_VIEWS_READY};
@@ -123,29 +120,6 @@ async fn prepare_for_display(writer: &Writer, record: PullRecord) -> Option<Stri
     stored.then_some(id)
 }
 
-#[cfg(test)]
-async fn stage_for_display(
-    writer: &Writer,
-    record: PullRecord,
-    budget: Duration,
-) -> Option<String> {
-    let id = tokio::time::timeout(budget, prepare_for_display(writer, record))
-        .await
-        .ok()??;
-    writer
-        .store
-        .commit_awaited_notice(id.clone())
-        .await
-        .ok()?
-        .then_some(())?;
-    writer
-        .store
-        .activate_awaited_notice(id.clone())
-        .await
-        .ok()?;
-    Some(id)
-}
-
 pub(super) async fn restore_awaited() {
     let writer = SENDER.get().expect("display writer started");
     match writer.store.restore_awaited_count().await {
@@ -227,7 +201,6 @@ async fn stage_with_contention(
     if writer
         .outbox
         .try_lock()
-        .ok()
         .is_some_and(|outbox| outbox.reads.read(&id, Instant::now()).is_some())
     {
         return;
@@ -250,24 +223,18 @@ async fn stage_with_contention(
     .ok()
     .flatten()
     .unwrap_or(bytes);
-    let outbox = match writer.outbox.try_lock() {
-        Ok(outbox) => Some(outbox),
-        Err(TryLockError::WouldBlock) => {
-            // The bus publisher only sees in-memory wakes. A stored notice
-            // cannot be announced unless it enters the bounded pull cache.
-            on_contended();
-            writer.outbox.lock().ok()
-        }
-        Err(TryLockError::Poisoned(_)) => None,
-    };
-    if let Some(mut outbox) = outbox {
-        let now = Instant::now();
-        let weight = bytes.len();
-        outbox.reads.insert(id.clone(), bytes, weight, now);
-        outbox.reads.push_finished(&id, now);
-        drop(outbox);
-        crate::late_result_bus::display_committed();
-    }
+    let mut outbox = writer.outbox.try_lock().unwrap_or_else(|| {
+        // The bus publisher only sees in-memory wakes. A stored notice
+        // cannot be announced unless it enters the bounded pull cache.
+        on_contended();
+        writer.outbox.lock()
+    });
+    let now = Instant::now();
+    let weight = bytes.len();
+    outbox.reads.insert(id.clone(), bytes, weight, now);
+    outbox.reads.push_finished(&id, now);
+    drop(outbox);
+    crate::late_result_bus::display_committed();
 }
 
 #[cfg(test)]

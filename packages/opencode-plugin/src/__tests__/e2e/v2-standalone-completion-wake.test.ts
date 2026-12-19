@@ -37,7 +37,7 @@ test.skipIf(!initialBinary.binaryPath)(
         fixtureNames: [],
         bridgeOptions: { timeoutMs: 20_000, ...consumer.bridgeOptions },
         configOverrides: {
-          restrict_to_project_root: false,
+          file_access: { outside_project: "ask" },
           bash_permissions: false,
           experimental_bash_background: true,
         },

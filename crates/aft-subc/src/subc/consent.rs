@@ -32,9 +32,10 @@
 //! `{"method", "params"}` and each reply `{"result"}`; refusals arrive as
 //! module error frames carrying a code and message.
 //! - `consent.request {kind, call_key, tool, operation, paths, reason,
-//!   args_hash, pattern, head_policy?}` returns `{elicitation_id}`; repeating a
+//!   args_hash, pattern, head_policy?, require_presence?}` returns `{elicitation_id}`; repeating a
 //!   call key returns the same id. `head_policy` is sent on worker-scope asks
-//!   only, and unknown fields are refused.
+//!   only. AFT sends `require_presence: true` only when the daemon's catalog
+//!   lists `card-presence/v1` for Cingulate.
 //! - `consent.await {elicitation_id, timeout_ms}` returns the ask's record once
 //!   it leaves its pending states or the timeout (at most 120 s) passes.
 //! - `consent.withdraw {elicitation_id}` settles a pending ask as
@@ -44,12 +45,21 @@ use crate::access_policy::{
     AccessGrant, AccessOperation, AccessPolicy, AskRoute, GrantKind, HeadPolicy,
 };
 use crate::db::access_asks::{self as asks, AskKey, Permission};
+use aft_base::config::CardCheck;
 use std::future::Future;
 use std::pin::Pin;
 use subc_protocol::scope::ScopeSelector;
 
+#[cfg(any(test, feature = "test-hooks"))]
+#[path = "consent_test_hooks.rs"]
+pub(in crate::subc) mod test_hooks;
+
 #[path = "consent_expiry.rs"]
 pub(super) mod expiry;
+#[path = "card_presence.rs"]
+pub(super) mod presence;
+#[path = "sandbox_escape.rs"]
+pub(super) mod sandbox_escape;
 
 pub(super) const CINGULATE_MODULE_ID: &str = "cingulate";
 
@@ -62,7 +72,7 @@ const MAX_AWAIT: Duration = Duration::from_millis(120_000);
 /// (the shortest supported transport deadline).
 const UNDECLARED_REPLY_BUDGET: Duration = Duration::from_secs(25);
 /// Time kept back from the reply budget to run the approved call and deliver it.
-pub(super) const RERUN_MARGIN: Duration = Duration::from_secs(5);
+pub const RERUN_MARGIN: Duration = Duration::from_secs(5);
 /// Direct calls are never held longer than this, whatever their reply budget.
 const MAX_HOLD: Duration = Duration::from_secs(100);
 /// Mirrors the Basal codemode runner's ten-minute person-wait allowance;
@@ -70,7 +80,7 @@ const MAX_HOLD: Duration = Duration::from_secs(100);
 /// Basal's authoritative accounting survives restarts. This allowance resets
 /// with a fresh RunScope; pending calls fail closed as not_started on restart.
 const RUN_PERMISSION_ALLOWANCE: Duration = Duration::from_secs(10 * 60);
-const ACCESS_TIMEOUT: &str = "access_timeout";
+pub const ACCESS_TIMEOUT: &str = "access_timeout";
 
 pub(super) fn program_reply_deadline() -> Instant {
     Instant::now() + RUN_PERMISSION_ALLOWANCE + UNDECLARED_REPLY_BUDGET
@@ -117,7 +127,7 @@ async fn approved_command_started(call: &HeldCall, approval_key: &str) -> Result
 }
 
 #[derive(Default)]
-pub(super) struct RunPermissionBudget(StdMutex<RunPermissionClock>);
+pub struct RunPermissionBudget(StdMutex<RunPermissionClock>);
 
 #[derive(Default)]
 struct RunPermissionClock {
@@ -125,14 +135,14 @@ struct RunPermissionClock {
     waiting: u32,
     updated: Option<Instant>,
     calls: std::collections::HashSet<(RouteChannel, u64)>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     now: Option<Instant>,
 }
 
 impl RunPermissionClock {
     fn update(&mut self) {
         let now = Instant::now();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let now = self.now.unwrap_or(now);
         if let Some(previous) = self.updated {
             self.spent = self.spent.saturating_add(
@@ -145,7 +155,7 @@ impl RunPermissionClock {
 }
 
 impl RunPermissionBudget {
-    fn remaining(&self) -> Duration {
+    pub fn remaining(&self) -> Duration {
         let mut clock = self
             .0
             .lock()
@@ -181,8 +191,8 @@ impl RunPermissionBudget {
         }
     }
 
-    #[cfg(all(test, unix))]
-    fn advance(&self, elapsed: Duration) {
+    #[cfg(all(feature = "test-hooks", unix))]
+    pub fn advance(&self, elapsed: Duration) {
         let mut clock = self.0.lock().unwrap();
         let now = clock.now.unwrap_or_else(Instant::now);
         clock.now = Some(now + elapsed);
@@ -209,15 +219,15 @@ fn run_permission_budget(call: &HeldCall) -> Option<&Arc<RunPermissionBudget>> {
 /// How often a held call checks for cancellation, route close and scope end.
 const SIGNAL_POLL: Duration = Duration::from_millis(100);
 /// Bound on one `consent.request` or `consent.withdraw` round trip.
-const UNARY_TIMEOUT: Duration = Duration::from_secs(10);
+pub const UNARY_TIMEOUT: Duration = Duration::from_secs(10);
 /// A received answer must not depend on a second notification from Cingulate.
 const SETTLED_WAIT: Duration = Duration::from_secs(5);
-const ACCESS_RETRY_MESSAGE: &str = "The permission answer has been received but is still being applied. Retry this same call now; do not wait for another resume.";
+pub const ACCESS_RETRY_MESSAGE: &str = "The permission answer has been received but is still being applied. Retry this same call now; do not wait for another resume.";
 
 fn settled_wait_budget() -> Duration {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     {
-        let ms = tests::SETTLED_WAIT_OVERRIDE_MS.load(Ordering::SeqCst);
+        let ms = test_hooks::SETTLED_WAIT_OVERRIDE_MS.load(Ordering::SeqCst);
         if ms > 0 {
             return Duration::from_millis(ms);
         }
@@ -226,7 +236,7 @@ fn settled_wait_budget() -> Duration {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ConsentError {
+pub enum ConsentError {
     /// Cingulate or the daemon could not be reached.
     Unavailable(String),
     /// Cingulate answered with a named refusal.
@@ -237,18 +247,18 @@ pub(crate) enum ConsentError {
     ScopeGone(String),
 }
 
-pub(crate) type ConsentFuture = Pin<Box<dyn Future<Output = Result<Value, ConsentError>> + Send>>;
-pub(super) type ConsentReceipt = Box<dyn FnOnce(Value) -> ConsentFuture + Send>;
+pub type ConsentFuture = Pin<Box<dyn Future<Output = Result<Value, ConsentError>> + Send>>;
+pub type ConsentReceipt = Box<dyn FnOnce(Value) -> ConsentFuture + Send>;
 
 /// One consent method sent under the asking route's scope.
 #[derive(Clone, Debug)]
-pub(crate) struct ConsentCall {
-    pub(super) scope: ScopeSelector,
-    pub(super) project_root: PathBuf,
-    pub(super) session: String,
-    pub(super) method: &'static str,
-    pub(super) params: Value,
-    pub(super) timeout: Duration,
+pub struct ConsentCall {
+    pub scope: ScopeSelector,
+    pub project_root: PathBuf,
+    pub session: String,
+    pub method: &'static str,
+    pub params: Value,
+    pub timeout: Duration,
 }
 
 impl ConsentCall {
@@ -273,8 +283,17 @@ impl ConsentCall {
 
 /// The outbound consent channel. Production talks to Cingulate over the
 /// daemon; tests install a fake.
-pub(crate) trait ConsentTransport: Send + Sync {
+pub trait ConsentTransport: Send + Sync {
     fn call(&self, call: ConsentCall) -> ConsentFuture;
+
+    fn supports_card_presence(&self, _timeout: Duration) -> presence::CapabilityFuture {
+        Box::pin(async { false })
+    }
+
+    #[cfg(unix)]
+    fn sandbox_escape_always(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
+        Box::pin(async { false })
+    }
 
     /// Apply a reply before asynchronous transport cleanup can release or
     /// delay the held call. Simple transports have no separate cleanup phase.
@@ -295,39 +314,41 @@ pub(crate) trait ConsentTransport: Send + Sync {
 static TRANSPORT: LazyLock<StdMutex<Option<Arc<dyn ConsentTransport>>>> =
     LazyLock::new(|| StdMutex::new(None));
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 static TEST_TRANSPORT: LazyLock<StdMutex<Option<Arc<dyn ConsentTransport>>>> =
     LazyLock::new(|| StdMutex::new(None));
 
 /// Serializes tests that change the process-wide consent transport or timing overrides.
-#[cfg(test)]
-static CONSENT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[cfg(any(test, feature = "test-hooks"))]
+pub static CONSENT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-#[cfg(test)]
-pub(super) struct TestTransportGuard {
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct TestTransportGuard {
     _lock: tokio::sync::MutexGuard<'static, ()>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl TestTransportGuard {
-    pub(super) async fn lock() -> Self {
+    pub async fn lock() -> Self {
         Self {
             _lock: CONSENT_TEST_LOCK.lock().await,
         }
     }
 
+    #[cfg(test)]
     pub(super) fn blocking_lock() -> Self {
         Self {
             _lock: CONSENT_TEST_LOCK.blocking_lock(),
         }
     }
 
+    #[cfg(test)]
     pub(super) fn install(&self, transport: Arc<dyn ConsentTransport>) {
         install_test_transport(Some(transport));
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for TestTransportGuard {
     fn drop(&mut self) {
         install_test_transport(None);
@@ -335,28 +356,34 @@ impl Drop for TestTransportGuard {
 }
 
 /// Install the production transport for this process's daemon connection.
-pub(super) fn install_subc_transport(connection_file: &Path) {
+pub(super) fn install_subc_transport(connection_file: &Path, app: &aft_engine::context::App) {
     crate::secret::transport::install_connection_file(connection_file);
-    let transport: Arc<dyn ConsentTransport> = Arc::new(SharedSubcConsent(Arc::new(
-        SubcConsentTransport::new(connection_file.to_path_buf()),
-    )));
+    let daemon = Arc::new(SubcConsentTransport::new(connection_file.to_path_buf()));
+    app.install_provider_vault(aft_base::provider_vault::ProviderVault::new(
+        Arc::new(provider_vault::ClaustrumSource::new(Arc::clone(&daemon))),
+        tokio::runtime::Handle::current(),
+    ));
+    let transport: Arc<dyn ConsentTransport> = Arc::new(SharedSubcConsent(daemon));
     *TRANSPORT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&transport));
     super::secret_consent::install_subc_transport(transport);
 }
 
+#[path = "consent/provider_vault.rs"]
+mod provider_vault;
+
 /// Replace the test transport while holding `CONSENT_TEST_LOCK`. The module
 /// loop's production install never overrides it.
-#[cfg(test)]
-fn install_test_transport(transport: Option<Arc<dyn ConsentTransport>>) {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn install_test_transport(transport: Option<Arc<dyn ConsentTransport>>) {
     *TEST_TRANSPORT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = transport;
 }
 
-pub(super) fn transport() -> Option<Arc<dyn ConsentTransport>> {
-    #[cfg(test)]
+pub fn transport() -> Option<Arc<dyn ConsentTransport>> {
+    #[cfg(any(test, feature = "test-hooks"))]
     {
         let test = TEST_TRANSPORT
             .lock()
@@ -372,11 +399,11 @@ pub(super) fn transport() -> Option<Arc<dyn ConsentTransport>> {
         .clone()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 static HOLD_OVERRIDE_MS: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(test)]
-pub(super) fn set_hold_budget_for_test(budget: Option<Duration>) {
+#[cfg(feature = "test-hooks")]
+pub fn set_hold_budget_for_test(budget: Option<Duration>) {
     HOLD_OVERRIDE_MS.store(
         budget.map_or(0, |budget| budget.as_millis().max(1) as u64),
         Ordering::SeqCst,
@@ -387,8 +414,8 @@ pub(super) fn set_hold_budget_for_test(budget: Option<Duration>) {
 /// A tool that declares a reply budget is held for that budget, otherwise for
 /// the shortest client transport deadline, less a margin to run the approved
 /// call and deliver it, and never longer than 100 s.
-pub(super) fn hold_budget(declared_reply: Option<Duration>) -> Duration {
-    #[cfg(test)]
+pub fn hold_budget(declared_reply: Option<Duration>) -> Duration {
+    #[cfg(any(test, feature = "test-hooks"))]
     {
         let ms = HOLD_OVERRIDE_MS.load(Ordering::SeqCst);
         if ms > 0 {
@@ -398,7 +425,7 @@ pub(super) fn hold_budget(declared_reply: Option<Duration>) -> Duration {
     declared_hold_budget(declared_reply)
 }
 
-fn declared_hold_budget(declared_reply: Option<Duration>) -> Duration {
+pub fn declared_hold_budget(declared_reply: Option<Duration>) -> Duration {
     declared_reply
         .unwrap_or(UNDECLARED_REPLY_BUDGET)
         .saturating_sub(RERUN_MARGIN)
@@ -407,17 +434,17 @@ fn declared_hold_budget(declared_reply: Option<Duration>) -> Duration {
 
 /// Production transport over the daemon's own authenticated subc connection,
 /// as `reserved:aft`. The connection opens lazily and reopens after a failure.
-struct SubcConsentTransport {
+pub struct SubcConsentTransport {
     connection_file: PathBuf,
-    consumer: tokio::sync::Mutex<Option<Arc<subc_client_rs::SubcConsumer>>>,
-    routes: StdMutex<HashMap<ConsentRouteKey, ConsentRouteEntry>>,
+    pub consumer: tokio::sync::Mutex<Option<Arc<subc_client_rs::SubcConsumer>>>,
+    pub routes: StdMutex<HashMap<ConsentRouteKey, ConsentRouteEntry>>,
 }
 
 // subc-client-rs 0.28.0 consumer.rs: RouteKey and ScopeKey include the bind
 // identity and every selector field. Target, consumer identity, capabilities
 // and role versions are fixed for this transport's consent opens.
 #[derive(Clone, Hash, PartialEq, Eq)]
-struct ConsentRouteKey {
+pub struct ConsentRouteKey {
     project_root: PathBuf,
     harness: String,
     session: String,
@@ -427,7 +454,7 @@ struct ConsentRouteKey {
 }
 
 impl ConsentRouteKey {
-    fn new(
+    pub fn new(
         identity: &subc_protocol::BindIdentity,
         scope: &ScopeSelector,
         project_root: &Path,
@@ -445,21 +472,21 @@ impl ConsentRouteKey {
 }
 
 #[derive(Default)]
-struct ConsentRouteState {
+pub struct ConsentRouteState {
     gate: tokio::sync::Mutex<()>,
-    leases: StdMutex<HashMap<subc_client_rs::RouteHandle, usize>>,
+    pub leases: StdMutex<HashMap<subc_client_rs::RouteHandle, usize>>,
 }
 
 #[derive(Default)]
-struct ConsentRouteEntry {
+pub struct ConsentRouteEntry {
     state: Arc<ConsentRouteState>,
     users: usize,
 }
 
-struct ConsentRouteIdentity {
+pub struct ConsentRouteIdentity {
     transport: Arc<SubcConsentTransport>,
     key: ConsentRouteKey,
-    state: Arc<ConsentRouteState>,
+    pub state: Arc<ConsentRouteState>,
 }
 
 impl Drop for ConsentRouteIdentity {
@@ -510,7 +537,7 @@ impl Drop for ConsentRoute {
 }
 
 impl SubcConsentTransport {
-    fn new(connection_file: PathBuf) -> Self {
+    pub fn new(connection_file: PathBuf) -> Self {
         Self {
             connection_file,
             consumer: tokio::sync::Mutex::new(None),
@@ -528,7 +555,7 @@ impl SubcConsentTransport {
                 "the daemon has no subc module identity to ask with".into(),
             ));
         }
-        let consumer = crate::fleet_status::connect_subc_consumer(
+        let consumer = aft_base::registration::connect_consumer(
             "consent",
             &self.connection_file,
             subc_client_rs::ConsumerOptions::default(),
@@ -594,7 +621,7 @@ impl ConsentRouteIdentity {
 }
 
 impl SubcConsentTransport {
-    fn route_identity(self: &Arc<Self>, key: ConsentRouteKey) -> ConsentRouteIdentity {
+    pub fn route_identity(self: &Arc<Self>, key: ConsentRouteKey) -> ConsentRouteIdentity {
         let mut routes = self
             .routes
             .lock()
@@ -608,11 +635,11 @@ impl SubcConsentTransport {
         }
     }
 
-    async fn send(self: Arc<Self>, call: ConsentCall) -> Result<Value, ConsentError> {
+    pub async fn send(self: Arc<Self>, call: ConsentCall) -> Result<Value, ConsentError> {
         self.send_with_receipt(call, None).await
     }
 
-    async fn send_with_receipt(
+    pub async fn send_with_receipt(
         self: Arc<Self>,
         call: ConsentCall,
         receipt: Option<ConsentReceipt>,
@@ -733,7 +760,7 @@ fn sorted_keys(value: &Value) -> Value {
 /// The request envelope for one consent method: `{"method", "params"}`, compact,
 /// with sorted keys. Cingulate refuses envelopes over its size cap, so an
 /// oversized one is refused here by the same name instead of being sent.
-pub(super) fn encode(method: &str, params: &Value) -> Result<Vec<u8>, ConsentError> {
+pub fn encode(method: &str, params: &Value) -> Result<Vec<u8>, ConsentError> {
     let body = serde_json::to_vec(&sorted_keys(&json!({"method": method, "params": params})))
         .map_err(|error| ConsentError::Unavailable(error.to_string()))?;
     if body.len() > MAX_ENVELOPE_BYTES {
@@ -747,7 +774,7 @@ pub(super) fn encode(method: &str, params: &Value) -> Result<Vec<u8>, ConsentErr
 
 /// The `result` of a reply envelope `{"result": ...}`. Refusals never arrive
 /// here: Cingulate sends them as module error frames.
-pub(super) fn decode_result(bytes: &[u8]) -> Result<Value, ConsentError> {
+pub fn decode_result(bytes: &[u8]) -> Result<Value, ConsentError> {
     let envelope: Value = serde_json::from_slice(bytes)
         .map_err(|_| ConsentError::Unavailable("cingulate's reply was not JSON".into()))?;
     match envelope {
@@ -768,8 +795,52 @@ impl ConsentTransport for SharedSubcConsent {
         Box::pin(Arc::clone(&self.0).send(call))
     }
 
+    fn supports_card_presence(&self, timeout: Duration) -> presence::CapabilityFuture {
+        let transport = Arc::clone(&self.0);
+        Box::pin(async move {
+            tokio::time::timeout(timeout, async {
+                let consumer = transport.consumer().await.ok()?;
+                let catalog = consumer.catalog_list().await.ok()?;
+                Some(catalog.modules.iter().any(|module| {
+                    module.module_id == CINGULATE_MODULE_ID
+                        && module.capabilities.as_ref().is_some_and(|capabilities| {
+                            capabilities
+                                .provides
+                                .iter()
+                                .any(|name| name == presence::CAPABILITY)
+                        })
+                }))
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false)
+        })
+    }
+
     fn call_with_receipt(&self, call: ConsentCall, receipt: ConsentReceipt) -> ConsentFuture {
         Box::pin(Arc::clone(&self.0).send_with_receipt(call, Some(receipt)))
+    }
+
+    #[cfg(unix)]
+    fn sandbox_escape_always(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
+        let transport = Arc::clone(&self.0);
+        Box::pin(async move {
+            let Ok(consumer) = transport.consumer().await else {
+                return false;
+            };
+            consumer.catalog_list().await.is_ok_and(|catalog| {
+                catalog.modules.iter().any(|module| {
+                    module.is_running()
+                        && module.module_id == CINGULATE_MODULE_ID
+                        && module.capabilities.as_ref().is_some_and(|caps| {
+                            caps.provides
+                                .iter()
+                                .any(|claim| claim == sandbox_escape::ALWAYS_CAPABILITY)
+                        })
+                })
+            })
+        })
     }
 
     fn withdraw_idle(&self, id: String, timeout: Duration) -> ConsentFuture {
@@ -802,41 +873,45 @@ impl PermissionDisplay for Permission {
     fn path(&self) -> &Path {
         match self {
             Self::File(grant) => &grant.path,
-            Self::Shell { cwd, .. } => cwd,
+            Self::Shell { cwd, .. } | Self::SandboxEscape { cwd, .. } => cwd,
         }
     }
 
     fn operation(&self) -> &'static str {
         match self {
             Self::File(grant) => operation_name(grant.operation),
-            Self::Shell { .. } => "exec",
+            Self::Shell { .. } | Self::SandboxEscape { .. } => "exec",
         }
     }
 }
 
 fn requested_permission(call: &HeldCall, response: &Response) -> Option<Permission> {
+    if let Some(escape) = sandbox_escape::requested_permission(response) {
+        return Some(escape);
+    }
     if let Some(grant) = requested_ask(response) {
         return Some(Permission::File(grant));
     }
-    if call.identity.run_owner.is_none()
+    let worker_escape = access_grants::alfonso_worker(&call.identity)
+        && sandbox_escape::argument(&call.arguments).is_some();
+    if (call.identity.run_owner.is_none() && !worker_escape)
         || !matches!(call.tool.as_str(), "bash" | "powershell")
         || response.data["code"] != crate::protocol::ERROR_PERMISSION_REQUIRED
     {
         return None;
     }
-    let plan =
-        super::bash::prepare_bash_elicitation_plan(&call.arguments, &call.identity.project_root)
-            .ok()?;
+    let plan = super::bash::prepare_bash_elicitation_plan(
+        &call.arguments,
+        &call.identity.project_root,
+        worker_escape || matches!(call.identity.trust, BindTrust::Untrusted),
+    )
+    .ok()?;
     let asks = response.data.get("asks")?.as_array()?;
     let mut permissions = Vec::new();
     for ask in asks {
-        if let Some(id) = ask.get("grant_id").and_then(Value::as_str) {
-            permissions.push(id.to_owned());
-        } else {
-            let ask: crate::bash_permissions::PermissionAsk =
-                serde_json::from_value(ask.clone()).ok()?;
-            permissions.extend(super::bash::permission_grants_for_retry(&[ask]));
-        }
+        let ask: crate::bash_permissions::PermissionAsk =
+            serde_json::from_value(ask.clone()).ok()?;
+        permissions.extend(super::bash::permission_grants_for_retry(&[ask]));
     }
     if permissions.is_empty() {
         return None;
@@ -860,17 +935,17 @@ fn requested_permission(call: &HeldCall, response: &Response) -> Option<Permissi
 }
 
 /// Calls currently held on each route, so a route close can withdraw their asks.
-static HELD: LazyLock<StdMutex<HashMap<RouteChannel, Vec<Arc<AtomicBool>>>>> =
+pub static HELD: LazyLock<StdMutex<HashMap<RouteChannel, Vec<Arc<AtomicBool>>>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 /// Marks one held call on its route for the length of the hold.
-pub(super) struct RouteHold {
+pub struct RouteHold {
     route: RouteChannel,
     closed: Arc<AtomicBool>,
 }
 
 impl RouteHold {
-    pub(super) fn new(route: RouteChannel) -> Self {
+    pub fn new(route: RouteChannel) -> Self {
         let closed = Arc::new(AtomicBool::new(false));
         HELD.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -880,8 +955,21 @@ impl RouteHold {
         Self { route, closed }
     }
 
-    pub(super) fn closed(&self) -> bool {
+    pub fn closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn for_call(call: &HeldCall) -> Self {
+        if call.ledger_key.is_some() && call.identity.reply_custody() {
+            // A custody hold lasts until its ordinary expiry or an explicit
+            // stop, withdrawal, or scope end, not until the carrier rebinds.
+            Self {
+                route: call.route,
+                closed: Arc::new(AtomicBool::new(false)),
+            }
+        } else {
+            Self::new(call.route)
+        }
     }
 }
 
@@ -901,7 +989,7 @@ impl Drop for RouteHold {
 
 /// The consumer closed `route` (a Goodbye, not a transport drop or a
 /// higher-epoch rebind): every call held on it withdraws its ask.
-pub(super) fn note_route_closed(route: RouteChannel) {
+pub fn note_route_closed(route: RouteChannel) {
     if let Some(flags) = HELD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -921,7 +1009,7 @@ pub(super) fn note_route_closed(route: RouteChannel) {
 /// identities (`policy_path` on insert and on the ask), so the coverage check
 /// below compares them the same way the grant check does.
 #[derive(Clone)]
-struct LiveCoverable {
+pub struct LiveCoverable {
     key: AskKey,
     session: String,
     grant_scope: crate::db::access_grants::ScopeKey,
@@ -942,9 +1030,9 @@ struct CoveringGrant {
 
 // A persisted call key can be reused by another session. Share overlapping
 // holds only within one session, which is also the principal for withdrawal.
-type LiveCoverKey = (String, String);
+pub type LiveCoverKey = (String, String);
 
-static LIVE_COVERABLE: LazyLock<StdMutex<HashMap<LiveCoverKey, LiveCoverable>>> =
+pub static LIVE_COVERABLE: LazyLock<StdMutex<HashMap<LiveCoverKey, LiveCoverable>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 /// Removes the live entry when its last overlapping hold ends, on every return path.
@@ -1009,7 +1097,12 @@ fn track_live_coverable(call: &HeldCall, prep: &Prepared) -> LiveCoverGuard {
 /// One info line per withdrawn ask, naming the grant that covered it. The
 /// covering grant's path is logged as a hash, like every other consent grant
 /// line, so no raw path leaves the daemon in logs.
-fn log_covered_withdrawn(session: &str, withdrawn: &str, covering_ask: &str, grant: &AccessGrant) {
+pub fn log_covered_withdrawn(
+    session: &str,
+    withdrawn: &str,
+    covering_ask: &str,
+    grant: &AccessGrant,
+) {
     if !crate::logging::slog_info_enabled(module_path!()) {
         return;
     }
@@ -1154,8 +1247,14 @@ async fn try_apply_covering_grant(
     let covered: bool = tokio::task::spawn_blocking(move || {
         let conn = db.lock().ok()?;
         let scope = access_grants::policy_scope_key(&identity);
-        let grants = crate::db::access_grants::list(&conn, &scope).ok()?;
-        Some(grants.into_iter().any(|grant| {
+        let rows = crate::db::access_grants::list_for_policy(
+            &conn,
+            &scope,
+            ctx.grant_revoke_gate().hold_person(),
+            |_| false,
+        )
+        .ok()?;
+        Some(rows.grants.into_iter().any(|grant| {
             grant.operation == pending.operation && grant.covers(pending.operation, &pending.path)
         }))
     })
@@ -1246,20 +1345,20 @@ async fn try_apply_covering_grant(
 
 /// The parts of a held call the consent flow reads.
 #[derive(Clone)]
-pub(super) struct HeldCall {
-    pub(super) reply_deadline: Instant,
-    pub(super) identity: RouteIdentity,
-    pub(super) tool: String,
-    pub(super) arguments: Value,
-    pub(super) request_id: String,
-    pub(super) executor: Arc<Executor>,
-    pub(super) route: RouteChannel,
-    pub(super) corr: u64,
-    pub(super) active: ActiveToolCalls,
-    pub(super) connection_cancel: PersistentCancelSignal,
-    pub(super) drain: drain::ModuleDrainWindow,
-    pub(super) ledger_key: Option<crate::db::call_ledger::Key>,
-    pub(super) shell_claim: Option<Arc<drain::BashCallClaim>>,
+pub struct HeldCall {
+    pub reply_deadline: Instant,
+    pub identity: RouteIdentity,
+    pub tool: String,
+    pub arguments: Value,
+    pub request_id: String,
+    pub executor: Arc<Executor>,
+    pub route: RouteChannel,
+    pub corr: u64,
+    pub active: ActiveToolCalls,
+    pub connection_cancel: PersistentCancelSignal,
+    pub drain: drain::ModuleDrainWindow,
+    pub ledger_key: Option<crate::db::call_ledger::Key>,
+    pub shell_claim: Option<Arc<drain::BashCallClaim>>,
 }
 
 pub(super) async fn persist_permission_hold(call: &HeldCall) -> Result<(), String> {
@@ -1282,7 +1381,7 @@ pub(super) async fn persist_permission_hold(call: &HeldCall) -> Result<(), Strin
 }
 
 /// What a held call does after its ask was handled.
-enum Hold {
+pub enum Hold {
     /// Run the call again with these capabilities. `claim` owns call-bound
     /// approvals until the call finishes; saved scope grants need no claim.
     Run {
@@ -1309,11 +1408,12 @@ struct SharedReply {
 }
 
 /// Tracks only overlapping dispatches, not a cache of reusable approvals.
-struct SettlementFlight {
+pub struct SettlementFlight {
     root: PathBuf,
     session: String,
     binding: Value,
-    key: AskKey,
+    pub key: AskKey,
+    card_check: CardCheck,
     member: Arc<()>,
     group: Arc<SettlementGroup>,
 }
@@ -1329,10 +1429,10 @@ struct SettlementGroup {
 static SETTLEMENT_FLIGHTS: LazyLock<StdMutex<Vec<std::sync::Weak<SettlementFlight>>>> =
     LazyLock::new(|| StdMutex::new(Vec::new()));
 
-struct SettlementOwner(Arc<SettlementFlight>);
+pub struct SettlementOwner(pub Arc<SettlementFlight>);
 
 impl SettlementOwner {
-    fn new(call: &HeldCall) -> Self {
+    pub fn new(call: &HeldCall) -> Self {
         let mut flight = SettlementFlight {
             root: call.identity.root.clone().into(),
             session: call.identity.session.clone(),
@@ -1341,6 +1441,7 @@ impl SettlementOwner {
                 scope: access_grants::scope_key(&call.identity),
                 args_hash: args_hash(&call.identity, &call.tool, &call.arguments),
             },
+            card_check: call.card_check().unwrap_or_default(),
             member: Arc::new(()),
             group: Arc::new(SettlementGroup {
                 owner: StdMutex::new(None),
@@ -1350,9 +1451,9 @@ impl SettlementOwner {
         };
         let mut flights = SETTLEMENT_FLIGHTS.lock().unwrap();
         let retain_overlap = true;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let retain_overlap =
-            retain_overlap && tests::SETTLED_GROUP_RETENTION_ENABLED.load(Ordering::SeqCst);
+            retain_overlap && test_hooks::SETTLED_GROUP_RETENTION_ENABLED.load(Ordering::SeqCst);
         if retain_overlap {
             if let Some(other) = flights
                 .iter()
@@ -1362,6 +1463,7 @@ impl SettlementOwner {
                         && other.session == flight.session
                         && other.binding == flight.binding
                         && other.key == flight.key
+                        && other.card_check == flight.card_check
                     // A published group belongs to calls that overlapped it; a call that
                     // arrives after publication needs its own approval.
                     && other.group.done.borrow().is_none()
@@ -1417,8 +1519,8 @@ impl SettlementFlight {
 
     /// Elect one application owner even if two open awaits receive the answer.
     fn other_settled(self: &Arc<Self>, receiving: bool) -> Option<Arc<SettlementGroup>> {
-        #[cfg(test)]
-        if !tests::SETTLED_JOIN_ENABLED.load(Ordering::SeqCst) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if !test_hooks::SETTLED_JOIN_ENABLED.load(Ordering::SeqCst) {
             return None;
         }
         let mut owner = self.group.owner.lock().unwrap();
@@ -1447,8 +1549,8 @@ impl SettlementGroup {
         route_hold: &RouteHold,
     ) -> Option<(Response, Option<String>)> {
         let mut done = self.done.subscribe();
-        #[cfg(test)]
-        tests::settled_waiter_joined();
+        #[cfg(any(test, feature = "test-hooks"))]
+        test_hooks::settled_waiter_joined();
         let wait = settled_wait_budget().min(
             call.reply_deadline
                 .saturating_duration_since(Instant::now()),
@@ -1497,7 +1599,7 @@ impl SettlementGroup {
 /// Keep ownership of an approval from the blocking claim through its rerun.
 /// Cancellation consumes an unused claim; hold expiry can return a one-time
 /// answer to its original ask so an identical retry does not need approval again.
-struct ClaimedAsk {
+pub struct ClaimedAsk {
     db: Arc<StdMutex<crate::db::TrackedConnection>>,
     key: AskKey,
     holder: String,
@@ -1524,7 +1626,7 @@ impl ClaimedAsk {
                         &holder,
                         &original.call_key,
                         Some(&elicitation),
-                        &original.request,
+                        &sandbox_escape::stored_request(&original.request),
                         &original.grant,
                     ),
                     None => asks::consume(&conn, &key, &holder),
@@ -1565,7 +1667,7 @@ impl Drop for ClaimedAsk {
 /// check asks. `first` is the call's first response; `rerun` runs it again
 /// with approved capabilities installed. Returns the final response with its
 /// formatted text when the run produced one, or `None` when nobody waits.
-pub(super) async fn run_with_consent<F, Fut>(
+pub async fn run_with_consent<F, Fut>(
     call: HeldCall,
     first: (Response, String),
     rerun: F,
@@ -1609,6 +1711,7 @@ where
     let owner = SettlementOwner::new(&call);
     let result = run_held(&call, grant, rerun, &owner.0).await;
     owner.complete(&result);
+    sandbox_escape::complete(&call, result.as_ref()).await;
     result
 }
 
@@ -1622,11 +1725,15 @@ where
     F: FnMut(AskRoute, Vec<String>) -> Fut,
     Fut: Future<Output = Option<(Response, String)>>,
 {
-    let route_hold = RouteHold::new(call.route);
-    if let Some(other) = flight.other_settled(false) {
-        return other.result(call, &grant, &route_hold).await;
+    let route_hold = RouteHold::for_call(&call);
+    if call.card_check() == Some(flight.card_check) {
+        if let Some(other) = flight.other_settled(false) {
+            return other.result(call, &grant, &route_hold).await;
+        }
     }
-    let deadline = (Instant::now() + hold_budget(None)).min(
+    let deadline = (Instant::now()
+        + sandbox_escape::hold_budget(&grant).unwrap_or_else(|| hold_budget(None)))
+    .min(
         call.reply_deadline
             .checked_sub(RERUN_MARGIN)
             .unwrap_or_else(Instant::now),
@@ -1659,7 +1766,8 @@ where
                 let shell: Vec<String> = once
                     .iter()
                     .flat_map(|permission| match permission {
-                        Permission::Shell { permissions, .. } => permissions.clone(),
+                        Permission::Shell { permissions, .. }
+                        | Permission::SandboxEscape { permissions, .. } => permissions.clone(),
                         Permission::File(_) => Vec::new(),
                     })
                     .collect();
@@ -1669,11 +1777,13 @@ where
                     }
                     return Some((unavailable_answer(call, &approved, &error), None));
                 }
+                #[cfg(any(unix, windows))]
+                sandbox_escape::approve_worker_grant(call, &approved);
                 let once = once
                     .into_iter()
                     .filter_map(|permission| match permission {
                         Permission::File(grant) => Some(grant),
-                        Permission::Shell { .. } => None,
+                        Permission::Shell { .. } | Permission::SandboxEscape { .. } => None,
                     })
                     .collect();
                 let running = rerun(
@@ -1717,6 +1827,22 @@ where
                 };
                 match requested_permission(call, &response) {
                     Some(next) => {
+                        if call.identity.run_owner.is_some()
+                            && matches!(approved, Permission::Shell { .. })
+                            && sandbox_escape::is_escape(&next)
+                        {
+                            // The ledger recorded the scanner-approved dispatch as
+                            // started (DispatchStarted), but it asked for escape
+                            // approval without launching a shell. Put the call back
+                            // in Prepared so it can accept the next approval or
+                            // be withdrawn if the run ends while waiting.
+                            if let Err(error) = persist_permission_hold(call).await {
+                                if let Some(claim) = holder.take() {
+                                    claim.clear().await;
+                                }
+                                return Some((unavailable_answer(call, &next, &error), None));
+                            }
+                        }
                         // A new outside path has its own unanswered question.
                         flight.group.settled.store(false, Ordering::SeqCst);
                         grant = next;
@@ -1756,7 +1882,7 @@ fn consent_path_representable(path: &Path) -> bool {
         .is_some_and(|path| path.starts_with('/') && !path.contains('\0'))
 }
 
-async fn with_db<T: Send + 'static>(
+pub async fn with_db<T: Send + 'static>(
     call: &HeldCall,
     work: impl FnOnce(&rusqlite::Connection, &AppContext) -> rusqlite::Result<T> + Send + 'static,
 ) -> Result<T, String> {
@@ -1771,7 +1897,7 @@ const POISONED: &str = "aft.db mutex is poisoned";
 
 /// Run `work` on a blocking thread with the aft.db handle unlocked, for work
 /// that takes the lock itself, possibly more than once.
-async fn with_db_handle<T: Send + 'static>(
+pub async fn with_db_handle<T: Send + 'static>(
     call: &HeldCall,
     work: impl FnOnce(&std::sync::Mutex<crate::db::TrackedConnection>, &AppContext) -> Result<T, String>
         + Send
@@ -1792,22 +1918,26 @@ async fn with_db_handle<T: Send + 'static>(
 
 /// One ask ready to send.
 #[derive(Clone)]
-struct Prepared {
-    key: AskKey,
-    call_key: String,
-    reused_file_card: bool,
-    request: Value,
-    selector: ScopeSelector,
-    grant: Permission,
+pub struct Prepared {
+    pub key: AskKey,
+    pub call_key: String,
+    pub reused_file_card: bool,
+    pub request: Value,
+    pub selector: ScopeSelector,
+    pub grant: Permission,
+    head_request: Option<sandbox_escape::head_route::RequestOrigin>,
 }
 
-enum Prep {
+pub enum Prep {
     Ask(Prepared),
     /// Another dispatch of the same call is running with this call's approvals.
     Busy,
+    /// The process that owned the offered escape token is gone.
+    #[cfg(unix)]
+    LostEscape,
 }
 
-pub(super) fn selector(stamp: &subc_protocol::scope::ScopeStamp) -> ScopeSelector {
+pub fn selector(stamp: &subc_protocol::scope::ScopeStamp) -> ScopeSelector {
     ScopeSelector::new(
         stamp.owner.clone(),
         stamp.scope_ref.clone(),
@@ -1822,9 +1952,18 @@ fn operation_name(operation: AccessOperation) -> &'static str {
     }
 }
 
+impl HeldCall {
+    pub(super) fn card_check(&self) -> Option<CardCheck> {
+        // A held call can outlive the configuration it was dispatched with.
+        self.executor
+            .actor_context(&self.identity.root)
+            .map(|ctx| ctx.config_unpinned().approvals.card_check)
+    }
+}
+
 /// The ask's identity: tool, canonical arguments, resolved cwd, and the asking
 /// scope at its epoch. A changed cwd or epoch is a different ask.
-fn args_hash(identity: &RouteIdentity, tool: &str, arguments: &Value) -> String {
+pub fn args_hash(identity: &RouteIdentity, tool: &str, arguments: &Value) -> String {
     let stamp = identity.scope.as_ref();
     cortexkit_role_tool_provider::catalog::composition_digest(&json!({
         "tool": tool,
@@ -1848,22 +1987,45 @@ fn with_head_policy<T, R>(
     db: &std::sync::Mutex<crate::db::TrackedConnection>,
     ctx: &AppContext,
     identity: &RouteIdentity,
-    needed: bool,
+    requested: Option<&AccessGrant>,
     check: impl Fn(Option<AccessPolicy>) -> R,
     commit: impl FnOnce(&rusqlite::Connection, R) -> rusqlite::Result<T>,
 ) -> Result<T, String> {
     let storage = ctx.storage_dir();
+    let gate = ctx.grant_revoke_gate();
+    let waited = std::cell::Cell::new(false);
+    let timed_out = std::cell::Cell::new(false);
     access_grants::resolve_unlocked(
         db,
         |conn| {
-            if needed {
-                access_grants::consent_head_snapshot(conn, identity)
-                    .map_err(|error| error.to_string())
+            if let Some(requested) = requested {
+                access_grants::consent_head_snapshot(
+                    conn,
+                    identity,
+                    timed_out.get() || gate.hold_person(),
+                    requested,
+                )
+                .map_err(|error| error.to_string())
             } else {
                 Ok(access_grants::HeadSnapshot::default())
             }
         },
-        |head| check(head.resolve(&storage)),
+        |head| {
+            let policy = head.resolve(&storage);
+            if head.person_could_cover()
+                && requested
+                    .is_some_and(|grant| head_policy(policy.as_ref(), grant) != HeadPolicy::Allow)
+                && !waited.replace(true)
+            {
+                timed_out
+                    .set(!gate.wait_for_drain(
+                        crate::bounded_io::current().map(|budget| budget.deadline),
+                    ));
+                // resolve_unlocked re-reads after a drain and discards this result
+                // if the stored authority changed. A timeout uses the ungated copy.
+            }
+            check(policy)
+        },
         |conn, checked| commit(conn, checked).map_err(|error| error.to_string()),
         || POISONED.to_string(),
     )
@@ -1880,7 +2042,7 @@ pub(super) fn new_call_key() -> String {
 /// on disk with the aft.db lock released; the ask's records are read and
 /// written under the lock.
 #[allow(clippy::too_many_arguments)]
-fn prepare(
+pub fn prepare(
     db: &std::sync::Mutex<crate::db::TrackedConnection>,
     ctx: &AppContext,
     identity: &RouteIdentity,
@@ -1901,7 +2063,7 @@ fn prepare(
         db,
         ctx,
         identity,
-        worker,
+        worker.then_some(grant),
         |head| head,
         |conn, head| {
             prepare_locked(
@@ -1913,6 +2075,7 @@ fn prepare(
                 grant,
                 directory_scope,
                 own_holder,
+                ctx.config_unpinned().approvals.card_check,
             )
         },
     )
@@ -1930,6 +2093,7 @@ fn prepare_locked(
     grant: &AccessGrant,
     directory_scope: &AccessGrant,
     own_holder: Option<&str>,
+    card_check: CardCheck,
 ) -> rusqlite::Result<Prep> {
     let stamp = identity
         .scope
@@ -1943,7 +2107,10 @@ fn prepare_locked(
     if let Some(record) = asks::get(conn, &key)? {
         if let (Some(call_key), Some(request), Some(pending)) = (
             record.call_key.clone(),
-            record.request.clone(),
+            record
+                .request
+                .clone()
+                .filter(|request| presence::matches(request, card_check)),
             record.pending.clone(),
         ) {
             // Re-send the ask under the call key it was first sent with, so
@@ -1956,12 +2123,13 @@ fn prepare_locked(
                 request,
                 selector,
                 grant: pending,
+                head_request: None,
             }));
         }
         if record.holder_is_live() && record.holder.as_deref() != own_holder {
             return Ok(Prep::Busy);
         }
-        if !record.holder_is_live() {
+        if record.call_key.is_none() && !record.holder_is_live() {
             // Approvals claimed by a process that has since ended are not
             // reused: the earlier call may or may not have run.
             asks::discard(conn, &key)?;
@@ -1988,7 +2156,7 @@ fn prepare_locked(
         _ => None,
     };
     let path = grant.path.to_string_lossy();
-    let request = request_params(
+    let mut request = request_params(
         &call_key,
         tool,
         operation_name(grant.operation),
@@ -1998,6 +2166,7 @@ fn prepare_locked(
         &pattern(&scope_grant),
         head.map(head_policy_name),
     );
+    presence::set(&mut request, card_check);
     asks::open(
         conn,
         &key,
@@ -2014,6 +2183,7 @@ fn prepare_locked(
         request,
         selector,
         grant: Permission::File(grant.clone()),
+        head_request: None,
     }))
 }
 
@@ -2024,8 +2194,12 @@ fn prepare_shell(
     arguments: &Value,
     permission: &Permission,
     own_holder: Option<&str>,
+    card_check: CardCheck,
 ) -> rusqlite::Result<Prep> {
-    let stamp = identity.scope.as_ref().expect("a program has a run stamp");
+    let stamp = identity
+        .scope
+        .as_ref()
+        .expect("shell consent requires a scope stamp");
     let key = AskKey {
         scope: access_grants::scope_key(identity),
         args_hash: args_hash(identity, tool, arguments),
@@ -2034,7 +2208,10 @@ fn prepare_shell(
     if let Some(record) = asks::get(conn, &key)? {
         if let (Some(call_key), Some(request), Some(grant)) = (
             record.call_key.clone(),
-            record.request.clone(),
+            record
+                .request
+                .clone()
+                .filter(|request| presence::matches(request, card_check)),
             record.pending.clone(),
         ) {
             return Ok(Prep::Ask(Prepared {
@@ -2044,12 +2221,13 @@ fn prepare_shell(
                 request,
                 selector,
                 grant,
+                head_request: None,
             }));
         }
         if record.holder_is_live() && record.holder.as_deref() != own_holder {
             return Ok(Prep::Busy);
         }
-        if !record.holder_is_live() {
+        if record.call_key.is_none() && !record.holder_is_live() {
             asks::discard(conn, &key)?;
         }
     }
@@ -2068,6 +2246,7 @@ fn prepare_shell(
         None,
     );
     request["command"] = json!(command);
+    presence::set(&mut request, card_check);
     asks::open_permission(
         conn,
         &key,
@@ -2084,15 +2263,16 @@ fn prepare_shell(
         request,
         selector,
         grant: permission.clone(),
+        head_request: None,
     }))
 }
 
 const READ_TREE_SCOPE_REASON: &str = "Allow scope: read-only access for all AFT read tools within the directory tree rooted at {path}. Protected paths remain denied.";
-const READ_FILE_SCOPE_REASON: &str = "Allow scope: read-only access for all AFT read tools to the displayed file only. Protected paths remain denied.";
-const WRITE_TREE_SCOPE_REASON: &str = "Allow scope: read/write access for all AFT file tools within the displayed directory tree. Protected paths remain denied.";
+pub const READ_FILE_SCOPE_REASON: &str = "Allow scope: read-only access for all AFT read tools to the displayed file only. Protected paths remain denied.";
+pub const WRITE_TREE_SCOPE_REASON: &str = "Allow scope: read/write access for all AFT file tools within the displayed directory tree. Protected paths remain denied.";
 const WRITE_FILE_SCOPE_REASON: &str = "Allow scope: read/write access for all AFT file tools to the displayed file only. Protected paths remain denied.";
 
-fn scope_reason(grant: &AccessGrant) -> String {
+pub fn scope_reason(grant: &AccessGrant) -> String {
     match (grant.operation, grant.kind) {
         (AccessOperation::Read, GrantKind::Subtree) => {
             let budget = 160 - READ_TREE_SCOPE_REASON.replace("{path}", "").chars().count();
@@ -2105,7 +2285,7 @@ fn scope_reason(grant: &AccessGrant) -> String {
     }
 }
 
-fn scope_reason_path(path: &Path, homes: &[PathBuf], budget: usize) -> String {
+pub fn scope_reason_path(path: &Path, homes: &[PathBuf], budget: usize) -> String {
     let displayed = super::permissions::display_path(path, homes);
     if displayed.chars().count() <= budget {
         return displayed;
@@ -2155,10 +2335,7 @@ fn scope_reason_path(path: &Path, homes: &[PathBuf], budget: usize) -> String {
 
 pub(crate) use crate::access_policy::directory_scope;
 use crate::access_policy::directory_scope::worker_read_scope;
-#[cfg(test)]
-use crate::access_policy::directory_scope::*;
-
-async fn scope_before_db(grant: &AccessGrant, worker: bool) -> AccessGrant {
+pub async fn scope_before_db(grant: &AccessGrant, worker: bool) -> AccessGrant {
     let probing = grant.clone();
     // A bounded helper still waits for its deadline. Keep that wait off the
     // async executor and outside the database mutex used for head-policy checks.
@@ -2175,7 +2352,7 @@ async fn scope_before_db(grant: &AccessGrant, worker: bool) -> AccessGrant {
 
 /// Settle the persisted card, not a fresh probe that can time out minutes after
 /// the directory was offered. Older file-only cards must stay file-only.
-fn advertised_scope(prep: &Prepared) -> Option<AccessGrant> {
+pub fn advertised_scope(prep: &Prepared) -> Option<AccessGrant> {
     let grant = prep.grant.file()?;
     if prep.request.get("kind").and_then(Value::as_str) != Some("tool_permission")
         || prep.request.get("operation").and_then(Value::as_str)
@@ -2213,7 +2390,7 @@ fn advertised_scope(prep: &Prepared) -> Option<AccessGrant> {
 
 /// The display pattern Cingulate shows for the capability an answer grants:
 /// the path itself, or `<path>/**` for a whole directory tree.
-fn pattern(grant: &AccessGrant) -> String {
+pub fn pattern(grant: &AccessGrant) -> String {
     let path = grant.path.to_string_lossy();
     match grant.kind {
         GrantKind::File => path.into_owned(),
@@ -2221,14 +2398,14 @@ fn pattern(grant: &AccessGrant) -> String {
     }
 }
 
-enum ConsentEvent<'a> {
+pub enum ConsentEvent<'a> {
     Filed { tool: &'a str, epoch: u64 },
     Settled(&'a Settlement),
     Granted { epoch: u64 },
     CoveredByGrant,
 }
 
-fn log_consent(session: &str, event: ConsentEvent<'_>, ask: &str, grant: &Permission) {
+pub fn log_consent(session: &str, event: ConsentEvent<'_>, ask: &str, grant: &Permission) {
     if !crate::logging::slog_info_enabled(module_path!()) {
         return;
     }
@@ -2243,7 +2420,7 @@ fn log_consent(session: &str, event: ConsentEvent<'_>, ask: &str, grant: &Permis
             kind: GrantKind::Subtree,
             ..
         }) => "subtree",
-        Permission::Shell { .. } => "shell",
+        Permission::Shell { .. } | Permission::SandboxEscape { .. } => "shell",
     };
     // Attribute only this emission; consent work may run on async or blocking
     // workers whose thread-local logging context belongs to an earlier call.
@@ -2288,7 +2465,7 @@ fn head_policy_name(policy: HeadPolicy) -> &'static str {
 /// since it refuses unknown ones. Shell requests additionally supply `command`
 /// and use the `exec` operation; they never create filesystem capabilities.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn request_params(
+pub fn request_params(
     call_key: &str,
     tool: &str,
     operation: &str,
@@ -2316,7 +2493,7 @@ pub(super) fn request_params(
 
 /// Cingulate's answer as AFT applies it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Settlement {
+pub enum Settlement {
     Pending,
     Allow { scope: bool, by_user: bool },
     Deny { note: Option<String> },
@@ -2328,7 +2505,7 @@ fn malformed(what: &str) -> ConsentError {
 }
 
 /// The id in a `consent.request` result `{"elicitation_id": "acc_..."}`.
-pub(super) fn decode_elicitation_id(result: &Value) -> Result<String, ConsentError> {
+pub fn decode_elicitation_id(result: &Value) -> Result<String, ConsentError> {
     result
         .as_object()
         .filter(|object| object.len() == 1)
@@ -2345,7 +2522,10 @@ pub(super) fn decode_elicitation_id(result: &Value) -> Result<String, ConsentErr
 /// head's, so `finish` checks again that the head itself still holds the
 /// access. `refused:<code>` (withdrawn, head gone) grants nothing, and the held
 /// call ends with that `<code>` as its error code.
-pub(super) fn decode_record(record: &Value) -> Result<Settlement, ConsentError> {
+pub fn decode_record(record: &Value) -> Result<Settlement, ConsentError> {
+    if record.get("kind").and_then(Value::as_str) == Some("sandbox_escape") {
+        return sandbox_escape::decode_record(record);
+    }
     if record.get("kind").and_then(Value::as_str) == Some("macos_permission") {
         return Err(ConsentError::Refused {
             code: "access_informational".into(),
@@ -2392,7 +2572,7 @@ fn answer(call: &HeldCall, code: &str, message: String, prep_grant: &Permission)
     Response::error_with_data(&call.request_id, code, message, json!({"ask": prep_grant}))
 }
 
-fn pending_answer(call: &HeldCall, grant: &Permission) -> Response {
+pub fn pending_answer(call: &HeldCall, grant: &Permission) -> Response {
     let recipient = if access_grants::alfonso_worker(&call.identity) {
         "your head"
     } else {
@@ -2416,6 +2596,9 @@ fn retry_answer(call: &HeldCall, grant: &Permission) -> Response {
 }
 
 fn unavailable_answer(call: &HeldCall, grant: &Permission, detail: &str) -> Response {
+    if sandbox_escape::is_escape(grant) {
+        return sandbox_escape::unavailable_answer(call);
+    }
     answer(
         call,
         "access_unavailable",
@@ -2428,7 +2611,15 @@ fn unavailable_answer(call: &HeldCall, grant: &Permission, detail: &str) -> Resp
     )
 }
 
-fn refused_answer(call: &HeldCall, grant: &Permission, code: &str, note: Option<&str>) -> Response {
+pub fn refused_answer(
+    call: &HeldCall,
+    grant: &Permission,
+    code: &str,
+    note: Option<&str>,
+) -> Response {
+    if sandbox_escape::is_escape(grant) {
+        return sandbox_escape::refused_answer(call, code);
+    }
     let target = format!("{} {}", grant.operation(), grant.path().display());
     let message = match code {
         "access_declined" => match note {
@@ -2516,6 +2707,7 @@ fn consent_call(
 }
 
 async fn withdraw(call: &HeldCall, prep: &Prepared, elicitation: &str) {
+    sandbox_escape::refuse_token(call, &prep.grant);
     if let Some(transport) = transport() {
         if let Err(error) = transport
             .call(consent_call(
@@ -2529,54 +2721,64 @@ async fn withdraw(call: &HeldCall, prep: &Prepared, elicitation: &str) {
         {
             log::warn!("consent.withdraw failed for {elicitation}: {error:?}");
         }
-        if call.identity.run_owner.is_some() {
+        if call.identity.run_owner.is_some()
+            && call
+                .card_check()
+                .is_some_and(|check| presence::matches(&prep.request, check))
+        {
             // An ended run can retrieve only an existing ask. Re-send its
             // original key to settle a racing answer, never to resume work or
             // install grants after withdrawal.
-            if let Ok(reply) = transport
-                .call(consent_call(
+            if let Ok(id) = presence::file(
+                &*transport,
+                consent_call(
                     call,
                     prep,
                     "consent.request",
                     prep.request.clone(),
                     UNARY_TIMEOUT,
-                ))
-                .await
+                ),
+            )
+            .await
             {
-                if let Ok(id) = decode_elicitation_id(&reply) {
-                    if let Ok(record) = transport
-                        .call(consent_call(
-                            call,
-                            prep,
-                            "consent.await",
-                            json!({"elicitation_id": id, "timeout_ms": 0}),
-                            UNARY_TIMEOUT,
-                        ))
-                        .await
-                    {
-                        if let Ok(settled) = decode_record(&record) {
-                            log_consent(
-                                &call.identity.session,
-                                ConsentEvent::Settled(&settled),
-                                &id,
-                                &prep.grant,
-                            );
-                        }
+                if let Ok(record) = transport
+                    .call(consent_call(
+                        call,
+                        prep,
+                        "consent.await",
+                        json!({"elicitation_id": id, "timeout_ms": 0}),
+                        UNARY_TIMEOUT,
+                    ))
+                    .await
+                {
+                    if let Ok(settled) = decode_record(&record) {
+                        log_consent(
+                            &call.identity.session,
+                            ConsentEvent::Settled(&settled),
+                            &id,
+                            &prep.grant,
+                        );
                     }
                 }
             }
         }
     }
-    let key = prep.key.clone();
-    let _ = with_db(call, move |conn, _| asks::discard(conn, &key).map(|_| ())).await;
+    discard(call, prep).await;
 }
 
 async fn discard(call: &HeldCall, prep: &Prepared) {
+    sandbox_escape::refuse_token(call, &prep.grant);
+    // A retry after changing approvals.card_check can replace an open card for
+    // the same arguments. Settling the old card must not delete its replacement.
     let key = prep.key.clone();
-    let _ = with_db(call, move |conn, _| asks::discard(conn, &key).map(|_| ())).await;
+    let call_key = prep.call_key.clone();
+    let _ = with_db(call, move |conn, _| {
+        expiry::discard_card(conn, &key, &call_key)
+    })
+    .await;
 }
 
-async fn hold(
+pub async fn hold(
     call: &HeldCall,
     grant: Permission,
     deadline: Instant,
@@ -2617,6 +2819,20 @@ async fn hold(
         ),
         None => None,
     };
+    #[cfg(unix)]
+    let advertised_always = if sandbox_escape::is_escape(&asked) {
+        if let Some(transport) = sandbox_escape::card_transport() {
+            tokio::time::timeout(UNARY_TIMEOUT, transport.sandbox_escape_always())
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    #[cfg(not(unix))]
+    let advertised_always = false;
     let prepared = with_db_handle(call, move |db, ctx| match &asked {
         Permission::File(grant) => prepare(
             db,
@@ -2628,6 +2844,20 @@ async fn hold(
             directory_scope.as_ref().expect("file scope was probed"),
             own_holder.as_deref(),
         ),
+        Permission::SandboxEscape { .. } => {
+            let conn = db.lock().map_err(|error| error.to_string())?;
+            sandbox_escape::prepare(
+                &conn,
+                &identity,
+                &tool,
+                &arguments,
+                &asked,
+                own_holder.as_deref(),
+                ctx.config_unpinned().approvals.card_check,
+                Some((ctx, advertised_always)),
+            )
+            .map_err(|error| error.to_string())
+        }
         Permission::Shell { .. } => {
             let conn = db.lock().map_err(|error| error.to_string())?;
             prepare_shell(
@@ -2637,6 +2867,7 @@ async fn hold(
                 &arguments,
                 &asked,
                 own_holder.as_deref(),
+                ctx.config_unpinned().approvals.card_check,
             )
             .map_err(|error| error.to_string())
         }
@@ -2644,8 +2875,15 @@ async fn hold(
     .await;
     let prep = match prepared {
         Ok(Prep::Ask(prep)) => prep,
+        #[cfg(unix)]
+        Ok(Prep::LostEscape) => {
+            return Hold::Answer(sandbox_escape::unavailable_answer(call));
+        }
         Ok(Prep::Busy) => {
-            return match flight.other_settled(false) {
+            let other = (call.card_check() == Some(flight.card_check))
+                .then(|| flight.other_settled(false))
+                .flatten();
+            return match other {
                 Some(other) => match other.result(call, &grant, route_hold).await {
                     Some(result) => Hold::Shared(result),
                     None => Hold::Abandoned,
@@ -2660,7 +2898,26 @@ async fn hold(
     if let Some(waiting) = waiting.as_mut() {
         waiting.remember(call, &prep);
     }
-    let Some(transport) = transport() else {
+    sandbox_escape::track(call, &prep);
+    // A worker's escape may go to its head before the person's card.
+    if let Some(answered) = sandbox_escape::head_route::ask(call, &prep, deadline, route_hold).await
+    {
+        return answered;
+    }
+    let transport = if sandbox_escape::is_escape(&prep.grant) {
+        sandbox_escape::card_transport()
+    } else {
+        transport()
+    };
+    let Some(transport) = transport else {
+        if presence::required(&prep.request) {
+            return Hold::Answer(answer(
+                call,
+                "access_unavailable",
+                presence::FILING_REFUSAL.into(),
+                &prep.grant,
+            ));
+        }
         return Hold::Answer(unavailable_answer(
             call,
             &prep.grant,
@@ -2670,17 +2927,31 @@ async fn hold(
     // Register before sending: a sibling's folder answer can arrive while
     // Cingulate is still returning this request's elicitation id.
     let live = track_live_coverable(call, &prep);
-    let reply = transport
-        .call(consent_call(
+    let reply = presence::file(
+        &*transport,
+        consent_call(
             call,
             &prep,
             "consent.request",
             prep.request.clone(),
             UNARY_TIMEOUT,
-        ))
-        .await;
-    let elicitation = match reply.and_then(|reply| decode_elicitation_id(&reply)) {
+        ),
+    )
+    .await;
+    let elicitation = match reply {
         Ok(elicitation) => elicitation,
+        Err(error) if presence::required(&prep.request) => {
+            // Keep the body on an uncertain filing so a retry uses the same key.
+            if matches!(error, ConsentError::Refused { code, .. } if code != "access_unavailable") {
+                discard(call, &prep).await;
+            }
+            return Hold::Answer(answer(
+                call,
+                "access_unavailable",
+                presence::FILING_REFUSAL.into(),
+                &prep.grant,
+            ));
+        }
         Err(error) => return failed(call, &prep, error).await,
     };
     log_consent(
@@ -2704,6 +2975,8 @@ async fn hold(
     if let Some((covered, covering)) = live.record_elicitation(&elicitation) {
         withdraw_covered_ask(&covered, &covering).await;
     }
+    sandbox_escape::note_filed(call, &prep, &elicitation).await;
+    sandbox_escape::watch_offer(call, &prep, &elicitation, Arc::clone(&transport));
     // Await at least once, even with no budget left, so an ask that already
     // settled (a retry after the answer) is applied rather than parked.
     let mut first = true;
@@ -2714,6 +2987,10 @@ async fn hold(
             return Hold::Answer(refused_answer(call, &prep.grant, ACCESS_TIMEOUT, None));
         }
         if now >= deadline && !first {
+            if sandbox_escape::is_escape(&prep.grant) {
+                withdraw(call, &prep, &elicitation).await;
+                return Hold::Answer(sandbox_escape::expired_answer(call));
+            }
             park(call, &prep, &elicitation);
             if let Some(waiting) = waiting.take() {
                 waiting.finish().await;
@@ -2742,11 +3019,20 @@ async fn hold(
             ),
             Box::new(move |record| {
                 Box::pin(async move {
-                    if let Ok(settled) = decode_record(&record) {
-                        if settled != Settlement::Pending {
+                    if let Ok(decoded) =
+                        sandbox_escape::decode_for_prep(&receipt_prep, &record, &ask_id)
+                    {
+                        if decoded.0 != Settlement::Pending {
                             receipt_settled.store(true, Ordering::SeqCst);
-                            if let Some(other) = receipt_flight.other_settled(true) {
-                                let route_hold = RouteHold::new(receipt_call.route);
+                            let check = receipt_call.card_check().unwrap_or_default();
+                            let other = (check == receipt_flight.card_check
+                                && presence::matches(&receipt_prep.request, check)
+                                && (!matches!(decoded.0, Settlement::Allow { .. })
+                                    || presence::accepts(&receipt_prep.request, &record, check)))
+                            .then(|| receipt_flight.other_settled(true))
+                            .flatten();
+                            if let Some(other) = other {
+                                let route_hold = RouteHold::for_call(&receipt_call);
                                 let result = other
                                     .result(&receipt_call, &receipt_prep.grant, &route_hold)
                                     .await;
@@ -2758,14 +3044,16 @@ async fn hold(
                             }
                             log_consent(
                                 &receipt_call.identity.session,
-                                ConsentEvent::Settled(&settled),
+                                ConsentEvent::Settled(&decoded.0),
                                 &ask_id,
                                 &receipt_prep.grant,
                             );
                             let result = finish(
                                 &receipt_call,
                                 &receipt_prep,
-                                settled,
+                                decoded,
+                                &record,
+                                check,
                                 receipt_retry,
                                 &ask_id,
                             )
@@ -2802,15 +3090,15 @@ async fn hold(
                         }
                         None if Instant::now() >= deadline => {
                             let received_settlement = settled_received.load(Ordering::SeqCst);
-                            #[cfg(test)]
-                            let received_settlement = received_settlement && tests::SETTLED_DEADLINE_ENABLED.load(Ordering::SeqCst);
+                            #[cfg(any(test, feature = "test-hooks"))]
+                            let received_settlement = received_settlement && test_hooks::SETTLED_DEADLINE_ENABLED.load(Ordering::SeqCst);
                             if received_settlement {
                                 if let Some(result) = applied.lock().unwrap().take() {
                                     return result;
                                 }
                                 let bound = local_deadline.get_or_insert_with(|| (Instant::now() + settled_wait_budget()).min(call.reply_deadline));
-                                #[cfg(test)]
-                                tests::settled_deadline_waiting();
+                                #[cfg(any(test, feature = "test-hooks"))]
+                                test_hooks::settled_deadline_waiting();
                                 if Instant::now() < *bound {
                                     continue;
                                 }
@@ -2837,10 +3125,24 @@ async fn hold(
         {
             return result;
         }
-        match reply.map(|reply| reply.and_then(|record| decode_record(&record))) {
-            None | Some(Ok(Settlement::Pending)) => {}
-            Some(Ok(settled)) => {
-                return finish(call, &prep, settled, retry_after_deadline, &elicitation).await
+        match reply.map(|reply| {
+            reply.and_then(|record| {
+                sandbox_escape::decode_for_prep(&prep, &record, &elicitation)
+                    .map(|decoded| (decoded, record))
+            })
+        }) {
+            None | Some(Ok(((Settlement::Pending, _), _))) => {}
+            Some(Ok((decoded, record))) => {
+                return finish(
+                    call,
+                    &prep,
+                    decoded,
+                    &record,
+                    call.card_check().unwrap_or_default(),
+                    retry_after_deadline,
+                    &elicitation,
+                )
+                .await
             }
             Some(Err(error)) => return failed(call, &prep, error).await,
         }
@@ -2867,22 +3169,45 @@ async fn failed(call: &HeldCall, prep: &Prepared, error: ConsentError) -> Hold {
     }
 }
 
-enum Applied {
+pub enum Applied {
     Run(Vec<Permission>),
     /// The head no longer holds what it allowed.
     HeadNotHeld,
     /// Another dispatch claimed the answer first, or the ask is gone.
     NotClaimed,
     Withdrawn,
+    PresenceRequired,
 }
 
 async fn finish(
     call: &HeldCall,
     prep: &Prepared,
-    settled: Settlement,
+    (settled, save_worktrees): (Settlement, Option<bool>),
+    record: &Value,
+    check: CardCheck,
     retry_after_deadline: Arc<AtomicBool>,
     elicitation: &str,
 ) -> Hold {
+    let unchecked_allow = matches!(settled, Settlement::Allow { .. })
+        && !presence::accepts(&prep.request, record, check);
+    let obsolete_decline = check == CardCheck::TapAndCheck
+        && !presence::required(&prep.request)
+        && (matches!(settled, Settlement::Deny { .. })
+            || matches!(&settled, Settlement::Refused(code) if code == aft_engine::sandbox_spawn::sandbox_escape::DECLINED_CODE));
+    if unchecked_allow || obsolete_decline {
+        sandbox_escape::note_settlement(
+            call,
+            prep,
+            &Settlement::Refused(presence::ANSWER_CODE.into()),
+            elicitation,
+        )
+        .await;
+        discard(call, prep).await;
+        return presence_answer(call, &prep.grant);
+    }
+    let settled =
+        sandbox_escape::save_observed(call, prep, elicitation, settled, save_worktrees).await;
+    sandbox_escape::note_settlement(call, prep, &settled, elicitation).await;
     if call.identity.run_owner.is_some() {
         if call
             .identity
@@ -2901,10 +3226,10 @@ async fn finish(
             budget.stop(call.route, call.corr);
         }
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if matches!(settled, Settlement::Deny { .. } | Settlement::Refused(_)) {
         let request = call.request_id.clone();
-        tokio::task::spawn_blocking(move || tests::wait_at_finish(&request, false))
+        tokio::task::spawn_blocking(move || test_hooks::wait_at_finish(&request, false))
             .await
             .expect("refusal application gate completes");
     }
@@ -2912,6 +3237,9 @@ async fn finish(
         Settlement::Pending => unreachable!("finish runs on settled answers"),
         Settlement::Deny { note } => {
             discard(call, prep).await;
+            if let Some(key) = &call.ledger_key {
+                super::rich_ui::display::consent_denied(key);
+            }
             Hold::Answer(refused_answer(
                 call,
                 &prep.grant,
@@ -2933,6 +3261,9 @@ async fn finish(
                 }
             }
             discard(call, prep).await;
+            if code == aft_engine::sandbox_spawn::sandbox_escape::DECLINED_CODE {
+                sandbox_escape::warn_declined_approval(prep, record, elicitation);
+            }
             Hold::Answer(refused_answer(call, &prep.grant, &code, None))
         }
         Settlement::Allow { scope, by_user } => {
@@ -2991,13 +3322,13 @@ async fn finish(
             });
             let ownership = Arc::clone(&claim);
             let claimant = holder.clone();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             let request_id = call.request_id.clone();
             let (applied, sweep) = tokio::task::spawn_blocking(move || {
                 // Blocking work survives cancellation of the waiting future.
                 // The captured owner keeps the claim alive through the commit.
-                #[cfg(test)]
-                tests::wait_at_finish(&request_id, false);
+                #[cfg(any(test, feature = "test-hooks"))]
+                test_hooks::wait_at_finish(&request_id, false);
                 let applied = apply_allow(
                     &db,
                     &ctx,
@@ -3010,8 +3341,8 @@ async fn finish(
                     scope,
                     by_user,
                 );
-                #[cfg(test)]
-                tests::wait_at_finish(&request_id, true);
+                #[cfg(any(test, feature = "test-hooks"))]
+                test_hooks::wait_at_finish(&request_id, true);
                 let sweep = grant
                     .file()
                     .filter(|_| scope && matches!(&applied, Ok(Applied::Run(_))))
@@ -3041,17 +3372,27 @@ async fn finish(
                 Ok(Applied::Withdrawn) => {
                     Hold::Answer(refused_answer(call, &prep.grant, "access_withdrawn", None))
                 }
+                Ok(Applied::PresenceRequired) => presence_answer(call, &prep.grant),
                 Err(error) => Hold::Answer(unavailable_answer(call, &prep.grant, &error)),
             }
         }
     }
 }
 
+fn presence_answer(call: &HeldCall, grant: &Permission) -> Hold {
+    Hold::Answer(answer(
+        call,
+        presence::ANSWER_CODE,
+        presence::ANSWER_REFUSAL.into(),
+        grant,
+    ))
+}
+
 /// Record an allow answer: claim the ask's approvals and, for a scope answer,
 /// store the grant. A head's answer is first checked against the head's
 /// current policy, resolved on disk with the aft.db lock released.
 #[allow(clippy::too_many_arguments)]
-fn apply_allow(
+pub fn apply_allow(
     db: &std::sync::Mutex<crate::db::TrackedConnection>,
     ctx: &AppContext,
     identity: &RouteIdentity,
@@ -3097,7 +3438,8 @@ fn apply_allow(
         }
     };
     let mut granted_card = None;
-    let result = with_head_policy(db, ctx, identity, !by_user, check, |conn, checked| {
+    let requested = if by_user { None } else { grant.file() };
+    let result = with_head_policy(db, ctx, identity, requested, check, |conn, checked| {
         let mut apply = || -> rusqlite::Result<Applied> {
             let tx = rusqlite::Transaction::new_unchecked(
                 conn,
@@ -3105,27 +3447,42 @@ fn apply_allow(
             )?;
             let applied = (|| -> rusqlite::Result<Applied> {
                 let conn = &*tx;
+                let requires_presence =
+                    ctx.config_unpinned().approvals.card_check == CardCheck::TapAndCheck;
+                let audit = if scope || requires_presence {
+                    asks::get(conn, key)?
+                } else {
+                    None
+                };
+                if requires_presence
+                    && audit.as_ref().is_some_and(|row| {
+                        row.call_key.as_deref() == Some(call_key)
+                            && !row.request.as_ref().is_some_and(presence::required)
+                    })
+                {
+                    expiry::discard_card(conn, key, call_key)?;
+                    return Ok(Applied::PresenceRequired);
+                }
                 // The head may remain live after its program ended. Fence the
                 // asking scope, not only the head that would receive the grant.
                 if approval_origin_ended(conn, identity, &key.scope)? {
-                    asks::discard(conn, key)?;
+                    expiry::discard_card(conn, key, call_key)?;
                     return Ok(Applied::Withdrawn);
                 }
                 if let Some(ledger_key) = ledger_key {
                     if !crate::db::call_ledger::get(conn, ledger_key)?
                         .is_some_and(|row| row.state == crate::db::call_ledger::State::Prepared)
                     {
-                        asks::discard(conn, key)?;
+                        expiry::discard_card(conn, key, call_key)?;
                         return Ok(Applied::Withdrawn);
                     }
                 }
                 // A head may pass on only what it holds now: its authority is
                 // checked again against the head's current policy and grants.
                 if !checked.head_holds {
-                    asks::discard(conn, key)?;
+                    expiry::discard_card(conn, key, call_key)?;
                     return Ok(Applied::HeadNotHeld);
                 }
-                let audit = if scope { asks::get(conn, key)? } else { None };
                 let Some(approved) = asks::claim_in_transaction(conn, key, call_key, claimant)?
                 else {
                     return Ok(Applied::NotClaimed);
@@ -3168,7 +3525,7 @@ fn apply_allow(
             .with_live_scope(stamp, live_apply)
             .flatten()
             .unwrap_or_else(|| {
-                asks::discard(conn, key)?;
+                expiry::discard_card(conn, key, call_key)?;
                 Ok(Applied::Withdrawn)
             })
     });
@@ -3222,11 +3579,11 @@ fn park(call: &HeldCall, prep: &Prepared, elicitation: &str) {
 }
 
 /// An ask left open by a run-scoped call.
-pub(super) struct ParkedAsk {
-    call: ConsentCall,
-    key: AskKey,
-    file_call_key: Option<String>,
-    db: Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
+pub struct ParkedAsk {
+    pub call: ConsentCall,
+    pub key: AskKey,
+    pub file_call_key: Option<String>,
+    pub db: Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
 }
 
 /// Withdraw the asks a codemode run left open, once its scope has ended.
@@ -3260,18 +3617,29 @@ pub(super) async fn withdraw_parked(parked: Vec<ParkedAsk>) {
     }
 }
 
-static REATTACHED: LazyLock<StdMutex<HashSet<(String, String, u64)>>> =
+pub static REATTACHED: LazyLock<StdMutex<HashSet<(String, String, u64)>>> =
     LazyLock::new(|| StdMutex::new(HashSet::new()));
 
-fn open_prepared(record: asks::AskRecord) -> Option<(Prepared, Option<String>)> {
+pub fn open_prepared(record: asks::AskRecord) -> Option<(Prepared, Option<String>)> {
+    let request = record.request?;
+    // Reattaching a scope does not restore the tool call that can receive the
+    // head's reply. Leave the ask for that call's retry instead of filing a card.
+    if sandbox_escape::head_route::owns(&request) {
+        return None;
+    }
+    #[cfg(unix)]
+    if sandbox_escape::recovery_is_live_only(&request) {
+        return None;
+    }
     Some((
         Prepared {
             key: record.key,
             call_key: record.call_key?,
             reused_file_card: false,
-            request: record.request?,
+            request,
             selector: serde_json::from_value(record.selector).ok()?,
             grant: record.pending?,
+            head_request: None,
         },
         record.elicitation_id,
     ))
@@ -3290,6 +3658,9 @@ async fn reconcile_scope_answer(
     if prep.key.scope != access_grants::scope_key(identity) {
         return None;
     }
+    if !presence::matches(&prep.request, ctx.config_unpinned().approvals.card_check) {
+        return None;
+    }
     let db = ctx.db()?;
     let _recovery = if prep.grant.file().is_some() {
         Some(expiry::watch_reconciliation(&db, &prep).await?)
@@ -3306,11 +3677,12 @@ async fn reconcile_scope_answer(
         timeout: UNARY_TIMEOUT,
     };
     if resend || elicitation.is_none() {
-        let reply = transport
-            .call(method_call("consent.request", prep.request.clone()))
-            .await
-            .ok()?;
-        let id = decode_elicitation_id(&reply).ok()?;
+        let id = presence::file(
+            &*transport,
+            method_call("consent.request", prep.request.clone()),
+        )
+        .await
+        .ok()?;
         let key = prep.key.clone();
         let call_key = prep.call_key.clone();
         let saved_id = id.clone();
@@ -3339,6 +3711,13 @@ async fn reconcile_scope_answer(
     else {
         return None;
     };
+    if !presence::accepts(
+        &prep.request,
+        &reply,
+        ctx.config_unpinned().approvals.card_check,
+    ) {
+        return None;
+    }
     let grant = advertised_scope(&prep)?;
     log_consent(
         &identity.session,
@@ -3428,11 +3807,7 @@ async fn reconcile_covering_asks(call: &HeldCall, pending: &AccessGrant) -> Opti
 /// On the first bind of a worker scope, re-send open asks under their original
 /// call keys and poll once for approvals answered while AFT was down. Claimed
 /// approvals from an earlier process are discarded, never reused.
-pub(super) fn reattach(
-    ctx: &Arc<AppContext>,
-    identity: &RouteIdentity,
-    runtime: &tokio::runtime::Handle,
-) {
+pub fn reattach(ctx: &Arc<AppContext>, identity: &RouteIdentity, runtime: &tokio::runtime::Handle) {
     if !access_grants::alfonso_worker(identity) {
         return;
     }
@@ -3483,15 +3858,11 @@ pub(super) fn reattach(
     }
 }
 
-#[cfg(test)]
-#[path = "consent_tests.rs"]
-mod tests;
-
 // Informational cards never hold a tool call. Serializing their updates keeps
 // concurrent probes from publishing two cards or withdrawing an unrecorded id.
 static MACOS_CARDS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn macos_request_params(folder: &str, program: &str, steps: &str) -> Value {
+pub fn macos_request_params(folder: &str, program: &str, steps: &str) -> Value {
     json!({"kind":"macos_permission","folder":folder,"program":program,"steps":steps})
 }
 
@@ -3515,8 +3886,8 @@ pub(super) fn start_macos_permission_cleanup(app: Arc<crate::context::App>, path
     });
 }
 
-#[cfg(any(target_os = "macos", test))]
-pub(super) async fn withdraw_macos_permission_cards(
+#[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+pub async fn withdraw_macos_permission_cards(
     db: Arc<StdMutex<crate::db::TrackedConnection>>,
 ) -> Result<usize, ConsentError> {
     use rusqlite::params;
@@ -3614,7 +3985,7 @@ pub(super) async fn withdraw_macos_permission_cards(
     Ok(withdrawn)
 }
 
-pub(super) async fn macos_permissions(
+pub async fn macos_permissions(
     db: Arc<StdMutex<crate::db::TrackedConnection>>,
     identity: RouteIdentity,
     observations: Vec<crate::bounded_io::PermissionObservation>,

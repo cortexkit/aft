@@ -129,6 +129,29 @@ fn a_walk_cut_short_refuses_an_old_alias_to_a_missed_protected_file() {
 
 #[cfg(unix)]
 #[test]
+fn a_complete_walk_records_protected_files_whatever_link_count_they_report() {
+    use std::os::unix::fs::MetadataExt;
+    // A protected file with one link when walked. A filesystem that reports a
+    // stale count for the protected name (macOS virtio-fs answers 1 for the
+    // old name after `link()`) looks exactly like this to the walk, while the
+    // opened alias reports 2, so the walk must record the file anyway.
+    let f = Fixture::new();
+    let metadata = std::fs::symlink_metadata(&f.secret).unwrap();
+    assert_eq!(metadata.nlink(), 1);
+    let roots = Roots {
+        trees: [f.protected.clone()].into(),
+        data_roots: BTreeSet::new(),
+    };
+    let index = unix::Index::build(&roots, 1_000, std::time::Duration::from_secs(5));
+    assert!(index.summary().0, "the walk must be complete");
+    assert_eq!(
+        index.verdict((metadata.dev(), metadata.ino())),
+        Some(Some(f.secret.clone()))
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn cortexkit_data_roots_cover_closed_folders_and_credential_names_only() {
     let temp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(temp.path()).unwrap().join("data");

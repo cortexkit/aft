@@ -1,0 +1,39 @@
+export const outcome = view.completion.outcome ?? view.record.outcome
+export const count = view.completion.fileCount ?? view.record.fileCount ?? 0
+export const added = view.completion.addedLines ?? view.record.addedLines
+export const removed = view.completion.removedLines ?? view.record.removedLines
+export const changes = count > 1 ? Text(count) + " changes" : "1 change"
+export const failed = view.detail.patchFailureCount
+export const total = count + (failed ?? 0)
+export const files = view.detail.patchFileCount ?? total
+
+<CardHeader title="Patch" subtitle={outcome == "success" ? "Applied · " + changes + (added != null && removed != null ? " · +" + Text(added) + " −" + Text(removed) : "")
+ : outcome == "partial" && failed != null ? "Partly applied · " + Text(count) + " of " + Text(total) + " changes" : null} />
+
+{outcome == "partial" && failed == null ? <ToolText text="Partly applied" tone="warning" />
+ : outcome == "error" && count == 0 ? <ToolText text="Not applied" tone="danger" /> : null}
+
+{outcome == "error" && view.detail.failureKind == "patch_parse" ? <ToolText text="The patch couldn’t be read." /> : null}
+
+{Each(view.detail.files ?? [], "file", [
+  file.diff == null || file.diff == "" ? (files > 1 && file.path != null ? <ToolText size="large" text={FileName(file.path ?? "")} /> : null)
+  : Contains(file.diff, "\n@@ ") ? <Diff path={files > 1 ? file.path : null} hunks={Each(Slice(Split(file.diff, "\n@@ "), 1), "hunk",
+    First(Each([Split(hunk, "\n")], "lines", {
+      oldStart: Abs(Number(First(Split(First(Split(First(lines), " ")), ",")))),
+      newStart: Number(First(Split(First(Slice(Split(First(lines), " "), 1)), ","))),
+      lines: Each(Slice(lines, 1, EndsWith(hunk, "\n") ? -1 : Count(lines)), "line", {
+        kind: StartsWith(line, "+") ? "add" : StartsWith(line, "-") ? "delete" : StartsWith(line, " ") ? "context" : "plain",
+        text: StartsWith(line, "+") || StartsWith(line, "-") || StartsWith(line, " ") ? Slice(line, 1) : line
+      })
+    })))} />
+  : <Diff path={files > 1 ? file.path : null} hunks={[{lines: Each(Slice(Split(EndsWith(file.diff, "\n") ? file.diff : file.diff + "\n", "\n"), 0, -1), "line", {kind: "plain", text: line})}]} />
+])}
+
+{Each(view.detail.patchFailures ?? [], "failure", [
+  <ToolText size="large" text={FileName(failure.path ?? "")} />,
+  failure.kind == "expected_lines" ? <ToolText text="The lines to replace weren’t found." />
+    : failure.kind == "context" ? <ToolText text="The surrounding lines didn’t match." />
+    : <ToolText text="Failed" tone="danger" />,
+  failure.truncated == true ? <ToolText text="Only part of the diff was kept." tone="warning" /> : null,
+  Count(failure.hunks ?? []) > 0 ? <Diff hunks={failure.hunks} /> : null
+])}

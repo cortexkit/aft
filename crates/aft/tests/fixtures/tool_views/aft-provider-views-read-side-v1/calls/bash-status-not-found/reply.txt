@@ -1,0 +1,1 @@
+background task not found: bash-0000000000000000. This session has no record of it (a record can be lost across an AFT restart). To run a command, use `bash`.

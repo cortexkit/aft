@@ -1,0 +1,6 @@
+0 files matching **/*.zig
+
+(0 files searched: 1 ignored items (directories counted once) excluded by ignore rules or default skips (.gitignore / info/exclude / .ignore / .aftignore); name the ignored folder in the pattern to search it; the include pattern matched none of 3 files; nothing was searched.)
+
+denied_floor
+<fixture-root>/storage

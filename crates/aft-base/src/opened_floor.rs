@@ -7,19 +7,25 @@
 //! file, and before it reads any byte, [`check`] compares the opened file with
 //! the protected credential files and refuses a match.
 //!
-//! Only files with more than one link are judged: a file with one link has
-//! only the name the path policy already judged.
+//! A file that reports more than one link is judged in full. A file that
+//! reports one link normally has only the name the path policy already judged;
+//! on Unix it is only looked up in the index already built, without waiting
+//! for a walk, because some filesystems report a stale link count (see below).
 //!
 //! Unix has no call that lists a file's other names, so this module keeps an
-//! index of the multi-link files found under the registered protected roots,
-//! keyed by device and inode. Creating a hard link updates the file's change
-//! time (`st_ctime`), and a new or replaced protected file is a new inode with
-//! a fresh change time. A complete index can allow an unknown multi-link file
-//! whose change time predates the walk. A more recent change time triggers a
-//! background walk before the file is judged. An incomplete index refuses
-//! every unknown multi-link file because the walk may have missed a protected
-//! name. The worker retries incomplete walks on its own; adding a root also
-//! schedules a walk.
+//! index of the regular files found under the registered protected roots,
+//! keyed by device and inode. Every file is recorded, not only those that
+//! report more than one link: on a macOS virtio-fs shared folder, `lstat` of a
+//! name keeps reporting one link for up to about a second after another name
+//! was linked to it, so a walk that skipped single-link files would miss a
+//! protected file that was just given a project name. Creating a hard link
+//! updates the file's change time (`st_ctime`), and a new or replaced
+//! protected file is a new inode with a fresh change time. A complete index
+//! can allow an unknown multi-link file whose change time predates the walk.
+//! A more recent change time triggers a background walk before the file is
+//! judged. An incomplete index refuses every unknown multi-link file because
+//! the walk may have missed a protected name. The worker retries incomplete
+//! walks on its own; adding a root also schedules a walk.
 //!
 //! Windows lists a file's names directly (`FindFirstFileNameW`), so it keeps
 //! no index and judges each name by location.

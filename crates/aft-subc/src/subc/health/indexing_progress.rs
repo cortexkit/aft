@@ -33,7 +33,7 @@ fn format_indexing_rate(files_per_minute: f64) -> String {
     format!("~{formatted} {unit}")
 }
 
-pub(super) fn indexing_detail(indexing: &Snapshot) -> Option<String> {
+pub fn indexing_detail(indexing: &Snapshot) -> Option<String> {
     let running = indexing.running.len() + indexing.omitted.running;
     let queued = indexing.queued.len() + indexing.omitted.queued;
     if running == 0 && queued == 0 {

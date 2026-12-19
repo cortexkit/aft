@@ -1,4 +1,6 @@
 use crate::bash_background::output::RUNNING_OUTPUT_PREVIEW_BYTES;
+
+pub(crate) mod capture;
 use crate::bash_background::persistence::BgMode;
 use crate::bash_background::registry::BgTaskSnapshot;
 use crate::context::AppContext;
@@ -8,6 +10,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 const PREVIEW_BYTES: usize = RUNNING_OUTPUT_PREVIEW_BYTES;
+// Reserve the same delivery space as list bodies for page headers, task
+// status and reminders. Stdout and stderr pages share this budget in a reply.
+const STATUS_PAGE_TEXT_BYTES: usize = crate::tool_output::LIST_BODY_BYTES;
 
 /// Guidance for the `bash` call paths (foreground wait, promotion) whose own
 /// task disappeared. Tools that take a task id from the agent use the shorter
@@ -62,6 +67,10 @@ struct BashStatusParams {
     /// The stderr page has independent stderr_next_offset/stderr_has_more fields.
     #[serde(default)]
     stderr_offset: Option<u64>,
+    /// Also return a finished task's structured result (see
+    /// `bash_orchestrate::attach_structured_output`).
+    #[serde(default)]
+    structured_output: bool,
 }
 
 pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
@@ -93,6 +102,7 @@ pub fn handle_with_observation_only(
     let output_mode = params.output_mode.clone();
     let output_offset = params.output_offset;
     let stderr_offset = params.stderr_offset;
+    let structured_output = params.structured_output;
     let Some(task_id) = params.task_id else {
         return Response::error(&req.id, "invalid_request", "bash_status: missing task_id");
     };
@@ -173,6 +183,7 @@ pub fn handle_with_observation_only(
     };
     let mut worker_owner = None;
     let snapshot = own_snapshot
+        .map(|snapshot| (snapshot, true))
         .or_else(|| {
             // An observation-only read is restricted to the request's session;
             // ordinary reads may also resolve a delegated worker's task.
@@ -206,6 +217,7 @@ pub fn handle_with_observation_only(
                     PREVIEW_BYTES,
                 )
             }
+            .map(|snapshot| (snapshot, owner == req.session()))
         })
         .or_else(|| {
             // Standalone unstamped tasks retain their existing same-project fallback.
@@ -214,20 +226,22 @@ pub fn handle_with_observation_only(
                 && crate::access_policy::current_scope().is_none()
                 && store_unavailable.is_none()
             {
-                ctx.bash_background().status_settled(
-                    &task_id,
-                    req.session(),
-                    project_root,
-                    Some(&storage_dir),
-                    PREVIEW_BYTES,
-                )
+                ctx.bash_background()
+                    .status_settled(
+                        &task_id,
+                        req.session(),
+                        project_root,
+                        Some(&storage_dir),
+                        PREVIEW_BYTES,
+                    )
+                    .map(|snapshot| (snapshot, false))
             } else {
                 None
             }
         });
     let task_session = worker_owner.as_deref().unwrap_or(req.session());
     match snapshot {
-        Some(mut snapshot) => {
+        Some((mut snapshot, same_session)) => {
             append_sudo_notice(&mut snapshot);
             let inputs_captured = snapshot.remote_inputs_captured;
             // The capture warning asks the caller to wait for queued or running,
@@ -272,7 +286,7 @@ pub fn handle_with_observation_only(
                 Response::error_with_data(
                     &req.id,
                     "sandbox_unavailable",
-                    "native sandbox failed before the command could run; select sandbox.profile off to disable native sandboxing",
+                    "The command did not run because sandbox setup failed. Ask the person to repair sandboxing or authorize a safe alternative.",
                     json!({
                         "task_id": snapshot.info.task_id,
                         "exit_code": snapshot.exit_code,
@@ -281,7 +295,19 @@ pub fn handle_with_observation_only(
                 )
             } else {
                 let mode = snapshot.info.mode.clone();
+                let page_text_budget = if mode == BgMode::Pipes
+                    && output_offset.is_some()
+                    && stderr_offset.is_some()
+                {
+                    STATUS_PAGE_TEXT_BYTES / 2
+                } else {
+                    STATUS_PAGE_TEXT_BYTES
+                };
                 let mut data = json!(snapshot);
+                let mut pages = capture::Pages::new(&task_id, task_session, disk_paths.as_ref());
+                if let Some(warning) = snapshot.timeout_cleanup_warning() {
+                    data["timeout_cleanup_warning"] = json!(warning);
+                }
                 if let Some(reason) = &store_unavailable {
                     data["store_unavailable"] = json!(reason);
                     data["output_preview"] = json!(format!(
@@ -305,20 +331,13 @@ pub fn handle_with_observation_only(
                     };
                     match read_status_artifact_page(
                         ctx,
-                        disk_paths.as_ref(),
-                        &task_id,
-                        task_session,
+                        &mut pages,
                         artifact,
                         offset,
+                        page_text_budget,
                     ) {
-                        Ok(page) => {
-                            data["output_page_text"] =
-                                json!(ctx.bash_background().masked_status_page(
-                                    &task_id,
-                                    artifact,
-                                    offset.min(page.next_offset),
-                                    &page.bytes
-                                ));
+                        Ok((page, text)) => {
+                            data["output_page_text"] = json!(text);
                             if mode == BgMode::Pty
                                 && matches!(output_mode.as_deref(), Some("raw" | "both"))
                             {
@@ -342,20 +361,13 @@ pub fn handle_with_observation_only(
                     if let Some(offset) = stderr_offset {
                         match read_status_artifact_page(
                             ctx,
-                            disk_paths.as_ref(),
-                            &task_id,
-                            task_session,
+                            &mut pages,
                             crate::bash_background::persistence::TaskArtifact::Stderr,
                             offset,
+                            page_text_budget,
                         ) {
-                            Ok(page) => {
-                                data["stderr_page_text"] =
-                                    json!(ctx.bash_background().masked_status_page(
-                                        &task_id,
-                                        crate::bash_background::persistence::TaskArtifact::Stderr,
-                                        offset.min(page.next_offset),
-                                        &page.bytes
-                                    ));
+                            Ok((page, text)) => {
+                                data["stderr_page_text"] = json!(text);
                                 data["stderr_chunk_base64"] =
                                     json!(base64::engine::general_purpose::STANDARD
                                         .encode(page.bytes));
@@ -372,7 +384,17 @@ pub fn handle_with_observation_only(
                         }
                     }
                 }
-                Response::success(&req.id, data)
+                pages.finish(&mut snapshot, same_session);
+                let mut response = Response::success(&req.id, data);
+                if structured_output && !in_flight {
+                    super::bash_orchestrate::attach_structured_output(
+                        ctx,
+                        &mut response,
+                        &task_id,
+                        task_session,
+                    );
+                }
+                response
             };
             if inputs_captured == Some(false) && in_flight {
                 super::bash_orchestrate::with_capture_warning(&response)
@@ -510,19 +532,57 @@ mod pty_view;
 
 fn read_status_artifact_page(
     ctx: &AppContext,
-    disk_paths: Option<&crate::bash_background::persistence::TaskPaths>,
-    task_id: &str,
-    session: &str,
+    pages: &mut capture::Pages<'_>,
     artifact: crate::bash_background::persistence::TaskArtifact,
     offset: u64,
-) -> Result<crate::bash_background::registry::ArtifactPage, String> {
-    let Some(paths) = disk_paths else {
-        return ctx
-            .bash_background()
-            .read_artifact_page(task_id, session, artifact, offset);
+    text_budget: usize,
+) -> Result<(crate::bash_background::registry::ArtifactPage, String), String> {
+    let registry = ctx.bash_background();
+    let mut page = if let Some(paths) = pages.disk_paths {
+        crate::bash_background::capture_cut::read_page_with(paths, artifact, offset, || {})
+            .map_err(|error| format!("artifact_refused: {error}"))?
+    } else {
+        registry.read_artifact_page(pages.task, pages.session, artifact, offset)?
     };
-    crate::bash_background::capture_cut::read_page_with(paths, artifact, offset, || {})
-        .map_err(|error| format!("artifact_refused: {error}"))
+    let start = page.next_offset - page.bytes.len() as u64;
+    // The line budget shrinks with the byte budget when two streams share a reply.
+    let line_budget = crate::tool_output::LIST_BODY_LINES * text_budget / STATUS_PAGE_TEXT_BYTES;
+    let line_end = memchr::memchr_iter(b'\n', &page.bytes)
+        .nth(line_budget.saturating_sub(1))
+        .map_or(page.bytes.len(), |newline| newline + 1);
+    let mut end = status_page_endpoint(&page.bytes, text_budget.min(line_end));
+    let (text, display) = loop {
+        let (text, display) = pages.render(ctx, artifact, start, &page.bytes[..end]);
+        if text.len() <= text_budget && crate::tool_output::line_count(&text) <= line_budget {
+            break (text, display);
+        }
+        // Lossy UTF-8 conversion and masking can expand the preview. Retry
+        // with fewer source bytes rather than cutting text past its cursor.
+        end = status_page_endpoint(&page.bytes, end / 2);
+    };
+    page.has_more |= end < page.bytes.len();
+    page.next_offset = start + end as u64;
+    page.bytes.truncate(end);
+    pages.record(artifact, start, page.next_offset, display.as_deref());
+    Ok((page, text))
+}
+
+fn status_page_endpoint(bytes: &[u8], limit: usize) -> usize {
+    let end = limit.min(bytes.len());
+    // The mask renderer widens ranges to a whole character. Leave that
+    // character for the next page rather than showing it on both pages.
+    for start in (end.saturating_sub(3)..end).rev() {
+        let width = bytes[start].leading_ones() as usize;
+        if (2..=4).contains(&width)
+            && end < start + width
+            && bytes
+                .get(start..start + width)
+                .is_some_and(|part| std::str::from_utf8(part).is_ok())
+        {
+            return start;
+        }
+    }
+    end
 }
 
 #[cfg(test)]
@@ -602,6 +662,9 @@ mod tests {
                     false,
                 );
                 metadata.harness = Some(harness.storage_segment());
+                metadata.completion_has_secret_placeholders = Some(false);
+                metadata.completion_has_env_secrets = Some(false);
+                metadata.completion_has_non_ticket_env_secrets = Some(false);
                 if terminal {
                     metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
                     metadata.completion_delivered = delivered;
@@ -833,6 +896,73 @@ mod tests {
     }
 
     #[test]
+    fn status_pages_fit_in_the_rendered_reply_and_continue_both_streams() {
+        use base64::Engine as _;
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        let stdout = "stdout fixture row: café\n".repeat(3_100);
+        let stderr = "stderr fixture row: 🦀\n".repeat(3_200);
+        fs::write(&fixture.running.stdout, &stdout).unwrap();
+        fs::write(&fixture.running.stderr, &stderr).unwrap();
+
+        let mut offsets = [0; 2];
+        for _ in 0..32 {
+            let request: RawRequest = serde_json::from_value(serde_json::json!({
+                "id": "rendered-page", "command": "bash_status", "session_id": SESSION,
+                "params": { "task_id": RUNNING_TASK, "output_offset": offsets[0], "stderr_offset": offsets[1] },
+            }))
+            .unwrap();
+            let response = super::handle(&request, &fixture.ctx);
+            assert!(response.success, "{response:?}");
+            let rendered = crate::subc_format::format_response("bash_status", &response, false);
+            let mut delivered = rendered.clone();
+            crate::tool_output::cap(
+                &fixture.ctx,
+                SESSION,
+                "bash_status",
+                &response,
+                &mut delivered,
+            );
+            assert_eq!(delivered.len(), rendered.len(), "transport cut the page");
+            for (index, (stream, cursor, original)) in [
+                ("output", "outputOffset", &stdout),
+                ("stderr", "stderrOffset", &stderr),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let next = response.data[format!("{stream}_next_offset")]
+                    .as_u64()
+                    .unwrap() as usize;
+                let has_more = next < original.len();
+                assert_eq!(response.data[format!("{stream}_has_more")], has_more);
+                let expected = &original[offsets[index]..next];
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(
+                        response.data[format!("{stream}_chunk_base64")]
+                            .as_str()
+                            .unwrap(),
+                    )
+                    .unwrap();
+                assert_eq!(raw, expected.as_bytes());
+                assert!(
+                    delivered.contains(&format!(
+                        "{stream} page (next {cursor}: {next}, has_more: {has_more}):\n{expected}"
+                    )),
+                    "{stream} cursor does not match the delivered bytes"
+                );
+                if offsets[index] < original.len() {
+                    assert!(next > offsets[index], "{stream} cursor did not advance");
+                }
+                offsets[index] = next;
+            }
+            if offsets == [stdout.len(), stderr.len()] {
+                return;
+            }
+        }
+        panic!("paging did not reach both ends: {offsets:?}");
+    }
+
+    #[test]
     fn future_bash_task_restore_preserves_output_even_after_failed_gc() {
         for harness in [Harness::Opencode, Harness::Pi, Harness::Runner] {
             let fixture = RestoreFixture::new(harness);
@@ -976,6 +1106,61 @@ mod tests {
             response.data["status_reason"],
             "failed to spawn background bash command: No such file or directory"
         );
+    }
+
+    #[test]
+    fn bash_status_renders_timeout_cleanup_warning_from_persisted_task() {
+        const WARNING: &str = "The command timed out. AFT could not confirm that all child processes stopped; some may still be running.";
+        let fixture = RestoreFixture::new(Harness::Pi);
+        let project = fixture.root.path().join("project");
+        for (task_id, survivors, expected_warning) in [
+            ("bash-0000000000000006", 1, Some(WARNING)),
+            ("bash-0000000000000007", 0, None),
+        ] {
+            let layout = create_task_layout(&fixture.task_storage(), SESSION, task_id).unwrap();
+            let mut metadata = PersistedTask::starting(
+                task_id.into(),
+                SESSION.into(),
+                "printf output".into(),
+                project.clone(),
+                Some(project.clone()),
+                Some(30_000),
+                true,
+                false,
+            );
+            metadata.harness = Some(Harness::Pi.storage_segment());
+            metadata.mark_terminal(BgTaskStatus::TimedOut, Some(124), None);
+            let mut metadata = serde_json::to_value(metadata).unwrap();
+            metadata["timeout_cleanup"] = serde_json::json!({
+                "incomplete": false,
+                "observed_survivors": survivors,
+            });
+            write_task_at(&layout, &serde_json::from_value(metadata).unwrap()).unwrap();
+            fs::write(&layout.paths.stdout, "output").unwrap();
+
+            let response = fixture.status(task_id, SESSION);
+            assert!(response.success, "{:?}", response.data);
+            assert_eq!(response.data["status"], "timed_out");
+            assert_eq!(response.data["exit_code"], 124);
+            assert_eq!(
+                response
+                    .data
+                    .get("timeout_cleanup_warning")
+                    .map(|v| v.as_str().unwrap()),
+                expected_warning,
+            );
+            let preview = response.data["output_preview"].as_str().unwrap();
+            assert!(
+                preview.contains("output") && !preview.contains(WARNING),
+                "{preview}"
+            );
+            let text = crate::subc_format::format_response("bash_status", &response, false);
+            assert_eq!(
+                text.lines().filter(|line| *line == WARNING).count(),
+                usize::from(expected_warning.is_some()),
+                "{text}"
+            );
+        }
     }
 
     #[test]

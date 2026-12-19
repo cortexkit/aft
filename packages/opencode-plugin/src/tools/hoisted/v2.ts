@@ -1,4 +1,8 @@
-import { requestPermission, type V2PermissionHostContext } from "../../permissions/v2.js";
+import {
+  requestPermission,
+  type V2PermissionHostContext,
+  v2HostPermissionRules,
+} from "../../permissions/v2.js";
 import type { V2ToolConsumers } from "../definitions/v2.js";
 
 export const V2_BUILTIN_REPLACEMENTS = ["read", "edit", "write", "apply_patch"] as const;
@@ -34,5 +38,7 @@ export function hoistedV2ToolConsumers(host: V2PermissionHostContext | object): 
   return {
     requestPermission: (request, context, signal) =>
       requestPermission(host as V2PermissionHostContext, request, context, signal),
+    hostPermissionRules: (context, signal) =>
+      v2HostPermissionRules(host as V2PermissionHostContext, context, signal),
   };
 }

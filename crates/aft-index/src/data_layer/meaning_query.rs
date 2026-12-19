@@ -14,7 +14,7 @@
 //! filled, partial (it serves what is filled and the reply says what is
 //! missing) while a fill is under way, and building while nothing is filled.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::data_layer::host::IndexHost;
@@ -35,6 +35,7 @@ pub const DATA_LAYER_BUILD_STAGE: &str = "data_layer_build";
 #[doc(hidden)]
 pub struct DataMeaning {
     pub snapshot: MeaningSnapshot,
+    admitted_coverage: Option<Coverage>,
     /// The last fill's failure, kept until a fill succeeds.
     failure: Option<FillFailure>,
 }
@@ -47,9 +48,14 @@ impl DataMeaning {
     #[doc(hidden)]
     pub fn generation(&self) -> String {
         format!(
-            "{}:vectors:{}",
+            "{}:vectors:{}{}",
             self.snapshot.view_generation(),
-            self.snapshot.generation()
+            self.snapshot.generation(),
+            if self.admitted_coverage.is_some() {
+                "|cortexkit-data-closed"
+            } else {
+                ""
+            }
         )
     }
 
@@ -68,24 +74,28 @@ impl DataMeaning {
     /// `semantic.max_files` is accounted for, apart from Luau outline failures.
     #[doc(hidden)]
     pub fn complete(&self) -> bool {
-        !meaning::waiting(self.snapshot.coverage())
-            && self
-                .snapshot
-                .coverage()
-                .grammar_outline_failures()
-                .next()
-                .is_none()
+        !meaning::waiting(self.coverage())
+            && self.coverage().grammar_outline_failures().next().is_none()
     }
 
     #[doc(hidden)]
     pub fn coverage(&self) -> &Coverage {
-        self.snapshot.coverage()
+        self.admitted_coverage
+            .as_ref()
+            .unwrap_or_else(|| self.snapshot.coverage())
     }
 
     /// Why the last fill stopped, while files still wait for vectors.
     #[doc(hidden)]
     pub fn failure(&self) -> Option<&str> {
-        self.failure.as_ref().map(FillFailure::message)
+        if self.admitted_coverage.is_some() {
+            // A whole-checkout failure can name a file this request cannot access.
+            self.failure
+                .as_ref()
+                .map(|_| "The embedding fill could not finish.")
+        } else {
+            self.failure.as_ref().map(FillFailure::message)
+        }
     }
 
     /// The vector length a query needs, once the plane holds any vector;
@@ -95,13 +105,18 @@ impl DataMeaning {
         (self.snapshot.chunks() > 0).then(|| self.snapshot.dimensions())
     }
 
+    #[doc(hidden)]
+    pub fn synapse_default_pin(&self) -> Option<&crate::synapse_embed::SynapseIdentity> {
+        self.snapshot.synapse_default_pin()
+    }
+
     /// The summary today's index gives for chunks the embedder refused, in
     /// the same words, with how many there are and why; `None` when the
     /// embedder refused none.
     #[doc(hidden)]
     pub fn skipped_chunks(&self) -> Option<(String, usize, SemanticSkipReason)> {
         let root = self.snapshot.root();
-        let failed = &self.snapshot.coverage().chunks_failed;
+        let failed = &self.coverage().chunks_failed;
         if failed.is_empty() {
             return None;
         }
@@ -211,18 +226,33 @@ impl DataSemantic {
             MeaningState::Starting => Self::NotServing(building(meaning::STARTING_STAGE, None)),
             MeaningState::Blocked(failure) => Self::NotServing(blocked(&failure, None)),
             MeaningState::Serving { snapshot, failure } => {
-                let meaning = DataMeaning { snapshot, failure };
+                let admitted_coverage = crate::project_content::intersects_closed_cortexkit_data(
+                    snapshot.root(),
+                )
+                .then(|| {
+                    admitted_coverage(snapshot.coverage(), snapshot.past_cap_outside_closed_data())
+                });
+                let meaning = DataMeaning {
+                    snapshot,
+                    failure,
+                    admitted_coverage,
+                };
                 // Files whose outlines could not be extracted have a terminal
                 // failure instead of chunks to embed. Serve a settled, possibly
                 // empty snapshot so its gaps are disclosed instead of waiting
                 // for embedding work that will never be queued.
-                if !meaning::waiting(meaning.snapshot.coverage()) || meaning.snapshot.chunks() > 0 {
+                if !meaning::waiting(meaning.coverage()) || meaning.snapshot.chunks() > 0 {
                     Self::Serving(Arc::new(meaning))
                 } else {
-                    let coverage = Some(meaning.snapshot.coverage());
+                    // Counts in the building status cover the whole checkout.
+                    let coverage = meaning
+                        .admitted_coverage
+                        .is_none()
+                        .then(|| meaning.coverage());
                     Self::NotServing(match &meaning.failure {
-                        Some(failure) => blocked(failure, coverage),
+                        Some(failure) if coverage.is_some() => blocked(failure, coverage),
                         None => building(meaning::FILLING_STAGE, coverage),
+                        Some(_) => building(meaning::FILLING_STAGE, None),
                     })
                 }
             }
@@ -246,6 +276,67 @@ impl DataSemantic {
             Self::NotServing(_) => None,
         }
     }
+}
+
+fn admitted_coverage(coverage: &Coverage, past_cap: usize) -> Coverage {
+    let admits = |path: &Path| !crate::project_content::is_cortexkit_data_outside_carveouts(path);
+    // Keep named gaps for allowed files, but omit aggregate totals that cannot
+    // be separated from files the current request has no permission to see.
+    Coverage {
+        skipped_parses: coverage
+            .skipped_parses
+            .iter()
+            .filter(|(path, _)| admits(path))
+            .cloned()
+            .collect(),
+        files_failed: coverage
+            .files_failed
+            .iter()
+            .filter(|(path, _)| admits(path))
+            .cloned()
+            .collect(),
+        pending: coverage
+            .pending
+            .iter()
+            .filter(|path| admits(path))
+            .cloned()
+            .collect(),
+        chunks_failed: coverage
+            .chunks_failed
+            .iter()
+            .filter(|(path, ..)| admits(path))
+            .cloned()
+            .collect(),
+        past_cap,
+        ..Coverage::default()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cortexkit_data_meaning_coverage_omits_closed_paths_and_whole_checkout_counts() {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .expect("test process home directory");
+    let data =
+        aft_base::policy_path::policy_path(&home.join(aft_base::cortexkit_data::HOME_DATA_DIR));
+    let closed = data.join("module/private.rs");
+    let visible = data.join("staging/visible.rs");
+    let coverage = admitted_coverage(
+        &Coverage {
+            files: 2,
+            pending: vec![closed.clone(), visible.clone()],
+            chunks_failed: vec![(closed, "function".into(), "failure".into())],
+            past_cap: 1,
+            ..Coverage::default()
+        },
+        0,
+    );
+    assert_eq!(coverage.pending, [visible]);
+    assert!(coverage.chunks_failed.is_empty());
+    assert_eq!(coverage.files, 0);
+    assert_eq!(coverage.past_cap, 0);
 }
 
 /// A plane that is building at `stage`, with how far it has come when known.

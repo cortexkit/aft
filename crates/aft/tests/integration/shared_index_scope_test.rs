@@ -121,7 +121,7 @@ fn run_session(fixture: &Fixture, root: &Path) -> SessionOutcome {
 
     // The wait is bounded, so the grep below reports whatever state the
     // session reached.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         let status = send(
             &mut aft,

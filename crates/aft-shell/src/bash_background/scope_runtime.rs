@@ -316,6 +316,7 @@ impl BgTaskRegistry {
         }
     }
 
+    #[cfg(unix)]
     pub(super) fn prepare_memory_limit(
         memory_limit_mib: Option<u64>,
         task_id: &str,
@@ -443,7 +444,14 @@ impl BgTaskRegistry {
                 .task_scopes
                 .kill_with_audit(task_id, recorded.as_deref(), pid, pgid, reason)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let Some(task) = self.task(task_id) else {
+                return Ok(());
+            };
+            self.kill_terminal_windows_job(&task, reason)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (task_id, reason);
             Ok(())
@@ -495,6 +503,10 @@ impl BgTaskRegistry {
                 alive
             };
             if !alive {
+                // A kill another registry in this process started after the
+                // replay's first check may be what ended the command; wait for
+                // it to write its marker before taking the outcome as lost.
+                self.await_foreign_kill(metadata);
                 // The wrapper writes its exit marker before exiting. Check it
                 // again after detecting death before declaring the outcome lost.
                 marker = read_exit_marker(paths).ok().flatten();
@@ -528,6 +540,11 @@ impl BgTaskRegistry {
 
     pub(crate) fn memory_limit_exceeded(&self, task: &Arc<BgTask>) -> Option<String> {
         let mut state = task.lock_state().ok()?;
+        #[cfg(windows)]
+        if state.metadata.sandbox_native {
+            // The MXC owner enforces the commit limit and outlives the daemon.
+            return None;
+        }
         if (state.metadata.remote.is_some() && !state.metadata.local_fallback_started)
             || state.metadata.is_terminal()
         {
@@ -540,7 +557,20 @@ impl BgTaskRegistry {
         let mut monitors = self.inner.memory_monitors.lock().ok()?;
         if !monitors.contains_key(&task.task_id) {
             let policy = state.metadata.memory_policy.clone()?;
-            match super::super::memory_limit::Monitor::recover(policy, &task.task_id) {
+            #[cfg(unix)]
+            let recovered = super::super::memory_limit::Monitor::recover(policy, &task.task_id);
+            #[cfg(windows)]
+            let recovered = match &task.windows_job {
+                Some(job) => Ok(Some(super::super::memory_limit::Monitor::for_windows_job(
+                    policy.mib,
+                    Arc::clone(job),
+                ))),
+                None if scope_spawn::legacy_windows_memory_mib(&state.metadata).is_some() => {
+                    Ok(None)
+                }
+                None => Err("cannot reopen the Windows memory job"),
+            };
+            match recovered {
                 Ok(Some(monitor)) => {
                     #[cfg(target_os = "linux")]
                     if let Some(scope) = monitor.task_scope() {
@@ -705,4 +735,35 @@ impl BgTaskRegistry {
         drop(holder);
         true
     }
+}
+
+pub(super) fn replay_starting_metadata(
+    mut metadata: PersistedTask,
+    paths: &TaskPaths,
+    marker: Option<ExitMarker>,
+    process_alive: bool,
+    memory_reason: Option<String>,
+) -> PersistedTask {
+    #[cfg(windows)]
+    let process_alive = if metadata.mode == BgMode::Pipes {
+        super::windows_kill::terminate_interrupted_launch(&metadata);
+        false
+    } else {
+        process_alive
+    };
+
+    if let Some(marker) = marker {
+        return replay_terminal_metadata(metadata, paths, marker, None, memory_reason);
+    }
+    if process_alive {
+        crate::slog_info!("background task {} replay Starting -> Running: durable child identity child_pid={:?} pgid={:?}", metadata.task_id, metadata.child_pid, metadata.pgid);
+        metadata.status = BgTaskStatus::Running;
+    } else if metadata.child_pid.is_some() || metadata.pgid.is_some() {
+        let reason = restart_fate_unknown_reason(&metadata, paths);
+        metadata.mark_terminal(BgTaskStatus::FateUnknown, None, Some(reason));
+    } else {
+        crate::slog_warn!("background task {} replay Starting -> Failed: spawn aborted; no child identity was released", metadata.task_id);
+        metadata.mark_terminal(BgTaskStatus::Failed, None, Some("spawn aborted".into()));
+    }
+    metadata
 }

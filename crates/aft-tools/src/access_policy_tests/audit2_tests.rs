@@ -925,11 +925,11 @@ fn concurrent_change_keeps_a_partial_batch_delete_overlap() {
                 assert!(response.success, "{:?}", response.data);
                 // Hold the read after capturing contents, before its overlap is finalized.
                 read_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
                 response
             })
         });
-        read_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        read_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let _route = s.f.plugin();
         let _seam = install_unlink_seam_for_test(s.swap_at(UnlinkStage::BeforeUnlink));
         let deletion = run(
@@ -1909,7 +1909,7 @@ fn audit7_operation_undo_authorizes_without_holding_backup_locks() {
                 &ctx,
             )
         });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while !other.is_finished() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }

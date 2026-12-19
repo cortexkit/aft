@@ -3,6 +3,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+#[cfg(test)]
+mod seed_tests;
 use std::sync::{Arc, Mutex};
 
 use super::entry_points;
@@ -323,6 +326,25 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+/// The longest the first census waits for a sibling-seeded checkout.
+const SIBLING_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[cfg(test)]
+thread_local! {
+    /// Replaces [`SIBLING_WAIT_CAP`] on this thread, so a test can wait out a
+    /// sibling build on a slow runner without changing the production cap.
+    static SIBLING_WAIT_CAP_FOR_TEST: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn sibling_wait_cap() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(cap) = SIBLING_WAIT_CAP_FOR_TEST.with(std::cell::Cell::get) {
+        return cap;
+    }
+    SIBLING_WAIT_CAP
+}
+
 #[doc(hidden)]
 pub struct InventoryGuard(Option<Arc<InspectInventory>>);
 
@@ -333,6 +355,54 @@ impl Drop for InventoryGuard {
 }
 
 impl InspectInventory {
+    /// The first census can wait briefly for a sibling-seeded checkout. A
+    /// published but unusable view, or a root whose walk differs from the
+    /// store's scan, goes straight to the walk.
+    #[doc(hidden)]
+    pub fn from_bound_checkout(
+        root: &Path,
+        checkout: &crate::data_layer::runtime::DataCheckout,
+        wait_until: Option<std::time::Instant>,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<Self> {
+        use std::time::{Duration, Instant};
+
+        let reader = checkout.checkout();
+        let mut generation = reader.readiness_generation();
+        if let Some(view) = checkout.view() {
+            return Self::from_checkout(root, &view);
+        }
+        let deadline = wait_until?.min(Instant::now() + sibling_wait_cap());
+        if canonicalize_normalized(root) != canonicalize_normalized(checkout.root())
+            || walks_use_other_ignore_settings(root)
+            || !checkout.may_publish_seeded_view()
+        {
+            return checkout
+                .view()
+                .and_then(|view| Self::from_checkout(root, &view));
+        }
+        loop {
+            if cancelled() || Instant::now() >= deadline {
+                return None;
+            }
+            if let Some(view) = checkout.view() {
+                return Self::from_checkout(root, &view);
+            }
+            if !checkout.first_text_building() {
+                return checkout
+                    .view()
+                    .and_then(|view| Self::from_checkout(root, &view));
+            }
+            // Cancellation is not signaled on the checkout's condition variable.
+            reader.wait_for_readiness_change(
+                &mut generation,
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(25)),
+            );
+        }
+    }
+
     #[doc(hidden)]
     pub fn install(self: &Arc<Self>) -> InventoryGuard {
         InventoryGuard(CURRENT.with(|slot| slot.replace(Some(Arc::clone(self)))))

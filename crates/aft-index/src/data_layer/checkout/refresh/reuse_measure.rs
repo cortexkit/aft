@@ -1,4 +1,4 @@
-//! Run on Linux with `cargo test -p agent-file-tools --lib -- measure_moved_rust_refresh
+//! Run on Linux with `cargo test -p aft-index --lib -- measure_moved_rust_refresh
 //! --ignored --nocapture`. Set `AFT_TEST_MOVED_REPO` to a Git checkout of AFT to
 //! use as the source instead of this build's checkout.
 //! Set `AFT_TEST_MOVED_STOCK=parse` or `AFT_TEST_MOVED_STOCK=reuse` to run each
@@ -138,6 +138,13 @@ fn measure_moved_rust_refresh() {
         });
         let _ = RECORD.lock().unwrap().take();
         let stats = result.unwrap().unwrap();
+        if stock.is_some() {
+            let growth = guard
+                .metered_peak_growth()
+                .expect("stock refresh needs a meter");
+            assert!(growth > 0, "stock refresh must meter its own allocations");
+            eprintln!("MEASURE {name}: peak_growth_bytes={growth}");
+        }
         let extractions = parses() - before;
         let counts = checkout.refresh_counts();
         eprintln!(

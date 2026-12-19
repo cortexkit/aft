@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Share the hosted Windows CI pagefile setup across test and release builds. No search code or ranking inputs change."
+}

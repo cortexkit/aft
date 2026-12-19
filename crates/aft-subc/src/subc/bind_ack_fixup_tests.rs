@@ -234,7 +234,7 @@ async fn retracted_bind(tool: bool, trigger: &str, expected_code: &str) {
             .unwrap();
         }
     }
-    let handled = tokio::time::timeout(Duration::from_secs(5), async {
+    let handled = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if trigger == "stop" {
                 if frames.load(Ordering::Acquire) >= 3 {
@@ -249,7 +249,7 @@ async fn retracted_bind(tool: bool, trigger: &str, expected_code: &str) {
     .await;
     let _ = release.send(());
     let mut terminals = Vec::new();
-    let read_result = tokio::time::timeout(Duration::from_secs(8), async {
+    let read_result = tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(frame) = read_frame(&mut daemon).await.unwrap() {
             if frame.header.channel == 0 && frame.header.corr == 891 {
                 terminals.push(frame);

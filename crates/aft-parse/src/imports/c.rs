@@ -11,28 +11,6 @@ test_support_visibility! {
 const C_INCLUDE_LOCAL_KIND: &str = "local";
 }
 
-/// Normalize an agent-supplied C/C++ include module.
-///
-/// Agents naturally pass the include with its delimiter (`<vector>` or
-/// `"foo.h"`) because that is how includes are written. Strip the delimiter and
-/// infer the include kind so dedup, classification, and generation all see the
-/// bare header path — otherwise generation double-wraps into `#include
-/// <<vector>>`, which fails syntax validation and rolls the edit back.
-///
-/// Returns the bare header path plus the inferred include kind, or the input
-/// unchanged with `None` when no delimiter is present (the caller then honors an
-/// explicit `import_kind`, defaulting to a system include).
-pub fn normalize_include_module(module: &str) -> (String, Option<&'static str>) {
-    let trimmed = module.trim();
-    if let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
-        (inner.trim().to_string(), Some(C_INCLUDE_SYSTEM_KIND))
-    } else if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        (inner.trim().to_string(), Some(C_INCLUDE_LOCAL_KIND))
-    } else {
-        (module.to_string(), None)
-    }
-}
-
 pub fn parse_c_imports(source: &str, tree: &Tree) -> ImportBlock {
     let root = tree.root_node();
     let mut imports = Vec::new();

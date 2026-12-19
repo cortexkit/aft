@@ -10,12 +10,105 @@ struct PendingAck {
 }
 
 #[derive(Default)]
-pub(super) struct DeferredWatchAcks(Mutex<HashMap<String, PendingAck>>);
+pub(super) struct DeferredWatchAcks {
+    pending: Mutex<HashMap<String, PendingAck>>,
+    released_notices: Mutex<Vec<(Arc<BgTask>, bool, CompletionTokenPolicy)>>,
+}
+
+struct InlineWatch {
+    registry: BgTaskRegistry,
+    task: Arc<BgTask>,
+}
+
+impl std::fmt::Debug for InlineWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("InlineWatch")
+            .field(&self.task.task_id)
+            .finish()
+    }
+}
+
+impl Drop for InlineWatch {
+    fn drop(&mut self) {
+        let retry = self
+            .task
+            .terminal_notification
+            .lock()
+            .ok()
+            .and_then(|mut notice| {
+                notice.inline_watchers -= 1;
+                if notice.inline_watchers == 0 {
+                    notice.deferred_notice.take()
+                } else {
+                    None
+                }
+            });
+        if let Some((emit_frame, token_policy)) = retry {
+            // Drops can run on a transport thread. Let the watchdog do any
+            // rendering and persistence required to resume publication.
+            self.registry
+                .inner
+                .deferred_watch_acks
+                .released_notices
+                .lock()
+                .unwrap()
+                .push((self.task.clone(), emit_frame, token_policy));
+            self.registry.start_watchdog();
+            let _ = self.registry.inner.wake_tx.try_send(());
+        }
+    }
+}
 
 impl BgTaskRegistry {
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn terminal_watch_acks_empty_for_test(&self) -> bool {
-        self.inner.deferred_watch_acks.0.lock().unwrap().is_empty()
+        self.inner
+            .deferred_watch_acks
+            .pending
+            .lock()
+            .unwrap()
+            .is_empty()
+    }
+
+    /// Keep a completion pending while a watch can return it to the task's session.
+    pub fn hold_completion_for_watch(
+        &self,
+        task_id: &str,
+        session_id: &str,
+    ) -> Option<Arc<dyn std::fmt::Debug + Send + Sync>> {
+        let task = self.task_for_session(task_id, session_id)?;
+        task.terminal_notification.lock().ok()?.inline_watchers += 1;
+        Some(Arc::new(InlineWatch {
+            registry: self.clone(),
+            task,
+        }))
+    }
+
+    pub(in crate::bash_background) fn flush_released_watch_notices(&self) {
+        let work = std::mem::take(
+            &mut *self
+                .inner
+                .deferred_watch_acks
+                .released_notices
+                .lock()
+                .unwrap(),
+        );
+        for (task, emit_frame, policy) in work {
+            let Ok(state) = task.lock_state() else {
+                continue;
+            };
+            let (metadata, buffer) = (state.metadata.clone(), state.buffer.clone());
+            drop(state);
+            let cache = self.ensure_terminal_output_cache(&task);
+            self.enqueue_completion_from_parts(
+                &metadata,
+                Some(&buffer),
+                Some(&task.paths),
+                emit_frame,
+                cache.as_ref(),
+                policy,
+            );
+        }
     }
 
     /// The owning session already gets the outcome in its watch reply. Persist
@@ -76,7 +169,7 @@ impl BgTaskRegistry {
     pub(in crate::bash_background) fn flush_deferred_watch_acks(&self) {
         let queue = &self.inner.deferred_watch_acks;
         let work = queue
-            .0
+            .pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
@@ -184,7 +277,7 @@ impl BgTaskRegistry {
 
 impl DeferredWatchAcks {
     pub(super) fn suppresses(&self, row: &bash_watches::BashPatternWatchRow) -> bool {
-        self.0
+        self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&row.task_id)
@@ -193,7 +286,7 @@ impl DeferredWatchAcks {
 
     fn insert(&self, ack: PendingAck) {
         let mut pending = self
-            .0
+            .pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(old) = pending.insert(ack.task.task_id.clone(), ack) {
@@ -203,7 +296,7 @@ impl DeferredWatchAcks {
 
     fn finish(&self, task_id: &str, sequence: u64) {
         let mut pending = self
-            .0
+            .pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if pending

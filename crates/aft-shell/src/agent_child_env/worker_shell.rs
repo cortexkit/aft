@@ -8,7 +8,7 @@ use crate::exec_remote::types::{Platform, RunRequest};
 use crate::sandbox_spawn::SpawnPlan;
 
 const PROGRAMS: [&str; 2] = ["yes", "stress"];
-const PATH_MARKER: &str = "AFT_WORKER_SHIMS_DIR";
+pub(super) const PATH_MARKER: &str = "AFT_WORKER_SHIMS_DIR";
 const REFUSAL: &str = "is refused in worker shells: synthetic CPU load is not allowed. Prove timing with a paused clock or an awaited event instead.";
 
 fn script(program: &str) -> String {
@@ -31,6 +31,11 @@ pub(crate) fn install(storage_root: &Path) -> Result<Shims, String> {
 }
 
 impl Shims {
+    #[cfg(unix)]
+    pub(super) fn path(&self) -> &Path {
+        &self.0
+    }
+
     pub(crate) fn prepend_path(
         &self,
         environment: &mut HashMap<String, String>,
@@ -56,8 +61,16 @@ impl Shims {
             // private storage. The worker must not be able to replace them.
             let files = PROGRAMS.map(|program| self.0.join(program));
             #[cfg(target_os = "linux")]
-            if profile.mode == crate::config::SandboxMode::Strict {
-                crate::sandbox_spawn::add_linux_payload_read_grants(profile, &files)?;
+            match profile.mode {
+                crate::config::SandboxMode::Strict => {
+                    crate::sandbox_spawn::add_linux_payload_read_grants(profile, &files)?;
+                }
+                crate::config::SandboxMode::Standard => {
+                    profile.data_policy.read_files.extend(files)
+                }
+                // Credentials leaves the storage directory readable, so the
+                // shims do not need an exception there.
+                _ => {}
             }
             #[cfg(target_os = "macos")]
             profile.data_policy.read_files.extend(files);
@@ -65,6 +78,19 @@ impl Shims {
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+pub(super) fn is_refusal_shim(name: &str, path: &Path) -> bool {
+    PROGRAMS.contains(&name)
+        && std::fs::metadata(path).is_ok_and(|meta| name_matches_regular(&meta))
+        && std::fs::read(path).is_ok_and(|bytes| bytes == script(name).as_bytes())
+}
+
+#[cfg(unix)]
+fn name_matches_regular(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_file() && meta.nlink() == 1 && meta.len() < 1024 && meta.mode() & 0o777 == 0o700
 }
 
 fn without_shim_path(path: &OsStr, dir: &Path) -> Result<OsString, std::env::JoinPathsError> {
@@ -170,5 +196,55 @@ mod tests {
             std::env::split_paths(&child[OsStr::new("PATH")]).collect::<Vec<_>>(),
             [shims, bin, PathBuf::from("/usr/bin")],
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+    use crate::{
+        config::SandboxMode,
+        sandbox_profile::{LinuxMountPolicy, SandboxProfile},
+    };
+
+    #[test]
+    fn standard_worker_shims_get_exact_grants_with_a_pinned_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("store");
+        let task = dir.path().join("task");
+        let image = task.join("startup-image/aft");
+        let pinned_shims = image.with_file_name("shims");
+        std::fs::create_dir_all(&pinned_shims).unwrap();
+        let shims = install(&storage).unwrap();
+        let mut profile = SandboxProfile::build(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            task,
+        )
+        .unwrap();
+        profile.mode = SandboxMode::Standard;
+        profile.worker_jail = true;
+        profile.data_policy.deny.push(storage);
+        profile.data_policy.read_allow.push(pinned_shims.clone());
+        profile.linux_mounts = Some(LinuxMountPolicy {
+            task_executable_alias: Some(image.clone()),
+            ..Default::default()
+        });
+        let mut plan = SpawnPlan::launcher_for_test(profile, image);
+        shims.grant_execution(&mut plan).unwrap();
+        let SpawnPlan::Launcher { profile, .. } = plan else {
+            unreachable!()
+        };
+        assert_eq!(
+            profile.data_policy.read_files,
+            PROGRAMS.map(|name| shims.0.join(name))
+        );
+        assert_eq!(profile.data_policy.read_allow, [pinned_shims]);
+        assert!(profile.write_deny.contains(&shims.0));
     }
 }

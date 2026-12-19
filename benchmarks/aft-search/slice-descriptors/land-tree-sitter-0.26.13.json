@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "tree-sitter runtime 0.26.7 -> 0.26.13 to fix a Wasm grammar reserved-word over-read; search routing, scoring and ranking are unchanged."
+}

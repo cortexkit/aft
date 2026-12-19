@@ -94,12 +94,21 @@ const DEFINITION_KEYWORDS: &[&str] = &[
 pub(super) struct IdentifierTerms {
     pub identifier: String,
     pub variants: Vec<String>,
+    declaration: bool,
+    public_query: String,
 }
 
 impl IdentifierTerms {
-    /// Terms for a query the router classifies as a single identifier, or
-    /// `None` for every other query shape.
-    pub(super) fn from_query(query: &str) -> Option<Self> {
+    /// Terms for a single identifier or a bare declaration head.
+    pub(super) fn from_query(query: &str, public_query: &str) -> Option<Self> {
+        if let Some(name) = crate::search_b2::router::declaration_name(public_query) {
+            return Some(Self {
+                identifier: name.to_owned(),
+                variants: Vec::new(),
+                declaration: true,
+                public_query: public_query.trim().to_owned(),
+            });
+        }
         let raw = RawQuery::new(query);
         let (shape, facts) = crate::search_b2::router::classify(&raw);
         if shape != SearchShape::Identifier {
@@ -122,6 +131,8 @@ impl IdentifierTerms {
         Some(Self {
             identifier,
             variants,
+            declaration: false,
+            public_query: public_query.trim().to_owned(),
         })
     }
 
@@ -190,6 +201,8 @@ pub(super) struct SweepHit {
     /// The matched line as displayed: bounded in length, match kept visible.
     pub snippet: String,
     pub kind: HitKind,
+    /// The original identifier occurs at word boundaries on this line.
+    exact: bool,
     pub class: FileClass,
     pub definition: bool,
 }
@@ -329,8 +342,17 @@ pub(super) fn sweep(
     index: Option<&SearchIndex>,
     include_tests: bool,
     deadline: Instant,
+    can_read: impl Fn(&Path) -> bool,
 ) -> SweepOutcome {
-    sweep_after_metadata(root, terms, index, include_tests, deadline, |_| {})
+    sweep_after_metadata(
+        root,
+        terms,
+        index,
+        include_tests,
+        deadline,
+        can_read,
+        |_| {},
+    )
 }
 
 fn sweep_after_metadata(
@@ -339,6 +361,7 @@ fn sweep_after_metadata(
     index: Option<&SearchIndex>,
     include_tests: bool,
     deadline: Instant,
+    can_read: impl Fn(&Path) -> bool,
     mut after_metadata: impl FnMut(&Path),
 ) -> SweepOutcome {
     let mut outcome = SweepOutcome {
@@ -349,7 +372,11 @@ fn sweep_after_metadata(
     // Enumerate first, checking the deadline at every walk entry (directories
     // and rejected entries included), so a huge tree cannot hold the request.
     let coverage = crate::grep_executor::WalkCoverage::default();
-    let walker = crate::grep_executor::fallback_project_walk_builder(root, coverage.clone());
+    let walker = crate::grep_executor::fallback_project_walk_builder(
+        root,
+        coverage.clone(),
+        &super::folder_scope::filters(),
+    );
     let file_limit = crate::grep_executor::fallback_walk_limit();
     let mut files: Vec<(FileClass, PathBuf)> = Vec::new();
     for entry in walker.build() {
@@ -404,6 +431,10 @@ fn sweep_after_metadata(
         if outcome.time_limit_reached || crate::executor::current_job_cancelled() {
             outcome.scan_stopped = true;
             break;
+        }
+        if !can_read(path) {
+            outcome.read_failed += 1;
+            continue;
         }
         if let (Some(index), Some(candidates)) = (index, candidates.as_ref()) {
             if let Some(&file_id) = index.path_to_id.get(path) {
@@ -461,6 +492,9 @@ fn sweep_after_metadata(
     }
 
     rank_hits(&mut hits, root);
+    if terms.declaration {
+        hits.sort_by_key(|hit| (!hit.definition, !hit.exact));
+    }
     outcome.hits = hits;
     outcome
 }
@@ -524,6 +558,12 @@ fn scan_content(
     terms: &IdentifierTerms,
     hits: &mut Vec<SweepHit>,
 ) {
+    if terms.declaration {
+        if let Some(hit) = declaration_hit(path, content, class, &terms.public_query) {
+            hits.push(hit);
+        }
+        return;
+    }
     let bytes = content.as_bytes();
     let variant_terms: Vec<&str> = if class == FileClass::Data {
         Vec::new()
@@ -572,6 +612,17 @@ fn scan_content(
                 // A long line is cut around the match so the match stays visible.
                 snippet: super::snippet_bounds::window_snippet_line(raw_line, offset - line_start),
                 kind,
+                exact: kind == HitKind::Exact
+                    && raw_line
+                        .match_indices(&terms.public_query)
+                        .any(|(start, _)| {
+                            terms.public_query != terms.identifier
+                                || super::exact_lane::identifier_boundaries(
+                                    raw_line,
+                                    start,
+                                    start + terms.public_query.len(),
+                                )
+                        }),
                 class,
                 definition: class == FileClass::Source && is_definition_line(raw_line, term),
             });
@@ -583,6 +634,40 @@ fn scan_content(
     for variant in variant_terms {
         push_hits(variant, HitKind::Variant, &mut reported_lines);
     }
+}
+
+fn declaration_hit(path: &Path, content: &str, class: FileClass, query: &str) -> Option<SweepHit> {
+    let declaration = super::exact_lane::DeclarationQuery::new(query)?;
+    let name_offset = content.find(declaration.name)?;
+    let verified = declaration.verify(path, content);
+    let definition_range = verified
+        .as_ref()
+        .and_then(|hits| hits.first())
+        .and_then(|hit| hit.symbol_range);
+    let offset = definition_range.map_or_else(
+        || content.find(query).unwrap_or(name_offset),
+        |range| range.start,
+    );
+    let line_starts = crate::grep_executor::line_starts(content);
+    let (line, column, line_text) =
+        crate::grep_executor::line_details(content, &line_starts, offset);
+    let exact = line_text.contains(query);
+    let snippet =
+        super::snippet_bounds::window_snippet_line(&line_text, column.saturating_sub(1) as usize);
+    Some(SweepHit {
+        grep: GrepMatch {
+            file: path.to_owned(),
+            line,
+            column,
+            line_text,
+            match_text: declaration.name.to_owned(),
+        },
+        snippet,
+        kind: HitKind::Exact,
+        class,
+        definition: definition_range.is_some(),
+        exact,
+    })
 }
 
 fn is_identifier_char(character: char) -> bool {
@@ -666,10 +751,11 @@ pub(super) fn reply(
     let page: Vec<&SweepHit> = outcome.hits.iter().skip(offset).take(top_k).collect();
     let shown = page.len();
     let more_available = offset.saturating_add(shown) < total;
-    let exact_count = outcome
+    let exact_count = outcome.hits.iter().filter(|hit| hit.exact).count();
+    let variant_count = outcome
         .hits
         .iter()
-        .filter(|hit| hit.kind == HitKind::Exact)
+        .filter(|hit| hit.kind == HitKind::Variant)
         .count();
     let (mut text, rendered) = render_hits_counted(&page, display_root);
     text.push_str("\n\n");
@@ -679,7 +765,7 @@ pub(super) fn reply(
             terms.identifier,
             variant_list(terms)
         ));
-    } else if exact_count < total {
+    } else if variant_count > 0 {
         text.push_str(&format!(
             "Lines marked [variant: ...] contain only a spelling variant of `{}`; they are listed after every line containing `{}` itself.\n",
             terms.identifier, terms.identifier
@@ -693,7 +779,7 @@ pub(super) fn reply(
             let mut value = super::grep_match_to_json(&hit.grep, hit.kind.result_source());
             // Ranked aft_search results carry an `exact` field saying whether
             // the result holds the query verbatim; these results keep it.
-            value["exact"] = serde_json::json!(hit.kind == HitKind::Exact);
+            value["exact"] = serde_json::json!(hit.exact);
             value
         })
         .collect();
@@ -735,7 +821,7 @@ pub(super) fn reply(
         "identifier": terms.identifier,
         "variants": terms.variants,
         "exact_lines": exact_count,
-        "variant_lines": total - exact_count,
+        "variant_lines": variant_count,
         "files_discovered": if outcome.enumeration_stopped || outcome.walk_incomplete {
             serde_json::Value::Null
         } else {
@@ -795,7 +881,8 @@ fn render_hits_counted(page: &[&SweepHit], display_root: &Path) -> (String, usiz
             .unwrap_or(&hit.grep.file)
             .display();
         let marker = match hit.kind {
-            HitKind::Exact => "[exact]".to_string(),
+            HitKind::Exact if hit.exact => "[exact]".to_string(),
+            HitKind::Exact => "[lexical match]".to_string(),
             HitKind::Variant => format!("[variant: {}]", hit.grep.match_text),
         };
         let separator = if out.is_empty() { "" } else { "\n\n" };
@@ -838,8 +925,14 @@ mod tests {
                 .unwrap();
         }
         let _scope = crate::bounded_io::enter_disclosure_if_absent();
-        let outcome =
-            sweep_after_metadata(root.path(), &terms(), None, true, far_deadline(), |path| {
+        let outcome = sweep_after_metadata(
+            root.path(),
+            &terms(),
+            None,
+            true,
+            far_deadline(),
+            |_| true,
+            |path| {
                 if grows_after_stat {
                     std::fs::OpenOptions::new()
                         .write(true)
@@ -848,7 +941,8 @@ mod tests {
                         .set_len(17 << 20)
                         .unwrap();
                 }
-            });
+            },
+        );
         assert_eq!(outcome.files_discovered, 1);
         assert_eq!(outcome.oversized_skipped, 1);
         assert_eq!(outcome.files_read, 0);
@@ -880,7 +974,7 @@ mod tests {
         let bytes = [b"caf\xe9 ".as_slice(), IDENTIFIER.as_bytes()].concat();
         std::fs::write(root.path().join("legacy.rs"), bytes).unwrap();
 
-        let outcome = sweep(root.path(), &terms(), None, true, far_deadline());
+        let outcome = sweep(root.path(), &terms(), None, true, far_deadline(), |_| true);
         assert!(outcome.fully_covered());
         assert_eq!(outcome.files_checked, 2);
         assert_eq!(outcome.files_with_hits(), 2);
@@ -894,12 +988,19 @@ mod tests {
         std::fs::write(&open, IDENTIFIER).unwrap();
         std::fs::write(&removed, IDENTIFIER).unwrap();
 
-        let outcome =
-            sweep_after_metadata(root.path(), &terms(), None, true, far_deadline(), |path| {
+        let outcome = sweep_after_metadata(
+            root.path(),
+            &terms(),
+            None,
+            true,
+            far_deadline(),
+            |_| true,
+            |path| {
                 if path == removed {
                     std::fs::remove_file(path).unwrap();
                 }
-            });
+            },
+        );
         assert_eq!(outcome.files_discovered, 2);
         assert_eq!(outcome.files_checked, 1);
         assert_eq!(outcome.files_read, 1);
@@ -918,7 +1019,7 @@ mod tests {
         }
         let run = |limit| {
             aft_engine::test_bridge::search_misc::grep_executor::with_walk_limit(limit, || {
-                sweep(root.path(), &terms(), None, true, far_deadline())
+                sweep(root.path(), &terms(), None, true, far_deadline(), |_| true)
             })
         };
         let capped = run(2);
@@ -994,7 +1095,7 @@ mod tests {
     }
 
     fn terms() -> IdentifierTerms {
-        IdentifierTerms::from_query(IDENTIFIER).expect("identifier query")
+        IdentifierTerms::from_query(IDENTIFIER, IDENTIFIER).expect("identifier query")
     }
 
     fn far_deadline() -> Instant {
@@ -1023,7 +1124,8 @@ mod tests {
         assert!(terms
             .variants
             .contains(&"require_credential_stamps".to_string()));
-        assert!(IdentifierTerms::from_query("how are credential stamps required").is_none());
+        let query = "how are credential stamps required";
+        assert!(IdentifierTerms::from_query(query, query).is_none());
     }
 
     #[test]
@@ -1045,6 +1147,48 @@ mod tests {
     }
 
     #[test]
+    fn declaration_sweep_labels_the_name_line_not_the_decorator() {
+        let query = "class DecoratedNames";
+        let mut hits = Vec::new();
+        let terms = IdentifierTerms::from_query(query, query).expect("declaration query");
+        scan_content(
+            Path::new("src/decorated.py"),
+            "@register(\"DecoratedNames\")\nclass DecoratedNames:\n    pass\n",
+            FileClass::Source,
+            &terms,
+            &mut hits,
+        );
+        let [hit] = hits.as_slice() else {
+            panic!("expected one declaration hit, got {hits:?}");
+        };
+        assert!(hit.definition, "{hit:?}");
+        assert_eq!(hit.grep.line, 2, "{hit:?}");
+        assert_eq!(hit.snippet.trim(), "class DecoratedNames:");
+        assert!(hit.exact, "{hit:?}");
+    }
+
+    #[test]
+    fn identifier_substrings_stay_in_the_sweep_without_an_exact_label() {
+        let terms = terms();
+        let source = "const requireCredentialStampsExtra = true;\nrequireCredentialStamps();\n";
+        let mut hits = Vec::new();
+        scan_content(
+            Path::new("src/tool.ts"),
+            source,
+            FileClass::Source,
+            &terms,
+            &mut hits,
+        );
+        assert_eq!(
+            hits.iter().map(|hit| hit.exact).collect::<Vec<_>>(),
+            [false, true]
+        );
+        let (text, _) = render_hits_counted(&hits.iter().collect::<Vec<_>>(), Path::new(""));
+        assert!(text.contains("tool.ts:1 [lexical match]"), "{text}");
+        assert!(text.contains("tool.ts:2 [exact]"), "{text}");
+    }
+
+    #[test]
     fn files_are_classified_source_text_or_data() {
         assert_eq!(classify_file(Path::new("src/a.ts")), FileClass::Source);
         assert_eq!(classify_file(Path::new("README.md")), FileClass::Text);
@@ -1059,7 +1203,7 @@ mod tests {
     fn sweep_returns_every_source_use_first_and_no_dump() {
         let project = identifier_project();
         let root = project.path();
-        let outcome = sweep(root, &terms(), None, false, far_deadline());
+        let outcome = sweep(root, &terms(), None, false, far_deadline(), |_| true);
         let files = hit_files(&outcome, root);
 
         assert_eq!(
@@ -1095,7 +1239,7 @@ mod tests {
             "{\"note\":\"require_credential_stamps\"}\n",
         )
         .unwrap();
-        let outcome = sweep(root, &terms(), None, false, far_deadline());
+        let outcome = sweep(root, &terms(), None, false, far_deadline(), |_| true);
         let files = hit_files(&outcome, root);
 
         let last = outcome.hits.last().expect("hits");
@@ -1151,7 +1295,7 @@ mod tests {
     fn complete_sweep_says_it_checked_every_file() {
         let project = identifier_project();
         let root = project.path();
-        let outcome = sweep(root, &terms(), None, false, far_deadline());
+        let outcome = sweep(root, &terms(), None, false, far_deadline(), |_| true);
         let line = outcome.coverage_line(root);
         assert!(
             line.starts_with(&format!(
@@ -1167,7 +1311,7 @@ mod tests {
     fn expired_deadline_reports_unknown_total_and_points_at_grep() {
         let project = identifier_project();
         let root = project.path();
-        let outcome = sweep(root, &terms(), None, false, Instant::now());
+        let outcome = sweep(root, &terms(), None, false, Instant::now(), |_| true);
         assert!(outcome.enumeration_stopped);
         assert!(!outcome.fully_covered());
         let line = outcome.coverage_line(root);
@@ -1213,7 +1357,7 @@ mod tests {
     fn complete_reply_pages_with_an_exact_total() {
         let project = identifier_project();
         let root = project.path();
-        let outcome = sweep(root, &terms(), None, false, far_deadline());
+        let outcome = sweep(root, &terms(), None, false, far_deadline(), |_| true);
         let first = reply(&outcome, &terms(), root, root, 0, 3);
         assert_eq!(first.results.len(), 3);
         assert!(first.more_available);

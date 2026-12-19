@@ -1,6 +1,5 @@
-//! Per-runner status segments in bus KV. The existing status-holder route still
-//! carries AFT's segment when KV is unavailable. The KV writer only attaches
-//! to the bus-owned bucket and never provisions it.
+//! Per-runner status segments in bus KV. The writer attaches to the bus-owned
+//! bucket and never provisions it.
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -68,7 +67,8 @@ fn encode(segment: &str, generation: u64) -> Vec<u8> {
 pub use aft_base::runner_status_state::{route_bound, route_unbound};
 
 pub(crate) use aft_base::runner_status_state::initialize;
-#[cfg(any(test, feature = "test-support"))]
+// Only the feature-gated test helper below reads recorded segments.
+#[cfg(feature = "test-support")]
 use aft_base::runner_status_state::segment_for_test;
 use aft_base::runner_status_state::{notifier, snapshot_segments, Snapshot};
 
@@ -242,13 +242,15 @@ pub(super) fn unavailable(reason: &'static str) {
     failure(reason);
 }
 
-#[cfg(any(test, feature = "test-support"))]
+// Only the test-support bridge reads recorded segments; no test in this
+// crate calls it directly, so plain test builds leave it unused.
+#[cfg(feature = "test-support")]
 pub(crate) fn test_value(session: &str) -> Option<serde_json::Value> {
     segment_for_test(session)
         .map(|segment| serde_json::from_slice(&encode(&segment.text, segment.generation)).unwrap())
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) mod test_writer;
+#[cfg(test)]
+mod test_writer;
 #[cfg(test)]
 pub(crate) mod tests;

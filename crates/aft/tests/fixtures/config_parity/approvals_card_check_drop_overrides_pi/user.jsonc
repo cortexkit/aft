@@ -1,0 +1,9 @@
+{
+  "harnesses": {
+    "pi": {
+      "approvals": {
+        "card_check": "tap_and_check"
+      }
+    }
+  }
+}

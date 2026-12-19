@@ -40,7 +40,9 @@ fn context(root: &std::path::Path, enabled: bool) -> AppContext {
         crate::context_storage::isolate(Config {
             project_root: Some(root.to_path_buf()),
             experimental_bash_rewrite: enabled,
-            restrict_to_project_root: true,
+            file_access: aft_base::config::FileAccessConfig {
+                outside_project: aft_base::config::OutsideProject::Refuse,
+            },
             ..Config::default()
         }),
     )
@@ -54,7 +56,9 @@ fn context_with_search(root: &std::path::Path, aft_search_registered: bool) -> A
         crate::context_storage::isolate(Config {
             project_root: Some(root.to_path_buf()),
             experimental_bash_rewrite: true,
-            restrict_to_project_root: true,
+            file_access: aft_base::config::FileAccessConfig {
+                outside_project: aft_base::config::OutsideProject::Refuse,
+            },
             aft_search_registered,
             ..Config::default()
         }),

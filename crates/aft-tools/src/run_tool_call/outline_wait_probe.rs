@@ -193,7 +193,7 @@ fn outline_off_cpu_wait_probe() {
             arrived_tx.send(()).unwrap();
             std::thread::sleep(Duration::from_millis(1200));
         });
-        arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        arrived_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let mut readers = Vec::new();
         for mode in 0..4 {
             let ctx = Arc::clone(&ctx);

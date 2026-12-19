@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Subc foreground bash replies attach the captured output when requested, without changing display text. No changed path matches the search ranking fence."
+}

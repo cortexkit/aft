@@ -24,6 +24,9 @@ pub fn scope_stopped(events: &Path) -> bool {
     match std::fs::read_to_string(events) {
         Ok(text) => text.lines().any(|line| line == "populated 0"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        // Linux can still resolve the path of a cgroup that systemd is removing
+        // and then fail the read with ENODEV; the scope is gone either way.
+        Err(error) if error.raw_os_error() == Some(libc::ENODEV) => true,
         Err(error) => panic!("cannot read cgroup.events: {error}"),
     }
 }

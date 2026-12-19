@@ -19,22 +19,22 @@ fn approved_text_for_every_preset_with_full_and_reduced_tool_sets() {
             CatalogPreset::Head,
             r#"# Agent Foundational Toolkit
 
-**Code exploration**: `aft_search` is the primary code-search tool: one call auto-routes concepts, identifiers, regex, error strings, and literals. Then `aft_outline` for structure → `aft_zoom` for symbol(s). DO NOT run `grep`/`rg`/`find`/`sed`/`cat` through `bash` to locate or read code — the bash path is unindexed, unranked, serial, and routinely surfaces the wrong hit. Keep `bash` for shell facts (git state, file metadata, processes). If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use aft_search (concepts, identifiers, regex, literals), read, aft_outline, or aft_zoom instead. Reflex translations:
-- `grep -rn "handleAuth" src/` in bash → `aft_search({ query: "handleAuth" })`
-- `find . -name "*.ts" | xargs grep watcher` in bash → `aft_search({ query: "watcher invalidation" })` (concepts work too)
+**Code exploration**: `search` is the primary code-search tool: one call auto-routes concepts, identifiers, regex, error strings, and literals. Then `outline` for structure → `zoom` for symbol(s). DO NOT run `grep`/`rg`/`find`/`sed`/`cat` through `bash` to locate or read code — the bash path is unindexed, unranked, serial, and routinely surfaces the wrong hit. Keep `bash` for shell facts (git state, file metadata, processes). If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use search (concepts, identifiers, regex, literals), read, outline, or zoom instead. Reflex translations:
+- `grep -rn "handleAuth" src/` in bash → `search({ query: "handleAuth" })`
+- `find . -name "*.ts" | xargs grep watcher` in bash → `search({ query: "watcher invalidation" })` (concepts work too)
 - `sed -n '100,160p' app.ts` / `cat app.ts` in bash → `read({ path: "app.ts", startLine: 100, endLine: 160 })`
-**Relationships**: aft_callgraph for callers, impact, and execution or data-flow traces.
-**Web pages**: aft_outline with a URL as target, then aft_zoom on a heading.
+**Relationships**: callgraph for callers, impact, and execution or data-flow traces.
+**Web pages**: outline with a URL as target, then zoom on a heading.
 **Parallel calls**: send independent read-only calls in one response.
-**After edits**: run aft_inspect for diagnostics; the project's typecheck and tests are the final check.
+**After edits**: run inspect for diagnostics; the project's typecheck and tests are the final check.
 **Status bar**: `[AFT E.. W.. | T..]` appears when a count changes. E above 0 usually means your last edit broke something; `?` means unknown, not zero.
 **Commands**: don't pipe test or build output into tail, grep or head; AFT already shortens it. Pass wait: true when you need a long command's result before anything else. Otherwise a long command moves to the background and a notice brings its result. Block on it with bash_watch only when nothing else is left, and never loop bash_status.
 "#,
             r"# Agent Foundational Toolkit
 
-**Finding code**: start with aft_search; it takes concepts, identifiers, regex and literals.
+**Finding code**: start with search; it takes concepts, identifiers, regex and literals.
 **Parallel calls**: send independent read-only calls in one response.
-**After edits**: run aft_inspect for diagnostics; the project's typecheck and tests are the final check.
+**After edits**: run inspect for diagnostics; the project's typecheck and tests are the final check.
 **Status bar**: `[AFT E.. W.. | T..]` appears when a count changes. E above 0 usually means your last edit broke something; `?` means unknown, not zero.
 **Commands**: don't pipe test or build output into tail, grep or head; AFT already shortens it. Pass wait: true when you need a long command's result before anything else. Otherwise a long command moves to the background and a notice brings its result.
 ",
@@ -52,7 +52,7 @@ fn approved_text_for_every_preset_with_full_and_reduced_tool_sets() {
 **Parallel calls**: send independent read-only calls in one response.
 **After edits**: run inspect for diagnostics; the project's typecheck and tests are the final check.
 **Status bar**: `[AFT E.. W.. | T..]` appears when a count changes. E above 0 usually means your last edit broke something; `?` means unknown, not zero.
-**Commands**: don't pipe test or build output into tail, grep or head; AFT already shortens it. Pass wait: true to wait for a long command; after the worker wait limit (bash.worker_wait_max_ms, 30 minutes by default) it reports the command is still running. A background command never wakes you: wait on it with bash_watch before you report, and never loop bash_status.
+**Commands**: don't pipe test or build output into tail, grep or head; AFT already shortens it. Pass wait: true when you need a long command's result before going on. A command that runs past that wait continues in the background, and its result reaches you when it ends, even after you end your turn. Never loop bash_status to wait.
 As a worker, keep changes within your assigned scope, verify them, and report the result to your parent.
 "#,
             r"# Agent Foundational Toolkit
@@ -61,7 +61,7 @@ As a worker, keep changes within your assigned scope, verify them, and report th
 **Parallel calls**: send independent read-only calls in one response.
 **After edits**: run inspect for diagnostics; the project's typecheck and tests are the final check.
 **Status bar**: `[AFT E.. W.. | T..]` appears when a count changes. E above 0 usually means your last edit broke something; `?` means unknown, not zero.
-**Commands**: don't pipe test or build output into tail, grep or head; AFT already shortens it. Pass wait: true to wait for a long command; after the worker wait limit (bash.worker_wait_max_ms, 30 minutes by default) it reports the command is still running.
+**Commands**: don't pipe test or build output into tail, grep or head; AFT already shortens it. Pass wait: true when you need a long command's result before going on. A command that runs past that wait continues in the background, and its result reaches you when it ends, even after you end your turn.
 As a worker, keep changes within your assigned scope, verify them, and report the result to your parent.
 ",
         ),
@@ -152,14 +152,21 @@ fn sentences_require_every_named_tool() {
                     name == bare || super::same_tool(name, bare)
                 })
             };
+            let polling = match preset {
+                CatalogPreset::Worker => (
+                    "Never loop bash_status to wait.",
+                    &["bash", "bash_status"][..],
+                ),
+                _ => (
+                    "never loop bash_status",
+                    &["bash", "bash_watch", "bash_status"][..],
+                ),
+            };
             for (phrase, required) in [
                 ("**Relationships**:", &["callgraph"][..]),
                 ("**Web pages**:", &["outline", "zoom"][..]),
                 ("for diagnostics", &["inspect"][..]),
-                (
-                    "never loop bash_status",
-                    &["bash", "bash_watch", "bash_status"][..],
-                ),
+                polling,
             ] {
                 assert_eq!(
                     text.contains(phrase),

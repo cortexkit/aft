@@ -49,6 +49,7 @@ import {
   cancelPendingWakesForContext,
   clearSessionBgState,
   consumeBgCompletion,
+  formatLongRunningReminder,
   formatPatternMatchReminder,
   formatSystemReminder,
   handleIdleBgCompletions,
@@ -69,6 +70,34 @@ import {
 import type { PluginContext } from "../types.js";
 
 type BridgeResponse = Record<string, unknown>;
+
+test("the long-running reminder shows remote time without changing local bullets", () => {
+  const local = {
+    task_id: "bash-local",
+    session_id: "session",
+    command: "cargo test",
+    elapsed_ms: 3_602_000,
+  };
+  const text = formatLongRunningReminder([
+    local,
+    {
+      ...local,
+      task_id: "bash-queued",
+      elapsed_ms: 3_002_000,
+      remote_timing: { phase: "queued", position: 3 },
+    },
+    {
+      ...local,
+      task_id: "bash-remote",
+      remote_timing: { phase: "running", queued_ms: 3_525_000, running_ms: 77_000 },
+    },
+  ]);
+  expect(text.split("\n").slice(2, 5)).toEqual([
+    "- bash-local still running after 60m 2s: cargo test",
+    "- bash-queued still running after 50m 2s (queued the whole time): cargo test",
+    "- bash-remote still running after 60m 2s (queued 58m 45s, then running 1m 17s): cargo test",
+  ]);
+});
 
 beforeEach(() => {
   sessionLogSpy.mockClear();
@@ -115,6 +144,50 @@ function findTraceEvent(eventName: string): Record<string, unknown> | undefined 
 }
 
 describe("OpenCode background notifications", () => {
+  test("drops a queued still-running reminder at tool-result delivery without losing completion", async () => {
+    let finished = false;
+    const task = completion("bash-finished", "cargo test");
+    const { ctx } = harness((command, params) => {
+      if (Array.isArray(params.reminder_task_ids)) {
+        return { success: true, terminal_reminder_task_ids: finished ? [task.task_id] : [] };
+      }
+      if (command === "bash_drain_completions") {
+        return { success: true, bg_completions: finished ? [task] : [] };
+      }
+      return { success: true, acked_task_ids: [task.task_id] };
+    });
+    const sessionID = "finished-before-tool-result";
+    const drainCtx = { ctx, directory: "/project", sessionID, client: {} };
+    trackBgTask(sessionID, task.task_id);
+    await handlePushedBgLongRunning(drainCtx, {
+      task_id: task.task_id,
+      session_id: sessionID,
+      command: task.command,
+      elapsed_ms: 600_000,
+    });
+    finished = true;
+
+    const reply = { output: "tool result" };
+    await appendInTurnBgCompletions(drainCtx, reply);
+    expect(reply.output).toContain(`[BACKGROUND BASH COMPLETED]\n- task ${task.task_id} (exit 0)`);
+    expect(reply.output).not.toContain("[BACKGROUND BASH STILL RUNNING]");
+  });
+
+  test("a Shells stop names the person on the completion line", () => {
+    expect(
+      formatSystemReminder([
+        {
+          task_id: "bash-3f2a9c1d0e4b7a65",
+          command: "cargo test",
+          status: "killed",
+          status_reason: "stopped_by_person",
+          exit_code: 137,
+          duration_ms: 12000,
+        },
+      ]).split("\n")[2],
+    ).toBe("- task bash-3f2a9c1d0e4b7a65 (killed, stopped by the person, 12s)");
+  });
+
   test("PTY lost exit completion uses the approved line and real kills stay killed", () => {
     const text = formatSystemReminder([
       {
@@ -821,6 +894,51 @@ describe("OpenCode background notifications", () => {
 
     expect(promptAsync).toHaveBeenCalledTimes(2);
     expect(sessionBgStates.get("s1")?.refiredWakeDeliveryIds.size).toBe(1);
+  });
+
+  test("a confirmation refire rechecks the still-running tasks as a batch", async () => {
+    const clock = controlledWakeTimers();
+    __setWakeConfirmationWindowForTests(50);
+    const sessionID = "refire-running";
+    const taskIds = ["bash-finishes", "bash-remains-running"];
+    let finished = false;
+    const send = mock((_command: string, params: Record<string, unknown>) => ({
+      success: true,
+      terminal_reminder_task_ids: finished && params.reminder_task_ids ? [taskIds[0]] : [],
+    }));
+    const { ctx } = harness(send);
+    const promptAsync = mock(async (_request: { body: unknown }) => {});
+    const drainCtx = { ctx, directory: "/project", sessionID, client: makeClient(promptAsync) };
+    try {
+      observeOpenCodeBgNotificationEvent({
+        type: "session.status",
+        properties: { sessionID, status: { type: "idle" } },
+      });
+      for (const task_id of taskIds) {
+        await handlePushedBgLongRunning(drainCtx, {
+          task_id,
+          session_id: sessionID,
+          command: "cargo test",
+          elapsed_ms: 600_000,
+        });
+      }
+      await clock.fire(400);
+      expect(promptAsync).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(promptAsync.mock.calls[0][0].body)).toContain(taskIds[0]);
+
+      // The daemon finishes the first task without pushing another frame to this host.
+      finished = true;
+      await clock.fire(50);
+      await clock.fire(0);
+      expect(promptAsync).toHaveBeenCalledTimes(2);
+      const refire = JSON.stringify(promptAsync.mock.calls[1][0].body);
+      expect(refire).not.toContain(taskIds[0]);
+      expect(refire).toContain(taskIds[1]);
+      expect(send.mock.calls.map(([, p]) => p.reminder_task_ids)).toEqual([taskIds, taskIds]);
+    } finally {
+      __resetBgNotificationStateForTests();
+      clock.restore();
+    }
   });
 
   test("late assistant child suppresses a queued refire before it commits", async () => {
@@ -1866,7 +1984,7 @@ describe("subc forced-drain dedup (C-#1 / C-#3)", () => {
         if (includeOtherTask) {
           expect(nextReply.output).toContain("task-other");
           expect(nextReply.output).toContain("task task-other exited:");
-          expect(nextReply.output).toContain("[BACKGROUND BASH STILL RUNNING]");
+          expect(nextReply.output).not.toContain("[BACKGROUND BASH STILL RUNNING]");
         } else {
           expect(nextReply.output).toBe("next tool result");
         }

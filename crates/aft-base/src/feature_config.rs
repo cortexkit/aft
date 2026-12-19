@@ -36,11 +36,10 @@ pub const LOCAL_SECRET_ENABLED_PATH: &str = "secrets.local.enabled";
 /// Every agent-visible tool name a registration adapter may publish, in
 /// sorted order. Known-name checks use this complete inventory, never the
 /// currently enabled subset.
-pub const CANONICAL_TOOLS: [&str; 23] = [
+pub const CANONICAL_TOOLS: [&str; 22] = [
     "aft_callgraph",
     "aft_conflicts",
     "aft_delete",
-    "aft_import",
     "aft_inspect",
     "aft_move",
     "aft_outline",
@@ -197,9 +196,9 @@ pub fn removed_config_key_errors(map: &Map<String, Value>) -> Vec<String> {
 /// [`REFUSED_RETIRED_PATHS`] and the prefixed tool names refuse
 /// only the user file, which AFT rewrites itself. A project file belongs to
 /// its repository, where a refusal would leave everyone who opens it without
-/// AFT until a tracked file is edited, so those names are translated with a
-/// notice there. Settings removed outright still refuse either file. Mirrors
-/// the plugins' `removedConfigKeyErrors(..., refuseRetired)`.
+/// AFT until a tracked file is edited, so those names are translated or
+/// dropped with a notice there. Settings removed outright still refuse either
+/// file. Mirrors the plugins' `removedConfigKeyErrors(..., refuseRetired)`.
 pub fn removed_config_key_errors_for_file(
     map: &Map<String, Value>,
     user_file: bool,
@@ -242,10 +241,21 @@ fn removed_block_key_errors(
 ) -> Vec<String> {
     let mut errors = removed_opencode_key_errors(map);
     if refuse_retired {
+        let provider_keys = REMOVED_PROVIDER_ENV_PATHS
+            .into_iter()
+            .filter(|path| has_path(map, path))
+            .map(str::to_owned);
         errors.extend(
-            refused_retired_names(map).into_iter().map(|name| {
-                format!("removed_config_key:{name}; run npx @cortexkit/aft doctor --fix")
-            }),
+            refused_retired_names(map)
+                .into_iter()
+                .chain(provider_keys)
+                .map(|name| {
+                    if name == RETIRED_OUTSIDE_PROJECT.0 {
+                        format!("removed_config_key:{name}; {RETIRED_OUTSIDE_PROJECT_NOTE}")
+                    } else {
+                        format!("removed_config_key:{name}; run npx @cortexkit/aft doctor --fix")
+                    }
+                }),
         );
     }
     if refuse_retired && release >= DATA_LAYER_KEYS_REFUSED_FROM {
@@ -290,7 +300,7 @@ fn removed_opencode_key_errors(map: &Map<String, Value>) -> Vec<String> {
 /// more recently (`bridge.hang_threshold`) are not
 /// listed: they are still translated, with a notice. Mirrors the TypeScript
 /// `REFUSED_RETIRED_PATHS`.
-pub const REFUSED_RETIRED_PATHS: [&str; 23] = [
+pub const REFUSED_RETIRED_PATHS: [&str; 24] = [
     "sandbox.enabled",
     "tool_surface",
     "hoist_builtin_tools",
@@ -314,7 +324,12 @@ pub const REFUSED_RETIRED_PATHS: [&str; 23] = [
     "views.callgraph_copies",
     "views.enabled",
     "worktree.ram_overlay",
+    RETIRED_OUTSIDE_PROJECT.0,
 ];
+
+/// Loading refuses these keys until `aft doctor --fix` rewrites the user file.
+pub const REMOVED_PROVIDER_ENV_PATHS: [&str; 2] =
+    ["semantic.api_key_env", "search.rerank.api_key_env"];
 
 /// The refused retired names one block sets: the paths in
 /// [`REFUSED_RETIRED_PATHS`], then each prefixed tool name
@@ -337,7 +352,7 @@ fn refused_retired_names(map: &Map<String, Value>) -> Vec<String> {
 }
 
 /// Retired top-level (or nested) config paths and their replacement.
-pub const RETIRED_PATHS: [(&str, &str); 15] = [
+pub const RETIRED_PATHS: [(&str, &str); 16] = [
     ("sandbox.enabled", "sandbox.profile"),
     ("tool_surface", "disabled_tools"),
     ("hoist_builtin_tools", "disabled_tools"),
@@ -353,7 +368,12 @@ pub const RETIRED_PATHS: [(&str, &str); 15] = [
     ("experimental_bash_compress", "bash.compress"),
     ("experimental_bash_background", "bash.background"),
     ("experimental.bash", "bash"),
+    RETIRED_OUTSIDE_PROJECT,
 ];
+
+pub(crate) const RETIRED_OUTSIDE_PROJECT: (&str, &str) =
+    ("restrict_to_project_root", "file_access.outside_project");
+pub(crate) const RETIRED_OUTSIDE_PROJECT_NOTE: &str = "The setting `restrict_to_project_root` is retired. In your user settings, use `file_access.outside_project` instead. Use `refuse` in place of `true`, and `ask` in place of `false`.";
 
 /// Retired inspect/LSP paths and their replacement. `idle.lsp_ttl_minutes`
 /// moves to `lsp.idle_minutes`; the two inspect keys never had an effect and
@@ -471,13 +491,18 @@ fn nested_bool(map: &Map<String, Value>, container: &str, leaf: &str) -> Option<
 }
 
 fn has_path(map: &Map<String, Value>, path: &str) -> bool {
-    match path.split_once('.') {
-        Some((container, leaf)) => map
-            .get(container)
-            .and_then(Value::as_object)
-            .is_some_and(|inner| inner.contains_key(leaf)),
-        None => map.contains_key(path),
+    let mut block = map;
+    let mut parts = path.split('.').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            return block.contains_key(part);
+        }
+        let Some(child) = block.get(part).and_then(Value::as_object) else {
+            return false;
+        };
+        block = child;
     }
+    false
 }
 
 /// Whether a false retained runtime gate (backup/inspect/bash) is supplied.
@@ -863,6 +888,17 @@ fn translate_block(
     drop_no_effect_paths(map, &prefix, out);
     translate_experimental_paths(map, &prefix, out);
     if let Some(Value::Object(sandbox)) = map.get_mut("sandbox") {
+        if let Some(Value::Object(profile)) = sandbox.get_mut("profile") {
+            for role in ["worker", "head"] {
+                if let Some(value) = profile
+                    .get_mut(role)
+                    .filter(|value| value.as_str() == Some("relaxed"))
+                {
+                    *value = Value::from(crate::config::SandboxMode::Standard.as_str());
+                    record_retired(out, &prefix, &format!("sandbox.profile.{role}"));
+                }
+            }
+        }
         if let Some(enabled) = sandbox.remove("enabled") {
             record_retired(out, &prefix, "sandbox.enabled");
             match enabled.as_bool() {
@@ -871,10 +907,16 @@ fn translate_block(
                         .entry("profile")
                         .or_insert_with(|| Value::Object(Map::new()));
                     if let Value::Object(profile) = profile {
-                        for (role, mode) in [
-                            ("worker", if enabled { "strict" } else { "relaxed" }),
-                            ("head", if enabled { "strict" } else { "off" }),
-                        ] {
+                        let defaults = crate::config::SandboxRoles::default();
+                        for (role, default) in
+                            [("worker", defaults.worker), ("head", defaults.head)]
+                        {
+                            let mode = if enabled {
+                                crate::config::SandboxMode::Strict
+                            } else {
+                                default
+                            }
+                            .as_str();
                             if profile.get(role).is_some_and(|value| value != mode) {
                                 superseded(out, format!("{prefix}sandbox.enabled"), format!("sandbox.profile.{role} takes precedence over sandbox.enabled"));
                             }
@@ -1121,12 +1163,14 @@ pub fn translate_document(map: &mut Map<String, Value>, tier: DocumentTier) -> D
     let mut out = DocumentTranslation::default();
     translate_runon_enabled(map, tier, "", &mut out);
     translate_block(map, tier == DocumentTier::User, "base", &mut out);
+    drop_project_outside_key(map, tier);
     translate_shapes(map, tier, "", &mut out);
     if let Some(Value::Object(harnesses)) = map.get_mut("harnesses") {
         for (name, block) in harnesses.iter_mut() {
             if let Value::Object(block) = block {
                 translate_runon_enabled(block, tier, &format!("harnesses.{name}."), &mut out);
                 translate_block(block, false, &format!("harnesses.{name}"), &mut out);
+                drop_project_outside_key(block, tier);
                 translate_shapes(block, tier, &format!("harnesses.{name}."), &mut out);
             }
         }
@@ -1134,6 +1178,13 @@ pub fn translate_document(map: &mut Map<String, Value>, tier: DocumentTier) -> D
     out.retired_keys.sort();
     out.retired_keys.dedup();
     out
+}
+
+fn drop_project_outside_key(map: &mut Map<String, Value>, tier: DocumentTier) {
+    // The user-file key must go through the rewrite, not an in-memory alias.
+    if tier == DocumentTier::Project {
+        map.remove(RETIRED_OUTSIDE_PROJECT.0);
+    }
 }
 
 fn translate_shapes(
@@ -1218,7 +1269,7 @@ fn no_effect_note(key: &str) -> Option<&'static str> {
 }
 
 /// Whether `key`, which may carry a `harnesses.<id>.` prefix, is `path`.
-fn names_path(key: &str, path: &str) -> bool {
+pub(crate) fn names_path(key: &str, path: &str) -> bool {
     key == path
         || key
             .strip_suffix(path)
@@ -1268,7 +1319,13 @@ fn retired_keys_notice(
     let mut equivalents = Vec::new();
     let mut notes: Vec<&str> = Vec::new();
     for key in &translation.retired_keys {
-        match no_effect_note(key) {
+        let note = if still_in_file && names_path(key, RETIRED_OUTSIDE_PROJECT.0) {
+            // A project file's key is dropped without applying a replacement.
+            Some(RETIRED_OUTSIDE_PROJECT_NOTE)
+        } else {
+            no_effect_note(key)
+        };
+        match note {
             Some(note) => {
                 if !notes.contains(&note) {
                     notes.push(note);
@@ -1433,6 +1490,16 @@ fn project_block(block: &Map<String, Value>) -> Value {
         };
         if let Some(value) = value {
             legacy_paths.insert(path.to_string(), value.clone());
+        }
+    }
+    if let Some(profile) = block
+        .get("sandbox")
+        .and_then(|sandbox| sandbox.get("profile"))
+    {
+        for role in ["worker", "head"] {
+            if profile.get(role).is_some_and(|value| value == "relaxed") {
+                legacy_paths.insert(format!("sandbox.profile.{role}"), Value::from("relaxed"));
+            }
         }
     }
     projected.insert("legacy_paths".to_string(), Value::Object(legacy_paths));
@@ -1788,7 +1855,7 @@ mod tests {
             json!(["aft_callgraph", "aft_delete", "aft_move"])
         );
         let (minimal, _) = translate(json!({"tool_surface": "minimal"}));
-        assert_eq!(minimal["disabled_tools"].as_array().unwrap().len(), 20);
+        assert_eq!(minimal["disabled_tools"].as_array().unwrap().len(), 19);
     }
 
     #[test]

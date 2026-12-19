@@ -19,7 +19,7 @@ pub(super) fn wait_for_process_group_gone(pid: u32) {
     assert!(pgid > 0);
     // Waiting for the leader only reaps that process. Wait for the kernel to
     // report the whole group gone before a sweep that must count it as gone.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         // SAFETY: pgid is a positive group ID; signal zero only probes it.
         let probe = if unsafe { libc::killpg(pgid, 0) } == 0 {

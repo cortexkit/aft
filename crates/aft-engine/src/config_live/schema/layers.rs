@@ -9,19 +9,23 @@ pub(crate) fn user_only(path: &str) -> bool {
         "github",
         "gh_shim",
         "auto_update",
+        "approvals",
         "index.roots",
         "shell.env_provider",
         "lsp.servers",
         "lsp.versions",
         "lsp.disabled",
+        "bash.project_filters",
         "bash.runon_env",
         "storage",
         "secrets",
         "durability",
         "memory",
+        "sandbox.escape",
         "sandbox.read_deny",
         "sandbox.write_allow",
         "disabled_tools",
+        "dev",
     ];
     SECTIONS.iter().any(|section| {
         path == *section
@@ -32,11 +36,11 @@ pub(crate) fn user_only(path: &str) -> bool {
         path,
         "semantic.backend"
             | "semantic.base_url"
-            | "semantic.api_key_env"
+            | "semantic.api_key"
             | "semantic.query_timeout_ms"
             | "search.rerank.model"
             | "search.rerank.endpoint"
-            | "search.rerank.api_key_env"
+            | "search.rerank.api_key"
             | "search.rerank.top_n"
             | "search.rerank.timeout_ms"
             | "lsp.auto_install"
@@ -48,6 +52,7 @@ pub(crate) fn user_only(path: &str) -> bool {
             | "type_checker_timeout_secs"
             | "backup.enabled"
             | "backup.max_depth"
+            | "file_access.outside_project"
             | "restrict_to_project_root"
             | "url_fetch_allow_private"
     )
@@ -63,9 +68,10 @@ pub(super) fn set(node: &mut Map<String, Value>, path: &str) {
         },
     );
     let (bound, ordering) = match path {
-        "sandbox.profile.worker" | "sandbox.profile.head" => {
-            ("raise_only", Some(json!(["off", "relaxed", "strict"])))
-        }
+        "sandbox.profile.worker" | "sandbox.profile.head" => (
+            "raise_only",
+            Some(json!(["off", "credentials", "standard", "strict"])),
+        ),
         "remote_exec.enabled" | "indexes.trigram" | "indexes.semantic" | "indexes.callgraph" => {
             ("lower_only", Some(json!([false, true])))
         }
@@ -73,10 +79,13 @@ pub(super) fn set(node: &mut Map<String, Value>, path: &str) {
         | "lsp.worker_rust_analyzers"
         | "lsp.idle_minutes"
         | "bash.memory_limit_mib" => ("lower_only", None),
-        "lsp.idle_shutdown" | "bash.disclaim_privacy" | "pi.external_access_ask" => {
-            ("raise_only", Some(json!([false, true])))
-        }
+        "lsp.idle_shutdown"
+        | "bash.disclaim_privacy"
+        | "pi.external_access_ask"
+        | "sandbox.close_cortexkit_data" => ("raise_only", Some(json!([false, true]))),
         "inspect.diagnostics_timeout_ms" => ("raise_only", None),
+        // `person` is the stricter choice: a project may move to it, never away.
+        "sandbox.worker_escape_route" => ("raise_only", Some(json!(["head", "person"]))),
         path if path.starts_with("inspect.categories.") => {
             ("lower_only", Some(json!([false, true])))
         }

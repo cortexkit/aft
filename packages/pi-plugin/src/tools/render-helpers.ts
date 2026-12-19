@@ -241,38 +241,36 @@ export function formatUnifiedDiffForPi(unifiedDiff: string): string {
   if (!unifiedDiff.trim()) return "";
 
   const entries: Array<{ prefix: "+" | "-" | " "; line: number; text: string }> = [];
-  const hunkHeader = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
-  let oldLine = 1;
-  let newLine = 1;
+  const hunkHeader = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+  let oldLine = 0;
+  let newLine = 0;
+  let oldEnd = 0;
+  let newEnd = 0;
 
   for (const line of unifiedDiff.split("\n")) {
-    if (!line) continue;
-    if (line.startsWith("--- ") || line.startsWith("+++ ")) continue;
-    if (line.startsWith("\\ No newline at end of file")) continue;
-
     const headerMatch = line.match(hunkHeader);
     if (headerMatch) {
       oldLine = Number(headerMatch[1]);
-      newLine = Number(headerMatch[2]);
+      newLine = Number(headerMatch[3]);
+      oldEnd = oldLine + Number(headerMatch[2] ?? 1);
+      newEnd = newLine + Number(headerMatch[4] ?? 1);
       continue;
     }
 
-    if (line.startsWith("+") && !line.startsWith("+++")) {
-      entries.push({ prefix: "+", line: newLine, text: line.slice(1) });
-      newLine += 1;
-      continue;
-    }
-
-    if (line.startsWith("-") && !line.startsWith("---")) {
-      entries.push({ prefix: "-", line: oldLine, text: line.slice(1) });
-      oldLine += 1;
-      continue;
-    }
-
-    if (line.startsWith(" ")) {
-      entries.push({ prefix: " ", line: oldLine, text: line.slice(1) });
-      oldLine += 1;
-      newLine += 1;
+    // The hunk spans distinguish file headers from content that starts with -- or ++.
+    if (oldLine >= oldEnd && newLine >= newEnd) continue;
+    const prefix = line[0];
+    switch (prefix) {
+      case "+":
+        entries.push({ prefix, line: newLine++, text: line.slice(1) });
+        break;
+      case "-":
+        entries.push({ prefix, line: oldLine++, text: line.slice(1) });
+        break;
+      case " ":
+        entries.push({ prefix, line: oldLine++, text: line.slice(1) });
+        newLine++;
+        break;
     }
   }
 

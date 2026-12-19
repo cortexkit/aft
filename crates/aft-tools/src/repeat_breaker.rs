@@ -23,6 +23,21 @@ impl RepeatCall {
         }
         Self(observation)
     }
+
+    pub(crate) fn reports_file_changes(&self, data: &Value) -> bool {
+        // A task status or watch can redisplay a shell's report; only the
+        // shell that ran the command changed the workspace.
+        if !matches!(self.tool.as_str(), "bash" | "powershell") {
+            return false;
+        }
+        let report = &data["_bash_changed_files"];
+        report["files"]
+            .as_array()
+            .is_some_and(|files| !files.is_empty())
+            || report["changed_files_list_envelope"]["total"]["value"]
+                .as_u64()
+                .is_some_and(|total| total > 0)
+    }
 }
 
 impl std::ops::Deref for RepeatCall {

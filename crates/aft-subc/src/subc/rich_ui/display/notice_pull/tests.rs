@@ -10,6 +10,26 @@ use subc_protocol::Principal;
 
 use super::super::{announce_retained, read_for_reader, tests::test_writer};
 
+// These tests cover publication after storage succeeds, not the caller's
+// preparation budget. Wait for each SQLite operation, including a cold open.
+async fn stage_for_display(writer: &Writer, PullRecord { id, bytes }: PullRecord) {
+    assert!(writer
+        .store
+        .prepare_awaited_notice(id.clone(), bytes)
+        .await
+        .expect("prepare awaited notice"));
+    assert!(writer
+        .store
+        .commit_awaited_notice(id.clone())
+        .await
+        .expect("commit awaited notice"));
+    writer
+        .store
+        .activate_awaited_notice(id)
+        .await
+        .expect("activate awaited notice");
+}
+
 #[tokio::test]
 async fn tool_provider_awaited_finish_announces_its_record_once_across_restart() {
     use crate::bash_background::{
@@ -53,12 +73,7 @@ async fn tool_provider_awaited_finish_announces_its_record_once_across_restart()
     let registry = BgTaskRegistry::new(Default::default());
     let record = || for_awaited_work(&registry, &frame, &task, task.started_at).unwrap();
     let id = record().id;
-    assert_eq!(
-        stage_for_display(&writer, record(), Duration::from_secs(5))
-            .await
-            .as_deref(),
-        Some(id.as_str())
-    );
+    stage_for_display(&writer, record()).await;
     let bytes = writer
         .store
         .read(id.clone(), crate::db::display_records::now_ms())
@@ -85,10 +100,7 @@ async fn tool_provider_awaited_finish_announces_its_record_once_across_restart()
     drop(writer);
     let writer = test_writer(path);
     assert_eq!(writer.store.restore_awaited_count().await.unwrap(), 0);
-    assert_eq!(
-        stage_for_display(&writer, record(), Duration::from_secs(5)).await,
-        Some(id)
-    );
+    stage_for_display(&writer, record()).await;
     assert_eq!(
         publish_awaited_with(&writer, |_| async {
             panic!("duplicate display_record_ready.v1")
@@ -97,13 +109,7 @@ async fn tool_provider_awaited_finish_announces_its_record_once_across_restart()
         .unwrap(),
         None
     );
-    assert!(writer
-        .outbox
-        .lock()
-        .unwrap()
-        .reads
-        .due(Instant::now())
-        .is_none());
+    assert!(writer.outbox.lock().reads.due(Instant::now()).is_none());
 }
 
 #[tokio::test]
@@ -145,11 +151,7 @@ async fn a_failed_awaited_record_announcement_does_not_block_the_next_record() {
     let first = "notice:awaited:01";
     let second = "notice:awaited:02";
     for id in [first, second] {
-        assert!(
-            stage_for_display(&writer, record(id), Duration::from_secs(5))
-                .await
-                .is_some()
-        );
+        stage_for_display(&writer, record(id)).await;
     }
     assert_eq!(
         publish_awaited_with(&writer, |id| async move {
@@ -237,23 +239,11 @@ async fn notice_records_no_write_or_announcement_queued_before_views_publish() {
             .unwrap()
             .is_none()
     );
-    assert!(writer
-        .outbox
-        .lock()
-        .unwrap()
-        .reads
-        .due(Instant::now())
-        .is_none());
+    assert!(writer.outbox.lock().reads.due(Instant::now()).is_none());
     confirm_notice_views(&ready);
     waiting.await;
     assert_eq!(
-        writer
-            .outbox
-            .lock()
-            .unwrap()
-            .reads
-            .due(Instant::now())
-            .as_deref(),
+        writer.outbox.lock().reads.due(Instant::now()).as_deref(),
         Some(id.as_str())
     );
 }
@@ -273,7 +263,7 @@ async fn notice_record_waits_in_memory_when_views_arrive_after_startup_budget() 
     let read = || {
         crate::db::display_records::read(&conn, &id, crate::db::display_records::now_ms()).unwrap()
     };
-    let due = || writer.outbox.lock().unwrap().reads.due(Instant::now());
+    let due = || writer.outbox.lock().reads.due(Instant::now());
     assert!(read().is_none());
     assert!(due().is_none());
     assert!(stage_pending(&writer, &ready, Duration::from_secs(5))
@@ -315,13 +305,7 @@ async fn pending_notice_records_are_discarded_when_views_never_publish() {
             .unwrap()
             .is_none()
     );
-    assert!(writer
-        .outbox
-        .lock()
-        .unwrap()
-        .reads
-        .due(Instant::now())
-        .is_none());
+    assert!(writer.outbox.lock().reads.due(Instant::now()).is_none());
 }
 
 fn startup_record() -> PullRecord {
@@ -349,7 +333,7 @@ async fn notice_record_is_announced_when_contended_outbox_unlocks() {
     .unwrap();
     let id = record.id.clone();
     let expected = record.bytes.clone();
-    let mut held = writer.outbox.lock().unwrap();
+    let mut held = writer.outbox.lock();
     stage_with_contention(&writer, record, Duration::from_secs(5), || {
         assert!(held.reads.due(Instant::now()).is_none());
         assert_eq!(
@@ -364,7 +348,7 @@ async fn notice_record_is_announced_when_contended_outbox_unlocks() {
 
     let (due, bytes) = {
         let now = Instant::now();
-        let mut outbox = writer.outbox.lock().unwrap();
+        let mut outbox = writer.outbox.lock();
         let due = outbox.reads.due(now).expect("notice wake must be queued");
         let bytes = outbox.reads.read(&due, now).unwrap();
         (due, bytes)
@@ -374,7 +358,7 @@ async fn notice_record_is_announced_when_contended_outbox_unlocks() {
     announce_retained(&writer, due, bytes, async { Ok(()) })
         .await
         .unwrap();
-    let mut outbox = writer.outbox.lock().unwrap();
+    let mut outbox = writer.outbox.lock();
     outbox.reads.published(&id, true, Instant::now());
     assert!(outbox.reads.due(Instant::now()).is_none());
 }
@@ -399,7 +383,7 @@ async fn notice_records_persist_before_wake_and_display_read_survives_restart() 
     let expected = record.bytes.clone();
     stage(&writer, record, Duration::from_secs(5)).await;
     let now = Instant::now();
-    let pulled = writer.outbox.lock().unwrap().reads.read(&id, now).unwrap();
+    let pulled = writer.outbox.lock().reads.read(&id, now).unwrap();
     assert_eq!(pulled, expected);
     let conn = rusqlite::Connection::open(&path).unwrap();
     assert_eq!(
@@ -450,8 +434,7 @@ async fn notice_records_persist_before_wake_and_display_read_survives_restart() 
             crate::db::display_records::now_ms()
         )
         .await
-        .unwrap_err()
-        .code,
-        cortexkit_role_tool_display::DISPLAY_READ_DENIED
+        .unwrap_err(),
+        cortexkit_role_tool_display::not_ready()
     );
 }

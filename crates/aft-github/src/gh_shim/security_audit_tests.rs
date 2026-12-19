@@ -318,6 +318,52 @@ fn review_unscoped_head_ticket_preserves_native_passthrough() {
     }
 }
 
+#[test]
+#[cfg(not(target_os = "windows"))]
+fn governed_head_ticket_read_delegates_when_session_lookup_fails() {
+    for regressed in [false, true] {
+        let fixture = Fixture::new(20);
+        if regressed {
+            fixture.regress();
+        }
+        let _ticket = Env::set(
+            crate::gh_shim_paths::GH_SHIM_TICKET_ENV,
+            Some(OsStr::new("head-ticket")),
+        );
+        let argv = args(&["pr", "view", "42"]);
+        assert_eq!(
+            run_with(
+                &argv,
+                |forwarded| {
+                    assert_eq!(forwarded, argv);
+                    27
+                },
+                |_, manifest, _, _| {
+                    assert!(worker_reads::candidate(&argv, manifest, current_platform()));
+                    Err("session lookup refused by the daemon".into())
+                },
+            ),
+            27,
+            "regressed: {regressed}"
+        );
+    }
+}
+
+#[test]
+fn marker_only_write_refusal_points_to_manifest_repair() {
+    let fixture = Fixture::new(20);
+    let isolated = fixture.home.path().join("only-marker");
+    governed_state::record(&isolated).unwrap();
+    let paths = StatePaths::from_root(isolated);
+    let guard = manifest_guard::ManifestGuard::new(&paths);
+    let (_capture, lines) = capture_refusals_for_test();
+    assert_eq!(
+        guard.unavailable_refusal(&args(&["issue", "comment", "42"])),
+        Some(86)
+    );
+    assert!(lines.lock().unwrap()[0].contains("gh_shim_manifest_unavailable: GitHub writes are refused because this machine's signed routing manifest is missing or invalid"));
+}
+
 fn assert_worker_marker_refuses_native_gh(outcome: Result<Option<bool>, String>) {
     for ticket in [Some("worker-ticket"), None] {
         let permission = native_guard::permission_with(
@@ -431,6 +477,14 @@ fn review_stamped_worker_reaches_governed_read_instead_of_native_gh() {
     );
     assert_eq!(status, 0);
     let requests = daemon.requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|body| body["op"] == crate::gh_shim_relay::SESSION_CONTEXT_OPERATION)
+            .count(),
+        1,
+        "dispatch and repository selection should share the same session lookup"
+    );
     assert_eq!(
         requests
             .iter()
@@ -1258,11 +1312,7 @@ fn audit_worker_read_still_reaches_the_broker() {
     let seen = seen.lock().unwrap().clone();
     assert_eq!(
         seen,
-        vec![
-            "gh_shim.session_context",
-            "gh_shim.session_context",
-            "gh_shim.read_request"
-        ],
+        vec!["gh_shim.session_context", "gh_shim.read_request"],
         "a worker read must authenticate its session and read through the broker"
     );
     server.join().unwrap();

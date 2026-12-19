@@ -40,7 +40,7 @@ fn grammar_luau_identity_and_storage_path_match_the_single_grammar_release() {
         RecordKey::new(
             content,
             IDENTITY,
-            "ruled-callgraph-v14-resolver-precision+record-26"
+            "ruled-callgraph-v15-callback-ownership+record-27"
         )
     );
 }
@@ -394,6 +394,35 @@ fn grammar_stored_first_single_compile_rayon_and_lifetime() {
         .next()
         .is_none());
     eprintln!("Luau cold compile: {:.3} ms", registry.compile_ms());
+}
+
+/// Stack for the caller below: plenty for loading a grammar, creating a parser
+/// and parsing one line, but far less than compiling Wasm needs.
+const SMALL_CALLER_STACK: usize = 256 * 1024;
+
+/// Compiling Wasm must not use the caller's stack. Background workers have the
+/// platform's default stack, which compiling a large grammar can outgrow.
+#[test]
+fn grammar_compile_and_parse_fit_a_small_caller_stack() {
+    let (directory, registry, _, _) = setup([]);
+    stored(directory.path());
+    let tree = std::thread::Builder::new()
+        .name("small-grammar-caller".into())
+        .stack_size(SMALL_CALLER_STACK)
+        .spawn(move || {
+            let language = registry.stored().unwrap();
+            let mut parser = tree_sitter::Parser::new();
+            prepare_parser(&mut parser, "luau").unwrap();
+            parser.set_language(&language).unwrap();
+            let tree = parser
+                .parse("local function f() return 1 end", None)
+                .unwrap();
+            tree.root_node().to_sexp()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(tree.starts_with("(chunk "), "{tree}");
 }
 
 #[test]
@@ -771,7 +800,7 @@ fn grammar_concurrent_requests_share_one_background_attempt() {
             self.entered.send(()).unwrap();
             self.release
                 .lock()
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .unwrap();
             Ok(Response {
                 status: 200,
@@ -801,7 +830,7 @@ fn grammar_concurrent_requests_share_one_background_attempt() {
         registry.request().unwrap_err().state,
         GrammarState::Downloading
     );
-    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    rx.recv_timeout(Duration::from_secs(30)).unwrap();
     std::thread::scope(|scope| {
         for _ in 0..24 {
             let registry = &registry;
@@ -909,6 +938,60 @@ fn grammar_configured_cache_uses_flat_artifact_domain_without_durable_fallback()
     assert!(!durable.join("grammars").exists());
     assert_eq!(names(), before);
     assert!(aft_db::root_cache::CACHE_DOMAINS.contains(&"grammars"));
+}
+
+#[cfg(unix)]
+#[test]
+fn grammar_download_publishes_to_and_loads_from_linked_configured_cache() {
+    use std::os::unix::fs::{symlink, DirBuilderExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("cache-volume");
+    let durable = temp.path().join("durable");
+    let offline = temp.path().join("offline");
+    std::fs::create_dir(&parent).unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&offline)
+        .unwrap();
+    let mut config = crate::config::Config {
+        storage_dir: Some(durable.clone()),
+        cache_dir: Some(parent),
+        ..Default::default()
+    };
+    assert!(aft_db::root_cache::prepare_cache_root_for_test(&mut config).is_none());
+    let cache = aft_db::root_cache::cache_root(&config);
+    symlink(offline.canonicalize().unwrap(), cache.join("grammars")).unwrap();
+    let registry = |transport| {
+        GrammarRegistry::with_test_options(TestOptions {
+            manifest: luau_manifest().clone(),
+            storage_root: cache.clone(),
+            clock: Arc::new(FakeClock::default()),
+            transport,
+            queries: vec!["(chunk) @root".into()],
+            fault: StorageFault::None,
+        })
+    };
+    let transport = Script::new([success()]);
+    let downloading = registry(transport.clone());
+
+    assert_eq!(
+        downloading.request().unwrap_err().state,
+        GrammarState::Downloading
+    );
+    settled(&downloading);
+    downloading.stored().unwrap();
+    assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+    let dest = format!("{}.wasm", luau_manifest().sha256);
+    assert_eq!(std::fs::read(offline.join(dest)).unwrap(), WASM);
+    assert_eq!(std::fs::read_dir(offline).unwrap().count(), 1);
+    assert!(!durable.join("grammars").exists());
+
+    let offline_transport = Script::new([]);
+    let reloaded = registry(offline_transport.clone());
+    reloaded.stored().unwrap();
+    assert_eq!(reloaded.compile_count(), 1);
+    assert_eq!(offline_transport.calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]

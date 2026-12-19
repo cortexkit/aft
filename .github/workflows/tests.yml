@@ -65,6 +65,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'merge_group' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') }}
 
 env:
+  CARGO_INCREMENTAL: "0"
   # Keep the compiler cache server alive between build steps so its final
   # statistics cover the whole job instead of a newly started daemon.
   SCCACHE_IDLE_TIMEOUT: "0"
@@ -214,6 +215,7 @@ jobs:
           python3 scripts/test-ci-rust-quality.py
           bash scripts/test-ci-sccache-start.sh
           python3 -m unittest discover -s scripts/lib -p test_workflow_gates.py -v
+          python3 -m unittest scripts.lib.test_ci_download_artifact -v
           python3 -m unittest discover -s scripts/telemetry -p test_mac_cost_gate.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_rustc_cache.py -v
           python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
@@ -227,6 +229,8 @@ jobs:
           python3 -m unittest discover -s scripts/lib -p test_merge_queue_workflow.py -v
           python3 -m unittest discover -s scripts/lib -p test_pr_search_descriptor.py -v
           python3 -m unittest discover -s scripts/lib -p test_landing_policy.py -v
+          python3 -m unittest discover -s scripts/lib -p test_macos_failure_diagnostics.py -v
+          python3 -m unittest discover -s scripts/lib -p test_docker_ci_images.py -v
           bash scripts/train-push.test.sh
           bash scripts/land-pr.test.sh
           bash scripts/release-ci-gate.test.sh
@@ -243,6 +247,9 @@ jobs:
   unit:
     name: Unit
     uses: ./.github/workflows/_unit-suite.yml
+    permissions:
+      contents: read
+      actions: read
     with:
       storm_profile_probe: ${{ github.event_name == 'workflow_dispatch' && inputs.storm_profile_probe == true }}
       soak_lane: ${{ inputs.soak_lane || '' }}
@@ -254,6 +261,7 @@ jobs:
     uses: ./.github/workflows/_unit-suite.yml
     permissions:
       contents: read
+      actions: read
     with:
       windows_arm64_only: true
       soak_lane: ${{ inputs.soak_lane || '' }}
@@ -271,12 +279,13 @@ jobs:
         shell: bash
         env:
           X64_ARCHIVE: ${{ needs.unit.outputs.windows_archive_result }}
+          X64_ARCHIVE_CHECKS: ${{ needs.unit.outputs.windows_archive_checks_result }}
           X64_LIBTEST: ${{ needs.unit.outputs.windows_libtest_result }}
           X64_WATCHER: ${{ needs.unit.outputs.windows_watcher_result }}
           ARM64_SUITE: ${{ needs.unit-windows-arm64.result }}
         run: |
           set -euo pipefail
-          for lane in X64_ARCHIVE X64_LIBTEST X64_WATCHER ARM64_SUITE; do
+          for lane in X64_ARCHIVE X64_ARCHIVE_CHECKS X64_LIBTEST X64_WATCHER ARM64_SUITE; do
             result="${!lane}"
             if [[ "$result" != "success" ]]; then
               echo "Windows lane $lane concluded ${result:-without a result}" >&2
@@ -284,13 +293,17 @@ jobs:
             fi
           done
 
+  sandbox-acceptance:
+    name: Sandbox acceptance
+    if: ${{ github.event_name != 'pull_request' }}
+    uses: ./.github/workflows/sandbox-acceptance.yml
+
   unit-linux-task-scopes:
     name: Linux background task scopes (systemd user manager)
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
@@ -353,7 +366,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
 
@@ -419,11 +431,11 @@ jobs:
           key: ${{ steps.release-binary.outputs.cache-primary-key }}
 
   rust-cache-prune:
-    name: Prune superseded Linux Rust caches
+    name: Prune superseded Rust caches
     # Swatinem saves in post-job steps. Wait for the producers to finish and
     # keep cache deletion permission out of the build jobs.
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && toJSON(inputs.cache_write) != 'false' }}
-    needs: [unit, e2e, search-quality-binary]
+    needs: [unit, unit-windows-arm64, unit-linux-task-scopes, e2e, search-quality-binary]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     continue-on-error: true
@@ -434,10 +446,9 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: Retain two current caches per lane
+      - name: Prune superseded dependency and workspace caches
         env:
           GH_TOKEN: ${{ github.token }}
-          RUST_CACHE_NAMESPACE: aft-rust-v1
         run: python3 scripts/prune-rust-cache.py
 
   search-quality-gate:

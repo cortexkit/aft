@@ -54,7 +54,7 @@ impl Fixture {
         let mut config = Config {
             project_root: Some(self.root.clone()),
             storage_dir: Some(self.base.join("store")),
-            restrict_to_project_root: false,
+            file_access: Default::default(),
             ..Config::default()
         };
         config.backup.enabled = Some(false);

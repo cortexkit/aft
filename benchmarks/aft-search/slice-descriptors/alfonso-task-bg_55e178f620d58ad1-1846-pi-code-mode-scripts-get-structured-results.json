@@ -1,0 +1,7 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["crates/aft/tests/integration/tool_call_parity_test.rs"],
+  "note": "Pi code mode: aft_search adds an output schema and structuredContent; requests, ranking and the model-facing rows are unchanged."
+}

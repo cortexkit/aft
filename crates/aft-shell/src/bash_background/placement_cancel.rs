@@ -1,4 +1,5 @@
 use super::*;
+use crate::bash_background::registry::{ShellStop, STOPPED_BY_PERSON_REASON};
 use crate::bash_background::HardKill;
 use crate::exec_remote::wire_fixture::{AdmissionCancel, Daemon, LATE_CANCEL_OUTPUT};
 
@@ -7,8 +8,41 @@ const UNCONFIRMED: &str = "cancelled before start; runner did not confirm cancel
 const KILL_UNCONFIRMED: &str = "killed; the runner did not confirm cancellation within 2 minutes, so the job may still run on the build server; don't rerun it unless you have checked";
 const ADMISSION_EXPIRED: &str =
     "runner never admitted the job within its queue limit; it did not run";
-// `start` requests a 30-second queue limit. Admission gets five minutes of grace.
-const ADMISSION_WAIT: Duration = Duration::from_secs(30 + 300);
+// `start` gets the 300-second queue floor and another five minutes of grace.
+const ADMISSION_WAIT: Duration = Duration::from_secs(300 + 300);
+
+#[test]
+fn remote_unknown_outcome_without_a_sent_cancel_keeps_existing_advice() {
+    for caller_cancel in [None, Some(remote_types::CallerCancel::Requested)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (registry, task_id, paths) =
+            persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "printf unused");
+        let task = registry.task(&task_id).unwrap();
+        task.state
+            .lock()
+            .unwrap()
+            .metadata
+            .remote
+            .as_mut()
+            .unwrap()
+            .caller_cancel = caller_cancel;
+
+        registry.remote_terminal(&task, Verdict::OutcomeUnknown, None);
+
+        let done = registry.observed_status(&task_id, "session", 8192).unwrap();
+        let expected = format!("remote outcome unknown (job {}); the remote job could not affect this machine or the network, so rerunning is safe; job {} may still be running on ck-motor and holding this workspace for up to its run timeout of 30s, and AFT can no longer fetch its result: a rerun in this workspace waits behind it and can be refused with queue_wait_exceeded, so wait for it to end or cancel it with bash_kill, then rerun", id(), id());
+        assert_eq!(done.info.status_reason.as_deref(), Some(expected.as_str()));
+        assert!(done.output_preview.contains(&expected), "{done:?}");
+        assert_eq!(
+            read_task(&paths.json)
+                .unwrap()
+                .remote
+                .unwrap()
+                .caller_cancel,
+            caller_cancel
+        );
+    }
+}
 
 #[tokio::test]
 async fn remote_admission_stall_ends_at_queue_limit_plus_grace() {
@@ -580,6 +614,217 @@ async fn remote_cancel_accepted_stall_ends_locally_then_records_late_exit_once()
     assert!(registry
         .drain_completions_for_session(Some("session"))
         .is_empty());
+}
+
+#[tokio::test]
+async fn remote_caller_cancel_keeps_killed_when_attach_cannot_recover_output() {
+    let daemon = daemon(Script::CancelTerminalGap, "exec-remote/v1").await;
+    let dir = tempfile::tempdir().unwrap();
+    shorten_reattach_budget(dir.path());
+    let clock = PausedReattachClock::new(dir.path());
+    let registry = registry();
+    let task_id = start(&registry, dir.path(), daemon.connection.clone());
+    let task = registry.task(&task_id).unwrap();
+    wait_for_job(&task, false).await;
+
+    let (pending, _) = timed_kill(&registry, &task_id, Some(Duration::from_millis(250))).await;
+    assert!(pending.unwrap_err().contains("remote cancellation pending"));
+    daemon.wait_for_requests("exec.cancel", 1).await;
+    daemon.wait_for_requests("exec.attach", 2).await;
+
+    let saved = read_task(&task.paths.json).unwrap().remote.unwrap();
+    assert_eq!(
+        saved.caller_cancel,
+        Some(remote_types::CallerCancel::Sent(id()))
+    );
+    let proof = saved.gap_recovery.unwrap().terminal;
+    assert_eq!(proof.job_id, id());
+    assert!(proof.execution_ended());
+    assert_eq!(proof.outcome, Outcome::OutcomeUnknown);
+    assert!(saved.terminal.is_none());
+
+    let budget = Duration::from_millis(1_500);
+    assert!(
+        source_cancel::runner_wall_now_ms(Some(dir.path())) + duration_ms(budget)
+            < saved.kill_deadline_ms.unwrap()
+    );
+    clock.advance(budget);
+    let done = terminal(&registry, &task_id).await;
+    let saved = read_task(&task.paths.json).unwrap();
+    assert_eq!(saved.remote.unwrap().terminal, Some(proof));
+    assert_eq!(saved.incomplete_output, [(0, 0)]);
+    assert_eq!(fs::read(&task.paths.stdout).unwrap(), b"B");
+    assert_eq!(done.info.status, BgTaskStatus::Killed);
+    assert_eq!(done.exit_code, None);
+}
+
+#[tokio::test]
+async fn person_stop_remote_cancel_pending_then_confirms_with_person_reason() {
+    let daemon = daemon(Script::AcceptedCancelWithGatedProof, "exec-remote/v1").await;
+    let dir = tempfile::tempdir().unwrap();
+    let _clock = PausedReattachClock::new(dir.path());
+    let registry = registry();
+    let task_id = start(&registry, dir.path(), daemon.connection.clone());
+    let task = registry.task(&task_id).unwrap();
+    wait_for_job(&task, true).await;
+
+    let reader = registry.shell_reader(&task_id).unwrap();
+    let stop = tokio::task::spawn_blocking(move || reader.stop_by_person());
+    daemon.wait_for_requests("exec.attach", 1).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(8), stop)
+            .await
+            .unwrap()
+            .unwrap(),
+        Some(ShellStop::Pending)
+    );
+    assert!(!task.state.lock().unwrap().metadata.is_terminal());
+
+    daemon.completion_gate.notify_one();
+    let done = tokio::time::timeout(Duration::from_secs(30), terminal(&registry, &task_id))
+        .await
+        .unwrap();
+    assert_eq!(done.info.status, BgTaskStatus::Killed);
+    assert_eq!(done.exit_code, None);
+    assert_eq!(
+        done.info.status_reason.as_deref(),
+        Some(STOPPED_BY_PERSON_REASON)
+    );
+    let saved = read_task(&task.paths.json).unwrap();
+    assert_eq!(
+        saved.status_reason.as_deref(),
+        Some(STOPPED_BY_PERSON_REASON)
+    );
+    let record = crate::bash_background::frames::bash_bodies(&saved, None, None).facts;
+    assert_eq!(record["endReason"], "killed");
+}
+
+#[tokio::test]
+async fn person_stop_remote_cancel_can_end_unconfirmed_without_claiming_an_exit() {
+    let daemon = daemon(Script::AcceptedCancelStalls, "exec-remote/v1").await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = PausedReattachClock::new(dir.path());
+    let registry = registry();
+    let task_id = start(&registry, dir.path(), daemon.connection.clone());
+    let task = registry.task(&task_id).unwrap();
+    wait_for_accepted_queue(&task).await;
+
+    let reader = registry.shell_reader(&task_id).unwrap();
+    let stop = tokio::task::spawn_blocking(move || reader.stop_by_person());
+    daemon.wait_for_requests("exec.attach", 1).await;
+    clock.advance(CANCEL_WAIT);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .unwrap()
+            .unwrap(),
+        Some(ShellStop::Unconfirmed)
+    );
+    let done = terminal(&registry, &task_id).await;
+    assert_eq!(done.info.status, BgTaskStatus::FateUnknown);
+    assert_eq!(done.exit_code, None);
+    assert_eq!(
+        done.info.status_reason.as_deref(),
+        Some(STOPPED_BY_PERSON_REASON)
+    );
+    assert!(done.output_preview.contains(KILL_UNCONFIRMED));
+    assert_eq!(
+        registry.shell_reader(&task_id).unwrap().stop_by_person(),
+        Some(ShellStop::AlreadyFinished)
+    );
+}
+
+#[tokio::test]
+async fn exec_remote_cancel_before_start_is_killed_without_unknown_warning() {
+    assert_cancel_terminal(
+        || cancel_terminal(Outcome::Cancelled, None, Ran::None),
+        "",
+        BgTaskStatus::Killed,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn remote_cancel_during_upload_reports_killed_not_transfer_interrupted() {
+    let daemon = crate::exec_remote::wire_fixture::daemon_with_capabilities(
+        Script::CancelTerminal {
+            terminal: || {
+                TerminalRecord::new(
+                    id(),
+                    Outcome::RefusedBeforeStart {
+                        reason: RefusalReason::TransferInterrupted,
+                    },
+                    0,
+                    0,
+                    0,
+                )
+                .with_ran(Ran::None)
+                .with_refusal_detail("bundle upload stream ended before completion")
+            },
+            stderr: "",
+        },
+        &["exec-remote/v1", exec::types::PROGRESS_CAPABILITY],
+        1,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let registry = registry();
+    let mut launch = launch(daemon.connection.clone());
+    launch.explicit_runon = true;
+    let task_id = start_with_launch(&registry, dir.path(), launch, HardKill::Default);
+    let task = registry.task(&task_id).unwrap();
+    wait_for_accepted_queue(&task).await;
+
+    let stopping = registry.clone();
+    let stopped_id = task_id.clone();
+    let done = tokio::task::spawn_blocking(move || stopping.kill(&stopped_id, "session"))
+        .await
+        .unwrap()
+        .unwrap();
+    let requests = cancel_requests(&daemon);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["params"]["job_id"], id().to_string());
+    assert_eq!(done.info.status, BgTaskStatus::Killed, "{done:?}");
+    assert_eq!(done.exit_code, None);
+    assert_eq!(done.info.status_reason.as_deref(), Some("remote cancel"));
+    assert!(done.remote_refusal.is_none(), "{done:?}");
+    assert!(done
+        .output_preview
+        .contains("command never started on ck-motor"));
+    assert!(!done.output_preview.contains("transfer_interrupted"));
+    assert!(!done.output_preview.contains("retry on the same platform"));
+    remote_worker_exited(&task_id).await;
+
+    let mut saved = read_task(&task.paths.json).unwrap();
+    assert_eq!(saved.status, BgTaskStatus::Killed);
+    // The disk fallback can see the proof before finalization saves the status.
+    saved.status = BgTaskStatus::Running;
+    terminal_metadata_from_proof(&mut saved).unwrap();
+    assert_eq!(saved.status, BgTaskStatus::Killed);
+}
+
+#[tokio::test]
+async fn remote_upload_interruption_without_cancel_still_reports_refusal() {
+    let daemon = daemon(
+        Script::GatedPreStartRefusal {
+            reason: "transfer_interrupted",
+            detail: Some("bundle upload stream ended before completion"),
+        },
+        "exec-remote/v1",
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let registry = registry();
+    let mut launch = launch(daemon.connection.clone());
+    launch.explicit_runon = true;
+    let task_id = start_with_launch(&registry, dir.path(), launch, HardKill::Default);
+    daemon.acceptance_gate.notify_one();
+    let done = terminal(&registry, &task_id).await;
+    assert_eq!(done.info.status, BgTaskStatus::Failed);
+    let refusal = done.remote_refusal.unwrap();
+    assert!(refusal.message.contains("transfer_interrupted"));
+    assert!(refusal.message.contains("retry on the same platform"));
+    assert!(cancel_requests(&daemon).is_empty());
 }
 
 #[tokio::test]

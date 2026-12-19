@@ -15,7 +15,7 @@ use crate::sandbox_spawn::SpawnPlan;
 #[cfg(unix)]
 use crate::sandbox_spawn::{RequestedSandboxTier, SandboxRequirement, SandboxTaskKind};
 use crate::secret::{SecretVault, UnavailableVault};
-use crate::secret_proxy::{ProxyConfig, SecretProxy};
+use aft_net::secret_proxy::{ProxyConfig, SecretProxy};
 
 #[path = "secrets_ssh.rs"]
 mod ssh;
@@ -27,7 +27,7 @@ pub use ssh::{with_test_setup as with_ssh_test_setup, TestSetup as SshTestSetup}
 pub const REMOTE_REFUSED: &str = "Secret placeholders stay local; remote commands cannot use them.";
 #[doc(hidden)]
 pub const ENV_CONFLICT: &str =
-    "Secret placeholder commands cannot set proxy variables in env or bash.env.";
+    "Remove proxy overrides before running a command with secret placeholders. If a proxy is required, ask the person to arrange an approved connection.";
 pub(crate) const PROXY_UNAVAILABLE: &str =
     "The secret proxy or its trust bundle could not be prepared; no command was started.";
 
@@ -234,8 +234,11 @@ fn git_trust_plan(plan: &SpawnPlan) -> SpawnPlan {
 fn git_caller_verifiable(plan: &SpawnPlan) -> bool {
     match plan {
         SpawnPlan::Prepared { plan, .. } => git_caller_verifiable(plan),
-        SpawnPlan::RelaxedUnenforced => false,
-        SpawnPlan::Launcher { profile, .. } => profile.mode != crate::config::SandboxMode::Relaxed,
+        SpawnPlan::Unenforced { .. } => false,
+        SpawnPlan::Launcher { profile, .. } => !matches!(
+            profile.mode,
+            crate::config::SandboxMode::Standard | crate::config::SandboxMode::Credentials
+        ),
         _ => true,
     }
 }
@@ -632,7 +635,7 @@ pub fn authorize(
 }
 
 #[cfg(all(unix, not(any(test, feature = "test-support"))))]
-fn start_proxy(config: ProxyConfig) -> Result<SecretProxy, crate::secret_proxy::ProxyError> {
+fn start_proxy(config: ProxyConfig) -> Result<SecretProxy, aft_net::secret_proxy::ProxyError> {
     SecretProxy::start(config)
 }
 
@@ -640,7 +643,7 @@ fn start_proxy(config: ProxyConfig) -> Result<SecretProxy, crate::secret_proxy::
 // call SecretProxy::start; neither a tool argument nor a test-only switch can
 // select this override.
 #[cfg(all(unix, any(test, feature = "test-support")))]
-fn start_proxy(config: ProxyConfig) -> Result<SecretProxy, crate::secret_proxy::ProxyError> {
+fn start_proxy(config: ProxyConfig) -> Result<SecretProxy, aft_net::secret_proxy::ProxyError> {
     match TEST_UPSTREAM.with(|slot| slot.borrow().clone()) {
         Some(upstream) => SecretProxy::start_for_test(config, upstream),
         None => SecretProxy::start(config),
@@ -801,6 +804,9 @@ thread_local! {
 
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_support {
+    // The vault-swapping helper below is the only user on some platforms;
+    // the rest of this module is Unix-only.
+    #[cfg(any(unix, feature = "test-support"))]
     use super::*;
 
     #[cfg(unix)]
@@ -808,6 +814,9 @@ pub(crate) mod test_support {
         TEST_HTTPS_PORT.with(|slot| slot.set(port));
     }
 
+    // Only the test-support bridge swaps the vault; the production vault
+    // reader above keeps the state alive in test builds.
+    #[cfg(feature = "test-support")]
     pub fn replace_vault(vault: Option<Arc<dyn SecretVault>>) -> Option<Arc<dyn SecretVault>> {
         TEST_VAULT.with(|slot| slot.replace(vault))
     }
@@ -878,11 +887,11 @@ mod local_launch_tests {
         use rustls::pki_types::pem::PemObject;
         use security_framework::trust_settings::TrustSettingsForCertificate::{Deny, TrustRoot};
         let denied = rustls::pki_types::CertificateDer::from_pem_slice(include_bytes!(
-            "../../../aft-base/src/secret_proxy/fixtures/server-auth-root.pem"
+            "../../../aft-net/src/secret_proxy/fixtures/server-auth-root.pem"
         ))
         .unwrap();
         let allowed = rustls::pki_types::CertificateDer::from_pem_slice(include_bytes!(
-            "../../../aft-base/src/secret_proxy/fixtures/code-signing-root.pem"
+            "../../../aft-net/src/secret_proxy/fixtures/code-signing-root.pem"
         ))
         .unwrap();
         let mut certificates = std::collections::BTreeMap::new();
@@ -948,11 +957,14 @@ mod local_launch_tests {
         let (directory, env, _, marker) = fake_git(false);
         let mut plan = probe_plan(directory.path());
         if let SpawnPlan::Launcher { profile, .. } = &mut plan {
-            profile.mode = crate::config::SandboxMode::Relaxed;
+            profile.mode = crate::config::SandboxMode::Standard;
         }
         assert!(resolve_remote_https(&plan, &env, directory.path()).is_none());
         assert!(!marker.exists());
-        assert!(!git_caller_verifiable(&SpawnPlan::RelaxedUnenforced));
+        assert!(!git_caller_verifiable(&SpawnPlan::Unenforced {
+            mode: crate::config::SandboxMode::Standard,
+            worker_gh_fence: false,
+        }));
         assert!(git_caller_verifiable(&SpawnPlan::Unsandboxed));
         assert!(git_caller_verifiable(&probe_plan(directory.path())));
     }

@@ -15,6 +15,10 @@ use std::{
 /// system tree (including nested system folders). macOS per-user temporary
 /// trees remain eligible. Unknown home/volume identity stays file-only.
 pub fn directory_scope(grant: &AccessGrant) -> AccessGrant {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(answer) = TEST_PROBE_ANSWER.get() {
+        return directory_scope_with_probe(grant, |_, _| answer);
+    }
     directory_scope_with(grant, directory_is_root_alias)
 }
 
@@ -92,6 +96,28 @@ test_support_visibility! {
 pub(crate) const DIRECTORY_SCOPE_MEMO_TTL: Duration = Duration::from_secs(60);
 }
 pub(crate) type DirectoryScopeAnswer = Result<bool, &'static str>;
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static TEST_PROBE_ANSWER: std::cell::Cell<Option<DirectoryScopeAnswer>> = const { std::cell::Cell::new(None) };
+}
+
+/// Supply an answer for fresh directory probes on this thread. The normal
+/// memo still applies, so tests should use a directory unique to the fixture.
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_directory_scope_probe_answer<T>(
+    answer: Result<bool, &'static str>,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<DirectoryScopeAnswer>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_PROBE_ANSWER.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_PROBE_ANSWER.replace(Some(answer)));
+    run()
+}
 
 #[rustfmt::skip]
 test_support_visibility! {
@@ -229,17 +255,7 @@ pub(crate) fn directory_scope_with<F>(grant: &AccessGrant, root_alias_check: F) 
 where
     F: Fn(&Path, &Path) -> Option<bool> + Send + Sync + 'static,
 {
-    let deadline = Instant::now() + directory_scope_probe_budget();
-    if grant.kind != GrantKind::File {
-        return grant.clone();
-    }
-    let Some(parent) = grant.path.parent() else {
-        return grant.clone();
-    };
-    // One eligibility answer per directory serves read and write asks alike:
-    // the directory either may be offered as a whole or it may not.
-    let (probe, leader) = DIRECTORY_SCOPE_PROBES.lock().unwrap().get(parent);
-    let answer = if leader {
+    directory_scope_with_probe(grant, |parent, deadline| {
         let result = if let Some(permit) = DIRECTORY_SCOPE_PROBE_LIMITER.acquire_until(deadline) {
             // Keep the slot with filesystem work even after its caller times
             // out, so stalled probes cannot exhaust the shared helper pool.
@@ -255,11 +271,33 @@ where
         };
         // Only an answer delivered within this request's budget is memoized;
         // a helper completing after timeout cannot populate the memo later.
-        let result = if Instant::now() <= deadline {
+        if Instant::now() <= deadline {
             result
         } else {
             Err("directory probe timed out")
-        };
+        }
+    })
+}
+}
+
+#[rustfmt::skip]
+test_support_visibility! {
+pub(crate) fn directory_scope_with_probe(
+    grant: &AccessGrant,
+    run_probe: impl FnOnce(&Path, Instant) -> DirectoryScopeAnswer,
+) -> AccessGrant {
+    let deadline = Instant::now() + directory_scope_probe_budget();
+    if grant.kind != GrantKind::File {
+        return grant.clone();
+    }
+    let Some(parent) = grant.path.parent() else {
+        return grant.clone();
+    };
+    // One eligibility answer per directory serves read and write asks alike:
+    // the directory either may be offered as a whole or it may not.
+    let (probe, leader) = DIRECTORY_SCOPE_PROBES.lock().unwrap().get(parent);
+    let answer = if leader {
+        let result = run_probe(parent, deadline);
         probe.finish(result);
         result
     } else {

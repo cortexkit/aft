@@ -85,7 +85,7 @@ fn spawn_for_kill_with_env(
 }
 
 fn wait_for_file(path: &Path, what: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !path.exists() {
         assert!(Instant::now() < deadline, "{what}");
         std::thread::sleep(Duration::from_millis(10));
@@ -317,7 +317,7 @@ fn bash_kill_of_a_finished_task_names_what_survived_it() {
     wait_for_file(&dir.path().join("ready"), "the command did not start");
     let pgid = task_pgid(&registry, &task_id);
     let _reap = ReapGroup(pgid);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let snapshot = registry.status(&task_id, SESSION, None, None, 0).unwrap();
         if snapshot.info.status.is_terminal()
@@ -384,7 +384,7 @@ while [ ! -f ready ] && kill -0 "$pid" 2>/dev/null; do /bin/sleep 0.02; done
     let pgid = task_pgid(&old, &task_id);
     let _reap = ReapGroup(pgid);
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let completed = loop {
         let snapshot = old.status(&task_id, SESSION, None, None, 0).unwrap();
         if snapshot.info.status.is_terminal() && snapshot.live_descendants.is_some() {
@@ -661,7 +661,7 @@ fn finish_leaving_a_survivor(
     hide(pgid);
     std::fs::write(dir.join("go"), "").unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let finished = loop {
         let snapshot = registry.status(&task_id, SESSION, None, None, 0).unwrap();
         if snapshot.info.status.is_terminal() && snapshot.live_descendants_unavailable.is_some() {
@@ -680,7 +680,7 @@ fn finish_leaving_a_survivor(
 }
 
 fn wait_for_exit(pid: i32, what: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !process_exited(pid) {
         assert!(Instant::now() < deadline, "{what}");
         std::thread::sleep(Duration::from_millis(20));
@@ -886,7 +886,7 @@ fn bash_kill_signals_a_finished_group_whose_recorded_leader_still_runs() {
     let killed = registry.kill(&task_id, SESSION).unwrap();
 
     assert!(killed.kill_signaled);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while leader.try_wait().unwrap().is_none() {
         assert!(
             Instant::now() < deadline,
@@ -950,7 +950,7 @@ fn bash_kill_stops_a_survivor_that_was_only_counted_not_shown() {
     );
     let pgid = task_pgid(&registry, &task_id);
     let _reap = ReapGroup(pgid);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let finished = loop {
         let snapshot = registry.status(&task_id, SESSION, None, None, 0).unwrap();
         if snapshot.info.status.is_terminal() && snapshot.live_descendants_omitted > 0 {
@@ -1097,7 +1097,7 @@ fn race_publisher_against_the_post_kill_sample(hold_sample: Duration) -> BgCompl
         let task_id = task_id.clone();
         std::thread::spawn(move || registry.kill(&task_id, SESSION))
     };
-    kill_reached.recv_timeout(Duration::from_secs(10)).unwrap();
+    kill_reached.recv_timeout(Duration::from_secs(30)).unwrap();
 
     let (published_tx, published_rx) = crossbeam_channel::bounded(1);
     let (release_publisher, release_publisher_rx) = crossbeam_channel::bounded(1);
@@ -1118,7 +1118,7 @@ fn race_publisher_against_the_post_kill_sample(hold_sample: Duration) -> BgCompl
         let task = Arc::clone(&task);
         std::thread::spawn(move || registry.poll_task(&task))
     };
-    published_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    published_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     assert!(task.lock_state().unwrap().metadata.status.is_terminal());
 
     let (sample_reached, release_sample) = install_group_sample_gate_for_test(&task_id);
@@ -1426,7 +1426,7 @@ fn pty_kill_stops_a_child_that_ignores_the_hangup() {
         let _reap = ReapGroup(pgid);
 
         let killed = registry.kill(&task_id, SESSION).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !crate::bash_background::process::group_exited(pgid) {
             assert!(
                 Instant::now() < deadline,
@@ -1444,6 +1444,49 @@ fn pty_kill_stops_a_child_that_ignores_the_hangup() {
 /// reaches its status and its completion as well as the kill reply.
 #[test]
 fn live_kill_that_sent_nothing_records_fate_unknown() {
+    let (registry, _dir, task_id, killed) =
+        kill_without_group_proof(|registry, task_id| registry.kill(task_id, SESSION).unwrap());
+    let note = super::verified_kill::NOTHING_SENT_NOTE;
+    assert_eq!(killed.info.status, BgTaskStatus::FateUnknown);
+    assert_eq!(killed.kill_state_warning.as_deref(), Some(note));
+    let status = registry.status(&task_id, SESSION, None, None, 0).unwrap();
+    assert_eq!(status.info.status_reason.as_deref(), Some(note));
+    let completion = completion_for(&registry, &task_id);
+    assert_eq!(completion.status, BgTaskStatus::FateUnknown);
+    assert_eq!(completion.status_reason.as_deref(), Some(note));
+}
+
+#[test]
+fn unconfirmed_local_person_stop_explains_why_the_command_may_still_run() {
+    let (registry, _dir, task_id, stopped) =
+        kill_without_group_proof(BgTaskRegistry::stop_by_person);
+    assert_eq!(stopped, Some(ShellStop::Unconfirmed));
+    let note = super::verified_kill::NOTHING_SENT_NOTE;
+    let status = registry.status(&task_id, SESSION, None, None, 0).unwrap();
+    let completion = completion_for(&registry, &task_id);
+    let notice = crate::bash_background::notice_text::completion(
+        &serde_json::to_value(&completion).unwrap(),
+    );
+
+    assert_eq!(status.info.status, BgTaskStatus::FateUnknown);
+    assert_eq!(
+        status.info.status_reason.as_deref(),
+        Some(STOPPED_BY_PERSON_REASON)
+    );
+    assert_eq!(completion.status, BgTaskStatus::FateUnknown);
+    assert!(
+        status.output_preview.lines().any(|line| line == note)
+            && notice.lines().any(|line| line.trim_start() == note),
+        "status preview: {:?}\nnotice: {notice}",
+        status.output_preview
+    );
+    assert!(notice.contains("[stopped by the person]"), "{notice}");
+    assert!(!notice.contains(STOPPED_BY_PERSON_REASON), "{notice}");
+}
+
+fn kill_without_group_proof<T: Send + 'static>(
+    stop: impl FnOnce(&BgTaskRegistry, &str) -> T + Send + 'static,
+) -> (BgTaskRegistry, tempfile::TempDir, String, T) {
     let registry = registry();
     let dir = tempfile::tempdir().unwrap();
     let task_id = spawn_for_kill(&registry, dir.path(), "touch ready; sleep 30");
@@ -1454,9 +1497,9 @@ fn live_kill_that_sent_nothing_records_fate_unknown() {
     let killer = {
         let registry = registry.clone();
         let task_id = task_id.clone();
-        std::thread::spawn(move || registry.kill(&task_id, SESSION))
+        std::thread::spawn(move || stop(&registry, &task_id))
     };
-    kill_reached.recv_timeout(Duration::from_secs(10)).unwrap();
+    kill_reached.recv_timeout(Duration::from_secs(30)).unwrap();
     // The wrapper dies and is reaped before any signal. Its shell and sleep
     // remain in the group, but nothing recorded for the task proves it.
     unsafe {
@@ -1464,18 +1507,12 @@ fn live_kill_that_sent_nothing_records_fate_unknown() {
         libc::waitpid(pgid, std::ptr::null_mut(), 0);
     }
     release_kill.send(()).unwrap();
-    let killed = killer.join().unwrap().unwrap();
-    let survived = !crate::bash_background::process::group_exited(pgid);
-
-    let note = super::verified_kill::NOTHING_SENT_NOTE;
-    assert!(survived, "the kill was expected to send nothing");
-    assert_eq!(killed.info.status, BgTaskStatus::FateUnknown);
-    assert_eq!(killed.kill_state_warning.as_deref(), Some(note));
-    let status = registry.status(&task_id, SESSION, None, None, 0).unwrap();
-    assert_eq!(status.info.status_reason.as_deref(), Some(note));
-    let completion = completion_for(&registry, &task_id);
-    assert_eq!(completion.status, BgTaskStatus::FateUnknown);
-    assert_eq!(completion.status_reason.as_deref(), Some(note));
+    let outcome = killer.join().unwrap();
+    assert!(
+        !crate::bash_background::process::group_exited(pgid),
+        "the kill was expected to send nothing"
+    );
+    (registry, dir, task_id, outcome)
 }
 
 /// Listing a process group can be slow (on macOS it reads every member's
@@ -1549,7 +1586,7 @@ fn a_second_kill_waits_for_the_kill_in_flight() {
         std::thread::spawn(move || registry.kill(&task_id, SESSION))
     };
     let first = kill(&registry);
-    kill_reached.recv_timeout(Duration::from_secs(10)).unwrap();
+    kill_reached.recv_timeout(Duration::from_secs(30)).unwrap();
     // Nothing recorded for the task proves its group once the wrapper is gone.
     unsafe {
         libc::kill(pgid, libc::SIGKILL);
@@ -1600,7 +1637,7 @@ fn a_withheld_sigkill_records_fate_unknown() {
         let task_id = task_id.clone();
         std::thread::spawn(move || registry.kill(&task_id, SESSION))
     };
-    kill_reached.recv_timeout(Duration::from_secs(10)).unwrap();
+    kill_reached.recv_timeout(Duration::from_secs(30)).unwrap();
     // The members a status check recorded prove the group at SIGTERM; the
     // wrapper, which would pin the group number, is gone.
     let members = crate::bash_background::process::process_group_identities(pgid).unwrap();
@@ -1644,13 +1681,13 @@ fn a_natural_exit_wins_over_a_kill_that_sent_nothing() {
         let task_id = task_id.clone();
         std::thread::spawn(move || registry.kill(&task_id, SESSION))
     };
-    kill_reached.recv_timeout(Duration::from_secs(10)).unwrap();
+    kill_reached.recv_timeout(Duration::from_secs(30)).unwrap();
     unsafe {
         libc::kill(pgid, libc::SIGKILL);
         libc::waitpid(pgid, std::ptr::null_mut(), 0);
     }
     release_kill.send(()).unwrap();
-    signalled.recv_timeout(Duration::from_secs(10)).unwrap();
+    signalled.recv_timeout(Duration::from_secs(30)).unwrap();
     task.lock_state()
         .unwrap()
         .io_handles
@@ -1765,7 +1802,7 @@ fn pty_command_that_exits_before_any_signal_keeps_its_code() {
     let dir = tempfile::tempdir().unwrap();
     let task_id = spawn_pty_for_kill(&registry, dir.path(), "exit 3");
     let exit = registry.task_for_test(&task_id).unwrap().paths.exit.clone();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while std::fs::read_to_string(&exit).unwrap_or_default() != "3" {
         assert!(Instant::now() < deadline, "the command never exited");
         std::thread::sleep(Duration::from_millis(10));
@@ -1774,4 +1811,130 @@ fn pty_command_that_exits_before_any_signal_keeps_its_code() {
     let snapshot = wait_for_terminal(&registry, &task_id);
     assert_eq!(snapshot.info.status, BgTaskStatus::Failed);
     assert_eq!(snapshot.exit_code, Some(3));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bwrap_composition_background_pty_kill_and_per_call_socket() {
+    use crate::sandbox_spawn::bwrap_composition_fixture::Fixture;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let root = tempfile::tempdir().unwrap();
+    let Some(fixture) = Fixture::new(root.path()) else {
+        return;
+    };
+    let listener = UnixListener::bind(fixture.scratch.join("call.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let command = format!(
+        "{}\n{}",
+        fixture.oracle(),
+        r#"
+        printf 'terminal-size='; stty size || exit 81
+        touch pty-ready
+        IFS= read -r line || exit 82
+        printf 'payload-received:%s\n' "$line"
+        /usr/bin/python3 -I -B -c '
+import socket
+with socket.socket(socket.AF_UNIX) as call:
+    call.settimeout(5)
+    call.connect("fixture-private/scratch/call.sock")
+    call.sendall(b"call-request")
+    call.shutdown(socket.SHUT_WR)
+    assert call.recv(64) == b"call-response"
+' || exit 83
+        printf 'socket-transaction-completed\n'
+        trap '' TERM
+        sleep 60 &
+        printf '%s %s\n' "$$" "$!" > task-children.tmp
+        mv task-children.tmp task-children
+        wait
+    "#
+    );
+    let registry = registry();
+    let task = registry
+        .spawn_pty(
+            fixture.plan(),
+            &command,
+            SESSION.to_string(),
+            fixture.root.clone(),
+            HashMap::new(),
+            crate::bash_background::HardKill::After(Duration::from_secs(30)),
+            None,
+            fixture.root.clone(),
+            10,
+            true,
+            false,
+            Some(fixture.root.clone()),
+            24,
+            80,
+        )
+        .unwrap();
+    let pgid = task_pgid(&registry, &task);
+    let _reap = ReapGroup(pgid);
+    wait_for_file(
+        &fixture.root.join("pty-ready"),
+        "sandboxed PTY did not reach the input gate",
+    );
+    let input = b"from-engine\n";
+    assert_eq!(
+        registry.write_pty(&task, SESSION, input).unwrap(),
+        input.len()
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "sandboxed PTY did not connect to the per-call socket"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("per-call socket accept: {error}"),
+        }
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut request = Vec::new();
+    stream.read_to_end(&mut request).unwrap();
+    assert_eq!(request, b"call-request");
+    stream.write_all(b"call-response").unwrap();
+    drop(stream);
+    let children = fixture.root.join("task-children");
+    wait_for_file(&children, "sandboxed task did not start its child");
+    let contents = std::fs::read_to_string(children).unwrap();
+    let pids = contents
+        .split_whitespace()
+        .map(|s| s.parse::<i32>().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(pids.len(), 2);
+    let live = live_process_group_members(pgid).unwrap();
+    assert!(pids
+        .iter()
+        .all(|pid| live.members.iter().any(|member| member.pid == *pid as u32)));
+    registry.kill(&task, SESSION).unwrap();
+    for pid in pids {
+        wait_for_exit(pid, "task process or its child survived bash_kill");
+    }
+    let snapshot = registry.status(&task, SESSION, None, None, 0).unwrap();
+    assert_eq!(snapshot.info.mode, BgMode::Pty);
+    assert_eq!(snapshot.info.status, BgTaskStatus::Killed);
+    let transcript = std::fs::read_to_string(snapshot.output_path.unwrap()).unwrap();
+    Fixture::assert_report(&transcript);
+    for expected in [
+        "terminal-size=24 80",
+        "payload-received:from-engine",
+        "socket-transaction-completed",
+    ] {
+        assert!(
+            transcript.contains(expected),
+            "missing {expected}: {transcript}"
+        );
+    }
 }

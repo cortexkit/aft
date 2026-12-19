@@ -133,6 +133,9 @@ pub fn route_unbound(route: usize, session: &str) {
     SESSIONS.lock().unbound(route, session);
     CHANGED.notify_one();
 }
+pub fn has_bound_session(session: &str) -> bool {
+    SESSIONS.lock().live.contains_key(session)
+}
 pub fn publish(session: &str, text: &str) {
     if SESSIONS.lock().publish(session, text) {
         CHANGED.notify_one();

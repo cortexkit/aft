@@ -1,6 +1,195 @@
 use super::*;
 
 use super::super::fixture::persist_accepted_with_snapshot_scope;
+
+#[tokio::test]
+async fn local_fallback_records_and_masks_credentials_not_forwarded_to_runon() {
+    const TOKEN: &str = "synthetic-local-credential";
+    let daemon = daemon(Script::KnownRefused, "exec-remote/v1").await;
+    let dir = tempfile::tempdir().unwrap();
+    ensure_git_fixture(dir.path());
+    let registry = registry();
+    let task_id = registry
+        .spawn_remote(
+            launch(daemon.connection.clone()),
+            SpawnPlan::Unsandboxed,
+            "printf 'fallback %s\\n' \"$AFT_TEST_FALLBACK_API_TOKEN\"",
+            resolve_posix_shell(),
+            "session".into(),
+            dir.path().into(),
+            HashMap::from([("AFT_TEST_FALLBACK_API_TOKEN".into(), TOKEN.into())]),
+            crate::bash_background::HardKill::After(Duration::from_secs(30)),
+            None,
+            dir.path().into(),
+            crate::bash_background::TaskSlot::Background { max: 10 },
+            true,
+            false,
+            Some(dir.path().into()),
+        )
+        .unwrap();
+    let done = terminal(&registry, &task_id).await;
+    assert_eq!(done.info.status, BgTaskStatus::Completed, "{done:?}");
+    assert!(done.output_preview.contains(TOKEN));
+
+    let task = registry.task(&task_id).unwrap();
+    let saved = read_task(&task.paths.json).unwrap();
+    assert!(saved.local_fallback_started);
+    assert_eq!(saved.completion_has_env_secrets, Some(true));
+    assert_eq!(saved.completion_has_non_ticket_env_secrets, Some(true));
+    let notice = registry.completion_snapshot_for_task(&task).unwrap();
+    assert!(notice
+        .output_preview
+        .contains(crate::log_redact::SECRET_PLACEHOLDER));
+    assert!(!notice.output_preview.contains(TOKEN));
+}
+
+#[test]
+fn remote_fallback_arms_a_local_timeout_without_charging_remote_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, task_id, paths) = persist_accepted_with_snapshot(
+        dir.path(),
+        dir.path().join("unused-connection"),
+        "sleep 30",
+    );
+    let task = registry.task(&task_id).unwrap();
+    let remote = {
+        let mut state = task.state.lock().unwrap();
+        // The remote admission happened two minutes ago. The local command's
+        // 30-second timeout starts with its own spawn, not that remote wait.
+        state.metadata.started_at = unix_millis().saturating_sub(120_000);
+        write_task(&paths.json, &state.metadata).unwrap();
+        state.metadata.remote.clone().unwrap()
+    };
+    let fallback_started_at = unix_millis();
+    registry
+        .restored_remote_fallback(&task, &remote, "capacity", None)
+        .unwrap();
+    let remaining = crate::bash_background::hard_kill_timer::armed_remaining_for_test(&task);
+    let local_started_at = task.lock_state().unwrap().metadata.started_at;
+    let _ = registry.kill(&task_id, "session");
+
+    let remaining = remaining.expect("the running local fallback had no hard-kill deadline");
+    assert!(local_started_at >= fallback_started_at);
+    assert!(
+        remaining > Duration::from_secs(20) && remaining <= Duration::from_secs(30),
+        "local fallback received {remaining:?} instead of its own 30-second budget"
+    );
+}
+
+/// Waits for `task` to finish and returns its status, stopping it through
+/// `live` if it is still running after ten seconds.
+fn status_after_deadline(
+    live: &BgTaskRegistry,
+    task: &crate::bash_background::registry::BgTask,
+) -> BgTaskStatus {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !task.is_terminal() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let status = task.lock_state().unwrap().metadata.status.clone();
+    if !status.is_terminal() {
+        let _ = live.kill(&task.task_id, "session");
+    }
+    status
+}
+
+/// A restored remote task with a 500 ms limit, and a second registry that
+/// can hold the same task.
+struct SharedFallback {
+    _dir: tempfile::TempDir,
+    original: BgTaskRegistry,
+    adopter: BgTaskRegistry,
+    task: std::sync::Arc<crate::bash_background::registry::BgTask>,
+    remote: RemoteTask,
+}
+
+impl SharedFallback {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (original, task_id, paths) = persist_accepted_with_snapshot(
+            dir.path(),
+            dir.path().join("unused-connection"),
+            "sleep 30",
+        );
+        let adopter = registry();
+        let task = original.task(&task_id).unwrap();
+        let remote = {
+            let mut state = task.state.lock().unwrap();
+            state.metadata.timeout_ms = Some(500);
+            write_task(&paths.json, &state.metadata).unwrap();
+            state.metadata.remote.clone().unwrap()
+        };
+        Self {
+            _dir: dir,
+            original,
+            adopter,
+            task,
+            remote,
+        }
+    }
+
+    /// Makes both registries' watchdog passes skip their hard-kill check, so
+    /// only the hard-kill timer can stop the local fallback in time.
+    fn stall_watchdogs(&self) -> (impl Drop, impl Drop) {
+        (
+            crate::bash_background::watchdog::stall_timeout_checks_for_test(&self.original),
+            crate::bash_background::watchdog::stall_timeout_checks_for_test(&self.adopter),
+        )
+    }
+
+    fn start_local_fallback(&self) {
+        self.original
+            .restored_remote_fallback(&self.task, &self.remote, "capacity", None)
+            .unwrap();
+        assert!(
+            crate::bash_background::hard_kill_timer::is_armed_for_test(&self.task),
+            "the local fallback armed no hard-kill deadline"
+        );
+    }
+}
+
+/// A project's replay adopts the task while it still runs remotely, so it
+/// arms no deadline of its own. The local fallback then arms the deadline
+/// under the registry that restored the task, and that registry detaches.
+/// The adopting registry still watches the command, so the deadline must
+/// still kill it on time.
+#[test]
+fn a_fallback_deadline_outlives_its_registry_after_a_remote_adoption() {
+    let shared = SharedFallback::new();
+    let _stalled = shared.stall_watchdogs();
+    shared
+        .adopter
+        .adopt_claimed_task_for_test(&shared.task)
+        .unwrap();
+    shared.start_local_fallback();
+    shared.original.detach();
+    assert_eq!(
+        status_after_deadline(&shared.adopter, &shared.task),
+        BgTaskStatus::TimedOut,
+        "the fallback outlived its 500 ms hard kill once its arming registry detached"
+    );
+}
+
+/// A registry adopts the task after its local fallback started, which arms
+/// the deadline again under that registry. When it detaches, the registry
+/// that restored the task still watches the command and must kill it on time.
+#[test]
+fn a_fallback_deadline_outlives_a_detaching_adopter() {
+    let shared = SharedFallback::new();
+    let _stalled = shared.stall_watchdogs();
+    shared.start_local_fallback();
+    shared
+        .adopter
+        .adopt_claimed_task_for_test(&shared.task)
+        .unwrap();
+    shared.adopter.detach();
+    assert_eq!(
+        status_after_deadline(&shared.original, &shared.task),
+        BgTaskStatus::TimedOut,
+        "the fallback outlived its 500 ms hard kill once the adopting registry detached"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires a systemd user manager"]

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::applicability_cache::observe_path;
@@ -24,6 +26,43 @@ impl RootPathMode {
     }
 }
 
+/// Select the diagnostics boundary for a resolved file path. The session root
+/// keeps its own tree; elsewhere the closest approved folder bounds the search.
+/// Compare Windows paths in the same spelling even if only one caller stripped
+/// the verbatim prefix, and return the selected boundary in that spelling too.
+pub(crate) fn project_folder_for_file<'a>(
+    file: &Path,
+    project_root: Option<&'a Path>,
+    approved_folders: &'a [PathBuf],
+) -> Option<Cow<'a, Path>> {
+    fn normalize(path: &Path) -> Cow<'_, Path> {
+        #[cfg(windows)]
+        return Cow::Owned(crate::path_identity::normalize_path(path));
+        #[cfg(not(windows))]
+        Cow::Borrowed(path)
+    }
+    project_folder_for_file_with(file, project_root, approved_folders, normalize)
+}
+
+fn project_folder_for_file_with<'a>(
+    file: &Path,
+    project_root: Option<&'a Path>,
+    approved_folders: &'a [PathBuf],
+    normalize: for<'path> fn(&'path Path) -> Cow<'path, Path>,
+) -> Option<Cow<'a, Path>> {
+    let file = normalize(file);
+    project_root
+        .map(normalize)
+        .filter(|root| file.starts_with(root))
+        .or_else(|| {
+            approved_folders
+                .iter()
+                .map(|root| normalize(root))
+                .filter(|root| file.starts_with(root))
+                .max_by_key(|root| root.components().count())
+        })
+}
+
 pub fn find_workspace_root<S>(file_path: &Path, markers: &[S]) -> Option<PathBuf>
 where
     S: AsRef<str>,
@@ -48,6 +87,72 @@ pub(crate) fn find_workspace_root_with_mode<S: AsRef<str>>(
     markers: &[S],
     project_root: Option<&Path>,
     mode: RootPathMode,
+) -> Option<PathBuf> {
+    find_workspace_root_matching(file_path, project_root, mode, |dir| {
+        markers.iter().any(|marker| {
+            let path = dir.join(marker.as_ref());
+            observe_path(&path);
+            path.exists()
+        })
+    })
+}
+
+/// Cache Xcode markers while collecting scoped diagnostic gaps. The markers
+/// explain why Swift is unchecked; they are not roots for SourceKit-LSP.
+#[derive(Default)]
+pub(crate) struct XcodeProjectMarkers {
+    by_boundary: HashMap<PathBuf, HashMap<PathBuf, bool>>,
+}
+
+impl XcodeProjectMarkers {
+    pub(crate) fn matches(&mut self, file: &Path, boundary: &Path) -> bool {
+        let Some(parent) = file.parent().filter(|dir| dir.starts_with(boundary)) else {
+            return false;
+        };
+        let cached = self.by_boundary.entry(boundary.to_path_buf()).or_default();
+        if let Some(&found) = cached.get(parent) {
+            return found;
+        }
+
+        let mut visited = Vec::new();
+        // Stop at a cached directory even if its answer is negative. Cache
+        // the answer for every new directory so siblings share the walk.
+        let stop =
+            find_workspace_root_matching(file, Some(boundary), RootPathMode::WalkEntry, |dir| {
+                if cached.contains_key(dir) || has_xcode_project_marker(dir) {
+                    true
+                } else {
+                    visited.push(dir.to_path_buf());
+                    false
+                }
+            });
+        let found = stop.is_some_and(|dir| *cached.entry(dir).or_insert(true));
+        cached.extend(visited.into_iter().map(|dir| (dir, found)));
+        found
+    }
+}
+
+fn has_xcode_project_marker(dir: &Path) -> bool {
+    dir.join("project.yml").is_file()
+        || std::fs::read_dir(dir).is_ok_and(|mut entries| {
+            entries.any(|entry| {
+                entry.is_ok_and(|entry| {
+                    matches!(
+                        Path::new(&entry.file_name())
+                            .extension()
+                            .and_then(|ext| ext.to_str()),
+                        Some("xcodeproj" | "xcworkspace")
+                    ) && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                })
+            })
+        })
+}
+
+pub(super) fn find_workspace_root_matching(
+    file_path: &Path,
+    project_root: Option<&Path>,
+    mode: RootPathMode,
+    mut matches: impl FnMut(&Path) -> bool,
 ) -> Option<PathBuf> {
     // Route canonicalization through `canonicalize_normalized` so the returned
     // root is never a Windows verbatim (`\\?\C:\...`) path. This root flows into
@@ -97,11 +202,7 @@ pub(crate) fn find_workspace_root_with_mode<S: AsRef<str>>(
         {
             break;
         }
-        if markers.iter().any(|marker| {
-            let path = dir.join(marker.as_ref());
-            observe_path(&path);
-            path.exists()
-        }) {
+        if matches(dir) {
             return Some(dir.to_path_buf());
         }
 
@@ -333,13 +434,23 @@ pub(crate) fn outermost_marker_root_with_mode(
 /// still gets its servers. Ignore files (`.gitignore`, `.aftignore`) are
 /// applied by the walker itself.
 pub fn skip_in_server_walk(name: &str, depth: usize) -> bool {
+    skip_in_server_walk_with_tests(name, depth, false)
+}
+
+pub(crate) fn skip_in_server_walk_with_tests(
+    name: &str,
+    depth: usize,
+    include_tests: bool,
+) -> bool {
     if matches!(
         name,
         ".git" | "node_modules" | "target" | "dist" | "build" | ".next" | ".turbo"
     ) {
         return true;
     }
-    depth > 0 && (name == "spikes" || crate::file_kind::is_test_support_dir_name(name))
+    depth > 0
+        && (name == "spikes"
+            || (!include_tests && crate::file_kind::is_test_support_dir_name(name)))
 }
 
 /// Composite key for caching server instances.
@@ -352,16 +463,81 @@ pub struct ServerKey {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use tempfile::tempdir;
 
     use super::{
-        find_rust_workspace_root, find_workspace_root, find_workspace_root_within, ServerKey,
+        find_rust_workspace_root, find_workspace_root, find_workspace_root_within,
+        project_folder_for_file_with, ServerKey, XcodeProjectMarkers,
     };
     use crate::lsp::registry::ServerKind;
     use crate::path_identity::canonicalize_normalized;
+
+    #[test]
+    fn xcode_marker_cache_reuses_sibling_answers_and_finds_nested_markers() {
+        let workspace = tempdir().unwrap();
+        let root = workspace.path();
+        let plain = root.join("plain");
+        let nested = plain.join("nested");
+        let project = root.join("project");
+        let sources = project.join("Sources");
+        fs::create_dir_all(nested.join("Nested.xcodeproj")).unwrap();
+        fs::create_dir_all(&sources).unwrap();
+        fs::create_dir(project.join("App.xcodeproj")).unwrap();
+
+        let mut markers = XcodeProjectMarkers::default();
+        assert!(!markers.matches(&plain.join("First.swift"), root));
+        assert_eq!(markers.by_boundary[root].get(&plain), Some(&false));
+        assert!(!markers.matches(&plain.join("Second.swift"), root));
+
+        assert!(markers.matches(&sources.join("First.swift"), root));
+        assert_eq!(markers.by_boundary[root].get(&sources), Some(&true));
+        assert!(markers.matches(&sources.join("Second.swift"), root));
+
+        assert!(markers.matches(&nested.join("Nested.swift"), root));
+    }
+
+    #[test]
+    fn project_folder_matches_windows_spellings_and_preserves_folder_boundaries() {
+        fn windows_comparison_path(path: &Path) -> Cow<'_, Path> {
+            let path = aft_base::windows_path::normalize_windows_path(path);
+            // Let the host's component parser see Windows separators on Unix.
+            #[cfg(not(windows))]
+            let path = PathBuf::from(path.to_str().unwrap().replace('\\', "/"));
+            Cow::Owned(crate::path_identity::lexical_normalize(&path))
+        }
+
+        let session = Path::new(r"\\?\c:\session");
+        let folders = [
+            PathBuf::from(r"\\?\c:\side"),
+            PathBuf::from(r"c:/side/member"),
+            PathBuf::from(r"C:\session\nested"),
+        ];
+        let select = |file| {
+            project_folder_for_file_with(
+                Path::new(file),
+                Some(session),
+                &folders,
+                windows_comparison_path,
+            )
+        };
+        assert_eq!(
+            select(r"\\?\C:\side\member\lib.rs"),
+            Some(windows_comparison_path(&folders[1]))
+        );
+        assert_eq!(
+            select(r"C:/side/lib.rs"),
+            Some(windows_comparison_path(&folders[0]))
+        );
+        assert_eq!(
+            select(r"c:\session\nested\lib.rs"),
+            Some(windows_comparison_path(session))
+        );
+        assert!(select(r"C:\side-other\lib.rs").is_none());
+    }
 
     #[test]
     fn rust_workspace_root_includes_implicit_path_dependency_members() {

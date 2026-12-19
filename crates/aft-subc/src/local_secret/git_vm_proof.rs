@@ -6,8 +6,8 @@ use crate::bash_background::{
 use crate::local_secret::trusted_binary::verify_path;
 use crate::sandbox_spawn::{self, SpawnPlan};
 use crate::secret::SecretScope;
-use aft_base::secret_proxy::TestObservation;
 use aft_engine::test_bridge::bash_remote::{PreparedTaskTestExt, SpawnPlanTestExt};
+use aft_net::secret_proxy::TestObservation;
 use base64::Engine as _;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};

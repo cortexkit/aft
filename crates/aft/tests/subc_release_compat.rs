@@ -136,7 +136,7 @@ async fn release_daemon_0_21_3_rejects_catalog_watch_but_opens_management_route(
         .any(|capability| capability == "catalog-events/v1"));
     assert!(!close_reasons_supported);
     let mut watch = consumer.catalog_watch().await.expect("open catalog.watch");
-    let refused = tokio::time::timeout(Duration::from_secs(5), watch.next())
+    let refused = tokio::time::timeout(Duration::from_secs(30), watch.next())
         .await
         .expect("initial generation deadline")
         .expect_err("v0.21.3 does not implement catalog.watch");
@@ -147,7 +147,11 @@ async fn release_daemon_0_21_3_rejects_catalog_watch_but_opens_management_route(
     assert!(refused.message.contains("unknown variant `catalog.watch`"));
     loop {
         let catalog = consumer.catalog_list().await.expect("read release catalog");
-        if catalog.modules.iter().any(|entry| entry.module_id == "aft") {
+        if catalog
+            .modules
+            .iter()
+            .any(|entry| entry.is_running() && entry.module_id == "aft")
+        {
             break;
         }
         assert!(

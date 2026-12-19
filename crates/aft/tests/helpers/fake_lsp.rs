@@ -25,7 +25,20 @@ const SOURCES: &[&str] = &[
 pub fn fake_server_binary() -> PathBuf {
     static BINARY: OnceLock<PathBuf> = OnceLock::new();
     BINARY
-        .get_or_init(|| build_in(&binary_cache::root()))
+        .get_or_init(|| {
+            // Archived CI shards share a prebuilt fixture rather than building
+            // it under the helper cache lock inside a timed test process.
+            if let Some(path) = std::env::var_os("AFT_TEST_FAKE_LSP_BINARY") {
+                let path = PathBuf::from(path);
+                assert!(
+                    path.is_absolute() && path.is_file(),
+                    "AFT_TEST_FAKE_LSP_BINARY must name an absolute file: {}",
+                    path.display()
+                );
+                return path;
+            }
+            build_in(&binary_cache::root())
+        })
         .clone()
 }
 

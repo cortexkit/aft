@@ -1,0 +1,1 @@
+invalid_range: startLine 30 is after endLine 20; no lines selected. endLine is a line number, not a count: to read 20 lines from line 30, use endLine=49 (or offset=30, limit=20). Otherwise use a start line at or before the end line.

@@ -2,6 +2,45 @@ use super::super::super::test_support::{filler, terminal_task, with_secret};
 use super::*;
 use crate::bash_background::registry::BgTaskRegistry;
 use crate::log_redact::SECRET_PLACEHOLDER;
+
+#[test]
+fn detail_end_masks_safe_suffix_and_withholds_suffix_inside_json_or_pem() {
+    let fixture = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    let filler = filler(2 * LINE_FINISH_BYTES as usize);
+    let secret = "an-exact-suffix-secret";
+    for (opening, closing) in [
+        ("", ""),
+        ("{\"password\": \"\n", "\"}\n"),
+        (
+            "-----BEGIN PRIVATE KEY-----\n",
+            "-----END PRIVATE KEY-----\n",
+        ),
+    ] {
+        let text = format!(
+            "first line\n{}\n{opening}{filler}\n{secret}\n{closing}last line\n",
+            "-".repeat(128)
+        );
+        let task = terminal_task(&registry, &fixture, &text, false);
+        with_secret(&task, secret);
+        let buffer = task.lock_state().unwrap().buffer.clone();
+        let read = read_display_stream(&buffer, StreamKind::Stdout, 64, false).unwrap();
+        let secrets = task.completion_secrets.lock().unwrap();
+        let display = mask_display_stream(read, secrets.as_ref(), None).unwrap();
+        assert!(display.start.starts_with("first line\n"));
+        if opening.is_empty() {
+            let end = display.end.unwrap();
+            assert!(end.ends_with(&format!("{SECRET_PLACEHOLDER}\nlast line\n")));
+            assert!(!end.contains(secret));
+        } else {
+            assert!(display.end.is_none());
+            let middle = &text[display.start.len()..];
+            assert_eq!(display.omitted_bytes, middle.len() as u64);
+            assert_eq!(display.omitted_lines, middle.matches('\n').count() as u64);
+        }
+    }
+}
+
 fn notice_preview(
     registry: &BgTaskRegistry,
     task: &std::sync::Arc<super::super::super::BgTask>,

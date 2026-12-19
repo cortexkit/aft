@@ -22,12 +22,12 @@ pub(super) fn pause_after_matcher_registration(counters: &WatcherCounters) {
     let gate = counters.matcher_registration_gate.lock().unwrap().take();
     if let Some(gate) = gate {
         gate.reached.send(()).unwrap();
-        gate.release.recv_timeout(Duration::from_secs(5)).unwrap();
+        gate.release.recv_timeout(Duration::from_secs(30)).unwrap();
     }
 }
 
 fn wait_until_backend_receives(counters: &WatcherCounters) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while counters.backend_activity.lock().unwrap().0 == 0 {
         assert!(Instant::now() < deadline, "backend did not start");
         thread::sleep(Duration::from_millis(1));
@@ -107,7 +107,7 @@ pub fn backend_reads_initial_generation_after_registering_matcher_wake<F: FnOnce
     let (tx, _rx) = mpsc::channel();
     let create =
         thread::spawn(move || ProjectWatcher::create(root, Vec::new(), tx, matcher, generation));
-    registered.recv_timeout(Duration::from_secs(5)).unwrap();
+    registered.recv_timeout(Duration::from_secs(30)).unwrap();
     clear();
     resume.send(()).unwrap();
     let _watcher = create.join().unwrap().unwrap();

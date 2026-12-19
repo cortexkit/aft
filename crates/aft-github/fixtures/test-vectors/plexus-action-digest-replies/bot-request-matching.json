@@ -1,0 +1,43 @@
+{
+  "name": "bot-request-matching",
+  "reply": {
+    "content": [
+      {
+        "text": "{\n  \"repo_binding_generation\": 1,\n  \"result\": {\n    \"result\": {\n      \"id\": 123\n    },\n    \"status\": \"completed\"\n  }\n}",
+        "type": "text"
+      }
+    ],
+    "isError": false,
+    "repo_binding_generation": 1,
+    "result": {
+      "result": {
+        "id": 123
+      },
+      "status": "completed"
+    },
+    "structuredContent": {
+      "result": {
+        "id": 123
+      },
+      "status": "completed"
+    }
+  },
+  "request": {
+    "arguments": {
+      "action_digest": "050bff41fb2c09da3e0554b5d32d0de0c3b865a568cfaea81eba4a20d079619c",
+      "op": "bot_request",
+      "request": {
+        "action": "issue comment",
+        "body": {
+          "body": "verified"
+        },
+        "repository": "org/repo",
+        "target": {
+          "number": "42"
+        }
+      },
+      "request_nonce": "contract-matching"
+    },
+    "name": "github"
+  }
+}

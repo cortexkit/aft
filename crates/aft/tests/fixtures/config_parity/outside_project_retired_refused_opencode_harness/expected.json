@@ -1,0 +1,5 @@
+{
+  "rejected": [
+    "removed_config_key:harnesses.opencode.restrict_to_project_root; The setting `restrict_to_project_root` is retired. In your user settings, use `file_access.outside_project` instead. Use `refuse` in place of `true`, and `ask` in place of `false`."
+  ]
+}

@@ -52,6 +52,67 @@ pub const BAD_FED_FINGERPRINT: &str =
 const FED_SLUG_READABLE_HEX_LEN: usize = 16;
 const FED_SLUG_HASH_HEX_LEN: usize = 8;
 
+/// Harness folder names with a fixed spelling.
+const FIXED_HARNESS_DIRS: &[&str] = &["opencode", "pi", "runner"];
+
+/// Prefixes of harness folders whose names embed a client name or fingerprint.
+const MCP_HARNESS_PREFIX: &str = "mcp--";
+const FED_HARNESS_PREFIX: &str = "fed--";
+
+/// Length of the hex hash an MCP harness folder name ends with
+/// (`mcp--<readable client>--<32 hex>`).
+const MCP_HASH_HEX_LEN: usize = 32;
+
+/// The harness part of an entry id for a storage-root folder, or `None` when
+/// the folder is not a harness folder.
+///
+/// MCP folders are `mcp--<readable client>--<hash>`; the id uses the client
+/// name only (`mcp-claude-code`) to preserve existing backup catalog ids.
+/// Federated folders have no readable name, so the whole folder name is used
+/// with its `--` separators shortened.
+#[doc(hidden)]
+pub fn harness_label(dir_name: &str) -> Option<String> {
+    if FIXED_HARNESS_DIRS.contains(&dir_name) {
+        return Some(dir_name.to_string());
+    }
+    if !is_safe_name_part(dir_name) {
+        return None;
+    }
+    if let Some(rest) = dir_name.strip_prefix(MCP_HARNESS_PREFIX) {
+        let readable = match rest.rsplit_once("--") {
+            Some((readable, hash))
+                if !readable.is_empty()
+                    && hash.len() == MCP_HASH_HEX_LEN
+                    && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                readable
+            }
+            _ => rest,
+        };
+        if readable.is_empty() {
+            return None;
+        }
+        return Some(format!("mcp-{}", readable.replace("--", "-")));
+    }
+    if dir_name.starts_with(FED_HARNESS_PREFIX) && dir_name.len() > FED_HARNESS_PREFIX.len() {
+        return Some(dir_name.replace("--", "-"));
+    }
+    None
+}
+
+/// Folder names copied into ids and paths are limited to the characters AFT
+/// itself uses for them. This keeps stray folders with separators, `..`,
+/// drive prefixes or non-ASCII names out of backup catalog ids and paths.
+#[doc(hidden)]
+pub fn is_safe_name_part(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 fn hash_hex_prefix(raw: &str, hex_len: usize) -> String {
     let hash = blake3::hash(raw.as_bytes()).to_hex();
     hash.as_str()[..hex_len].to_string()
@@ -172,13 +233,13 @@ impl std::str::FromStr for Harness {
             "opencode" => Ok(Harness::Opencode),
             "pi" => Ok(Harness::Pi),
             // `opencode2` names sessions that the Thalamus harness module runs
-            // on an OpenCode 2 server, and `claude-code` the headless Claude
-            // Code sessions it runs. Their AFT calls arrive over Thalamus's
+            // on an OpenCode 2 server, while `claude-code` and `antigravity`
+            // name headless sessions it runs. Their AFT calls arrive over Thalamus's
             // own scoped routes, consent goes through core, and no AFT plugin
             // is loaded there, so they are runner sessions in everything the
             // harness decides (storage, consent, reply shape). The route
             // identity keeps the name the daemon sent.
-            "runner" | "opencode2" | "claude-code" | "broca" => Ok(Harness::Runner),
+            "runner" | "opencode2" | "claude-code" | "antigravity" | "broca" => Ok(Harness::Runner),
             other if other.starts_with("mcp:") => {
                 let client = &other[4..];
                 if client.is_empty() {
@@ -205,7 +266,7 @@ mod tests {
 
     #[test]
     fn runner_alias_switch_preserves_canonical_storage_namespace() {
-        for raw in ["runner", "opencode2", "claude-code", "broca"] {
+        for raw in ["runner", "opencode2", "claude-code", "antigravity", "broca"] {
             let harness: Harness = raw.parse().unwrap();
             assert_eq!(harness, Harness::Runner);
             assert_eq!(harness.storage_segment(), "runner");
@@ -258,6 +319,18 @@ mod tests {
         assert_eq!(harness.storage_segment(), "runner");
         // Only the exact name is an alias.
         for other in ["Claude-Code", "claude_code", "claude-code ", "claude"] {
+            assert!(Harness::from_str(other).is_err(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn antigravity_parses_as_the_runner_harness() {
+        assert_eq!(Harness::from_str("antigravity").unwrap(), Harness::Runner);
+        assert_eq!(
+            serde_json::from_str::<Harness>("\"antigravity\"").unwrap(),
+            Harness::Runner
+        );
+        for other in ["Antigravity", "antigravity ", "anti-gravity"] {
             assert!(Harness::from_str(other).is_err(), "{other:?}");
         }
     }

@@ -34,6 +34,8 @@ use crate::db::call_ledger::{Key, LATE_RESULTS_PAGE_MAX, UNACKED_RESULTS_MAX};
 
 mod connection_health;
 mod database;
+#[doc(hidden)]
+pub mod grant_revokes;
 
 pub use connection_health::ConnectionHealth;
 
@@ -43,7 +45,9 @@ pub use database::{try_ledger, LedgerDatabase};
 #[doc(hidden)]
 pub mod display;
 
-#[cfg(any(test, feature = "test-support"))]
+// Only the test-support bridge re-exports this; no test in this crate
+// calls it directly, so plain test builds leave it unused.
+#[cfg(feature = "test-support")]
 pub(crate) use display::with_test_reader;
 
 #[doc(hidden)]
@@ -66,6 +70,9 @@ pub struct Hooks {
     pub publish_awaited: for<'a> fn(AwaitedDisplayWake<'a>) -> AwaitedDisplayPublish<'a>,
     pub announce: for<'a> fn(String, Vec<u8>, DisplayPublish<'a>) -> DisplayPublish<'a>,
     pub bus_snapshot: fn() -> &'static [(String, Vec<u8>)],
+    /// Observe the raw catalog, or `None` when the watch is lost. A returned
+    /// delay requests a fresh snapshot even if no watch event arrives.
+    pub observe_catalog: fn(Option<&[subc_client_rs::CatalogEntry]>) -> Option<Duration>,
 }
 
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
@@ -160,6 +167,12 @@ pub fn display_read_evicted_early(reason: &'static str) {
 #[doc(hidden)]
 pub fn display_reader() -> Result<Option<String>, subc_protocol::ErrorBody> {
     display::reader()
+}
+
+#[doc(hidden)]
+pub fn display_reader_for_read() -> Result<Option<display::DisplayReader>, subc_protocol::ErrorBody>
+{
+    display::reader_for_read()
 }
 
 #[doc(hidden)]

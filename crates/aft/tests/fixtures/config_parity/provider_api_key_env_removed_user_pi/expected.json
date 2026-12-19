@@ -1,0 +1,6 @@
+{
+  "rejected": [
+    "removed_config_key:semantic.api_key_env; run npx @cortexkit/aft doctor --fix",
+    "removed_config_key:harnesses.pi.search.rerank.api_key_env; run npx @cortexkit/aft doctor --fix"
+  ]
+}

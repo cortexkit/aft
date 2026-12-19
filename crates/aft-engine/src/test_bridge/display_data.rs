@@ -252,6 +252,11 @@ pub mod memory_profile {
     pub fn with_memory_figure_baseline_for_test<T>(baseline: bool, run: impl FnOnce() -> T) -> T {
         runtime::with_memory_figure_baseline_for_test(baseline, run)
     }
+
+    #[cfg(target_os = "linux")]
+    pub fn with_uncached_callgraph_heap_for_test<T>(run: impl FnOnce() -> T) -> T {
+        runtime::with_uncached_callgraph_heap_for_test(run)
+    }
 }
 
 pub mod outline {

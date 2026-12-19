@@ -3820,7 +3820,7 @@ mod tests {
             .add_path(cookie.clone())))
             .unwrap();
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::CookieObserved(cookie.clone())
         );
         assert_eq!(counters.snapshot().directory_subtree_walks_total, 0);
@@ -3834,11 +3834,11 @@ mod tests {
             .add_path(cookie.clone())))
             .unwrap();
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::Paths(vec![source])
         );
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::CookieObserved(cookie.clone())
         );
         assert_eq!(counters.snapshot().directory_subtree_walks_total, 1);
@@ -3855,11 +3855,11 @@ mod tests {
             .add_path(cookie.clone())))
             .unwrap();
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::Paths(vec![vanished])
         );
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::CookieObserved(cookie)
         );
         assert_eq!(counters.snapshot().directory_walk_fallbacks_total, 0);
@@ -3898,11 +3898,11 @@ mod tests {
             .add_path(cookie.clone())))
             .unwrap();
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::Paths(vec![source])
         );
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::CookieObserved(cookie.clone())
         );
         assert!(!cookie.exists());
@@ -4735,13 +4735,18 @@ mod tests {
         );
         let handle = thread::spawn(move || {
             assert!(!filter.project_root_was_deleted(Instant::now()));
+            // The five-second bound is the probe schedule, checked here without
+            // timing: an idle thread sleeps no longer than the check interval.
+            assert!(filter.next_recv_timeout() <= ROOT_DELETED_CHECK_INTERVAL);
             ready_tx.send(()).unwrap();
             filter.run(raw_rx);
         });
         ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        // Delete just after a successful probe to exercise the full idle bound.
+        // Delete just after a successful probe so detection needs the idle
+        // probe. A loaded runner can deschedule the thread past the interval,
+        // so the end-to-end wait only asks that detection happens.
         fs::remove_dir(root.path()).unwrap();
-        let event = dispatch_rx.recv_timeout(Duration::from_millis(5500));
+        let event = dispatch_rx.recv_timeout(Duration::from_secs(30));
         shutdown.store(true, Ordering::SeqCst);
         handle.join().unwrap();
         drop(raw_tx);
@@ -7581,8 +7586,10 @@ mod tests {
             dispatch_tx,
             Arc::clone(&shutdown),
         );
-        let handle = thread::spawn(move || filter.run(raw_rx));
 
+        // Queue the whole burst and the rescan before the filter thread starts,
+        // so it reads them together. Started first, a slow runner could flush
+        // the source paths as their own batch before the rescan arrives.
         for index in 0..20 {
             raw_tx
                 .send(Ok(notify::Event::new(EventKind::Create(CreateKind::File))
@@ -7600,6 +7607,7 @@ mod tests {
                 notify::Event::new(EventKind::Other).set_flag(Flag::Rescan)
             ))
             .unwrap();
+        let handle = thread::spawn(move || filter.run(raw_rx));
         assert_eq!(
             dispatch_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::RescanRequired(RescanReason::Unknown)

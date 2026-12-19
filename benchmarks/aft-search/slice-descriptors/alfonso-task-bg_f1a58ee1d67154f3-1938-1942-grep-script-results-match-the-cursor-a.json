@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Only grep's structured page serialization and Pi's script result projection change; ranked search and its routing are unchanged."
+}

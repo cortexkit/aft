@@ -50,8 +50,6 @@ describe("OpenCode V2 shared behavioral cases", () => {
         // Bootstrap side effects are inert: this test is about tool execution.
         migrateConfigLocations: () => [],
         ensureOnnxRuntime: async () => null,
-        startLspAutoInstall: () => null,
-        pushLspPaths: async () => {},
         isOrtAutoDownloadSupported: () => true,
         resolveStorageRoot: () => "/isolated/storage",
         buildConfigureParams: () => ({}),

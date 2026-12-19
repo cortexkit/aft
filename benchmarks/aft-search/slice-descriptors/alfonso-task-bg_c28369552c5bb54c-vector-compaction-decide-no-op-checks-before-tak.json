@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["vector-compaction-precheck"],
+  "note": "Vector compaction reuses validated snapshots and skips impossible merges without changing victim selection or search ranking. No changed path matches RANKING_FENCE_PREFIXES."
+}

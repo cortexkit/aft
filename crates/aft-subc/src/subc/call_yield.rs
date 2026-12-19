@@ -1284,7 +1284,9 @@ mod tests {
             .await
             .expect("the registered watch ends");
         }
-        let row = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let settlement_bound = std::time::Duration::from_secs(3);
+        let settlement_started = tokio::time::Instant::now();
+        let row = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
                 if let Some(row) = ledger::get(&db.lock().unwrap(), &key)
                     .unwrap()
@@ -1296,7 +1298,12 @@ mod tests {
             }
         })
         .await
-        .expect("stop ends the watch before the original timeout");
+        .expect("stop settles the recovered watch");
+        let elapsed = settlement_started.elapsed();
+        assert!(
+            elapsed < settlement_bound,
+            "stopped watch settled in {elapsed:?}; expected less than {settlement_bound:?} without waiting for its timeout"
+        );
         let body: Value = serde_json::from_slice(&row.frame.unwrap().body).unwrap();
         if stop_before_registration {
             assert_eq!(body["code"], "cancelled", "{body}");
@@ -1317,6 +1324,36 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn runner_restart_watch_reattaches_after_aft_restart_without_resetting_its_timer() {
+        const CHILD: &str = "AFT_TEST_HELD_RESTART_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // An unsandboxed command inherits the daemon environment. Run the
+            // fixture in a child test process without ambient credentials.
+            let test = concat!(
+                module_path!(),
+                "::runner_restart_watch_reattaches_after_aft_restart_without_resetting_its_timer"
+            );
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            for key in aft_base::test_env::secret_named_environment_keys(
+                aft_base::log_redact::is_secret_environment_key,
+            ) {
+                command.env_remove(key);
+            }
+            let output = command
+                .args(["--exact", test.split_once("::").unwrap().1, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success()
+                    && stdout
+                        .lines()
+                        .any(|line| line.starts_with("test result: ok. 1 passed;")),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         crate::subc::lower_hooks::register();
         use crate::db::call_ledger as ledger;
         let dir = tempfile::tempdir().unwrap();
@@ -1342,10 +1379,11 @@ mod tests {
         struct StopChild(i32);
         impl Drop for StopChild {
             fn drop(&mut self) {
-                let _ = crate::bash_background::process::terminate_pgid(self.0, None);
+                let _ = aft_inspect::process::terminate_pgid(self.0, None);
             }
         }
         let _stop = StopChild(metadata.pgid.unwrap());
+        assert_eq!(metadata.completion_has_env_secrets, Some(false));
         let watch: crate::protocol::RawRequest = serde_json::from_value(json!({"id":"watch", "command":"bash_watch", "session_id":"restart-worker", "task_id":task,"timeout_ms":3000})).unwrap();
         let budget = crate::blocking_wait::ReplyBudget::with_deadline(
             std::time::Instant::now() - std::time::Duration::from_millis(750),

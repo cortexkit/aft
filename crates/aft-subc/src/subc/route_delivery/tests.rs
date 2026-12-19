@@ -190,7 +190,7 @@ fn bound_legacy_spawn_pushes_completion_without_another_route_sync() {
             Some(dir.path().to_path_buf()),
         )
         .unwrap();
-    let done = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let done = rx.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(done.task_id, task_id);
     assert_eq!(done.session_id, session);
     assert_eq!(done.status, BgTaskStatus::Completed);

@@ -1,10 +1,10 @@
 //! Holds call-specific sources; only the daemon supplies approval decisions.
 
-pub use aft_base::local_secret::authorization::Authorization;
-pub use aft_base::local_secret::custody::{
+pub use aft_net::local_secret::authorization::Authorization;
+pub use aft_net::local_secret::custody::{
     validate_sudo_password, ApprovalFuture, Approved, Credential, Result,
 };
-pub use aft_base::local_secret::operations::*;
+pub use aft_net::local_secret::operations::*;
 
 use super::cards::CardDb;
 use super::refusal::Refusal;

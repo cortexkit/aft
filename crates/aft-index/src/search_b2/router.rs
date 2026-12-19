@@ -79,6 +79,12 @@ fn classify_analysis(analysis: &Analysis<'_>) -> SearchShape {
         return SearchShape::Short;
     }
 
+    // A scoped visibility such as `pub(crate)` is declaration syntax, not
+    // a regex group. Keep the ordinary short-query lanes for these requests.
+    if declaration_name(analysis.trimmed).is_some() {
+        return SearchShape::Short;
+    }
+
     // QueryShape owns the established pre-tier-exemption-before-regex branch.
     if query_shape::classify(analysis.trimmed).kind == QueryKind::Regex {
         return SearchShape::Regex;
@@ -122,6 +128,24 @@ fn classify_analysis(analysis: &Analysis<'_>) -> SearchShape {
     } else {
         SearchShape::Short
     }
+}
+
+/// A bare declaration head asks for the definition of its name. Requiring
+/// the entire query to fit avoids interpreting prose and signatures as lookups.
+pub fn declaration_name(query: &str) -> Option<&str> {
+    static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"\A(?:(?:pub(?:\((?:crate|self|super|in[ \t]+[\w:]+)\))?|",
+            r"export|default|public|private|protected|internal|async|unsafe|static|abstract)[ \t]+)*",
+            r"(?:struct|fn|func|function|class|def|interface|enum|trait|union|record)[ \t]+",
+            r"([\p{XID_Start}_$][\p{XID_Continue}$]*)\z",
+        ))
+        .expect("declaration query regex")
+    });
+    DECLARATION
+        .captures(query.trim())?
+        .get(1)
+        .map(|name| name.as_str())
 }
 
 fn analyze(raw: &str) -> Analysis<'_> {
@@ -416,7 +440,42 @@ fn qualifying_exact_tokens(input: &str) -> impl Iterator<Item = &str> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_hyphenated_literal;
+    use super::{classify, declaration_name, is_hyphenated_literal, RawQuery, SearchShape};
+
+    #[test]
+    fn declaration_heads_route_as_short_definition_queries() {
+        for (query, name) in [
+            ("pub struct Names", "Names"),
+            ("pub(crate) struct Names", "Names"),
+            ("pub(super) fn foo", "foo"),
+            ("pub(in crate::inner) enum Kind", "Kind"),
+            ("struct Names", "Names"),
+            ("class Foo", "Foo"),
+            ("def foo", "foo"),
+            ("export interface Foo", "Foo"),
+            ("enum Foo", "Foo"),
+            ("public class Café", "Café"),
+        ] {
+            assert_eq!(declaration_name(query), Some(name), "{query:?}");
+            assert_eq!(
+                classify(&RawQuery::new(query)).0,
+                SearchShape::Short,
+                "{query:?}"
+            );
+        }
+
+        for query in [
+            "where is struct Names",
+            "class Foo extends Base",
+            "fn foo()",
+            "pub(No) struct Names",
+            "struct Names|Other",
+            "\"class Foo\"",
+            "interface",
+        ] {
+            assert_eq!(declaration_name(query), None, "{query:?}");
+        }
+    }
 
     #[test]
     fn hyphen_joined_words_are_one_literal() {

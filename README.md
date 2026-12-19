@@ -77,6 +77,38 @@ Auto-detects which harnesses you have installed and configures each one. On the 
 
 See the [CLI reference](docs/cli.md) for `doctor`, `doctor --fix`, `doctor lsp`, and cache-management commands.
 
+## Manual install
+
+If you'd rather not let setup edit your config (for example, when Home Manager manages it), register the plugin yourself. Only the plugin entry is required; the rest is optional.
+
+**OpenCode 1.x.** Add the plugin to the top-level `"plugin"` array in `~/.config/opencode/opencode.jsonc` (or `opencode.json`; `OPENCODE_CONFIG_DIR` changes the directory). Add the same entry to `tui.jsonc` (or `tui.json`) in that directory to get AFT's sidebar.
+
+```jsonc
+{
+  "plugin": ["@cortexkit/aft-opencode@0.73.3"]
+}
+```
+
+Use the version you want. Setup pins the version of the CLI that ran it.
+
+**OpenCode 2.** The key is `"plugins"`, and no TUI entry is needed. Setup also adds `-opencode.tool.shell` and `-opencode.tool.patch`, so the host's own shell and patch tools don't run beside AFT's `bash` and `apply_patch`. Leave them out if you turn off those AFT tools with `disabled_tools`.
+
+```jsonc
+{
+  "plugins": ["@cortexkit/aft-opencode@0.73.3", "-opencode.tool.shell", "-opencode.tool.patch"]
+}
+```
+
+**Pi.** Run `pi install npm:@cortexkit/aft-pi`. It adds `npm:@cortexkit/aft-pi` to the package list in `~/.pi/agent/settings.json` (`PI_CODING_AGENT_DIR` changes the directory). If you manage that file yourself, add the entry there.
+
+**OMP.** Run `omp plugin install @cortexkit/aft-pi`.
+
+**The `aft` binary.** On first start, the plugin looks for the binary in this order: `AFT_BINARY_PATH`, its cache (`~/.cache/aft/bin/v<version>/`, moved by `XDG_CACHE_HOME` or `AFT_CACHE_DIR`), the npm platform package, `PATH`, and `~/.cargo/bin`. If none is found, it downloads the binary from the GitHub release into the cache. To use your own build (for example from Nix), set `AFT_BINARY_PATH` to it. Its version must match the plugin's; AFT stops with an error for a different version instead of falling back.
+
+**Settings (optional).** AFT reads `~/.config/cortexkit/aft.jsonc` and, per project, `<project>/.cortexkit/aft.jsonc`. Setup adds a `$schema` line and saves your answers to its feature questions there; without setup, AFT uses its defaults. See [Configuration](docs/config.md).
+
+Run `npx @cortexkit/aft@0.73.3 doctor` afterwards (the same version as the plugin) to check the result.
+
 ## Uninstall
 
 1. Stop or finish running AFT background tasks. If you want to review what removal leaves behind first, run `npx @cortexkit/aft@latest doctor`; it prints an **If you remove AFT** section with last-seven-day usage, running tasks that would orphan, and undo history that would become unreachable.
@@ -127,7 +159,6 @@ When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narro
 - **`edit`**: find/replace with fuzzy matching, or replace a named symbol directly. Batch edits, multi-file transactions, and glob replace across matching files.
 - **`write`**: write a file with auto-created directories, backup, formatting, and optional inline diagnostics.
 - **`apply_patch`**: multi-file `*** Begin Patch` format with atomic rollback.
-- **`aft_import`**: language-aware import add, remove, and organize.
 - **`ast_grep_search` / `ast_grep_replace`**: structural search and replace using AST patterns with meta-variables.
 
 ---
@@ -170,6 +201,7 @@ _Coming soon._
 | Ruby | ✓ | ✓ | ✓ | ✓ | ✓ | |
 | PHP | ✓ | ✓ | ✓ | ✓ | ✓ | |
 | Lua / Perl | ✓ | ✓ | ✓ | ✓ | ✓ | |
+| SystemVerilog / Verilog | ✓* | | | | | |
 | Zig | ✓ | ✓ | ✓ | ✓ | | |
 | Bash | ✓ | ✓ | | ✓ | | |
 | HTML / Markdown (incl. Quarto / R-Markdown) | ✓ | ✓ | | | | |
@@ -184,7 +216,9 @@ _Coming soon._
 | Objective-C (`.m`, `.mm`) | ✓ | ✓ | ✓ | ✓ | | |
 | Vue | ✓ | ✓ | ✓ | ✓ | ✓ | |
 
-Every listed language works with `aft_outline`, `aft_zoom`, and `read`/`edit`/`write`, and trigram-indexed `grep`/`glob` covers every text file regardless of language. **AST** is structural `ast_grep_search`/`ast_grep_replace`. **Semantic** is `aft_search` embedding coverage. **Refactor** is symbol move plus function extract and inline; *partial* means extract and inline only, without cross-file move.
+\* SystemVerilog outline and zoom need the `wasm-grammars` build feature. AFT downloads the grammar on first use. `.v` and `.vh` count only when parsing finds a design unit with no top-level error. See [Downloadable grammars](docs/grammars.md).
+
+Plain `read`/`edit`/`write` and trigram-indexed `grep`/`glob` work with text regardless of language. **AST** is structural `ast_grep_search`/`ast_grep_replace`. **Semantic** is `aft_search` embedding coverage. **Refactor** is symbol move plus function extract and inline; *partial* means extract and inline only, without cross-file move.
 
 Objective-C `.h` headers continue to use the C grammar in v1, so Objective-C interfaces declared only in headers may outline imperfectly compared with `.m`/`.mm` implementation files.
 
@@ -277,19 +311,22 @@ bun run lint           # biome check
 bun run format         # biome format + cargo fmt
 ```
 
-**Build cache (recommended):** the workspace sets `incremental = false`
-(`.cargo/config.toml`) to avoid a large, fast-growing `target/debug/incremental`
-directory. Pair it with [sccache](https://github.com/mozilla/sccache) for a
-shared compiled-artifact cache — especially valuable if you build in multiple
-checkouts or git worktrees, since the cache is shared across all of them:
+**Build cache:** Cargo's dev and test profiles use incremental compilation by
+default, which cuts warm rebuild times roughly threefold. The release profile
+leaves it off. GitHub CI sets `CARGO_INCREMENTAL=0` for one-shot builds because
+[sccache](https://github.com/mozilla/sccache) cannot cache incremental crates.
+
+You can use sccache locally to cache non-incremental crates across checkouts or
+git worktrees:
 
 ```sh
 brew install sccache            # or: cargo install sccache
 export RUSTC_WRAPPER=sccache    # add to your shell rc
 ```
 
-It's enabled via the env var (not a committed `[build] rustc-wrapper`) so it
-never leaks into the Docker-based cross-compile release builds.
+The wrapper is opt-in so checkouts without sccache, including Docker-based
+cross-compile release builds, do not require it. If you prefer shared caching
+over incremental dev or test rebuilds, set `CARGO_INCREMENTAL=0` for that build.
 
 **Project layout:**
 

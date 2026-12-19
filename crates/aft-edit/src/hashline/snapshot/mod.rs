@@ -26,6 +26,8 @@ pub use crate::hashline::scan::{
 pub const MAX_FILE_READ_BYTES: u64 = 64 * 1024 * 1024;
 /// The existing read response's line-numbered body budget.
 pub const MAX_RENDER_BYTES: usize = 50 * 1024;
+/// The tool-result line limit that a read response must fit with its notices.
+pub const MAX_RENDER_LINES: usize = 2_000;
 /// The existing read response's display-only line length limit.
 pub const MAX_RENDER_LINE_LENGTH: usize = 2_000;
 /// Maximum number of canonical paths resident in one session.
@@ -208,6 +210,8 @@ pub struct TaggedRendering {
     pub rendered_lines: BTreeSet<usize>,
     pub elided_range: Option<LineRange>,
     pub display_truncated_lines: BTreeSet<usize>,
+    /// The raw-text budget, rather than the display budget, ended the selection.
+    pub raw_text_truncated: bool,
 }
 
 impl TaggedRendering {
@@ -987,6 +991,16 @@ pub struct RenderOptions {
     /// Headroom for finalization notices. When nonzero, the `[path#TAG]` header
     /// and elision footer also fit inside the advertised limit, not after the body.
     pub reserved_bytes: usize,
+    /// When set, published rows also fit this JSON-escaped raw-text budget.
+    /// Rendering stops at the first omitted row so plain text can use the same
+    /// contiguous selection without making a second, narrower choice.
+    pub max_raw_text_json_bytes: Option<usize>,
+    pub max_output_lines: usize,
+    /// Lines kept free for the read footer and finalization notices. When
+    /// nonzero, the header, rows and elision notice fit inside
+    /// `max_output_lines` minus these lines; when zero, rows are not limited
+    /// by count.
+    pub reserved_lines: usize,
 }
 
 impl Default for RenderOptions {
@@ -995,6 +1009,9 @@ impl Default for RenderOptions {
             max_output_bytes: MAX_RENDER_BYTES,
             max_line_length: MAX_RENDER_LINE_LENGTH,
             reserved_bytes: 0,
+            max_raw_text_json_bytes: None,
+            max_output_lines: MAX_RENDER_LINES,
+            reserved_lines: 0,
         }
     }
 }
@@ -1007,22 +1024,63 @@ pub fn render_tagged_snapshot_with_options(
     let requested_path = requested_path.into();
     let mut text = format!("[{requested_path}#{}]\n", snapshot.tag.to_ascii_uppercase());
     let body_limit = read_body_limit(options, text.len(), snapshot.total_lines);
+    // One line for the `[path#TAG]` header.
+    let row_limit = read_row_limit(options, 1);
+    let mut line_cut_at = None;
     let mut body_bytes = 0usize;
     let mut rendered_lines = BTreeSet::new();
     let mut display_truncated_lines = BTreeSet::new();
     let mut first_elided = None;
     let mut last_elided = None;
+    let last_selected_line = snapshot.records.keys().next_back().copied();
+    let mut raw_text_json_bytes = 0usize;
+    let mut raw_text_truncated = false;
 
     for (&line_number, record) in &snapshot.records {
+        if rendered_lines.len() >= row_limit {
+            // Every later row is elided too, so the range runs to the end.
+            first_elided.get_or_insert(line_number);
+            line_cut_at = Some(line_number);
+            last_elided = last_selected_line;
+            break;
+        }
+        let after_raw_text = if let Some(limit) = options.max_raw_text_json_bytes {
+            let ending: &[u8] = match record.terminator() {
+                TerminatorKind::Lf => b"\n",
+                TerminatorKind::CrLf => b"\r\n",
+                TerminatorKind::None => b"",
+            };
+            let row_bytes = record
+                .content()
+                .iter()
+                .chain(ending)
+                .fold(0usize, |bytes, &byte| {
+                    bytes.saturating_add(json_string_byte_len(byte))
+                });
+            if raw_text_json_bytes.saturating_add(row_bytes) > limit {
+                first_elided.get_or_insert(line_number);
+                last_elided = last_selected_line;
+                raw_text_truncated = true;
+                break;
+            }
+            raw_text_json_bytes + row_bytes
+        } else {
+            raw_text_json_bytes
+        };
         let content = String::from_utf8_lossy(&record.content);
         let (display, was_truncated) = truncate_display_line(&content, options.max_line_length);
         let line = format!("{line_number}:{display}\n");
         if body_bytes.saturating_add(line.len()) > body_limit {
             first_elided.get_or_insert(line_number);
+            if options.max_raw_text_json_bytes.is_some() {
+                last_elided = last_selected_line;
+                break;
+            }
             last_elided = Some(line_number);
             continue;
         }
         body_bytes = body_bytes.saturating_add(line.len());
+        raw_text_json_bytes = after_raw_text;
         text.push_str(&line);
         rendered_lines.insert(line_number);
         if was_truncated {
@@ -1032,7 +1090,7 @@ pub fn render_tagged_snapshot_with_options(
 
     let elided_range = first_elided.map(|start| {
         let end = last_elided.unwrap_or(start);
-        let notice = elision_notice(options.max_output_bytes, start, end);
+        let notice = elision_notice_for(options, line_cut_at == Some(start), start, end);
         text.push_str(&notice);
         LineRange::new(start, end)
     });
@@ -1045,6 +1103,7 @@ pub fn render_tagged_snapshot_with_options(
         rendered_lines,
         elided_range,
         display_truncated_lines,
+        raw_text_truncated,
     }
 }
 
@@ -1065,11 +1124,20 @@ fn render_tagless_snapshot_with_options(
     let requested_path = requested_path.into();
     let mut text = String::new();
     let body_limit = read_body_limit(options, 0, snapshot.total_lines);
+    let row_limit = read_row_limit(options, 0);
+    let mut line_cut_at = None;
     let mut body_bytes = 0usize;
     let mut rendered_lines = BTreeSet::new();
     let mut first_elided = None;
     let mut last_elided = None;
     for (&line_number, record) in &snapshot.records {
+        if rendered_lines.len() >= row_limit {
+            // Every later row is elided too, so the range runs to the end.
+            first_elided.get_or_insert(line_number);
+            line_cut_at = Some(line_number);
+            last_elided = snapshot.records.keys().next_back().copied();
+            break;
+        }
         let line = format!(
             "{line_number}: {}\n",
             String::from_utf8_lossy(&record.content)
@@ -1085,7 +1153,12 @@ fn render_tagless_snapshot_with_options(
     }
     let elided_range = first_elided.map(|start| {
         let end = last_elided.unwrap_or(start);
-        text.push_str(&elision_notice(options.max_output_bytes, start, end));
+        text.push_str(&elision_notice_for(
+            options,
+            line_cut_at == Some(start),
+            start,
+            end,
+        ));
         LineRange::new(start, end)
     });
     TaglessRendering {
@@ -1096,6 +1169,14 @@ fn render_tagless_snapshot_with_options(
     }
 }
 
+fn json_string_byte_len(byte: u8) -> usize {
+    match byte {
+        b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+        0..=0x1f => 6,
+        _ => 1,
+    }
+}
+
 fn elision_notice(limit: usize, start: usize, end: usize) -> String {
     format!(
         "... (output truncated at {}KB, use start_line/end_line to read sections; lines {start}-{end} are not addressable)\n",
@@ -1103,17 +1184,63 @@ fn elision_notice(limit: usize, start: usize, end: usize) -> String {
     )
 }
 
+// The notice for rows elided by the line limit rather than the byte limit.
+// Agents see it; this wording is proposed and awaits the project owner's
+// approval.
+const LINE_ELISION_NOTICE: &str = "... (output cut at <limit> lines, use start_line/end_line to read sections; lines <start>-<end> are not addressable)\n";
+
+fn line_elision_notice(limit: usize, start: usize, end: usize) -> String {
+    let digits = limit.to_string();
+    let mut grouped = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    LINE_ELISION_NOTICE
+        .replace("<limit>", &grouped)
+        .replace("<start>", &start.to_string())
+        .replace("<end>", &end.to_string())
+}
+
+fn elision_notice_for(options: RenderOptions, by_lines: bool, start: usize, end: usize) -> String {
+    if by_lines {
+        line_elision_notice(options.max_output_lines, start, end)
+    } else {
+        elision_notice(options.max_output_bytes, start, end)
+    }
+}
+
+/// How many rows fit beside `header_lines`, the elision notice and the
+/// reserved lines; unlimited when no lines are reserved.
+fn read_row_limit(options: RenderOptions, header_lines: usize) -> usize {
+    if options.reserved_lines == 0 {
+        return usize::MAX;
+    }
+    options
+        .max_output_lines
+        .saturating_sub(options.reserved_lines + header_lines + 1)
+}
+
 fn read_body_limit(options: RenderOptions, header_bytes: usize, total_lines: usize) -> usize {
     if options.reserved_bytes == 0 {
         return options.max_output_bytes;
     }
+    // Either elision notice may end the rendering once rows are limited by
+    // count as well as by size.
+    let notice_bytes = elision_notice(options.max_output_bytes, total_lines, total_lines)
+        .len()
+        .max(if options.reserved_lines == 0 {
+            0
+        } else {
+            line_elision_notice(options.max_output_lines, total_lines, total_lines).len()
+        });
     // Decide elision before publishing seen-line evidence. Finalization may
     // shorten notices, but must never remove already-published hashline rows.
-    options.max_output_bytes.saturating_sub(
-        options.reserved_bytes
-            + header_bytes
-            + elision_notice(options.max_output_bytes, total_lines, total_lines).len(),
-    )
+    options
+        .max_output_bytes
+        .saturating_sub(options.reserved_bytes + header_bytes + notice_bytes)
 }
 
 /// Clip a line for display without splitting a UTF-8 character.
@@ -1349,26 +1476,66 @@ pub fn capture_taggable_source_with_options(
         });
     }
 
+    Ok(capture_text_bytes(
+        store,
+        canonical_path,
+        requested_path,
+        selection,
+        options,
+        bytes,
+        write_eligible,
+    ))
+}
+
+/// Publish Hashline tags for text obtained from a GitHub read, without opening a file.
+pub fn capture_github_comment(
+    store: &mut SnapshotStore,
+    comment_key: &Path,
+    requested_path: &str,
+    selection: ReadSelection,
+    options: RenderOptions,
+    body: &str,
+) -> ReadPublication {
+    capture_text_bytes(
+        store,
+        comment_key,
+        requested_path.to_owned(),
+        selection,
+        options,
+        body.as_bytes(),
+        true,
+    )
+}
+
+fn capture_text_bytes(
+    store: &mut SnapshotStore,
+    canonical_path: &Path,
+    requested_path: String,
+    selection: ReadSelection,
+    options: RenderOptions,
+    bytes: &[u8],
+    write_eligible: bool,
+) -> ReadPublication {
     let source_snapshot = scan_bytes_with_request(bytes, selection.scan_request())
         .snapshot
         .expect("in-memory scans always observe EOF");
     let selected = selection.selected_lines(source_snapshot.total_lines);
     if !write_eligible {
         let tagless_snapshot = snapshot_for_lines(&source_snapshot, &selected);
-        return Ok(ReadPublication::Tagless {
+        return ReadPublication::Tagless {
             rendering: render_tagless_snapshot_with_options(
                 &tagless_snapshot,
                 requested_path,
                 options,
             ),
             reason: UntaggableReason::ReadOnly,
-        });
+        };
     }
     if selection.is_explicitly_empty()
         || (selected.is_empty() && !matches!(selection, ReadSelection::WholeFile))
     {
         let tagless_snapshot = snapshot_for_lines(&source_snapshot, &selected);
-        return Ok(ReadPublication::Tagless {
+        return ReadPublication::Tagless {
             rendering: render_tagless_snapshot_with_options(
                 &tagless_snapshot,
                 requested_path.clone(),
@@ -1379,7 +1546,7 @@ pub fn capture_taggable_source_with_options(
             } else {
                 UntaggableReason::BeyondEof
             },
-        });
+        };
     }
 
     let selected_snapshot = snapshot_for_lines(&source_snapshot, &selected);
@@ -1393,7 +1560,7 @@ pub fn capture_taggable_source_with_options(
         limit,
     } = outcome.status
     {
-        return Ok(ReadPublication::Tagless {
+        return ReadPublication::Tagless {
             rendering: render_tagless_snapshot_with_options(
                 &selected_snapshot,
                 requested_path,
@@ -1403,7 +1570,7 @@ pub fn capture_taggable_source_with_options(
                 bytes: retained_bytes as u64,
                 limit: limit as u64,
             },
-        });
+        };
     }
     // Keep the elision notice from the pre-publication render.  The published
     // snapshot intentionally contains only rendered rows, so rendering it a
@@ -1412,10 +1579,10 @@ pub fn capture_taggable_source_with_options(
     let published_snapshot = outcome
         .snapshot
         .expect("a non-oversize publication exposes its accepted snapshot");
-    Ok(ReadPublication::Tagged {
+    ReadPublication::Tagged {
         snapshot: published_snapshot,
         rendering: candidate_rendering,
-    })
+    }
 }
 
 /// Apply the same capture rules to an accepted cat/head/tail rewrite. The
@@ -1671,6 +1838,13 @@ where
 }
 
 fn canonical_key(path: &Path) -> PathBuf {
+    // Comment keys identify a remote object, even if a matching spelling exists on disk.
+    if path
+        .to_str()
+        .is_some_and(aft_base::github_address::is_github_resource_path)
+    {
+        return path.to_path_buf();
+    }
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
@@ -1886,6 +2060,9 @@ mod tests {
                 max_output_bytes: 80,
                 max_line_length: MAX_RENDER_LINE_LENGTH,
                 reserved_bytes: 0,
+                max_raw_text_json_bytes: None,
+                max_output_lines: MAX_RENDER_LINES,
+                reserved_lines: 0,
             },
         )
         .unwrap();
@@ -1901,6 +2078,47 @@ mod tests {
         assert!(!snapshot.coverage.is_seen(20));
         assert!(snapshot.coverage.is_seen(1));
         assert!(store.contains(&path, &snapshot.tag));
+    }
+
+    #[test]
+    fn line_limit_elides_rows_past_the_reserved_lines_and_leaves_them_unseen() {
+        let temp = tempfile::tempdir().unwrap();
+        let bytes = (1..=50).map(|line| format!("{line}\n")).collect::<String>();
+        let path = writable_fixture(temp.path(), "short.txt", bytes.as_bytes());
+        let mut store = SnapshotStore::new();
+        let publication = capture_taggable_read_with_options(
+            &mut store,
+            &path,
+            "short.txt",
+            ReadSelection::WholeFile,
+            RenderOptions {
+                reserved_bytes: 1024,
+                max_output_lines: 20,
+                reserved_lines: 5,
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
+        let ReadPublication::Tagged {
+            snapshot,
+            rendering,
+        } = publication
+        else {
+            panic!("expected tagged publication");
+        };
+        // 20 lines less 5 reserved, the header and the elision notice.
+        assert_eq!(rendering.rendered_lines, (1..=13).collect());
+        assert_eq!(rendering.elided_range, Some(LineRange::new(14, 50)));
+        assert_eq!(rendering.text.lines().count(), 15);
+        assert!(rendering.text.ends_with(
+            "... (output cut at 20 lines, use start_line/end_line to read sections; lines 14-50 are not addressable)\n"
+        ));
+        assert_eq!(snapshot.coverage.seen_lines, rendering.rendered_lines);
+        assert!(!snapshot.coverage.is_seen(14));
+        assert_eq!(
+            line_elision_notice(2_000, 1, 2).split(" lines,").next(),
+            Some("... (output cut at 2,000")
+        );
     }
 
     #[test]

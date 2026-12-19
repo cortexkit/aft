@@ -291,7 +291,7 @@ pub(in crate::subc) async fn submit(
     let dispatched_watch = watch.clone();
     let watch_ctx = executor.actor_context(&carrier.root);
     let dispatch_watch_ctx = watch_ctx.clone();
-    let io_budget = crate::bounded_io::Budget::after(plain_run_io_budget(frame.header.corr));
+    let io_budget = tool_call_io_budget(plain_run_io_budget(frame.header.corr));
     let ledger_key = serde_json::from_slice::<Value>(&frame.body)
         .ok()
         .and_then(|body| {
@@ -368,6 +368,7 @@ pub(in crate::subc) async fn submit(
                 &args,
                 &identity.project_root,
             );
+            format.reply_tool_names = crate::host_tool_names::ReplyToolNames::Bare;
             format.worker_session = false;
             let tool_ctx = ToolCallContext {
                 project_root: identity.project_root.clone(),

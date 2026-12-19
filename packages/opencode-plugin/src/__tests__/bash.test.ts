@@ -204,6 +204,56 @@ function safeParse(schema: unknown, value: unknown): { success: boolean } {
 }
 
 describe("OpenCode bash adapter", () => {
+  test("V1 refuses an unreadable command only when it can read restrictive policy", async () => {
+    for (const [agentPermission, sessionPermission, refused] of [
+      [[{ permission: "b*sh", pattern: "git status *", action: "deny" }], [], true],
+      [[], [{ permission: "*", pattern: "git status *", action: "ask" }], true],
+      [[{ permission: "*", pattern: "*", action: "allow" }], [], false],
+      [undefined, [], false],
+    ] as const) {
+      let ran = 0;
+      let nativeAsks = 0;
+      const { tool, ctx } = createHarness((command, params) => {
+        if (command !== "bash") return { success: true };
+        if (!params.permissions_granted) {
+          return {
+            success: false,
+            code: "permission_required",
+            asks: [{ kind: "bash", patterns: ["*"], always: [], unreadable: true }],
+          };
+        }
+        ran++;
+        return { success: true, output: "ran\n", exit_code: 0, truncated: false };
+      });
+      ctx.client = {
+        ...ctx.client,
+        session: {
+          get: async () => ({
+            data: { id: "test-session", directory: PROJECT_CWD, permission: sessionPermission },
+          }),
+        },
+        app: {
+          agents: async () => ({ data: [{ name: "test-agent", permission: agentPermission }] }),
+        },
+      } as never;
+      const execute = tool.execute(
+        { command: "eval 'git status'" },
+        createMockSdkContext({
+          ask: async () => {
+            nativeAsks++;
+          },
+        }),
+      );
+      if (refused) {
+        await expect(execute).rejects.toThrow("permission_denied: bash");
+      } else {
+        await execute;
+      }
+      expect(nativeAsks).toBe(refused ? 0 : 1);
+      expect(ran).toBe(refused ? 0 : 1);
+    }
+  });
+
   for (const outcome of ["remote_job", "remote_no_job", "local"]) {
     for (const suffix of ["", "_status"]) {
       test(`unknown outcome parity: ${outcome}${suffix}`, async () => {
@@ -241,7 +291,7 @@ describe("OpenCode bash adapter", () => {
     await expect(
       bash.execute({ command: "echo never", runon: "linux" }, createMockSdkContext()),
     ).rejects.toThrow(
-      "runon refused: remote_exec.enabled is off or remote execution is unavailable in this session",
+      "Remote execution is unavailable for this session. Run locally if appropriate, or ask the person to provide remote build access.",
     );
     expect(calls).toHaveLength(0);
   });
@@ -249,6 +299,7 @@ describe("OpenCode bash adapter", () => {
     // `sandbox` is only offered while the native sandbox is enabled.
     const { tool: bash } = createHarness(() => ({ success: true, output: "" }), undefined, false, {
       sandbox: { profile: { head: "strict" } },
+      subc: { connection_file: "/run/subc-connection.json" },
     } as PluginContext["config"]);
 
     expect(bash.description).toContain("Output is compressed;");
@@ -257,7 +308,7 @@ describe("OpenCode bash adapter", () => {
     expect(bash.description).toContain("background: true");
     expect(bash.description).toContain("wait: true");
     expect(bash.args.wait.description).toBe(
-      "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
+      "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
     );
     expect(bash.args.timeout.description).toBe(
       "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
@@ -268,8 +319,13 @@ describe("OpenCode bash adapter", () => {
     expect(safeParse(bash.args.workdir, PROJECT_CWD).success).toBe(true);
     expect(safeParse(bash.args.description, "List files").success).toBe(true);
     expect(safeParse(bash.args.wait, true).success).toBe(true);
-    expect(safeParse(bash.args.sandbox, "host").success).toBe(true);
-    expect(safeParse(bash.args.sandbox, "native").success).toBe(false);
+    expect(bash.args.sandbox).toBeUndefined();
+    if (process.platform === "win32") {
+      expect(bash.args.escape_sandbox).toBeUndefined();
+    } else {
+      expect(safeParse(bash.args.escape_sandbox, "Use the saved login once").success).toBe(true);
+      expect(safeParse(bash.args.escape_sandbox, 42).success).toBe(false);
+    }
     expect(safeParse(bash.args.background, true).success).toBe(true);
     expect(safeParse(bash.args.compressed, false).success).toBe(true);
     expect(safeParse(bash.args.ptyRows, 50).success).toBe(true);
@@ -301,6 +357,73 @@ describe("OpenCode bash adapter", () => {
       };
       expect(jsonSchema.description?.length).toBeGreaterThan(20);
     }
+  });
+
+  test("forwards the one-time escape reason to the daemon where a native sandbox is available", async () => {
+    const { calls, tool: bash } = createHarness(
+      () => ({ success: true, output: "done" }),
+      undefined,
+      false,
+      {
+        sandbox: { profile: { head: "strict" } },
+        subc: { connection_file: "/run/subc-connection.json" },
+      },
+    );
+    const args = { command: "pwd", escape_sandbox: "Use the saved login once" };
+    if (process.platform === "win32") {
+      await expect(bash.execute(args, createMockSdkContext())).rejects.toThrow(
+        "Sandbox escape is unavailable; the command did not run.",
+      );
+      expect(calls).toHaveLength(0);
+    } else {
+      await bash.execute(args, createMockSdkContext());
+      expect(calls[0]?.params).toMatchObject(args);
+    }
+  });
+
+  for (const [mode, subc] of [
+    ["missing connection file", undefined],
+    ["blank connection file", { connection_file: "  " }],
+  ] as const) {
+    test(`hides escape_sandbox and refuses a stale call in standalone mode (${mode})`, async () => {
+      const { calls, tool: bash } = createHarness(
+        () => ({ success: true, output: "done" }),
+        undefined,
+        false,
+        { sandbox: { profile: { head: "strict" } }, subc },
+      );
+
+      expect(bash.args.escape_sandbox).toBeUndefined();
+      await expect(
+        bash.execute(
+          { command: "pwd", escape_sandbox: "Use the saved login once" },
+          createMockSdkContext(),
+        ),
+      ).rejects.toThrow("Sandbox escape is unavailable; the command did not run.");
+      expect(calls).toHaveLength(0);
+    });
+  }
+
+  test("refuses an escape request without contacting AFT when the sandbox is off", async () => {
+    const { calls, tool: bash } = createHarness(
+      () => ({ success: true, output: "done" }),
+      undefined,
+      false,
+      {
+        sandbox: { profile: { head: "off" } },
+        subc: { connection_file: "/run/subc-connection.json" },
+      },
+    );
+
+    expect(bash.args.sandbox).toBeUndefined();
+    expect(bash.args.escape_sandbox).toBeUndefined();
+    await expect(
+      bash.execute(
+        { command: "pwd", escape_sandbox: "Use the saved login once" },
+        createMockSdkContext(),
+      ),
+    ).rejects.toThrow("Sandbox escape is unavailable; the command did not run.");
+    expect(calls).toHaveLength(0);
   });
 
   test("bash runon schema and guidance are absent without available remote execution", () => {
@@ -462,8 +585,8 @@ describe("OpenCode bash adapter", () => {
     } as PluginContext["config"]);
 
     // `wait` only changes whether a command may auto-promote to the
-    // background, so it leaves with the other background arguments. `sandbox`
-    // is absent too: this config does not enable the native sandbox.
+    // background, so it leaves with the other background arguments. The
+    // sandbox arguments are absent too: this config does not enable them.
     expect(Object.keys(bash.args)).toEqual([
       "command",
       "timeout",
@@ -624,55 +747,22 @@ describe("OpenCode bash adapter", () => {
     expect(calls[1].params.permissions_granted).toEqual([command]);
   });
 
-  test("host escalation ask shows exact payload and retries with opaque grant", async () => {
+  test("a stale sandbox argument is not sent to the bridge", async () => {
     const ask = mockAsk();
-    let sendCount = 0;
-    const command = "printf 'exact  value'\nprintf done";
-    const cwd = "/tmp/exact cwd";
-    const { calls, tool: bash } = createHarness(() => {
-      sendCount++;
-      if (sendCount === 1) {
-        return {
-          success: false,
-          code: "permission_required",
-          asks: [
-            {
-              kind: "escalation",
-              command,
-              cwd,
-              grant_id: "esc_server_minted",
-            },
-          ],
-        };
-      }
-      return { success: true, output: "approved", exit_code: 0, truncated: false };
-    });
-
-    bashText(
-      await bash.execute({ command, workdir: cwd, sandbox: "host" }, createMockSdkContext({ ask })),
+    const { calls, tool: bash } = createHarness(() => ({
+      success: true,
+      output: "ran normally",
+      exit_code: 0,
+      truncated: false,
+    }));
+    await bash.execute(
+      { command: "printf marker", sandbox: "host" },
+      createMockSdkContext({ ask }),
     );
-
-    expect(ask).toHaveBeenCalledTimes(1);
-    const request = ask.mock.calls[0][0];
-    expect(request.permission).toBe("bash");
-    expect(request.patterns).toEqual([
-      `This command will run UNSANDBOXED on the host.\n\nExact command:\n${command}\n\nWorking directory:\n${cwd}`,
-    ]);
-    expect(request.metadata).toMatchObject({
-      command,
-      cwd,
-      grant_id: "esc_server_minted",
-      unsandboxed: true,
-    });
-    expect(calls).toHaveLength(2);
-    expect(calls[1].params).toMatchObject({
-      command,
-      workdir: cwd,
-      sandbox: "host",
-      permissions_granted: ["esc_server_minted"],
-    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].params).not.toHaveProperty("sandbox");
+    expect(ask).not.toHaveBeenCalled();
   });
-
   test("gate-off preserves a transport-dead error unchanged", async () => {
     const original = new BridgeTransportUnavailableError("byte-identical transport error");
     const ask = mockAsk();
@@ -754,7 +844,9 @@ describe("OpenCode bash adapter", () => {
     );
     await expect(
       bash.execute({ command: "printf should-not-run" }, createMockSdkContext({ ask })),
-    ).rejects.toThrow("bash.memory_limit_mib");
+    ).rejects.toThrow(
+      "The fallback shell cannot enforce the configured memory limit. Nothing started. Retry when the AFT shell is available again.",
+    );
     expect(ask).not.toHaveBeenCalled();
   });
 
@@ -1792,6 +1884,30 @@ describe("bash_status tool", () => {
     }
   });
 
+  test("bash_status renders the engine's optional timeout cleanup warning", async () => {
+    const warning = "timeout-cleanup-warning-test-payload";
+    for (const withWarning of [true, false]) {
+      const { statusTool } = makeCtx(() => ({
+        success: true,
+        status: "timed_out",
+        exit_code: 124,
+        output_preview: "captured output",
+        output_page_text: "captured page",
+        output_next_offset: 13,
+        output_has_more: false,
+        ...(withWarning ? { timeout_cleanup_warning: warning } : {}),
+      }));
+      const suffix = withWarning ? `\n${warning}` : "";
+      const runtime = createMockSdkContext();
+      expect(await statusTool.execute({ taskId: "bash-timeout" }, runtime)).toBe(
+        `Task bash-timeout: timed_out (exit 124)\ncaptured output${suffix}`,
+      );
+      expect(await statusTool.execute({ taskId: "bash-timeout", outputOffset: 0 }, runtime)).toBe(
+        `output page (next outputOffset: 13, has_more: false):\ncaptured page${suffix}`,
+      );
+    }
+  });
+
   test("PTY lost exit status uses the approved line and real kills stay killed", async () => {
     for (const [status, exitCode, reason, expected] of [
       [
@@ -1898,12 +2014,26 @@ describe("bash_status tool", () => {
     expect(text).toContain(`Task bash-hidden: timed_out (exit 124) · ${sentence}`);
   });
 
-  test("default sync cap rejects 120001 with the config knob in the error", async () => {
+  test("default sync cap clamps 600000 to the session wait limit instead of refusing", async () => {
     const { watchTool } = makeCtx(() => ({ success: true, status: "completed", exit_code: 0 }));
-
+    const metadata = mock(() => {});
+    const result = await watchTool.execute(
+      { taskId: "bash-cap-default", timeoutMs: 600_000 },
+      createMockSdkContext({ sessionID: "ses_watch_cap_clamp", metadata: metadata as never }),
+    );
+    expect(result).toContain("task exited");
+    expect(
+      (metadata.mock.calls.at(-1)?.[0] as { metadata: { effectiveWaitMs: number } }).metadata
+        .effectiveWaitMs,
+    ).toBe(120_000);
     await expect(
-      watchTool.execute({ taskId: "bash-cap-default", timeoutMs: 120_001 }, createMockSdkContext()),
-    ).rejects.toThrow("timeoutMs must be between 1 and 120000 (bash.watch_sync_max_ms)");
+      watchTool.execute(
+        { taskId: "bash-cap-default", timeoutMs: 2_000_000 },
+        createMockSdkContext(),
+      ),
+    ).rejects.toThrow(
+      "`timeoutMs` must be a whole number from 1 to 1800000 milliseconds. Omit it if you do not need a specific duration.",
+    );
   });
 
   test("configured 30-minute sync cap accepts 1800000", async () => {
@@ -1916,16 +2046,23 @@ describe("bash_status tool", () => {
     ).resolves.toContain("task exited");
   });
 
-  test("project-resolved sync cap is used at runtime", async () => {
+  test("project-resolved sync cap clamps to the cap at runtime", async () => {
     const { calls, watchTool } = makeCtx(
       () => ({ success: true, status: "completed", exit_code: 0 }),
       { bash: { watch_sync_max_ms: 1_000 } } as PluginContext["config"],
     );
+    const metadata = mock(() => {});
 
-    await expect(
-      watchTool.execute({ taskId: "bash-cap-project", timeoutMs: 1_001 }, createMockSdkContext()),
-    ).rejects.toThrow("timeoutMs must be between 1 and 1000 (bash.watch_sync_max_ms)");
-    expect(calls).toHaveLength(0);
+    const result = await watchTool.execute(
+      { taskId: "bash-cap-project", timeoutMs: 600_000 },
+      createMockSdkContext({ sessionID: "ses_watch_cap_project", metadata: metadata as never }),
+    );
+    expect(result).toContain("task exited");
+    expect(
+      (metadata.mock.calls.at(-1)?.[0] as { metadata: { effectiveWaitMs: number } }).metadata
+        .effectiveWaitMs,
+    ).toBe(1_000);
+    expect(calls).toHaveLength(1);
   });
 
   test("bash-family control RPCs keep the bridge on transport timeout", async () => {
@@ -2296,7 +2433,7 @@ describe("bash_status tool", () => {
     }
   });
 
-  test("bash_watch reply names the bash.watch_sync_max_ms cap when the wait ran at the cap", async () => {
+  test("bash_watch reply shows the session wait limit when the wait ran at the cap", async () => {
     _resetSubagentCacheForTest();
     // Only a primary session is bounded by the cap: it asks for longer than
     // the cap and is clamped to it. (A delegated worker's watch without a
@@ -2308,9 +2445,7 @@ describe("bash_status tool", () => {
       { taskId: "bash-at-cap", timeoutMs: 1_000 },
       createMockSdkContext({ sessionID: "ses_watch_at_cap" }),
     );
-    expect(result).toMatch(
-      /Still running after \d+ms of waiting \(limit 1000ms, the bash\.watch_sync_max_ms cap\)/,
-    );
+    expect(result).toMatch(/Still running after \d+ms of waiting \(session wait limit: 1000 ms\)/);
   });
 
   test("bash_watch timeout gives a delegated worker only the worker steer, with no cap", async () => {
@@ -3026,9 +3161,9 @@ describe("bash_status tool", () => {
         { taskId: "bash-worker-deadline", timeoutMs: 60_000 },
         context,
       );
-      expect(running).toContain("when it has run 30 minutes (its default background limit)");
+      expect(running).toContain("when it has run 30 minutes (its current deadline)");
       expect(running).toContain("remain.");
-      expect(running).toContain("each wait you make on it moves that kill");
+      expect(running).toContain("Keep watching to extend it");
       const killed = await watchTool.execute({ taskId: "bash-worker-deadline" }, context);
       expect(killed).toContain("task exited (timed_out, exit 124)");
       expect(killed).toContain(
@@ -3216,15 +3351,16 @@ function useFakeWatchClock(): { now: () => number; restore: () => void } {
 // how long it takes.
 // =============================================================================
 
-function createSubagentClient(parentID: string = "ses_parent_xyz"): any {
+function createSubagentClient(parentID: string | null = "ses_parent_xyz"): any {
   return {
     lsp: { status: async () => ({ data: [] }) },
     find: { symbols: async () => ({ data: [] }) },
     session: {
       // Real SDK shape: { path: { id }, query?: { directory } }.
-      get: async (input: { path: { id: string } }) => ({
-        data: { id: input.path.id, parentID },
-      }),
+      get: async (input: { path: { id: string } }) => {
+        if (parentID === null) throw new Error("fixture session lookup failed");
+        return { data: { id: input.path.id, parentID } };
+      },
     },
   };
 }
@@ -3235,7 +3371,7 @@ function createSubagentHarness(
     params: Record<string, unknown>,
     options?: BridgeRequestOptions & { onProgress?: ProgressHandler },
   ) => Promise<BridgeResponse> | BridgeResponse,
-  parentID?: string,
+  parentID?: string | null,
   config: PluginContext["config"] = {} as PluginContext["config"],
 ) {
   const calls: SendCall[] = [];
@@ -3261,6 +3397,32 @@ function createSubagentHarness(
 }
 
 describe("OpenCode bash adapter — subagent gating", () => {
+  for (const [label, parentID] of [
+    ["a plugin-hosted subagent", "ses_parent_xyz"],
+    ["an unknown session role", null],
+  ] as const) {
+    test(`${label} cannot file a sandbox escape card`, async () => {
+      _resetSubagentCacheForTest();
+      const { calls, tool: bash } = createSubagentHarness(
+        () => ({ success: true, output: "should not run", exit_code: 0 }),
+        parentID,
+        {
+          sandbox: { profile: { head: "strict" } },
+          subc: { connection_file: "/run/subc-connection.json" },
+        } as PluginContext["config"],
+      );
+      await expect(
+        bash.execute(
+          { command: "pwd", escape_sandbox: "Check the fixture." },
+          createMockSdkContext({ sessionID: "escape-subagent" }),
+        ),
+      ).rejects.toThrow(
+        "Sandbox escape needs the person's approval, but this session can't show an approval card. The command did not run.",
+      );
+      expect(calls).toHaveLength(0);
+    });
+  }
+
   test("subagent + background: true is honoured by default", async () => {
     _resetSubagentCacheForTest();
     const { calls, tool: bash } = createSubagentHarness(() => ({
@@ -3713,7 +3875,7 @@ describe("OpenCode bash adapter — subagent gating", () => {
     // longest it may, and any value only makes it return sooner.
     expect(result as string).toContain('bash_watch({ taskId: "bash-sub-bg" })');
     expect(result as string).toContain(
-      "without a timeout it waits up to the worker wait limit (`bash.worker_wait_max_ms`, 30 minutes by default), then reports it is still running; watch again to keep waiting",
+      "Omit the wait duration. If the task is still running when the watch returns, watch again or stop it with bash_kill.",
     );
     expect(result as string).not.toContain("waits until the command finishes");
     // A subagent is never woken after its turn ends, so nothing may promise
@@ -3809,7 +3971,7 @@ describe("bash tool description (agent-facing wording)", () => {
   test("background on steers long waits to work or the completion reminder", () => {
     const text = bashToolDescription(all);
     expect(text.split("\n\n")[1]).toBe(
-      "Commands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. bash_watch is for a short remaining wait; for anything longer, keep working and let the reminder wake you. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).",
+      "Commands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. bash_watch is for a short remaining wait; for anything longer, keep working and let the reminder wake you. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).",
     );
   });
 
@@ -3824,11 +3986,8 @@ describe("bash tool description (agent-facing wording)", () => {
     };
     const desc = createBashWatchTool(ctx).description;
     expect(desc).toContain("short remaining wait on a task");
-    expect(desc).toContain("120s by default");
-    // One description serves both roles, so it states both defaults.
-    expect(desc).toContain("default to 30s in a main session");
     expect(desc).toContain(
-      "in a delegated session a sync wait without a timeout waits up to the worker wait limit (`bash.worker_wait_max_ms`, 30 minutes by default), then reports it is still running; watch again to keep waiting",
+      "In a main session, use a synchronous watch for a short remaining wait. In a delegated session, omit the duration unless you need a shorter wait; if the task is still running when the watch returns, call it again",
     );
     expect(desc).toContain(
       "first do the work that doesn't need the result, end the turn only when everything left needs it",
@@ -3851,7 +4010,7 @@ describe("bash tool description (agent-facing wording)", () => {
     expect(desc).toContain("To wait, use bash_watch");
   });
 
-  test("bash_watch timeoutMs arg documents the configured cap", () => {
+  test("bash_watch timeoutMs arg describes how to use the optional duration", () => {
     const ctx: PluginContext = {
       pool: {
         getBridge: () => ({ send: async () => ({ success: true }) }),
@@ -3866,15 +4025,8 @@ describe("bash tool description (agent-facing wording)", () => {
       properties?: { timeoutMs?: { maximum?: number; description?: string } };
     };
     expect(jsonSchema.properties?.timeoutMs?.maximum).toBe(1_800_000);
-    expect(jsonSchema.properties?.timeoutMs?.description).toContain("bash.watch_sync_max_ms");
-    expect(jsonSchema.properties?.timeoutMs?.description).toContain(
-      "In a main session: default 30000",
-    );
-    expect(jsonSchema.properties?.timeoutMs?.description).toContain(
-      "In a delegated session: omit it to wait up to the worker wait limit",
-    );
-    expect(jsonSchema.properties?.timeoutMs?.description).not.toContain(
-      "the configured maximum for delegated sessions",
+    expect(jsonSchema.properties?.timeoutMs?.description).toBe(
+      "Optional duration in milliseconds, for a synchronous watch. In a delegated session, omit it unless you need a shorter wait. If the task is still running, call the watch again.",
     );
   });
 
@@ -3887,7 +4039,7 @@ describe("bash tool description (agent-facing wording)", () => {
     // advertise promotion or any background-control tools.
     const off = bashToolDescription({ ...all, background: false });
     expect(off.split("\n\n")[1]).toBe(
-      "Commands run in the foreground and return inline. timeout kills the command and its child processes (exit 124).",
+      "Commands run in the foreground and return inline. A timeout stops the command and the processes it can track (exit 124).",
     );
     expect(off).not.toContain("background: true");
     expect(off).not.toContain("pty: true");

@@ -1,4 +1,4 @@
-pub use aft_base::secret_proxy::*;
+pub use aft_net::secret_proxy::*;
 
 mod git;
 pub(crate) mod git_exec;

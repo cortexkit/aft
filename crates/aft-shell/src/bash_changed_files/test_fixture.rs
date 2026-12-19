@@ -33,6 +33,25 @@ pub fn event(journal: &Journal, root: &Path, name: &str, kind: notify::EventKind
     journal.event(&notify::Event::new(kind).add_path(root.join(name)));
 }
 
+#[cfg(all(unix, feature = "test-support"))]
+pub fn with_capture_for_spawn<T>(capture: Option<Arc<Capture>>, spawn: impl FnOnce() -> T) -> T {
+    let _capture = scope(capture);
+    spawn()
+}
+
+/// Override the time allowed to capture the pre-launch Git state on the calling thread.
+pub fn with_git_capture_budget<T>(budget: Duration, capture: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Duration>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_GIT_CAPTURE_BUDGET.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_GIT_CAPTURE_BUDGET.replace(Some(budget)));
+    capture()
+}
+
+pub const GIT_UNAVAILABLE_TEXT: &str = GIT_UNAVAILABLE;
 pub const OVERFLOW_TEXT: &str = OVERFLOW;
 pub const NOT_SHOWN_TEXT: &str = NOT_SHOWN;
 

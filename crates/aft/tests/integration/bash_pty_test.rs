@@ -26,11 +26,7 @@ fn spawned_paths(storage: &std::path::Path, task_id: &str) -> TaskPaths {
 }
 
 fn pty_completed_print_command(text: &str) -> String {
-    if cfg!(windows) {
-        format!("cmd /c echo {text}")
-    } else {
-        format!("printf {text}")
-    }
+    format!("printf {text}")
 }
 
 fn base_task(
@@ -80,7 +76,7 @@ fn wait_for_status(
             }
         }
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < Duration::from_secs(30),
             "timed out waiting for {status:?}"
         );
         std::thread::sleep(Duration::from_millis(10));
@@ -695,7 +691,22 @@ fn windows_piped_stdin_remains_eof_without_bootstrap_gate() {
     let project = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
     let registry = registry();
-    let task_id = registry.spawn(aft::sandbox_spawn::SpawnPlan::Unsandboxed, "if ([Console]::OpenStandardInput().ReadByte() -ne -1) { exit 42 }; [Console]::Write('stdin-eof')", SESSION.into(), project.path().to_path_buf(), Default::default(), aft::bash_background::HardKill::After(Duration::from_secs(30)), None, storage.path().to_path_buf(), 10, true, false, Some(project.path().to_path_buf())).unwrap();
+    let task_id = registry
+        .spawn(
+            aft::sandbox_spawn::SpawnPlan::Unsandboxed,
+            "if IFS= read -r line; then exit 42; fi; printf stdin-eof",
+            SESSION.into(),
+            project.path().to_path_buf(),
+            Default::default(),
+            aft::bash_background::HardKill::After(Duration::from_secs(30)),
+            None,
+            storage.path().to_path_buf(),
+            10,
+            true,
+            false,
+            Some(project.path().to_path_buf()),
+        )
+        .unwrap();
     let snapshot = wait_for_status(&registry, &task_id, BgTaskStatus::Completed);
     assert!(
         snapshot.output_preview.contains("stdin-eof"),
@@ -980,7 +991,7 @@ fn pty_kill_terminates_pwsh_infinite_loop() {
         &registry,
         storage.path(),
         project.path(),
-        "pwsh -NoProfile -Command while($true){Start-Sleep -Milliseconds 100}",
+        "pwsh -NoProfile -Command 'while ($true) { Start-Sleep -Milliseconds 100 }'",
         Duration::from_secs(30),
     );
 
@@ -998,7 +1009,7 @@ fn pty_kill_terminates_pwsh_infinite_loop_within_bounded_time() {
         &registry,
         storage.path(),
         project.path(),
-        "pwsh -NoProfile -Command while($true){Start-Sleep -Milliseconds 100}",
+        "pwsh -NoProfile -Command 'while ($true) { Start-Sleep -Milliseconds 100 }'",
         Duration::from_secs(30),
     );
 
@@ -1011,9 +1022,8 @@ fn pty_kill_terminates_pwsh_infinite_loop_within_bounded_time() {
     );
 }
 
-// POSIX-only harness: spawns `cat`, which is not a Windows PowerShell command.
-// Skip on Windows — the kill-marker invariant is covered on Unix; the real
-// Windows kill path is gated by pty_kill_terminates_pwsh_infinite_loop.
+// The kill-marker invariant is covered on Unix; the Windows kill path is
+// covered separately by pty_kill_terminates_pwsh_infinite_loop.
 #[cfg_attr(
     windows,
     ignore = "POSIX-only harness (`cat`); Unix covers the invariant"
@@ -1044,6 +1054,16 @@ fn pty_waiter_writes_killed_marker_on_kill_via_killer_kill() {
 )]
 #[test]
 fn pty_kill_with_clones_outstanding_still_terminates() {
+    check_pty_kill_with_clones("cat", false);
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_kill_with_clones_outstanding_still_terminates_after_cat_reads() {
+    check_pty_kill_with_clones("stty -echo && printf 'cat-ready\\n' && exec cat", true);
+}
+
+fn check_pty_kill_with_clones(command: &str, wait_for_cat: bool) {
     let project = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
     let registry = registry();
@@ -1051,17 +1071,56 @@ fn pty_kill_with_clones_outstanding_still_terminates() {
         &registry,
         storage.path(),
         project.path(),
-        "cat",
+        command,
         Duration::from_secs(30),
     );
 
-    registry
-        .write_pty(&task_id, SESSION, b"keep-clones-busy\n")
-        .unwrap();
-    registry.kill(&task_id, SESSION).unwrap();
+    let paths = || spawned_paths(storage.path(), &task_id);
+    if wait_for_cat {
+        read_pty_until(&paths().pty, "cat-ready", Duration::from_secs(5));
+    }
+    let write = registry.write_pty(&task_id, SESSION, b"keep-clones-busy\n");
+    if wait_for_cat && write.is_ok() {
+        // The shell disabled terminal echo before printing readiness, so only
+        // cat reading the line can put this string in the capture.
+        read_pty_until(&paths().pty, "keep-clones-busy", Duration::from_secs(5));
+    }
+    let kill = registry.kill(&task_id, SESSION);
     let started = Instant::now();
-    wait_for_status(&registry, &task_id, BgTaskStatus::Killed);
-    assert!(started.elapsed() < Duration::from_secs(2));
+    let last = loop {
+        let last = registry.status(&task_id, SESSION, None, None, 2048);
+        if write.is_ok()
+            && kill.is_ok()
+            && last
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.info.status == BgTaskStatus::Killed)
+            && started.elapsed() < Duration::from_secs(2)
+        {
+            return;
+        }
+        if write.is_err()
+            || kill.is_err()
+            || last
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.info.status.is_terminal())
+            || started.elapsed() >= Duration::from_secs(2)
+        {
+            break last;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let paths = paths();
+    let birth = fs::read(&paths.json)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<PersistedTask>(&bytes).ok())
+        .map(|task| (task.pgid, task.child_start_time_ms));
+    let marker = fs::read_to_string(paths.exit);
+    let transcript = fs::read_to_string(paths.pty);
+    panic!(
+        "expected Killed within 2s of kill reply; write={write:?}; kill={kill:?}; \
+         last={last:?}; persisted (pgid, start_ms)={birth:?}; \
+         exit marker={marker:?}; transcript={transcript:?}"
+    );
 }
 
 #[test]

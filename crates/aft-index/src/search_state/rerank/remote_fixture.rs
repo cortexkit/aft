@@ -8,6 +8,15 @@ pub fn serve(
     status: u16,
     delay: Duration,
 ) -> (String, std::thread::JoinHandle<Value>) {
+    serve_with_auth(body, status, delay, None)
+}
+
+pub fn serve_with_auth(
+    body: &'static str,
+    status: u16,
+    delay: Duration,
+    expected_auth: Option<&'static str>,
+) -> (String, std::thread::JoinHandle<Value>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let thread = std::thread::spawn(move || {
@@ -27,6 +36,17 @@ pub fn serve(
                 body_start = start + 4;
                 let headers = String::from_utf8_lossy(&bytes[..start]);
                 assert!(headers.starts_with("POST /rerank HTTP/1.1"));
+                if let Some(expected) = expected_auth {
+                    assert!(
+                        headers.lines().filter_map(|line| line.split_once(':')).any(
+                            |(name, value)| {
+                                name.eq_ignore_ascii_case("authorization")
+                                    && value.trim() == expected
+                            }
+                        ),
+                        "expected the vault credential in Authorization"
+                    );
+                }
                 length = headers
                     .lines()
                     .find_map(|line| {

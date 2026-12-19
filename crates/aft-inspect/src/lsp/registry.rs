@@ -1,11 +1,12 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use crate::config::{Config, UserServerDef};
 use crate::lsp::roots::{
-    find_rust_workspace_root_with_mode, find_workspace_root_with_mode,
-    outermost_marker_root_with_mode, RootPathMode,
+    find_rust_workspace_root_with_mode, find_workspace_root_matching,
+    find_workspace_root_with_mode, outermost_marker_root_with_mode, RootPathMode,
 };
 use crate::lsp::typescript_project::{typescript_for_server, NATIVE_SERVER_ARGS};
 
@@ -55,6 +56,7 @@ pub fn resolve_server_binary(
     server: &ServerDef,
     workspace_root: Option<&Path>,
     config: &Config,
+    folders: &[PathBuf],
 ) -> Option<PathBuf> {
     if server.kind == ServerKind::Oxlint && server.binary == "oxlint" {
         // Older npm releases ship a standalone server, including versions before
@@ -108,15 +110,12 @@ pub fn resolve_server_binary(
         config.project_root.as_deref()
     };
     if server.kind == ServerKind::Dockerfile && server.binary == "docker-langserver" {
-        if let Some(preferred) = resolve_lsp_binary(
-            "docker-language-server",
-            project_root,
-            &config.lsp_paths_extra,
-        ) {
+        if let Some(preferred) = resolve_lsp_binary("docker-language-server", project_root, folders)
+        {
             return Some(preferred);
         }
     }
-    resolve_lsp_binary(&server.binary, project_root, &config.lsp_paths_extra)
+    resolve_lsp_binary(&server.binary, project_root, folders)
 }
 
 /// Find `binary` in the nearest `node_modules/.bin` from `workspace_root` up
@@ -231,6 +230,7 @@ pub enum ServerKind {
     SourceKit, // Swift
     CSharp,
     Razor,
+    SlangServer,
     // --- v0.17.0: Pattern C (PATH-first, GitHub-release auto-download in plugin) ---
     Clangd,
     LuaLs,
@@ -251,6 +251,22 @@ pub enum ServerKind {
 }
 
 impl ServerKind {
+    pub(crate) fn is_typescript(&self) -> bool {
+        matches!(self, Self::TypeScript(_) | Self::TypeScriptNative(_))
+    }
+
+    pub(super) fn pyright_diagnostic_source(&self) -> Option<&'static str> {
+        match self {
+            Self::Python => Some("Pyright"),
+            Self::Custom(id) if id.as_ref() == "basedpyright" => Some("basedpyright"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_project_bounded(&self) -> bool {
+        matches!(self, Self::Rust | Self::Python | Self::Ty)
+    }
+
     pub fn id_str(&self) -> &str {
         match self {
             Self::TypeScript(_) => "typescript",
@@ -277,6 +293,7 @@ impl ServerKind {
             Self::SourceKit => "sourcekit-lsp",
             Self::CSharp => "csharp",
             Self::Razor => "razor",
+            Self::SlangServer => "slang-server",
             // Pattern C
             Self::Clangd => "clangd",
             Self::LuaLs => "lua-ls",
@@ -298,10 +315,19 @@ impl ServerKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TeardownMode {
+    #[default]
+    ProtocolShutdown,
+    /// Stop the client process without sending a daemon-wide LSP shutdown.
+    DisconnectOnly,
+}
+
 /// Definition of a language server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerDef {
     pub kind: ServerKind,
+    pub teardown: TeardownMode,
     /// Display name.
     pub name: String,
     /// File extensions this server handles.
@@ -398,6 +424,26 @@ impl ServerDef {
         self.workspace_root_with_mode(file_path, project_root, RootPathMode::Resolve)
     }
 
+    pub(crate) fn workspace_root_with_approved_folders(
+        &self,
+        file: &Path,
+        project_root: Option<&Path>,
+        approved_folders: &[PathBuf],
+        mode: RootPathMode,
+    ) -> Option<PathBuf> {
+        if !self.kind.is_project_bounded() || approved_folders.is_empty() {
+            return self.workspace_root_with_mode(file, project_root, mode);
+        }
+        let file = mode.resolve(file);
+        let project_root = project_root.map(|root| mode.resolve(root));
+        let boundary = super::roots::project_folder_for_file(
+            &file,
+            project_root.as_deref(),
+            approved_folders,
+        )?;
+        self.workspace_root_with_mode(&file, Some(&boundary), RootPathMode::WalkEntry)
+    }
+
     pub(crate) fn workspace_root_with_mode(
         &self,
         file_path: &Path,
@@ -410,18 +456,18 @@ impl ServerDef {
             }
         }
 
-        let bounded_to_project = matches!(
-            self.kind,
-            ServerKind::Rust | ServerKind::Python | ServerKind::Ty
-        );
+        let bounded_to_project = self.kind.is_project_bounded();
         let nearest =
             match self.nearest_marker_root(file_path, project_root, bounded_to_project, mode) {
                 Some(nearest) => nearest,
-                // A Python script with no project file above it (a helper under
-                // `scripts/`, say) is still Python that Pyright can check with its
-                // defaults. Serving it from the project root keeps such files from
-                // being permanently "no workspace root" gaps in a scoped inspect.
-                None if matches!(self.kind, ServerKind::Python | ServerKind::Ty) => {
+                // Python and Slang can use defaults without a project file.
+                // Serve them from the configured root rather than leaving those
+                // files without a workspace in scoped inspect.
+                None if matches!(
+                    self.kind,
+                    ServerKind::Python | ServerKind::Ty | ServerKind::SlangServer
+                ) =>
+                {
                     let project_root = mode.resolve(project_root?);
                     mode.resolve(file_path)
                         .starts_with(&project_root)
@@ -478,6 +524,34 @@ impl ServerDef {
         mode: RootPathMode,
     ) -> Option<PathBuf> {
         let boundary = project_root.filter(|_| bounded_to_project);
+        if self.kind == ServerKind::Python && !self.priority_root_markers.is_empty() {
+            // Compare config folders by distance, not by filename. An inner
+            // pyproject with Pyright settings takes precedence over outer JSON.
+            let root = find_workspace_root_matching(file_path, boundary, mode, |dir| {
+                self.priority_root_markers.iter().any(|marker| {
+                    let path = dir.join(marker);
+                    super::applicability_cache::observe_path(&path);
+                    if !path.is_file() {
+                        return false;
+                    }
+                    if marker == "pyproject.toml" {
+                        crate::bounded_io::read_content_to_string(path)
+                            .ok()
+                            .and_then(|text| text.parse::<toml::Value>().ok())
+                            .is_some_and(|doc| {
+                                doc.get("tool")
+                                    .and_then(|tool| tool.get("pyright"))
+                                    .is_some_and(toml::Value::is_table)
+                            })
+                    } else {
+                        true
+                    }
+                })
+            });
+            return root.or_else(|| {
+                find_workspace_root_with_mode(file_path, &self.root_markers, boundary, mode)
+            });
+        }
         for marker in &self.priority_root_markers {
             let root = find_workspace_root_with_mode(file_path, &[marker.as_str()], boundary, mode);
             if let Some(root) = root {
@@ -730,6 +804,15 @@ pub fn builtin_servers() -> Vec<ServerDef> {
             &[],
             &[".slnx", ".sln", ".csproj", "global.json"],
         ),
+        builtin_server_with_priority_roots(
+            ServerKind::SlangServer,
+            "slang-server",
+            &["sv", "svh", "v", "vh"],
+            "slang-server",
+            &[],
+            &[".git"],
+            &[".slang/server.json"],
+        ),
         // ===== Pattern C: PATH-first; plugin auto-downloads from GitHub releases =====
         builtin_server(
             ServerKind::Clangd,
@@ -859,16 +942,19 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         // Biome: lint+format LSP for the JS/TS family. Coexists with the
         // TypeScript Language Server (different responsibilities). Disable
         // via `lsp.disabled: ["biome"]` when not desired.
-        builtin_server(
-            ServerKind::Biome,
-            "Biome",
-            &[
-                "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "json", "jsonc",
-            ],
-            "biome",
-            &["lsp-proxy"],
-            &["biome.json", "biome.jsonc"],
-        ),
+        ServerDef {
+            teardown: TeardownMode::DisconnectOnly,
+            ..builtin_server(
+                ServerKind::Biome,
+                "Biome",
+                &[
+                    "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "json", "jsonc",
+                ],
+                "biome",
+                &["lsp-proxy"],
+                &["biome.json", "biome.jsonc"],
+            )
+        },
         builtin_server(
             ServerKind::Svelte,
             "Svelte Language Server",
@@ -908,57 +994,151 @@ pub fn servers_for_file(path: &Path, config: &Config) -> Vec<ServerDef> {
     servers_for_file_with_mode(path, config, RootPathMode::Resolve)
 }
 
+pub(crate) fn language_id_for_extension(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "typescriptreact",
+        "js" | "mjs" | "cjs" => "javascript",
+        "jsx" => "javascriptreact",
+        "py" | "pyi" => "python",
+        "rs" => "rust",
+        "go" => "go",
+        "html" | "htm" => "html",
+        "md" | "markdown" | "mdx" | "mkd" | "mkdn" | "mdown" | "mdwn" | "qmd" | "rmd" => "markdown",
+        "vue" => "vue",
+        "svelte" => "svelte",
+        "astro" => "astro",
+        "sh" | "bash" | "zsh" => "shellscript",
+        "yaml" | "yml" => "yaml",
+        "clj" | "cljs" | "cljc" | "edn" => "clojure",
+        "dart" => "dart",
+        "ex" | "exs" => "elixir",
+        "fs" | "fsi" | "fsx" | "fsscript" => "fsharp",
+        "gleam" => "gleam",
+        "hs" | "lhs" => "haskell",
+        "java" => "java",
+        "jl" => "julia",
+        "nix" => "nix",
+        "ml" | "mli" => "ocaml",
+        "php" => "php",
+        "rb" | "rake" | "gemspec" | "ru" => "ruby",
+        "swift" => "swift",
+        "cs" | "csx" => "csharp",
+        "razor" | "cshtml" => "razor",
+        "c" => "c",
+        "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" => "cpp",
+        "lua" => "lua",
+        "zig" | "zon" => "zig",
+        "typ" | "typc" => "typst",
+        "kt" | "kts" => "kotlin",
+        "sv" | "svh" => "systemverilog",
+        "v" | "vh" => "verilog",
+        "tex" => "latex",
+        "bib" => "bibtex",
+        "tf" => "terraform",
+        "tfvars" => "terraform-vars",
+        "prisma" => "prisma",
+        "json" => "json",
+        "jsonc" => "jsonc",
+        "dockerfile" => "dockerfile",
+        _ => "plaintext",
+    }
+}
+
+/// Extensions for which every enabled server's root policy rejects files
+/// outside the project. Return the first matching kind for diagnostic labels.
+/// This checks only policy, without probing for markers, SDKs or binaries.
+#[doc(hidden)]
+pub fn project_bounded_server_extensions(config: &Config) -> HashMap<String, ServerKind> {
+    let resolver = WalkServerResolver::new(config, RootPathMode::Resolve);
+    resolver
+        .extensions
+        .into_iter()
+        .filter_map(|(extension, indices)| {
+            let first = *indices.first()?;
+            indices
+                .iter()
+                .all(|&index| resolver.servers[index].kind.is_project_bounded())
+                .then(|| (extension, resolver.servers[first].kind.clone()))
+        })
+        .collect()
+}
+
 pub(crate) fn servers_for_file_with_mode(
     path: &Path,
     config: &Config,
     mode: RootPathMode,
 ) -> Vec<ServerDef> {
-    servers_for_file_selecting(path, config, mode, None)
+    let extension = file_extension(path);
+    if config.lsp_servers.is_empty() {
+        // Use the shared definitions and clone only those matching the file.
+        let candidates = builtin_servers_shared()
+            .iter()
+            .filter(|server| server.matches_extension(extension))
+            .cloned();
+        select_file_servers(path, config, mode, candidates, None)
+    } else {
+        let candidates = resolved_servers(config)
+            .into_iter()
+            .filter(|server| server.matches_extension(extension));
+        select_file_servers(path, config, mode, candidates, None)
+    }
 }
 
-/// [`servers_for_file`] for a caller that looks up many files in one pass,
-/// such as the configure warnings. `memo` reuses the Biome workspace root and
-/// configuration lookups of files that share folders, so each folder is
-/// probed once per pass. Start a new memo for each pass: it never notices a
-/// configuration created, moved or deleted after it answered.
+/// [`servers_for_file`] for callers that inspect many files under the same
+/// settings. Merge overrides once and reuse Biome's directory lookups. Start
+/// a new selection pass to observe changes to files on disk.
 #[doc(hidden)]
-pub fn servers_for_file_in_pass(
-    path: &Path,
-    config: &Config,
-    memo: &mut BiomeSelectionMemo,
-) -> Vec<ServerDef> {
-    servers_for_file_selecting(path, config, RootPathMode::Resolve, Some(memo))
+pub struct FileServerSelection<'a> {
+    config: &'a Config,
+    servers: Cow<'static, [ServerDef]>,
+    biome: BiomeSelectionMemo,
 }
 
-fn servers_for_file_selecting(
+impl<'a> FileServerSelection<'a> {
+    pub fn new(config: &'a Config) -> Self {
+        Self {
+            config,
+            servers: if config.lsp_servers.is_empty() {
+                Cow::Borrowed(builtin_servers_shared())
+            } else {
+                Cow::Owned(resolved_servers(config))
+            },
+            biome: BiomeSelectionMemo::default(),
+        }
+    }
+
+    pub fn for_file(&mut self, path: &Path) -> Vec<ServerDef> {
+        let extension = file_extension(path);
+        let candidates = self
+            .servers
+            .iter()
+            .filter(|server| server.matches_extension(extension))
+            .cloned();
+        select_file_servers(
+            path,
+            self.config,
+            RootPathMode::Resolve,
+            candidates,
+            Some(&mut self.biome),
+        )
+    }
+}
+
+fn file_extension(path: &Path) -> &str {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+}
+
+fn select_file_servers(
     path: &Path,
     config: &Config,
     mode: RootPathMode,
+    candidates: impl Iterator<Item = ServerDef>,
     mut memo: Option<&mut BiomeSelectionMemo>,
 ) -> Vec<ServerDef> {
-    let extension = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or_default();
-
-    // Without user server entries the definitions are the built-in ones,
-    // built once per process; only those handling this extension are cloned.
-    // Building all of them per call cost dozens of allocations for every
-    // file an LSP path looked at.
-    let candidates: Vec<ServerDef> = if config.lsp_servers.is_empty() {
-        builtin_servers_shared()
-            .iter()
-            .filter(|server| server.matches_extension(extension))
-            .cloned()
-            .collect()
-    } else {
-        resolved_servers(config)
-            .into_iter()
-            .filter(|server| server.matches_extension(extension))
-            .collect()
-    };
     candidates
-        .into_iter()
         .filter(|server| !is_disabled(server, config))
         .filter(|server| config.experimental_lsp_ty || server.kind != ServerKind::Ty)
         // The swap runs after the disabled filter, so `lsp.disabled:
@@ -966,20 +1146,75 @@ fn servers_for_file_selecting(
         // the second filter lets `typescript-native` be disabled on its own.
         .map(|server| select_typescript_server(server, path, config, mode))
         .filter(|server| !is_disabled(server, config))
+        .filter(|server| {
+            server.kind != ServerKind::SlangServer
+                || confirms_slang_source(path, config, &mut None)
+        })
         .filter(|server| !biome_config_excludes(server, path, mode, memo.as_deref_mut()))
         .collect()
 }
 
+fn confirms_slang_source(path: &Path, config: &Config, stored: &mut Option<bool>) -> bool {
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default();
+    if !extension.eq_ignore_ascii_case("v") && !extension.eq_ignore_ascii_case("vh") {
+        return true;
+    }
+    #[cfg(feature = "wasm-grammars")]
+    {
+        use crate::parser::downloaded;
+
+        if !downloaded::ambiguous_hdl_path(path) {
+            return false;
+        }
+        if !*stored.get_or_insert_with(|| stored_slang_grammar(config)) {
+            return false;
+        }
+        // Unlike extension-based selection, changing this file's contents can
+        // add or remove a workspace from the discovery result.
+        super::applicability_cache::observe_path(path);
+        crate::parser::read_source(path)
+            .ok()
+            .and_then(|source| downloaded::confirm_hdl_source(path, &source).ok())
+            == Some(true)
+    }
+    #[cfg(not(feature = "wasm-grammars"))]
+    {
+        let _ = (config, stored);
+        false
+    }
+}
+
+#[cfg(feature = "wasm-grammars")]
+fn stored_slang_grammar(config: &Config) -> bool {
+    let Some(registry) = aft_parse::grammar::registry("systemverilog") else {
+        return false;
+    };
+    aft_parse::grammar::configure(config);
+    if let Some(path) = registry.stored_artifact_path() {
+        super::applicability_cache::observe_path(&path);
+    }
+    if registry.stored().is_ok() {
+        return true;
+    }
+    super::applicability_cache::observe_unloaded_systemverilog_grammar();
+    false
+}
+
 /// A walk owns one resolved registry. Files in the same directory reuse the
 /// selected server definition, workspace root and Biome configuration, but
-/// extensions and Biome include patterns are still checked for each file.
+/// extension, Biome include patterns and ambiguous Verilog extensions are checked per file.
 pub(crate) struct WalkServerResolver<'a> {
     config: &'a Config,
     mode: RootPathMode,
+    approved_folders: &'a [PathBuf],
     servers: Vec<ServerDef>,
     extensions: HashMap<String, Vec<usize>>,
     markers: HashMap<String, Vec<usize>>,
     directories: HashMap<PathBuf, HashMap<usize, Option<WalkDirectoryServer>>>,
+    stored_slang_grammar: Option<bool>,
 }
 
 struct WalkDirectoryServer {
@@ -1022,11 +1257,18 @@ impl<'a> WalkServerResolver<'a> {
         Self {
             config,
             mode,
+            approved_folders: &[],
             servers,
             extensions,
             markers,
             directories: HashMap::new(),
+            stored_slang_grammar: None,
         }
+    }
+
+    pub(crate) fn with_approved_folders(mut self, folders: &'a [PathBuf]) -> Self {
+        self.approved_folders = folders;
+        self
     }
 
     pub(crate) fn marker_servers(&self, path: &Path) -> impl Iterator<Item = &ServerDef> {
@@ -1055,6 +1297,11 @@ impl<'a> WalkServerResolver<'a> {
             .entry(path.parent().unwrap_or(path).to_path_buf())
             .or_default();
         for index in indices {
+            if self.servers[*index].kind == ServerKind::SlangServer
+                && !confirms_slang_source(path, self.config, &mut self.stored_slang_grammar)
+            {
+                continue;
+            }
             let facts = directory.entry(*index).or_insert_with(|| {
                 let definition = select_typescript_server(
                     self.servers[*index].clone(),
@@ -1065,9 +1312,10 @@ impl<'a> WalkServerResolver<'a> {
                 if is_disabled(&definition, self.config) {
                     return None;
                 }
-                let root = definition.workspace_root_with_mode(
+                let root = definition.workspace_root_with_approved_folders(
                     path,
                     self.config.project_root.as_deref(),
+                    self.approved_folders,
                     self.mode,
                 )?;
                 let biome = biome_file_selection(&definition, path, self.mode);
@@ -1517,6 +1765,7 @@ fn select_typescript_server(
         .unwrap_or_else(|| "tsc".into());
     ServerDef {
         kind: ServerKind::TypeScriptNative(native.identity),
+        teardown: server.teardown,
         name: "TypeScript native language server".into(),
         extensions: server.extensions,
         binary,
@@ -1591,6 +1840,11 @@ pub(super) fn applicability_marker_names(config: &Config) -> std::collections::H
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    static RESOLVED_REGISTRY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Resolve the full server set after applying user overrides.
 ///
 /// When a user-defined server's `id` matches a built-in server's `id_str()`
@@ -1605,6 +1859,8 @@ pub(super) fn applicability_marker_names(config: &Config) -> std::collections::H
 /// User-defined servers whose `id` does not match any built-in are appended
 /// as `ServerKind::Custom(id)` with no merging — they're standalone.
 fn resolved_servers(config: &Config) -> Vec<ServerDef> {
+    #[cfg(test)]
+    RESOLVED_REGISTRY_BUILDS.with(|builds| builds.set(builds.get() + 1));
     let mut servers = builtin_servers();
     for user in &config.lsp_servers {
         if user.disabled {
@@ -1622,6 +1878,7 @@ fn resolved_servers(config: &Config) -> Vec<ServerDef> {
             let builtin = &servers[position];
             let merged = ServerDef {
                 kind: builtin.kind.clone(),
+                teardown: builtin.teardown,
                 name: builtin.name.clone(),
                 extensions: if user.extensions.is_empty() {
                     builtin.extensions.clone()
@@ -1775,6 +2032,7 @@ fn builtin_server(
 ) -> ServerDef {
     ServerDef {
         kind,
+        teardown: TeardownMode::default(),
         name: name.to_string(),
         extensions: strings(extensions),
         binary: binary.to_string(),
@@ -1823,6 +2081,7 @@ fn custom_server(server: &UserServerDef) -> Option<ServerDef> {
 
     Some(ServerDef {
         kind: ServerKind::Custom(Arc::from(server.id.as_str())),
+        teardown: TeardownMode::default(),
         name: server.id.clone(),
         extensions: server.extensions.clone(),
         binary: server.binary.clone(),
@@ -1846,14 +2105,23 @@ fn strings(values: &[&str]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use super::{
-        biome_includes, builtin_servers, is_config_file_path, resolve_lsp_binary,
-        resolve_server_binary, servers_for_file, ServerDef, ServerKind, BIOME_PARSES,
+        biome_includes, builtin_servers, is_config_file_path, project_bounded_server_extensions,
+        resolve_lsp_binary, servers_for_file, ServerDef, ServerKind, BIOME_PARSES,
     };
     use crate::config::{Config, UserServerDef};
+
+    fn resolve_server_binary(
+        server: &ServerDef,
+        workspace_root: Option<&Path>,
+        config: &Config,
+    ) -> Option<PathBuf> {
+        super::resolve_server_binary(server, workspace_root, config, &[])
+    }
 
     /// `servers_for_file` runs for every file an LSP path looks at; it must
     /// not rebuild every built-in definition each time.
@@ -2261,7 +2529,7 @@ mod tests {
 
         // The default definitions agree file by file too.
         let config = Config::default();
-        let mut memo = super::BiomeSelectionMemo::default();
+        let mut selection = super::FileServerSelection::new(&config);
         for file in files.iter().chain(&files) {
             let kinds = |servers: Vec<ServerDef>| {
                 servers
@@ -2270,7 +2538,7 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert_eq!(
-                kinds(super::servers_for_file_in_pass(file, &config, &mut memo)),
+                kinds(selection.for_file(file)),
                 kinds(servers_for_file(file, &config)),
                 "{}",
                 file.display()
@@ -2319,25 +2587,56 @@ mod tests {
         #[cfg(windows)]
         files.push(("SRC/ONE.JSON", true));
         let config = Config::default();
-        let mut memo = super::BiomeSelectionMemo::default();
+        let mut selection = super::FileServerSelection::new(&config);
         for (name, included) in files.iter().chain(&files) {
             let file = root.join(name);
             let kinds =
                 |servers: Vec<ServerDef>| servers.into_iter().map(|s| s.kind).collect::<Vec<_>>();
             let before = kinds(servers_for_file(&file, &config));
-            let after = kinds(super::servers_for_file_in_pass(&file, &config, &mut memo));
+            let after = kinds(selection.for_file(&file));
             assert_eq!(after, before, "{name}");
             assert_eq!(after.contains(&ServerKind::Biome), *included, "{name}");
             assert_eq!(
-                memo.resolve_file(&file, super::RootPathMode::Resolve),
+                selection
+                    .biome
+                    .resolve_file(&file, super::RootPathMode::Resolve),
                 crate::inspect::job::canonicalize_normalized(&file),
                 "{name} retains normalized path identity"
             );
         }
         assert_eq!(
-            memo.resolve_file(&root.join("src"), super::RootPathMode::Resolve),
+            selection
+                .biome
+                .resolve_file(&root.join("src"), super::RootPathMode::Resolve),
             crate::inspect::job::canonicalize_normalized(&root.join("src"))
         );
+    }
+
+    #[test]
+    fn file_server_selection_builds_overridden_registry_once_per_pass() {
+        let config = Config {
+            lsp_servers: vec![UserServerDef {
+                id: "rust".into(),
+                binary: "custom-rust-analyzer".into(),
+                extensions: vec![],
+                args: vec![],
+                root_markers: vec![],
+                env: Default::default(),
+                initialization_options: None,
+                disabled: false,
+            }],
+            ..Config::default()
+        };
+        let before = super::RESOLVED_REGISTRY_BUILDS.with(std::cell::Cell::get);
+        let mut selection = super::FileServerSelection::new(&config);
+        for file in ["src/lib.rs", "src/main.RS", "src/other.rs"] {
+            let selected = selection.for_file(Path::new(file));
+            assert!(selected.iter().any(|server| {
+                server.kind == ServerKind::Rust && server.binary == "custom-rust-analyzer"
+            }));
+        }
+        let after = super::RESOLVED_REGISTRY_BUILDS.with(std::cell::Cell::get);
+        assert_eq!(after - before, 1, "one registry build per configured pass");
     }
 
     /// A pass over many files in one folder resolves that folder's workspace
@@ -2839,6 +3138,40 @@ mod tests {
     }
 
     #[test]
+    fn project_bounded_extensions_respect_checker_configuration() {
+        let defaults = project_bounded_server_extensions(&Config::default());
+        assert_eq!(
+            defaults,
+            HashMap::from([
+                ("rs".into(), ServerKind::Rust),
+                ("py".into(), ServerKind::Python),
+                ("pyi".into(), ServerKind::Python),
+            ])
+        );
+
+        let config = Config {
+            disabled_lsp: ["python".into()].into_iter().collect(),
+            experimental_lsp_ty: true,
+            lsp_servers: vec![UserServerDef {
+                id: "custom-rust".into(),
+                extensions: vec!["RS".into()],
+                binary: "custom-rust".into(),
+                root_markers: vec!["Cargo.toml".into()],
+                ..UserServerDef::default()
+            }],
+            ..Config::default()
+        };
+        let policies = project_bounded_server_extensions(&config);
+        assert_eq!(
+            policies,
+            HashMap::from([
+                ("py".into(), ServerKind::Ty),
+                ("pyi".into(), ServerKind::Ty),
+            ])
+        );
+    }
+
+    #[test]
     fn test_pattern_a_servers_register_for_their_extensions() {
         let cases: &[(&str, ServerKind)] = &[
             ("/tmp/a.clj", ServerKind::Clojure),
@@ -2864,6 +3197,81 @@ mod tests {
                 kinds.contains(expected),
                 "expected {expected:?} for {path}; got {kinds:?}",
             );
+        }
+    }
+
+    #[test]
+    fn slang_server_registers_for_systemverilog() {
+        use crate::lsp::manager::language_id_for_extension;
+
+        let config = Config::default();
+        for path in ["design.sv", "header.svh", "design.SV"] {
+            let servers = servers_for_file(Path::new(path), &config);
+            assert_eq!(servers.len(), 1, "{path}");
+            let server = &servers[0];
+            assert_eq!(server.kind, ServerKind::SlangServer);
+            assert_eq!(server.kind.id_str(), "slang-server");
+            assert_eq!(server.binary, "slang-server");
+            assert!(server.args.is_empty());
+            assert!(server.initialization_options.is_none());
+        }
+        let def = super::builtin_servers()
+            .into_iter()
+            .find(|server| server.kind == ServerKind::SlangServer)
+            .unwrap();
+        assert_eq!(def.extensions, ["sv", "svh", "v", "vh"]);
+        assert_eq!(language_id_for_extension("sv"), "systemverilog");
+        assert_eq!(language_id_for_extension("v"), "verilog");
+        assert!(servers_for_file(Path::new("missing.v"), &config).is_empty());
+    }
+
+    #[test]
+    fn slang_server_prefers_nearest_workspace_config_then_repository_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let design = repo.join("design");
+        let nested = design.join("nested");
+        let file = nested.join("rtl/top.sv");
+        write_file(&file, "module top; endmodule\n");
+        write_file(&repo.join(".git"), "gitdir: ../worktree-git-dir\n");
+        write_file(&nested.join(".slang/local/server.json"), "{}");
+        let root = |path: &Path| Some(crate::path_identity::canonicalize_normalized(path));
+        let server = servers_for_file(&file, &Config::default()).remove(0);
+        assert_eq!(server.workspace_root_for_file(&file), root(&repo));
+        write_file(&design.join(".slang/server.json"), "{}");
+        assert_eq!(server.workspace_root_for_file(&file), root(&design));
+        write_file(&nested.join(".slang/server.json"), "{}");
+        assert_eq!(server.workspace_root_for_file(&file), root(&nested));
+    }
+
+    #[test]
+    fn slang_server_resolves_a_workspace_outside_the_session_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("session");
+        let external = dir.path().join("external");
+        let file = external.join("design/rtl/top.sv");
+        write_file(&project.join(".slang/server.json"), "{}");
+        write_file(&external.join(".git"), "gitdir: ../worktree-git-dir\n");
+        write_file(&file, "module top; endmodule\n");
+        let config = Config {
+            project_root: Some(project.clone()),
+            ..Config::default()
+        };
+        let server = servers_for_file(&file, &config).remove(0);
+        let expected = |path: &Path| Some(crate::path_identity::canonicalize_normalized(path));
+        assert_eq!(
+            server.workspace_root_for_file_with_project_root(&file, Some(&project)),
+            expected(&external)
+        );
+        let design = external.join("design");
+        write_file(&design.join(".slang/server.json"), "{}");
+        assert_eq!(
+            server.workspace_root_for_file_with_project_root(&file, Some(&project)),
+            expected(&design)
+        );
+        let bounded = project_bounded_server_extensions(&config);
+        for extension in ["sv", "svh", "v", "vh"] {
+            assert!(!bounded.contains_key(extension), "{extension}");
         }
     }
 
@@ -3440,7 +3848,6 @@ mod tests {
         touch_exe(&cache.join("pyright-langserver"));
         let config = Config {
             project_root: Some(repository.to_path_buf()),
-            lsp_paths_extra: vec![cache],
             ..Config::default()
         };
         let server = builtin_servers()
@@ -3448,7 +3855,7 @@ mod tests {
             .find(|server| server.kind == ServerKind::Python)
             .unwrap();
 
-        let resolved = resolve_server_binary(&server, Some(&backend), &config);
+        let resolved = super::resolve_server_binary(&server, Some(&backend), &config, &[cache]);
 
         assert_eq!(
             resolved.as_deref(),
@@ -3709,6 +4116,31 @@ mod tests {
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].kind, ServerKind::Python);
         assert_eq!(servers[0].binary, "pyright-langserver");
+    }
+
+    #[test]
+    fn pyright_prefers_nearest_config_over_outer_json_and_inner_packaging_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(tmp.path());
+        let design = root.join("design");
+        let package = design.join("package");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(root.join("pyrightconfig.json"), "{}").unwrap();
+        std::fs::write(design.join("pyproject.toml"), "[tool.pyright]\n").unwrap();
+        std::fs::write(
+            package.join("pyproject.toml"),
+            "[project]\nname = 'package'\n",
+        )
+        .unwrap();
+        let pyright = builtin_servers()
+            .into_iter()
+            .find(|server| server.kind == ServerKind::Python)
+            .unwrap();
+        assert_eq!(
+            pyright
+                .workspace_root_for_file_with_project_root(&package.join("main.py"), Some(&root)),
+            Some(design)
+        );
     }
 
     #[test]

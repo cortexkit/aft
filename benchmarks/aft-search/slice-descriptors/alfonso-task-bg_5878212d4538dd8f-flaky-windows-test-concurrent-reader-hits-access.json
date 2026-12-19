@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Measure denied opens as part of Windows POSIX replacement name gaps in tests; no search behavior changes."
+}

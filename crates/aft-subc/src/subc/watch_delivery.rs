@@ -108,7 +108,7 @@ impl WatchDelivery {
     }
 }
 
-pub(super) fn health_from_census(
+pub fn health_from_census(
     gaps: u64,
     missing: u64,
     uncertain: bool,

@@ -1,15 +1,50 @@
 use super::*;
+use subc_client_rs::CallError;
+
+pub(super) fn call_not_sent(error: &CallError) -> bool {
+    matches!(
+        error,
+        CallError::NotSent(_)
+            | CallError::StaleRouteHandle(_)
+            | CallError::CapabilityUnprovided { .. }
+            | CallError::CapabilityAmbiguous { .. }
+            | CallError::InvalidCapabilityIdentifier { .. }
+    )
+}
+
+pub(super) fn proves_no_start(error: &exec::Error) -> bool {
+    match error {
+        exec::Error::Transport(error) => call_not_sent(error),
+        exec::Error::Protocol(_) | exec::Error::MissingCapability { .. } => true,
+        _ => false,
+    }
+}
+
+pub(super) fn unconfirmed_sent_caller_cancel(
+    metadata: &PersistedTask,
+    job_id: Option<Uuid>,
+) -> bool {
+    let Some(remote) = metadata.remote.as_ref() else {
+        return false;
+    };
+    matches!(
+        remote.caller_cancel,
+        Some(remote_types::CallerCancel::Sent(sent_job_id)) if Some(sent_job_id) == job_id
+    ) && !terminal_proof::confirmed_caller_cancel(metadata)
+}
 
 /// Only an offline remote job is safe to repeat without checking outside effects.
 /// Local fallback has its own warnings and never uses this advice.
 ///
 /// The runner has no operation an agent can call to fetch a job AFT stopped
 /// following, so the advice names the job and how to stop it or wait for its
-/// run timeout before rerunning.
+/// run timeout before rerunning. Once AFT has sent a caller's cancel without
+/// confirmation, the advice instead avoids repeating that same request.
 pub(super) fn remote_unknown_outcome(
     job_id: Option<Uuid>,
     granted_network: bool,
     run_timeout_ms: Option<u64>,
+    unconfirmed_cancel_sent: bool,
 ) -> String {
     let mut text = "remote outcome unknown".to_owned();
     if let Some(job_id) = job_id {
@@ -23,13 +58,19 @@ pub(super) fn remote_unknown_outcome(
         );
     }
     if let Some(job_id) = job_id {
-        let limit = run_timeout_ms.map_or_else(
-            || "until it ends".to_owned(),
-            |ms| format!("for up to its run timeout of {}", retry_duration(ms)),
-        );
-        text.push_str(&format!(
-            "; job {job_id} may still be running on {RUNNER_ID} and holding this workspace {limit}, and AFT can no longer fetch its result: a rerun in this workspace waits behind it and can be refused with queue_wait_exceeded, so wait for it to end or cancel it with bash_kill, then rerun"
-        ));
+        if unconfirmed_cancel_sent {
+            text.push_str(&format!(
+                "; AFT sent a cancellation request for job {job_id}, but Remote Builds did not confirm that the job stopped. Before you rerun in this workspace, check that the job ended or wait until its queue and run time limits pass. A rerun before then can be refused with queue_wait_exceeded."
+            ));
+        } else {
+            let limit = run_timeout_ms.map_or_else(
+                || "until it ends".to_owned(),
+                |ms| format!("for up to its run timeout of {}", retry_duration(ms)),
+            );
+            text.push_str(&format!(
+                "; job {job_id} may still be running on {RUNNER_ID} and holding this workspace {limit}, and AFT can no longer fetch its result: a rerun in this workspace waits behind it and can be refused with queue_wait_exceeded, so wait for it to end or cancel it with bash_kill, then rerun"
+            ));
+        }
     }
     text
 }
@@ -337,7 +378,8 @@ pub(super) fn run(
             .lock()
             .is_ok_and(|state| terminal_proof::record_cancel_job(&state.metadata).is_some());
         let result = runtime.as_ref().map_err(|e| e.to_string()).and_then(|rt| {
-                rt.block_on(async {
+            rt.block_on(async {
+                let follow_job = async {
                     if replaying_cancel {
                         return Ok(());
                     }
@@ -365,10 +407,25 @@ pub(super) fn run(
                         }
                     }
                     Ok(())
-                })
-            });
+                };
+                tokio::select! {
+                    biased;
+                    () = registry.inner.remote_detached.cancelled() => Ok(()),
+                    result = follow_job => result,
+                }
+            })
+        });
         let cancel = active.platform_cancel.take();
         drop(active);
+        if registry.inner.detached.load(Ordering::Acquire) {
+            // The durable record still owns the outcome. Wait until detach has
+            // finished clearing shared task state before handing off the worker.
+            if let Ok(rt) = &runtime {
+                rt.block_on(registry.inner.remote_detached.cancelled());
+            }
+            task.remote_launch_ready.store(true, Ordering::Release);
+            return;
+        }
         if let Err(error) = result {
             finish_runner_error(&registry, &task, error);
         }
@@ -401,6 +458,19 @@ pub(super) fn run(
                 &task,
                 replaying_cancel,
             ));
+            #[cfg(test)]
+            {
+                let root = task
+                    .lock_state()
+                    .ok()
+                    .and_then(|state| state.metadata.project_root.clone());
+                if let Some(root) = root {
+                    rt.block_on(seams::draining_gate(
+                        &root,
+                        seams::DrainingGate::BeforeWorkerExit,
+                    ));
+                }
+            }
         }
     };
     #[cfg(any(test, feature = "test-support"))]
@@ -408,9 +478,22 @@ pub(super) fn run(
     #[cfg(not(any(test, feature = "test-support")))]
     run();
     release_worker_owed_cancel_claim(&task.task_id);
-    task.remote_worker_running.store(false, Ordering::Release);
+    if registry.inner.remote_detached.is_cancelled() {
+        registry.release_detached_remote_worker(&task);
+    } else {
+        task.remote_worker_running.store(false, Ordering::Release);
+    }
     #[cfg(any(test, feature = "test-support"))]
     seams::note_remote_worker_exit(&task.task_id);
+    #[cfg(test)]
+    if let Some(clock) = task
+        .state
+        .lock()
+        .ok()
+        .and_then(|state| seams::reattach_clock(state.metadata.project_root.as_deref()?))
+    {
+        clock.worker_exits.send_modify(|exits| *exits += 1);
+    }
 }
 
 fn finish_runner_error(registry: &BgTaskRegistry, task: &Arc<BgTask>, mut error: String) {
@@ -450,5 +533,7 @@ fn finish_runner_error(registry: &BgTaskRegistry, task: &Arc<BgTask>, mut error:
             }
         })
         .unwrap_or(Verdict::OutcomeUnknown);
-    registry.remote_terminal(task, verdict, Some(error));
+    if !registry.finish_caller_cancel(task) {
+        registry.remote_terminal(task, verdict, Some(error));
+    }
 }

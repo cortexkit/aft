@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Test-only: the OpenCode 2 end-to-end changed-files rows wait for the watcher marker; search ranking is unchanged."
+}

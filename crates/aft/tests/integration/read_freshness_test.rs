@@ -7,6 +7,7 @@
 //! have arrived. The default test daemon runs with its file watcher disabled,
 //! so every external change here is invisible to watcher-driven invalidation;
 //! a read that is still correct cannot be relying on one.
+//! In Hashline mode, the returned header must also be usable unchanged in an edit.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -145,6 +146,49 @@ fn read_whole(aft: &mut AftProcess, id: &str, file: &Path, hashline: bool) -> St
         .as_str()
         .unwrap_or_else(|| panic!("read returned no text: {response:#}"))
         .to_string()
+}
+
+#[test]
+fn hashline_read_headers_round_trip_with_hashes_in_paths() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = fs::canonicalize(dir.path()).expect("canonical fixture root");
+    let mut aft = AftProcess::spawn();
+    configure(&mut aft, &root, true);
+
+    for (index, name) in [
+        "file-s.txt",
+        "имя 1 file.txt",
+        "file#s.txt",
+        "имя #1 file.txt",
+        "a#1234",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let file = root.join(name);
+        fs::write(&file, "alpha\nbeta\n").expect("write Hashline fixture");
+        let read = read_whole(&mut aft, &format!("hashline-read-{index}"), &file, true);
+        let header = read.lines().next().expect("tagged read header");
+        assert!(
+            header.starts_with(&format!("[{}#", file.display())),
+            "read should preserve the requested path: {header:?}"
+        );
+
+        tool_call(
+            &mut aft,
+            &format!("hashline-edit-{index}"),
+            "edit",
+            json!({ "patch": format!("{header}\nPUT 1:\n+omega\n") }),
+            true,
+        );
+        assert_eq!(
+            fs::read(&file).expect("read edited file"),
+            b"omega\nbeta\n",
+            "{name}"
+        );
+    }
+
+    assert!(aft.shutdown().success());
 }
 
 /// Edit through AFT, read the edit back, restore the file with

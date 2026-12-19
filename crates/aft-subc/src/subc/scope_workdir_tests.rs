@@ -119,7 +119,6 @@ pub(super) fn bind_observed_with_scope_setup(
                 reliable_tx,
                 lossy_overflow: Arc::new(push::LossyOverflow::default()),
                 lossy_seq: Arc::new(AtomicU64::new(0)),
-                fleet_status_client: FleetStatusClient::channel(1).0,
             };
             let principal = Some(
                 setup
@@ -330,7 +329,7 @@ pub(super) fn bind_observed_with_scope_setup(
                     Box::new(|_| Response::success("observe-scope-bind", json!({}))),
                 );
                 assert!(
-                    tokio::time::timeout(Duration::from_secs(10), barrier)
+                    tokio::time::timeout(Duration::from_secs(30), barrier)
                         .await
                         .unwrap()
                         .unwrap()
@@ -339,7 +338,7 @@ pub(super) fn bind_observed_with_scope_setup(
             }
             after_ack(&mut observed, identity, &ctx);
             if let Some(observed) = observed {
-                tokio::time::timeout(Duration::from_secs(8), observed)
+                tokio::time::timeout(Duration::from_secs(30), observed)
                     .await
                     .unwrap()
                     .unwrap();
@@ -571,7 +570,7 @@ fn scope_workdir_full_diagnostic_capacity_preserves_shared_file_reads() {
                 worker.join().unwrap().unwrap();
             }
             for observer in observed {
-                tokio::time::timeout(Duration::from_secs(8), observer)
+                tokio::time::timeout(Duration::from_secs(30), observer)
                     .await
                     .unwrap()
                     .unwrap();

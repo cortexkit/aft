@@ -115,7 +115,34 @@ fn body(
         .and_then(|call| call.description.as_deref())
         .filter(|description| !description.trim().is_empty())
         .map(&mask);
-    let preview = mask(preview);
+    // For a runner-proven refusal, the status reason may be the only copy.
+    // Include it here when the preview alone would not show the refusal.
+    let refusal = match frame {
+        PushFrame::BashCompleted(frame)
+            if frame.status == crate::bash_background::BgTaskStatus::Failed
+                && metadata
+                    .remote
+                    .as_ref()
+                    .and_then(|remote| remote.terminal.as_ref())
+                    .is_some_and(|record| {
+                        matches!(
+                            crate::exec_remote::grade(record),
+                            crate::exec_remote::Verdict::RunLocally { .. }
+                        )
+                    }) =>
+        {
+            frame
+                .status_reason
+                .as_deref()
+                .filter(|reason| !reason.is_empty() && !preview.contains(reason))
+        }
+        _ => None,
+    };
+    let preview = match refusal {
+        Some(reason) if preview.is_empty() => mask(reason),
+        Some(reason) => mask(&format!("{reason}\n{preview}")),
+        None => mask(preview),
+    };
     // Bound the other fields as well, including when every byte needs escaping
     // in JSON. If the combined body is too large, give up preview bytes first.
     let mut data = super::records::object(json!({

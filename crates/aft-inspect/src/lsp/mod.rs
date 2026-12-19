@@ -1,5 +1,9 @@
 mod analysis_progress;
 mod applicability_cache;
+mod applicability_snapshot;
+pub use applicability_cache::{track_bound_applicability_route, BoundApplicabilityRoute};
+#[cfg(any(windows, test))]
+mod biome_windows;
 pub mod child_registry;
 pub mod client;
 #[doc(hidden)]
@@ -15,6 +19,7 @@ mod edit_diagnostics;
 pub mod environmental;
 pub(crate) mod event_ingress;
 pub mod fresh_wait;
+mod initialize_cancellation;
 pub mod jsonrpc;
 pub mod manager;
 pub mod pending_changes;
@@ -22,6 +27,7 @@ pub mod position;
 pub mod pull_params;
 pub mod registry;
 pub mod roots;
+mod sourcekit;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;
@@ -44,6 +50,7 @@ pub enum LspError {
     ServerDisconnected(String),
     TypeScriptSdkUnavailable(String),
     Timeout(String),
+    ProxyNotReaped(String),
     ServerError { code: i32, message: String },
     NotFound(String),
     ProjectClosed,
@@ -58,6 +65,7 @@ impl std::fmt::Display for LspError {
             | Self::ServerDisconnected(message)
             | Self::TypeScriptSdkUnavailable(message) => write!(f, "server not ready: {message}"),
             Self::Timeout(message) => write!(f, "timeout: {message}"),
+            Self::ProxyNotReaped(message) => f.write_str(message),
             Self::ServerError { code, message } => {
                 write!(f, "server error {code}: {message}")
             }
@@ -81,6 +89,21 @@ impl From<serde_json::Error> for LspError {
     }
 }
 
+pub(crate) fn merge_json_override(base: &mut serde_json::Value, override_value: serde_json::Value) {
+    match (base, override_value) {
+        (serde_json::Value::Object(base), serde_json::Value::Object(override_fields)) => {
+            for (key, value) in override_fields {
+                if let Some(existing) = base.get_mut(&key) {
+                    merge_json_override(existing, value);
+                } else {
+                    base.insert(key, value);
+                }
+            }
+        }
+        (base, value) => *base = value,
+    }
+}
+
 fn check_lsp_initialization_options(
     config: &crate::config::Config,
     id: &str,
@@ -91,7 +114,7 @@ fn check_lsp_initialization_options(
         .any(|name| name == id)
     {
         return Err(LspError::ServerNotReady(format!(
-            "lsp.servers.{id}.initialization_options must contain valid JSON text"
+            "The startup options for language server {id} are invalid. Ask the person to correct them, then retry."
         )));
     }
     Ok(())

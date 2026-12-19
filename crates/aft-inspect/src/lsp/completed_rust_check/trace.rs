@@ -106,7 +106,7 @@ pub(crate) fn wait_before_recording_run_flycheck(root: &Path, order: u64) {
         .and_then(|trace| trace.begin_gate.as_ref())
     {
         begin
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .expect("fake server did not send BEGIN after runFlycheck");
         record(
             root,

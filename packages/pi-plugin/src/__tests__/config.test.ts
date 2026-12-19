@@ -844,8 +844,27 @@ describe("loadAftConfig", () => {
       HOME: fixture.home,
       XDG_CONFIG_HOME: fixture.xdgConfigHome,
     });
-    expect(JSON.parse(result.stdout).sandbox.profile).toEqual({ worker: "off", head: "relaxed" });
+    expect(JSON.parse(result.stdout).sandbox.profile).toEqual({ worker: "off", head: "standard" });
     expect(JSON.parse(result.stdout).sandbox.read_deny).toEqual(["/tmp/project-secret"]);
+  });
+
+  test("sandbox project relaxed translates before hardening only the worker", () => {
+    const fixture = createConfigFixture();
+    writeFileSync(
+      fixture.userConfigPath,
+      JSON.stringify({ sandbox: { profile: { worker: "off", head: "credentials" } } }),
+    );
+    const project = JSON.stringify({ sandbox: { profile: { worker: "relaxed" } } });
+    writeFileSync(fixture.projectConfigPath, project);
+    const result = runConfigLoader(fixture.projectDirectory, {
+      HOME: fixture.home,
+      XDG_CONFIG_HOME: fixture.xdgConfigHome,
+    });
+    expect(JSON.parse(result.stdout).sandbox.profile).toEqual({
+      worker: "standard",
+      head: "credentials",
+    });
+    expect(readFileSync(fixture.projectConfigPath, "utf8")).toBe(project);
   });
 
   test("git.co_author uses ordinary project-over-user precedence", () => {
@@ -902,7 +921,6 @@ describe("loadAftConfig", () => {
       "aft_callgraph",
       "aft_conflicts",
       "aft_delete",
-      "aft_import",
       "aft_inspect",
       "aft_move",
       "aft_outline",
@@ -930,7 +948,7 @@ describe("loadAftConfig", () => {
     });
 
     expect((JSON.parse(result.stdout) as { disabled_tools: string[] }).disabled_tools).toHaveLength(
-      23,
+      22,
     );
   });
 
@@ -1775,6 +1793,28 @@ describe("loadAftConfig", () => {
         semantic: { backend: "synapse", model: "gte-modernbert-base-f16" },
       }).semantic,
     ).toEqual({ backend: "synapse", model: "gte-modernbert-base-f16" });
+  });
+
+  test("keeps user provider references and ignores project provider references", () => {
+    const fixture = createConfigFixture();
+    const semantic = { base_url: "{env:EMBEDDING_URL}/v1", api_key: "{env:EMBEDDING_KEY}" };
+    const rerank = { endpoint: "{env:RERANK_URL}", api_key: "{env:RERANK_KEY}" };
+    writeFileSync(fixture.userConfigPath, JSON.stringify({ semantic, search: { rerank } }));
+    writeFileSync(
+      fixture.projectConfigPath,
+      JSON.stringify({
+        semantic: { base_url: "{env:OTHER_URL}", api_key: "{env:OTHER_KEY}" },
+        search: { rerank: { endpoint: "{env:OTHER_URL}", api_key: "{env:OTHER_KEY}" } },
+      }),
+    );
+    const config = JSON.parse(
+      runConfigLoader(fixture.projectDirectory, {
+        HOME: fixture.home,
+        XDG_CONFIG_HOME: fixture.xdgConfigHome,
+      }).stdout,
+    );
+    expect(config.semantic).toEqual(semantic);
+    expect(config.search.rerank).toEqual(rerank);
   });
 
   test("accepts formatter_timeout_secs in Pi config schema", () => {

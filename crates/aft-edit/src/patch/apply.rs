@@ -108,8 +108,13 @@ fn render_found_nearest_miss(lines: &[&str], pattern: &[&str], nearest: NearestM
     rendered
 }
 
-fn render_nearest_miss(lines: &[&str], pattern: &[&str], file_size_bytes: usize) -> String {
-    match find_nearest_miss(lines, pattern, file_size_bytes) {
+fn render_nearest_miss(
+    lines: &[&str],
+    pattern: &[&str],
+    file_size_bytes: usize,
+    nearest: NearestMissSearch,
+) -> String {
+    match nearest {
         NearestMissSearch::Found(nearest) => render_found_nearest_miss(lines, pattern, nearest),
         NearestMissSearch::NoSimilarRegion => "Nearest miss: no similar region found.".to_owned(),
         NearestMissSearch::SkippedLargeFile => format!(
@@ -119,11 +124,33 @@ fn render_nearest_miss(lines: &[&str], pattern: &[&str], file_size_bytes: usize)
     }
 }
 
+#[doc(hidden)]
+pub enum PatchMiss<'a> {
+    Context(&'a str),
+    ExpectedLines {
+        expected: &'a [String],
+        nearest: Option<(usize, &'a [&'a str])>,
+    },
+}
+
 /// Apply parsed update chunks to original file content, returning the patched text or an error string.
 pub fn apply_update_chunks(
     original_content: &str,
     file_path: &str,
     chunks: &[UpdateFileChunk],
+) -> Result<String, String> {
+    apply_update_chunks_reporting(original_content, file_path, chunks, |_, _| {})
+}
+
+/// Like `apply_update_chunks`, but reports a miss with the chunk's zero-based
+/// index in this update block and what was missing, so the change page can show
+/// both. The returned error text is unchanged.
+#[doc(hidden)]
+pub fn apply_update_chunks_reporting(
+    original_content: &str,
+    file_path: &str,
+    chunks: &[UpdateFileChunk],
+    mut report_miss: impl FnMut(usize, PatchMiss<'_>),
 ) -> Result<String, String> {
     let line_ending = LineEnding::dominant(original_content).as_str();
     // Remember at split time whether the file ended with a newline. The join below
@@ -148,7 +175,7 @@ pub fn apply_update_chunks(
 
     let ambiguous =
         |message| format!("{message} in {file_path}; add unique context or an EOF anchor");
-    for chunk in chunks {
+    for (hunk_index, chunk) in chunks.iter().enumerate() {
         let change_context = chunk
             .change_context
             .as_ref()
@@ -159,6 +186,7 @@ pub fn apply_update_chunks(
                 seek_sequence_tiered_checked(&line_refs, &context_pattern, line_index, false)
                     .map_err(ambiguous)?
             else {
+                report_miss(hunk_index, PatchMiss::Context(context));
                 return Err(format!("Failed to find context '{context}' in {file_path}"));
             };
             line_index = context_match.found + context_match.line_count;
@@ -234,8 +262,23 @@ pub fn apply_update_chunks(
                     .is_some();
 
             let pattern_refs: Vec<&str> = pattern.iter().map(String::as_str).collect();
+            let nearest = find_nearest_miss(&line_refs, &pattern_refs, original_content.len());
+            let miss = PatchMiss::ExpectedLines {
+                expected: &chunk.old_lines,
+                nearest: match nearest {
+                    NearestMissSearch::Found(candidate) => Some((
+                        candidate.start + 1,
+                        &line_refs[candidate.start
+                            ..candidate
+                                .end
+                                .min(candidate.start + NEAREST_MISS_RENDER_LINES)],
+                    )),
+                    _ => None,
+                },
+            };
+            report_miss(hunk_index, miss);
             let nearest_miss =
-                render_nearest_miss(&line_refs, &pattern_refs, original_content.len());
+                render_nearest_miss(&line_refs, &pattern_refs, original_content.len(), nearest);
             let tried_tiers =
                 "exact, trimEnd, trim, indent (tab/space), unicode, reflow (whitespace-normalized)";
             let already_applied_hint = if already_applied {
@@ -261,12 +304,12 @@ pub fn apply_update_chunks(
         result.splice(start_idx..start_idx + old_len, new_segment);
     }
 
-    // Append the terminator sentinel from the tracked flag instead of inferring it
-    // from the last line's emptiness: a real trailing empty line left behind by a
-    // file ending in two newlines looks exactly like the sentinel, and declining to
-    // push in that case would eat one terminal newline. Files that lacked a trailing
-    // newline keep the historical policy of being normalized to newline-terminated.
-    if had_trailing_newline || result.last().is_none_or(|line| !line.is_empty()) {
+    // Restore the original file's terminator sentinel without inferring one from
+    // the patched lines. A replacement or append can change the last line's text,
+    // but must not add a final newline to a file that did not have one. When the
+    // original ended in two newlines, its real trailing empty line is already in
+    // the buffer and remains distinct from this sentinel.
+    if had_trailing_newline {
         result.push(String::new());
     }
 
@@ -637,7 +680,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_and_unterminated_files_follow_dominant_newline_policy() {
+    fn mixed_files_follow_dominant_newline_policy() {
         let mixed = apply_update_chunks(
             "alpha\r\nold\nomega\r\n",
             "src/mixed.txt",
@@ -645,11 +688,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mixed.as_bytes(), b"alpha\r\nnew\r\nomega\r\n");
+    }
 
-        let unterminated =
+    #[test]
+    fn unterminated_multiline_updates_and_appends_keep_missing_final_newline() {
+        let replacement = apply_update_chunks(
+            "alpha\nold",
+            "src/multiline.txt",
+            &[chunk(&["old"], &["new", "omega"])],
+        )
+        .unwrap();
+        assert_eq!(replacement.as_bytes(), b"alpha\nnew\nomega");
+
+        let append = apply_update_chunks(
+            "alpha\nomega",
+            "src/append.txt",
+            &[chunk(&[], &["inserted"])],
+        )
+        .unwrap();
+        assert_eq!(append.as_bytes(), b"alpha\nomega\ninserted");
+    }
+
+    #[test]
+    fn unterminated_crlf_update_keeps_crlf_without_final_newline() {
+        let result =
             apply_update_chunks("alpha\r\nold", "src/crlf.txt", &[chunk(&["old"], &["new"])])
                 .unwrap();
-        assert_eq!(unterminated.as_bytes(), b"alpha\r\nnew\r\n");
+        assert_eq!(result.as_bytes(), b"alpha\r\nnew");
     }
 
     #[test]
@@ -668,7 +733,7 @@ mod tests {
             (
                 "alpha\nold",
                 chunk(&["old"], &["new"]),
-                b"alpha\nnew\n".as_slice(),
+                b"alpha\nnew".as_slice(),
             ),
         ];
 
@@ -701,14 +766,14 @@ mod tests {
     }
 
     #[test]
-    fn update_normalizes_unterminated_file_to_newline_terminated() {
-        // Policy preserved from before the terminal-newline fix: apply_patch already
-        // normalized files without a trailing newline to newline-terminated output
-        // (see mixed_and_unterminated_files_follow_dominant_newline_policy), so the
-        // missing newline is deliberately added rather than preserved.
-        let result =
-            apply_update_chunks("alpha", "src/bare.txt", &[chunk(&["alpha"], &["beta"])]).unwrap();
-        assert_eq!(result.as_bytes(), b"beta\n");
+    fn update_preserves_unterminated_single_line_json() {
+        let result = apply_update_chunks(
+            r#"{"value":"old"}"#,
+            "src/single.json",
+            &[chunk(&[r#"{"value":"old"}"#], &[r#"{"value":"new"}"#])],
+        )
+        .unwrap();
+        assert_eq!(result.as_bytes(), br#"{"value":"new"}"#);
     }
 
     #[test]

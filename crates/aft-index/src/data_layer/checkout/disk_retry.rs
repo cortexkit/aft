@@ -260,6 +260,9 @@ impl DiskWrite<'_> {
         change: &Publication,
     ) -> Result<Generation, DataError> {
         let outcome = session.publish(change).map_err(DataError::store)?;
+        for &checkout in &change.retire_checkouts {
+            super::kept_graph::remove_checkout(&self.checkout.family, checkout);
+        }
         self.published = Some(outcome.sync);
         self.generation = Some(outcome.generation);
         match outcome.sync {
@@ -310,6 +313,7 @@ impl DiskWrite<'_> {
 
     fn finish_disk_full(&mut self) {
         self.fence_disk_full();
+        super::kept_graph::evict(&self.checkout.family);
         // The operation has dropped its handles and session. Do not wait on
         // another writer or treat a cleanup error as a retry.
         if let Ok(Some(mut writer)) = self.checkout.family.try_write() {

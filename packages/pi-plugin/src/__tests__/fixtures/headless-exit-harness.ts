@@ -3,8 +3,8 @@
  * is not a test file itself.
  *
  * It loads the real Pi extension the way a headless `pi -p` run does, then
- * fires `session_shutdown` while an LSP auto-install is still running, and
- * lets the event loop drain. The parent test measures how long this process
+ * fires `session_shutdown` while warmup is waiting for ONNX Runtime, and lets
+ * the event loop drain. The parent test measures how long this process
  * lives after the shutdown hook returns.
  *
  * Only the seams that would need a real aft binary or a network download are
@@ -20,7 +20,6 @@
  * factory returns, as Pi and OMP do as soon as a session exists.
  *
  * Environment (set by the parent test):
- *   HARNESS_NPM_MARKER  file the fake `npm install` writes its pid to once it starts
  *   HARNESS_PLUGIN      absolute path of the plugin entry (src/index.ts)
  *   HARNESS_MODE        "sigterm": skip session_shutdown, add a second SIGTERM
  *                       listener that never exits, and wait for the parent to
@@ -40,8 +39,6 @@
  * Stdout protocol, one line each: `EVENT <name> <detail>`.
  */
 
-import { existsSync } from "node:fs";
-
 const realBridge = await import("@cortexkit/aft-bridge");
 
 function emit(name: string, detail = ""): void {
@@ -51,16 +48,18 @@ function emit(name: string, detail = ""): void {
 let poolsCreated = 0;
 let bridgesSpawned = 0;
 
-function makeFakeInnerPool() {
+function makeFakeInnerPool(initialOverrides?: Record<string, unknown>) {
   poolsCreated += 1;
   const poolId = poolsCreated;
   let shutDown = false;
+  const overrides = { ...initialOverrides };
   const liveBridges = new Map<string, ReturnType<typeof setInterval>>();
   // Bridges spawn lazily on first use, like the real pool's.
   const spawnIfNeeded = (root: string, reason: string) => {
     if (liveBridges.has(root)) return;
     bridgesSpawned += 1;
     emit("bridge-spawn", `pool=${poolId} ${reason}`);
+    emit("configure-override-keys", JSON.stringify(Object.keys(overrides)));
     // Stands in for the bridge child's stdio pipes: ref'd until shutdown.
     liveBridges.set(
       root,
@@ -91,8 +90,12 @@ function makeFakeInnerPool() {
     getBridge: (root: string) => bridgeFor(root),
     getActiveBridgeForRoot: (root: string) => (liveBridges.has(root) ? bridgeFor(root) : null),
     activeBridges: () => [],
-    setConfigureOverride() {},
-    async reconfigure() {},
+    setConfigureOverride(key: string, value: unknown) {
+      overrides[key] = value;
+    },
+    async reconfigure(_root: string, params: Record<string, unknown>) {
+      Object.assign(overrides, params);
+    },
     async replaceBinary(path: string) {
       return path;
     },
@@ -110,29 +113,6 @@ function makeFakeInnerPool() {
 }
 
 const mode = process.env.HARNESS_MODE;
-if (
-  mode === "notification-summary" ||
-  mode === "notification-retry" ||
-  mode === "notification-log-retry"
-) {
-  const { mock } = await import("bun:test");
-  const npmModule = new URL("../../lsp-auto-install.ts", import.meta.url).pathname;
-  const realNpm = await import(npmModule);
-  mock.module(npmModule, () => ({
-    ...realNpm,
-    runAutoInstall: () => ({
-      cachedBinDirs: [],
-      installsStarted: 0,
-      installingBinaries: [],
-      skipped: [
-        { id: "routine-server", reason: "already installed" },
-        { id: "fixture-server", reason: "fixture install failed" },
-      ],
-      installsComplete: Promise.resolve(),
-      getCachedBinDirs: () => [],
-    }),
-  }));
-}
 let resolveOnnx: (dir: string | null) => void = () => undefined;
 const onnxReady = new Promise<string | null>((resolve) => {
   resolveOnnx = resolve;
@@ -151,35 +131,32 @@ Bun.plugin({
       loader: "object",
       exports: {
         ...realBridge,
-        terminateNpmProcessTree: async (
-          ...args: Parameters<typeof realBridge.terminateNpmProcessTree>
-        ) => {
-          await realBridge.terminateNpmProcessTree(...args);
-          emit("npm-stopped", String(args[0].pid));
-        },
         findBinarySync: () => "/fake/aft",
         findBinary: async () => "/fake/aft",
         ensureBinary: async () => "/fake/aft",
-        // Outside plugin-validate mode this resolves only after shutdown, so
-        // the eager warmup is still waiting on it when the host tears the
-        // session down.
+        // The shutdown mode resolves this only after teardown to exercise
+        // the pending warmup's shutdown guard.
         ensureOnnxRuntime: () => {
           emit("onnx-prepare");
           return onnxReady;
         },
-        createAftTransportPool: async () =>
-          new realBridge.RevivableTransportPool(makeFakeInnerPool() as never, async () => {
-            emit("pool-revived");
-            return makeFakeInnerPool() as never;
-          }),
+        createAftTransportPool: async (
+          options: Parameters<typeof realBridge.createAftTransportPool>[0],
+        ) =>
+          new realBridge.RevivableTransportPool(
+            makeFakeInnerPool(options.configOverrides) as never,
+            async () => {
+              emit("pool-revived");
+              return makeFakeInnerPool(options.configOverrides) as never;
+            },
+          ),
       },
     }));
   },
 });
 
 const pluginPath = process.env.HARNESS_PLUGIN;
-const npmMarker = process.env.HARNESS_NPM_MARKER;
-if (!pluginPath || !npmMarker) throw new Error("harness env missing");
+if (!pluginPath) throw new Error("harness env missing");
 
 const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
 const tools = new Map<string, { execute: (...args: unknown[]) => Promise<unknown> }>();
@@ -201,7 +178,7 @@ emit("plugin-ready");
 
 const sessionCtx = (sessionId: string) => ({
   cwd: process.cwd(),
-  hasUI: mode === "notification-upgrade" || mode === "notification-summary",
+  hasUI: mode === "notification-upgrade",
   ui: {
     notify: (message: string, type?: string) =>
       emit("ui-toast", JSON.stringify({ sessionId, message, type })),
@@ -302,10 +279,8 @@ if (mode === "plugin-validate") {
   }
   emit("shutdown-done", `pools=${poolsCreated} bridges=${bridgesSpawned}`);
 } else if (mode === "subagent") {
-  // Give any eager startup work time to show itself: an npm spawn, an ONNX
-  // Runtime preparation, or a warmup bridge would all land well within this.
+  // Give any eager ONNX Runtime preparation or bridge warmup time to start.
   await new Promise((resolve) => setTimeout(resolve, 1_500));
-  emit(existsSync(npmMarker) ? "npm-started" : "npm-never-started");
   emit("startup-quiet", `bridges=${bridgesSpawned}`);
   const outline = tools.get("aft_outline");
   if (!outline) throw new Error("aft_outline was not registered");
@@ -317,13 +292,6 @@ if (mode === "plugin-validate") {
   }
   emit("shutdown-done", `pools=${poolsCreated} bridges=${bridgesSpawned}`);
 } else {
-  // Shut down only once the LSP install has really spawned its npm child.
-  const deadline = Date.now() + 15_000;
-  while (!existsSync(npmMarker) && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  emit(existsSync(npmMarker) ? "npm-started" : "npm-never-started");
-
   if (mode === "sigterm") {
     // Stand in for a host that also listens for SIGTERM but never exits from it
     // (Pi's signal-exit listener stands aside while another listener exists),

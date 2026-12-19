@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Reads verified downloaded grammars through a linked grammar folder without allowing publication through the link. Search ranking and routing are unchanged."
+}

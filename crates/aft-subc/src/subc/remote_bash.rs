@@ -25,7 +25,7 @@ fn check_remote_arguments(args: &Value) -> Result<(), ErrorBody> {
     if args["pty"] == true {
         return Err(unavailable("pty", "invalid_request"));
     }
-    for argument in ["sandbox", "runon", "shell"] {
+    for argument in ["escape_sandbox", "runon", "shell"] {
         if args.get(argument).is_some() {
             return Err(unavailable(argument, TOOL_UNAVAILABLE_CODE));
         }
@@ -227,7 +227,11 @@ mod tests {
         assert_eq!(background.message, BACKGROUND);
         for (argument, value, code) in [
             ("pty", json!(true), "invalid_request"),
-            ("sandbox", json!("host"), "remote_tool_not_available"),
+            (
+                "escape_sandbox",
+                json!("read a fixture"),
+                "remote_tool_not_available",
+            ),
             ("runon", json!("linux"), "remote_tool_not_available"),
             ("shell", json!("powershell"), "remote_tool_not_available"),
         ] {

@@ -42,6 +42,8 @@ pub enum LangId {
     Toml,
     Luau,
     Nix,
+    SystemVerilog,
+    Hlsl,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -51,7 +53,7 @@ pub const TEST_EXTENSIONS: &[&str] = &[
     "htm", "md", "markdown", "mdx", "qmd", "Qmd", "rmd", "Rmd", "sol", "scss", "vue", "json",
     "jsonc", "scala", "sc", "java", "rb", "kt", "kts", "swift", "inc", "php", "lua", "pl", "pm",
     "t", "yaml", "yml", "pas", "pp", "dpr", "dpk", "lpr", "R", "r", "groovy", "gvy", "gy", "gsh",
-    "gradle", "m", "mm", "toml", "luau", "nix", "H", "unknown", "",
+    "gradle", "m", "mm", "toml", "luau", "nix", "hlsl", "hlsli", "H", "unknown", "",
 ];
 
 /// Classify by name without reading the file. A `.h` result is provisional C;

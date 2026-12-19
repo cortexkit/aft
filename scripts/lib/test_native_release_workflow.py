@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Keep landing CI fast and publication bound to shipped-profile E2E artifacts."""
 
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import io
@@ -10,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import textwrap
@@ -34,7 +36,7 @@ COVERED = {
 }
 PLATFORMS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-arm64", "win32-x64")
 TAG_PUBLISH_GUARD = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
-RELEASE_CRATES = ("aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-db", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools")
+RELEASE_CRATES = ("aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-compress", "aft-net", "aft-db", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools")
 REHEARSAL_VERSION = "0.63.5-rehearsal.1.1"
 
 
@@ -77,6 +79,67 @@ def write_rehearsal_crate(path, pin=f"={REHEARSAL_VERSION}"):
         member = tarfile.TarInfo(f"{path.stem}/Cargo.toml")
         member.size = len(contents)
         archive.addfile(member, io.BytesIO(contents))
+
+
+class GlibcFloorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("check_glibc_floor", ROOT / "scripts/check-glibc-floor.py")
+        assert spec is not None and spec.loader is not None
+        cls.script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.script)
+
+    def check_binary(self, *imports, native_ci=False, binding="GLOBAL"):
+        readelf_output = "\n".join(
+            f"  {i}: 0000000000000000 0 FUNC {binding} DEFAULT UND {name} ({i})"
+            for i, name in enumerate(imports, 1)
+        )
+        readelf_output += "\n  99: 0000000000000100 8 FUNC GLOBAL DEFAULT 12 defined@@GLIBC_2.99\n"
+        stderr = io.StringIO()
+        with mock.patch("subprocess.check_output", return_value=readelf_output) as readelf:
+            with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                result = self.script.check(Path("aft"), native_ci=native_ci)
+        readelf.assert_called_once_with(["readelf", "--dyn-syms", "--wide", "aft"], text=True)
+        return result, stderr.getvalue()
+
+    def test_release_accepts_the_floor_and_older_patch_versions(self):
+        self.assertEqual(self.check_binary("old@GLIBC_2.2.5", "floor@GLIBC_2.23"), (True, ""))
+
+    def test_release_rejects_all_later_imports_and_unknown_versions(self):
+        offenders = ("next@GLIBC_2.24", "future@GLIBC_2.100", "internal@GLIBC_PRIVATE")
+        passed, error = self.check_binary("floor@GLIBC_2.23", *offenders)
+        self.assertFalse(passed)
+        for requirement in offenders:
+            self.assertIn(requirement, error)
+
+    def test_native_ci_exempts_only_reviewed_symbol_versions(self):
+        start = "__libc_start_main@GLIBC_2.34"
+        self.assertEqual(self.check_binary(start, native_ci=True), (True, ""))
+        self.assertFalse(self.check_binary(start)[0])
+        offenders = ("renameat2@GLIBC_2.28", "memfd_create@GLIBC_2.27", "__libc_start_main@GLIBC_2.35")
+        passed, error = self.check_binary(start, *offenders, native_ci=True)
+        self.assertFalse(passed)
+        for requirement in offenders:
+            self.assertIn(requirement, error)
+        self.assertNotIn(start, error)
+        self.assertIn("Use a raw syscall", error)
+
+    def test_native_ci_does_not_exempt_strong_references_to_optional_wrappers(self):
+        statx = "statx@GLIBC_2.28"
+        self.assertEqual(self.check_binary(statx, native_ci=True, binding="WEAK"), (True, ""))
+        self.assertFalse(self.check_binary(statx, binding="WEAK")[0])
+        passed, error = self.check_binary(statx, native_ci=True)
+        self.assertFalse(passed)
+        self.assertIn(statx, error)
+
+    def test_missing_imports_or_readelf_failure_cannot_pass(self):
+        passed, error = self.check_binary()
+        self.assertFalse(passed)
+        self.assertIn("no required GLIBC versions", error)
+        with mock.patch("subprocess.check_output", side_effect=subprocess.CalledProcessError(1, "readelf")):
+            with redirect_stderr(io.StringIO()) as stderr:
+                self.assertFalse(self.script.check(Path("aft"), native_ci=False))
+        self.assertIn("cannot inspect dynamic symbols", stderr.getvalue())
 
 
 class NarliHoldScriptTests(unittest.TestCase):
@@ -196,9 +259,77 @@ class NarliHoldScriptTests(unittest.TestCase):
         self.assert_grant_timeout(*self.run_script("acquire"))
 
 
+class OnnxSmokeCleanupTests(unittest.TestCase):
+    def run_smoke(self, *, ready, cleanup_race):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            models = work / "models"
+            (models / "models--Qdrant--all-MiniLM-L6-v2-onnx").mkdir(parents=True)
+            ort = work / "libonnxruntime.dylib"
+            ort.touch()
+            binary = work / "aft"
+            message = "aft warmup: semantic_index ready" if ready else "fixture: warmup emitted no ready marker"
+            binary.write_text(f"#!/bin/sh\nprintf '%s\\n' '{message}'\n")
+            script = textwrap.dedent(r"""
+                source "$1"
+                rm_calls=0
+                rm() {
+                  rm_calls=$((rm_calls + 1))
+                  echo "cleanup attempt $rm_calls" >&2
+                  if [ "$CLEANUP_RACE" = 1 ] && [ "$rm_calls" = 1 ]; then
+                    mkdir -p "$2/home/.npm"
+                    touch "$2/home/.npm/version-debug.log"
+                    return 1
+                  fi
+                  command rm "$@"
+                }
+                sleep() { :; }
+                lsof() {
+                  [ "$1 $2 $3" = '+c 0 +D' ] && [ -f "$4/home/.npm/version-debug.log" ] || return 1
+                  echo 'COMMAND PID'
+                  echo 'npm 12345'
+                  return 1
+                }
+                ck_aft_smoke_onnx "$2" release-e2e
+            """)
+            result = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", script, "smoke-test",
+                 str(ROOT / "scripts/lib/ck-aft-signature.sh"), str(binary)],
+                env={**os.environ, "CK_SMOKE_ORT_DYLIB": str(ort), "CK_SMOKE_MODEL_CACHE": str(models),
+                     "TMPDIR": temp, "CLEANUP_RACE": str(int(cleanup_race))},
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(list(work.glob("ck-aft-smoke.*")), [], result.stderr)
+            return result
+
+    def test_successful_onnx_smoke_cleans_up_once(self):
+        result = self.run_smoke(ready=True, cleanup_race=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("cleanup attempt 1", result.stderr)
+        self.assertNotIn("cleanup attempt 2", result.stderr)
+        self.assertIn("built a semantic index", result.stdout)
+
+    def test_onnx_smoke_names_holder_and_fails_even_when_retry_succeeds(self):
+        result = self.run_smoke(ready=True, cleanup_race=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("version-debug.log", result.stderr)
+        self.assertIn("npm 12345", result.stderr)
+        self.assertIn("cleanup attempt 2", result.stderr)
+        self.assertIn("workspace removed on retry", result.stderr)
+        self.assertNotIn("could not load", result.stderr)
+        self.assertIn("aft warmup: semantic_index ready", result.stderr)
+
+    def test_onnx_smoke_checks_ready_marker_even_after_cleanup_failure(self):
+        result = self.run_smoke(ready=False, cleanup_race=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("cleanup attempt 2", result.stderr)
+        self.assertIn("ONNX Runtime smoke failed: the signed binary could not load", result.stderr)
+        self.assertIn("warmup emitted no ready marker", result.stderr)
+
+
 class NativeReleaseWorkflowTests(unittest.TestCase):
     def test_macos_npm_signing_uses_shared_hardened_policy_after_strip(self):
-        jobs = self.workflow("release.yml")["jobs"]
+        jobs = self.workflow("_release-macos.yml")["jobs"]
         for job_name, binary in (
             ("build-darwin-arm64", "target/release/aft"),
             ("build-darwin-x64", "target/x86_64-apple-darwin/release/aft"),
@@ -213,7 +344,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 self.assertNotIn("codesign -f -s -", commands(jobs[job_name]))
 
     def test_arm64_release_composite_forwards_bundle_rust_version(self):
-        job = self.workflow("release.yml")["jobs"]["build-darwin-arm64"]
+        job = self.workflow("_release-macos.yml")["jobs"]["build-darwin-arm64"]
         wrapper = next(step for step in job["steps"] if step.get("uses") == "./.github/actions/release-darwin-arm64")
         self.assertEqual(job["outputs"]["rust_version"], f"${{{{ steps.{wrapper['id']}.outputs.rust_version }}}}")
         action = parser.parse_workflow(str(ROOT / wrapper["uses"] / "action.yml"))
@@ -243,10 +374,10 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
 
     def test_mac_and_windows_release_jobs_prepare_node_and_python_before_invoking_them(self):
         jobs = self.workflow("release.yml")["jobs"]
-        self_hosted = {name: job for name, job in jobs.items() if "self-hosted" in job.get("runs-on", [])}
-        self.assertEqual(set(self_hosted), {"build-darwin-arm64", "build-darwin-x64"})
+        self.assertFalse(any("self-hosted" in job.get("runs-on", []) for job in jobs.values()))
+        macos = self.workflow("_release-macos.yml")["jobs"]
         windows = {name: jobs[name] for name in ("build-win32-arm64", "build-win32-x64", "e2e-win32-x64")}
-        for name, job in (self_hosted | windows).items():
+        for name, job in (macos | windows).items():
             with self.subTest(job=name):
                 steps = release_steps(job)
                 for action, tool, version in (("actions/setup-node@v5", "node", "24"),
@@ -309,11 +440,11 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(steps[-1], {"uses": "./.github/actions/native-ci-state", "if": "always()",
                                             "with": {"phase": "cleanup"}})
                 if job_id.startswith("build-"):
+                    # Fat LTO needs the larger commit limit; the shared action sets it up.
                     pagefile = next(i for i, step in enumerate(steps)
-                                    if step.get("name") == "Raise Windows commit limit for fat LTO")
+                                    if step.get("uses") == "./.github/actions/windows-ci-pagefile")
                     first_cargo = next(i for i, step in enumerate(steps)
                                        if re.search(r"\bcargo (?:build|rustc)\b", step.get("run", "")))
-                    self.assertEqual(steps[pagefile]["shell"], "pwsh")
                     self.assertNotIn("if", steps[pagefile])
                     self.assertLess(pagefile, first_cargo)
                     build = next(i for i, step in enumerate(steps) if step.get("name") == "Build")
@@ -418,6 +549,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
 
     def test_every_publish_job_requires_shipped_e2e_on_release_sha(self):
         jobs = self.workflow("release.yml")["jobs"]
+        macos = self.workflow("_release-macos.yml")["jobs"]
         required = {f"e2e-{platform}" for platform in COVERED}
         for name in ("publish-crates", "publish-npm", "github-release"):
             with self.subTest(job=name):
@@ -426,14 +558,21 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(jobs[name]["if"], TAG_PUBLISH_GUARD)
         for platform, (target, harness, binary) in COVERED.items():
             with self.subTest(platform=platform):
-                build = jobs[f"build-{platform}"]
+                is_macos = platform == "darwin-arm64"
+                build = (macos if is_macos else jobs)[f"build-{platform}"]
                 self.assertGreater(int(build["timeout-minutes"]), 0)
                 self.assertIn("build --release", commands(build))
                 self.assertNotIn("select-native-release-artifact", commands(build))
                 self.assertIn("pack-binary", commands(build))
                 e2e = jobs[f"e2e-{platform}"]
-                self.assertEqual(e2e["needs"], f"build-{platform}")
-                self.assertNotIn("if", e2e)
+                if is_macos:
+                    self.assertEqual(e2e["needs"], "build-macos")
+                    self.assertEqual(e2e["if"], "needs.build-macos.outputs.darwin_arm64_hold_granted == 'true'")
+                    rust = next(step for step in e2e["steps"] if step.get("uses") == "dtolnay/rust-toolchain@stable")
+                    self.assertEqual(rust["with"]["toolchain"], "${{ needs.build-macos.outputs.rust_version }}")
+                else:
+                    self.assertEqual(e2e["needs"], f"build-{platform}")
+                    self.assertNotIn("if", e2e)
                 self.assertNotIn("continue-on-error", e2e)
                 self.assertNotIn("cargo build", commands(e2e))
                 self.assertIn(harness, commands(e2e))
@@ -480,8 +619,42 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                     self.assertNotIn("if", verification)
                     self.assertNotIn("continue-on-error", verification)
                     expected_destination = f"packages/npm/{platform}/bin/aft" if publish == "publish-npm" else f"release-assets/aft-{platform}"
+                    if publish == "github-release" and platform == "win32-x64":
+                        expected_destination = "artifacts/win32-x64/aft.exe"
                     self.assertIn(expected_destination, verification["run"])
                     self.assertNotIn("cargo build", commands(job))
+
+    @unittest.skipUnless(shutil.which("npm") and os.name != "nt", "requires release host npm")
+    def test_windows_npm_gate_requires_both_executables_in_each_pack(self):
+        jobs = self.workflow("release.yml")["jobs"]
+        validate = "node scripts/validate-packages.mjs --check-windows-packs"
+        for job in ("rehearse-publish", "publish-npm"):
+            self.assertIn(validate, commands(jobs[job]))
+
+        scratch = ROOT / "target/scratch"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="windows-npm-pack-", dir=scratch) as temp:
+            root = Path(temp)
+            manifests = [ROOT / "packages/npm" / platform / "package.json" for platform in PLATFORMS]
+            manifests.extend(ROOT / "packages" / package / "package.json" for package in (
+                "aft-bridge", "aft-cli", "opencode-plugin", "pi-plugin",
+            ))
+            for source in [ROOT / "scripts/validate-packages.mjs", *manifests]:
+                destination = root / source.relative_to(ROOT)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, destination)
+            for platform in ("win32-x64", "win32-arm64"):
+                bin_dir = root / "packages/npm" / platform / "bin"
+                bin_dir.mkdir()
+                (bin_dir / "aft.exe").write_bytes(b"fixture binary")
+                (bin_dir / "aft-mxc-launch.exe").write_bytes(b"fixture launcher")
+
+            result = subprocess.run(validate.split(), cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            (root / "packages/npm/win32-arm64/bin/aft-mxc-launch.exe").unlink()
+            result = subprocess.run(validate.split(), cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result)
+            self.assertIn("[@cortexkit/aft-win32-arm64] npm pack is missing nonempty bin/aft-mxc-launch.exe", result.stderr)
 
     def test_every_path_dependency_of_a_published_crate_is_published_first(self):
         # crates.io refuses a crate whose dependencies it can't resolve, and it
@@ -490,7 +663,6 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
         publish = self.workflow("release.yml")["jobs"]["publish-crates"]
         self.assertIn('bash scripts/publish-crates.sh "$GITHUB_REF_NAME"', commands(publish))
         run = (ROOT / "scripts/publish-crates.sh").read_text()
-        sync = (ROOT / "scripts/version-sync.mjs").read_text()
 
         def path_dependencies(manifest_dir):
             manifest = tomllib.loads((manifest_dir / "Cargo.toml").read_text())
@@ -534,11 +706,6 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                         self.assertIn(name, order, f"{label} must include {name}")
                         self.assertIn(parent, order, f"{label} must include {parent}")
                         self.assertLess(order.index(name), order.index(parent), f"{label}: {name} must precede {parent}")
-                    relative = dep_dir.relative_to(ROOT).parts
-                    self.assertIn(
-                        ", ".join(f'"{part}"' for part in relative), sync,
-                        f"version-sync.mjs must keep {name}'s version in lockstep",
-                    )
         self.assertTrue(seen, "agent-file-tools has no path dependencies; the check found nothing")
 
     def test_version_sync_updates_layer_versions_and_all_path_pins(self):
@@ -555,39 +722,33 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 manifest = fixture / "packages" / package / "package.json"
                 manifest.parent.mkdir(parents=True)
                 manifest.write_text(json.dumps({"version": "0.65.0"}))
-            crates = ("aft", "aft-base", "aft-db", "aft-edit", "aft-engine", "aft-github", "aft-index", "aft-inspect", "aft-parse", "aft-shell", "aft-store", "aft-subc", "aft-tokenizer", "aft-tools", "secret-rules")
-            for crate in crates:
-                manifest = fixture / "crates" / crate / "Cargo.toml"
-                manifest.parent.mkdir(parents=True)
-                shutil.copy2(ROOT / "crates" / crate / "Cargo.toml", manifest)
+            workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
+            manifests = [fixture / "Cargo.toml", *(fixture / member / "Cargo.toml" for member in workspace["members"])]
+            for manifest in manifests:
+                manifest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / manifest.relative_to(fixture), manifest)
+
+            tools = fixture / "crates/aft-tools/Cargo.toml"
+            with tools.open("a") as out:
+                out.write(textwrap.dedent('''
+
+                    [target.'cfg(any())'.dev-dependencies]
+                    github-alias = { version = "0.74.0", package = "aft-github", path = "../aft-github" }
+                    external = { path = "../../external", version = "0.65.0" }
+
+                    [build-dependencies]
+                    inspect-alias = { path = "../aft-inspect", package = "aft-inspect", version = "=0.74.0" }
+                    aft-github = { version = "0.74.0" }
+                    '''))
             sync = ["node", str(fixture / "scripts/version-sync.mjs"), version]
-            manifests = [fixture / "crates" / crate / "Cargo.toml" for crate in crates]
             before = [path.read_bytes() for path in manifests]
             engine = tomllib.loads((fixture / "crates/aft-engine/Cargo.toml").read_text())
             current = engine["package"]["version"]
             dry_run = subprocess.run([*sync, "--dry-run"], check=True, capture_output=True, text=True).stdout
             for change in (
-                f"crates/aft-edit/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  aft-edit dep version: {current} → {version}",
-                f"crates/aft-index/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  aft-index dep version: {current} → {version}",
-                f"crates/aft-inspect/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-inspect/Cargo.toml:\n  aft-index dep version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  aft-inspect dep version: {current} → {version}",
-                f"crates/aft-github/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-github/Cargo.toml:\n  aft-edit dep version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  aft-github dep version: {current} → {version}",
-                f"crates/aft-shell/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-shell/Cargo.toml:\n  aft-github dep version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  aft-shell dep version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  aft-base dep version: {current} → {version}",
-                f"crates/aft-tools/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-tools/Cargo.toml:\n  aft-engine dep version: ={current} → ={version}",
-                f"crates/aft-subc/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-subc/Cargo.toml:\n  aft-tools dep version: ={current} → ={version}",
-                f"crates/aft/Cargo.toml:\n  aft-engine dep version: ={current} → ={version}",
-                f"crates/aft/Cargo.toml:\n  aft-subc dep version: ={current} → ={version}",
+                f"{Path('crates/aft-tools/Cargo.toml')}:\n  version: {current} → {version}",
+                f"  aft-engine dep version: ={current} → ={version}",
+                f"  github-alias dep version: 0.74.0 → {version}",
             ):
                 self.assertIn(change, dry_run)
             self.assertNotIn("WARNING:", dry_run)
@@ -597,21 +758,29 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                        if path.read_bytes() != original}
             rejected = {path for path in changed if Path(path).name not in VERSION_FILE_NAMES}
             self.assertEqual(rejected, set(), "retry guard rejects version-sync changes")
-            for crate in crates:
-                manifest = tomllib.loads((fixture / "crates" / crate / "Cargo.toml").read_text())
-                self.assertEqual(manifest["package"]["version"], version, crate)
-                for table in ("dependencies", "dev-dependencies", "build-dependencies"):
-                    for name, spec in manifest.get(table, {}).items():
-                        if isinstance(spec, dict) and "path" in spec:
-                            exact = name in {"aft-engine", "aft-tools", "aft-subc"}
-                            expected = f"={version}" if exact else version
-                            self.assertEqual(spec["version"], expected, f"{crate}: {table}.{name}")
+            previous = {path: tomllib.loads(original.decode()) for path, original in zip(manifests, before)}
+            releasable = {path.parent.resolve() for path, manifest in previous.items()
+                          if "package" in manifest and manifest["package"].get("publish") is not False}
+            for path, expected in previous.items():
+                if path.parent.resolve() in releasable:
+                    expected["package"]["version"] = version
+                for section in (expected, expected.get("workspace", {}), *expected.get("target", {}).values()):
+                    for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+                        for name, spec in section.get(kind, {}).items():
+                            if isinstance(spec, dict) and "path" in spec and "version" in spec:
+                                if (path.parent / spec["path"]).resolve() in releasable:
+                                    exact = name in {"aft-engine", "aft-tools", "aft-subc", "inspect-alias"}
+                                    spec["version"] = f"={version}" if exact else version
+                with self.subTest(manifest=path.relative_to(fixture)):
+                    self.assertEqual(tomllib.loads(path.read_text()), expected)
 
 
 class ReleaseRehearsalWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.workflow = parser.parse_workflow(str(ROOT / ".github/workflows/release.yml"))
         self.jobs = self.workflow["jobs"]
+        self.macos = parser.parse_workflow(str(ROOT / ".github/workflows/_release-macos.yml"))
+        self.runner_jobs = {name: job for name, job in self.jobs.items() if name != "build-macos"} | self.macos["jobs"]
         self.rehearsal = self.jobs["rehearse-publish"]
 
     def test_nightly_reuses_dispatch_builds_without_the_tag_ci_gate(self):
@@ -621,23 +790,92 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         self.assertEqual(self.jobs["gate"]["if"], "github.event_name == 'push'")
         self.assertEqual(
             self.rehearsal["if"],
-            "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'",
+            "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && "
+            "needs.build-macos.outputs.darwin_arm64_hold_granted == 'true' && "
+            "needs.build-macos.outputs.darwin_x64_hold_granted == 'true'",
         )
         required = {name for name in self.jobs if name.startswith(("build-", "e2e-"))}
         self.assertEqual(set(self.rehearsal["needs"]), required)
         self.assertNotIn("gate", self.rehearsal["needs"])
         windows_jobs = {"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"}
         self.assertTrue(windows_jobs <= required)
+        self.assertIn("build-macos", required)
         for name in required:
             with self.subTest(job=name):
-                self.assertNotIn("if", self.jobs[name])
-                self.assertNotIn("continue-on-error", self.jobs[name])
+                job = self.jobs[name]
+                if name not in ("e2e-darwin-arm64", "build-macos"):
+                    self.assertNotIn("if", job)
+                if name != "build-macos":
+                    self.assertNotIn("mac-mini-window", job.get("needs", ()))
+                self.assertNotIn("continue-on-error", job)
         self.assertEqual(self.rehearsal["permissions"], {"contents": "read", "actions": "read"})
         self.assertNotIn("secrets.", json.dumps(self.rehearsal))
 
+    def test_reusable_macos_builds_keep_the_release_environment_and_permissions(self):
+        self.assertEqual(self.macos["env"], self.workflow["env"])
+        self.assertEqual(self.macos["env"]["AFT_BUILD_GIT_SHA"], "${{ github.sha }}")
+        self.assertEqual(self.macos["permissions"], self.workflow["permissions"])
+        self.assertEqual(self.jobs["build-macos"]["permissions"], self.workflow["permissions"] | {"actions": "read"})
+        self.assertEqual(self.macos["jobs"]["build-darwin-arm64"]["permissions"], {"contents": "read", "actions": "read"})
+        self.assertNotIn("permissions", self.macos["jobs"]["build-darwin-x64"])
+
+    def test_reusable_macos_builds_forward_the_toolchain_and_both_holds(self):
+        outputs = self.macos["on"]["workflow_call"]["outputs"]
+        self.assertEqual({name: output["value"] for name, output in outputs.items()}, {
+            "rust_version": "${{ jobs.build-darwin-arm64.outputs.rust_version }}",
+            "darwin_arm64_hold_granted": "${{ jobs.build-darwin-arm64.outputs.hold_granted }}",
+            "darwin_x64_hold_granted": "${{ jobs.build-darwin-x64.outputs.hold_granted }}",
+        })
+
+    def test_scheduled_mac_hold_skips_after_0600_or_if_the_grant_has_not_arrived(self):
+        spec = importlib.util.spec_from_file_location("ci_mac_hold", ROOT / "scripts/ci/macos-hold.py")
+        hold = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hold)
+        cutoff = datetime(2026, 9, 1, 6, tzinfo=timezone.utc)
+        cases = (
+            ("schedule", cutoff, False, False),
+            ("schedule", cutoff - timedelta(seconds=1), False, True),
+            ("schedule", cutoff - timedelta(seconds=1), True, True),
+            ("push", cutoff, True, True),
+            ("workflow_dispatch", cutoff, True, True),
+        )
+        for event, start, expect_grant, expect_request in cases:
+            with self.subTest(event=event, start=start), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                now = start
+                wait_durations = []
+                env = dict(GITHUB_EVENT_NAME=event, GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1",
+                           GITHUB_JOB="build-darwin-arm64", GITHUB_OUTPUT=str(root / "output"),
+                           GITHUB_STEP_SUMMARY=str(root / "summary"))
+
+                def sleep(seconds):
+                    nonlocal now
+                    self.assertTrue((root / "hold.json").exists())
+                    wait_durations.append(seconds)
+                    now += timedelta(seconds=seconds)
+
+                with (
+                    mock.patch.dict(os.environ, env),
+                    mock.patch.object(sys, "argv", ["macos-hold.py", "acquire", "--release-window"]),
+                    mock.patch.object(hold.protocol, "HOLD_DIR", root),
+                    mock.patch.object(hold.protocol, "GRANT_DIR", root),
+                    mock.patch.object(hold.protocol, "utcnow", lambda: now),
+                    mock.patch.object(hold.protocol.time, "sleep", sleep),
+                    mock.patch.object(hold.protocol.Hold, "granted", return_value=expect_grant),
+                    mock.patch.object(hold.protocol.Hold, "request", autospec=True,
+                                      side_effect=hold.protocol.Hold.request) as request,
+                ):
+                    self.assertEqual(hold.main(), 0)
+                    self.assertEqual(request.call_count, int(expect_request))
+
+                self.assertEqual((root / "output").read_text(), f"granted={str(expect_grant).lower()}\n")
+                self.assertEqual((root / "hold.json").exists(), expect_grant)
+                self.assertEqual(wait_durations, [1.0] if expect_request and not expect_grant else [])
+                self.assertEqual((root / "summary").exists(), not expect_grant)
+
     def test_schedule_and_dispatch_skip_every_external_publication_step(self):
         external_jobs = set()
-        for name, job in self.jobs.items():
+        for name, job in self.runner_jobs.items():
             for step in release_steps(job):
                 run = step.get("run", "")
                 publishes = any(
@@ -654,7 +892,7 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         self.assertEqual(external_jobs, {"publish-crates", "publish-npm", "github-release", "discord-announce"})
 
     def test_all_jobs_have_explicit_budgets_and_builds_have_measured_headroom(self):
-        for name, job in self.jobs.items():
+        for name, job in self.runner_jobs.items():
             with self.subTest(job=name):
                 self.assertGreater(int(job["timeout-minutes"]), 0)
                 self.assertLessEqual(int(job["timeout-minutes"]), 360)
@@ -666,13 +904,13 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         }
         for platform, minutes in peaks.items():
             with self.subTest(platform=platform):
-                job = self.jobs[f"build-{platform}"]
+                job = self.runner_jobs[f"build-{platform}"]
                 self.assertGreaterEqual(int(job["timeout-minutes"]), 2 * minutes)
 
     def test_scheduled_internal_transfers_have_short_retention(self):
         uploads = []
-        for job in self.jobs.values():
-            if "github.event_name == 'push'" in job.get("if", ""):
+        for name, job in self.runner_jobs.items():
+            if name not in self.macos["jobs"] and "github.event_name == 'push'" in job.get("if", ""):
                 continue
             uploads.extend(step for step in release_steps(job) if step.get("uses") == "actions/upload-artifact@v4")
         self.assertGreater(len(uploads), 0)
@@ -717,10 +955,10 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         run = commands(self.rehearsal)
         self.assertIn("bun run --cwd packages/aft-bridge build", run)
         self.assertIn("bun run --filter '*' build", run)
-        self.assertIn("node scripts/validate-packages.mjs", run)
+        self.assertIn("node scripts/validate-packages.mjs --check-windows-packs", run)
         self.assertIn("--candidate --require-platform-artifacts", run)
         pack = next(step["run"] for step in self.rehearsal["steps"] if step.get("name") == "Rehearse every npm package")
-        expected = [f"./packages/npm/{platform}" for platform in PLATFORMS]
+        expected = [f"./packages/npm/{platform}" for platform in PLATFORMS if not platform.startswith("win32-")]
         expected += [f"./packages/{package}" for package in ("aft-bridge", "opencode-plugin", "pi-plugin", "aft-cli")]
         # Execute the actual loops with a shell function instead of calling npm.
         result = subprocess.run(["bash", "-e", "-c", 'npm() { printf "%s %s %s\\n" "$1" "$2" "$3"; };\n' + pack], capture_output=True, text=True)
@@ -733,31 +971,18 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
             self.assertIn(f"cross build --release --target {target}", commands(job))
             cross = next(step for step in job["steps"] if step.get("name") == "Install cross")
             self.assertEqual(cross["with"]["tool"], "cross@0.2.5")
-        script = inline_python(self.rehearsal, "Audit Linux glibc floor")
-        below_floor = "  1: 0 0 FUNC GLOBAL DEFAULT UND f@GLIBC_2.2.5\n  2: 0 0 FUNC GLOBAL DEFAULT UND g@GLIBC_2.23"
-        with mock.patch("subprocess.check_output", side_effect=[below_floor, below_floor]) as readelf:
-            exec(script, {})
-        self.assertEqual(readelf.call_args_list, [
-            mock.call(["readelf", "--dyn-syms", "--wide", f"packages/npm/{platform}/bin/aft"], text=True)
-            for platform in ("linux-x64", "linux-arm64")
-        ])
+        steps = {step.get("name"): step.get("run") for step in self.rehearsal["steps"]}
+        self.assertEqual(
+            steps["Audit Linux glibc floor"],
+            "python3 scripts/check-glibc-floor.py packages/npm/linux-x64/bin/aft packages/npm/linux-arm64/bin/aft",
+        )
 
-    def test_glibc_audit_rejects_above_floor_on_either_architecture_and_empty_symbols(self):
-        script = inline_python(self.rehearsal, "Audit Linux glibc floor")
-        good = "  1: 0 0 FUNC GLOBAL DEFAULT UND f@GLIBC_2.23"
-        for index, platform in enumerate(("linux-x64", "linux-arm64")):
-            for version in ("2.24", "2.28", "2.100", "PRIVATE"):
-                with self.subTest(platform=platform, version=version):
-                    outputs = [good] * index + [f"  1: 0 0 FUNC GLOBAL DEFAULT UND statx@GLIBC_{version}"]
-                    with mock.patch("subprocess.check_output", side_effect=outputs):
-                        with self.assertRaisesRegex(SystemExit, f"{platform} requires GLIBC_{version}"):
-                            exec(script, {})
-        with mock.patch("subprocess.check_output", return_value=""):
-            with self.assertRaisesRegex(SystemExit, "no required GLIBC versions"):
-                exec(script, {})
-        with mock.patch("subprocess.check_output", side_effect=subprocess.CalledProcessError(1, "readelf")):
-            with self.assertRaises(subprocess.CalledProcessError):
-                exec(script, {})
+    def test_glibc_audit_reuses_the_normal_linux_tests_binary(self):
+        unit = parser.parse_workflow(str(ROOT / ".github/workflows/_unit-suite.yml"))
+        steps = unit["jobs"]["unit-linux"]["steps"]
+        index = next(i for i, step in enumerate(steps) if step.get("name") == "Check Linux glibc imports")
+        self.assertEqual(steps[index - 1]["run"], "cargo build --features wasm-grammars -p agent-file-tools")
+        self.assertEqual(steps[index]["run"], "python3 scripts/check-glibc-floor.py --native-ci target/debug/aft")
 
     def test_crate_size_check_accepts_small_archives_and_rejects_limit_or_missing_crates(self):
         script = inline_python(self.rehearsal, "Check packaged crate sizes")
@@ -779,7 +1004,7 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "must require aft-engine =" + re.escape(REHEARSAL_VERSION)):
                     exec(script, {})
                 write_rehearsal_crate(upper)
-                for name in ("agent-file-tools", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-engine", "aft-tools", "aft-subc"):
+                for name in ("agent-file-tools", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc"):
                     archive = next(file for file in files if file.name.startswith(name + "-"))
                     for size in (10 * 1024 * 1024, 10 * 1024 * 1024 + 1):
                         with self.subTest(package=name, size=size):
@@ -830,14 +1055,18 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         self.assertEqual(job["if"], TAG_PUBLISH_GUARD)
         self.assertNotIn("needs", job)
         self.assertEqual(job["permissions"]["actions"], "write")
-        self.assertGreater(int(job["timeout-minutes"]), max(int(self.jobs[f"build-{platform}"]["timeout-minutes"]) for platform in PLATFORMS))
+        self.assertGreater(int(job["timeout-minutes"]), max(int(self.runner_jobs[f"build-{platform}"]["timeout-minutes"]) for platform in PLATFORMS))
         self.assertEqual(job["steps"][0]["env"]["GH_TOKEN"], "${{ github.token }}")
         script = inline_python(job, "Watch builds and cancel on failure")
         environment = {"GITHUB_REPOSITORY": "cortexkit/aft", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}
-        for conclusion in ("failure", "timed_out", "cancelled"):
-            with self.subTest(conclusion=conclusion):
+        for build_name, conclusion in (
+            ("Build macOS / Build macOS ARM64", "failure"),
+            ("Build macOS / Build macOS x64", "timed_out"),
+            ("Build Linux x64", "cancelled"),
+        ):
+            with self.subTest(build=build_name, conclusion=conclusion):
                 pages = [{"jobs": [
-                    {"name": "Build Linux x64", "status": "completed", "conclusion": conclusion},
+                    {"name": build_name, "status": "completed", "conclusion": conclusion},
                     {"name": "Build Windows ARM64", "status": "in_progress", "conclusion": None},
                 ]}]
                 with mock.patch.dict(os.environ, environment), \
@@ -846,26 +1075,64 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
                      mock.patch("builtins.print"):
                     namespace = {}
                     exec(script, namespace)
-                self.assertEqual(namespace["build_names"], {job["name"] for name, job in self.jobs.items() if name.startswith("build-")})
+                self.assertEqual(namespace["build_names"], set(self.build_api_names()))
                 self.assertIn("repos/cortexkit/aft/actions/runs/123/attempts/2/jobs?per_page=100", api.call_args.args[0])
                 self.assertIn("--paginate", api.call_args.args[0])
                 cancel.assert_called_once_with(["gh", "run", "cancel", "123", "--repo", "cortexkit/aft"], check=True)
                 sleep.assert_not_called()
 
+    def build_api_names(self):
+        # The Actions jobs API prefixes a called job with the caller job name.
+        caller_name = self.jobs["build-macos"]["name"]
+        return [
+            f"{caller_name} / {job['name']}" if name in self.macos["jobs"] else job["name"]
+            for name, job in self.runner_jobs.items() if name.startswith("build-")
+        ]
+
     def test_tag_canceller_waits_for_all_builds_and_exits_on_success(self):
         script = inline_python(self.jobs["cancel-failed-tag-builds"], "Watch builds and cancel on failure")
         environment = {"GITHUB_REPOSITORY": "cortexkit/aft", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}
         complete = [
-            {"name": job["name"], "status": "completed", "conclusion": "success"}
-            for name, job in self.jobs.items() if name.startswith("build-")
+            {"name": name, "status": "completed", "conclusion": "success"}
+            for name in self.build_api_names()
         ]
-        pending = json.dumps([{"jobs": complete[:1]}])
+        pending = json.dumps([{"jobs": complete[:-1]}])
         done = json.dumps([{"jobs": complete[:3]}, {"jobs": complete[3:]}])
         with mock.patch.dict(os.environ, environment), \
              mock.patch("subprocess.check_output", side_effect=[pending, done]), \
              mock.patch("subprocess.run") as cancel, mock.patch("time.sleep") as sleep:
             exec(script, {})
         sleep.assert_called_once_with(30)
+        cancel.assert_not_called()
+
+    def test_tag_canceller_retries_failed_reads_and_still_cancels_after_one(self):
+        script = inline_python(self.jobs["cancel-failed-tag-builds"], "Watch builds and cancel on failure")
+        environment = {"GITHUB_REPOSITORY": "cortexkit/aft", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}
+        api_error = subprocess.CalledProcessError(1, ["gh", "api"])
+        failed = json.dumps([{"jobs": [{"name": "Build Linux x64", "status": "completed", "conclusion": "failure"}]}])
+        with mock.patch.dict(os.environ, environment), \
+             mock.patch("subprocess.check_output", side_effect=[api_error, "not json", failed]), \
+             mock.patch("subprocess.run") as cancel, mock.patch("time.sleep") as sleep, \
+             mock.patch("builtins.print"):
+            exec(script, {})
+        self.assertEqual(sleep.call_count, 2)
+        cancel.assert_called_once_with(["gh", "run", "cancel", "123", "--repo", "cortexkit/aft"], check=True)
+
+    def test_tag_canceller_fails_after_ten_consecutive_misses_and_a_success_resets_the_count(self):
+        script = inline_python(self.jobs["cancel-failed-tag-builds"], "Watch builds and cancel on failure")
+        environment = {"GITHUB_REPOSITORY": "cortexkit/aft", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}
+        api_error = subprocess.CalledProcessError(1, ["gh", "api"])
+        pending = json.dumps([{"jobs": [{"name": "Build Linux x64", "status": "in_progress", "conclusion": None}]}])
+        # Nine misses, one good poll, then ten more misses: only the last run of
+        # ten in a row fails the job.
+        reads = [api_error] * 9 + [pending] + [api_error] * 10
+        with mock.patch.dict(os.environ, environment), \
+             mock.patch("subprocess.check_output", side_effect=reads) as api, \
+             mock.patch("subprocess.run") as cancel, mock.patch("time.sleep"), \
+             mock.patch("builtins.print"):
+            with self.assertRaises(subprocess.CalledProcessError):
+                exec(script, {})
+        self.assertEqual(api.call_count, 20)
         cancel.assert_not_called()
 
 

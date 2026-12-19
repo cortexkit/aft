@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, mock, spyOn, test } from "bun:test";
 import { Effect, Exit, PubSub, Scope, Stream } from "effect";
 
 import { sessionBgStates, trackBgTask } from "../bg-notifications.js";
@@ -21,6 +21,7 @@ import {
   registerV2SessionLifecycle,
   trackV2BackgroundTask,
   trackV2Watch,
+  v2SessionDeleted,
   v2StopEpoch,
   v2SubagentStopped,
   v2WatchWakeAllowed,
@@ -655,6 +656,37 @@ test("V2 completion arriving after session deletion creates no session state and
     consumer.dispose();
     __resetV2WakeRoutesForTests();
     await Effect.runPromise(Scope.close(scope, Exit.void));
+    sessionBgStates.clear();
+  }
+});
+
+test("V2 still-running push after session deletion creates no state or status", async () => {
+  const r = await rig();
+  const synthetic = mock(() => Effect.succeed({ id: "status" }));
+  Object.assign(r.host.session, { synthetic });
+  const consumer = createV2RuntimeConsumer(r.host as never);
+  const bridge = { getCwd: () => process.cwd(), send: async () => ({ success: true }) };
+  try {
+    consumer.registerSession?.("child");
+    await r.event("session.deleted");
+    expect(v2SessionDeleted(r.host, "child")).toBe(true);
+
+    await consumer.bridgeOptions.onBashLongRunning?.(
+      {
+        type: "bash_long_running",
+        session_id: "child",
+        task_id: "bash-late-status",
+        command: "sleep 60",
+        elapsed_ms: 45_000,
+      },
+      bridge as never,
+    );
+
+    expect(sessionBgStates.has("child")).toBe(false);
+    expect(synthetic).not.toHaveBeenCalled();
+  } finally {
+    consumer.dispose();
+    await r.close();
     sessionBgStates.clear();
   }
 });

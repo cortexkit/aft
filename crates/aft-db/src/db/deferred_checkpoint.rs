@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 use rusqlite::OpenFlags;
 
 use super::file_identity::{self, FileIdentity};
-use super::lifecycle::{CheckpointStats, SqliteStore, TrackedConnection, WalCheckpointMode};
+use super::lifecycle::{
+    CheckpointStats, SqliteStore, TrackedConnection, WalCheckpointMode, WalCheckpointResult,
+};
 use crate::write_ledger::Domain as WriteDomain;
 
 pub(crate) struct Request {
@@ -134,44 +136,61 @@ pub fn register_shared(pool: &Arc<Mutex<TrackedConnection>>) {
         let Some(_resident) = weak.upgrade() else {
             return true;
         };
-        let finished = checkpoint_shared(&path, identity, &stats);
-        feedback(finished);
+        let ticket = feedback.begin();
+        let (finished, result) = checkpoint_shared(&path, identity, &stats);
+        #[cfg(any(test, feature = "test-support"))]
+        test_hooks::wait_before_feedback(&path);
+        feedback.finish(ticket, finished, result);
         finished
     }));
 }
 
-fn checkpoint_shared(path: &Path, identity: FileIdentity, stats: &CheckpointStats) -> bool {
-    let connection = {
-        // Opening and the checks before it are serialized with AFT's own
-        // database removals and replacements.
-        let _guard = file_identity::filesystem_guard();
-        // A different file at the same path (the database was deleted and
-        // recreated) would share SQLite's per-path WAL-index with the file
-        // the asking connection still has open; opening it would truncate
-        // the index under that connection.
-        if file_identity::identity_of(path) != Some(identity) {
-            return true;
-        }
-        // Never be the only connection: there is no live WAL to checkpoint,
-        // and closing the last connection runs SQLite's own checkpoint.
-        if file_identity::open_connections(path) == 0 {
-            return true;
-        }
-        // No SQLITE_OPEN_CREATE: a database removed since the request is
-        // left removed.
-        match TrackedConnection::open_path_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            SqliteStore::AftDb,
-        ) {
-            Ok(connection) => connection,
-            Err(error) => {
-                crate::slog_warn!(
-                    "deferred WAL checkpoint of {} skipped: {error}",
-                    path.display()
-                );
-                return false;
-            }
+fn open_shared_checkpoint_connection(
+    path: &Path,
+    identity: FileIdentity,
+) -> rusqlite::Result<Option<TrackedConnection>> {
+    // Opening and the checks before it are serialized with AFT's own
+    // database removals and replacements.
+    let _guard = file_identity::filesystem_guard();
+    // A different file at the same path (the database was deleted and
+    // recreated) would share SQLite's per-path WAL-index with the file
+    // the asking connection still has open; opening it would truncate
+    // the index under that connection.
+    if file_identity::identity_of(path) != Some(identity) {
+        return Ok(None);
+    }
+    // Never be the only connection: there is no live WAL to checkpoint,
+    // and closing the last connection runs SQLite's own checkpoint.
+    if file_identity::open_connections(path) == 0 {
+        return Ok(None);
+    }
+    // No SQLITE_OPEN_CREATE: a database removed since the request is
+    // left removed.
+    TrackedConnection::open_path_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        SqliteStore::AftDb,
+    )
+    .map(Some)
+}
+
+/// Returns whether the WAL is fully backfilled (or there is nothing to do),
+/// plus SQLite's result triple when a checkpoint actually ran, so the resident
+/// connection can record how far the WAL was backfilled.
+fn checkpoint_shared(
+    path: &Path,
+    identity: FileIdentity,
+    stats: &CheckpointStats,
+) -> (bool, Option<WalCheckpointResult>) {
+    let connection = match open_shared_checkpoint_connection(path, identity) {
+        Ok(Some(connection)) => connection,
+        Ok(None) => return (true, None),
+        Err(error) => {
+            crate::slog_warn!(
+                "deferred WAL checkpoint of {} skipped: {error}",
+                path.display()
+            );
+            return (false, None);
         }
     };
     #[cfg(any(test, feature = "test-support"))]
@@ -183,17 +202,20 @@ fn checkpoint_shared(path: &Path, identity: FileIdentity, stats: &CheckpointStat
             "deferred WAL checkpoint of {} skipped: {error}",
             path.display()
         );
-        return false;
+        return (false, None);
     }
     stats.record(Duration::ZERO);
     match connection.checkpoint_wal_as(WalCheckpointMode::Passive, WriteDomain::AftDb) {
-        Ok(result) => result.busy == 0 && result.checkpointed_frames >= result.log_frames,
+        Ok(result) => (
+            result.busy == 0 && result.checkpointed_frames >= result.log_frames,
+            Some(result),
+        ),
         Err(error) => {
             crate::slog_warn!(
                 "deferred WAL checkpoint of {} failed: {error}",
                 path.display()
             );
-            false
+            (false, None)
         }
     }
 }
@@ -256,6 +278,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_checkpoint_sqlite_sync_pragmas() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aft.db");
+        let _resident = crate::db::open(&path).unwrap();
+        let identity = file_identity::identity_of(&path).unwrap();
+        let conn = open_shared_checkpoint_connection(&path, identity)
+            .unwrap()
+            .unwrap();
+        assert_eq!(file_identity::open_connections(&path), 2);
+        for (pragma, expected) in [
+            ("checkpoint_fullfsync", i64::from(cfg!(target_os = "macos"))),
+            ("fullfsync", 0),
+        ] {
+            let actual: i64 = conn
+                .pragma_query_value(None, pragma, |row| row.get(0))
+                .unwrap();
+            assert_eq!(actual, expected, "{pragma}");
+        }
+    }
+
+    #[test]
     fn shared_checkpoint_skips_unowned_replaced_and_removed_databases() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("aft.db");
@@ -266,17 +309,20 @@ mod tests {
         let other_identity = file_identity::identity_of(&replacement_path).unwrap();
         let stats = resident.checkpoint_stats();
         assert_ne!(identity, other_identity);
-        assert!(checkpoint_shared(&path, other_identity, &stats));
+        assert_eq!(
+            checkpoint_shared(&path, other_identity, &stats),
+            (true, None)
+        );
         assert_eq!(file_identity::open_connections(&path), 1);
         drop(resident);
-        assert!(checkpoint_shared(&path, identity, &stats));
+        assert_eq!(checkpoint_shared(&path, identity, &stats), (true, None));
         assert_eq!(file_identity::open_connections(&path), 0);
         drop(replacement);
         std::fs::remove_file(&path).unwrap();
         std::fs::rename(&replacement_path, &path).unwrap();
-        assert!(checkpoint_shared(&path, identity, &stats));
+        assert_eq!(checkpoint_shared(&path, identity, &stats), (true, None));
         std::fs::remove_file(&path).unwrap();
-        assert!(checkpoint_shared(&path, identity, &stats));
+        assert_eq!(checkpoint_shared(&path, identity, &stats), (true, None));
         assert!(
             !path.exists(),
             "a checkpoint request recreated a removed database"
@@ -302,6 +348,14 @@ pub mod test_hooks {
         finished: HashMap<PathBuf, u64>,
         gate_closed: bool,
         gate_path: PathBuf,
+        // Whether the closed gate holds the worker after SQLite returned its
+        // checkpoint result instead of before checkpoint I/O.
+        gate_after_result: bool,
+        // Bumped each time a gate closes. A worker held by an earlier gate
+        // leaves once that gate opens, even if a later test closes a gate for
+        // another database before the worker wakes, and it is not counted as
+        // held by the later gate.
+        gate_epoch: u64,
         waiting_at_gate: u64,
     }
 
@@ -331,18 +385,30 @@ pub mod test_hooks {
     }
 
     pub(super) fn wait_at_gate(path: &Path) {
+        wait_at(path, false);
+    }
+
+    pub(super) fn wait_before_feedback(path: &Path) {
+        wait_at(path, true);
+    }
+
+    fn wait_at(path: &Path, after_result: bool) {
         let path = key(path);
         let (lock, changed) = state();
         let mut state = lock.lock().unwrap();
-        if !state.gate_closed || state.gate_path != path {
+        if !state.gate_closed || state.gate_path != path || state.gate_after_result != after_result
+        {
             return;
         }
+        let epoch = state.gate_epoch;
         state.waiting_at_gate += 1;
         changed.notify_all();
-        while state.gate_closed {
+        while state.gate_closed && state.gate_epoch == epoch {
             state = changed.wait(state).unwrap();
         }
-        state.waiting_at_gate -= 1;
+        if state.gate_epoch == epoch {
+            state.waiting_at_gate -= 1;
+        }
     }
 
     pub struct Gate {
@@ -358,14 +424,29 @@ pub mod test_hooks {
     /// Hold this database's checkpoint before I/O, but after a shared worker
     /// opens its temporary handle. Unrelated stores remain free to drain.
     pub fn close_gate(path: &Path) -> Gate {
+        close_gate_at(path, false)
+    }
+
+    /// Hold this database's shared checkpoint after SQLite returned its result
+    /// but before the result is reported to the resident connection, so a test
+    /// can commit in between.
+    pub fn close_feedback_gate(path: &Path) -> Gate {
+        close_gate_at(path, true)
+    }
+
+    fn close_gate_at(path: &Path, after_result: bool) -> Gate {
         static SERIAL: Mutex<()> = Mutex::new(());
         let serial = SERIAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (lock, _) = state();
+        let (lock, changed) = state();
         let mut state = lock.lock().unwrap();
+        state.gate_epoch += 1;
+        state.waiting_at_gate = 0;
         state.gate_closed = true;
         state.gate_path = key(path);
+        state.gate_after_result = after_result;
+        changed.notify_all();
         Gate { _serial: serial }
     }
 

@@ -1,0 +1,10 @@
+{
+  "repositories": [
+    {"repository": "neovim/neovim", "clone_url": "https://github.com/neovim/neovim.git", "default_branch": "master", "commit": "49b853fb327f5f6b5c1bdb38d2e3b8026a4124eb"},
+    {"repository": "cortexkit/aft", "clone_url": "https://github.com/cortexkit/aft.git", "default_branch": "main", "commit": "ea5431c1a4c8bce709a98c522587dee6989d0484"},
+    {"repository": "spring-projects/spring-framework", "clone_url": "https://github.com/spring-projects/spring-framework.git", "default_branch": "main", "commit": "fe00848be255db1455f0189d9ff28661f301be36"},
+    {"repository": "dotnet/runtime", "clone_url": "https://github.com/dotnet/runtime.git", "default_branch": "main", "commit": "60629d14374c56f1cb51819049ad1fa529307f8d"},
+    {"repository": "microsoft/vscode", "clone_url": "https://github.com/microsoft/vscode.git", "default_branch": "main", "commit": "0958016b2af9f09bb4257e0df4a95e2f90590f9f"},
+    {"repository": "openjdk/jdk", "clone_url": "https://github.com/openjdk/jdk.git", "default_branch": "master", "commit": "6c48f4ed707bf0b15f9b6098de30db8aae6fa40f"}
+  ]
+}

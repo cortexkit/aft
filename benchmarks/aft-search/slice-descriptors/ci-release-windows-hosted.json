@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Release workflow only: Windows release builds stay on GitHub-hosted runners; the narli rehearsal-window job and its edges are removed and the temporary comments state the hosted-runner fact. No search code changes."
+}

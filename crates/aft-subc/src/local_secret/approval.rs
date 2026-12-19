@@ -9,7 +9,8 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-use super::cards::{self, AuthorizationStamp, CardDb, OpenCard, PendingCard, Withdrawal};
+use super::cards::{self, AuthorizationStamp, CardDb, PendingCard, Withdrawal};
+use super::open_card::OpenCard;
 use super::refusal::{Program, Refusal};
 use super::rules::{self, GitOperation, RuleDuration, RuleKey};
 use super::sealed_text::SealedText;
@@ -21,11 +22,11 @@ use crate::secret::vault::{Material, SecretUseTransport};
 use crate::secret::wire::ApprovalRequest;
 use crate::secret::{SecretConsentRequest, SecretScope};
 
-use aft_base::local_secret::authorization::Authorization;
-use aft_base::local_secret::custody::{
+use aft_net::local_secret::authorization::Authorization;
+use aft_net::local_secret::custody::{
     validate_sudo_password, ApprovalFuture, Approved, Credential, PendingConsent, Result,
 };
-use aft_base::local_secret::operations::{
+use aft_net::local_secret::operations::{
     Consent, Context, CredentialHelper, GitRequest, SshKey, SshPassphraseRequest, SshSignRequest,
     SshSigner, SudoRequest,
 };
@@ -191,8 +192,7 @@ impl Broker {
 
     pub async fn sudo(&self, request: SudoRequest) -> Result<Approved<Material>> {
         validate_card_text(&self.context, Card::Sudo(&request))?;
-        aft_base::secret_proxy::protect_secret_process()
-            .map_err(|_| Refusal::SecretNotDelivered)?;
+        aft_net::secret_proxy::protect_secret_process().map_err(|_| Refusal::SecretNotDelivered)?;
         let wire = Request::sudo_password(
             &self.context.stamp,
             self.command(),

@@ -15,5 +15,8 @@ pub(crate) use aft_engine::data_layer::{
 
 pub mod trace_measure {
     pub use crate::trace_measure_run::run;
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub use aft_engine::data_layer::trace_measure::build as build_for_test;
     pub(crate) use aft_engine::data_layer::trace_measure::{build, Built};
 }

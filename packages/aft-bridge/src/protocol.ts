@@ -117,7 +117,12 @@ export interface BashLongRunningFrame {
   session_id: string;
   command: string;
   elapsed_ms: number;
+  remote_timing?: BashRemoteTiming;
 }
+
+export type BashRemoteTiming =
+  | { phase: "queued"; position?: number }
+  | { phase: "running"; queued_ms: number; running_ms: number };
 
 export interface PermissionAskFrame {
   type: "permission_ask";

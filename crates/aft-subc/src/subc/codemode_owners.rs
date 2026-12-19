@@ -244,7 +244,7 @@ fn key(parent: &ScopeParent) -> ScopeKey {
 pub(super) type Candidates = Vec<(RouteChannel, RouteIdentity)>;
 
 #[derive(Default)]
-pub(super) struct CallRead {
+pub struct CallRead {
     pub(super) owners: Option<Candidates>,
     pub(super) policies: Option<Result<codemode::SavedPolicies, ErrorBody>>,
 }

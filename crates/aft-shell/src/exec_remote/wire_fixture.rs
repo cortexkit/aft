@@ -118,6 +118,9 @@ pub enum AdmissionCancel {
     Refuse,
 }
 
+// Several scenarios are constructed only by Unix remote-bash tests, but
+// the same fixture interpreter also serves portable wire tests on Windows.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy)]
 pub enum Script {
     ReturnCapRefusal {
@@ -153,6 +156,7 @@ pub enum Script {
         terminal: fn() -> TerminalRecord,
         stderr: &'static str,
     },
+    CancelTerminalGap,
     CancelRefused,
     MissingTerminal,
     KnownRefused,
@@ -161,6 +165,12 @@ pub enum Script {
     Draining {
         refusals: u32,
         retry_after_ms: Option<u64>,
+    },
+    /// Accept a job into the queue, then refuse it when the runner drains.
+    /// Attaching or replaying its submission key reads the stored refusal.
+    QueuedThenDraining {
+        /// Hide submission keys on the second connection and refuse its run too.
+        unkeyed_retry: bool,
     },
     DiskFull {
         refusals: u32,
@@ -205,6 +215,8 @@ pub enum Script {
     CaptureCheckout {
         gated: bool,
     },
+    /// Signal the file read via `output_gate`, then wait to send Accepted.
+    CaptureCheckoutThenGate,
     /// A runner with a long queue: accepted at `position`, then queued for
     /// `queue` with no records, then one output record (it started), then
     /// after a further `run` it exits 0.
@@ -249,6 +261,7 @@ pub enum Script {
     PlacementCancelStallsWithOutput,
     AcceptedCancelStalls,
     AcceptedCancelStallsWithOutput,
+    AcceptedCancelWithGatedProof,
     GatedAdmissionBackstop {
         connect: bool,
         cancel: AdmissionCancel,
@@ -296,6 +309,10 @@ pub enum Script {
     /// past seq 0, so empty output stands in for the seqs before it. An
     /// attach replays the vector's records from the requested seq.
     ReturnVector(&'static str),
+    ReturnVectorAttach {
+        vector: &'static str,
+        terminal: fn(&mut TerminalRecord),
+    },
     /// Like `ReturnVector`, but the manifest echoes different workdir-relative
     /// paths and the terminal record lists changes relative to the checkout.
     ReturnVectorReporting {
@@ -408,12 +425,49 @@ fn motor_route_closed(epoch: u32) -> [Frame; 2] {
     [closing, goodbye]
 }
 
-#[rustfmt::skip]
 pub(super) async fn daemon_with_route_restart(
     script: Script,
     claims: &[&str],
     clients: usize,
     restart: Option<RouteRestart>,
+) -> Daemon {
+    daemon_with_options(script, claims, clients, restart, |_| None).await
+}
+
+#[cfg(test)]
+pub(super) async fn daemon_with_catalog_states(
+    states: (Option<&'static str>, Option<&'static str>),
+) -> Daemon {
+    daemon_with_options(
+        Script::Utf8,
+        &[super::client::CAPABILITY, SUBMISSION_KEY_CAPABILITY],
+        1,
+        None,
+        move |route_epoch| if route_epoch == 0 { states.0 } else { states.1 },
+    )
+    .await
+}
+
+#[cfg(all(test, unix))]
+pub(super) async fn daemon_with_catalog_sequence(states: &[&'static str]) -> Daemon {
+    let mut states = states.to_vec().into_iter();
+    daemon_with_options(
+        Script::Utf8,
+        &[super::client::CAPABILITY, SUBMISSION_KEY_CAPABILITY],
+        1,
+        Some(RouteRestart::AfterAccepted),
+        move |_| Some(states.next().expect("unexpected catalog read")),
+    )
+    .await
+}
+
+#[rustfmt::skip]
+async fn daemon_with_options(
+    script: Script,
+    claims: &[&str],
+    clients: usize,
+    restart: Option<RouteRestart>,
+    mut catalog_state: impl FnMut(u32) -> Option<&'static str> + Send + 'static,
 ) -> Daemon {
     use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -440,7 +494,8 @@ pub(super) async fn daemon_with_route_restart(
         let mut retry_cancels = 0;
         let mut attaches = 0;
         let mut submission: Option<Value> = None;
-        for _ in 0..clients {
+        for client_index in 0..clients {
+            let unkeyed_retry = matches!(script, Script::QueuedThenDraining { unkeyed_retry: true }) && client_index == 1;
             let (mut socket, _) = listener.accept().await.unwrap();
             server_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             subc_transport::authenticate_server(
@@ -502,8 +557,13 @@ pub(super) async fn daemon_with_route_restart(
                              route_closed = true;
                              warming = true;
                          }
-                         replies.push(reply(FrameType::Response, json!({"op":"catalog.list", "generation":1, "subc_ops":["catalog.list"],
-                             "modules":[{"module_id":"executor-picked-by-capability", "roles":[], "control_ops":[], "capabilities":{"provides":claims, "requires":[]}}]})));
+                           let provided = claims.iter().filter(|claim| !unkeyed_retry || claim.as_str() != SUBMISSION_KEY_CAPABILITY).collect::<Vec<_>>();
+                           let mut module = json!({"module_id":"executor-picked-by-capability", "roles":[], "control_ops":[], "capabilities":{"provides":provided, "requires":[]}});
+                           if let Some(state) = catalog_state(route_epoch) {
+                               module["state"] = json!(state);
+                               module["ready"] = json!(state == "running");
+                          }
+                          replies.push(reply(FrameType::Response, json!({"op":"catalog.list", "generation":1, "subc_ops":["catalog.list"], "modules":[module]})));
                      },
                     Some("route.open") if matches!(script, Script::GatedRoute) => {
                         let frame = reply(FrameType::Response, json!({"op":"route.open", "route_channel":40, "route_epoch":1}));
@@ -531,12 +591,16 @@ pub(super) async fn daemon_with_route_restart(
                          assert_eq!(header.epoch, route_epoch);
                      }
                      match body["method"].as_str().unwrap() {
-                        "exec.run" if matches!(script, Script::CaptureCheckout { .. }) => {
+                        "exec.run" if matches!(script, Script::CaptureCheckout { .. } | Script::CaptureCheckoutThenGate) => {
                             if matches!(script, Script::CaptureCheckout { gated: true }) {
                                 server_acceptance_gate.notified().await;
                             }
                             let root = Path::new(body["params"]["workspace_key"].as_str().unwrap());
                             let bytes = std::fs::read(root.join("tracked.txt")).unwrap();
+                            if matches!(script, Script::CaptureCheckoutThenGate) {
+                                server_output_gate.notify_one();
+                                server_acceptance_gate.notified().await;
+                            }
                             for record in [
                                 StreamRecord::Accepted(Accepted::new(id(), 1)),
                                 StreamRecord::Output(Output::new(0, OutputStream::Stdout, BytePayload(bytes))),
@@ -580,12 +644,18 @@ pub(super) async fn daemon_with_route_restart(
                             replies.push(reply(FrameType::StreamData, terminal));
                             replies.push(Frame::build_with_version(header.ver, FrameType::StreamEnd, header.flags, header.channel, header.epoch, header.corr, vec![]).unwrap());
                         }
-                        "exec.attach" if matches!(script, Script::ReturnVector(_)) => {
+                        "exec.attach" if matches!(script, Script::ReturnVector(_) | Script::ReturnVectorAttach { .. }) => {
                             // Replay the vector from the requested seq, as a
                             // runner that still keeps the job's files does.
-                            let Script::ReturnVector(name) = script else { unreachable!() };
+                            let name = match script {
+                                Script::ReturnVector(name) | Script::ReturnVectorAttach { vector: name, .. } => name,
+                                _ => unreachable!(),
+                            };
                             let from = body["params"]["from_seq"].as_u64().unwrap();
-                            for record in super::return_vector_fixture::return_vector_records(name) {
+                            for mut record in super::return_vector_fixture::return_vector_records(name) {
+                                if let (Script::ReturnVectorAttach { terminal, .. }, StreamRecord::Terminal(record)) = (script, &mut record) {
+                                    terminal(record);
+                                }
                                 let seq = match &record {
                                     StreamRecord::Accepted(_) => continue,
                                     StreamRecord::Started(started) => Some(started.seq),
@@ -659,6 +729,24 @@ pub(super) async fn daemon_with_route_restart(
                                 }));
                             }
                         }
+                        "exec.run" | "exec.attach" if matches!(script, Script::CancelTerminalGap) => {
+                            if body["method"] == "exec.run" {
+                                let accepted = StreamRecord::Accepted(Accepted::new(id(), 1));
+                                replies.push(reply(FrameType::StreamData, serde_json::to_value(accepted).unwrap()));
+                            } else {
+                                assert!(cancelled);
+                                attaches += 1;
+                                if attaches == 1 {
+                                    let output = StreamRecord::Output(Output::new(1, OutputStream::Stdout, BytePayload(b"B".to_vec())));
+                                    let terminal = StreamRecord::Terminal(TerminalRecord::new(id(), Outcome::OutcomeUnknown, 1, 0, 0).with_execution_ended());
+                                    replies.push(reply(FrameType::StreamData, serde_json::to_value(output).unwrap()));
+                                    replies.push(reply(FrameType::StreamData, serde_json::to_value(terminal).unwrap()));
+                                    replies.push(reply(FrameType::StreamEnd, Value::Null));
+                                } else {
+                                    replies.push(reply(FrameType::Error, json!({"code":"auth", "message":"host refused caller attach"})));
+                                }
+                            }
+                        }
                         "exec.attach" if matches!(script, Script::RestartRunning { .. }) => {
                             let Script::RestartRunning { auth_refusals, lost } = script else { unreachable!() };
                             attaches += 1;
@@ -696,15 +784,23 @@ pub(super) async fn daemon_with_route_restart(
                                 replies.push(reply(FrameType::StreamEnd, Value::Null));
                             }
                         }
-                         "exec.run" if matches!(script, Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput) => {
+                         "exec.run" if matches!(script, Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput | Script::AcceptedCancelWithGatedProof) => {
                              replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Accepted(Accepted::new(id(), 1))).unwrap()));
+                             if matches!(script, Script::AcceptedCancelWithGatedProof) {
+                                 replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Started(Started::new(0, 123, 1))).unwrap()));
+                             }
                          }
-                         "exec.attach" if matches!(script, Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput) => {
+                         "exec.attach" if matches!(script, Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput | Script::AcceptedCancelWithGatedProof) => {
                              assert_eq!(body["params"]["job_id"], id().to_string());
                              let output = matches!(script, Script::AcceptedCancelStallsWithOutput).then(|| {
                                  reply(FrameType::StreamData, serde_json::to_value(late_cancel_output()).unwrap())
                              });
-                             let terminal = TerminalRecord::new(id(), Outcome::Exit { code: 7 }, u64::from(output.is_some()), 0, 0).with_ran(Ran::Remote);
+                             let started = matches!(script, Script::AcceptedCancelWithGatedProof);
+                             let outcome = if started {
+                                 assert!(cancelled);
+                                 Outcome::Cancelled
+                             } else { Outcome::Exit { code: 7 } };
+                             let terminal = TerminalRecord::new(id(), outcome, u64::from(output.is_some() || started), 0, 0).with_ran(Ran::Remote);
                              let terminal = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(terminal)).unwrap());
                              let end = reply(FrameType::StreamEnd, Value::Null);
                              let writer = writer.clone();
@@ -884,6 +980,27 @@ pub(super) async fn daemon_with_route_restart(
                                     replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Output(Output::new(seq, OutputStream::Stdout, BytePayload(format!("line-{seq}\n").into_bytes())))).unwrap()));
                                 }
                                 replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(TerminalRecord::new(id(), Outcome::Exit { code: 0 }, 0, 0, 0))).unwrap()));
+                                replies.push(reply(FrameType::StreamEnd, Value::Null));
+                            } else if matches!(script, Script::QueuedThenDraining { .. }) {
+                                let request = &body["params"];
+                                let first = !attaching && runs == 1;
+                                let stored = attaching || submission.as_ref().is_some_and(|old| {
+                                    request["submission_key"].is_string() && old["submission_key"] == request["submission_key"]
+                                });
+                                let refused = first || stored || unkeyed_retry;
+                                let job = if first || stored { id() } else if unkeyed_retry { Uuid::from_bytes([0x77; 16]) } else { Uuid::from_bytes([0x88; 16]) };
+                                if first { submission = Some(request.clone()); }
+                                if !attaching {
+                                    replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Accepted(Accepted::new(job, 1).with_attached(stored))).unwrap()));
+                                }
+                                let record = if refused {
+                                    TerminalRecord::new(job, Outcome::RefusedBeforeStart { reason: RefusalReason::RunnerDraining }, 0, 100, 0)
+                                        .with_ran(Ran::None)
+                                        .with_refusal_detail("runner draining before queued command started")
+                                } else {
+                                    TerminalRecord::new(job, Outcome::Exit { code: 0 }, 1, 0, 0)
+                                };
+                                replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(record)).unwrap()));
                                 replies.push(reply(FrameType::StreamEnd, Value::Null));
                             } else if let Script::Submission { never_accepted, mismatch, always_unknown, disconnect } = script {
                                 let mut request = body["params"].clone();
@@ -1084,7 +1201,7 @@ pub(super) async fn daemon_with_route_restart(
                         _ => panic!("unexpected caller operation {body}"),
                     }
                 },
-                 FrameType::Cancel if matches!(script, Script::DetachSafeStages { .. } | Script::PlacementWait { .. } | Script::PlacementCancelStalls { .. } | Script::PlacementCancelStallsWithOutput | Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput | Script::GatedAdmissionBackstop { .. } | Script::AttachUntilCancelled) => {},
+                 FrameType::Cancel if matches!(script, Script::DetachSafeStages { .. } | Script::PlacementWait { .. } | Script::PlacementCancelStalls { .. } | Script::PlacementCancelStallsWithOutput | Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput | Script::AcceptedCancelWithGatedProof | Script::GatedAdmissionBackstop { .. } | Script::AttachUntilCancelled) => {},
                 FrameType::Cancel => {cancelled = true; stop.store(true,std::sync::atomic::Ordering::SeqCst);},
                 _ => {},
             }
@@ -1612,6 +1729,8 @@ pub enum OutageReplay {
     NotFound,
     Unknown,
     Close,
+    RejectedFrame,
+    RejectedFrameOnce,
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -1849,6 +1968,9 @@ async fn outage_daemon_with(
                                 }
                                 "exec.attach" => {
                                     assert_eq!(body["params"]["job_id"], id().to_string());
+                                    let reject_frame = matches!(replay, OutageReplay::RejectedFrame)
+                                        || (matches!(replay, OutageReplay::RejectedFrameOnce)
+                                            && log.lock().unwrap().iter().filter(|request| request["method"] == "exec.attach").count() == 1);
                                     if matches!(replay, OutageReplay::Close) {
                                         return;
                                     }
@@ -1858,6 +1980,9 @@ async fn outage_daemon_with(
                                         replies.push(frame_of(FrameType::StreamEnd, vec![]));
                                     } else if matches!(replay, OutageReplay::NotFound) {
                                         replies.push(reply(FrameType::Error, json!({"code":"job_not_found", "message":"job not found"})));
+                                    } else if reject_frame {
+                                        replies.push(frame_of(FrameType::StreamData, b"not JSON".to_vec()));
+                                        replies.push(frame_of(FrameType::StreamEnd, vec![]));
                                     } else if matches!(replay, OutageReplay::Queued | OutageReplay::QueuedWire(_) | OutageReplay::Silent) {
                                         // Attach need not replay Accepted. A queued job may send
                                         // only display progress, or stay quiet until it finishes.
@@ -1969,6 +2094,9 @@ async fn outage_daemon_with(
     }
 }
 
+// Unix remote-bash tests and the test-support bridge use these accessors.
+// Portable wire tests read the fields directly.
+#[cfg(any(unix, feature = "test-support"))]
 impl Daemon {
     pub fn connection(&self) -> &std::path::PathBuf {
         &self.connection
@@ -1990,6 +2118,9 @@ impl Daemon {
     }
 }
 
+// Test-only accessors for the outage fixture daemon. Only the test-support
+// bridge uses them; no test in this crate calls them directly.
+#[cfg(feature = "test-support")]
 impl OutageDaemon {
     pub fn connection(&self) -> &std::path::PathBuf {
         &self.connection

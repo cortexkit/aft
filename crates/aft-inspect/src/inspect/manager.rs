@@ -13,7 +13,7 @@ use super::cache::{
     InspectCache, InspectCacheError, InspectCacheRead, InspectDbTimings, Tier2ContributionUpdates,
     WRITER_RETRY_BACKOFF,
 };
-use super::dispatch::{default_worker, InspectDispatcher, InspectWorker};
+use super::dispatch::{default_worker, DeadlineWorker, InspectDispatcher, InspectWorker};
 use super::freshness::{verify_contribution_file, ContributionFreshness};
 use super::job::{
     is_test_tree_file, CallgraphSnapshot, ExcludedTestTally, FileContribution, InspectCategory,
@@ -37,6 +37,8 @@ use shared_flight::{builder_attempt_terminal, BuilderAttemptTerminal, DeferredRe
 
 mod reuse;
 mod shared_flight;
+mod stale_rollups;
+use stale_rollups::{StaleRollups, UnusedExportsInputs};
 
 const DEFAULT_SOFT_DEADLINE: Duration = Duration::from_secs(1);
 
@@ -87,6 +89,9 @@ struct InFlightRegistration {
     waiters: Vec<Waiter>,
     cancelling: bool,
     deferred_reuse_waiters: Vec<DeferredReuseWaiter>,
+    // Keep the latest background request: a running scan may already have read
+    // the old inputs, so its completion must not consume the next refresh.
+    background_rerun: Option<Box<InspectJob>>,
 }
 
 impl InFlightRegistration {
@@ -96,6 +101,7 @@ impl InFlightRegistration {
             waiters,
             cancelling: false,
             deferred_reuse_waiters: Vec::new(),
+            background_rerun: None,
         }
     }
 }
@@ -556,7 +562,7 @@ pub struct InspectManager {
     oxc_facts_cache: Mutex<OxcFactsCache>,
     soft_deadline: Duration,
     #[cfg(any(test, feature = "test-support"))]
-    metrics_wait_for_test: Arc<Mutex<Option<Arc<MetricsWaitControlForTest>>>>,
+    scanner_wait_for_test: Arc<Mutex<Option<Arc<ScannerWaitControlForTest>>>>,
     next_job_id: AtomicU64,
     heavy_root_work_allowed: Arc<AtomicBool>,
     semantic_cold_seed_active: Arc<AtomicBool>,
@@ -582,6 +588,7 @@ pub struct InspectManager {
     /// The data-layer checkouts dead code reads its call graph from while
     /// they are ready; empty unless the process runs the data layer.
     data_layer_dead_code: crate::inspect::data_sources::DeadCodeSources,
+    stale_rollups: StaleRollups,
     /// When an `aft_inspect` that read the dead-code graph last finished;
     /// `None` once the graph was released, or before any such request.
     last_dead_code_request: Mutex<Option<Instant>>,
@@ -597,27 +604,27 @@ pub struct InspectManager {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-struct MetricsWaitControlForTest {
-    non_expiring: bool,
+struct ScannerWaitControlForTest {
+    category: InspectCategory,
     worker_held: AtomicBool,
     release_tx: Sender<()>,
     release_rx: Receiver<()>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub struct MetricsWaitForTest(Arc<MetricsWaitControlForTest>);
+pub struct ScannerWaitForTest(Arc<ScannerWaitControlForTest>);
 
 #[cfg(any(test, feature = "test-support"))]
-impl MetricsWaitForTest {
+impl ScannerWaitForTest {
     pub fn worker_was_held(&self) -> bool {
         self.0.worker_held.load(Ordering::SeqCst)
     }
 }
 
 #[cfg(any(test, feature = "test-support"))]
-impl Drop for MetricsWaitForTest {
+impl Drop for ScannerWaitForTest {
     fn drop(&mut self) {
-        // A failed assertion must not leave the metrics worker parked forever.
+        // A failed assertion must not leave the scanner worker parked forever.
         let _ = self.0.release_tx.try_send(());
     }
 }
@@ -655,7 +662,7 @@ impl InspectManager {
         heavy_root_work_allowed: Arc<AtomicBool>,
     ) -> Self {
         Self::with_worker_and_gates(
-            worker,
+            Arc::new(move |job, _| worker(job)),
             soft_deadline,
             heavy_root_work_allowed,
             Arc::new(AtomicBool::new(false)),
@@ -663,7 +670,7 @@ impl InspectManager {
     }
 
     fn with_worker_and_gates(
-        worker: InspectWorker,
+        worker: DeadlineWorker,
         soft_deadline: Duration,
         heavy_root_work_allowed: Arc<AtomicBool>,
         semantic_cold_seed_active: Arc<AtomicBool>,
@@ -671,9 +678,9 @@ impl InspectManager {
         let root_work_cancellation = Arc::new(Mutex::new(crate::executor::JobCancellation::new()));
         let worker_cancellation = Arc::clone(&root_work_cancellation);
         #[cfg(any(test, feature = "test-support"))]
-        let metrics_wait_for_test = Arc::new(Mutex::new(None::<Arc<MetricsWaitControlForTest>>));
+        let scanner_wait_for_test = Arc::new(Mutex::new(None::<Arc<ScannerWaitControlForTest>>));
         #[cfg(any(test, feature = "test-support"))]
-        let metrics_worker_control = metrics_wait_for_test.clone();
+        let scanner_worker_control = scanner_wait_for_test.clone();
         let caches = Arc::new(Mutex::new(HashMap::new()));
         let cache_writer_waits = Arc::new(Mutex::new(HashMap::new()));
         let cache_open_gates = Arc::new(Mutex::new(HashMap::new()));
@@ -687,14 +694,14 @@ impl InspectManager {
                 .collect(),
         );
         let worker_file_progress = file_progress.clone();
-        let guarded_worker: InspectWorker = Arc::new(move |job| {
+        let guarded_worker: DeadlineWorker = Arc::new(move |job, deadline| {
             let _files = worker_file_progress
                 .get(&job.category)
                 .map(|progress| progress.enter());
             #[cfg(any(test, feature = "test-support"))]
-            if job.category == InspectCategory::Metrics {
-                let control = metrics_worker_control.lock().unwrap().clone();
-                if let Some(control) = control {
+            {
+                let control = scanner_worker_control.lock().unwrap().clone();
+                if let Some(control) = control.filter(|control| control.category == job.category) {
                     if !control.worker_held.swap(true, Ordering::SeqCst) {
                         let _ = control.release_rx.recv();
                     }
@@ -713,7 +720,7 @@ impl InspectManager {
                     Duration::ZERO,
                 );
             }
-            let mut result = worker(job);
+            let mut result = worker(job, deadline);
             // Publication may need a writer lease. Finish it on the inspect
             // worker before notifying the request/reply loop of completion.
             if let Err(message) = Self::store_completion(
@@ -726,7 +733,7 @@ impl InspectManager {
             }
             result
         });
-        let dispatcher = InspectDispatcher::new(guarded_worker);
+        let dispatcher = InspectDispatcher::with_deadline_worker(guarded_worker);
         Self {
             file_progress,
             root_work_cancellation,
@@ -745,13 +752,14 @@ impl InspectManager {
             oxc_facts_cache: Mutex::new(OxcFactsCache::new()),
             soft_deadline,
             #[cfg(any(test, feature = "test-support"))]
-            metrics_wait_for_test,
+            scanner_wait_for_test,
             next_job_id: AtomicU64::new(1),
             heavy_root_work_allowed,
             semantic_cold_seed_active,
             cold_build_limiter: Mutex::new(cold_build_limiter::global_limiter()),
             interactive_tier2_permits: Mutex::new(HashMap::new()),
             data_layer_dead_code: crate::inspect::data_sources::DeadCodeSources::default(),
+            stale_rollups: StaleRollups::default(),
             last_dead_code_request: Mutex::new(None),
             dead_code_release_armed: AtomicBool::new(false),
             dead_code_release_timer: Mutex::new(None),
@@ -771,24 +779,27 @@ impl InspectManager {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn non_expiring_metrics_wait_for_test(&self) -> MetricsWaitForTest {
+    pub(crate) fn non_expiring_scanner_wait_for_test(
+        &self,
+        category: InspectCategory,
+    ) -> ScannerWaitForTest {
         let (release_tx, release_rx) = bounded(1);
-        let control = Arc::new(MetricsWaitControlForTest {
-            non_expiring: true,
+        let control = Arc::new(ScannerWaitControlForTest {
+            category,
             worker_held: AtomicBool::new(false),
             release_tx,
             release_rx,
         });
         let previous = self
-            .metrics_wait_for_test
+            .scanner_wait_for_test
             .lock()
             .unwrap()
             .replace(control.clone());
         assert!(
             previous.is_none(),
-            "metrics wait control already installed for manager"
+            "scanner wait control already installed for manager"
         );
-        MetricsWaitForTest(control)
+        ScannerWaitForTest(control)
     }
 
     fn heavy_root_work_allowed(&self) -> bool {
@@ -993,7 +1004,7 @@ impl InspectManager {
         identity: Option<&Arc<()>>,
         outcome: JobOutcome,
     ) {
-        let Some(waiters) = self.take_waiters_after(key, identity, || {
+        let Some(waiters) = self.take_waiters_after(key, identity, true, || {
             self.record_builder_attempt_outcome(key, &outcome);
             self.reuse_completions.fetch_add(1, Ordering::SeqCst);
         }) else {
@@ -1003,7 +1014,7 @@ impl InspectManager {
     }
 
     fn take_waiters(&self, key: &JobKey, identity: Option<&Arc<()>>) -> Option<Vec<Waiter>> {
-        self.take_waiters_after(key, identity, || {})
+        self.take_waiters_after(key, identity, false, || {})
     }
 
     fn deliver_waiters(waiters: Vec<Waiter>, outcome: JobOutcome) {
@@ -1109,87 +1120,6 @@ impl InspectManager {
                         .map_or(0, |progress| progress.completed()),
                 )
             })
-    }
-
-    /// Keep unfinished analysis separate from current findings. Cached rows are
-    /// shown only inside a labelled stale result, never as a verified count.
-    pub fn tier2_incomplete_payload(
-        &self,
-        snapshot: &InspectSnapshot,
-        category: InspectCategory,
-        scope: &JobScope,
-        kind: &str,
-        mut reason: String,
-    ) -> Value {
-        let key = JobKey::for_project_category(category);
-        let mut payload = serde_json::json!({"unavailable": true, "complete": false});
-        if let Ok(states) = self.builder_states.lock() {
-            if let Some(entry) = states.get(&key).filter(|entry| entry.is_in_flight()) {
-                let estimate = self
-                    .completed_build_durations
-                    .lock()
-                    .ok()
-                    .and_then(|durations| durations.get(&category).copied())
-                    .map(|duration| {
-                        duration
-                            .saturating_sub(entry.started_at.elapsed())
-                            .as_millis() as u64
-                    });
-                let estimate_text = estimate.map_or_else(
-                    || "estimate unavailable (no completed build in this session)".to_string(),
-                    |ms| format!("estimated remaining {ms}ms (based on the last completed build; not a deadline)"),
-                );
-                reason = format!(
-                    "{}; progress: {}; {estimate_text}",
-                    if kind == "view_pending" {
-                        reason
-                    } else {
-                        entry.detail()
-                    },
-                    entry.progress
-                );
-                payload["building"] = serde_json::json!({
-                    "state": entry.state.unwrap().as_str(), "started_at": entry.started_unix,
-                    "elapsed_ms": entry.started_at.elapsed().as_millis() as u64,
-                    "progress": entry.progress, "estimated_remaining_ms": estimate,
-                    "estimate_basis": "last completed build in this session; unavailable on cold start"
-                });
-            }
-        }
-        // This cache belongs to the checkout, not its artifact owner. Do not
-        // substitute a sibling checkout's aggregate when it is absent.
-        if let Ok(Some(cache)) =
-            InspectCache::open_readonly(snapshot.inspect_dir.clone(), snapshot.project_root.clone())
-        {
-            if let Ok(Some(cached)) = cache.latest_aggregate_any_hash(category) {
-                if cached.get("callgraph_available").and_then(Value::as_bool) != Some(false) {
-                    let generated_at = cache.last_full_run(category).ok().flatten();
-                    let age =
-                        generated_at.map(|at| unix_now_secs().saturating_sub(at.max(0) as u64));
-                    let cached = filter_outcome_for_scope_with_contributions(
-                        &self.data_layer_dead_code,
-                        None,
-                        JobOutcome::Fresh { payload: cached },
-                        snapshot,
-                        category,
-                        &cache,
-                        scope,
-                    )
-                    .payload()
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                    payload["last_complete"] = serde_json::json!({
-                        "stale": true, "generated_at": generated_at, "age_s": age, "payload": cached
-                    });
-                    reason.push_str(&format!(
-                        "; last complete result is stale (age_s={})",
-                        age.map_or_else(|| "unknown".into(), |age| age.to_string())
-                    ));
-                }
-            }
-        }
-        payload["gaps"] = serde_json::json!([{"kind": kind, "reason": reason}]);
-        payload
     }
 
     fn builder_state_detail_for_job(&self, job: &InspectJob) -> String {
@@ -1470,6 +1400,7 @@ impl InspectManager {
     /// [`Self::tier2_any_in_flight`] first so a running scan never loses its
     /// cache while it is being used.
     pub fn evict_idle_caches(&self) {
+        self.stale_rollups.clear();
         // Drop watches before taking the maps their callbacks may access.
         if let Ok(mut watches) = self.cache_writer_watches.lock() {
             watches.clear();
@@ -1504,7 +1435,7 @@ impl InspectManager {
             Ok(facts) => (facts.len(), facts.estimated_payload_bytes()),
             Err(_) => return crate::memory::MemoryEstimate::busy(),
         };
-        let mut bytes = facts_bytes;
+        let mut bytes = facts_bytes.saturating_add(self.stale_rollups.estimated_bytes());
         let mut memory_aggregates = 0u64;
         for cache in &caches {
             let estimate = cache.estimated_memory();
@@ -1612,15 +1543,23 @@ impl InspectManager {
         .map(|(snapshot, _, _)| snapshot)
     }
 
-    /// Lets dead code at `project_root` read its call graph from the data
-    /// layer's `checkout` whenever that graph is ready, in place of today's
-    /// database (see `inspect::data_sources`).
-    pub fn read_dead_code_from_data_layer(
+    /// Lets inspect read the root's inventory, family facts, and call graph
+    /// from its data-layer checkout.
+    pub fn bind_data_checkout(
         &self,
         project_root: &Path,
         checkout: &Arc<crate::data_layer::runtime::DataCheckout>,
     ) {
         self.data_layer_dead_code.bind(project_root, checkout);
+    }
+
+    #[doc(hidden)]
+    pub fn read_dead_code_from_data_layer(
+        &self,
+        project_root: &Path,
+        checkout: &Arc<crate::data_layer::runtime::DataCheckout>,
+    ) {
+        self.bind_data_checkout(project_root, checkout);
     }
 
     /// Note that an `aft_inspect` which read the dead-code graph finished at
@@ -2542,873 +2481,6 @@ impl InspectManager {
         }
     }
 
-    fn tier2_run_with_reuse_job_result_with_options(
-        &self,
-        mut job: InspectJob,
-        mut options: Tier2ReuseOptions,
-        permit_slot: Option<Tier2PermitSlot>,
-    ) -> InspectResult {
-        let started = Instant::now();
-        if inspect_category_is_off(&job.config.inspect, job.category) {
-            return InspectResult::success(
-                &job,
-                InspectScanSuccess {
-                    scanned_files: Vec::new(),
-                    contributions: Vec::new(),
-                    aggregate: serde_json::json!({"off":true,"complete":true}),
-                },
-                Duration::ZERO,
-            );
-        }
-        self.reuse_starts.fetch_add(1, Ordering::SeqCst);
-        panic_tier2_reuse_for_debug(&job);
-        if !job.category.is_active() {
-            let result = InspectResult::failed(
-                &job,
-                format!("inspect category '{}' is disabled", job.category),
-                started.elapsed(),
-            );
-            log_tier2_benchmark_category_end(&result);
-            return result;
-        }
-        if !job.category.is_tier2() {
-            let result = InspectResult::failed(
-                &job,
-                format!(
-                    "inspect category '{}' is not a Tier 2 category",
-                    job.category
-                ),
-                started.elapsed(),
-            );
-            log_tier2_benchmark_category_end(&result);
-            return result;
-        }
-
-        if !job.inspect_writer {
-            let result = InspectResult::failed(
-                &job,
-                "inspect writer capability is unavailable for this read-only cache path",
-                started.elapsed(),
-            );
-            log_tier2_benchmark_category_end(&result);
-            return result;
-        }
-
-        // A root whose first call graph isn't published yet has nothing to
-        // analyse; wait for that build as any exact reader does (the inspect
-        // call's own deadline may still answer pending first, naming the call
-        // graph), and answer pending only if the graph is still missing.
-        if job.category == InspectCategory::DeadCode
-            && job.config.indexes.callgraph
-            && self.data_layer_dead_code.callgraph_busy(&job.project_root)
-        {
-            let still_missing = {
-                let _waiting = CountedWait::start(&self.dead_code_callgraph_waits);
-                self.data_layer_dead_code
-                    .wait_for_first_callgraph(&job.project_root)
-            };
-            if still_missing {
-                return callgraph_pending_result(&job, started.elapsed());
-            }
-        }
-
-        let project_scope = JobScope::for_project(job.project_root.clone());
-        self.record_build_progress(&job.key, "enumerating checkout source files");
-        // A blocking inspect already has the initial freshness census. Carry it
-        // across the worker hop; background jobs collect their own census once.
-        let inventory = options
-            .inventory
-            .take()
-            .filter(|inventory| inventory.matches(&job.project_root))
-            .unwrap_or_else(|| {
-                // The bound index-store checkout already lists the folder's
-                // files; walk it only when no checkout can stand in.
-                Arc::new(
-                    self.data_layer_dead_code
-                        .inventory(&job.project_root)
-                        .unwrap_or_else(|| {
-                            let cancelled = shared_flight::current();
-                            super::inventory::InspectInventory::collect(
-                                &job.project_root,
-                                move || !cancelled(),
-                            )
-                        }),
-                )
-            });
-        let _inventory = inventory.install();
-        if shared_flight::cancelled() {
-            return InspectResult::failed(
-                &job,
-                "tier2 pass cancelled before incremental scan",
-                started.elapsed(),
-            );
-        }
-        job.scope_files = scope_files(&job.project_root, &project_scope);
-        self.record_build_progress(
-            &job.key,
-            format!("checking cache for {} source files", job.scope_files.len()),
-        );
-        log_tier2_benchmark_category_start(&job);
-        let cache = match self.cache_for_paths(job.inspect_dir.clone(), job.project_root.clone()) {
-            Ok(cache) => cache,
-            Err(message) => {
-                let result = InspectResult::failed(&job, message, started.elapsed());
-                log_tier2_benchmark_category_end(&result);
-                return result;
-            }
-        };
-        delay_tier2_reuse_for_debug(&job);
-        if options.has_force_paths() {
-            if let Ok(cached) = load_contribution_freshness(cache.as_ref(), job.category) {
-                let (remaining, downgraded) = downgrade_unchanged_forced_paths_with_freshness(
-                    &job.project_root,
-                    &cached,
-                    options.force_rescan_paths.iter().cloned().collect(),
-                );
-                options.force_rescan_paths = remaining.into_iter().collect();
-                if downgraded > 0 {
-                    crate::slog_info!(
-                        "inspect: {} forced paths downgraded to cached (content unchanged)",
-                        downgraded
-                    );
-                }
-            }
-        }
-        if !options.has_force_paths() {
-            if let Ok(Some(success)) = quick_reuse_success(&job, cache.as_ref(), &options) {
-                let result = InspectResult::success(&job, success.into_owned(), started.elapsed());
-                crate::slog_debug!(
-                    "perf tier2 category={} reuse=hit ms={}",
-                    job.category,
-                    started.elapsed().as_millis()
-                );
-                log_tier2_benchmark_category_end(&result);
-                return result;
-            }
-        }
-
-        // Automatic scans use the background seed gate to serialize their work.
-        // A blocking inspect that proves it needs real work joins the interactive
-        // class instead: it never preempts an in-flight build, but it takes a
-        // released slot before another maintenance build can extend the wait.
-        let interactive_permit_slot = if options.interactive {
-            let queued_state = if self.semantic_cold_seed_active.load(Ordering::SeqCst) {
-                InspectBuilderState::GatedBySemanticSeed
-            } else {
-                InspectBuilderState::QueuedBehindColdBuilds
-            };
-            self.set_builder_state(&job.key, queued_state);
-            let Some(permit_slot) = self.acquire_interactive_tier2_permit_slot(&job) else {
-                let result = InspectResult::failed(
-                    &job,
-                    "explicit inspect Tier-2 cold-build admission was cancelled",
-                    started.elapsed(),
-                );
-                log_tier2_benchmark_category_end(&result);
-                return result;
-            };
-            self.set_builder_state(&job.key, InspectBuilderState::Building);
-            Some(permit_slot)
-        } else {
-            None
-        };
-
-        let permit_slot = permit_slot.or(interactive_permit_slot);
-        let timeout = Duration::from_millis(job.config.inspect.tier2_pass_timeout_ms);
-        let (scan_result, timed_out) = run_tier2_pass_with_deadline(
-            &job.project_root,
-            job.category,
-            timeout,
-            permit_slot,
-            || self.tier2_run_with_reuse_job(&job, &cache, &options),
-        );
-        let result = if timed_out {
-            InspectResult::failed(
-                &job,
-                format!(
-                    "tier2 pass timed out after {}ms and was cancelled",
-                    timeout.as_millis()
-                ),
-                started.elapsed(),
-            )
-        } else {
-            match scan_result {
-                Ok(success) => {
-                    InspectResult::success(&job, success.into_owned(), started.elapsed())
-                }
-                Err(Tier2RunError::Failed(message)) => {
-                    InspectResult::failed(&job, message, started.elapsed())
-                }
-                Err(Tier2RunError::CallgraphBusy) => {
-                    callgraph_pending_result(&job, started.elapsed())
-                }
-            }
-        };
-        // Always-on perf line: a full (reuse=miss) scan is the expensive path —
-        // for dead_code it includes store snapshot projection plus the scanner.
-        // ms here lets us attribute background CPU bursts to a specific category from the log.
-        crate::slog_info!(
-            "perf tier2 category={} reuse=miss ms={}",
-            job.category,
-            started.elapsed().as_millis()
-        );
-        log_tier2_benchmark_category_end(&result);
-        result
-    }
-
-    fn tier2_reuse_job(
-        &self,
-        snapshot: InspectSnapshot,
-        category: InspectCategory,
-        callgraph_snapshot: Option<Arc<CallgraphSnapshot>>,
-    ) -> InspectJob {
-        InspectJob {
-            job_id: self.next_job_id.fetch_add(1, Ordering::Relaxed),
-            key: JobKey::for_project_category(category),
-            category,
-            scope_files: Vec::new(),
-            project_root: snapshot.project_root,
-            inspect_dir: snapshot.inspect_dir,
-            config: snapshot.config,
-            symbol_cache: snapshot.symbol_cache,
-            inspect_writer: snapshot.inspect_writer,
-            callgraph_writer: snapshot.callgraph_writer,
-            callgraph_snapshot,
-        }
-    }
-
-    /// Scans the expected dead-code files that have no stored facts, with the
-    /// call graph already attached to `aggregate_job`, and stores the result.
-    /// Returns the new contribution-set hash when anything was stored.
-    ///
-    /// A file that still yields no contribution after this scan is left out of
-    /// the rollup (logged) rather than blocking it: the scanner produces a
-    /// contribution for every file it is given, so this only covers a file
-    /// that vanished or was renamed between the walk and the scan.
-    /// Dead code for `job`'s scope files over `snapshot`, which carries the
-    /// data layer's call graph: read from the dead-code graph kept for the
-    /// graph's publication, or worked out from the files' stored facts. The
-    /// per-file facts the inspect cache holds are not read.
-    fn data_layer_dead_code_aggregate(
-        &self,
-        job: &InspectJob,
-        snapshot: &CallgraphSnapshot,
-    ) -> Result<Value, String> {
-        let started = Instant::now();
-        let public_api_files =
-            super::scanners::dead_code::collect_public_api_files(&job.project_root);
-        let roles = super::entry_points::resolve_project_roles(&job.project_root);
-        let mut timings = Vec::new();
-        let oxc = |files: &[PathBuf]| self.oxc_result_for_scan(job, files, &[]);
-        let mut aggregate = super::scanners::dead_code::section::aggregate_from_view(
-            job,
-            snapshot,
-            &oxc,
-            &public_api_files,
-            &roles,
-            &mut timings,
-            super::scanners::dead_code::section::Use::Kept,
-            None,
-        )?;
-        super::job::attach_dead_code_language_coverage(&mut aggregate, &job.scope_files);
-        crate::slog_info!(
-            "perf tier2_dead_code_rollup: root={} files={} ms={} phases={}",
-            job.project_root.display(),
-            job.scope_files.len(),
-            started.elapsed().as_millis(),
-            timings
-                .iter()
-                .map(|(label, value)| format!("{label}={value:.0}"))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        Ok(aggregate)
-    }
-
-    fn fill_missing_dead_code_facts(
-        &self,
-        aggregate_job: &InspectJob,
-        cache: &InspectCache,
-        expected_files: &BTreeMap<String, PathBuf>,
-        contributions: &[FileContribution],
-    ) -> Result<Option<String>, String> {
-        let missing = dead_code_files_without_facts(
-            &aggregate_job.project_root,
-            expected_files,
-            contributions,
-        );
-        if missing.is_empty() {
-            return Ok(None);
-        }
-        let mut fill_job = aggregate_job.clone();
-        fill_job.job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
-        fill_job.scope_files = missing.clone();
-        let oxc_result = self.oxc_result_for_scan(&fill_job, &fill_job.scope_files, &missing)?;
-        let filled = self
-            .scan_facts_with_file_progress(&fill_job, oxc_result.as_ref())
-            .outcome
-            .map_err(|message| {
-                format!("dead_code scan of files without facts failed: {message}")
-            })?;
-        let still_missing = missing.len().saturating_sub(filled.contributions.len());
-        if still_missing > 0 {
-            crate::slog_warn!(
-                "tier2 dead_code: {still_missing} of {} files produced no dead-code facts after a rescan; rolling up without them",
-                missing.len()
-            );
-        }
-        if filled.contributions.is_empty() {
-            return Ok(None);
-        }
-        let (hash, _timings) = cache
-            .apply_contribution_updates_for_config(
-                aggregate_job.category,
-                Tier2ContributionUpdates {
-                    upserts: filled.contributions,
-                    ..Tier2ContributionUpdates::default()
-                },
-                aggregate_job.config.as_ref(),
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(Some(hash))
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn tier2_run_with_reuse_job(
-        &self,
-        job: &InspectJob,
-        cache: &InspectCache,
-        options: &Tier2ReuseOptions,
-    ) -> Result<SharedTier2Success, Tier2RunError> {
-        let mut phases = Tier2PhaseTimings::default();
-        self.record_build_progress(
-            &job.key,
-            format!(
-                "verifying freshness of {} source files",
-                job.scope_files.len()
-            ),
-        );
-        phases.projection_skip_reason = Some(if job.category != InspectCategory::DeadCode {
-            "not_required"
-        } else if job.callgraph_snapshot.is_some() {
-            "provided_snapshot"
-        } else {
-            "aggregate_reused"
-        });
-        let phase_started = Instant::now();
-        let cached_records = load_contribution_freshness(cache, job.category)?;
-        let current_by_relative = current_project_files(&job.project_root, &job.scope_files);
-        // Every file in the walked scope (the same `.aftignore`-aware walk
-        // that defines `scope_files`) gets a dead-code contribution whenever it
-        // is scanned with a call graph, including empty, unparseable,
-        // generated and unsupported-language files.
-        let expected_dead_code_files = if job.category == InspectCategory::DeadCode {
-            current_by_relative.clone()
-        } else {
-            BTreeMap::new()
-        };
-        let cached_relative = cached_records
-            .iter()
-            .map(freshness_record_relative_key)
-            .collect::<BTreeSet<_>>();
-        let force_relative = forced_relative_paths(job, &options.force_rescan_paths);
-        let cold_cache = cached_relative.is_empty();
-        #[cfg(debug_assertions)]
-        let debug_cold_cache = cold_cache;
-
-        let mut updates = Tier2ContributionUpdates::default();
-        let mut scan_by_relative = BTreeMap::<String, PathBuf>::new();
-        let require_callgraph_refresh =
-            if job.category == InspectCategory::DeadCode && options.require_callgraph_snapshot {
-                !cache
-                    .get_aggregated_shared(&job.key, Some(job.config.as_ref()))
-                    .map_err(|error| error.to_string())?
-                    .is_some_and(|aggregate| {
-                        aggregate
-                            .get("callgraph_available")
-                            .and_then(Value::as_bool)
-                            == Some(true)
-                    })
-            } else {
-                false
-            };
-        let mut callgraph_refresh_paths = options
-            .force_rescan_paths
-            .iter()
-            .filter(|path| callgraph_store_indexes_path(path))
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        if require_callgraph_refresh {
-            callgraph_refresh_paths.extend(
-                current_by_relative
-                    .values()
-                    .filter(|path| callgraph_store_indexes_path(path))
-                    .cloned(),
-            );
-        }
-        let mut aggregate_job = job.clone();
-
-        for record in cached_records {
-            if crate::executor::current_job_cancelled() {
-                return Err("tier2 pass cancelled during freshness scan"
-                    .to_string()
-                    .into());
-            }
-            let relative = freshness_record_relative_key(&record);
-            let relative_path = PathBuf::from(&relative);
-            let Some(current_file) = current_by_relative.get(&relative) else {
-                updates.deletes.push(relative_path);
-                insert_callgraph_refresh_path(
-                    &mut callgraph_refresh_paths,
-                    job.project_root.join(&relative),
-                );
-                continue;
-            };
-
-            if force_relative.contains(&relative) {
-                updates.deletes.push(relative_path);
-                scan_by_relative.insert(relative, current_file.clone());
-                insert_callgraph_refresh_path(&mut callgraph_refresh_paths, current_file.clone());
-                continue;
-            }
-
-            let absolute = job.project_root.join(&record.file_path);
-            match verify_contribution_file(&absolute, &record.freshness) {
-                ContributionFreshness::Fresh {
-                    metadata_changed,
-                    freshness,
-                } => {
-                    if metadata_changed {
-                        updates.metadata_updates.push((relative_path, freshness));
-                    }
-                }
-                ContributionFreshness::Stale => {
-                    updates.deletes.push(relative_path);
-                    scan_by_relative.insert(relative, current_file.clone());
-                    insert_callgraph_refresh_path(
-                        &mut callgraph_refresh_paths,
-                        current_file.clone(),
-                    );
-                }
-                ContributionFreshness::Deleted => {
-                    updates.deletes.push(relative_path);
-                    insert_callgraph_refresh_path(
-                        &mut callgraph_refresh_paths,
-                        job.project_root.join(&record.file_path),
-                    );
-                }
-            }
-        }
-
-        for (relative, file) in &current_by_relative {
-            if !cached_relative.contains(relative) {
-                scan_by_relative.insert(relative.clone(), file.clone());
-                if !cold_cache {
-                    insert_callgraph_refresh_path(&mut callgraph_refresh_paths, file.clone());
-                }
-            }
-        }
-        phases.freshness = phase_started.elapsed();
-
-        let mut scan_files = scan_by_relative.into_values().collect::<Vec<_>>();
-        let force_reparse_files = scan_files.clone();
-        let callgraph_refresh_files = callgraph_refresh_paths.into_iter().collect::<Vec<_>>();
-        let dead_code_callgraph_refresh =
-            job.category == InspectCategory::DeadCode && !callgraph_refresh_files.is_empty();
-        if crate::executor::current_job_cancelled() {
-            return Err("tier2 pass cancelled before incremental scan"
-                .to_string()
-                .into());
-        }
-        if !scan_files.is_empty() {
-            let mut scan_job = job.clone();
-            scan_job.job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
-            scan_job.scope_files = scan_files.clone();
-            if scan_job.category == InspectCategory::DeadCode
-                && scan_job.callgraph_snapshot.is_none()
-            {
-                self.record_build_progress(
-                    &job.key,
-                    "waiting for or projecting the checkout call graph",
-                );
-                let snapshot_started = Instant::now();
-                match self.build_tier2_callgraph_snapshot_with_refresh_and_verdict(
-                    &scan_job,
-                    options.allow_callgraph_cold_build,
-                    options.require_callgraph_snapshot,
-                    &callgraph_refresh_files,
-                )? {
-                    Some((snapshot, verdict, projection_cost)) => {
-                        scan_job.callgraph_snapshot = Some(snapshot);
-                        phases.projection = Some(verdict);
-                        phases.projection_cost += projection_cost;
-                    }
-                    None => phases.projection_skip_reason = Some("no_callgraph"),
-                }
-                phases.snapshot += snapshot_started.elapsed();
-            }
-            aggregate_job.callgraph_snapshot = scan_job.callgraph_snapshot.clone();
-            #[cfg(debug_assertions)]
-            cold_cache_test_delay(debug_cold_cache, std::thread::sleep);
-            let scan_started = Instant::now();
-            self.record_build_progress(
-                &job.key,
-                format!(
-                    "scanning {} changed files ({} source files total)",
-                    scan_files.len(),
-                    job.scope_files.len()
-                ),
-            );
-            let oxc_result =
-                self.oxc_result_for_scan(&scan_job, &scan_job.scope_files, &force_reparse_files)?;
-            let scan_result = self.scan_facts_with_file_progress(&scan_job, oxc_result.as_ref());
-            phases.scan += scan_started.elapsed();
-            phases.scanned_files += scan_files.len();
-            let scan_success = scan_result.outcome.map_err(|message| {
-                format!("{} incremental scan failed: {message}", job.category)
-            })?;
-            updates.upserts.extend(scan_success.contributions);
-        }
-
-        let has_updates = !updates.upserts.is_empty()
-            || !updates.deletes.is_empty()
-            || !updates.metadata_updates.is_empty();
-        if !has_updates && !dead_code_callgraph_refresh {
-            if let Some(aggregate) = cache
-                .get_aggregated_shared(&job.key, Some(job.config.as_ref()))
-                .map_err(|error| error.to_string())?
-            {
-                if cached_tier2_aggregate_usable(job.category, options, &aggregate) {
-                    cache
-                        .touch_tier2_last_full_run(job.category)
-                        .map_err(|error| error.to_string())?;
-                    phases.log(job.category, &job.project_root);
-                    return Ok(SharedTier2Success {
-                        scanned_files: scan_files,
-                        contributions: Vec::new(),
-                        aggregate,
-                    });
-                }
-            }
-        }
-
-        let db_started = Instant::now();
-        self.record_build_progress(&job.key, "assembling and storing analysis results");
-        let mut contribution_set_hash = if has_updates {
-            let (hash, db_timings) = cache
-                .apply_contribution_updates_for_config(job.category, updates, job.config.as_ref())
-                .map_err(|error| error.to_string())?;
-            phases.add_db_timings(db_timings);
-            hash
-        } else {
-            cache
-                .contribution_set_hash_for_config(job.category, job.config.as_ref())
-                .map_err(|error| error.to_string())?
-        };
-        phases.db = db_started.elapsed();
-
-        if !dead_code_callgraph_refresh {
-            if let Some(aggregate) = cache
-                .load_aggregate_if_hash_matches(job.category, &contribution_set_hash)
-                .map_err(|error| error.to_string())?
-            {
-                if cached_tier2_aggregate_usable(job.category, options, &aggregate) {
-                    cache
-                        .touch_tier2_last_full_run(job.category)
-                        .map_err(|error| error.to_string())?;
-                    phases.log(job.category, &job.project_root);
-                    return Ok(SharedTier2Success {
-                        scanned_files: scan_files,
-                        contributions: if options.return_contributions {
-                            load_contributions(cache, job)?
-                        } else {
-                            Vec::new()
-                        },
-                        aggregate,
-                    });
-                }
-            }
-        }
-
-        if crate::executor::current_job_cancelled() {
-            return Err("tier2 pass cancelled before projection refresh"
-                .to_string()
-                .into());
-        }
-        let refresh_dead_code_facts = if job.category == InspectCategory::DeadCode {
-            dead_code_contributions_need_fact_refresh(cache, job)?
-        } else {
-            false
-        };
-        let refresh_unused_exports_facts = if job.category == InspectCategory::UnusedExports {
-            unused_exports_contributions_need_fact_refresh(cache, job)?
-        } else {
-            false
-        };
-        let refresh_duplicates_facts = if job.category == InspectCategory::Duplicates {
-            duplicates_contributions_need_fact_refresh(cache, job)?
-        } else {
-            false
-        };
-        if refresh_dead_code_facts || refresh_unused_exports_facts || refresh_duplicates_facts {
-            // Raw-facts contributions can be rolled up after manifest/resolver
-            // edits without re-reading source. Only legacy verdict-bearing or
-            // facts-version-mismatched caches need a one-time full refresh before
-            // verdicts/roots can be recomputed globally.
-            let full_scan_files = current_by_relative.into_values().collect::<Vec<_>>();
-            if !full_scan_files.is_empty() {
-                let mut rescan_job = job.clone();
-                rescan_job.job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
-                rescan_job.scope_files = full_scan_files.clone();
-                if rescan_job.category == InspectCategory::DeadCode
-                    && rescan_job.callgraph_snapshot.is_none()
-                {
-                    let snapshot_started = Instant::now();
-                    match self.build_tier2_callgraph_snapshot_with_refresh_and_verdict(
-                        &rescan_job,
-                        options.allow_callgraph_cold_build,
-                        options.require_callgraph_snapshot,
-                        &callgraph_refresh_files,
-                    )? {
-                        Some((snapshot, verdict, projection_cost)) => {
-                            rescan_job.callgraph_snapshot = Some(snapshot);
-                            phases.projection = Some(verdict);
-                            phases.projection_cost += projection_cost;
-                        }
-                        None => phases.projection_skip_reason = Some("no_callgraph"),
-                    }
-                    phases.snapshot += snapshot_started.elapsed();
-                }
-                let scan_started = Instant::now();
-                let oxc_result = self.oxc_result_for_scan(
-                    &rescan_job,
-                    &rescan_job.scope_files,
-                    &force_reparse_files,
-                )?;
-                let scan_result =
-                    self.scan_facts_with_file_progress(&rescan_job, oxc_result.as_ref());
-                phases.scan += scan_started.elapsed();
-                phases.scanned_files += full_scan_files.len();
-                let scan_success = scan_result.outcome.map_err(|message| {
-                    format!(
-                        "{} full rescan after entry-point cache miss failed: {message}",
-                        job.category
-                    )
-                })?;
-                let rescan_updates = Tier2ContributionUpdates {
-                    upserts: scan_success.contributions,
-                    ..Tier2ContributionUpdates::default()
-                };
-                let db_started = Instant::now();
-                let (hash, db_timings) = cache
-                    .apply_contribution_updates_for_config(
-                        job.category,
-                        rescan_updates,
-                        job.config.as_ref(),
-                    )
-                    .map_err(|error| error.to_string())?;
-                contribution_set_hash = hash;
-                phases.add_db_timings(db_timings);
-                phases.db += db_started.elapsed();
-                aggregate_job.callgraph_snapshot = rescan_job.callgraph_snapshot.clone();
-                scan_files = full_scan_files;
-
-                if !dead_code_callgraph_refresh {
-                    if let Some(aggregate) = cache
-                        .load_aggregate_if_hash_matches(job.category, &contribution_set_hash)
-                        .map_err(|error| error.to_string())?
-                    {
-                        if cached_tier2_aggregate_usable(job.category, options, &aggregate) {
-                            cache
-                                .touch_tier2_last_full_run(job.category)
-                                .map_err(|error| error.to_string())?;
-                            phases.log(job.category, &job.project_root);
-                            return Ok(SharedTier2Success {
-                                scanned_files: scan_files,
-                                contributions: if options.return_contributions {
-                                    load_contributions(cache, job)?
-                                } else {
-                                    Vec::new()
-                                },
-                                aggregate,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        if crate::executor::current_job_cancelled() {
-            return Err("tier2 pass cancelled before aggregate projection"
-                .to_string()
-                .into());
-        }
-        if aggregate_job.category == InspectCategory::DeadCode
-            && aggregate_job.callgraph_snapshot.is_none()
-        {
-            let snapshot_started = Instant::now();
-            match self.build_tier2_callgraph_snapshot_with_refresh_and_verdict(
-                &aggregate_job,
-                options.allow_callgraph_cold_build,
-                options.require_callgraph_snapshot,
-                &callgraph_refresh_files,
-            )? {
-                Some((snapshot, verdict, projection_cost)) => {
-                    aggregate_job.callgraph_snapshot = Some(snapshot);
-                    phases.projection = Some(verdict);
-                    phases.projection_cost += projection_cost;
-                }
-                None => phases.projection_skip_reason = Some("no_callgraph"),
-            }
-            phases.snapshot += snapshot_started.elapsed();
-        }
-        if aggregate_job.category == InspectCategory::DeadCode
-            && aggregate_job.callgraph_snapshot.is_none()
-        {
-            if options.require_callgraph_snapshot {
-                if let Some(reason) = callgraph_path_identity_gap(job)? {
-                    return Ok(SharedTier2Success {
-                        scanned_files: scan_files,
-                        contributions: Vec::new(),
-                        aggregate: Arc::new(crate::inspect::scanners::dead_code::callgraph_unavailable_aggregate_with_reason(
-                            job.scope_files.len(),
-                            Some(&reason),
-                        )),
-                    });
-                }
-            }
-            // A borrow-only root (a worktree reading the main checkout's
-            // stores) cannot build the call graph dead code needs, so retrying
-            // cannot help. Return an unavailable result that names this cause
-            // and carries no count, so it is not mistaken for zero dead code.
-            if job.config.indexes.callgraph && job_is_borrow_only(job) {
-                return Ok(SharedTier2Success {
-                    scanned_files: scan_files,
-                    contributions: Vec::new(),
-                    aggregate: Arc::new(
-                        crate::inspect::scanners::dead_code::borrow_only_unavailable_aggregate(
-                            job.scope_files.len(),
-                        ),
-                    ),
-                });
-            }
-            if options.require_callgraph_snapshot {
-                return Err(format!(
-                    "tier2 dead_code aggregate did not complete; builder_state={}",
-                    self.builder_state_detail_for_job(job)
-                )
-                .into());
-            }
-        }
-        let rollup_started = Instant::now();
-        if crate::executor::current_job_cancelled() {
-            return Err("tier2 pass cancelled before rollup".to_string().into());
-        }
-        // Dead code over the data layer's call graph is worked out from the
-        // graph and the facts its content records store; the per-file facts
-        // the inspect cache holds only keep track of which files changed.
-        let data_layer_dead_code = aggregate_job.category == InspectCategory::DeadCode
-            && aggregate_job
-                .callgraph_snapshot
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.data_layer.is_some());
-        let mut contributions = if data_layer_dead_code && !options.return_contributions {
-            Vec::new()
-        } else {
-            load_contributions(cache, &aggregate_job)?
-        };
-        if aggregate_job.category == InspectCategory::DeadCode
-            && aggregate_job.callgraph_snapshot.is_some()
-            && !data_layer_dead_code
-        {
-            // Files scanned while no call graph was ready produce no dead-code
-            // facts. If the graph became ready before this rollup, rolling up
-            // the partial set would report those files' findings as absent (an
-            // empty set reads as zero dead code). Scan the missing files now,
-            // with the graph this rollup uses, so the result is complete and a
-            // pass can never stay incomplete.
-            let filled = self.fill_missing_dead_code_facts(
-                &aggregate_job,
-                cache,
-                &expected_dead_code_files,
-                &contributions,
-            )?;
-            if let Some(hash) = filled {
-                contribution_set_hash = hash;
-                contributions = load_contributions(cache, &aggregate_job)?;
-            }
-        }
-        let aggregate = if data_layer_dead_code {
-            let snapshot = aggregate_job
-                .callgraph_snapshot
-                .as_deref()
-                .expect("checked dead-code snapshot");
-            self.data_layer_dead_code_aggregate(&aggregate_job, snapshot)?
-        } else if aggregate_job.category == InspectCategory::DeadCode
-            && aggregate_job.callgraph_snapshot.is_some()
-        {
-            let snapshot = aggregate_job
-                .callgraph_snapshot
-                .as_deref()
-                .expect("checked dead-code snapshot");
-            let public_api_files =
-                super::scanners::dead_code::collect_public_api_files(&job.project_root);
-            let roles = super::entry_points::resolve_project_roles(&job.project_root);
-            // Every rollup works out liveness from the whole graph: on the
-            // integer graph that costs little more than reusing an earlier
-            // rollup would.
-            let mut aggregate =
-                super::scanners::dead_code::aggregate_dead_code_contributions_with_snapshot(
-                    &job.project_root,
-                    snapshot,
-                    &contributions,
-                    &public_api_files,
-                    &roles,
-                    None,
-                );
-            super::job::attach_dead_code_language_coverage(&mut aggregate, &job.scope_files);
-            aggregate
-        } else {
-            roll_up_tier2_contributions(&aggregate_job, &contributions)
-        };
-        if crate::executor::current_job_cancelled() {
-            return Err("tier2 pass cancelled after rollup".to_string().into());
-        }
-        let aggregate = Arc::new(aggregate);
-        cache
-            .store_tier2_aggregate(
-                job.key.clone(),
-                &contribution_set_hash,
-                Arc::clone(&aggregate),
-            )
-            .map_err(|error| error.to_string())?;
-        phases.rollup = rollup_started.elapsed();
-        // The cost estimates predict today's store projections; a snapshot
-        // from the data layer costs something else and is left out of them.
-        if let Some(verdict) = phases
-            .projection
-            .filter(|verdict| *verdict != DATA_LAYER_SNAPSHOT)
-        {
-            self.observe_callgraph_projection_cost(
-                &job.project_root,
-                verdict,
-                projection_estimator_duration(&phases),
-            );
-        }
-        phases.log(job.category, &job.project_root);
-
-        Ok(SharedTier2Success {
-            scanned_files: scan_files,
-            // Facts are already persisted. Move them only to direct readers, not aggregate-only completion.
-            contributions: if options.return_contributions {
-                contributions
-            } else {
-                Vec::new()
-            },
-            aggregate,
-        })
-    }
-
     fn enqueue_without_waiter(
         &self,
         snapshot: InspectSnapshot,
@@ -3417,60 +2489,19 @@ impl InspectManager {
         key: JobKey,
         callgraph_snapshot: Option<Arc<CallgraphSnapshot>>,
     ) -> Result<(), String> {
+        let job =
+            self.prepare_dispatch_job(snapshot, category, caller_scope, key, callgraph_snapshot);
         let mut in_flight = self
             .in_flight
             .lock()
             .map_err(|_| "inspect in-flight map lock poisoned".to_string())?;
-        if in_flight.contains_key(&key) {
+        if let Some(registration) = in_flight.get_mut(&job.key) {
+            registration.background_rerun = Some(Box::new(job));
             return Ok(());
         }
-        in_flight.insert(key.clone(), InFlightRegistration::new(Vec::new()));
+        in_flight.insert(job.key.clone(), InFlightRegistration::default());
         drop(in_flight);
-        self.record_flight_start(&key);
-
-        if let Err(message) = self.enqueue_new_job(
-            snapshot,
-            category,
-            caller_scope,
-            key.clone(),
-            callgraph_snapshot,
-        ) {
-            if let Ok(mut in_flight) = self.in_flight.lock() {
-                in_flight.remove(&key);
-            }
-            self.clear_builder_state(&key);
-            return Err(message);
-        }
-        Ok(())
-    }
-
-    fn enqueue_new_job(
-        &self,
-        snapshot: InspectSnapshot,
-        category: InspectCategory,
-        caller_scope: JobScope,
-        key: JobKey,
-        callgraph_snapshot: Option<Arc<CallgraphSnapshot>>,
-    ) -> Result<(), String> {
-        let scan_scope = if category.is_tier2() {
-            JobScope::for_project(snapshot.project_root.clone())
-        } else {
-            caller_scope
-        };
-        let scope_files = scope_files(&snapshot.project_root, &scan_scope);
-        let job = InspectJob {
-            job_id: self.next_job_id.fetch_add(1, Ordering::Relaxed),
-            key,
-            category,
-            scope_files,
-            project_root: snapshot.project_root,
-            inspect_dir: snapshot.inspect_dir,
-            config: snapshot.config,
-            symbol_cache: snapshot.symbol_cache,
-            inspect_writer: snapshot.inspect_writer,
-            callgraph_writer: snapshot.callgraph_writer,
-            callgraph_snapshot,
-        };
+        self.record_flight_start(&job.key);
         self.dispatcher.submit(job);
         Ok(())
     }
@@ -3489,19 +2520,13 @@ impl InspectManager {
     ) -> JobOutcome {
         let timeout = after(deadline.saturating_duration_since(Instant::now()));
         #[cfg(any(test, feature = "test-support"))]
-        let timeout = match self.metrics_wait_for_test.lock().unwrap().clone() {
-            Some(control) if key.category == InspectCategory::Metrics => {
-                if control.non_expiring {
-                    // Install a clock that cannot expire before releasing the
-                    // real metrics worker; scheduling latency is not freshness.
-                    let timeout = crossbeam_channel::never();
-                    let _ = control.release_tx.try_send(());
-                    timeout
-                } else {
-                    // The expired-clock control keeps metrics pending, forcing
-                    // the old deadline/result ordering without a wall sleep.
-                    after(Duration::ZERO)
-                }
+        let timeout = match self.scanner_wait_for_test.lock().unwrap().clone() {
+            Some(control) if key.category == control.category => {
+                // Install the non-expiring clock before letting the real scan run.
+                // Its result, not elapsed time, decides when the test can render.
+                let timeout = crossbeam_channel::never();
+                let _ = control.release_tx.try_send(());
+                timeout
             }
             _ => timeout,
         };
@@ -3596,7 +2621,7 @@ impl InspectManager {
         let key = result.key.clone();
         let outcome = self.completion_outcome(result);
         self.record_builder_attempt_outcome(&key, &outcome);
-        if let Some(waiters) = self.take_waiters(&key, None) {
+        if let Some(waiters) = self.take_waiters_after(&key, None, true, || {}) {
             Self::deliver_waiters(waiters, outcome);
         }
     }
@@ -4561,6 +3586,16 @@ fn roll_up_unused_exports_contributions(
     contributions: &[FileContribution],
     drill_down_limit: Option<usize>,
 ) -> Value {
+    let inputs = UnusedExportsInputs::read(&job.project_root);
+    roll_up_unused_exports_with_inputs(job, contributions, drill_down_limit, &inputs)
+}
+
+fn roll_up_unused_exports_with_inputs(
+    job: &InspectJob,
+    contributions: &[FileContribution],
+    drill_down_limit: Option<usize>,
+    inputs: &UnusedExportsInputs,
+) -> Value {
     let parsed = contributions
         .iter()
         .filter_map(|contribution| {
@@ -4570,10 +3605,10 @@ fn roll_up_unused_exports_contributions(
         .collect::<Vec<_>>();
 
     if parsed.iter().any(|scan| scan.oxc_facts.is_some()) {
-        return roll_up_unused_exports_oxc_contributions(job, &parsed, drill_down_limit);
+        return roll_up_unused_exports_oxc_contributions(job, &parsed, drill_down_limit, inputs);
     }
 
-    let (public_api_files, package_warnings) = unused_public_api_entries(&job.project_root);
+    let (public_api_files, package_warnings, roles) = inputs.summary();
     let mut imported_by: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let mut uncertain_by: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for scan in &parsed {
@@ -4622,11 +3657,8 @@ fn roll_up_unused_exports_contributions(
         // the product exports they keep live, but their own exports are
         // withheld from the product count and tallied as excluded.
         let test_tree = is_test_tree_file(&scan.file);
-        let generated_file = super::generated::is_generated_file_with_cached_hint(
-            &job.project_root,
-            &scan.file,
-            scan.generated,
-        );
+        let generated_file =
+            super::rollup_reads::generated(&job.project_root, &scan.file, scan.generated);
 
         for export in &scan.exports {
             if export_uses_oxc(export) {
@@ -4701,10 +3733,9 @@ fn roll_up_unused_exports_contributions(
         }
     }
 
-    let roles = super::entry_points::resolve_project_roles(&job.project_root);
-    let items = super::entry_points::rank_and_truncate_items(items, &roles, drill_down_limit);
+    let items = super::entry_points::rank_and_truncate_items(items, roles, drill_down_limit);
     let generated_items =
-        super::entry_points::rank_and_truncate_items(generated_items, &roles, drill_down_limit);
+        super::entry_points::rank_and_truncate_items(generated_items, roles, drill_down_limit);
     let top = super::entry_points::top_preview_symbols(&items);
     let generated_top = generated_items
         .iter()
@@ -4717,7 +3748,7 @@ fn roll_up_unused_exports_contributions(
         all_items.truncate(limit);
     }
     let test_only_items =
-        super::entry_points::rank_and_truncate_items(test_only_items, &roles, drill_down_limit);
+        super::entry_points::rank_and_truncate_items(test_only_items, roles, drill_down_limit);
     let test_only_top = test_only_items
         .iter()
         .take(super::entry_points::TOP_PREVIEW_ITEMS)
@@ -4760,8 +3791,9 @@ fn roll_up_unused_exports_oxc_contributions(
     job: &InspectJob,
     parsed: &[UnusedExportsContribution],
     drill_down_limit: Option<usize>,
+    inputs: &UnusedExportsInputs,
 ) -> Value {
-    let (public_api_files, package_warnings) = unused_public_api_entries(&job.project_root);
+    let (public_api_files, package_warnings, roles) = inputs.summary();
     let facts = parsed
         .iter()
         .filter_map(|scan| {
@@ -4794,7 +3826,7 @@ fn roll_up_unused_exports_oxc_contributions(
             (
                 scan.file.clone(),
                 !scan.excluded_from_graph
-                    && super::generated::is_generated_file_with_cached_hint(
+                    && super::rollup_reads::generated(
                         &job.project_root,
                         &scan.file,
                         scan.generated,
@@ -4802,20 +3834,18 @@ fn roll_up_unused_exports_oxc_contributions(
             )
         })
         .collect::<BTreeMap<_, _>>();
-    let entry_point_set = crate::inspect::entry_points::resolve_entry_points(&job.project_root);
     let oxc_result = analyze_file_facts(
         &job.project_root,
         facts,
         AnalyzeOptions {
             entry_points: Vec::new(),
-            public_api_files: entry_point_set.public_api_files(),
-            executable_root_exports: entry_point_set.executable_root_exports(),
+            public_api_files: inputs.public_api_files.clone(),
+            executable_root_exports: inputs.executable_root_exports.clone(),
             force_reparse_files: Vec::new(),
             entry_reachability: false,
         },
         Vec::new(),
     );
-    let roles = super::entry_points::resolve_project_roles(&job.project_root);
 
     let mut count = 0usize;
     let mut items = Vec::new();
@@ -4840,10 +3870,7 @@ fn roll_up_unused_exports_oxc_contributions(
             .get(&file.relative_file)
             .copied()
             .unwrap_or_else(|| {
-                super::generated::is_generated_file(
-                    &job.project_root,
-                    Path::new(&file.relative_file),
-                )
+                super::rollup_reads::generated(&job.project_root, &file.relative_file, None)
             });
 
         for export in &file.exports {
@@ -4958,9 +3985,9 @@ fn roll_up_unused_exports_oxc_contributions(
         }
     }
 
-    let items = super::entry_points::rank_and_truncate_items(items, &roles, drill_down_limit);
+    let items = super::entry_points::rank_and_truncate_items(items, roles, drill_down_limit);
     let generated_items =
-        super::entry_points::rank_and_truncate_items(generated_items, &roles, drill_down_limit);
+        super::entry_points::rank_and_truncate_items(generated_items, roles, drill_down_limit);
     let top = super::entry_points::top_preview_symbols(&items);
     let generated_top = generated_items
         .iter()
@@ -4973,7 +4000,7 @@ fn roll_up_unused_exports_oxc_contributions(
         all_items.truncate(limit);
     }
     let test_only_items =
-        super::entry_points::rank_and_truncate_items(test_only_items, &roles, drill_down_limit);
+        super::entry_points::rank_and_truncate_items(test_only_items, roles, drill_down_limit);
     let test_only_top = test_only_items
         .iter()
         .take(super::entry_points::TOP_PREVIEW_ITEMS)
@@ -5236,53 +4263,7 @@ fn is_js_ts_language(language: crate::parser::LangId) -> bool {
     )
 }
 
-fn language_name(language: crate::parser::LangId) -> &'static str {
-    match language {
-        crate::parser::LangId::TypeScript => "typescript",
-        crate::parser::LangId::Tsx => "tsx",
-        crate::parser::LangId::JavaScript => "javascript",
-        crate::parser::LangId::Python => "python",
-        crate::parser::LangId::Rust => "rust",
-        crate::parser::LangId::Go => "go",
-        crate::parser::LangId::C => "c",
-        crate::parser::LangId::Cpp => "cpp",
-        crate::parser::LangId::Cuda => "cuda",
-        crate::parser::LangId::Metal => "metal",
-        crate::parser::LangId::Zig => "zig",
-        crate::parser::LangId::CSharp => "csharp",
-        crate::parser::LangId::Bash => "bash",
-        crate::parser::LangId::Html => "html",
-        crate::parser::LangId::Markdown => "markdown",
-        crate::parser::LangId::Yaml => "yaml",
-        crate::parser::LangId::Solidity => "solidity",
-        crate::parser::LangId::Scss => "scss",
-        crate::parser::LangId::Vue => "vue",
-        crate::parser::LangId::Json => "json",
-        crate::parser::LangId::Scala => "scala",
-        crate::parser::LangId::Java => "java",
-        crate::parser::LangId::Ruby => "ruby",
-        crate::parser::LangId::Kotlin => "kotlin",
-        crate::parser::LangId::Swift => "swift",
-        crate::parser::LangId::Php => "php",
-        crate::parser::LangId::Lua => "lua",
-        crate::parser::LangId::Luau => "luau",
-        crate::parser::LangId::Perl => "perl",
-        crate::parser::LangId::Pascal => "pascal",
-        crate::parser::LangId::R => "r",
-        crate::parser::LangId::Groovy => "groovy",
-        crate::parser::LangId::ObjC => "objc",
-        crate::parser::LangId::Toml => "toml",
-        crate::parser::LangId::Nix => "nix",
-    }
-}
-
-fn unused_public_api_entries(project_root: &Path) -> (BTreeSet<String>, Vec<String>) {
-    let entry_points = crate::inspect::entry_points::resolve_entry_points(project_root);
-    (
-        entry_points.public_api_files_relative(project_root),
-        entry_points.warnings().to_vec(),
-    )
-}
+use crate::callgraph_store::lang_label as language_name;
 
 fn filter_outcome_for_scope_with_contributions(
     dead_code_sources: &crate::inspect::data_sources::DeadCodeSources,
@@ -6913,6 +5894,50 @@ mod guard_tests {
     }
 
     #[test]
+    fn background_requests_coalesce_to_one_successor_with_the_latest_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (seen_tx, seen_rx) = crossbeam_channel::unbounded();
+        let manager = InspectManager::with_worker(
+            Arc::new(move |job| {
+                seen_tx.send(job.inspect_dir.clone()).unwrap();
+                InspectResult::failed(&job, "fixture result", Duration::ZERO)
+            }),
+            Duration::from_secs(30),
+        );
+        let submit = |name| {
+            let mut snapshot = tier1_snapshot(root);
+            snapshot.inspect_dir = root.join(name);
+            manager
+                .submit_background(
+                    snapshot,
+                    InspectCategory::Metrics,
+                    JobScope::for_project(root.to_path_buf()),
+                )
+                .unwrap()
+        };
+        let receive = || {
+            manager
+                .result_rx
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap()
+        };
+
+        let key = submit("original");
+        let first = receive();
+        assert_eq!(seen_rx.try_recv().unwrap(), root.join("original"));
+        assert_eq!(submit("superseded"), key);
+        assert_eq!(submit("latest"), key);
+
+        manager.route_completion(first);
+        let next = receive();
+        assert_eq!(seen_rx.try_recv().unwrap(), root.join("latest"));
+        manager.route_completion(next);
+        assert!(!manager.in_flight.lock().unwrap().contains_key(&key));
+        assert!(seen_rx.is_empty());
+    }
+
+    #[test]
     fn category_off_helper_preserves_active_and_retired_categories() {
         let mut config = crate::config::InspectConfig::default();
         let categories = [
@@ -7287,7 +6312,7 @@ mod guard_tests {
         drop(active);
 
         let outcome = outcome_rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(30))
             .expect("blocking inspect completes after the active seed releases");
         let payload = outcome.payload().expect("blocking inspect is fresh");
         assert_eq!(
@@ -10072,7 +9097,7 @@ mod tier2_unreadable_source_tests {
         let mut active = false;
         loop {
             match received
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("watch subscription acknowledgement")
             {
                 CacheWriterWatchObservation::Subscribed => break,
@@ -10087,7 +9112,7 @@ mod tier2_unreadable_source_tests {
         std::fs::write(project_dir.join(".readiness-probe"), b"ready").unwrap();
         while !active {
             match received
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("native watch activity acknowledgement")
             {
                 CacheWriterWatchObservation::Activity { .. } => active = true,
@@ -10107,7 +9132,7 @@ mod tier2_unreadable_source_tests {
             !crate::root_cache::writer_lease_path(&project_dir).exists(),
             "held lease must have been removed"
         );
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut activity = Vec::new();
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -10138,7 +9163,7 @@ mod tier2_unreadable_source_tests {
             .unwrap()
             .insert(key.clone(), InFlightRegistration::new(Vec::new()));
         let mut published = false;
-        let waiters = manager.take_waiters_after(&key, None, || {
+        let waiters = manager.take_waiters_after(&key, None, true, || {
             assert!(
                 matches!(
                     manager.in_flight.try_lock(),

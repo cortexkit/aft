@@ -121,39 +121,23 @@ async function main() {
     // max(30s, 65s+5s) = 70s — exactly the issue #26 boundary.
     // -------------------------------------------------------------------
 
-    // Important: AFT bash on Windows runs via PowerShell, NOT cmd.exe (the
-    // earlier mental model was wrong). PowerShell does NOT search the
-    // current directory for executables by default (security feature), so
-    // `bash-timing-test.cmd` resolves to nothing and exits 1 without
-    // running. We bypass that by issuing a self-contained PowerShell
-    // pipeline that:
-    //   1. writes the START timestamp
-    //   2. sleeps 60 seconds via `Start-Sleep`
-    //   3. writes the END timestamp
-    //
-    // This is identical in semantic to bash-timing-test.cmd from the
-    // run.ps1 setup, but executable directly without depending on the
-    // PowerShell PATH/cwd-search rules. The .cmd file is no longer used
-    // (we keep it created so a future cmd.exe-based AFT shell can use
-    // it without changing the harness).
-    //
-    // The single-line semicolon-separated form keeps everything in ONE
-    // PowerShell process, so the START / sleep / END are atomic from
-    // the harness's perspective — no race between the .cmd interpreter
-    // and the shell.
+    // Run the timestamp fixture in a single explicit PowerShell child. Git
+    // Bash passes the quoted script without expanding its PowerShell variables.
     mock.onTurn(0, /bash-timing-test/, {
         toolCalls: [
             {
                 name: "bash",
                 arguments: JSON.stringify({
                     command:
+                        "powershell.exe -NoProfile -NonInteractive -Command '" +
                         '$marker = Join-Path $env:TEMP "bash-timing-marker.txt"; ' +
                         '[DateTime]::UtcNow.ToString("o") | Set-Content $marker; ' +
                         '"START" | Add-Content $marker; ' +
                         "Start-Sleep -Seconds 60; " +
                         '"END" | Add-Content $marker; ' +
                         '[DateTime]::UtcNow.ToString("o") | Add-Content $marker; ' +
-                        'Write-Output "bash-timing-test done"',
+                        'Write-Output "bash-timing-test done"' +
+                        "'",
                     // 75s timeout (was 65s — too tight): PowerShell 5.1
                     // cold-start under detached spawn can take 5-7s before
                     // Start-Sleep begins. With a 60s sleep, that pushes the
@@ -186,22 +170,16 @@ async function main() {
     // tries to read from stdin, it would block forever waiting for input
     // that never arrives — the bridge timed out at 65s.
     //
-    // This scenario explicitly invokes Read-Host. With a buggy bash
-    // (no stdin=null, no -NonInteractive) on Windows, Read-Host blocks
-    // forever waiting for the user to type something. With the fix
-    // (stdin=null + -NonInteractive), PowerShell errors out fast with
-    // "Read-Host: Cannot prompt user (NonInteractive mode)" — bash
-    // returns within seconds, no bridge timeout.
+    // Bash's read must get EOF from detached stdin rather than waiting on
+    // the bridge pipe or consuming protocol bytes.
     //
     // Marker file proves whether the bash returned at all. If the marker
     // is written, the fix worked. If the marker is missing AND the plugin
     // log shows a bridge timeout, the bug reproduces.
     //
-    // Requested timeout = 10s (we expect failure-to-prompt to return in
-    // under a second; 10s is generous and stays well below the hang
-    // threshold a user would hit). Bridge transport budget = 30s, so a
-    // bug-induced hang would surface as a bridge timeout at ~30s, not
-    // a bash-itself timeout.
+    // The bash call has a 10s deadline, shorter than the bridge's 30s
+    // transport budget. Reaching the second marker verifies that the read
+    // completed rather than being interrupted by the bash deadline.
     // -------------------------------------------------------------------
 
     mock.onTurn(0, /interactive-prompt-test/, {
@@ -210,20 +188,14 @@ async function main() {
                 name: "bash",
                 arguments: JSON.stringify({
                     command:
-                        '$marker = Join-Path $env:TEMP "interactive-marker.txt"; ' +
-                        '"BEFORE-PROMPT" | Set-Content $marker; ' +
-                        // Read-Host is interactive; with -NonInteractive it errors,
-                        // without it (the bug) it blocks forever on stdin.
-                        // We swallow the error so the script returns gracefully
-                        // either way — what we want to measure is whether bash
-                        // RETURNS at all, not its exit code.
-                        "try { $answer = Read-Host 'Type something' } catch { $answer = '<no-prompt>' }; " +
-                        '"AFTER-PROMPT" | Add-Content $marker; ' +
-                        '"answer=$answer" | Add-Content $marker; ' +
-                        'Write-Output "interactive-prompt-test done"',
+                        'marker="$(cygpath -u "$TEMP")/interactive-marker.txt"; ' +
+                        'printf "BEFORE-PROMPT\\n" > "$marker"; ' +
+                        'if IFS= read -r answer; then printf "UNEXPECTED-INPUT\\n"; ' +
+                        'else printf "STDIN-EOF\\n"; fi >> "$marker"; ' +
+                        'echo "interactive-prompt-test done"',
                     timeout: 10000, // 10s — well under any reasonable hang threshold
                     description:
-                        "issue #26 root cause: Read-Host on stdin-detached PowerShell",
+                        "Check that bash reads EOF from detached stdin",
                 }),
             },
         ],

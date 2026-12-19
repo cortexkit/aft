@@ -77,7 +77,7 @@ fn write_during_stream_handoff_for_test(root: &Path) {
     };
     if let Some((path, observed_by_old)) = hook {
         std::fs::write(&path, b"handoff-visible-marker").unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while !observed_by_old.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
@@ -1074,7 +1074,9 @@ mod tests {
     }
 
     fn wait_for_raw_path(rx: &mpsc::Receiver<notify::Result<Event>>, path: &Path) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // The native callback shares a serial queue with other streams, so it
+        // can take longer to receive an event than the configured FSEvents latency.
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let event = rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -1502,9 +1504,9 @@ mod tests {
                 },
             );
         });
-        let sender = raw_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let sender = raw_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         while !native_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("native noise must be acknowledged outside the injected event feed")
             .is_ok_and(|event| event.info() == Some("rescan: kernel dropped"))
         {}
@@ -1534,7 +1536,7 @@ mod tests {
                 &index,
             );
             assert_eq!(
-                dispatch_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                dispatch_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
                 WatcherDispatchEvent::RescanRequired(
                     crate::watcher_filter::RescanReason::UserDropped
                 )
@@ -1543,7 +1545,7 @@ mod tests {
             counters.finish_rescan(0, None);
             let published = generation.fetch_add(1, Ordering::AcqRel) + 1;
             counters.wake_for_matcher(&generation);
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while counters.backend_exclusions().matcher_generation != published {
                 assert!(
                     Instant::now() < deadline,
@@ -1595,7 +1597,7 @@ mod tests {
             .collect();
         watcher.raw_sender.send_batch(events).unwrap();
         for index in 0..EVENTS {
-            let event = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            let event = rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
             assert_eq!(event.kind, EventKind::Create(CreateKind::File));
             assert_eq!(event.paths, vec![target.join(format!("object-{index}.o"))]);
         }
@@ -2246,7 +2248,7 @@ mod tests {
             std::fs::write(path, b"pub fn kept() {}\n").unwrap();
         }
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut events = Vec::new();
         let mut last_event = Instant::now();
         while Instant::now() < deadline {

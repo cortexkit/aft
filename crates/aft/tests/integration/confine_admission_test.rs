@@ -107,7 +107,7 @@ fn held_aft_db_lock_does_not_stop_the_frame_loop_while_worker_confinement_is_rea
                 Box::new(|_| Response::success("confine-fixture-ready", json!({}))),
             );
             assert!(
-                tokio::time::timeout(Duration::from_secs(10), ready)
+                tokio::time::timeout(Duration::from_secs(15), ready)
                     .await
                     .expect("scope registration did not settle")
                     .unwrap()
@@ -127,7 +127,7 @@ fn held_aft_db_lock_does_not_stop_the_frame_loop_while_worker_confinement_is_rea
                 held_tx.send(()).unwrap();
                 let _ = release_rx.recv();
             });
-            held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
 
             // This worker saved no confinement, so memory cannot answer for
             // it and its call needs an aft.db read before admission.

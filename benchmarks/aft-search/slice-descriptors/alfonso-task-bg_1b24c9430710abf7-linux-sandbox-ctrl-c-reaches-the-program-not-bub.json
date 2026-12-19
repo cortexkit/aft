@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "The Linux bubblewrap launcher preserves payload signal handling and PTY exit status; search ranking is unchanged."
+}

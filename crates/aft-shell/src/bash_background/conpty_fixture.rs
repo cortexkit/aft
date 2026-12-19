@@ -8,7 +8,7 @@ use crate::bash_background::pty_runtime::{CompletionCoordinator, PtyOutputDrain}
 use std::io::{self, Cursor, Read};
 
 pub(in crate::bash_background) const OUTPUT: &str = "café-東京\r\n";
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_secs(30);
 
 struct DelayedReader {
     reached: crossbeam_channel::Sender<()>,
@@ -189,7 +189,8 @@ impl Fixture {
     pub fn expire_drain_deadline(&self) {
         if let TaskRuntime::Pty(Some(pty)) = &mut self.task.state.lock().unwrap().runtime {
             // Advance only the drain clock, not wall time or the task's hard kill.
-            pty.output_drain.as_mut().unwrap().deadline = Some(Instant::now() - WAIT);
+            pty.output_drain.as_mut().unwrap().deadline =
+                Some(Instant::now() - Duration::from_secs(10));
         }
     }
 

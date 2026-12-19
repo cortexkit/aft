@@ -1,0 +1,10 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "harness-goldens"
+  ],
+  "note": "SystemVerilog outline and zoom use a downloadable grammar; HDL files are excluded from meaning search. The change touches ranking-fenced paths, but the benchmark corpus has no HDL files, so ranked results can't change: the offline Linux replay of d02b8bcba36f matched all 108 frozen real-query rows and every aggregate exactly. As engine_unwired, the gate requires that equality."
+}

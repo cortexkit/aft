@@ -24,7 +24,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::config::Config;
-use crate::config_resolve::{resolve_config_for_harness, ConfigTier};
+use crate::config_resolve::{resolve_config_for_maintenance, ConfigTier};
 use crate::feature_config;
 use crate::harness::Harness;
 use crate::jsonc::strip_jsonc;
@@ -138,7 +138,7 @@ const fn bash_setting(
 /// The bash companions (`bash_status`, `bash_write`, `bash_watch`,
 /// `bash_kill`) are not rows: they follow the `bash` row, and setup never
 /// writes them to `disabled_tools`. Existing entries naming them are kept.
-pub const CATALOG: [CatalogEntry; 27] = [
+pub const CATALOG: [CatalogEntry; 26] = [
     tool(
         "aft_search",
         SEARCH,
@@ -233,14 +233,6 @@ pub const CATALOG: [CatalogEntry; 27] = [
         12,
         "apply_patch",
         "AFT takes over the host apply_patch tool.",
-        &[],
-    ),
-    tool(
-        "aft_import",
-        EDITING,
-        13,
-        "aft_import",
-        "Language-aware import add/remove/organize.",
         &[],
     ),
     tool(
@@ -705,7 +697,7 @@ pub fn derive_plan(
         });
     }
     let runtime_harness = harness.map(SetupHarness::runtime_harness);
-    let resolved = resolve_config_for_harness(&tiers, runtime_harness.as_ref());
+    let resolved = resolve_config_for_maintenance(&tiers, runtime_harness.as_ref());
     if !resolved.errors.is_empty() {
         return Err(resolved.errors);
     }

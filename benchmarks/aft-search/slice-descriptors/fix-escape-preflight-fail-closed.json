@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Bash permission scanner: escape preflight fails closed on unreadable recursive arguments and checks folders reached through followed links. No search ranking or routing files touched."
+}

@@ -6,6 +6,7 @@ use super::{
     StorageBinding, StorageKind, StorageScope, Tool, TrustTier, Value,
     MODULE_CONTROL_OP_HEALTH_CHECK, PROTOCOL_VERSION,
 };
+use subc_protocol::provider_declarations::ProviderDeclarations;
 
 #[cfg(test)]
 use subc_protocol::manifest::ExecutionMode;
@@ -13,6 +14,52 @@ use subc_protocol::manifest::ExecutionMode;
 pub(super) const FLOW_OPERATIONS: &[&str] = &[super::diagnostics_findings::OPERATION];
 /// Management queries whose reply is a stream that ends only on cancel.
 const SHELLS_STREAM_OPERATIONS: &[&str] = &["shells.watch", "shells.output"];
+
+/// Management operations a paired release iPhone may call through Callosum
+/// without a person granting each one by hand. The daemon publishes them for
+/// device grants only alongside `hosts_third_party_code(false)` on a
+/// spawn-bound module.
+const PHONE_OPERATIONS: &[&str] = &[
+    "shells.list",
+    "shells.output",
+    "shells.watch",
+    "shells.stop",
+];
+
+/// Builds the provider declarations AFT's HELLO carries. Panics when a
+/// Callosum phone operation is not a management operation AFT declares, so
+/// removing or renaming one fails loudly instead of dropping the phone grant.
+fn provider_declarations(declared_management_operations: &[String]) -> ProviderDeclarations {
+    for name in PHONE_OPERATIONS {
+        assert!(
+            declared_management_operations
+                .iter()
+                .any(|operation| operation.as_str() == *name),
+            "phone operation `{name}` must be a management operation AFT declares",
+        );
+    }
+    serde_json::from_value(json!({
+        "callosum": {
+            "version": 1,
+            "phone_operations": PHONE_OPERATIONS
+                .iter()
+                .map(|name| json!({
+                    "surface": "management",
+                    "name": name,
+                    "audience": ["app", "phone"],
+                }))
+                .collect::<Vec<_>>(),
+        },
+        "claustrum": {
+            "v": 1,
+            "grants": [
+                {"category": "embedding-provider", "operation": "list"},
+                {"category": "embedding-provider", "operation": "read"},
+            ],
+        },
+    }))
+    .expect("provider declarations hold provider-owned objects")
+}
 
 pub(super) fn is_bash_family_tool(name: &str) -> bool {
     name == "bash" || name == "powershell" || name.starts_with("bash_")
@@ -141,7 +188,7 @@ fn strip_consumer_only_properties(schema: &mut Value) {
     }
 }
 
-fn tool_schema(name: &str) -> Value {
+pub(super) fn catalog_tool_schema(name: &str) -> Value {
     let mut schema = SUBC_TOOL_SCHEMAS.get(name).cloned().unwrap_or_else(|| {
         log::warn!(
             "subc build_manifest: missing embedded schema for tool {name:?}; using placeholder"
@@ -155,6 +202,18 @@ fn tool_schema(name: &str) -> Value {
     // schema would double the description text a consumer hands a model.
     if let Some(object) = schema.as_object_mut() {
         object.remove("description");
+    }
+    schema
+}
+
+fn tool_schema(name: &str) -> Value {
+    let mut schema = catalog_tool_schema(name);
+    // HELLO is not a session catalog and does not have a sandbox level.
+    if name == "bash" {
+        schema["properties"]
+            .as_object_mut()
+            .expect("bash schema has properties")
+            .remove("escape_sandbox");
     }
     schema
 }
@@ -277,7 +336,7 @@ pub(super) fn preset_tool(preset: &str, name: &str) -> Option<(Value, Option<Str
 /// because the gateway adds any `aft_` prefix for agent-facing displays; AFT
 /// schedules concurrent calls itself; the gateway runs AFT directly without a
 /// sandbox. The manifest lists every tool an agent can call over subc.
-pub(super) fn build_manifest() -> ModuleManifest {
+pub fn build_manifest() -> ModuleManifest {
     build_manifest_for_host(crate::bash_background::powershell_available())
 }
 
@@ -299,6 +358,19 @@ pub fn provided_capabilities() -> Vec<String> {
 /// tool that is called anyway.
 pub(super) fn build_manifest_without(disabled: &[String]) -> ModuleManifest {
     filter_manifest_tools(build_manifest(), disabled)
+}
+
+pub(super) fn declare_grant_revokes(
+    manifest: &mut ModuleManifest,
+    revokes: &crate::late_result_bus::grant_revokes::Gate,
+) {
+    if revokes.running() {
+        if let Some(capabilities) = &mut manifest.capabilities {
+            capabilities
+                .provides
+                .push(crate::late_result_bus::grant_revokes::CAPABILITY.to_owned());
+        }
+    }
 }
 
 /// Attach the provenance AFT declares on its HELLO. `None` (no launch nonce)
@@ -392,13 +464,10 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
     // is added at HELLO time by `declare_provenance`, because where the launch
     // nonce came from is a fact about the running process, not the build.
     //
-    // `consumes` is descriptive:
-    // the daemon doesn't read it. It lists the modules AFT opens routes to: the
-    // fleet status holder always, and synapse only when it is the configured
-    // embedding backend. The manifest is static, so the config-dependent synapse
-    // route is declared unconditionally. Neither is a `capabilities.requires`
-    // entry, because a required capability with no provider would hold AFT
-    // not-ready.
+    // `consumes` lists the service routes AFT declares for configured inference
+    // (Synapse) and paid usage reporting (Astrocyte). These are not
+    // `capabilities.requires` entries:
+    // their absence must not hold AFT not-ready.
     //
     // The Subconscious transport requires daemon 0.39 for project-free route
     // opens. The manifest's wire shape itself first required daemon 0.17.20.
@@ -408,6 +477,11 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
         // text within the protocol's bounds, so the builder cannot refuse it.
         .display_name(Some("Agent Foundational Toolkit".to_string()))
         .expect("AFT's display name is valid display text")
+        .module_name(Some("AFT".to_string()))
+        .expect("AFT's module name is valid display text")
+        // A Lucide icon name; apps draw a generic icon without one.
+        .icon("wrench")
+        .expect("AFT's icon is a valid Lucide name")
         .protocol_ver(PROTOCOL_VERSION)
         .trust_tier(Some(TrustTier::FirstParty))
         .ready(false)
@@ -433,7 +507,6 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                 // the route (Alfonso Desktop) when it trusts that build; the desktop's
                 // operations are admitted only on routes it names.
                 subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_string(),
-                cortexkit_role_user_commands::PROVIDES.to_string(),
                 // Core attaches plan facts to a provider's system-text item
                 // only when this manifest list names the token; declaring it
                 // in role.describe alone leaves core sending no facts.
@@ -470,7 +543,6 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                     tool("ast_replace"),
                     tool("delete"),
                     tool("move"),
-                    tool("import"),
                     tool("safety"),
                     // Companions for the task ids `bash`/`powershell` hand back
                     // (explicit background, PTY, promotion after the wait
@@ -514,6 +586,11 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                     ManagementOperation {
                         name: crate::commands::health_digest::HEALTH_DIGEST_OPERATION.to_string(),
                         kind: ManagementOperationKind::Query,
+                        description: None,
+                    },
+                    ManagementOperation {
+                        name: crate::agent_data::copy_session::OPERATION.to_string(),
+                        kind: ManagementOperationKind::Mutate,
                         description: None,
                     },
                     ManagementOperation {
@@ -617,24 +694,14 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                         description: Some("Shows the output of one agent command as it runs, and how it ended.".into()),
                     },
                     ManagementOperation {
+                        name: "shells.stop".into(),
+                        kind: ManagementOperationKind::Mutate,
+                        description: Some("Stops a running command on this computer when a person presses Stop in Desktop or on a paired phone.".into()),
+                    },
+                    ManagementOperation {
                         name: "aft.status".into(),
                         kind: ManagementOperationKind::Query,
                         description: Some("Shows whether AFT is running normally and how far its project indexes are built.".into()),
-                    },
-                    ManagementOperation {
-                        name: "commands.describe".into(),
-                        kind: ManagementOperationKind::Query,
-                        description: None,
-                    },
-                    ManagementOperation {
-                        name: "commands.preview".into(),
-                        kind: ManagementOperationKind::Query,
-                        description: None,
-                    },
-                    ManagementOperation {
-                        name: "commands.run".into(),
-                        kind: ManagementOperationKind::Mutate,
-                        description: None,
                     },
                 ],
                 config_schema: json!({
@@ -656,6 +723,8 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
         .expect("valid shells.watch title")
         .operation_title("shells.output", "Show a command's output")
         .expect("valid shells.output title")
+        .operation_title("shells.stop", "Stop a running command")
+        .expect("valid shells.stop title")
         .operation_title("aft.status", "Show AFT's status")
         .expect("valid aft.status title")
         .operation_title(super::permissions::LIST_OPERATION, "List saved permissions")
@@ -667,11 +736,14 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
         .expect("valid permissions.revoke title")
         .operation_requires("shells.output", vec!["shells.list".into()])
         .expect("shells.output depends on a declared operation")
+        .operation_requires("shells.stop", vec!["shells.list".into()])
+        .expect("shells.stop depends on a declared operation")
         .operation_requires(
             super::permissions::REVOKE_OPERATION,
             vec![super::permissions::LIST_OPERATION.into()],
         )
         .expect("permissions.revoke depends on a declared operation")
+        .confirm_operations(Some(vec![super::permissions::REVOKE_OPERATION.into()]))
         // shells/v1's watch and output replies are streams that stay open
         // until the caller cancels. Declaring them as watches lets the daemon
         // catalog say so, and Callosum relays a phone subscription only to an
@@ -699,13 +771,30 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
         }))
         .consumes(vec![
             ConsumerRole::ServiceClient {
-                of: vec![crate::access_policy::prefrontal::MODULE_ID.to_string()],
+                of: vec!["synapse".to_string()],
             },
             ConsumerRole::ServiceClient {
-                of: vec!["synapse".to_string()],
+                of: vec![aft_base::spend_usage::MODULE_ID.to_string()],
             },
         ])
         .build();
+    // AFT loads no plugin or user-supplied code into its own process.
+    // Downloaded grammars run in a WebAssembly sandbox and are
+    // signature-checked; ONNX Runtime is a pinned library AFT ships; language
+    // servers, formatters and shells run as separate processes.
+    manifest.hosts_third_party_code = Some(false);
+    let management_names: Vec<String> = manifest
+        .provides
+        .iter()
+        .find_map(|role| match role {
+            ProviderRole::ManagementSurface { operations, .. } => Some(operations),
+            _ => None,
+        })
+        .expect("AFT declares a management surface")
+        .iter()
+        .map(|operation| operation.name.clone())
+        .collect();
+    manifest.provider_declarations = Some(provider_declarations(&management_names));
     if crate::agent_data::CATALOG_ENABLED {
         if let Some(capabilities) = &mut manifest.capabilities {
             capabilities
@@ -764,7 +853,6 @@ mod tests {
         "ast_replace",
         "delete",
         "move",
-        "import",
         "safety",
         "bash_status",
         "bash_kill",
@@ -861,6 +949,12 @@ mod tests {
         assert!(!by_name.contains_key("apply_patch"));
     }
 
+    /// The desktop's Settings list draws AFT's row with this Lucide icon.
+    #[test]
+    fn manifest_names_its_icon() {
+        assert_eq!(build_manifest().icon.as_deref(), Some("wrench"));
+    }
+
     /// A consumer may select `write` without `edit`, so the manifest's write
     /// description cannot send it to the `edit` tool; nor may grep's send it to
     /// `read`. The rest of each description stays.
@@ -934,7 +1028,6 @@ mod tests {
                 "permissions/v1".to_string(),
                 "shells/v1".to_string(),
                 "operator-app/v1".to_string(),
-                "user-commands/v1".to_string(),
                 "system-text-facts/v1".to_string(),
                 "notice-record-writer/v1".to_string(),
             ]
@@ -961,7 +1054,6 @@ mod tests {
                 "permissions/v1",
                 "shells/v1",
                 "operator-app/v1",
-                "user-commands/v1",
                 "system-text-facts/v1",
                 "notice-record-writer/v1"
             ]))
@@ -974,7 +1066,7 @@ mod tests {
         for op in ["shells.watch", "shells.output"] {
             assert!(manifest.is_watch_operation(op), "{op} must be a watch");
         }
-        for op in ["shells.list", "aft.status", "commands.describe"] {
+        for op in ["shells.list", "shells.stop", "aft.status"] {
             assert!(!manifest.is_watch_operation(op), "{op} is unary");
         }
         assert_eq!(manifest.operation_delivery.len(), 2);
@@ -985,7 +1077,7 @@ mod tests {
         );
     }
 
-    const APP_OPERATION_COPY: [(&str, &str, &str); 6] = [
+    const APP_OPERATION_COPY: [(&str, &str, &str); 7] = [
         (
             "shells.list",
             "List running commands",
@@ -1000,6 +1092,11 @@ mod tests {
             "shells.output",
             "Show a command's output",
             "Shows the output of one agent command as it runs, and how it ended.",
+        ),
+        (
+            "shells.stop",
+            "Stop a running command",
+            "Stops a running command on this computer when a person presses Stop in Desktop or on a paired phone.",
         ),
         (
             "aft.status",
@@ -1030,6 +1127,7 @@ mod tests {
     fn expected_app_operation_requires() -> Value {
         json!({
             "shells.output": ["shells.list"],
+            "shells.stop": ["shells.list"],
             "permissions.revoke": ["permissions.list"],
         })
     }
@@ -1109,6 +1207,10 @@ mod tests {
                     &ManagementOperationKind::Query,
                 ),
                 (
+                    crate::agent_data::copy_session::OPERATION,
+                    &ManagementOperationKind::Mutate,
+                ),
+                (
                     super::super::diagnostics_findings::OPERATION,
                     &ManagementOperationKind::Query,
                 ),
@@ -1167,10 +1269,8 @@ mod tests {
                 ("shells.list", &ManagementOperationKind::Query),
                 ("shells.watch", &ManagementOperationKind::Query),
                 ("shells.output", &ManagementOperationKind::Query),
+                ("shells.stop", &ManagementOperationKind::Mutate),
                 ("aft.status", &ManagementOperationKind::Query),
-                ("commands.describe", &ManagementOperationKind::Query),
-                ("commands.preview", &ManagementOperationKind::Query),
-                ("commands.run", &ManagementOperationKind::Mutate),
             ]
         );
         for operation in operations {
@@ -1287,7 +1387,6 @@ mod tests {
             "ast_replace",
             "delete",
             "move",
-            "import",
             "safety",
             "bash_kill",
             "bash_write",
@@ -1350,10 +1449,9 @@ mod tests {
         manifest
     }
 
-    /// The fixture is the manifest AFT sent on subc-protocol 0.10, captured
-    /// before the move to 0.22. Every difference the newer protocol crate
-    /// forces is applied to it explicitly below, so any other drift in what
-    /// AFT sends fails this test.
+    /// The fixture is based on the manifest AFT sent on subc-protocol 0.10.
+    /// Later wire differences are pinned in the fixture or applied explicitly
+    /// below, so any other drift in what AFT sends fails this test.
     ///
     /// The two removed keys are real wire differences, not equivalences: a
     /// subc daemon older than 0.17.20 requires them and refuses the HELLO
@@ -1372,8 +1470,8 @@ mod tests {
         top.insert(
             "consumes".to_string(),
             json!([
-                {"role": "service_client", "of": ["prefrontal"]},
-                {"role": "service_client", "of": ["synapse"]}
+                {"role": "service_client", "of": ["synapse"]},
+                {"role": "service_client", "of": ["astrocyte"]}
             ]),
         );
         // The scheduled-task vocabulary was retired from the manifest.
@@ -1383,7 +1481,7 @@ mod tests {
         assert_eq!(
             top.insert(
                 "capabilities".to_string(),
-                json!({"provides": ["call-keepalive/v1", "tool-provider/v1", "call-modes/v1", "tool-views/v1", "session-notices/v1", "scope-background-tasks/v1", "call-yield/v1", "stop-session/v1", "held-release/v1", "flow-scopes/v1", "worker-runs/v1", "scope-on-behalf-of/v1", "scope-workdir/v1", "page-collect/v1", "permissions/v1", "shells/v1", "operator-app/v1", "user-commands/v1", "system-text-facts/v1", "notice-record-writer/v1"], "requires": [], "must_never_reach": []}),
+                json!({"provides": ["call-keepalive/v1", "tool-provider/v1", "call-modes/v1", "tool-views/v1", "session-notices/v1", "scope-background-tasks/v1", "call-yield/v1", "stop-session/v1", "held-release/v1", "flow-scopes/v1", "worker-runs/v1", "scope-on-behalf-of/v1", "scope-workdir/v1", "page-collect/v1", "permissions/v1", "shells/v1", "operator-app/v1", "system-text-facts/v1", "notice-record-writer/v1"], "requires": [], "must_never_reach": []}),
             ),
             None
         );
@@ -1417,6 +1515,10 @@ mod tests {
             }),
         );
         operations.insert(
+            2,
+            json!({"name": "agent_data.copy_session", "kind": "mutate"}),
+        );
+        operations.insert(
             0,
             json!({"name": "scope.background_tasks", "kind": "query"}),
         );
@@ -1445,10 +1547,8 @@ mod tests {
             json!({"name": "shells.list", "kind": "query"}),
             json!({"name": "shells.watch", "kind": "query"}),
             json!({"name": "shells.output", "kind": "query"}),
+            json!({"name": "shells.stop", "kind": "mutate"}),
             json!({"name": "aft.status", "kind": "query"}),
-            json!({"name": "commands.describe", "kind": "query"}),
-            json!({"name": "commands.preview", "kind": "query"}),
-            json!({"name": "commands.run", "kind": "mutate"}),
         ]);
         for (name, _, description) in APP_OPERATION_COPY {
             let operation = operations
@@ -1496,13 +1596,20 @@ mod tests {
             ),
             None
         );
-        // The snapshot predates the display name the apps show for the
-        // module; a module that declares none is shown by its id.
+        // The snapshot predates the names apps show for the module.
         assert_eq!(
             top.insert(
                 "display_name".to_owned(),
                 json!("Agent Foundational Toolkit")
             ),
+            None
+        );
+        assert_eq!(top.insert("module_name".to_owned(), json!("AFT")), None);
+        assert_eq!(top.insert("icon".to_owned(), json!("wrench")), None);
+        // The daemon needs `hosts_third_party_code: false` alongside the
+        // Callosum declaration in the fixture to publish paired-device grants.
+        assert_eq!(
+            top.insert("hosts_third_party_code".to_owned(), json!(false)),
             None
         );
         // Project the original HELLO snapshot onto the current inventory.
@@ -1532,6 +1639,44 @@ mod tests {
             }),
         );
         assert_eq!(actual, expected);
+    }
+
+    /// AFT's HELLO declares `hosts_third_party_code(false)` and its Callosum
+    /// phone operations, so a paired release iPhone gets them with no person
+    /// granting them by hand.
+    #[test]
+    fn shells_hello_manifest_declares_phone_operations_for_paired_iphone() {
+        let manifest = build_manifest_for_host(true);
+        assert_eq!(manifest.hosts_third_party_code, Some(false));
+        let wire = serde_json::to_value(&manifest).expect("serialize manifest");
+        assert_eq!(wire["hosts_third_party_code"], json!(false));
+        assert_eq!(
+            wire["provider_declarations"]["callosum"],
+            json!({
+                "version": 1,
+                "phone_operations": [
+                    {"surface": "management", "name": "shells.list", "audience": ["app", "phone"]},
+                    {"surface": "management", "name": "shells.output", "audience": ["app", "phone"]},
+                    {"surface": "management", "name": "shells.watch", "audience": ["app", "phone"]},
+                    {"surface": "management", "name": "shells.stop", "audience": ["app", "phone"]},
+                ],
+            })
+        );
+        // Each phone operation is a management operation AFT already declares.
+        let operations = manifest
+            .provides
+            .iter()
+            .find_map(|role| match role {
+                ProviderRole::ManagementSurface { operations, .. } => Some(operations),
+                _ => None,
+            })
+            .expect("management surface role");
+        for name in PHONE_OPERATIONS {
+            assert!(
+                operations.iter().any(|operation| operation.name == *name),
+                "phone operation {name} must be a management operation AFT declares"
+            );
+        }
     }
 
     #[test]
@@ -1898,13 +2043,21 @@ mod tests {
         };
         let mut texts = Vec::new();
         // Both roles' wording: a catalog consumer may be a delegated worker.
+        let hints = crate::bash_background::BashHintNames::CATALOG;
         for worker_session in [false, true] {
             texts.extend([
-                orchestrate::format_background_launch(task, false, worker_session, false),
-                orchestrate::format_background_launch(task, true, worker_session, false),
-                orchestrate::format_promotion_message(task, None, 30_000, worker_session, false),
-                orchestrate::format_wait_detach_message(task, worker_session, false),
-                orchestrate::format_module_drain_detach_message(task, worker_session, false),
+                orchestrate::format_background_launch(task, false, worker_session, false, hints),
+                orchestrate::format_background_launch(task, true, worker_session, false, hints),
+                orchestrate::format_promotion_message(
+                    task,
+                    None,
+                    30_000,
+                    worker_session,
+                    false,
+                    hints,
+                ),
+                orchestrate::format_wait_detach_message(task, worker_session, false, hints),
+                orchestrate::format_module_drain_detach_message(task, worker_session, false, hints),
             ]);
         }
         texts.extend([running_status("pty"), running_status("pipes")]);

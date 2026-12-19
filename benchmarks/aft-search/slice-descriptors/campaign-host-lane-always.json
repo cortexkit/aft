@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Sandbox escape saved program list (shell permissions, grants, Permissions page rows). No search ranking or routing files touched."
+}

@@ -173,7 +173,7 @@ describe("OpenCode bash PTY layer", () => {
     await expect(
       bash.execute({ command: "python", pty: true, background: true }, runtime()),
     ).rejects.toThrow(
-      "pty:true is unavailable in this subagent session because bash.subagent_background is false; run the command without pty.",
+      "Interactive terminals are unavailable to this delegated session. Run the command without `pty`.",
     );
     expect(calls.filter((call) => call.command === "bash")).toEqual([]);
   });
@@ -188,7 +188,7 @@ describe("OpenCode bash PTY layer", () => {
     expect(describePty({} as PluginContext["config"])).not.toContain("subagent");
     expect(
       describePty({ bash: { subagent_background: false } } as PluginContext["config"]),
-    ).toContain("Unavailable in subagent sessions because bash.subagent_background is false.");
+    ).toContain("Unavailable to delegated sessions here; run the command without a PTY.");
   });
 
   test("Test 22: bash_write schema accepts taskId/input", () => {

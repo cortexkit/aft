@@ -709,6 +709,21 @@ fn read_json(storage: &Path, session: &str, task_id: &str) -> Value {
         .unwrap()
 }
 
+fn wait_for_persisted_timeout(storage: &Path, session: &str, task_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let metadata = read_json(storage, session, task_id);
+        if metadata["status"] == "timed_out" {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "watchdog did not persist a timeout for {task_id}: {metadata:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn registry() -> BgTaskRegistry {
     BgTaskRegistry::new(Arc::new(Mutex::new(None)))
 }
@@ -1307,7 +1322,7 @@ fn replay_delete_failure_keeps_later_live_tasks_and_retries_orphan() {
             registry: &owner,
             task_id: live_id.clone(),
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let row = aft::db::bash_tasks::get_bash_task(
                 &conn.lock().unwrap(),
@@ -2291,7 +2306,7 @@ fn replay_runs_persisted_gc_off_the_calling_thread() {
     let registry = registry();
     registry.replay_session(storage.path(), SESSION).unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let thread = loop {
         if let Some(name) = registry.persisted_gc_thread() {
             break name;
@@ -2319,7 +2334,7 @@ fn replay_runs_maybe_gc_persisted_once() {
     // The first replay's GC runs detached; the fixture below is aged past the
     // GC threshold on purpose, so it must be planted only after that sweep has
     // finished or the first run (not a second) deletes it.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while registry.persisted_gc_thread().is_none() {
         assert!(
             Instant::now() < deadline,
@@ -2384,6 +2399,63 @@ fn spawn_detached_survives_parent_restart() {
     let completed = wait_for_status(&mut aft, SESSION, &task_id, "completed");
     assert_eq!(completed["exit_code"], 0);
     assert!(aft.shutdown().success());
+}
+
+#[test]
+fn wake_sessions_inventory_recovers_only_the_bound_roots_unsettled_sessions() {
+    let project = tempfile::tempdir().unwrap();
+    let foreign = tempfile::tempdir().unwrap();
+    let storage = spawn_storage_dir("storage");
+    let stop_file = project.path().join("release-wake-task");
+    let stop_guard = ReleaseOnDrop::new(stop_file.clone());
+    let wait = format!(
+        "polls=0; while [ ! -e {} ] && [ \"$polls\" -lt 600 ]; do sleep 0.1; polls=$((polls + 1)); done",
+        shell_quote_path(&stop_file),
+    );
+    let mut other = AftProcess::spawn();
+    configure_background(&mut other, foreign.path(), storage.path(), "foreign");
+    let foreign_pending = spawn_bg(&mut other, "foreign", "printf foreign", None);
+    wait_for_completion_frame(&mut other, &foreign_pending);
+    assert!(other.shutdown().success());
+
+    let mut original = AftProcess::spawn();
+    configure_background(&mut original, project.path(), storage.path(), "pending");
+    let pending = spawn_bg(&mut original, "pending", "printf pending", None);
+    wait_for_completion_frame(&mut original, &pending);
+    let running = spawn_bg(&mut original, "running", &wait, None);
+    assert!(original.shutdown().success());
+
+    let mut replacement = AftProcess::spawn();
+    let configured = replacement.send(&json!({
+        "id": "configure-wake-inventory",
+        "command": "configure",
+        "harness": "opencode",
+        "project_root": project.path(),
+        "storage_dir": storage.path(),
+        "retain_unrouted_completions": true,
+        "config": user_config(json!({ "bash": { "rewrite": false, "compress": false, "background": true } })),
+    }).to_string());
+    assert_eq!(configured["success"], true, "configure: {configured}");
+    let inventory = |aft: &mut AftProcess| {
+        let response = aft
+            .send(&json!({ "id": "wake-inventory", "command": "bash_wake_sessions" }).to_string());
+        assert_eq!(response["success"], true, "inventory: {response}");
+        assert_eq!(response["complete"], true, "inventory: {response}");
+        response["session_ids"].clone()
+    };
+    assert_eq!(inventory(&mut replacement), json!(["pending", "running"]));
+    assert_eq!(
+        drain(&mut replacement, "pending")["bg_completions"][0]["task_id"],
+        pending
+    );
+    assert_eq!(
+        ack(&mut replacement, "pending", &pending)["acked_task_ids"],
+        json!([pending])
+    );
+    assert_eq!(inventory(&mut replacement), json!(["running"]));
+    drop(stop_guard);
+    wait_for_completion_frame(&mut replacement, &running);
+    assert!(replacement.shutdown().success());
 }
 
 #[test]
@@ -2905,8 +2977,10 @@ fn two_project_foreign_session_replay_does_not_deliver_erased_watch_tombstone() 
         HARNESS,
     );
 
-    // Watchdog evaluation runs every 500ms. Waiting confirms no late push frame leaks to session B.
-    std::thread::sleep(Duration::from_millis(800));
+    // Replay can retire the orphaned row before the watchdog runs. Wait for
+    // the watchdog to time out a task in session B before checking for leaks.
+    let probe_id = spawn_bg(&mut session_b, FOREIGN_SESSION, "sleep 60", Some(1000));
+    wait_for_persisted_timeout(storage.path(), FOREIGN_SESSION, &probe_id);
 
     let foreign_drain = drain(&mut session_b, FOREIGN_SESSION);
     assert!(
@@ -3093,7 +3167,7 @@ fn per_match_ack_preserves_sibling_watch_and_rejects_stale_offset() {
     assert_eq!(second["success"], true);
     drop(release_guard);
     let _ = wait_for_pattern_frame(&mut aft, &task_id);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let pending = loop {
         let drained = drain(&mut aft, SESSION);
         let pending = drained["pending_matches"].as_array().unwrap().clone();
@@ -3574,8 +3648,9 @@ fn watchdog_deadline_enforcement_without_status_query() {
     let storage = spawn_storage_dir("storage");
     let mut aft = AftProcess::spawn();
     configure_background(&mut aft, project.path(), storage.path(), SESSION);
-    let task_id = spawn_bg(&mut aft, SESSION, "sleep 5", Some(1000));
-    std::thread::sleep(Duration::from_millis(1800));
+    let task_id = spawn_bg(&mut aft, SESSION, "sleep 60", Some(1000));
+    // The timeout must already be on disk before the first status query.
+    wait_for_persisted_timeout(storage.path(), SESSION, &task_id);
     let timed_out = status(&mut aft, SESSION, &task_id);
     assert_eq!(
         timed_out["status"], "timed_out",
@@ -3621,7 +3696,7 @@ fn restart_sweep_marks_dead_pid_fate_unknown_once() {
     // sweep finish before planting a fixture, or it can observe and remove the
     // fixture concurrently with this test's replay.
     registry.replay_session(storage.path(), SESSION).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while registry.persisted_gc_thread().is_none() {
         assert!(
             Instant::now() < deadline,

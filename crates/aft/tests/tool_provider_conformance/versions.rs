@@ -38,6 +38,61 @@ pub(super) fn fixture() -> ToolVersionFixture {
     }
 }
 
+#[test]
+fn registry_manifest_lock_fixture_equalities_and_independent_declaration() {
+    let inventory = include_str!("../fixtures/tool_provider_conformance.json");
+    assert_eq!(
+        inventory,
+        include_str!("../../../aft-index/tests/fixtures/tool_provider_conformance.json")
+    );
+    let fixtures: Value = serde_json::from_str(inventory).unwrap();
+    let manifest: toml::Value = toml::from_str(include_str!("../../Cargo.toml")).unwrap();
+    let lock: toml::Value = toml::from_str(include_str!("../../../../Cargo.lock")).unwrap();
+    for artifact in fixtures["registry_artifacts"].as_array().unwrap() {
+        let name = artifact["name"].as_str().unwrap();
+        let section = if artifact["dependency_kind"] == "normal" {
+            "dependencies"
+        } else {
+            "dev-dependencies"
+        };
+        assert_eq!(
+            manifest[section][name].as_str().unwrap(),
+            format!("={}", artifact["version"].as_str().unwrap())
+        );
+        let package = lock["package"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"].as_str() == Some(name))
+            .unwrap();
+        for field in ["version", "source", "checksum"] {
+            assert_eq!(
+                package[field].as_str().unwrap(),
+                artifact[field].as_str().unwrap()
+            );
+        }
+        assert!(!artifact.as_object().unwrap().contains_key("sha"));
+    }
+    assert_eq!(
+        fixtures["slice_a"]["declaration"]["majors"][0]["ops"],
+        json!(["role.describe", "tool.catalog", "tool.call"])
+    );
+    assert_eq!(
+        fixtures["slice_b"]["declaration"]["majors"][0]["ops"],
+        json!([
+            "role.describe",
+            "tool.catalog",
+            "tool.views",
+            "tool.call",
+            "tool.withdraw",
+            "tool.yield",
+            "tool.stop_session",
+            "late_results",
+            "late_results.ack"
+        ])
+    );
+}
+
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn versioned_catalog_passes_all_five_version_cases() {

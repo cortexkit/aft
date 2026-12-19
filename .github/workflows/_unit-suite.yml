@@ -40,16 +40,20 @@ on:
     outputs:
       windows_archive_result:
         description: Result of the Windows nextest archive build
-        value: ${{ jobs.unit-windows-nextest-archive.result }}
+        value: ${{ jobs.unit-windows-results.outputs.archive }}
       windows_libtest_result:
         description: Result of the Windows libtest shards
-        value: ${{ jobs.unit-windows-libtest-shard.result }}
+        value: ${{ jobs.unit-windows-results.outputs.libtest }}
       windows_watcher_result:
         description: Result of the Windows watcher and conformance job
-        value: ${{ jobs.unit-windows-watcher.result }}
+        value: ${{ jobs.unit-windows-results.outputs.watcher }}
+      windows_archive_checks_result:
+        description: Result of the Windows archive inventory and compiler-input checks
+        value: ${{ jobs.unit-windows-results.outputs.checks }}
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  CARGO_INCREMENTAL: "0"
   # Preserve the compiler cache daemon and its statistics between build steps.
   SCCACHE_IDLE_TIMEOUT: "0"
   # Other refs and the soak can still read main's shared compiler cache.
@@ -60,14 +64,16 @@ env:
   # the full variable/type debug information that dominates test-harness builds.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  AFT_CACHE_FEATURES: wasm-grammars,test-hooks
+  AFT_CACHE_PROFILE: test
 
 jobs:
   # ---------------------------------------------------------------------------
   # Rust + plugin unit tests on Linux (fast inner loop)
   #
   # Build the non-watcher inventory once for both integration and unit shards.
-  # Serial probes run before upload; watcher and feature-enabled conformance
-  # retain their isolated execution. The required check joins every lane.
+  # Archive checks run beside the shards; source-only checks can start sooner.
+  # Watcher and feature-enabled conformance retain their isolated execution.
   # ---------------------------------------------------------------------------
   unit-linux-nextest-archive:
     name: Cargo test archive (Linux)
@@ -80,7 +86,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -101,22 +106,78 @@ jobs:
         shell: bash
         run: bash scripts/ci-sccache-start.sh
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        # Keep the fallback cache key stable across manifest edits. The lane
-        # and runner image stay in the key; Cargo rebuilds stale artifacts.
-        with:
-          prefix-key: aft-rust-v1
-          shared-key: linux-archive-test-wasm-hooks
-          env-vars: ImageOS
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
-
       - uses: ./.github/actions/setup-nextest
 
+      - uses: ./.github/actions/workspace-cache-restore
+        id: workspace-cache
+        with:
+          lane: linux-archive
+
       - name: Build nextest archive (Linux Rust suite)
-        run: cargo nextest archive --features wasm-grammars --features test-hooks --workspace -E '(kind(lib) | kind(bin) | kind(test)) - binary(=watcher_integration)' --archive-file "$LINUX_NEXTEST_ARCHIVE"
+        run: cargo nextest archive --features "$AFT_CACHE_FEATURES" --workspace -E '(kind(lib) | kind(bin) | kind(test)) - binary(=watcher_integration)' --cargo-message-format json --archive-file "$LINUX_NEXTEST_ARCHIVE" > "$RUNNER_TEMP/workspace-cache-cargo.jsonl"
         env:
           LINUX_NEXTEST_ARCHIVE: ${{ runner.temp }}/linux-nextest.tar.zst
+
+      - name: Verify the Cargo archive build's freshness
+        run: python3 scripts/ci-workspace-cache.py verify --log "$RUNNER_TEMP/workspace-cache-cargo.jsonl"
+
+      - name: Stage the fake LSP server for archive shards
+        run: python3 scripts/ci-fake-lsp-helper.py stage "$RUNNER_TEMP"
+
+      - name: Stamp the archive for the independent inventory proof
+        run: python3 scripts/rust-test-inventory-proof.py
+        env:
+          AFT_PROOF_STAMP_ARCHIVE: "1"
+          AFT_NEXTEST_ARCHIVE_FILE: ${{ runner.temp }}/linux-nextest.tar.zst
+
+      - name: Report nextest archive size
+        run: |
+          bytes=$(stat -c %s "$LINUX_NEXTEST_ARCHIVE")
+          printf '%s\n' "$bytes" > "$LINUX_NEXTEST_ARCHIVE.size"
+          printf 'Linux nextest archive: %.2f MiB (%s bytes)\n' "$(awk "BEGIN { print $bytes / 1048576 }")" "$bytes"
+        env:
+          LINUX_NEXTEST_ARCHIVE: ${{ runner.temp }}/linux-nextest.tar.zst
+
+      # nextest has already compressed the tarball with zstd.
+      - uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: linux-nextest-archive
+          path: |
+            ${{ runner.temp }}/linux-nextest.tar.zst
+            ${{ runner.temp }}/linux-nextest.tar.zst.size
+            ${{ runner.temp }}/linux-nextest.tar.json
+            ${{ runner.temp }}/fake-lsp-server
+          compression-level: 0
+          if-no-files-found: error
+
+      - uses: ./.github/actions/workspace-cache-save
+        with:
+          key: ${{ steps.workspace-cache.outputs.key }}
+          hit: ${{ steps.workspace-cache.outputs.hit }}
+
+  unit-linux-native-inputs:
+    name: Audit native Rust inputs (Linux)
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check CMake for wasm-grammars
+        shell: bash
+        run: bash scripts/check-cmake.sh
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        continue-on-error: true
+      - name: Start compiler cache (fall back to uncached)
+        shell: bash
+        run: bash scripts/ci-sccache-start.sh
+      - uses: ./.github/actions/setup-nextest
+      - uses: ./.github/actions/workspace-cache-restore
+        with:
+          lane: linux-archive
       - name: Audit native compiler inputs (Linux)
         run: |
           cargo test --locked --workspace --no-run --features wasm-grammars,test-hooks --message-format=json > "$RUNNER_TEMP/aft-engine-build.jsonl"
@@ -125,7 +186,8 @@ jobs:
           python3 crates/aft-engine/checks/shell-fixture-copies.py
       - name: Audit packaged library test inputs
         run: |
-          cargo check --locked -p aft-base -p aft-db -p aft-edit -p aft-engine -p aft-github -p aft-index -p aft-inspect -p aft-shell -p aft-tools -p aft-subc --lib \
+          cargo check --locked -p aft-base -p aft-compress -p aft-db -p aft-edit -p aft-engine -p aft-github -p aft-index -p aft-inspect -p aft-net -p aft-shell -p aft-tools -p aft-subc --lib \
+            --features aft-compress/test-support,aft-net/test-hooks,aft-net/test-support \
             --features aft-base/test-hooks,aft-base/test-support,aft-db/test-hooks,aft-db/test-support \
             --features aft-edit/test-hooks,aft-edit/test-support,aft-index/test-hooks,aft-index/test-support \
             --features aft-github/test-hooks,aft-github/test-support \
@@ -135,6 +197,40 @@ jobs:
             --message-format=json > "$RUNNER_TEMP/aft-engine-packaged-build.jsonl"
           python3 crates/aft-engine/checks/source-inputs.py "$RUNNER_TEMP/aft-engine-packaged-build.jsonl" --packaged
           python3 crates/aft-engine/checks/github-fixture-copies.py
+      - name: Capture and prove the source Rust test inventory
+        run: python3 scripts/rust-test-inventory-proof.py
+        env:
+          AFT_PROOF_CAPTURE_INVENTORY: ${{ runner.temp }}/linux-source-inventory.json
+          AFT_UNIT_PARTITION_COUNT: "3"
+      - uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: linux-source-inventory
+          path: ${{ runner.temp }}/linux-source-inventory.json
+          if-no-files-found: error
+
+  unit-linux-default-guards:
+    name: Engine source and shell registration guards (Linux)
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check CMake for wasm-grammars
+        shell: bash
+        run: bash scripts/check-cmake.sh
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        continue-on-error: true
+      - name: Start compiler cache (fall back to uncached)
+        shell: bash
+        run: bash scripts/ci-sccache-start.sh
+      - uses: ./.github/actions/setup-nextest
+      - uses: ./.github/actions/workspace-cache-restore
+        with:
+          lane: linux-archive
       - name: Engine source and shell registration guards (default features)
         run: |
           output="$RUNNER_TEMP/engine-source-guards.txt"
@@ -147,42 +243,59 @@ jobs:
             echo '::error::No engine source or registration guard tests ran'
             exit 1
           fi
+
+  unit-linux-archive-probes:
+    name: Serial Rust archive probes (Linux)
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    needs: unit-linux-nextest-archive
+    runs-on: ubuntu-22.04
+    # Three bounded archive attempts can take 30 minutes including backoff.
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-nextest
+      - uses: ./.github/actions/download-artifact-retry
+        with:
+          name: linux-nextest-archive
+          path: ${{ runner.temp }}
+          verify-zstd: linux-nextest.tar.zst
       - name: Engine source and shell registration guards (nextest archive)
-        run: python3 scripts/check-shell-registration.py --archive-file "$LINUX_NEXTEST_ARCHIVE"
-        env:
-          LINUX_NEXTEST_ARCHIVE: ${{ runner.temp }}/linux-nextest.tar.zst
+        run: python3 scripts/check-shell-registration.py --archive-file "$RUNNER_TEMP/linux-nextest.tar.zst"
 
       - name: Run the serial TLS probe
-        run: cargo nextest run --archive-file "$LINUX_NEXTEST_ARCHIVE" --profile gate -E 'kind(lib)' -- platform_verifier_tls_client_subprocess
-        env:
-          LINUX_NEXTEST_ARCHIVE: ${{ runner.temp }}/linux-nextest.tar.zst
+        run: cargo nextest run --archive-file "$RUNNER_TEMP/linux-nextest.tar.zst" --profile gate -E 'kind(lib)' -- platform_verifier_tls_client_subprocess
 
       - name: Run the serial backtrace probe
-        run: cargo nextest run --archive-file "$LINUX_NEXTEST_ARCHIVE" --profile gate -E 'kind(lib)' -- panic_hook_preserves_default_backtrace_behavior_and_persists
-        env:
-          LINUX_NEXTEST_ARCHIVE: ${{ runner.temp }}/linux-nextest.tar.zst
+        run: cargo nextest run --archive-file "$RUNNER_TEMP/linux-nextest.tar.zst" --profile gate -E 'kind(lib)' -- panic_hook_preserves_default_backtrace_behavior_and_persists
+
+  unit-linux-inventory-proof:
+    name: Prove Rust test inventory (Linux)
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    needs: [unit-linux-nextest-archive, unit-linux-native-inputs]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-nextest
+      - uses: ./.github/actions/download-artifact-retry
+        with:
+          name: linux-nextest-archive
+          path: ${{ runner.temp }}
+          verify-zstd: linux-nextest.tar.zst
+      - uses: ./.github/actions/download-artifact-retry
+        with:
+          name: linux-source-inventory
+          path: ${{ runner.temp }}
 
       - name: Prove split Rust test inventory is exact
         run: python3 scripts/rust-test-inventory-proof.py
         env:
           AFT_NEXTEST_ARCHIVE_FILE: ${{ runner.temp }}/linux-nextest.tar.zst
+          AFT_PROOF_VERIFY_INVENTORY: ${{ runner.temp }}/linux-source-inventory.json
           # Must equal the unit-linux-libtest-shard matrix size.
           AFT_UNIT_PARTITION_COUNT: "3"
-
-      - name: Report nextest archive size
-        run: |
-          bytes=$(stat -c %s "$LINUX_NEXTEST_ARCHIVE")
-          printf 'Linux nextest archive: %.2f MiB (%s bytes)\n' "$(awk "BEGIN { print $bytes / 1048576 }")" "$bytes"
-        env:
-          LINUX_NEXTEST_ARCHIVE: ${{ runner.temp }}/linux-nextest.tar.zst
-
-      # nextest has already compressed the tarball with zstd.
-      - uses: ./.github/actions/upload-artifact-retry
-        with:
-          name: linux-nextest-archive
-          path: ${{ runner.temp }}/linux-nextest.tar.zst
-          compression-level: 0
-          if-no-files-found: error
 
   unit-linux-summary:
     name: Unit tests (Linux)
@@ -190,10 +303,15 @@ jobs:
     needs:
       - unit-linux
       - unit-linux-nextest-archive
+      - unit-linux-native-inputs
+      - unit-linux-default-guards
+      - unit-linux-archive-probes
+      - unit-linux-inventory-proof
       - unit-linux-libtest-shard
       - unit-linux-nextest
       - unit-linux-nextest-2
       - unit-linux-nextest-3
+      - unit-linux-windows-gnu-check
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
@@ -214,10 +332,9 @@ jobs:
     needs: unit-linux-nextest-archive
     # Spawned ck-subc release binaries need glibc 2.39 (Ubuntu 24.04).
     runs-on: ubuntu-24.04
-    # Setup and the archive download alone took 9 to 15 minutes on a slow
-    # hosted runner (main, 4 Dec), and the checkout resume tests run for minutes
-    # each, so 20 minutes cut two healthy shards off mid-run.
-    timeout-minutes: 30
+    # Allow up to 30 minutes to recover the archive and still leave time for
+    # the libtest partition, including the slow checkout resume tests.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       max-parallel: 3
@@ -237,9 +354,30 @@ jobs:
           name: linux-nextest-archive
           path: ${{ runner.temp }}
           verify-zstd: linux-nextest.tar.zst
+      - name: Prepare the archived fake LSP server
+        run: python3 scripts/ci-fake-lsp-helper.py prepare "$RUNNER_TEMP"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          package-manager-cache: ${{ runner.environment == 'github-hosted' && env.AFT_CI_CACHE_READ_ONLY != 'true' }}
+      - uses: ./.github/actions/setup-bun
+        with:
+          bun-version-file: .bun-version
+          token: ${{ github.token }}
+          no-cache: ${{ runner.environment == 'self-hosted' || env.AFT_CI_CACHE_READ_ONLY == 'true' }}
+      # Use the integration shards' cache and pins for the real-server libtest.
+      - uses: actions/cache/restore@v4
+        if: runner.environment == 'github-hosted'
+        with:
+          path: ${{ runner.temp }}/typescript-test-servers
+          key: typescript-test-servers-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-typescript-test-servers.sh') }}
+      - name: Install TypeScript test servers (pinned)
+        shell: bash
+        run: ./scripts/install-typescript-test-servers.sh "${{ runner.temp }}/typescript-test-servers"
       - name: Run Linux unit archive partition
         run: ./scripts/rust-test-gate.sh
         env:
+          AFT_TEST_REQUIRE_TS5: "1"
           AFT_GATE_PHASES: lib-shard
           AFT_UNIT_TEST_RUNNER: nextest
           AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/3
@@ -251,14 +389,13 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     # ck-subc release binaries need glibc 2.39 (Ubuntu 24.04).
     runs-on: ubuntu-24.04
-    # Green runs take 17-24 minutes (library tests, conformance, then the Bun
-    # unit suites), so 25 left no margin: a loaded merge-queue run was
-    # cancelled while its Bun tests were still passing.
-    timeout-minutes: 35
+    # Green runs take 28-30 minutes (library tests, conformance, then the Bun
+    # unit suites). 35 left about five minutes of margin, and a slow runner on
+    # 18 Dec was cancelled at 35 while its conformance tests were still passing.
+    timeout-minutes: 45
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -315,9 +452,11 @@ jobs:
         run: |
           bash scripts/test-ci-sccache-start.sh
           python3 -m unittest discover -s scripts/lib -p test_workflow_gates.py -v
+          python3 -m unittest scripts.lib.test_ci_download_artifact -v
           python3 -m unittest discover -s scripts/lib -p test_ci_rustc_cache.py -v
           python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_macos_integration_archive.py -v
+          python3 -m unittest discover -s scripts/lib -p test_macos_failure_diagnostics.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_windows_probes.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_storm_inventory.py -v
           python3 -m unittest discover -s scripts/lib -p test_cache_write_policy.py -v
@@ -333,6 +472,7 @@ jobs:
           python3 --version
           python3 -m unittest discover -s scripts/lib -p test_merge_queue_workflow.py -v
           python3 -m unittest discover -s scripts/lib -p test_landing_policy.py -v
+          python3 -m unittest discover -s scripts/lib -p test_docker_ci_images.py -v
           bash scripts/land-pr.test.sh
           bash scripts/release-ci-gate.test.sh
 
@@ -380,6 +520,9 @@ jobs:
       - name: Cargo build (debug — needed by plugin e2e tests)
         # Build all enabled binary targets, including hashline-schema-artifact.
         run: cargo build --features wasm-grammars -p agent-file-tools
+
+      - name: Check Linux glibc imports
+        run: python3 scripts/check-glibc-floor.py --native-ci target/debug/aft
 
       # release-gate --check-inputs validates JS artifacts without Cargo.
       # This full check also compares the committed hashline schema to its Rust
@@ -434,7 +577,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -553,7 +695,8 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    # Allow up to 30 minutes to recover the archive before running the shard.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/integration-shard
@@ -566,7 +709,7 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/integration-shard
@@ -579,7 +722,7 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/integration-shard
@@ -592,7 +735,9 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     # The Ubuntu 24.04 runner kernel meets the required Landlock ABI v3 floor.
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    # Green runs take 14-25 minutes, most of it building the aft binary; on
+    # 19 Dec a slow build ran 33 minutes and the job was cancelled at 35.
+    timeout-minutes: 45
     env:
       AFT_REQUIRE_LANDLOCK: "1"
     steps:
@@ -619,7 +764,7 @@ jobs:
           broker_listing="$(cargo test "${broker[@]}" --list)"
           [[ "$broker_listing" == *"gh_shim_worker_broker::tests::gh_shim_broker_reply_shapes_keep_the_decoder_contract: test"* ]] || { echo 'missing aft-github worker broker regression' >&2; exit 1; }
           [[ "$broker_listing" == *"gh_shim_worker_broker::tests::gh_shim_broker_t1_allowlist_precedes_authentication_and_upstream: test"* ]] || { echo 'missing aft-shell worker broker regression' >&2; exit 1; }
-          [[ "$broker_listing" == *"subc::gh_relay_wait::gh_shim_relay_tests::cancellation_and_drain_interrupt_the_reply_wait_with_one_terminal: test"* ]] || { echo 'missing aft-subc worker broker regression' >&2; exit 1; }
+          [[ "$broker_listing" == *"subc::management_wait::gh_shim_relay_tests::cancellation_and_drain_interrupt_the_reply_wait_with_one_terminal: test"* ]] || { echo 'missing aft-subc worker broker regression' >&2; exit 1; }
           seatbelt_listing="$(cargo test "${seatbelt[@]}" --list)"
           [[ "$seatbelt_listing" == *"gh_shim_broker_seatbelt_root_uses_the_shared_namespace_definition: test"* ]] || { echo 'missing aft-tools seatbelt regression' >&2; exit 1; }
           cargo test "${broker[@]}" --test-threads=1
@@ -630,7 +775,8 @@ jobs:
           set -euo pipefail
           unset AFT_TEST_AFT_BINARY NEXTEST_BIN_EXE_aft CARGO_BIN_EXE_aft
           cargo --version
-          listing="$(cargo test --features wasm-grammars --features test-hooks -p agent-file-tools --test worker_jail -- --list)"
+          worker_jail=(--features wasm-grammars,test-hooks,test-timing-hooks -p agent-file-tools --test worker_jail)
+          listing="$(cargo test "${worker_jail[@]}" -- --list)"
           printf '%s\n' "$listing"
           for test in \
             gh_shim_router_host_read_uses_served_catalog_arguments \
@@ -650,9 +796,9 @@ jobs:
             worker_jail_temp_denies_other_task_directory; do
             [[ "$listing" == *"$test: test"* ]] || { printf 'missing native test: %s\n' "$test" >&2; exit 1; }
           done
-          cargo test --features wasm-grammars --features test-hooks -p agent-file-tools --test worker_jail -- gh_shim_router_host --test-threads=1 --nocapture
-          cargo test --features wasm-grammars --features test-hooks -p agent-file-tools --test worker_jail -- worker_gh_read --test-threads=1 --nocapture
-          cargo test --features wasm-grammars --features test-hooks -p agent-file-tools --test worker_jail -- worker_jail_temp_denies_other_task_directory --exact --test-threads=1 --nocapture
+          cargo test "${worker_jail[@]}" -- gh_shim_router_host --test-threads=1 --nocapture
+          cargo test "${worker_jail[@]}" -- worker_gh_read --test-threads=1 --nocapture
+          cargo test "${worker_jail[@]}" -- worker_jail_temp_denies_other_task_directory --exact --test-threads=1 --nocapture
           probe_listing="$(cargo test --features wasm-grammars --features test-hooks -p agent-file-tools --test sandbox_launch_probe -- --list)"
           [[ "$probe_listing" == *"launcher_closes_late_inherited_listener_above_marker_slots: test"* ]]
           [[ "$probe_listing" == *"launcher_fd_probe_required_mode_cannot_silently_skip: test"* ]]
@@ -726,7 +872,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_CI_STORM_LTO: "false"
     steps:
       - uses: actions/checkout@v5
@@ -759,7 +904,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_CI_STORM_LTO: thin
     steps:
       - uses: actions/checkout@v5
@@ -798,7 +942,6 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -829,6 +972,55 @@ jobs:
           cargo check --features wasm-grammars --workspace --lib --bins --locked
           cargo check --features wasm-grammars --workspace --all-targets --features test-hooks --locked
 
+  # Compile Windows GNU test targets without linking or running test binaries.
+  unit-linux-windows-gnu-check:
+    name: Cargo check deny-warnings (Windows GNU on Linux)
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Install MinGW-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-posix
+
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        continue-on-error: true
+      - name: Start compiler cache (fall back to uncached)
+        shell: bash
+        run: bash scripts/ci-sccache-start.sh
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          prefix-key: aft-rust-v1
+          shared-key: linux-windows-gnu-test-check
+          env-vars: ImageOS
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
+
+      - name: Check Windows GNU workspace test targets
+        run: cargo check --locked --target x86_64-pc-windows-gnu --tests --workspace --features test-hooks
+        env:
+          RUSTFLAGS: "-D warnings"
+
+      # The workspace test build enables test-support on these crates through
+      # downstream dependencies. Check their unit tests without those features.
+      - name: Check Windows GNU standalone test targets
+        run: |
+          for crate in aft-edit aft-engine; do
+            cargo check --locked --target x86_64-pc-windows-gnu --tests -p "$crate"
+          done
+        env:
+          RUSTFLAGS: "-D warnings"
+
   # ---------------------------------------------------------------------------
   # Rust + plugin tests on macOS
   #
@@ -840,7 +1032,7 @@ jobs:
   # Build separate library, binary, and non-watcher integration archives on
   # hosted Apple Silicon runners. Limit Cargo to two concurrent jobs to reduce
   # memory pressure on these 7 GB runners. Share the archives through artifacts:
-  # five hash partitions for lib/bin tests and three for integration tests.
+  # eight hash partitions for lib/bin tests and three for integration tests.
   # Watcher tests stay serial; conformance and Bun tests use their own lane.
   # ---------------------------------------------------------------------------
   unit-macos-nextest-archive:
@@ -853,7 +1045,6 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -908,6 +1099,10 @@ jobs:
       - name: Capture integration source inventory
         run: python3 scripts/ci-macos-integration-archive.py list --output "$AFT_CI_ARCHIVE_DIR/macos-integration-inventory.json"
 
+      - name: Stage the fake LSP server for archive shards
+        if: runner.environment == 'github-hosted'
+        run: python3 scripts/ci-fake-lsp-helper.py stage "$AFT_CI_ARCHIVE_DIR"
+
       - name: Capture doctest inventory
         run: |
           inventory="$AFT_CI_ARCHIVE_DIR/macos-doctest-inventory.txt"
@@ -921,6 +1116,7 @@ jobs:
       - name: Report nextest archive size
         run: |
           bytes=$(stat -f %z "$MACOS_NEXTEST_ARCHIVE")
+          printf '%s\n' "$bytes" > "$MACOS_NEXTEST_ARCHIVE.size"
           printf 'macOS nextest archive: %.2f MiB (%s bytes)\n' "$(awk "BEGIN { print $bytes / 1048576 }")" "$bytes"
         env:
           MACOS_NEXTEST_ARCHIVE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-nextest.tar.zst
@@ -931,9 +1127,11 @@ jobs:
           name: macos-nextest-archive
           path: |
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-nextest.tar.zst
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-nextest.tar.zst.size
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-integration-inventory.json
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-doctest-inventory.txt
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-doctest-inventory.txt.stderr
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/fake-lsp-server
           compression-level: 0
           if-no-files-found: error
 
@@ -948,7 +1146,6 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
       # Non-incremental Cargo builds default to 16 codegen units. Split the
       # large library harness more finely without changing dependency profiles,
       # debug assertions, unwind behavior, or the backtrace probe's line tables.
@@ -989,13 +1186,13 @@ jobs:
 
       - uses: ./.github/actions/setup-nextest
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
+      - uses: ./.github/actions/workspace-cache-restore
+        id: workspace-cache
+        env:
+          AFT_CACHE_BUILD_CONFIG: ${{ env.LIBTEST_CARGO_CONFIG }}
         with:
-          shared-key: unit-macos
-          cache-bin: false
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
+          lane: macos-libtest
+          lib-only: "true"
 
       - name: Build nextest archive (macOS lib tests)
         # The selected integration probe makes Cargo build the real aft CLI.
@@ -1008,7 +1205,7 @@ jobs:
           }
           trap report_timing EXIT
           # Native time reports resident-memory and paging counters for the build.
-          /usr/bin/time -l cargo nextest archive --features wasm-grammars --features test-hooks --workspace --lib --test sandbox_launch_probe -E 'kind(lib)' --config "$LIBTEST_CARGO_CONFIG" --timings --archive-file "$MACOS_LIBTEST_ARCHIVE"
+          /usr/bin/time -l cargo nextest archive --features "$AFT_CACHE_FEATURES" --workspace --lib --test sandbox_launch_probe -E 'kind(lib)' --config "$LIBTEST_CARGO_CONFIG" --timings --cargo-message-format json --archive-file "$MACOS_LIBTEST_ARCHIVE" > "$RUNNER_TEMP/workspace-cache-cargo.jsonl"
         env:
           MACOS_LIBTEST_ARCHIVE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-nextest.tar.zst
 
@@ -1022,23 +1219,20 @@ jobs:
           path: target/cargo-timings/
           if-no-files-found: error
 
-      - name: Audit native compiler inputs (macOS)
-        run: |
-          # Keep the archive's codegen setting so Cargo can reuse its libtest build.
-          cargo test --locked --workspace --no-run --features wasm-grammars,test-hooks --message-format=json --config "$LIBTEST_CARGO_CONFIG" > "$RUNNER_TEMP/aft-engine-build.jsonl"
-          python3 crates/aft-engine/checks/source-inputs.py "$RUNNER_TEMP/aft-engine-build.jsonl"
-          python3 crates/aft-engine/checks/github-fixture-copies.py
-          python3 crates/aft-engine/checks/shell-fixture-copies.py
-
-      - name: Run the serial backtrace probe with local debug objects
-        run: cargo test --features wasm-grammars -p agent-file-tools -p aft-base -p aft-db --features test-hooks --lib panic_hook_preserves_default_backtrace_behavior_and_persists --config "$LIBTEST_CARGO_CONFIG"
+      - name: Verify the Cargo archive build's freshness
+        run: python3 scripts/ci-workspace-cache.py verify --log "$RUNNER_TEMP/workspace-cache-cargo.jsonl"
 
       - name: Capture lib source inventory
         run: cargo nextest list --features wasm-grammars --workspace --lib --features test-hooks --profile gate -T json --cargo-quiet --config "$LIBTEST_CARGO_CONFIG" > "$AFT_CI_ARCHIVE_DIR/macos-libtest-inventory.json"
 
+      - name: Stage the fake LSP server for archive shards
+        if: runner.environment == 'github-hosted'
+        run: python3 scripts/ci-fake-lsp-helper.py stage "$AFT_CI_ARCHIVE_DIR"
+
       - name: Report macOS libtest archive size
         run: |
           bytes=$(stat -f %z "$MACOS_LIBTEST_ARCHIVE")
+          printf '%s\n' "$bytes" > "$MACOS_LIBTEST_ARCHIVE.size"
           printf 'macOS libtest archive: %.2f MiB (%s bytes)\n' "$(awk "BEGIN { print $bytes / 1048576 }")" "$bytes"
         env:
           MACOS_LIBTEST_ARCHIVE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-nextest.tar.zst
@@ -1049,9 +1243,76 @@ jobs:
           name: macos-libtest-archive
           path: |
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-nextest.tar.zst
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-nextest.tar.zst.size
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-inventory.json
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/fake-lsp-server
           compression-level: 0
           if-no-files-found: error
+
+      - uses: ./.github/actions/workspace-cache-save
+        with:
+          key: ${{ steps.workspace-cache.outputs.key }}
+          hit: ${{ steps.workspace-cache.outputs.hit }}
+
+  unit-macos-native-checks:
+    # Each check runs on its own runner so neither blocks archive upload.
+    name: ${{ matrix.check == 'inputs' && 'Audit native Rust inputs (macOS)' || 'Serial backtrace probe (macOS)' }}
+    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
+    runs-on: macos-26
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [inputs, backtrace]
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+      CARGO_BUILD_JOBS: "2"
+      LIBTEST_CARGO_CONFIG: profile.test.package.agent-file-tools.codegen-units=256
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - uses: ./.github/actions/native-ci-state
+      - uses: ./.github/actions/setup-bun
+        with:
+          bun-version-file: .bun-version
+          token: ${{ github.token }}
+          no-cache: true
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, rust-analyzer
+      - name: Check CMake for wasm-grammars
+        shell: bash
+        run: bash scripts/check-cmake.sh
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        continue-on-error: true
+      - name: Start compiler cache (fall back to uncached)
+        shell: bash
+        run: bash scripts/ci-sccache-start.sh
+      - uses: ./.github/actions/setup-nextest
+      - uses: ./.github/actions/workspace-cache-restore
+        env:
+          AFT_CACHE_BUILD_CONFIG: ${{ env.LIBTEST_CARGO_CONFIG }}
+        with:
+          lane: macos-libtest
+          lib-only: "true"
+      - name: Audit native compiler inputs (macOS)
+        if: matrix.check == 'inputs'
+        run: |
+          # Match the archive build's profile and workspace feature graph.
+          cargo test --locked --workspace --no-run --features wasm-grammars,test-hooks --message-format=json --config "$LIBTEST_CARGO_CONFIG" > "$RUNNER_TEMP/aft-engine-build.jsonl"
+          python3 crates/aft-engine/checks/source-inputs.py "$RUNNER_TEMP/aft-engine-build.jsonl"
+          python3 crates/aft-engine/checks/github-fixture-copies.py
+          python3 crates/aft-engine/checks/shell-fixture-copies.py
+      - name: Run the serial backtrace probe with local debug objects
+        if: matrix.check == 'backtrace'
+        run: cargo test --features wasm-grammars -p agent-file-tools -p aft-base -p aft-db --features test-hooks --lib panic_hook_preserves_default_backtrace_behavior_and_persists --config "$LIBTEST_CARGO_CONFIG"
 
   unit-macos-bin-archive:
     name: Cargo bin-test archive (macOS)
@@ -1063,7 +1324,6 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -1121,6 +1381,7 @@ jobs:
       - name: Report macOS bin archive size
         run: |
           bytes=$(stat -f %z "$MACOS_BIN_ARCHIVE")
+          printf '%s\n' "$bytes" > "$MACOS_BIN_ARCHIVE.size"
           printf 'macOS bin archive: %.2f MiB (%s bytes)\n' "$(awk "BEGIN { print $bytes / 1048576 }")" "$bytes"
         env:
           MACOS_BIN_ARCHIVE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-bin-nextest.tar.zst
@@ -1131,6 +1392,7 @@ jobs:
           name: macos-bin-archive
           path: |
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-bin-nextest.tar.zst
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-bin-nextest.tar.zst.size
             ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-bin-inventory.json
           compression-level: 0
           if-no-files-found: error
@@ -1210,7 +1472,7 @@ jobs:
           AFT_WATCHER_TEST_INVENTORY_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-watcher-inventory.txt
           AFT_DOCTEST_INVENTORY_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-doctest-inventory.txt
           # Must equal the unit-macos-libtest-shard matrix size.
-          AFT_UNIT_PARTITION_COUNT: "5"
+          AFT_UNIT_PARTITION_COUNT: "8"
 
   unit-macos:
     name: Unit tests (macOS)
@@ -1220,6 +1482,7 @@ jobs:
       - unit-macos-libtest-archive
       - unit-macos-bin-archive
       - unit-macos-inventory-proof
+      - unit-macos-native-checks
       - unit-macos-libtest-shard
       - unit-macos-nextest
       - unit-macos-nextest-2
@@ -1237,6 +1500,7 @@ jobs:
           LIBTEST_ARCHIVE_RESULT: ${{ needs.unit-macos-libtest-archive.result }}
           BIN_ARCHIVE_RESULT: ${{ needs.unit-macos-bin-archive.result }}
           INVENTORY_RESULT: ${{ needs.unit-macos-inventory-proof.result }}
+          NATIVE_CHECKS_RESULT: ${{ needs.unit-macos-native-checks.result }}
           LIBTEST_RESULT: ${{ needs.unit-macos-libtest-shard.result }}
           INTEGRATION_RESULT: ${{ needs.unit-macos-nextest.result }}
           INTEGRATION_2_RESULT: ${{ needs.unit-macos-nextest-2.result }}
@@ -1245,7 +1509,7 @@ jobs:
           CONFORMANCE_BUN_RESULT: ${{ needs.unit-macos-conformance.result }}
         run: |
           set -euo pipefail
-          for lane in ARCHIVE LIBTEST_ARCHIVE BIN_ARCHIVE INVENTORY LIBTEST INTEGRATION INTEGRATION_2 INTEGRATION_3 WATCHER CONFORMANCE_BUN; do
+          for lane in ARCHIVE LIBTEST_ARCHIVE BIN_ARCHIVE INVENTORY NATIVE_CHECKS LIBTEST INTEGRATION INTEGRATION_2 INTEGRATION_3 WATCHER CONFORMANCE_BUN; do
             result_var="${lane}_RESULT"
             result="${!result_var}"
             if [[ "$result" != "success" ]]; then
@@ -1280,9 +1544,18 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - uses: ./.github/actions/integration-shard
+        id: integration-shard
+        env:
+          AFT_GATE_LOG: ${{ runner.temp }}/macos-integration-shard-1.log
         with:
           platform: macos
           shard: "1"
+      - uses: ./.github/actions/macos-failure-diagnostics
+        if: ${{ failure() && runner.environment == 'github-hosted' && steps.integration-shard.outcome == 'failure' }}
+        timeout-minutes: 5
+        with:
+          gate-log: ${{ runner.temp }}/macos-integration-shard-1.log
+          artifact-name: macos-integration-shard-1-kernel-log
 
   unit-macos-nextest-2:
     name: Cargo integration shard 2/3 (macOS)
@@ -1310,9 +1583,18 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - uses: ./.github/actions/integration-shard
+        id: integration-shard
+        env:
+          AFT_GATE_LOG: ${{ runner.temp }}/macos-integration-shard-2.log
         with:
           platform: macos
           shard: "2"
+      - uses: ./.github/actions/macos-failure-diagnostics
+        if: ${{ failure() && runner.environment == 'github-hosted' && steps.integration-shard.outcome == 'failure' }}
+        timeout-minutes: 5
+        with:
+          gate-log: ${{ runner.temp }}/macos-integration-shard-2.log
+          artifact-name: macos-integration-shard-2-kernel-log
 
   unit-macos-nextest-3:
     name: Cargo integration shard 3/3 (macOS)
@@ -1340,12 +1622,21 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - uses: ./.github/actions/integration-shard
+        id: integration-shard
+        env:
+          AFT_GATE_LOG: ${{ runner.temp }}/macos-integration-shard-3.log
         with:
           platform: macos
           shard: "3"
+      - uses: ./.github/actions/macos-failure-diagnostics
+        if: ${{ failure() && runner.environment == 'github-hosted' && steps.integration-shard.outcome == 'failure' }}
+        timeout-minutes: 5
+        with:
+          gate-log: ${{ runner.temp }}/macos-integration-shard-3.log
+          artifact-name: macos-integration-shard-3-kernel-log
 
   unit-macos-libtest-shard:
-    name: Cargo libtest shard ${{ matrix.shard }}/5 (macOS)
+    name: Cargo libtest shard ${{ matrix.shard }}/8 (macOS)
     if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
     needs:
       - unit-macos-libtest-archive
@@ -1356,12 +1647,11 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     strategy:
       fail-fast: false
-      max-parallel: 5
+      max-parallel: 8
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v5
 
@@ -1396,14 +1686,6 @@ jobs:
         shell: bash
         run: bash scripts/ci-sccache-start.sh
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
-        with:
-          shared-key: unit-macos
-          cache-bin: false
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
-
       - uses: ./.github/actions/setup-nextest
 
       - uses: ./.github/actions/download-artifact-retry
@@ -1420,7 +1702,12 @@ jobs:
           path: ${{ env.AFT_CI_ARCHIVE_DIR }}
           verify-zstd: macos-bin-nextest.tar.zst
 
+      - name: Prepare the archived fake LSP server
+        if: runner.environment == 'github-hosted'
+        run: python3 scripts/ci-fake-lsp-helper.py prepare "$AFT_CI_ARCHIVE_DIR"
+
       - name: Rust libtest shard (nextest archive)
+        id: libtest-shard
         run: |
           unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
           started=$SECONDS
@@ -1432,15 +1719,23 @@ jobs:
         shell: bash
         env:
           AFT_GATE_LOG: ${{ runner.temp }}/macos-libtest-shard-${{ matrix.shard }}.log
+          AFT_SEATBELT_HTTPS_URL: https://example.com/
           AFT_TEST_DIAG: "1"
           AFT_UNIT_TEST_RUNNER: nextest
           AFT_GATE_PHASES: ${{ matrix.shard == 1 && 'lib,lib-shard' || 'lib-shard' }}
           AFT_NEXTEST_ARCHIVE_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-nextest.tar.zst
           AFT_NEXTEST_ARCHIVE_BIN_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-bin-nextest.tar.zst
           AFT_NEXTEST_EXTRACT_TO: ${{ github.workspace }}
-          AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/5
+          AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/8
           AFT_GATE_SKIP_RELEASE_STORM: "1"
           NEXTEST_TEST_THREADS: "num-cpus"
+
+      - uses: ./.github/actions/macos-failure-diagnostics
+        if: ${{ failure() && runner.environment == 'github-hosted' && steps.libtest-shard.outcome == 'failure' }}
+        timeout-minutes: 5
+        with:
+          gate-log: ${{ runner.temp }}/macos-libtest-shard-${{ matrix.shard }}.log
+          artifact-name: macos-libtest-shard-${{ matrix.shard }}-kernel-log
 
       - name: Upload macOS libtest shard output
         if: ${{ runner.environment == 'github-hosted' && (always()) }}
@@ -1459,7 +1754,6 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -1557,7 +1851,6 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -1717,7 +2010,7 @@ jobs:
   # Build the full non-watcher nextest archive once on a GitHub-hosted runner.
   # Limit Cargo to two concurrent jobs on these 4-vCPU, 16 GB runners, and share
   # the archive through artifacts. Integration cases run in three hash
-  # partitions and lib/bin cases in six. Watcher tests retain their
+  # partitions and lib/bin cases in nine. Watcher tests retain their
   # single-threaded libtest execution alongside the conformance gate.
   #
   # These shards cover Windows-only cfg paths and native process/path/signal
@@ -1729,15 +2022,13 @@ jobs:
     name: Cargo test archive (Windows)
     if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
-    # Pull requests build this archive cold (the compiler cache is read-only
-    # there); on GitHub's 4-core Windows runner that alone takes 21-25 minutes.
+    # Leave room for cold builds when main's target cache cannot be restored.
     timeout-minutes: 60
     env:
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -1759,6 +2050,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: ./.github/actions/windows-unit-rust
 
@@ -1774,33 +2066,26 @@ jobs:
         shell: bash
         run: bash scripts/ci-sccache-start.sh
 
-      # Both the archive builder and the libtest job use the established
-      # unit-windows-cargo cache key. Keeping that key stable preserves the
-      # existing hot MSVC dependency cache while the jobs run independently.
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
-        with:
-          prefix-key: ${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}
-          shared-key: unit-windows-cargo
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
-
       - uses: ./.github/actions/setup-nextest
 
+      - uses: ./.github/actions/workspace-cache-restore
+        id: workspace-cache
+        with:
+          lane: ${{ inputs.windows_arm64_only && 'windows-arm64-archive' || 'windows-x64-archive' }}
+
       - name: Build nextest archive (Windows Rust suite)
-        run: cargo nextest archive --features wasm-grammars --features test-hooks --workspace -E "(kind(lib) | kind(bin) | kind(test)) - binary(=watcher_integration)" --archive-file "$env:WINDOWS_NEXTEST_ARCHIVE"
+        run: cargo nextest archive --features "$env:AFT_CACHE_FEATURES" --workspace -E "(kind(lib) | kind(bin) | kind(test)) - binary(=watcher_integration)" --cargo-message-format json --archive-file "$env:WINDOWS_NEXTEST_ARCHIVE" > "$env:RUNNER_TEMP/workspace-cache-cargo.jsonl"
         shell: pwsh
         env:
           WINDOWS_NEXTEST_ARCHIVE: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
 
-      - name: Audit native engine compiler inputs (Windows)
+      - name: Verify the Cargo archive build's freshness
+        run: python scripts/ci-workspace-cache.py verify --log "$env:RUNNER_TEMP/workspace-cache-cargo.jsonl"
+
+      - name: Stage the fake LSP server for archive shards
+        if: runner.environment == 'github-hosted'
+        run: python scripts/ci-fake-lsp-helper.py stage "$env:AFT_CI_ARCHIVE_DIR"
         shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          cargo test --locked --workspace --no-run --features wasm-grammars,test-hooks --message-format=json > "$env:RUNNER_TEMP/aft-engine-build.jsonl"
-          python crates/aft-engine/checks/source-inputs.py "$env:RUNNER_TEMP/aft-engine-build.jsonl"
-          python crates/aft-engine/checks/github-fixture-copies.py
-          python crates/aft-engine/checks/shell-fixture-copies.py
 
       # Run the exact archive-built harness while its local PDB still exists.
       # A package-scoped cargo test --features wasm-grammars changes workspace feature unification and
@@ -1815,17 +2100,16 @@ jobs:
         env:
           WINDOWS_NEXTEST_ARCHIVE: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
 
-      - name: Prove split Rust test inventory and hash partitions are exact
+      - name: Stamp the archive for the independent inventory proof
         run: python scripts/rust-test-inventory-proof.py
-        shell: pwsh
         env:
+          AFT_PROOF_STAMP_ARCHIVE: "1"
           AFT_NEXTEST_ARCHIVE_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
-          # Must equal the unit-windows-libtest-shard matrix size.
-          AFT_UNIT_PARTITION_COUNT: "6"
 
       - name: Report nextest archive size
         run: |
           $bytes = (Get-Item $env:WINDOWS_NEXTEST_ARCHIVE).Length
+          Set-Content -LiteralPath "${env:WINDOWS_NEXTEST_ARCHIVE}.size" -Value $bytes -Encoding ascii -NoNewline
           "Windows nextest archive: {0:N2} MiB ({1:N0} bytes)" -f ($bytes / 1MB), $bytes
         shell: pwsh
         env:
@@ -1837,12 +2121,133 @@ jobs:
         if: runner.environment == 'github-hosted'
         with:
           name: ${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-nextest-archive
-          path: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
+          path: |
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst.size
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/fake-lsp-server.exe
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.json
           compression-level: 0
           if-no-files-found: error
 
+      - uses: ./.github/actions/workspace-cache-save
+        with:
+          key: ${{ steps.workspace-cache.outputs.key }}
+          hit: ${{ steps.workspace-cache.outputs.hit }}
+
+  unit-windows-native-inputs:
+    name: Audit native Rust inputs (Windows)
+    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
+    timeout-minutes: 60
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
+      RUSTC_WRAPPER: sccache
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - uses: ./.github/actions/native-ci-state
+        with:
+          rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
+      - uses: ./.github/actions/setup-bun
+        with:
+          bun-version-file: .bun-version
+          token: ${{ github.token }}
+          no-cache: true
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
+      - uses: ./.github/actions/windows-unit-rust
+      - name: Check CMake for wasm-grammars
+        shell: bash
+        run: bash scripts/check-cmake.sh
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        continue-on-error: true
+        with:
+          version: ${{ inputs.windows_arm64_only && 'v0.19.0' || '' }}
+      - name: Start compiler cache (fall back to uncached)
+        shell: bash
+        run: bash scripts/ci-sccache-start.sh
+      - uses: ./.github/actions/setup-nextest
+      - uses: ./.github/actions/workspace-cache-restore
+        with:
+          lane: ${{ inputs.windows_arm64_only && 'windows-arm64-archive' || 'windows-x64-archive' }}
+      - name: Audit native engine compiler inputs (Windows)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --workspace --no-run --features wasm-grammars,test-hooks --message-format=json > "$env:RUNNER_TEMP/aft-engine-build.jsonl"
+          python crates/aft-engine/checks/source-inputs.py "$env:RUNNER_TEMP/aft-engine-build.jsonl"
+          python crates/aft-engine/checks/github-fixture-copies.py
+          python crates/aft-engine/checks/shell-fixture-copies.py
+      - name: Capture and prove the source Rust test inventory
+        run: python scripts/rust-test-inventory-proof.py
+        env:
+          AFT_PROOF_CAPTURE_INVENTORY: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-source-inventory.json
+          AFT_UNIT_PARTITION_COUNT: "9"
+          AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS: "1"
+      - uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: ${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-source-inventory
+          path: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-source-inventory.json
+          if-no-files-found: error
+
+  unit-windows-inventory-proof:
+    name: Prove Rust test inventory (Windows)
+    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    needs: [unit-windows-nextest-archive, unit-windows-native-inputs]
+    runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - uses: ./.github/actions/native-ci-state
+        with:
+          rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
+      - uses: ./.github/actions/setup-bun
+        with:
+          bun-version-file: .bun-version
+          token: ${{ github.token }}
+          no-cache: true
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
+      - uses: ./.github/actions/windows-unit-rust
+      - uses: ./.github/actions/setup-nextest
+      - uses: ./.github/actions/download-artifact-retry
+        with:
+          name: ${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-nextest-archive
+          path: ${{ env.AFT_CI_ARCHIVE_DIR }}
+          verify-zstd: windows-nextest.tar.zst
+      - uses: ./.github/actions/download-artifact-retry
+        with:
+          name: ${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-source-inventory
+          path: ${{ env.AFT_CI_ARCHIVE_DIR }}
+      - name: Prove split Rust test inventory and hash partitions are exact
+        run: python scripts/rust-test-inventory-proof.py
+        shell: pwsh
+        env:
+          AFT_NEXTEST_ARCHIVE_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
+          AFT_PROOF_VERIFY_INVENTORY: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-source-inventory.json
+          # Must equal the unit-windows-libtest-shard matrix size.
+          AFT_UNIT_PARTITION_COUNT: "9"
+          AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS: "1"
+
   unit-windows-libtest-shard:
-    name: Cargo libtest shard ${{ matrix.shard }}/6 (Windows)
+    name: Cargo libtest shard ${{ matrix.shard }}/9 (Windows)
     if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
@@ -1855,12 +2260,11 @@ jobs:
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: 9
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]
     steps:
       - uses: actions/checkout@v5
 
@@ -1882,6 +2286,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: ./.github/actions/windows-unit-rust
 
@@ -1897,14 +2302,6 @@ jobs:
         shell: bash
         run: bash scripts/ci-sccache-start.sh
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
-        with:
-          prefix-key: ${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}
-          shared-key: unit-windows-cargo
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
-
       - uses: ./.github/actions/setup-nextest
 
       - uses: ./.github/actions/download-artifact-retry
@@ -1913,6 +2310,11 @@ jobs:
           name: ${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-nextest-archive
           path: ${{ env.AFT_CI_ARCHIVE_DIR }}
           verify-zstd: windows-nextest.tar.zst
+
+      - name: Prepare the archived fake LSP server
+        if: runner.environment == 'github-hosted'
+        run: python scripts/ci-fake-lsp-helper.py prepare "$env:AFT_CI_ARCHIVE_DIR"
+        shell: pwsh
 
       - name: Rust libtest shard (nextest archive)
         # The gate writes AFT_GATE_LOG itself; do not pipe it through `tee`.
@@ -1929,7 +2331,8 @@ jobs:
           AFT_UNIT_TEST_RUNNER: nextest
           AFT_GATE_PHASES: lib-shard
           AFT_NEXTEST_ARCHIVE_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
-          AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/6
+          AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS: "1"
+          AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/9
           AFT_GATE_SKIP_RELEASE_STORM: "1"
           NEXTEST_TEST_THREADS: "4"
 
@@ -1941,18 +2344,38 @@ jobs:
           path: ${{ runner.temp }}/windows-libtest-shard-${{ matrix.shard }}.log
           if-no-files-found: warn
 
+  unit-windows-results:
+    name: Collect Windows unit results
+    if: ${{ always() && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
+    needs:
+      - unit-windows-nextest-archive
+      - unit-windows-libtest-shard
+      - unit-windows-watcher
+      - unit-windows-native-inputs
+      - unit-windows-inventory-proof
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      archive: ${{ needs.unit-windows-nextest-archive.result }}
+      libtest: ${{ needs.unit-windows-libtest-shard.result }}
+      watcher: ${{ needs.unit-windows-watcher.result }}
+      checks: ${{ needs.unit-windows-native-inputs.result == 'success' && needs.unit-windows-inventory-proof.result == 'success' && 'success' || 'failure' }}
+    steps:
+      - run: echo 'Collected Windows archive, shard, watcher and check results.'
+
   unit-windows-watcher:
     name: Cargo watcher + conformance (Windows)
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     # A cold arm64 build and the serial watcher tests can take over 20 minutes.
-    timeout-minutes: ${{ inputs.windows_arm64_only && 30 || 20 }}
+    # On x64 the gate itself takes about 18 minutes, and a main run then saves
+    # the Rust cache in a post step, which ran past a 20-minute limit.
+    timeout-minutes: ${{ inputs.windows_arm64_only && 30 || 25 }}
     env:
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -1974,6 +2397,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: ./.github/actions/windows-unit-rust
 
@@ -2027,7 +2451,8 @@ jobs:
     if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
-    timeout-minutes: 25
+    # Allow up to 15 minutes to recover the archive before running the shard.
+    timeout-minutes: 30
     env:
       CARGO_BUILD_JOBS: "2"
     steps:
@@ -2048,6 +2473,7 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
+      - uses: ./.github/actions/windows-ci-pagefile
       - uses: ./.github/actions/integration-shard
         with:
           platform: windows
@@ -2058,7 +2484,7 @@ jobs:
     if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       CARGO_BUILD_JOBS: "2"
     steps:
@@ -2079,6 +2505,7 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
+      - uses: ./.github/actions/windows-ci-pagefile
       - uses: ./.github/actions/integration-shard
         with:
           platform: windows
@@ -2089,7 +2516,7 @@ jobs:
     if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       CARGO_BUILD_JOBS: "2"
     steps:
@@ -2110,6 +2537,7 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
+      - uses: ./.github/actions/windows-ci-pagefile
       - uses: ./.github/actions/integration-shard
         with:
           platform: windows
@@ -2133,7 +2561,6 @@ jobs:
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -2155,6 +2582,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: ./.github/actions/windows-unit-rust
 
@@ -2226,14 +2654,15 @@ jobs:
     name: Bash permission e2e (Windows)
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
-    timeout-minutes: 20
+    # A change low in the crate stack misses the compiler cache, and the arm64
+    # runner then spends about 16 minutes building aft before the tests start.
+    timeout-minutes: 40
     continue-on-error: ${{ !inputs.windows_arm64_only }}
     env:
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -2255,6 +2684,7 @@ jobs:
           package-manager-cache: false
 
       - uses: ./.github/actions/windows-ci-defender
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: ./.github/actions/windows-unit-rust
 

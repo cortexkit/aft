@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Register slang-server for SystemVerilog diagnostics and navigation. The LSP uses the existing stored grammar's confirmation of ambiguous Verilog extensions without affecting search selection or ranking."
+}

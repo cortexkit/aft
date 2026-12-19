@@ -7,5 +7,5 @@ verified call-specific sources. It rejects the operation when no provider is
 installed. The return value permits delivery only while the authorization
 generation and consent runtime are live; the shell
 does not implement consent filing, look up rules, or expose material as an
-agent-visible result. The shell's Git adapter implements base's `GitApproval`
+agent-visible result. The shell's Git adapter implements aft-net's `GitApproval`
 with a verified executable and the active sandbox plan.

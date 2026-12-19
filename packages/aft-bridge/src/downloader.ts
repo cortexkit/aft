@@ -11,27 +11,23 @@
  * Cache dir respects XDG_CACHE_HOME on Linux/macOS and LOCALAPPDATA on Windows.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
-  closeSync,
   createWriteStream,
   existsSync,
-  mkdirSync,
-  openSync,
+  mkdtempSync,
   readdirSync,
-  readFileSync,
   renameSync,
   rmSync,
   statSync,
   unlinkSync,
-  writeSync,
 } from "node:fs";
-import { hostname } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { error, log, warn } from "./active-logger.js";
+import { maintainBinaryCache, touchBinaryCacheEntry } from "./binary-cache.js";
 import {
   binaryStampKey,
   isTrustedCachedBinary,
@@ -40,8 +36,13 @@ import {
 } from "./binary-identity.js";
 import { getAftBinaryCacheDir } from "./cache-paths.js";
 import { spawnSync } from "./child-process.js";
+import {
+  acquireDownloadLock,
+  DOWNLOAD_LOCK_NAME,
+  DOWNLOAD_LOCK_STALE_MS,
+} from "./download-lock.js";
 import { formatFetchError } from "./fetch-proxy.js";
-import { PLATFORM_ARCH_MAP, PLATFORM_ASSET_MAP } from "./platform.js";
+import { MXC_LAUNCHER_NAME, PLATFORM_ARCH_MAP, PLATFORM_ASSET_MAP } from "./platform.js";
 import { parseAftVersionOutput, probeBinaryVersionWithStamp } from "./version-probe.js";
 
 const REPO = "cortexkit/aft";
@@ -49,10 +50,6 @@ const DOWNLOAD_TIMEOUT_MS = 300_000;
 const LATEST_TAG_TIMEOUT_MS = 30_000;
 const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024;
 const MAX_CHECKSUM_BYTES = 64 * 1024;
-const DOWNLOAD_LOCK_STALE_MS = 10 * 60_000;
-// A waiter must remain active past the stale threshold so a lock held by a
-// crashed or unreachable writer can be reclaimed without a second launch.
-const DOWNLOAD_LOCK_TIMEOUT_MS = DOWNLOAD_LOCK_STALE_MS + 30_000;
 
 /**
  * Read the version string from an `aft` binary by invoking it with
@@ -96,6 +93,12 @@ function expectedVersionFromTag(tag: string): string {
  */
 async function isExpectedCachedBinary(binaryPath: string, tag: string): Promise<boolean> {
   const expected = expectedVersionFromTag(tag);
+  if (process.platform === "win32") {
+    return (
+      isTrustedCachedBinary(binaryPath, expected) &&
+      isTrustedCachedBinary(join(dirname(binaryPath), MXC_LAUNCHER_NAME), expected)
+    );
+  }
   if (isTrustedCachedBinary(binaryPath, expected)) return true;
   const probe = await probeBinaryVersionWithStamp(binaryPath);
   if (probe?.version === expected && binaryStampKey(binaryPath) === probe.stampKey) {
@@ -122,7 +125,9 @@ export function getBinaryName(): string {
  *  because it can be overwritten by other instances, corrupting running processes. */
 export function getCachedBinaryPath(version?: string): string | null {
   if (!version) return null;
-  const binaryPath = join(getAftBinaryCacheDir(), version, getBinaryName());
+  const arch = process.platform === "win32" ? PLATFORM_ARCH_MAP.win32?.[process.arch] : "";
+  if (arch === undefined) return null;
+  const binaryPath = join(getAftBinaryCacheDir(), version, arch, getBinaryName());
   return existsSync(binaryPath) ? binaryPath : null;
 }
 
@@ -135,11 +140,13 @@ export function getCachedBinaryPath(version?: string): string | null {
  * @returns Absolute path to the downloaded binary, or null on failure.
  */
 export async function downloadBinary(version?: string): Promise<string | null> {
-  // Resolve via the shared platform table rather than concatenating
-  // process.platform + process.arch directly. This matters for Windows
-  // ARM64, which the table maps to win32-x64 (Prism emulation) — a naive
-  // concat would produce "win32-arm64" and miss the x64 asset that
-  // actually runs on those machines.
+  const cacheDir = getAftBinaryCacheDir();
+  const binaryPath = await downloadBinaryIntoCache(cacheDir, version);
+  if (binaryPath) await maintainBinaryCache(cacheDir, binaryPath);
+  return binaryPath;
+}
+
+async function downloadBinaryIntoCache(cacheDir: string, version?: string): Promise<string | null> {
   const archMap = PLATFORM_ARCH_MAP[process.platform] ?? {};
   const platformKey = archMap[process.arch];
   const assetName = platformKey ? PLATFORM_ASSET_MAP[platformKey] : undefined;
@@ -161,10 +168,12 @@ export async function downloadBinary(version?: string): Promise<string | null> {
   // URLs (404) and split the cache layout.
   const tag = rawTag.startsWith("v") ? rawTag : `v${rawTag}`;
 
-  // Version-specific cache: ~/.cache/aft/bin/<tag>/aft
-  const versionedCacheDir = join(getAftBinaryCacheDir(), tag);
+  // Windows uses the same architecture-scoped directory as the npm resolver.
+  const launcherAsset = process.platform === "win32" ? `aft-mxc-launch-${platformKey}.exe` : null;
+  const versionedCacheDir = join(cacheDir, tag);
+  const binaryDir = launcherAsset ? join(versionedCacheDir, platformKey) : versionedCacheDir;
   const binaryName = getBinaryName();
-  const binaryPath = join(versionedCacheDir, binaryName);
+  const binaryPath = join(binaryDir, binaryName);
 
   // Already cached for this version. Probe the binary itself before trusting
   // the cache directory name; stale hot-swap entries can otherwise shadow a
@@ -173,22 +182,25 @@ export async function downloadBinary(version?: string): Promise<string | null> {
     return binaryPath;
   }
 
-  const downloadUrl = `https://github.com/${REPO}/releases/download/${tag}/${assetName}`;
-  const checksumUrl = `https://github.com/${REPO}/releases/download/${tag}/checksums.sha256`;
+  const releaseUrl = `https://github.com/${REPO}/releases/download/${tag}`;
+  const downloadUrl = `${releaseUrl}/${assetName}`;
+  const checksumUrl = `${releaseUrl}/checksums.sha256`;
 
   log(`Downloading AFT binary (${tag}) for ${platformKey}...`);
 
-  const lockPath = join(versionedCacheDir, ".download.lock");
+  const lockPath = join(versionedCacheDir, DOWNLOAD_LOCK_NAME);
   let releaseLock: (() => void) | null = null;
   let binaryController: AbortController | null = null;
   let checksumController: AbortController | null = null;
   let binaryTimeout: ReturnType<typeof setTimeout> | null = null;
   let checksumTimeout: ReturnType<typeof setTimeout> | null = null;
   let timedOut = false;
-  const tmpPath = `${binaryPath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
+  let stagingDir: string | null = null;
+  let tmpPath = `${binaryPath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
   const cleanUpPartialDownload = () => {
     try {
-      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+      if (stagingDir) rmSync(stagingDir, { recursive: true, force: true });
+      else if (existsSync(tmpPath)) unlinkSync(tmpPath);
     } catch {
       // Signal and exit handlers cannot wait for an in-flight stream to close.
       // A later lock holder sweeps any temp file this synchronous cleanup misses.
@@ -219,18 +231,15 @@ export async function downloadBinary(version?: string): Promise<string | null> {
   process.once("exit", handleExit);
 
   try {
-    // Ensure versioned cache directory exists before taking the per-version lock.
-    if (!existsSync(versionedCacheDir)) {
-      mkdirSync(versionedCacheDir, { recursive: true });
-    }
-
-    releaseLock = await acquireDownloadLock(lockPath);
-    sweepStaleDownloadTemps(versionedCacheDir, binaryName);
+    releaseLock = await acquireDownloadLock(lockPath, { createDirectory: true });
+    if (interrupted) return null;
+    sweepStaleDownloadTemps(versionedCacheDir, binaryName, launcherAsset ? platformKey : null);
 
     // Another process may have completed the same version while we waited.
     // Re-probe here too because a stale owner might have left a mismatched
     // binary in the versioned directory before this process acquired the lock.
     if (existsSync(binaryPath) && (await isExpectedCachedBinary(binaryPath, tag))) {
+      await touchBinaryCacheEntry(versionedCacheDir);
       return binaryPath;
     }
 
@@ -252,19 +261,7 @@ export async function downloadBinary(version?: string): Promise<string | null> {
       fetch(checksumUrl, { redirect: "follow", signal: activeChecksumController.signal }),
     ]);
 
-    if (!binaryResponse.ok) {
-      throw new Error(
-        `HTTP ${binaryResponse.status}: ${binaryResponse.statusText} (${downloadUrl})`,
-      );
-    }
-    if (!binaryResponse.body) {
-      throw new Error(`Download response for ${assetName} had no body`);
-    }
-
-    const advertised = Number.parseInt(binaryResponse.headers.get("content-length") ?? "", 10);
-    if (Number.isFinite(advertised) && advertised > MAX_DOWNLOAD_BYTES) {
-      throw new Error(`Content-Length ${advertised} exceeds max ${MAX_DOWNLOAD_BYTES}`);
-    }
+    checkAssetResponse(binaryResponse, downloadUrl);
 
     // Verify checksum - MANDATORY for security
     if (!checksumResponse.ok) {
@@ -287,55 +284,49 @@ export async function downloadBinary(version?: string): Promise<string | null> {
       return null;
     }
 
-    const hash = createHash("sha256");
-    let bytesWritten = 0;
-    const guard = new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        bytesWritten += chunk.byteLength;
-        if (bytesWritten > MAX_DOWNLOAD_BYTES) {
-          controller.error(
-            new Error(
-              `download exceeded ${MAX_DOWNLOAD_BYTES} bytes after streaming (server lied about size or sent unbounded body)`,
-            ),
-          );
-          return;
-        }
-        hash.update(chunk);
-        controller.enqueue(chunk);
-      },
-    });
+    const launcherHash = launcherAsset ? parseChecksumForAsset(checksumText, launcherAsset) : null;
+    if (launcherAsset && !launcherHash) {
+      throw new Error(`Checksum verification failed: no entry for ${launcherAsset} in ${tag}`);
+    }
 
-    const guarded = binaryResponse.body.pipeThrough(guard);
-    // biome-ignore lint/suspicious/noExplicitAny: ReadableStream→Node stream conversion
-    const nodeStream = Readable.fromWeb(guarded as any);
-    await pipeline(nodeStream, createWriteStream(tmpPath), { signal: binaryController.signal });
+    const signal = activeBinaryController.signal;
+    if (launcherAsset && launcherHash) {
+      stagingDir = mkdtempSync(join(versionedCacheDir, `.download-${platformKey}-`));
+      tmpPath = join(stagingDir, binaryName);
+      const tmpLauncher = join(stagingDir, MXC_LAUNCHER_NAME);
+      await writeVerifiedAsset(binaryResponse.body, assetName, tmpPath, expectedHash, signal);
+      const launcherUrl = `${releaseUrl}/${launcherAsset}`;
+      const launcherResponse = await fetch(launcherUrl, { redirect: "follow", signal });
+      checkAssetResponse(launcherResponse, launcherUrl);
+      await writeVerifiedAsset(
+        launcherResponse.body,
+        launcherAsset,
+        tmpLauncher,
+        launcherHash,
+        signal,
+      );
+      // Publish both executables and their identity sidecars in the same
+      // directory rename so readers never see a partial pair.
+      writeBinaryIdentitySidecar(tmpPath, tag, expectedHash);
+      writeBinaryIdentitySidecar(tmpLauncher, tag, launcherHash);
+      signal.throwIfAborted();
+      publishWindowsBundle(stagingDir, binaryDir);
+    } else {
+      await writeVerifiedAsset(binaryResponse.body, assetName, tmpPath, expectedHash, signal);
+      chmodSync(tmpPath, 0o755);
+      renameSync(tmpPath, binaryPath);
+      try {
+        writeBinaryIdentitySidecar(binaryPath, tag, expectedHash);
+      } catch (err) {
+        warn(
+          `Could not record identity for ${binaryPath}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
     clearTimeout(binaryTimeout);
     binaryTimeout = null;
 
-    const actualHash = hash.digest("hex");
-    if (actualHash !== expectedHash) {
-      throw new Error(
-        `Checksum mismatch for ${assetName}: expected ${expectedHash}, got ${actualHash}. ` +
-          "The binary may have been tampered with.",
-      );
-    }
-    log(`Checksum verified (SHA-256: ${actualHash.slice(0, 16)}...)`);
-
-    if (process.platform !== "win32") chmodSync(tmpPath, 0o755);
-    // Publish the verified file in one same-directory rename. If Windows
-    // refuses to replace an open executable, leave the old entry in place.
-    renameSync(tmpPath, binaryPath);
-    // The bytes matched the release checksum for `tag`, so the version is
-    // known without running the binary. Recorded only once the binary is in
-    // its final place, so the sidecar describes that exact file.
-    try {
-      writeBinaryIdentitySidecar(binaryPath, tag, actualHash);
-    } catch (err) {
-      warn(
-        `Could not record identity for ${binaryPath}: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-
+    await touchBinaryCacheEntry(versionedCacheDir);
     log(`AFT binary ready at ${binaryPath}`);
     return binaryPath;
   } catch (err) {
@@ -356,6 +347,75 @@ export async function downloadBinary(version?: string): Promise<string | null> {
       clearTimeout(checksumTimeout);
     }
     releaseLock?.();
+  }
+}
+
+function checkAssetResponse(
+  response: Response,
+  url: string,
+): asserts response is Response & { body: ReadableStream<Uint8Array> } {
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}: ${response.statusText} (${url})`);
+  }
+  if (!response.body) throw new Error(`Download response for ${url} had no body`);
+  const advertised = Number.parseInt(response.headers.get("content-length") ?? "", 10);
+  if (advertised > MAX_DOWNLOAD_BYTES) {
+    throw new Error(`Content-Length ${advertised} exceeds max ${MAX_DOWNLOAD_BYTES}`);
+  }
+}
+
+async function writeVerifiedAsset(
+  body: ReadableStream<Uint8Array>,
+  assetName: string,
+  path: string,
+  expectedHash: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const hash = createHash("sha256");
+  let bytesWritten = 0;
+  const guard = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      bytesWritten += chunk.byteLength;
+      if (bytesWritten > MAX_DOWNLOAD_BYTES) {
+        controller.error(
+          new Error(`download exceeded ${MAX_DOWNLOAD_BYTES} bytes after streaming`),
+        );
+        return;
+      }
+      hash.update(chunk);
+      controller.enqueue(chunk);
+    },
+  });
+  // biome-ignore lint/suspicious/noExplicitAny: ReadableStream→Node stream conversion
+  const nodeStream = Readable.fromWeb(body.pipeThrough(guard) as any);
+  await pipeline(nodeStream, createWriteStream(path), { signal });
+  const actualHash = hash.digest("hex");
+  if (actualHash !== expectedHash) {
+    throw new Error(
+      `Checksum mismatch for ${assetName}: expected ${expectedHash}, got ${actualHash}. ` +
+        "The binary may have been tampered with.",
+    );
+  }
+  log(`Checksum verified (SHA-256: ${actualHash.slice(0, 16)}...)`);
+}
+
+function publishWindowsBundle(stagingDir: string, binaryDir: string): void {
+  // The download lock excludes other writers. An existing directory is
+  // already unusable; set it aside without deleting it in case the rename fails.
+  const previous = existsSync(binaryDir) ? `${stagingDir}.old` : null;
+  if (previous) renameSync(binaryDir, previous);
+  try {
+    renameSync(stagingDir, binaryDir);
+  } catch (err) {
+    if (previous) renameSync(previous, binaryDir);
+    throw err;
+  }
+  if (previous) {
+    try {
+      rmSync(previous, { recursive: true, force: true });
+    } catch {
+      // A stale directory is swept by a later lock holder.
+    }
   }
 }
 
@@ -417,7 +477,7 @@ export async function ensureBinary(version?: string): Promise<string | null> {
     if (version) {
       // Normalize tag for cache lookup so a caller passing the bare version
       // (e.g. "0.25.1") finds the same cache entry that `downloadBinary`
-      // and `findBinarySync` write to (`~/.cache/aft/bin/v0.25.1/aft`).
+      // and `findBinarySync` write to.
       const tag = ensureBinaryKey(version);
 
       // When a specific version is requested, ONLY check the versioned cache.
@@ -426,6 +486,7 @@ export async function ensureBinary(version?: string): Promise<string | null> {
       const versionCached = getCachedBinaryPath(tag);
       if (versionCached && (await isExpectedCachedBinary(versionCached, tag))) {
         log(`Found cached binary for ${tag}: ${versionCached}`);
+        await maintainBinaryCache(getAftBinaryCacheDir(), versionCached);
         return versionCached;
       }
       log(`No cached binary for ${tag}, downloading...`);
@@ -443,153 +504,32 @@ export async function ensureBinary(version?: string): Promise<string | null> {
   }
 }
 
-type DownloadLockTiming = {
-  timeoutMs?: number;
-  staleMs?: number;
-  pollIntervalMs?: number;
-};
-
-type DownloadLockOwner = {
-  pid: number | null;
-  hostname: string | null;
-};
-
-function createDownloadLockOwner(): string {
-  return JSON.stringify({
-    pid: process.pid,
-    hostname: hostname(),
-    createdAt: Date.now(),
-    token: randomUUID(),
-  });
-}
-
-function parseDownloadLockOwner(raw: string): DownloadLockOwner {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed === "object" && parsed !== null) {
-      const { pid, hostname: ownerHostname } = parsed as Record<string, unknown>;
-      return {
-        pid: typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 ? pid : null,
-        hostname: typeof ownerHostname === "string" && ownerHostname ? ownerHostname : null,
-      };
-    }
-  } catch {
-    // Older lock files used colon-delimited owner strings without a hostname.
-  }
-
-  const legacyPid = Number(raw.split(":", 1)[0]);
-  return {
-    pid: Number.isSafeInteger(legacyPid) && legacyPid > 0 ? legacyPid : null,
-    hostname: null,
-  };
-}
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    // ESRCH means no process has this PID. Permission errors still mean the
-    // process exists, and unknown failures are safer to treat as live.
-    return (err as NodeJS.ErrnoException).code !== "ESRCH";
-  }
-}
-
-function isReclaimableDownloadLock(
-  owner: DownloadLockOwner,
-  ageMs: number,
-  staleMs: number,
-): boolean {
-  if (Math.abs(ageMs) > staleMs) return true;
-  // Legacy locks omitted a hostname and were written to the local cache. A
-  // recorded foreign hostname is the only case where probing its PID is unsafe.
-  return (
-    (owner.hostname === null || owner.hostname === hostname()) &&
-    owner.pid !== null &&
-    !isProcessAlive(owner.pid)
-  );
-}
-
-function reclaimDownloadLock(lockPath: string, expectedOwner: string): boolean {
-  try {
-    // Re-check ownership immediately before removing the file so a waiter does
-    // not delete a replacement lock that another process acquired meanwhile.
-    if (readFileSync(lockPath, "utf-8") !== expectedOwner) return false;
-    rmSync(lockPath, { force: true });
-    return true;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return true;
-    throw err;
-  }
-}
-
-function sweepStaleDownloadTemps(versionedCacheDir: string, binaryName: string): void {
+function sweepStaleDownloadTemps(
+  versionedCacheDir: string,
+  binaryName: string,
+  windowsPlatform: string | null,
+): void {
   const tempPrefix = `${binaryName}.`;
   try {
     for (const entry of readdirSync(versionedCacheDir, { withFileTypes: true })) {
-      if (!entry.isFile() || !entry.name.startsWith(tempPrefix) || !entry.name.endsWith(".tmp")) {
-        continue;
-      }
+      const partialFile =
+        entry.isFile() && entry.name.startsWith(tempPrefix) && entry.name.endsWith(".tmp");
+      const partialBundle =
+        windowsPlatform &&
+        entry.isDirectory() &&
+        entry.name.startsWith(`.download-${windowsPlatform}-`);
+      if (!partialFile && !partialBundle) continue;
       const tempPath = join(versionedCacheDir, entry.name);
       const ageMs = Date.now() - statSync(tempPath).mtimeMs;
       // Treat large future ages as stale too; a backward clock adjustment
       // should not make an interrupted artifact permanent.
-      if (Math.abs(ageMs) > DOWNLOAD_LOCK_STALE_MS) unlinkSync(tempPath);
+      if (Math.abs(ageMs) > DOWNLOAD_LOCK_STALE_MS) {
+        if (partialBundle) rmSync(tempPath, { recursive: true, force: true });
+        else unlinkSync(tempPath);
+      }
     }
   } catch {
     // Temp cleanup is best-effort. A failed sweep must not block a download.
-  }
-}
-
-async function acquireDownloadLock(
-  lockPath: string,
-  timing: DownloadLockTiming = {},
-): Promise<() => void> {
-  const timeoutMs = timing.timeoutMs ?? DOWNLOAD_LOCK_TIMEOUT_MS;
-  const staleMs = timing.staleMs ?? DOWNLOAD_LOCK_STALE_MS;
-  const pollIntervalMs = timing.pollIntervalMs ?? 100;
-  const startedAt = Date.now();
-  while (true) {
-    try {
-      const owner = createDownloadLockOwner();
-      const fd = openSync(lockPath, "wx");
-      try {
-        writeSync(fd, owner);
-      } finally {
-        closeSync(fd);
-      }
-      return () => {
-        try {
-          if (readFileSync(lockPath, "utf-8") === owner) {
-            rmSync(lockPath, { force: true });
-          }
-        } catch {
-          // Best-effort lock cleanup; missing or reclaimed locks are fine.
-        }
-      };
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== "EEXIST") throw err;
-
-      let existingOwner: string;
-      let ageMs: number;
-      try {
-        existingOwner = readFileSync(lockPath, "utf-8");
-        ageMs = Date.now() - statSync(lockPath).mtimeMs;
-      } catch (readErr) {
-        if ((readErr as NodeJS.ErrnoException).code === "ENOENT") continue;
-        throw readErr;
-      }
-
-      if (isReclaimableDownloadLock(parseDownloadLockOwner(existingOwner), ageMs, staleMs)) {
-        if (reclaimDownloadLock(lockPath, existingOwner)) continue;
-      }
-
-      if (Date.now() - startedAt > timeoutMs) {
-        throw new Error(`Timed out waiting for download lock: ${lockPath}`);
-      }
-      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-    }
   }
 }
 

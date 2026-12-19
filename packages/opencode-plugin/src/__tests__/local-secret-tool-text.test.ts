@@ -18,10 +18,10 @@ describe("local-secret bash tool text", () => {
   test("off catalog bytes match the committed main artifacts", () => {
     // The default artifacts on main are unchanged by local secret delivery.
     expect(digest(buildSubcToolSchemasJson())).toBe(
-      "78798bf8ebf212a6ff43902d9d6edb59b2166ed0db7f0967c022f0179d01a80b",
+      "890a470c51626c12212d824fd5e89885e26d7d58d06abb3934467340fa981123",
     );
     expect(digest(buildSubcToolPresetsJson())).toBe(
-      "e7f24323fcd5775da66f614b017063bf486e10d7bb90f324b90238c7ed1e80fb",
+      "8a9067a1128ef6c63ec988792b8e840987b7dc24bd608331799297828b6c8aa8",
     );
   });
 
@@ -29,11 +29,14 @@ describe("local-secret bash tool text", () => {
     const bytes = buildSubcLocalSecretToolSchemasJson();
     expect(bytes).toBe(
       readFileSync(
-        new URL("../../../../crates/aft-subc/src/subc_tool_local_secret_schemas.json", import.meta.url),
+        new URL(
+          "../../../../crates/aft-subc/src/subc_tool_local_secret_schemas.json",
+          import.meta.url,
+        ),
         "utf8",
       ),
     );
-    expect(digest(bytes)).toBe("36a667b0a53957dff33898e8ca7b34eb7fb7e1be43a062d5ea6674a298c45adc");
+    expect(digest(bytes)).toBe("a68b465cd95b9fc68540dbf0557add40b0c29ea98fbbacab56d876e67ecfdea0");
     const variants = JSON.parse(bytes);
     for (const [mode, presets] of Object.entries(variants)) {
       for (const schema of Object.values(
@@ -66,8 +69,8 @@ describe("local-secret bash tool text", () => {
       const bytes = JSON.stringify({ schema, description: bash.description });
       expect(digest(bytes)).toBe(
         enabled
-          ? "6988d35d7fcd829640ab95c8da9ac485f7695fb7fb6e5aeed1d45608a8eda819"
-          : "8a50834a6134b4bcf519bc27aca296c8d801c1180126753c7d762f8fc1a98cef",
+          ? "5cf85a82d4299eeaae4741bab6dfcc3814f1c728e2007c8ea88d0a6c29fa4a81"
+          : "2b94a8d4945e4c178f85fcd7b5d459d8b542daa6cefeb4647f902df712f15276",
       );
       expect(Object.hasOwn(bash.args, "sudo")).toBe(enabled);
       expect(bash.description.includes(APPROVED)).toBe(enabled);

@@ -77,8 +77,8 @@ job_kinds=()
 job_targets=()
 job_filters=()
 lib_packages=(
-  -p aft-base -p aft-db -p aft-edit -p aft-engine -p aft-github -p aft-index
-  -p aft-inspect -p aft-shell -p aft-tools -p aft-subc
+  -p aft-base -p aft-compress -p aft-db -p aft-edit -p aft-engine -p aft-github -p aft-index
+  -p aft-inspect -p aft-net -p aft-shell -p aft-tools -p aft-subc
 )
 add_job() {
   local kind=$1 target=$2 test_filter=$3 i
@@ -91,10 +91,33 @@ add_job() {
   job_targets+=("$target")
   job_filters+=("$test_filter")
 }
+add_subc_suites() {
+  add_job test consent ''
+  add_job test health_status ''
+}
 select_path() {
   local path=$1 rest target test_file module test_filter
+  # A library filter cannot reach the dedicated aft-subc test harnesses.
+  # Keep the library slice below, and schedule both harnesses for unclassified
+  # aft-subc changes because either suite can depend on shared fixtures or code.
   case "$path" in
-    Cargo.toml|Cargo.lock|build.rs|crates/aft/Cargo.toml|crates/aft/build.rs|crates/aft/src/lib.rs|crates/aft/src/context.rs|crates/aft/src/db.rs|crates/aft/src/executor.rs|crates/aft/src/config*.rs|crates/aft/src/subc_config.rs|crates/aft/src/executor/*|crates/aft/src/db/*|crates/aft-tokenizer/*|crates/aft-base/*|crates/aft-db/*)
+    crates/aft-subc/tests/consent/*|crates/aft-subc/src/subc/consent.rs|crates/aft-subc/src/subc/consent/*|\
+    crates/aft-subc/src/subc/consent_*.rs|crates/aft-subc/src/subc/access_grants.rs|crates/aft-subc/src/subc/access_grants/*|\
+    crates/aft-subc/src/subc/secret_consent.rs|crates/aft-subc/src/subc/secret_consent/*|\
+    crates/aft-subc/src/subc/card_presence.rs|crates/aft-subc/src/subc/sandbox_escape.rs)
+      add_job test consent '' ;;
+    crates/aft-subc/tests/health_status/*|crates/aft-subc/src/subc/health.rs|crates/aft-subc/src/subc/health/*|\
+    crates/aft-subc/src/subc/health_*.rs|crates/aft-subc/src/subc/perf_sweep.rs|crates/aft-subc/src/subc/perf_sweep/*|\
+    crates/aft-subc/src/subc/push.rs|crates/aft-subc/src/subc/push/*|\
+    crates/aft-subc/src/subc/installed_routes.rs|crates/aft-subc/src/subc/installed_routes/*|\
+    crates/aft-subc/src/subc/diagnostics_findings.rs)
+      add_job test health_status '' ;;
+    crates/aft-subc/*)
+      add_subc_suites ;;
+  esac
+
+  case "$path" in
+    Cargo.toml|Cargo.lock|build.rs|crates/aft/Cargo.toml|crates/aft/build.rs|crates/aft/src/lib.rs|crates/aft/src/context.rs|crates/aft/src/db.rs|crates/aft/src/executor.rs|crates/aft/src/config*.rs|crates/aft/src/subc_config.rs|crates/aft/src/executor/*|crates/aft/src/db/*|crates/aft-tokenizer/*|crates/aft-base/*|crates/aft-compress/*|crates/aft-net/*|crates/aft-db/*)
       shared=1 ;;
     crates/aft-engine/Cargo.toml|crates/aft-tools/Cargo.toml|crates/aft-subc/Cargo.toml|crates/aft-engine/src/lib.rs|crates/aft-tools/src/lib.rs|crates/aft-subc/src/lib.rs|crates/aft-engine/src/context.rs|crates/aft-engine/src/executor.rs|crates/aft-engine/src/executor/*)
       shared=1 ;;
@@ -147,10 +170,12 @@ else
       job_kinds=("${kept_kinds[@]}"); job_targets=("${kept_targets[@]}"); job_filters=("${kept_filters[@]}")
     fi
     add_job lib '' ''
+    add_subc_suites
   fi
 fi
 
 if ((full)); then add_job lib '' ''; add_job test integration ''; fi
+if ((full)) && [[ -z "$filter" ]]; then add_subc_suites; fi
 if [[ -n "$filter" ]]; then
   job_kinds=(); job_targets=(); job_filters=()
   add_job lib '' "$filter"
@@ -188,7 +213,9 @@ if ((${#job_kinds[@]} == 0)); then
 fi
 print_job() {
   local kind=$1 target=$2 test_filter=$3
-  local -a args=(test --locked -j 4 -p agent-file-tools)
+  local package=agent-file-tools
+  if [[ "$kind" == test && ( "$target" == consent || "$target" == health_status ) ]]; then package=aft-subc; fi
+  local -a args=(test --locked -j 4 -p "$package")
   [[ "$kind" != lib ]] || args+=("${lib_packages[@]}")
   args+=("--$kind")
   [[ -z "$target" ]] || args+=("$target")
@@ -253,7 +280,9 @@ export GIT_CONFIG_GLOBAL
 started=$SECONDS
 run_job() {
   local kind=$1 target=$2 test_filter=$3 label=$4 remaining output code
-  local -a args=(test --locked -j 4 -p agent-file-tools)
+  local package=agent-file-tools
+  if [[ "$kind" == test && ( "$target" == consent || "$target" == health_status ) ]]; then package=aft-subc; fi
+  local -a args=(test --locked -j 4 -p "$package")
   [[ "$kind" != lib ]] || args+=("${lib_packages[@]}")
   args+=("--$kind")
   [[ -z "$target" ]] || args+=("$target")

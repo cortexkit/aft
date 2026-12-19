@@ -107,8 +107,7 @@ pub(super) fn explicit_write_paths(req: &RawRequest, ctx: &AppContext) -> Option
         }
     };
     match req.command.as_str() {
-        "write" | "batch" | "edit_symbol" | "add_import" | "remove_import" | "organize_imports"
-        | "undo" => {
+        "write" | "batch" | "edit_symbol" | "undo" => {
             if let Some(path) = file(params) {
                 add(path, Target::File);
             }

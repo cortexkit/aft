@@ -181,14 +181,26 @@ impl IndexWorker {
             );
         } else {
             log::debug!(
-                "[aft] protected-file index recorded {entries} multi-link identities after admitting {examined} entries across {root_count} roots in {elapsed:?}"
+                "[aft] protected-file index recorded {entries} file identities after admitting {examined} entries across {root_count} roots in {elapsed:?}"
             );
         }
     }
 
     fn check(&self, path: &Path, metadata: &Metadata, at: Option<Instant>) -> io::Result<()> {
-        if metadata.nlink() <= 1 {
-            return Ok(());
+        self.check_links(path, metadata, metadata.nlink(), at)
+    }
+
+    /// [`Self::check`] with the link count passed in, so tests can stand in
+    /// for a filesystem that reports a stale count.
+    fn check_links(
+        &self,
+        path: &Path,
+        metadata: &Metadata,
+        links: u64,
+        at: Option<Instant>,
+    ) -> io::Result<()> {
+        if links <= 1 {
+            return self.check_single_link(path, metadata);
         }
         let _floor = crate::bounded_io::checking_opened_floor(path);
         let observed = Instant::now();
@@ -248,6 +260,54 @@ impl IndexWorker {
             Ok(())
         } else {
             Err(refusal(path, protected))
+        }
+    }
+}
+
+impl IndexWorker {
+    /// A file that reports one link normally has only the name the path
+    /// policy already judged, so it never waits for a walk. The count can be
+    /// stale, though: on a macOS virtio-fs shared folder, a name that gained
+    /// a second name elsewhere keeps reporting one link, and its old change
+    /// time, for up to about a second after `link()`. So the identity is still
+    /// looked up in the published index, without waiting, and an alias to a
+    /// protected file the last walk recorded is refused.
+    ///
+    /// Not caught: a protected name linked to the opened file after the last
+    /// walk, when the open falls inside that stale window. Only a walk can find
+    /// such a name, and walking before every single-link open would make each
+    /// read wait for a whole walk.
+    fn check_single_link(&self, path: &Path, metadata: &Metadata) -> io::Result<()> {
+        let identity = (metadata.dev(), metadata.ino());
+        let state = self.state.lock();
+        // Roots only grow, so an index from an older root set still names
+        // protected files; it just may not name all of them.
+        let Some(protected) = state
+            .index
+            .as_ref()
+            .and_then(|(_, index)| index.entries.get(&identity).cloned())
+        else {
+            return Ok(());
+        };
+        let roots = Arc::clone(&state.roots);
+        drop(state);
+        // A protected file opened by its own name was judged by that name.
+        // The opened spelling may differ from the walked one (a symlinked
+        // folder, for example), so the resolved spelling counts too.
+        if is_protected_location(path, &roots)
+            || std::fs::canonicalize(path).is_ok_and(|real| is_protected_location(&real, &roots))
+        {
+            return Ok(());
+        }
+        // Every file under a protected root is indexed, so a protected file
+        // deleted after the walk can leave its inode number to an unrelated
+        // new file. Refuse only while the protected name still has this
+        // identity. `stat` follows a protected root that is itself a symlink
+        // and never opens the protected file.
+        match std::fs::metadata(&protected) {
+            Ok(current) if (current.dev(), current.ino()) != identity => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            _ => Err(refusal(path, Some(protected))),
         }
     }
 }
@@ -379,10 +439,14 @@ impl Walk {
         true
     }
 
-    /// Record a multi-link regular file. Only `lstat` is used, so no
-    /// protected file (a live database included) is ever opened.
+    /// Record a regular file, whatever link count `lstat` reports for it.
+    /// Some filesystems report a stale count for a name that gained a second
+    /// name elsewhere (a macOS virtio-fs shared folder keeps answering 1 for
+    /// the old name after `link()`), so the walk cannot use the count to skip
+    /// a protected file. Only `lstat` is used, so no protected file (a live
+    /// database included) is ever opened.
     fn note(&mut self, path: &Path, metadata: &Metadata, root: &Path, protected_root: &Path) {
-        if metadata.is_file() && metadata.nlink() > 1 {
+        if metadata.is_file() {
             // Keep the protected spelling even when the walk used a resolved root.
             let protected = if root == path {
                 protected_root.to_path_buf()

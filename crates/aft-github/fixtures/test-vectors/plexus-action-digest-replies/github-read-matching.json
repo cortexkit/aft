@@ -1,0 +1,23 @@
+{
+  "name": "github-read-matching",
+  "reply": {
+    "result": {
+      "body": {
+        "ok": true
+      },
+      "next_page": null,
+      "status": 200
+    }
+  },
+  "request": {
+    "arguments": {
+      "action": "github.repo.get",
+      "action_digest": "a287d5850f77faa962b925b23092270ded62651ea4d76c24c558427b5680fe9e",
+      "args": {
+        "path": ""
+      },
+      "repository": "org/repo"
+    },
+    "name": "github_read"
+  }
+}

@@ -21,6 +21,9 @@ pub enum SymbolKind {
     FileSummary,
     /// Rust `macro_rules!` definition.
     Macro,
+    Module,
+    Package,
+    Task,
 }
 
 /// Location range within a source file (line/column, 0-indexed internally).

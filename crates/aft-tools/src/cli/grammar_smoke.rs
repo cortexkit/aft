@@ -1,19 +1,38 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+#[derive(Debug)]
+pub enum Error {
+    Text(String),
+    Parse(serde_json::Value),
+}
+
+impl From<String> for Error {
+    fn from(message: String) -> Self {
+        Self::Text(message)
+    }
+}
+
+impl From<&str> for Error {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
 /// The production signed-card probe never calls `request`: an absent grammar
 /// fails the probe instead of opening a network connection.
-pub fn run(args: Vec<OsString>) -> Result<(), String> {
+pub fn run(args: Vec<OsString>) -> Result<(), Error> {
     let mut args = args.into_iter();
-    if args.next().as_deref() != Some(std::ffi::OsStr::new("--storage-dir")) {
-        return Err(
-            "usage: aft grammar-smoke --storage-dir <absolute-directory> [--file <luau-file>]"
-                .into(),
-        );
+    match args.next() {
+        Some(flag) if flag == "--storage-dir" => {}
+        Some(flag) => {
+            return Err(format!("expected --storage-dir before {}", flag.to_string_lossy()).into())
+        }
+        None => return Err("missing --storage-dir".into()),
     }
-    let storage = PathBuf::from(args.next().ok_or("missing storage directory")?);
+    let storage = PathBuf::from(args.next().ok_or("--storage-dir needs a value")?);
     if !storage.is_absolute() {
-        return Err("grammar smoke storage directory must be absolute".into());
+        return Err("--storage-dir must be absolute".into());
     }
     let mut file = None;
     #[cfg(all(feature = "test-hooks", feature = "wasm-grammars"))]
@@ -21,15 +40,19 @@ pub fn run(args: Vec<OsString>) -> Result<(), String> {
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("--file") if file.is_none() => {
-                file = Some(PathBuf::from(
-                    args.next().ok_or("missing grammar smoke file")?,
-                ));
+                file = Some(PathBuf::from(args.next().ok_or("--file needs a value")?));
             }
             #[cfg(all(feature = "test-hooks", feature = "wasm-grammars"))]
             Some("--download") => download = true,
             #[cfg(all(feature = "test-hooks", feature = "wasm-grammars"))]
             Some("--parallel") => parallel = true,
-            _ => return Err("unexpected grammar smoke argument".into()),
+            _ => {
+                return Err(format!(
+                    "unexpected grammar smoke argument: {}",
+                    flag.to_string_lossy()
+                )
+                .into())
+            }
         }
     }
     #[cfg(all(feature = "test-hooks", feature = "wasm-grammars"))]
@@ -42,7 +65,7 @@ pub fn run(args: Vec<OsString>) -> Result<(), String> {
         ..Default::default()
     };
     if let Some(warning) = aft::root_cache::prepare_cache_root(&mut config) {
-        return Err(warning.message);
+        return Err(warning.message.into());
     }
     aft::grammar::configure(&config);
     let registry =
@@ -79,7 +102,7 @@ pub fn run(args: Vec<OsString>) -> Result<(), String> {
             std::path::Path::new("<grammar-smoke>"),
             "local function f() return 1 end",
         )
-        .map_err(|error| error.to_error_json().to_string())?
+        .map_err(|error| Error::Parse(error.to_error_json()))?
     };
     if tree.root_node().has_error() || tree.root_node().kind() != "chunk" {
         return Err("grammar smoke parse failed".into());
@@ -98,11 +121,11 @@ pub fn run(args: Vec<OsString>) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_file(file: &std::path::Path) -> Result<tree_sitter::Tree, String> {
+fn parse_file(file: &std::path::Path) -> Result<tree_sitter::Tree, Error> {
     let (tree, language) = aft::parser::FileParser::new()
         .with_dynamic_languages(true)
         .parse_cloned(file)
-        .map_err(|error| error.to_error_json().to_string())?;
+        .map_err(|error| Error::Parse(error.to_error_json()))?;
     if language != aft::parser::LangId::Luau {
         return Err("grammar smoke requires a Luau file".into());
     }

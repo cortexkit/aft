@@ -113,20 +113,20 @@ fn notice_records_match_occipital_phone_reader_sample_contract() {
             published["template_revision"]
         );
         let terminal_capable = matches!(name, "finished" | "watch");
-        assert_eq!(view.template_revision, if terminal_capable { 3 } else { 2 });
+        assert_eq!(view.template_revision, if terminal_capable { 6 } else { 5 });
         assert_eq!(view.notice.data_schema, published["data_schema"]);
         for (slot, document, old_digest, digest) in [
             (
                 "row",
                 &view.template.row,
                 "sha256:65f79f660db795ae7a2bd9737beb547e47f5befb759b4d1204e83595bca1aa3b",
-                "sha256:06e0e43b9cbea9621d752f141233ebf4f958340340b8f857ca618aa6ade093e1",
+                "sha256:8891c982c1383b078d8095a50607f7d5b57f8762c4eda8867c66bcc31265d8ab",
             ),
             (
                 "page",
                 &view.template.page,
                 "sha256:7f9f50ce6956a23863a79190243855f30264f9886e5cb12f91e4ec3d35c102de",
-                "sha256:a4d40fb50428985e965a91cfdc16cd93f89eccf2fb9e89cea7f1bf8a7b9433f6",
+                "sha256:0f06195087f96037c99db1b4d02b0dd9df834b1ec09776624f51b6aebe0807f6",
             ),
         ] {
             assert!(sample_view[slot].as_str().unwrap().starts_with("sha256:"));
@@ -143,24 +143,26 @@ fn notice_records_match_occipital_phone_reader_sample_contract() {
             };
             let mut prior = published["template"][slot].clone();
             assert_eq!(hash(&prior), old_digest);
-            prior["catalog"]["digest"] = document["catalog"]["digest"].clone();
+            prior["catalog"]["digest"] =
+                serde_json::json!(crate::subc::tool_views::current::FILE_CONTENT_CATALOG_DIGEST);
             if terminal_capable {
                 assert_eq!(hash(&prior), digest);
                 prior["source"] = document["source"].clone();
             }
             let digest = match (name, slot) {
                 ("finished" | "watch", "row") => {
-                    "sha256:53f6286e704b9de70510c7dcce03b7fbe89991cdd2bc27c32d510f0a688fe59e"
+                    "sha256:6dd0f15c2789f38feab1d5117d5196edb47375340c8658e68ff30ce21c489e30"
                 }
                 ("finished", "page") => {
-                    "sha256:7a920615fa74f40654b4d34ebb59bba9c09e26b8a05826bc43909eb1f8c9a7e1"
+                    "sha256:4a2ef9cec4d506b07c1c018586d5fd1f82cd5bf024a7f1faf389fe9ad5363229"
                 }
                 ("watch", "page") => {
-                    "sha256:6d77314d5b03d3d40743b632bccf6f85c41ec693bd0bad570f7e953dcf781fc0"
+                    "sha256:a5c0c1898cadf53f26c9052a467d3ac3a7d31c3bcac01b0033566dbe3f629beb"
                 }
                 _ => digest,
             };
-            assert_eq!(hash(document), digest);
+            assert_eq!(hash(&prior), digest);
+            prior["catalog"]["digest"] = document["catalog"]["digest"].clone();
             assert_eq!(&prior, document);
         }
     }

@@ -1,0 +1,10 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "harness-goldens"
+  ],
+  "note": "The installer adds modules to the aft-base and aft-engine crate roots; search and ranking code is unchanged."
+}

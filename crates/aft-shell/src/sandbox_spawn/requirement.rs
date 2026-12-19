@@ -2,6 +2,16 @@
 
 use super::*;
 
+pub(super) fn worker_jail_refusal(reason: &str) -> SpawnPlan {
+    SpawnPlan::Refused {
+        code: "sandbox_unavailable",
+        message: format!(
+            "worker shells must run in the native sandbox, which cannot be enforced here: {reason}"
+        ),
+        mismatch_class: None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SandboxRequirementReason {
     SecretPlaceholder,
@@ -24,11 +34,7 @@ impl SandboxRequirement {
     }
 
     pub(crate) fn raise(self, mode: SandboxMode) -> SandboxMode {
-        match (mode, self.mode) {
-            (SandboxMode::Strict, _) | (_, SandboxMode::Strict) => SandboxMode::Strict,
-            (SandboxMode::Relaxed, _) | (_, SandboxMode::Relaxed) => SandboxMode::Relaxed,
-            _ => SandboxMode::Off,
-        }
+        mode.max(self.mode)
     }
 
     #[doc(hidden)]
@@ -38,6 +44,7 @@ impl SandboxRequirement {
         }
     }
 
+    #[cfg(not(windows))]
     pub(crate) fn refusal_message(self, cause: impl std::fmt::Display) -> String {
         match self.reason {
             SandboxRequirementReason::SecretPlaceholder => format!(
@@ -52,17 +59,24 @@ impl SandboxRequirement {
         tier: RequestedSandboxTier,
         supported_platform: bool,
     ) -> Result<(), String> {
-        if tier == RequestedSandboxTier::Host {
-            return Err(
-                self.refusal_message("a host-escalation request would bypass the strict sandbox")
-            );
+        #[cfg(windows)]
+        {
+            let _ = (tier, supported_platform);
+            Err(super::windows_mxc::SECRETS_UNSUPPORTED.to_owned())
         }
-        if !supported_platform {
-            return Err(self.refusal_message(
-                "this platform has no strict native sandbox (Windows is unsupported)",
-            ));
+        #[cfg(not(windows))]
+        {
+            if tier == RequestedSandboxTier::Host {
+                return Err(self
+                    .refusal_message("a host-escalation request would bypass the strict sandbox"));
+            }
+            if !supported_platform {
+                return Err(self.refusal_message(
+                    "this platform has no strict native sandbox (Windows is unsupported)",
+                ));
+            }
+            Ok(())
         }
-        Ok(())
     }
 
     #[cfg(unix)]
@@ -150,12 +164,20 @@ mod tests {
             requirement.reason,
             SandboxRequirementReason::SecretPlaceholder
         );
-        for mode in [SandboxMode::Off, SandboxMode::Relaxed, SandboxMode::Strict] {
+        for mode in [
+            SandboxMode::Off,
+            SandboxMode::Credentials,
+            SandboxMode::Standard,
+            SandboxMode::Strict,
+        ] {
             assert_eq!(requirement.raise(mode), SandboxMode::Strict);
         }
-        assert_eq!(requirement.check_request(RequestedSandboxTier::Native, false).unwrap_err(),
-            "This command needs the strict sandbox because it uses a vault key, but this platform has no strict native sandbox (Windows is unsupported). No command was started.");
-        assert_eq!(requirement.check_request(RequestedSandboxTier::Host, true).unwrap_err(),
-            "This command needs the strict sandbox because it uses a vault key, but a host-escalation request would bypass the strict sandbox. No command was started.");
+        #[cfg(not(windows))]
+        {
+            assert_eq!(requirement.check_request(RequestedSandboxTier::Native, false).unwrap_err(),
+                "This command needs the strict sandbox because it uses a vault key, but this platform has no strict native sandbox (Windows is unsupported). No command was started.");
+            assert_eq!(requirement.check_request(RequestedSandboxTier::Host, true).unwrap_err(),
+                "This command needs the strict sandbox because it uses a vault key, but a host-escalation request would bypass the strict sandbox. No command was started.");
+        }
     }
 }

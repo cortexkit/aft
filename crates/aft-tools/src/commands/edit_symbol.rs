@@ -103,12 +103,14 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     // Resolve symbol
-    let matches = match ctx.provider().resolve_symbol(&path, symbol_name) {
-        Ok(m) => m,
-        Err(e) => {
-            return Response::error(&req.id, e.code(), e.to_string());
-        }
-    };
+    let matches =
+        match crate::parser::resolve_symbol_with_stored_grammar(ctx.provider(), &path, symbol_name)
+        {
+            Ok(m) => m,
+            Err(e) => {
+                return Response::error(&req.id, e.code(), e.to_string());
+            }
+        };
 
     // Disambiguation
     let filtered = if matches.len() > 1 {
@@ -401,6 +403,9 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
 
     if let Some(valid) = write_result.syntax_valid {
         result["syntax_valid"] = serde_json::json!(valid);
+    }
+    if let Some(reason) = write_result.syntax_skipped_reason {
+        result["syntax_skipped_reason"] = serde_json::json!(reason);
     }
 
     if let Some(ref reason) = write_result.format_skipped_reason {

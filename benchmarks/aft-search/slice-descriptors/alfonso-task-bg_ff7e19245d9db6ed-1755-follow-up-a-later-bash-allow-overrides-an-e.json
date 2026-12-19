@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "OpenCode plugin permission check follows last-match-wins for shell rules; search ranking is unchanged."
+}

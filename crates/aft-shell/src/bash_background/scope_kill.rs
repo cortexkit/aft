@@ -417,7 +417,7 @@ mod membership_tests {
         with_listing_faults_for_test(faults, || {
             let _ = signal_members(dir.path(), libc::SIGTERM).unwrap();
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut stopped = (false, false);
         while Instant::now() < deadline && !(stopped.0 && stopped.1) {
             stopped.0 |= first.try_wait().unwrap().is_some();

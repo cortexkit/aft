@@ -9,13 +9,13 @@ mod diff_budget_tests {
         let display = [
             DisplayFileBytes {
                 requested_path: "large.txt".into(),
-                before: "x\n".repeat(100_000).into_bytes(),
+                before: Some("x\n".repeat(100_000).into_bytes()),
                 remove_file: true,
                 ..Default::default()
             },
             DisplayFileBytes {
                 requested_path: "small.txt".into(),
-                before: b"old\n".to_vec(),
+                before: Some(b"old\n".to_vec()),
                 after: Some(b"new\n".to_vec()),
                 ..Default::default()
             },

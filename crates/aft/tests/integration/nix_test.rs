@@ -240,18 +240,6 @@ fn nix_unsupported_columns_report_no_edges() {
     let mut aft = AftProcess::spawn();
     assert_eq!(aft.configure(dir.path())["success"], true);
 
-    let import = aft.send(
-        &json!({
-            "id": "add-import-nix",
-            "command": "add_import",
-            "file": file_str,
-            "module": "nixpkgs",
-        })
-        .to_string(),
-    );
-    assert_eq!(import["success"], false, "{import:?}");
-    assert_eq!(import["code"], "unsupported_language", "{import:?}");
-
     let refactor = aft.send(
         &json!({
             "id": "extract-function-nix",

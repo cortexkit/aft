@@ -9,6 +9,10 @@ pub(crate) const FILE_CHANGED_SINCE_READ_MESSAGE: &str =
 /// and a human-readable `message`.
 #[derive(Debug)]
 pub enum AftError {
+    SourceTooLarge {
+        path: String,
+        limit_bytes: u64,
+    },
     GrammarParseTimeout {
         path: String,
         language: String,
@@ -80,6 +84,7 @@ impl AftError {
     /// Returns the error code string used in JSON error responses.
     pub fn code(&self) -> &'static str {
         match self {
+            AftError::SourceTooLarge { .. } => "file_too_large",
             AftError::GrammarParseTimeout { .. } => "grammar_parse_timeout",
             AftError::GrammarUnavailable { .. } => "grammar_unavailable",
             AftError::SymbolNotFound { .. } => "symbol_not_found",
@@ -103,6 +108,9 @@ impl AftError {
     ///
     /// Shape: `{ "code": "...", "message": "..." }`
     pub fn to_error_json(&self) -> serde_json::Value {
+        if let Self::SourceTooLarge { path, limit_bytes } = self {
+            return serde_json::json!({ "code": self.code(), "message": self.to_string(), "path": path, "limit_bytes": limit_bytes });
+        }
         if let Self::GrammarParseTimeout {
             path,
             language,
@@ -140,7 +148,8 @@ impl AftError {
 impl fmt::Display for AftError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AftError::GrammarParseTimeout { path, timeout_ms, .. } => write!(f, "Luau parsing exceeded the {timeout_ms} ms time limit for {path}; no syntax tree was returned."),
+            AftError::SourceTooLarge { path, limit_bytes } => write!(f, "Source exceeds the {limit_bytes}-byte downloaded-grammar limit for {path}; no syntax tree was requested."),
+            AftError::GrammarParseTimeout { path, language, timeout_ms } => write!(f, "{} parsing exceeded the {timeout_ms} ms time limit for {path}; no syntax tree was returned.", crate::grammar_state::display_name(language)),
             AftError::GrammarUnavailable { message, .. } => f.write_str(message),
             AftError::DeniedFloor { path } => {
                 f.write_str(&aft_storage_denial_message(path))

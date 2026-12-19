@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "The kept call graph reuses an exact existing graph-only segment by hard link instead of rewriting it. No search ranking changes."
+}

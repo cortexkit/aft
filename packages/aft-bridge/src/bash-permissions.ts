@@ -4,15 +4,11 @@ export interface BashPermissionAsk {
   kind?: string;
   patterns?: string[];
   always?: string[];
-  command?: string;
-  cwd?: string;
-  grant_id?: string;
   operation?: string;
   reason?: string;
   /**
-   * Set on the scanner's fail-closed ask for a command it could not parse.
-   * Its `*` pattern stands for commands nobody has read, so hosts that can
-   * must ask the person even when an allow rule matches.
+   * Set when the scanner cannot fully model a line. Its `*` pattern stands
+   * for unknown commands; matching it does not check individual shell rules.
    */
   unreadable?: boolean;
 }
@@ -30,7 +26,6 @@ export const BASH_PERMISSION_DENIED_KNOWN =
 export class BashPermissionLoopError extends Error {}
 
 export function bashPermissionRetryGrants(ask: BashPermissionAsk): string[] {
-  if (ask.kind === "escalation") return ask.grant_id ? [ask.grant_id] : [];
   return ask.always?.length ? ask.always : (ask.patterns ?? []);
 }
 
@@ -52,24 +47,20 @@ export function groupBashPermissionAsks(asks: readonly BashPermissionAsk[]): Bas
   return grouped;
 }
 
-export function escalationAskText(ask: BashPermissionAsk): string {
-  return `This command will run UNSANDBOXED on the host.\n\nExact command:\n${ask.command ?? ""}\n\nWorking directory:\n${ask.cwd ?? ""}`;
-}
-
 function permissionAskParts(ask: BashPermissionAsk): string[] {
   const paths = ask.patterns?.length ? ask.patterns : bashPermissionRetryGrants(ask);
-  return ask.kind === "escalation" && ask.command
-    ? [`${ask.command}${ask.cwd ? ` @ ${ask.cwd}` : ""}`]
-    : paths.length
-      ? paths
-      : ["<no asks returned>"];
+  return paths.length ? paths : ["<no asks returned>"];
 }
 
 function permissionAskPath(ask: BashPermissionAsk): string {
   return permissionAskParts(ask).join(", ");
 }
 
-function hostWildcardMatches(input: string, pattern: string): boolean {
+export function hostWildcardMatches(
+  input: string,
+  pattern: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   // OpenCode @opencode/core 2.1.0, dist/util/wildcard.js:1-7 re-exports this
   // matcher from dist/chunks/shell-y1fvbwt7.js:11-16 (src/util/wildcard.ts).
   const normalized = input.replaceAll("\\", "/");
@@ -79,7 +70,9 @@ function hostWildcardMatches(input: string, pattern: string): boolean {
     .replace(/\*/g, ".*")
     .replace(/\?/g, ".");
   if (escaped.endsWith(" .*")) escaped = `${escaped.slice(0, -3)}( .*)?`;
-  return new RegExp(`^${escaped}$`, process.platform === "win32" ? "si" : "s").test(normalized);
+  // Mirror the host: it ignores case only on Windows. On macOS the scanner
+  // already sends a lower-case program-name variant of each part.
+  return new RegExp(`^${escaped}$`, platform === "win32" ? "si" : "s").test(normalized);
 }
 
 interface HostPermissionRule {
@@ -101,7 +94,11 @@ function isHostPermissionRule(rule: unknown): rule is HostPermissionRule {
   );
 }
 
-function hostDeniedParts(error: unknown, parts: readonly string[]): Set<string> {
+function hostDeniedParts(
+  error: unknown,
+  parts: readonly string[],
+  platform: NodeJS.Platform,
+): Set<string> {
   const denied = new Set<string>();
   if (typeof error !== "object" || error === null || !("_tag" in error)) return denied;
   const blocked = error._tag === "Tool.Error" && "error" in error ? error.error : error;
@@ -128,8 +125,8 @@ function hostDeniedParts(error: unknown, parts: readonly string[]): Set<string> 
       const rule = blocked.rules[index];
       if (
         !rule ||
-        !hostWildcardMatches(blocked.permission, rule.action) ||
-        !hostWildcardMatches(part, rule.resource)
+        !hostWildcardMatches(blocked.permission, rule.action, platform) ||
+        !hostWildcardMatches(part, rule.resource, platform)
       ) {
         continue;
       }
@@ -145,6 +142,7 @@ export async function withBashPermissionLoop(options: {
   request: (granted: readonly string[]) => Promise<Record<string, unknown>>;
   approve: (asks: readonly BashPermissionAsk[]) => Promise<void>;
   operation?: string;
+  platform?: NodeJS.Platform;
 }): Promise<Record<string, unknown>> {
   const granted = new Set<string>();
   const alreadyGranted = (ask: BashPermissionAsk) => {
@@ -183,7 +181,7 @@ export async function withBashPermissionLoop(options: {
       await options.approve(pendingAsks);
     } catch (error) {
       const parts = pendingAsks.flatMap(permissionAskParts);
-      const denied = hostDeniedParts(error, parts);
+      const denied = hostDeniedParts(error, parts, options.platform ?? process.platform);
       const quotedParts = (parts: readonly string[]) =>
         parts.map((part) => `\`${part}\``).join(", ");
       const notDenied = parts.filter((part) => !denied.has(part));

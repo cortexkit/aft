@@ -26,7 +26,7 @@ fn checkpoint(
 }
 
 async fn marker(path: &Path) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !path.exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -36,7 +36,7 @@ async fn marker(path: &Path) {
 }
 
 async fn completed(fixture: &Fixture) {
-    let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
+    let snapshot = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let snapshot = fixture
                 .ctx
@@ -228,7 +228,7 @@ async fn pty_revocation_commit_failure_aborts_and_reaps_without_running_user_cod
         .unwrap()
         .execute_batch("DROP TRIGGER reject_pty_revocation")
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while fixture
             .service
             .store

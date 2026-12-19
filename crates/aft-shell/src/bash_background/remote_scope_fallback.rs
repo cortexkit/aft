@@ -57,6 +57,10 @@ impl BgTaskRegistry {
         }
         // Commit the switch to local before spawning. A crash before the PID
         // write must report an uncertain local start, never submit it again.
+        task.set_completion_secrets(
+            &mut state.metadata,
+            crate::sandbox_spawn::completion_secrets(&local.plan, &local.env),
+        );
         state.metadata.remote = None;
         state.metadata.local_fallback_started = true;
         state.metadata.started_at = unix_millis();
@@ -138,7 +142,14 @@ impl BgTaskRegistry {
         let start_capture = || {
             (!task.holds_background_slot.load(Ordering::Acquire)
                 && task.local_capture_command.get().is_none())
-            .then(|| runon_capture::LocalCommand::start(task, &metadata.workdir, &metadata.command))
+            .then(|| {
+                runon_capture::LocalCommand::start(
+                    task,
+                    &metadata.workdir,
+                    &metadata.command,
+                    super::super::super::BashShell::Bash,
+                )
+            })
         };
         // An ungated child can edit the checkout as soon as it spawns. Keep
         // the guard here until launch succeeds so setup errors unregister it.
@@ -305,6 +316,9 @@ impl BgTaskRegistry {
         })();
         drop(state);
         drop(db);
+        // Remote tasks skip this timer at registration. The fallback already
+        // has a watchdog entry and a fresh local start, so arm that budget now.
+        crate::bash_background::hard_kill_timer::arm(self, task);
         if let Err(error) = persisted {
             // Spawn succeeded. This is not a no-start refusal, even when the
             // PID publication fails; both live and restarted callers end here.

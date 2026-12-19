@@ -1,6 +1,10 @@
 //! Coordinate local foreground shells with remote checkout capture.
 
-use super::{remote::RemoteTask, BgTask};
+use super::{remote::RemoteTask, BgTask, BgTaskStatus};
+use crate::bash_background::BashShell;
+use crate::bash_changed_files::Capture;
+use crate::bash_permissions::writes::complete_write_paths;
+use crate::exec_remote::{self, types::Ran, Verdict};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -16,10 +20,29 @@ pub(super) fn render_warning(
     metadata: &super::PersistedTask,
     note: Option<String>,
 ) -> Option<String> {
-    let Some(warning) = metadata.remote.as_ref().map(|remote| &remote.capture_notes) else {
+    let Some(remote) = metadata.remote.as_ref() else {
         return note;
     };
+    let warning = &remote.capture_notes;
     if !warning.active {
+        return note;
+    }
+    // No copied input was used by a command that never started. An unknown
+    // outcome, including expired history, does not prove that it never ran.
+    let never_ran = remote.pre_start_refusal.is_some()
+        || match &remote.terminal {
+            Some(record) => match exec_remote::grade(record) {
+                Verdict::RunLocally { .. } => true,
+                Verdict::Cancelled => record.ran == Some(Ran::None),
+                _ => false,
+            },
+            None => {
+                metadata.status == BgTaskStatus::Failed
+                    && remote.explicit_runon
+                    && remote.job_id.is_none()
+            }
+        };
+    if never_ran {
         return note;
     }
     let commands = &warning.commands;
@@ -60,14 +83,21 @@ struct Command {
     harness: Option<String>,
     session: String,
     workdir: PathBuf,
+    overlap: Overlap,
+}
+
+#[derive(Clone)]
+struct Overlap {
     short_line: String,
+    changes: Option<Arc<Capture>>,
+    write_paths: Option<Arc<[PathBuf]>>,
 }
 
 struct CopyWindow {
     harness: Option<String>,
     session: String,
     checkout: PathBuf,
-    overlaps: Overlaps,
+    overlaps: BTreeMap<String, Overlap>,
 }
 
 impl CopyWindow {
@@ -94,27 +124,37 @@ fn activity() -> MutexGuard<'static, Activity> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub(super) fn track_local(task: &BgTask, workdir: &Path, command: &str) {
+pub(super) fn track_local(task: &BgTask, workdir: &Path, command: &str, shell: BashShell) {
     task.local_capture_command
-        .get_or_init(|| LocalCommand::start(task, workdir, command));
+        .get_or_init(|| LocalCommand::start(task, workdir, command, shell));
 }
 
 pub(super) struct LocalCommand(String);
 
 impl LocalCommand {
-    pub(super) fn start(task: &BgTask, workdir: &Path, command: &str) -> Self {
+    pub(super) fn start(task: &BgTask, workdir: &Path, command: &str, shell: BashShell) -> Self {
+        let workdir = super::canonicalized_path(workdir);
+        let write_paths = if shell == BashShell::Bash {
+            complete_write_paths(command, &workdir).map(Arc::from)
+        } else {
+            None
+        };
         let command = Command {
             harness: task.db_harness.clone(),
             session: task.session_id.clone(),
-            workdir: super::canonicalized_path(workdir),
-            short_line: short_command(command),
+            workdir,
+            overlap: Overlap {
+                short_line: short_command(command),
+                changes: task.changed_files.clone(),
+                write_paths,
+            },
         };
         let mut activity = activity();
         for copy in activity.copying.values_mut() {
-            // Latch the start even if the command ends before acceptance arrives.
+            // Record the start even if the command ends before the window closes.
             if copy.includes(&command) {
                 copy.overlaps
-                    .insert(task.task_id.clone(), command.short_line.clone());
+                    .insert(task.task_id.clone(), command.overlap.clone());
             }
         }
         activity.foreground.insert(task.task_id.clone(), command);
@@ -150,17 +190,21 @@ impl Submission {
 
     pub(crate) async fn before_send(&self) -> Result<Copy, crate::exec_remote::Error> {
         let started = Instant::now();
-        let cap = WAIT_CAP;
         #[cfg(any(test, feature = "test-support"))]
-        let test = TEST_CAPS.lock().unwrap().get(&self.checkout).cloned();
-        #[cfg(any(test, feature = "test-support"))]
-        let cap = test.as_ref().map_or(cap, |test| test.cap);
-        let deadline = tokio::time::Instant::now() + cap;
+        let test = TEST_WAITS.lock().unwrap().get(&self.checkout).cloned();
+        let deadline = tokio::time::Instant::now() + WAIT_CAP;
+        let cap_reached = || {
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(test) = &test {
+                return *test.expired.borrow();
+            }
+            tokio::time::Instant::now() >= deadline
+        };
         let mut window = CopyWindow {
             harness: self.task.db_harness.clone(),
             session: self.task.session_id.clone(),
             checkout: self.checkout.clone(),
-            overlaps: Overlaps::new(),
+            overlaps: BTreeMap::new(),
         };
         let mut waited_for = BTreeSet::new();
         let (id, cap_hit) = loop {
@@ -187,13 +231,13 @@ impl Submission {
                     running = true;
                     waited_for.insert(id.clone());
                 }
-                let cap_hit = running && tokio::time::Instant::now() >= deadline;
+                let cap_hit = running && cap_reached();
                 if !running || cap_hit {
                     // Start observing under the same lock as the last foreground check,
                     // so no command can start between checking and arming the window.
                     if cap_hit {
                         window.overlaps = matching
-                            .map(|(id, command)| (id.clone(), command.short_line.clone()))
+                            .map(|(id, command)| (id.clone(), command.overlap.clone()))
                             .collect();
                     }
                     let id = activity.next_copy;
@@ -210,7 +254,15 @@ impl Submission {
                 biased;
                 _ = cancelled => {},
                 _ = finished => {},
-                _ = tokio::time::sleep_until(deadline) => {},
+                _ = async {
+                    #[cfg(any(test, feature = "test-support"))]
+                    if let Some(test) = &test {
+                        let mut expired = test.expired.subscribe();
+                        expired.wait_for(|&expired| expired).await.unwrap();
+                        return;
+                    }
+                    tokio::time::sleep_until(deadline).await;
+                } => {},
             }
         };
         if !waited_for.is_empty() {
@@ -227,9 +279,9 @@ impl Submission {
     }
 }
 
-// The runner copies after exec.run, and Accepted is the first evidence AFT
-// gets that it finished. Observe that whole interval rather than guessing at
-// the runner's actual start and end times.
+// The runner copies at the start of exec.run, before sending progress. Stop
+// observing at the first progress record, or at acceptance or termination if
+// the runner sends no progress.
 pub(crate) struct Copy {
     id: u64,
     task: Arc<BgTask>,
@@ -244,12 +296,32 @@ impl Copy {
 impl Drop for Copy {
     fn drop(&mut self) {
         let window = activity().copying.remove(&self.id);
-        if let Some(window) = window.filter(|window| !window.overlaps.is_empty()) {
+        if let Some(window) = window {
+            // Don't wait for commands or their watcher flush on the remote
+            // stream. Clear an overlap when the command has no write targets in
+            // the checkout or a completed, gap-free report shows no changes.
+            let overlaps: Overlaps = window
+                .overlaps
+                .into_iter()
+                .filter(|(_, overlap)| {
+                    let outside_checkout = overlap.write_paths.as_ref().is_some_and(|paths| {
+                        paths.iter().all(|path| !path.starts_with(&window.checkout))
+                    });
+                    !outside_checkout
+                        && !overlap.changes.as_ref().is_some_and(|changes| {
+                            changes.finished_without_worktree_changes(&window.checkout)
+                        })
+                })
+                .map(|(id, overlap)| (id, overlap.short_line))
+                .collect();
+            if overlaps.is_empty() {
+                return;
+            }
             self.task
                 .runon_copy_overlaps
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend(window.overlaps);
+                .extend(overlaps);
         }
     }
 }
@@ -257,45 +329,51 @@ impl Drop for Copy {
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
 struct TestWait {
-    cap: Duration,
     started: Arc<Notify>,
+    expired: tokio::sync::watch::Sender<bool>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
-static TEST_CAPS: LazyLock<Mutex<HashMap<PathBuf, TestWait>>> = LazyLock::new(Mutex::default);
+static TEST_WAITS: LazyLock<Mutex<HashMap<PathBuf, TestWait>>> = LazyLock::new(Mutex::default);
 
 #[cfg(any(test, feature = "test-support"))]
-pub struct TestWaitCap {
+pub struct CaptureWaitGate {
     checkout: PathBuf,
-    started: Arc<Notify>,
+    wait: TestWait,
 }
 
 #[cfg(any(test, feature = "test-support"))]
-impl TestWaitCap {
+impl CaptureWaitGate {
     pub async fn wait_started(&self) {
-        tokio::time::timeout(Duration::from_secs(10), self.started.notified())
+        tokio::time::timeout(Duration::from_secs(30), self.wait.started.notified())
             .await
             .expect("runon must wait for the foreground editor");
     }
-}
 
-#[cfg(any(test, feature = "test-support"))]
-impl Drop for TestWaitCap {
-    fn drop(&mut self) {
-        TEST_CAPS.lock().unwrap().remove(&self.checkout);
+    pub fn expire(&self) {
+        self.wait.expired.send_replace(true);
     }
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn set_test_cap(checkout: &Path, cap: Duration) -> TestWaitCap {
+impl Drop for CaptureWaitGate {
+    fn drop(&mut self) {
+        TEST_WAITS.lock().unwrap().remove(&self.checkout);
+        self.expire();
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// Keep the capture deadline under test control, independent of the worker thread's clock.
+pub fn control_test_capture_wait(checkout: &Path) -> CaptureWaitGate {
     let checkout = super::canonicalized_path(checkout);
-    let started = Arc::new(Notify::new());
-    TEST_CAPS.lock().unwrap().insert(
-        checkout.clone(),
-        TestWait {
-            cap,
-            started: Arc::clone(&started),
-        },
-    );
-    TestWaitCap { checkout, started }
+    let wait = TestWait {
+        started: Arc::new(Notify::new()),
+        expired: tokio::sync::watch::Sender::new(false),
+    };
+    TEST_WAITS
+        .lock()
+        .unwrap()
+        .insert(checkout.clone(), wait.clone());
+    CaptureWaitGate { checkout, wait }
 }

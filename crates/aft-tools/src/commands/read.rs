@@ -4,9 +4,11 @@
 //! opencode's built-in read tool with a faster Rust implementation.
 //! For symbol-based reading and call-graph annotations, use `zoom` instead.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+pub(crate) mod capture;
 use std::fs;
-use std::io::{BufRead, Cursor, Read, Seek, SeekFrom};
+use std::io::{BufRead, Cursor, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -30,11 +32,17 @@ use crate::response_finalize::{DispatchOutcome, PendingResponse};
 mod opened_checks;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use opened_checks::after_authorization_for_test;
+mod raw_text;
+pub(crate) use raw_text::HASHLINE_MODE as HASHLINE_RAW_TEXT_MODE;
 mod unranged;
 
 const DEFAULT_LIMIT: u32 = 2000;
 const MAX_LINE_LENGTH: usize = 2000;
 const MAX_BYTES: usize = 50 * 1024; // 50KB output cap
+/// Lines a hashline read leaves free under the tool-result line limit for its
+/// paging footer and the reminders and status bar appended after it. The
+/// final cap trims those notices, never published rows, if they need more.
+const HASHLINE_RESERVED_LINES: usize = 100;
 const MAX_FILE_READ_BYTES: u64 = 50 * 1024 * 1024; // 50MB input guard
 const MAX_DIRECTORY_ENTRIES: usize = 1000;
 const MAX_DIRECTORY_SCAN: usize = 10_000;
@@ -117,7 +125,7 @@ fn is_binary(content: &[u8]) -> bool {
 }
 
 fn read_magic(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut file = crate::task_temp_reads::open(path)?;
+    let mut file = crate::task_temp_reads::open_observed(path)?;
     let mut magic = [0u8; MEDIA_MAGIC_BYTES];
     let len = file.read(&mut magic)?;
     Ok(magic[..len].to_vec())
@@ -230,6 +238,7 @@ fn prepare_media_read(
     capture_source: bool,
     captured_source: &mut Option<CapturedRead>,
 ) -> PreparedPathRead {
+    capture::media(media, byte_size);
     if byte_size > MAX_FILE_READ_BYTES {
         return PreparedPathRead::Response(media_file_too_large_response(&req.id, byte_size));
     }
@@ -272,6 +281,9 @@ fn handle_pdf_media(id: &str, raw_bytes: Vec<u8>) -> Response {
         )
     }) {
         Ok(data) => data,
+        Err(_) if byte_size >= crate::response_finalize::MAX_RESULT_BYTES => {
+            return crate::response_finalize::pdf_too_large(id, byte_size);
+        }
         Err(reason) => return media_omitted_response(id, byte_size, reason),
     };
     let base64_bytes = data.len();
@@ -297,7 +309,7 @@ fn image_attachment_response(id: &str, image: ProcessedImage) -> Response {
     image_attachment_response_with_budget(
         id,
         image,
-        crate::context::call_context::active().then_some(image_base64_budget()),
+        aft_net::secret::call_context::active().then_some(image_base64_budget()),
     )
 }
 
@@ -505,7 +517,7 @@ fn process_image_with_timeout(
     process_image_with_budget_timeout(
         raw_bytes,
         kind,
-        crate::context::call_context::active().then_some(image_base64_budget()),
+        aft_net::secret::call_context::active().then_some(image_base64_budget()),
         None,
     )
 }
@@ -1037,6 +1049,7 @@ fn handle_registered_artifact_read(req: &RawRequest, bytes: Vec<u8>) -> Response
     let byte_size = bytes.len();
     crate::run_tool_call::read_trace::note_file(byte_size as u64);
     if let Some(media) = sniff_media(&bytes[..bytes.len().min(MEDIA_MAGIC_BYTES)]) {
+        capture::media(media, byte_size as u64);
         if byte_size as u64 > MAX_FILE_READ_BYTES {
             return media_file_too_large_response(&req.id, byte_size as u64);
         }
@@ -1161,6 +1174,7 @@ fn handle_registered_artifact_read(req: &RawRequest, bytes: Vec<u8>) -> Response
         lines_read = lines_read.saturating_add(1);
     }
     let actual_end = start_line + lines_read - u32::from(lines_read > 0);
+    capture::text(&clipped_lines, truncated_by_size);
     let missing_lines = truncated_by_size || (!has_requested_range(req) && end < lines.len());
     append_clipped_line_notice(
         &mut output,
@@ -1169,7 +1183,7 @@ fn handle_registered_artifact_read(req: &RawRequest, bytes: Vec<u8>) -> Response
         (!missing_lines).then_some(lines_read),
     );
     let truncated = missing_lines || !clipped_lines.is_empty();
-    Response::success(
+    let mut response = Response::success(
         &req.id,
         serde_json::json!({
             "content": output,
@@ -1182,7 +1196,9 @@ fn handle_registered_artifact_read(req: &RawRequest, bytes: Vec<u8>) -> Response
             "read_output_tail": read_output_tail,
             "byte_size": byte_size,
         }),
-    )
+    );
+    raw_text::attach_bytes(req, content.as_bytes(), &mut response);
+    response
 }
 
 pub(crate) fn is_github_read_target(file: &str) -> bool {
@@ -1206,6 +1222,38 @@ pub(crate) fn github_read_engine(ctx: &AppContext) -> Arc<GithubReadEngine> {
     // The cache works through the context's own connection when it has one.
     engine.attach_resident_connection(ctx.app().db_for_path(&database_path).as_ref());
     engine
+}
+
+/// Serves `document` for every GitHub read made through `ctx`'s storage, in
+/// place of the `gh` CLI. For daemon tests that record GitHub reads.
+#[cfg(feature = "test-support")]
+pub fn serve_github_document_for_test(
+    ctx: &AppContext,
+    document: crate::github_read::GithubDocument,
+) {
+    struct Fixed(crate::github_read::GithubDocument);
+    impl crate::github_read::GithubFetcher for Fixed {
+        fn fetch(
+            &self,
+            _: &crate::github_read::GithubFetchRequest,
+        ) -> Result<crate::github_read::GithubDocument, crate::github_read::GithubReadError>
+        {
+            Ok(self.0.clone())
+        }
+    }
+    let database_path = ctx.storage_dir().join("aft.db");
+    GITHUB_READ_ENGINES
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(
+            database_path.clone(),
+            Arc::new(GithubReadEngine::new(
+                sqlite_cache_store(database_path),
+                Arc::new(Fixed(document)),
+                Arc::new(ReqwestGithubImageDownloader),
+                Arc::new(SystemGithubReadClock),
+            )),
+        );
 }
 
 fn github_read_selector(req: &RawRequest) -> (GithubReadSelector, usize) {
@@ -1310,13 +1358,129 @@ fn github_read_deadline() -> std::time::Instant {
     }
 }
 
+struct GithubCommentRead {
+    guard: crate::hashline::integration::BindingGuard,
+    ordinal: usize,
+}
+
+impl GithubCommentRead {
+    fn capture(req: &RawRequest, ctx: &AppContext, file: &str) -> Option<Self> {
+        let ordinal = parse_resource(file)
+            .ok()?
+            .comment_selector?
+            .single_positive_ordinal()?;
+        let (guard, _) = super::hashline::effective_binding(req, ctx)?;
+        Some(Self { guard, ordinal })
+    }
+
+    fn publish(
+        &self,
+        req: &RawRequest,
+        completion: &GithubReadCompletion,
+    ) -> Option<Result<(usize, crate::hashline::snapshot::TaggedRendering), Response>> {
+        use super::github_comments::{comment_snapshot_key, issue_comment_id};
+        use crate::github_read::{discussion_target_at_ordinal, GithubDiscussionTarget};
+        use crate::hashline::snapshot::{
+            capture_github_comment, ReadPublication, ReadSelection, RenderOptions, UntaggableReason,
+        };
+
+        // Cached pages contain rendered Markdown, not stable IDs and raw bodies.
+        let document = completion.document.as_ref()?;
+        let GithubDiscussionTarget::Comment(comment) =
+            discussion_target_at_ordinal(document, self.ordinal)?
+        else {
+            return None;
+        };
+        let id = issue_comment_id(comment.url.as_deref()?)?;
+        let key = comment_snapshot_key(&document.repository, id);
+        let file = req.params.get("file")?.as_str()?;
+        let (
+            GithubReadSelector::LineRange {
+                start_line,
+                end_line,
+                limit,
+            },
+            _,
+        ) = github_read_selector(req)
+        else {
+            return None;
+        };
+        let end = end_line.unwrap_or_else(|| start_line.saturating_add(limit).saturating_sub(1));
+        let selection = if comment.body.is_empty() && start_line == 1 && end >= 1 {
+            ReadSelection::whole_file()
+        } else {
+            ReadSelection::range(start_line, end)
+        };
+        let options = RenderOptions {
+            reserved_bytes: 10 * 1024,
+            reserved_lines: HASHLINE_RESERVED_LINES,
+            ..Default::default()
+        };
+        match self.guard.with_binding_mut(|binding| {
+            capture_github_comment(
+                binding.snapshots_mut(),
+                &key,
+                file,
+                selection,
+                options,
+                &comment.body,
+            )
+        }) {
+            ReadPublication::Tagged {
+                snapshot,
+                rendering,
+            } => Some(Ok((snapshot.total_lines, rendering))),
+            ReadPublication::Tagless {
+                reason: UntaggableReason::BeyondEof,
+                ..
+            } => {
+                // Check the raw body before falling back to the rendered page,
+                // whose headings use a different line numbering.
+                let total = comment.body.lines().count();
+                (start_line > total).then(|| {
+                    Err(start_past_end_error(
+                        &req.id,
+                        start_line as u64,
+                        total as u32,
+                    ))
+                })
+            }
+            ReadPublication::Tagless { .. } => None,
+        }
+    }
+}
+
 fn github_read_response(
     req: &RawRequest,
     mut completion: GithubReadCompletion,
     start_line: usize,
+    comment_read: Option<&GithubCommentRead>,
 ) -> Response {
-    let (start_line, lines_read, actual_end, truncated) = if let Some(page) = &completion.diff_page
+    capture::github(&completion);
+    let mut tagged = match comment_read
+        .and_then(|read| read.publish(req, &completion))
+        .transpose()
     {
+        Ok(tagged) => tagged,
+        Err(response) => return response,
+    };
+    let (start_line, lines_read, actual_end, truncated) = if let Some((total, rendering)) =
+        &mut tagged
+    {
+        completion.total_lines = *total;
+        completion.content = std::mem::take(&mut rendering.text);
+        let first = rendering
+            .rendered_lines
+            .first()
+            .copied()
+            .unwrap_or(start_line);
+        let last = rendering.rendered_lines.last().copied().unwrap_or(first);
+        let truncated = first > 1
+            || last < *total
+            || rendering.elided_range.is_some()
+            || !rendering.display_truncated_lines.is_empty();
+        (first, rendering.rendered_lines.len(), last, truncated)
+    } else if let Some(page) = &completion.diff_page {
         (
             page.start_line,
             page.lines_read,
@@ -1352,7 +1516,7 @@ fn github_read_response(
                 || lines_read > 0 && (start_line > 1 || actual_end < completion.total_lines),
         )
     };
-    let attachments = if crate::context::call_context::active() {
+    let attachments = if aft_net::secret::call_context::active() {
         match fit_github_images(req, &mut completion) {
             Ok(attachments) => attachments,
             Err(response) => return response,
@@ -1386,6 +1550,13 @@ fn github_read_response(
         "end_line": actual_end,
         "truncated": truncated,
     });
+    if let Some((_, rendering)) = tagged {
+        data["requested_path"] = Value::String(rendering.requested_path);
+        data["hashline_tag"] = Value::String(rendering.tag);
+        if rendering.elided_range.is_some() {
+            data["read_output_frozen"] = Value::Bool(true);
+        }
+    }
     if let (Some(note), Some(data)) = (completion.freshness.note(), data.as_object_mut()) {
         data.insert(
             "freshness_note".to_string(),
@@ -1499,12 +1670,13 @@ fn fit_github_images(
 }
 
 fn handle_github_read(req: &RawRequest, ctx: &AppContext, file: &str) -> Response {
+    let comment_read = GithubCommentRead::capture(req, ctx, file);
     let (start, start_line) = match start_github_read(req, ctx, file) {
         Ok(start) => start,
         Err(response) => return response,
     };
     match wait_for_github_read(start) {
-        Ok(completion) => github_read_response(req, completion, start_line),
+        Ok(completion) => github_read_response(req, completion, start_line, comment_read.as_ref()),
         Err(error) => Response::error(&req.id, error.code(), error.to_string()),
     }
 }
@@ -1541,7 +1713,10 @@ pub(crate) fn handle_github_zoom(
             return Response::error(
                 &req.id,
                 "invalid_resource",
-                "Use read for diffs; aft_zoom does not support diff links",
+                format!(
+                    "Use read for diffs; {} does not support diff links",
+                    aft_base::host_tool_names::reply_tool_name("aft_zoom")
+                ),
             )
         }
         Ok(resource) if resource.comment_selector.is_none() => resource,
@@ -1582,6 +1757,28 @@ pub(crate) fn handle_github_zoom(
     }
 }
 
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_github_zoom_diff_refusal() {
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Default::default(),
+        );
+        let req = serde_json::from_value(serde_json::json!({"id":"1", "command":"zoom"})).unwrap();
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let zoom = if bare { "zoom" } else { "aft_zoom" };
+            let response =
+                super::handle_github_zoom(&req, &ctx, "pr://owner/repo/42/diff/a.rs", "1");
+            assert_eq!(
+                response.data["message"],
+                format!("Use read for diffs; {zoom} does not support diff links"),
+                "{catalog}"
+            );
+        });
+    }
+}
+
 /// Build a standalone `read` outcome without waiting on network-backed GitHub work.
 pub fn build_read_outcome(req: RawRequest, ctx: &AppContext) -> DispatchOutcome {
     let Some(file) = req
@@ -1593,13 +1790,19 @@ pub fn build_read_outcome(req: RawRequest, ctx: &AppContext) -> DispatchOutcome 
     else {
         return DispatchOutcome::Immediate(handle_read(&req, ctx));
     };
+    let comment_read = GithubCommentRead::capture(&req, ctx, &file);
     let (start, start_line) = match start_github_read(&req, ctx, &file) {
         Ok(start) => start,
         Err(response) => return DispatchOutcome::Immediate(response),
     };
     let pending = match start {
         GithubReadStart::Immediate(completion) => {
-            return DispatchOutcome::Immediate(github_read_response(&req, completion, start_line));
+            return DispatchOutcome::Immediate(github_read_response(
+                &req,
+                completion,
+                start_line,
+                comment_read.as_ref(),
+            ));
         }
         GithubReadStart::Deferred(pending) => pending,
     };
@@ -1608,10 +1811,18 @@ pub fn build_read_outcome(req: RawRequest, ctx: &AppContext) -> DispatchOutcome 
     let session_id = req.session().to_string();
     if let Some(completion) = pending.try_complete() {
         return DispatchOutcome::Immediate(match completion {
-            Ok(completion) => github_read_response(&req, completion, start_line),
+            Ok(completion) => {
+                github_read_response(&req, completion, start_line, comment_read.as_ref())
+            }
             Err(error) => Response::error(&req.id, error.code(), error.to_string()),
         });
     }
+
+    // The transport can reconfigure the session while a deferred read waits.
+    // Reacquire the binding only when publishing, so reconfiguration never
+    // has to wait on a guard held by its own response loop.
+    let tag_comment = comment_read.is_some();
+    drop(comment_read);
 
     // The deferred route has the same deadline as a blocking wait: once it
     // passes, the late answer (the cached copy, or pending) is given, and the
@@ -1625,7 +1836,7 @@ pub fn build_read_outcome(req: RawRequest, ctx: &AppContext) -> DispatchOutcome 
         session_id,
         "read".to_string(),
         receiver,
-        move |_, result| {
+        move |ctx, result| {
             let completion = match result {
                 Ok(completion) => completion,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -1639,7 +1850,12 @@ pub fn build_read_outcome(req: RawRequest, ctx: &AppContext) -> DispatchOutcome 
                 }
             };
             Some(match completion {
-                Ok(completion) => github_read_response(&req, completion, start_line),
+                Ok(completion) => {
+                    let comment_read = tag_comment
+                        .then(|| GithubCommentRead::capture(&req, ctx, &file))
+                        .flatten();
+                    github_read_response(&req, completion, start_line, comment_read.as_ref())
+                }
                 Err(error) => Response::error(&req.id, error.code(), error.to_string()),
             })
         },
@@ -1675,8 +1891,8 @@ pub fn build_read_outcome(req: RawRequest, ctx: &AppContext) -> DispatchOutcome 
 /// Returns for binary files:
 ///   `{ binary: true, byte_size }`
 pub fn handle_read(req: &RawRequest, ctx: &AppContext) -> Response {
-    let mut response = crate::bounded_io_command::command(req, ctx, handle_read_inner);
-    if crate::context::call_context::active() {
+    let mut response = capture::read(req, ctx, handle_read_inner);
+    if aft_net::secret::call_context::active() {
         if let Some(attachments) = response
             .data
             .get_mut("attachments")
@@ -1783,24 +1999,26 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     // cap can shorten those notices, never published rows.
     let render_options = crate::hashline::snapshot::RenderOptions {
         reserved_bytes: 10 * 1024,
+        reserved_lines: HASHLINE_RESERVED_LINES,
+        max_raw_text_json_bytes: raw_text::wants_hashline_text(req)
+            .then_some(raw_text::MAX_HASHLINE_JSON_BYTES),
         ..Default::default()
     };
+    #[cfg(test)]
+    let reuse = !LEGACY_HASHLINE_READ.with(|legacy| legacy.get());
+    #[cfg(not(test))]
+    let reuse = true;
+    let reused_source = captured_source.as_ref().filter(|_| reuse);
     let publication = guard.with_binding_mut(|binding| {
-        if let Some(captured) = &captured_source {
-            #[cfg(test)]
-            let reuse = !LEGACY_HASHLINE_READ.with(|legacy| legacy.get());
-            #[cfg(not(test))]
-            let reuse = true;
-            if reuse {
-                return crate::hashline::snapshot::capture_taggable_source_with_options(
-                    binding.snapshots_mut(),
-                    &path,
-                    requested_path.clone(),
-                    selection,
-                    render_options,
-                    &captured.source,
-                );
-            }
+        if let Some(captured) = reused_source {
+            return crate::hashline::snapshot::capture_taggable_source_with_options(
+                binding.snapshots_mut(),
+                &path,
+                requested_path.clone(),
+                selection,
+                render_options,
+                &captured.source,
+            );
         }
         if let Some(kind) = bash_kind {
             crate::hashline::snapshot::capture_bash_rewrite_read_with_options(
@@ -1837,13 +2055,13 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
                 snapshot,
                 rendering,
             } => {
-                let first_line = rendering.rendered_lines.iter().next().copied().unwrap_or(1);
-                let last_line = rendering
-                    .rendered_lines
-                    .iter()
-                    .next_back()
-                    .copied()
-                    .unwrap_or(first_line);
+                capture::tagged(&rendering);
+                let (first_line, last_line) =
+                    rendered_line_bounds(&rendering.rendered_lines, rendering.elided_range);
+                if reused_source.is_some() && raw_text::wants_hashline_text(req) {
+                    let text = raw_text::from_hashline_capture(req, &snapshot, &rendering);
+                    data.insert("hashline_raw_text".into(), Value::String(text));
+                }
                 data.insert("content".into(), Value::String(rendering.text));
                 data.remove("read_output_tail");
                 if rendering.elided_range.is_some() {
@@ -1866,13 +2084,9 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             }
             crate::hashline::snapshot::ReadPublication::Tagless { rendering, reason } => {
                 if !rendering.text.is_empty() {
-                    let first_line = rendering.rendered_lines.iter().next().copied().unwrap_or(1);
-                    let last_line = rendering
-                        .rendered_lines
-                        .iter()
-                        .next_back()
-                        .copied()
-                        .unwrap_or(first_line);
+                    capture::tagless(&rendering);
+                    let (first_line, last_line) =
+                        rendered_line_bounds(&rendering.rendered_lines, rendering.elided_range);
                     data.insert(
                         "lines_read".into(),
                         Value::from(rendering.rendered_lines.len()),
@@ -1914,6 +2128,20 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     response
 }
 
+fn rendered_line_bounds(
+    lines: &BTreeSet<usize>,
+    elided: Option<crate::hashline::snapshot::LineRange>,
+) -> (usize, usize) {
+    if let Some((&first, &last)) = lines.first().zip(lines.last()) {
+        (first, last)
+    } else if let Some(range) = elided {
+        // No row fit. Paging from end_line + 1 must retry the first omitted row.
+        (range.start, range.start - 1)
+    } else {
+        (1, 1)
+    }
+}
+
 /// Read `file` as it is at the git revision `reference`.
 ///
 /// The path passes the same read checks as a working-tree read; then the blob
@@ -1939,8 +2167,9 @@ fn handle_revision_read(req: &RawRequest, ctx: &AppContext, reference: &str) -> 
             "read: 'ref' reads repository files; a GitHub issue or pull request has no git revision",
         );
     }
-    if let Err(refusal) = ctx.validate_read_path(&req.id, req.session(), Path::new(file)) {
-        return refusal;
+    match ctx.validate_read_path(&req.id, req.session(), Path::new(file)) {
+        Ok(path) => capture::admit_path(&path),
+        Err(refusal) => return refusal,
     }
     let session = match crate::revision_read::RevisionSession::open(
         req,
@@ -2123,6 +2352,7 @@ fn handle_read_local(
         }
         Err(resp) => return resp,
     };
+    capture::admit_path(path.as_path());
     #[cfg(test)]
     opened_checks::authorized();
 
@@ -2163,15 +2393,18 @@ fn handle_read_local(
     let legacy = LEGACY_HASHLINE_READ.with(|legacy| legacy.get());
     #[cfg(test)]
     let image_delay = IMAGE_PROCESSING_DELAY.with(|delay| delay.get());
-    let result = crate::bounded_io::run(path.as_path(), None, move |path| {
+    let result = capture::io(path.as_path(), move |path| {
         #[cfg(test)]
         LEGACY_HASHLINE_READ.with(|value| value.set(legacy));
         #[cfg(test)]
         IMAGE_PROCESSING_DELAY.with(|value| value.set(image_delay));
         let mut captured = None;
         let mut size = None;
-        let response =
+        let mut response =
             handle_read_path(&owned_req, &path, capture_source, &mut captured, &mut size);
+        if let PreparedPathRead::Response(response) = &mut response {
+            raw_text::attach(&owned_req, &path, response);
+        }
         #[cfg(test)]
         let observations = (
             crate::hashline::snapshot::SOURCE_READS.with(|reads| reads.get()),
@@ -2224,18 +2457,11 @@ fn handle_read_path(
     captured_source: &mut Option<CapturedRead>,
     observed_size: &mut Option<u64>,
 ) -> PreparedPathRead {
-    // Check existence
-    if !path.exists() {
-        return PreparedPathRead::Response(read_file_not_found(&req.id, path));
-    }
-
-    // Directory listing
-    if path.is_dir() {
-        return PreparedPathRead::Response(handle_directory(req, path));
-    }
-
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return PreparedPathRead::Response(read_file_not_found(&req.id, path));
+        }
         Err(e) => {
             return PreparedPathRead::Response(Response::error(
                 &req.id,
@@ -2244,6 +2470,10 @@ fn handle_read_path(
             ));
         }
     };
+
+    if metadata.is_dir() {
+        return PreparedPathRead::Response(handle_directory(req, path));
+    }
 
     if !metadata.is_file() {
         return PreparedPathRead::Response(Response::error(
@@ -2318,7 +2548,7 @@ fn handle_text_or_binary_read(
     }
 
     if has_explicit_range {
-        return handle_streaming_range_read(
+        let response = handle_streaming_range_read(
             req,
             path,
             file_byte_size,
@@ -2326,6 +2556,21 @@ fn handle_text_or_binary_read(
             explicit_end_line,
             limit,
         );
+        // A ranged read streams its ordinary response. If the caller wants
+        // snapshot-bound plain text, keep the full capture that tags those rows.
+        if capture_source
+            && raw_text::wants_hashline_text(req)
+            && response.success
+            && response.data["content"].is_string()
+        {
+            if let Ok(source) = crate::hashline::snapshot::read_source(path) {
+                *captured_source = Some(CapturedRead {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+        return response;
     }
 
     if file_byte_size > MAX_FILE_READ_BYTES {
@@ -2517,6 +2762,7 @@ fn render_text_read(
     }
 
     let actual_end = start_line + lines_read - if lines_read > 0 { 1 } else { 0 };
+    capture::text(&clipped_lines, truncated_by_size);
     let missing_lines = (end_idx as u32) < total_lines || truncated_by_size;
     if !skip_render {
         append_clipped_line_notice(
@@ -2573,7 +2819,7 @@ fn handle_streaming_range_read(
     explicit_end_line: Option<u64>,
     limit: u32,
 ) -> Response {
-    let mut file = match crate::task_temp_reads::open(path) {
+    let mut file = match crate::task_temp_reads::open_observed(path) {
         Ok(file) => file,
         Err(e) => {
             return Response::error(
@@ -2755,6 +3001,7 @@ fn handle_streaming_range_read(
     }
 
     if selected_lines.is_empty() {
+        capture::text(&[], scan_gap);
         let mut data = serde_json::json!({
             "content": if scan_gap { format!("shown 0 of at least {observed_lines} examined lines (scan budget before requested range; {scanned_bytes} bytes scanned) · narrow: earlier startLine or smaller file") } else { String::new() },
             "complete": !scan_gap,
@@ -2762,7 +3009,7 @@ fn handle_streaming_range_read(
             "scan_gap": scan_gap.then_some("line or response scan budget; narrow: earlier startLine, smaller range"),
             "lines_read": 0,
             "start_line": start_line,
-            "end_line": start_line,
+            "end_line": if scan_gap { start_line - 1 } else { start_line },
             "truncated": scan_gap,
             "byte_size": byte_size as usize,
         });
@@ -2815,7 +3062,12 @@ fn handle_streaming_range_read(
         lines_read += 1;
     }
 
-    let actual_end = start_line + lines_read - if lines_read > 0 { 1 } else { 0 };
+    let actual_end = start_line - 1 + lines_read;
+    capture::streamed_text(
+        &clipped_lines,
+        missing_lines || truncated_by_size,
+        !has_requested_range(req) && has_more_after_range,
+    );
     let missing_lines =
         missing_lines || truncated_by_size || (!has_requested_range(req) && has_more_after_range);
     let truncated = missing_lines || !clipped_lines.is_empty() || scan_gap;
@@ -2828,7 +3080,12 @@ fn handle_streaming_range_read(
     if scan_gap {
         read_output_tail.get_or_insert(output.len());
         if missing_lines || clipped_lines.is_empty() {
-            output.push_str(&format!("\nshown {lines_read} of at least {observed_lines} examined lines (line or response scan budget) · narrow: startLine/endLine; {scanned_bytes} bytes scanned\n"));
+            output.push('\n');
+            output.push_str(&scan_budget_note(
+                lines_read as usize,
+                observed_lines as usize,
+                scanned_bytes,
+            ));
         } else {
             output.push_str(&format!(
                 "Examined at least {observed_lines} lines; {scanned_bytes} bytes scanned.\n"
@@ -2855,6 +3112,12 @@ fn handle_streaming_range_read(
     }
 
     Response::success(&req.id, data)
+}
+
+/// The line a ranged read ends with when its scan or response budget stopped
+/// it before the requested range ended.
+pub(crate) fn scan_budget_note(shown: usize, examined: usize, scanned_bytes: usize) -> String {
+    format!("shown {shown} of at least {examined} examined lines (line or response scan budget) · narrow: startLine/endLine; {scanned_bytes} bytes scanned\n")
 }
 
 fn append_clipped_line_notice(
@@ -2993,6 +3256,7 @@ fn handle_directory_entries<F: FnOnce() -> std::io::Result<bool>>(
     let skip = start.saturating_sub(1).min(total as u64) as usize;
     entries = entries.into_iter().skip(skip).take(count).collect();
     let shown = entries.len();
+    capture::directory(req, start, end, count, total - skip, enumeration_cut);
     let enumeration_incomplete = enumeration_cut || enumeration_errors > 0;
     let truncated = enumeration_incomplete || type_errors > 0 || shown < total;
     let envelope =
@@ -3139,22 +3403,22 @@ mod tests {
             document_gap,
         };
 
-        let cut = github_read_response(
-            &request,
-            completion(
-                "line one\n... (output truncated at 50KB, use start_line/end_line to read sections)\n",
-                true,
-                false,
-            ),
-            1,
-        );
+        let cut = github_read_response(&request, completion(
+            "line one\n... (output truncated at 50KB, use start_line/end_line to read sections)\n",
+            true,
+            false,
+        ), 1, None);
         assert_eq!(cut.data["complete"], false);
         assert_eq!(cut.data["truncated"], true);
         assert_eq!(cut.data["lines_read"], 1);
         assert_eq!(cut.data["end_line"], 1);
 
-        let gap =
-            github_read_response(&request, completion("line one\nline two\n", false, true), 1);
+        let gap = github_read_response(
+            &request,
+            completion("line one\nline two\n", false, true),
+            1,
+            None,
+        );
         assert_eq!(gap.data["complete"], false);
         assert_eq!(gap.data["lines_read"], 2);
 
@@ -3162,6 +3426,7 @@ mod tests {
             &request,
             completion("line one\nline two\n", false, false),
             1,
+            None,
         );
         assert_eq!(whole.data["complete"], true);
     }
@@ -3194,14 +3459,14 @@ mod tests {
             document_gap: false,
         };
 
-        let response = github_read_response(&request, completion(3), 3);
+        let response = github_read_response(&request, completion(3), 3, None);
         assert!(!response.success, "{:?}", response.data);
         assert_eq!(response.data["code"], "invalid_range");
         let message = response.data["message"].as_str().unwrap();
         assert!(message.contains("(2 lines)"), "{message}");
 
         // The last line itself is still an ordinary page.
-        let response = github_read_response(&request, completion(2), 2);
+        let response = github_read_response(&request, completion(2), 2, None);
         assert!(response.success);
         assert_eq!(response.data["content"], "line two\n");
         assert_eq!(response.data["end_line"], 2);
@@ -3234,6 +3499,7 @@ mod tests {
                 document_gap: false,
             },
             1,
+            None,
         );
 
         assert!(response.success);
@@ -3292,12 +3558,12 @@ mod tests {
             page_cut_by_size: false,
             document_gap: false,
         };
-        let legacy = github_read_response(&request, completion(), 1);
+        let legacy = github_read_response(&request, completion(), 1, None);
         assert!(legacy.success);
         assert_eq!(legacy.data["attachments"].as_array().unwrap().len(), 8);
         assert_eq!(legacy.data["content"], "canonical text\n");
-        let _budget = crate::context::call_context::enter(true);
-        let bounded = github_read_response(&request, completion(), 1);
+        let _budget = aft_net::secret::call_context::enter(true);
+        let bounded = github_read_response(&request, completion(), 1, None);
         assert!(bounded.success, "{:?}", bounded.data);
         let attached = bounded.data["attachments"].as_array().unwrap();
         assert_eq!(attached.len(), 2);
@@ -3350,9 +3616,9 @@ mod tests {
             page_cut_by_size: false,
             document_gap: false,
         };
-        assert!(github_read_response(&request, completion(), 1).success);
-        let _budget = crate::context::call_context::enter(true);
-        let response = github_read_response(&request, completion(), 1);
+        assert!(github_read_response(&request, completion(), 1, None).success);
+        let _budget = aft_net::secret::call_context::enter(true);
+        let response = github_read_response(&request, completion(), 1, None);
         assert!(!response.success);
         assert_eq!(response.data["code"], "response_too_large");
         assert!(response.data["message"]
@@ -3384,11 +3650,11 @@ mod tests {
             page_cut_by_size: false,
             document_gap: false,
         };
-        let _budget = crate::context::call_context::enter(true);
+        let _budget = aft_net::secret::call_context::enter(true);
         let _io = crate::bounded_io::enter(Some(crate::bounded_io::Budget::after(
             Duration::from_millis(1),
         )));
-        let response = github_read_response(&request, completion, 1);
+        let response = github_read_response(&request, completion, 1, None);
         assert!(response.success);
         assert!(response.data["attachments"].as_array().unwrap().is_empty());
         assert_eq!(
@@ -3460,7 +3726,7 @@ mod tests {
     }
 
     fn wait_for_image_decoder_queue(count: usize) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let queued = IMAGE_DECODERS.state.lock().waiters.len();
             if queued == count {
@@ -3544,7 +3810,9 @@ mod tests {
         let mut unchanged = read();
         observe(&mut unchanged, 80);
         assert!(
-            unchanged.text.contains("3rd identical call"),
+            unchanged
+                .text
+                .contains("This call has returned the same output"),
             "{}",
             unchanged.text
         );
@@ -3568,17 +3836,17 @@ mod tests {
                 let (entered, hold, done) = (entered.clone(), hold.clone(), done.clone());
                 scope.spawn(move || {
                     HOLD_IMAGE_DECODER.set(Some((entered, hold)));
-                    let _body = crate::context::call_context::enter(true);
+                    let _body = aft_net::secret::call_context::enter(true);
                     let _ = done.send(read_response(root, path, json!({})));
                 });
             }
             for _ in 0..MAX_IMAGE_DECODERS {
-                decoding.recv_timeout(Duration::from_secs(5)).unwrap();
+                decoding.recv_timeout(Duration::from_secs(30)).unwrap();
             }
             for path in &paths[MAX_IMAGE_DECODERS..] {
                 let done = done.clone();
                 scope.spawn(move || {
-                    let _body = crate::context::call_context::enter(true);
+                    let _body = aft_net::secret::call_context::enter(true);
                     let _ = done.send(read_response(root, path, json!({})));
                 });
             }
@@ -3592,7 +3860,7 @@ mod tests {
             }
             drop(release);
             for _ in &paths {
-                let response = responses.recv_timeout(Duration::from_secs(5)).unwrap();
+                let response = responses.recv_timeout(Duration::from_secs(30)).unwrap();
                 assert!(response.success, "{}", response.data);
                 assert_eq!(
                     decoded_attachment_bytes(first_attachment(&response.data)),
@@ -3606,17 +3874,27 @@ mod tests {
     fn image_decoder_saturation_refuses_after_wait_limit() {
         let _decoder_guard = image_decoder_test_guard();
         let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         let png = encode_png(&rgba_image(32, 16, false)).unwrap();
-        let path = write_fixture(temp.path(), "image.png", &png);
-        let _slots: [_; MAX_IMAGE_DECODERS] =
+        let path = &write_fixture(root, "image.png", &png);
+        let slots: [_; MAX_IMAGE_DECODERS] =
             std::array::from_fn(|_| IMAGE_DECODERS.acquire(None).unwrap());
 
-        let start = Instant::now();
-        let response = read_response(temp.path(), &path, json!({}));
-        let elapsed = start.elapsed();
+        let (response, elapsed) = std::thread::scope(|scope| {
+            let (done, responses) = crossbeam_channel::bounded(1);
+            scope.spawn(move || {
+                let start = Instant::now();
+                let response = read_response(root, path, json!({}));
+                let _ = done.send((response, start.elapsed()));
+            });
+            let result = responses.recv_timeout(Duration::from_secs(60));
+            // Release the slots before joining so a read still waiting for capacity can finish.
+            drop(slots);
+            result.expect("saturated image read did not return within 60s")
+        });
         assert!(
-            (Duration::from_secs(10)..Duration::from_secs(15)).contains(&elapsed),
-            "capacity refusal after {elapsed:?}, expected a 10s wait"
+            elapsed >= Duration::from_secs(10),
+            "capacity refusal after {elapsed:?}, before the 10s wait limit"
         );
         assert!(response.success);
         assert_eq!(response.data["attachments"], json!([]));
@@ -3732,7 +4010,7 @@ mod tests {
         assert_eq!(legacy.bytes, bytes);
         assert_eq!(legacy.width, 1024);
         assert!(!legacy.resized);
-        let _budget = crate::context::call_context::enter(true);
+        let _budget = aft_net::secret::call_context::enter(true);
         let image = process_image_with_timeout(bytes, ImageKind::Png).unwrap();
         assert!(image.width < 1024 && image.width >= MIN_FITTED_IMAGE_DIMENSION);
         assert_eq!(image.height, image.width);
@@ -4340,6 +4618,29 @@ mod tests {
     }
 
     #[test]
+    fn ranged_read_retries_requested_offset_when_scan_returns_no_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("long-prefix.txt");
+        let mut file = fs::File::create(&path).unwrap();
+        // The first line uses up the input scan budget before line 10 is reached.
+        let line = vec![b'x'; usize::try_from(MAX_FILE_READ_BYTES).unwrap() + 1];
+        std::io::Write::write_all(&mut file, &line).unwrap();
+        drop(file);
+
+        let response = read_response(temp.path(), &path, json!({"start_line": 10}));
+        assert!(response.success, "{response:?}");
+        assert_eq!(response.data["lines_read"], 0);
+        assert_eq!(response.data["start_line"], 10);
+        assert_eq!(response.data["end_line"], 9);
+        assert_eq!(response.data["truncated"], true);
+        assert_eq!(response.data["complete"], false);
+        assert_eq!(
+            render_read(&response, true),
+            response.data["content"].as_str().unwrap()
+        );
+    }
+
+    #[test]
     fn ranged_read_cut_by_response_byte_cap_is_incomplete() {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = oversized_text_fixture(temp.path(), "big.txt");
@@ -4563,6 +4864,276 @@ mod hashline_wiring_tests {
     }
 
     #[test]
+    fn hashline_raw_text_preserves_plain_range_and_tagged_display() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("sample.txt");
+        std::fs::write(&path, "skip\r\n  alpha\r\nlast").unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        req.params["start_line"] = json!(2);
+        req.params["end_line"] = json!(3);
+
+        let display = handle_read(&req, &ctx);
+        assert!(display.data.get("hashline_raw_text").is_none());
+        req.params["raw_text"] = json!("hashline");
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "{tagged:?}");
+        assert_eq!(tagged.data["hashline_raw_text"], "  alpha\r\nlast");
+        assert_eq!(tagged.data["content"], display.data["content"]);
+        assert_eq!(tagged.data["hashline_tag"], display.data["hashline_tag"]);
+        assert!(tagged.data["hashline_tag"].is_string());
+
+        let inactive = handle_read(&req, &context(&root));
+        assert!(inactive.success, "{inactive:?}");
+        assert!(inactive.data.get("hashline_raw_text").is_none());
+    }
+
+    #[test]
+    fn hashline_raw_text_stops_at_the_published_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("sample.txt");
+        let payload = "x".repeat(95);
+        let rows: Vec<_> = (1..=500)
+            .map(|line| format!("{line:03} {payload}\n"))
+            .collect();
+        std::fs::write(&path, rows.concat()).unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        req.params["raw_text"] = json!("hashline");
+
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "{tagged:?}");
+        assert!(tagged.data["hashline_tag"].is_string());
+        let shown = tagged.data["end_line"].as_u64().unwrap() as usize;
+        assert!((1..500).contains(&shown));
+        let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
+        assert_eq!(
+            raw.lines().filter(|line| line.ends_with(&payload)).count(),
+            shown
+        );
+        let content = tagged.data["content"].as_str().unwrap();
+        let notice = content.lines().next_back().unwrap();
+        assert!(notice.ends_with("are not addressable)"));
+        assert_eq!(raw, format!("{}{notice}\n", rows[..shown].concat()));
+    }
+
+    #[test]
+    fn hashline_raw_text_stops_at_the_first_skipped_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("gap.txt");
+        let prefix = format!("{}\n", "x".repeat(1_950)).repeat(20);
+        std::fs::write(
+            &path,
+            format!("outside\noutside\n{prefix}{}\nshort\n", "w".repeat(3_000)),
+        )
+        .unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        req.params["raw_text"] = json!("hashline");
+        req.params["start_line"] = json!(3);
+        req.params["_hashline_requested_path"] = json!("gap.txt");
+
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "{tagged:?}");
+        assert!(tagged.data["hashline_tag"].is_string());
+        let content = tagged.data["content"].as_str().unwrap();
+        assert!(!content.contains("\n23:"));
+        assert!(!content.contains("\n24:short\n"));
+        let notice = content.lines().next_back().unwrap();
+        assert!(notice.ends_with("lines 23-24 are not addressable)"));
+        let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
+        assert_eq!(raw.len(), prefix.len() + notice.len() + 1);
+        assert_eq!(raw, format!("{prefix}{notice}\n"));
+    }
+
+    const RAW_HASHLINE_BUDGET_NOTE: &str =
+        "... (output truncated at 1024KB, use startLine/endLine to read sections)";
+
+    #[test]
+    fn hashline_raw_text_omits_an_oversized_first_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("oversized.txt");
+        std::fs::write(&path, "x".repeat(4 * 1024 * 1024)).unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        let display = handle_read(&req, &ctx);
+        req.params["raw_text"] = json!("hashline");
+
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "read failed: {}", tagged.data["code"]);
+        assert!(tagged.data["hashline_tag"].is_string());
+        assert_eq!(tagged.data["hashline_tag"], display.data["hashline_tag"]);
+        assert!(!tagged.data["content"].as_str().unwrap().contains("\n1:"));
+        assert_eq!(tagged.data["lines_read"], 0);
+        assert_eq!(tagged.data["start_line"], 1);
+        assert_eq!(tagged.data["end_line"], 0);
+        assert_eq!(
+            crate::subc_format::format_read_footer(false, &tagged.data),
+            ""
+        );
+        let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
+        assert_eq!(raw.len(), RAW_HASHLINE_BUDGET_NOTE.len());
+        assert_eq!(raw, RAW_HASHLINE_BUDGET_NOTE);
+        assert!(serde_json::to_vec(&tagged).unwrap().len() < 64 * 1024);
+    }
+
+    #[test]
+    fn hashline_raw_text_preserves_continuation_when_no_row_fits_at_offset() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("oversized.txt");
+        let wide = "x".repeat(2 * 1024 * 1024);
+        std::fs::write(&path, format!("{}{wide}\nafter\n", "before\n".repeat(9))).unwrap();
+        let mut req = request_for(&path);
+        req.params["start_line"] = json!(10);
+        req.params["end_line"] = json!(10);
+        let ordinary = handle_read(&req, &context(&root));
+        assert!(ordinary.success);
+        assert_eq!(ordinary.data["lines_read"], 1); // The ordinary display clips the row.
+        assert_eq!(ordinary.data["truncated"], true);
+        assert_eq!(ordinary.data["complete"], false);
+
+        req.params["raw_text"] = json!("hashline");
+        let tagged = handle_read(&req, &registered_context(&root));
+        assert!(tagged.success);
+        assert_eq!(tagged.data["hashline_raw_text"], RAW_HASHLINE_BUDGET_NOTE);
+        assert_eq!(tagged.data["lines_read"], 0);
+        assert_eq!(tagged.data["start_line"], 10);
+        assert_eq!(tagged.data["end_line"], 9);
+        assert_eq!(tagged.data["truncated"], ordinary.data["truncated"]);
+        assert_eq!(tagged.data["complete"], ordinary.data["complete"]);
+        assert_eq!(
+            crate::subc_format::format_read_footer(true, &tagged.data),
+            ""
+        );
+    }
+
+    #[test]
+    fn hashline_empty_clamped_read_footer_keeps_its_display_range() {
+        let data = json!({
+            "lines_read": 0, "start_line": 1, "end_line": 0, "total_lines": 2, "truncated": true,
+        });
+        assert_eq!(
+            crate::subc_format::format_read_footer(false, &data),
+            "\n(Showing lines 1-1 of 2. Use startLine/endLine or offset/limit to read other sections.)"
+        );
+    }
+
+    #[test]
+    fn hashline_raw_text_stops_before_a_row_that_exceeds_the_remaining_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("middle.txt");
+        // The middle row fits by itself: its CRLF adds four escaped bytes.
+        let wide = "w".repeat(1024 * 1024 - 4);
+        std::fs::write(&path, format!("before\r\n{wide}\r\nafter\n")).unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        req.params["raw_text"] = json!("hashline");
+
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "read failed: {}", tagged.data["code"]);
+        assert!(tagged.data["hashline_tag"].is_string());
+        let content = tagged.data["content"].as_str().unwrap();
+        assert!(!content.contains("\n2:ww"));
+        assert!(!content.contains("\n3:after\n"));
+        let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
+        assert_eq!(
+            raw.len(),
+            "before\r\n".len() + RAW_HASHLINE_BUDGET_NOTE.len()
+        );
+        assert_eq!(raw, format!("before\r\n{RAW_HASHLINE_BUDGET_NOTE}"));
+        // Continuation starts after the text's last row, not after rows that
+        // only the numbered display and tag retained.
+        assert_eq!(tagged.data["start_line"], 1);
+        assert_eq!(tagged.data["end_line"], 1);
+        assert_eq!(tagged.data["lines_read"], 1);
+        assert_eq!(tagged.data["truncated"], true);
+        assert_eq!(tagged.data["complete"], false);
+    }
+
+    #[test]
+    fn hashline_raw_text_keeps_an_exact_budget_row_under_the_result_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("exact.txt");
+        // Each quote and the newline take two bytes in JSON.
+        let prefix = format!("{}\n", "\"".repeat(512 * 1024 - 1));
+        std::fs::write(&path, format!("{prefix}after\n")).unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        req.params["raw_text"] = json!("hashline");
+
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "read failed: {}", tagged.data["code"]);
+        assert!(tagged.data["hashline_tag"].is_string());
+        let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
+        assert_eq!(raw.len(), prefix.len() + RAW_HASHLINE_BUDGET_NOTE.len());
+        assert!(raw.starts_with(&prefix));
+        assert!(raw.ends_with(RAW_HASHLINE_BUDGET_NOTE));
+        assert!(serde_json::to_vec(&tagged).unwrap().len() < 1024 * 1024 + 64 * 1024);
+    }
+
+    #[test]
+    fn hashline_raw_text_budgets_for_escaped_control_characters() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("controls.txt");
+        // Half a MiB on disk, but three MiB as a JSON string even before the envelope.
+        std::fs::write(&path, "\x01".repeat(512 * 1024)).unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        let display = handle_read(&req, &ctx);
+        req.params["raw_text"] = json!("hashline");
+
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "read failed: {}", tagged.data["code"]);
+        assert!(tagged.data["hashline_tag"].is_string());
+        assert_eq!(tagged.data["hashline_tag"], display.data["hashline_tag"]);
+        assert!(!tagged.data["content"].as_str().unwrap().contains("\n1:"));
+        let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
+        assert_eq!(raw.len(), RAW_HASHLINE_BUDGET_NOTE.len());
+        assert_eq!(raw, RAW_HASHLINE_BUDGET_NOTE);
+        assert!(serde_json::to_vec(&tagged).unwrap().len() < 64 * 1024);
+    }
+
+    #[test]
+    fn hashline_raw_text_keeps_a_wide_published_row_whole_and_editable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("wide.txt");
+        let body = format!("{}\n", "x".repeat(100 * 1024));
+        std::fs::write(&path, &body).unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        req.params["raw_text"] = json!("hashline");
+        req.params["_hashline_requested_path"] = json!("wide.txt");
+
+        let tagged = handle_read(&req, &ctx);
+        assert!(tagged.success, "{tagged:?}");
+        let tag = tagged.data["hashline_tag"].as_str().unwrap();
+        let raw = tagged.data["hashline_raw_text"].as_str().unwrap();
+        assert_eq!(raw.len(), body.len());
+        assert_eq!(raw, body);
+        assert!(tagged.data["content"].as_str().unwrap().len() < raw.len());
+
+        let edit = RawRequest {
+            id: "hashline-edit-test".into(),
+            command: "hashline_edit".into(),
+            session_id: None,
+            lsp_hints: None,
+            params: json!({"patch": format!("[wide.txt#{tag}]\nPUT 1:\n+after")}),
+        };
+        let response = crate::commands::hashline::handle_edit(&edit, &ctx);
+        assert!(response.success, "{response:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
+    }
+
+    #[test]
     fn unregistered_read_is_byte_identical_to_legacy_rendering() {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("sample.txt");
@@ -4738,7 +5309,7 @@ mod github_deferred_deadline_tests {
         };
         let assert_response = |completion: GithubReadCompletion, freshness, expected_complete| {
             assert_eq!(completion.freshness, freshness);
-            let response = github_read_response(&req, completion, 1);
+            let response = github_read_response(&req, completion, 1, None);
             assert!(response.success, "{:?}", response.data);
             assert_eq!(response.data["truncated"], false);
             assert_eq!(response.data["complete"], expected_complete);

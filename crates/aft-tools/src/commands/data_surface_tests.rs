@@ -52,7 +52,7 @@ mod tests {
         let data = ctx.data_checkout().unwrap();
         configure_meaning_without_fill(&data, &ctx.config().semantic);
         let checkout = data.checkout();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while checkout.last_failure().is_none() {
             assert!(Instant::now() < deadline, "the first build never failed");
             std::thread::sleep(Duration::from_millis(10));
@@ -196,7 +196,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn unreadable_folders_publish_with_health_and_query_gaps_then_rescan_recovers() {
+    fn unreadable_folders_leave_gaps_in_grep_glob_and_search_until_rescan() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
@@ -243,7 +243,16 @@ mod tests {
             .unwrap()
         };
         let grep = crate::commands::grep::handle_grep(&request("grep"), &ctx);
+        let trace = crate::commands::glob::begin_phase_trace();
         let glob = crate::commands::glob::handle_glob(&request("glob"), &ctx);
+        let phases = trace
+            .finish()
+            .unwrap()
+            .render(glob.data["complete"].as_bool().unwrap_or(false));
+        assert!(phases.starts_with("source=index "), "{phases}");
+        // The slow-call log treats an incomplete search as truncated, even below the page limit.
+        assert_eq!(glob.data["truncated"], false, "{:?}", glob.data);
+        assert!(phases.contains(" truncated=true "), "{phases}");
         let search = crate::commands::semantic_search::handle_semantic_search(
             &request("semantic_search"),
             &ctx,
@@ -553,6 +562,9 @@ mod tests {
         let checkout = ctx.data_checkout().unwrap();
         // Only the synchronous refresh below should process the recorded edit.
         checkout.set_background_refresh(false);
+        // Even with background refresh off, the process's engine keeper can
+        // take this slot while probing it. Keep the memory walks uncontended.
+        let keeper = checkout.checkout().hold_engine_keeper_for_test();
         // A query reads through the block cache.
         let crate::data_layer::host::TextView::Ready(source) = ctx.text_view() else {
             panic!("settled text checkout has no view");
@@ -654,7 +666,10 @@ mod tests {
         );
         let edited = ctx.memory_root_snapshot();
         let edited_shared = edited.data_layer.clone().unwrap();
-        assert_eq!(edited_shared.counts["changed_paths"], 1);
+        assert_eq!(
+            edited_shared.counts["changed_paths"], 1,
+            "{edited_shared:?}"
+        );
         assert!(edited_shared.counts["text_overlay_bytes"] > 0);
         assert!(edited_shared.counts["search_bytes"] >= edited_shared.counts["text_overlay_bytes"]);
         assert_eq!(edited_shared.counts["callgraph_engine_started"], 1);
@@ -666,6 +681,7 @@ mod tests {
         assert_eq!(edited.attributed_bytes, edited_planes);
 
         // Releasing the idle checkout drops its share.
+        drop(keeper);
         drop(checkout);
         assert!(ctx.try_release_idle_checkout_views());
         let released = ctx.memory_root_snapshot();

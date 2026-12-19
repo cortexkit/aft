@@ -19,6 +19,7 @@ use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::initialize_cancellation::InitializeCancellation;
 use crate::lsp::registry::ServerKind;
 
 mod process_group;
@@ -88,6 +89,7 @@ pub struct LspChildHealth {
 #[derive(Clone, Debug, Default)]
 struct TrackedChild {
     process: TrackedProcess,
+    initialize_cancellation: Option<Arc<InitializeCancellation>>,
     /// Keep a detached child's slot until its tracked process disappears.
     _capacity_slot: Option<Arc<super::manager::ServerCapacitySlot>>,
     health_probe: Arc<health_probes::HealthProbeCache>,
@@ -158,6 +160,7 @@ impl LspChildRegistry {
                 pid,
                 TrackedChild {
                     process: TrackedProcess::new(pid, kind),
+                    initialize_cancellation: None,
                     _capacity_slot: None,
                     health_probe: Arc::default(),
                     root: root.map(Path::to_path_buf),
@@ -184,8 +187,15 @@ impl LspChildRegistry {
         command: &mut Command,
         root: Option<&Path>,
     ) -> io::Result<Child> {
-        self.spawn_tracked_child(command, root, None, None)
-            .map(|(child, _)| child)
+        self.spawn_tracked_child(
+            command,
+            root,
+            None,
+            None,
+            #[cfg(windows)]
+            false,
+        )
+        .map(|(child, _)| child)
     }
 
     /// Spawn and register a child with reclaim-marker root plus server identity.
@@ -195,13 +205,19 @@ impl LspChildRegistry {
         root: Option<&Path>,
         server_root: Option<&Path>,
         kind: Option<&ServerKind>,
+        #[cfg(windows)] biome_launcher: bool,
     ) -> io::Result<(Child, TrackedProcess)> {
         let mut children = self
             .inner
             .lock()
             .map_err(|_| io::Error::other("LSP child registry mutex poisoned"))?;
         let child = command.spawn_locked()?;
-        let process = TrackedProcess::new(child.id(), kind);
+        let process = TrackedProcess::from_spawned(
+            &child,
+            kind,
+            #[cfg(windows)]
+            biome_launcher,
+        );
         // The caller is about to wrap this child in an `LspClient`. Until it
         // calls `mark_client_live`, the child must not look like an orphan:
         // a maintenance sweep blocked on this lock during the fork would
@@ -211,6 +227,7 @@ impl LspChildRegistry {
             child.id(),
             TrackedChild {
                 process: process.clone(),
+                initialize_cancellation: None,
                 _capacity_slot: None,
                 health_probe: Arc::default(),
                 root: root.map(Path::to_path_buf),
@@ -235,6 +252,21 @@ impl LspChildRegistry {
                 .filter(|child| child.process.same_entry(process))
             {
                 child._capacity_slot = Some(slot);
+            }
+        }
+    }
+
+    pub(super) fn set_initialize_cancellation(
+        &self,
+        process: &TrackedProcess,
+        cancellation: Option<Arc<InitializeCancellation>>,
+    ) {
+        if let Ok(mut children) = self.inner.lock() {
+            if let Some(child) = children
+                .get_mut(&process.pid())
+                .filter(|child| child.process.same_entry(process))
+            {
+                child.initialize_cancellation = cancellation;
             }
         }
     }
@@ -367,6 +399,22 @@ impl LspChildRegistry {
         self.tracked_children()
             .into_iter()
             .map(|(_, child)| child.process)
+            .collect()
+    }
+
+    /// Shorten startup waits, including workers detached when their workspace root was released.
+    pub(super) fn tracked_processes_for_exit(
+        &self,
+        initialize_cutoff: Instant,
+    ) -> Vec<TrackedProcess> {
+        self.tracked_children()
+            .into_iter()
+            .map(|(_, child)| {
+                if let Some(cancellation) = child.initialize_cancellation {
+                    cancellation.cancel(Some(initialize_cutoff));
+                }
+                child.process
+            })
             .collect()
     }
 
@@ -577,15 +625,25 @@ impl LspChildRegistry {
             .count()
     }
 
-    /// Windows fallback: best-effort kill via `taskkill /F /T`. The `/T`
-    /// flag kills the entire process tree (Windows analogue of process
-    /// groups). Not technically async-signal-safe but Windows doesn't
-    /// deliver signals the same way.
+    /// On Windows, signal only Biome's owned child and don't count a launcher
+    /// as the proxy. Use `taskkill /F /T` only for other servers.
     #[cfg(not(unix))]
     pub fn kill_all(&self) -> usize {
-        let pids = self.pids();
         let mut killed = 0;
-        for pid in pids {
+        for process in self.tracked_processes() {
+            #[cfg(windows)]
+            if process.is_windows_biome() {
+                if self.update_process(&process, GroupSignal::Kill, |_| true)
+                    == GroupOutcome::Signalled
+                {
+                    killed += 1;
+                }
+                if let Some(error) = process.proxy_launcher_reap_error() {
+                    crate::slog_warn!("{error}");
+                }
+                continue;
+            }
+            let pid = process.pid();
             if std::process::Command::new("taskkill")
                 .args(["/F", "/T", "/PID", &pid.to_string()])
                 .status_locked()
@@ -944,7 +1002,7 @@ mod tests {
         let now = Instant::now();
         let reaped = registry.reap_orphans_at(now);
         let tracked = registry.pids();
-        let grace = aft_base::process::TERMINATE_GRACE;
+        let grace = crate::process::TERMINATE_GRACE;
         let during_grace = registry.reap_orphans_at(now + grace / 2);
         let before_wait = registry.reap_orphans_at(now + grace);
         // Close stdin even on a missed escalation so the fixture always exits.

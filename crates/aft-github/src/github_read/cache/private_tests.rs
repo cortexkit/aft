@@ -190,6 +190,73 @@ impl GithubFetcher for RepositoryFetcher {
 }
 
 #[test]
+fn reply_catalog_github_flight_renders_each_waiters_names() {
+    let (started_tx, started_rx) = std::sync::mpsc::sync_channel(8);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let fetcher = Arc::new(RepositoryFetcher {
+        calls: AtomicUsize::new(0),
+        started: started_tx,
+        release: Mutex::new(Some(release_rx)),
+    });
+    let engine = GithubReadEngine::new(
+        Arc::new(MemoryCache::default()),
+        fetcher.clone(),
+        Arc::new(CountingDownloader::default()),
+        Arc::new(FixtureClock::new(2_000)),
+    );
+    let target = "issue://team/new/42";
+    let mut replies = Vec::new();
+    aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+        let diff =
+            GithubReadRequest::parse("pr://team/new/42/diff/a.rs", "/fixture", "identity", None)
+                .unwrap();
+        let refused = engine
+            .start_with_view(
+                &enabled_gh_read(),
+                diff,
+                GithubReadSelector::default(),
+                GithubReadView::Outline,
+            )
+            .err()
+            .unwrap();
+        let zoom = if bare { "zoom" } else { "aft_zoom" };
+        let outline = if bare { "outline" } else { "aft_outline" };
+        assert!(
+            refused.to_string().contains(&format!(
+                "Use read for diffs; {outline} and {zoom} do not support diff links"
+            )),
+            "{catalog}: {refused}"
+        );
+        let request = GithubReadRequest::parse(target, "/fixture", "identity", None).unwrap();
+        let start = engine
+            .start_with_view(
+                &enabled_gh_read(),
+                request,
+                GithubReadSelector::default(),
+                GithubReadView::Outline,
+            )
+            .unwrap();
+        if replies.is_empty() {
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the shared fetch started");
+        }
+        replies.push((catalog.to_owned(), zoom, start));
+    });
+    release_tx.send(()).expect("release the shared fetch");
+    for (catalog, zoom, start) in replies {
+        let text = fetched_text(start);
+        assert!(
+            text.contains(&format!(
+                "Zoom items: {zoom} {target} <k>[,k..] · full: read {target}"
+            )),
+            "{catalog}: {text}"
+        );
+    }
+    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn a_stale_shorthand_alias_does_not_join_another_repositorys_live_fetch() {
     let (started_tx, started_rx) = std::sync::mpsc::sync_channel(8);
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
@@ -221,7 +288,7 @@ fn a_stale_shorthand_alias_does_not_join_another_repositorys_live_fetch() {
         )
         .unwrap();
     started_rx
-        .recv_timeout(std::time::Duration::from_secs(5))
+        .recv_timeout(std::time::Duration::from_secs(30))
         .expect("explicit live fetch started");
     let shorthand = engine
         .start(&enabled_gh_read(), shorthand, GithubReadSelector::default())

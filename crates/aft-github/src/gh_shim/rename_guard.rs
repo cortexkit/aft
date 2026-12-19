@@ -1,5 +1,4 @@
 use super::{executing_image, resolve_real_gh, RefusalCode};
-use crate::process_spawn::CommandExt as _;
 use serde_json::Value;
 use std::ffi::OsString;
 use std::io::Read;
@@ -295,6 +294,7 @@ pub(super) fn read_preflight_gh(
     deadline: Instant,
     cap: u64,
 ) -> Result<String, String> {
+    super::native_guard::check_host()?;
     #[cfg(test)]
     if let Some(runner) = TEST_PREFLIGHT_RUNNER.with(std::cell::Cell::get) {
         TEST_PREFLIGHT_CALLS.with(|calls| calls.set(calls.get() + 1));
@@ -318,15 +318,18 @@ fn read_gh_after_spawn(
     after_spawn: impl FnOnce() -> Result<(), String>,
     deadline: impl FnOnce() -> Instant,
 ) -> Result<String, String> {
+    let snapshot = super::native_guard::gh_config::Snapshot::new()
+        .map_err(|_| "could not prepare an alias-free gh configuration")?;
     let mut command = Command::new(real_gh);
+    snapshot.configure(&mut command);
     command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     crate::format::isolate_in_process_group(&mut command);
-    let mut child = command
-        .spawn_locked()
+    let mut child = snapshot
+        .spawn(&mut command)
         .map_err(|e| format!("could not run real gh: {e}"))?;
     let result = (|| {
         after_spawn()?;
@@ -356,9 +359,19 @@ fn read_gh_after_spawn(
         let mut stdout = String::new();
         let mut stderr = String::new();
         for _ in 0..2 {
-            let (is_stdout, result) = rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .map_err(|_| "15 s rename check deadline exceeded".to_string())?;
+            let (is_stdout, result) = loop {
+                ensure_time(deadline)?;
+                snapshot.forward_signals(&child, true);
+                let wait = Duration::from_millis(10)
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                match rx.recv_timeout(wait) {
+                    Ok(output) => break output,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err("could not capture gh output".into());
+                    }
+                }
+            };
             if is_stdout {
                 stdout = result?;
             } else {
@@ -367,6 +380,7 @@ fn read_gh_after_spawn(
         }
         loop {
             ensure_time(deadline)?;
+            snapshot.forward_signals(&child, true);
             if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
                 return if status.success() {
                     Ok(stdout)

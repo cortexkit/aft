@@ -34,7 +34,9 @@ use super::checkout::{
 use super::meaning::{Meaning, MeaningState, Round};
 use super::vectors::VectorPlane;
 use crate::executor::{JobCancellation, Lane, RootMaintenanceExecutor};
-use crate::write_intent::{WriteIntent, WriteIntentListener, WritePhase};
+#[cfg(any(test, feature = "test-support"))]
+use crate::write_intent::WriteIntent;
+use crate::write_intent::{resolve_paths, WriteIntentListener, WriteNotification, WritePhase};
 
 /// The process's data layer, once the first checkout binds.
 static LAYER: OnceLock<Arc<DataLayer>> = OnceLock::new();
@@ -242,6 +244,10 @@ const PUBLISH_AT: usize = 64;
 /// How long a fresh-view reader sleeps on the checkout's readiness before it
 /// checks again even without a notification.
 const FRESH_VIEW_RECHECK: Duration = Duration::from_secs(1);
+
+// A first call-graph build scans the whole checkout, not just recorded edits.
+// Daemon runners allow 90 seconds of silence; Model Runner caps ordinary calls at 120 seconds.
+const FIRST_CALLGRAPH_READ_WAIT: Duration = Duration::from_secs(60);
 
 /// Also schedule a publication once the call graph has resolved this many
 /// files again since the publication. An edit to a widely used type re-resolves
@@ -1622,7 +1628,11 @@ impl Work {
                 work.start_fill();
                 return;
             }
-            let round = work.meaning.round(&work.checkout);
+            let round = if work.meaning.empty_before_fill(&work.checkout) {
+                Round::Idle
+            } else {
+                work.meaning.round(&work.checkout)
+            };
             let more = matches!(round, Round::More);
             drop(flag);
             if !matches!(round, Round::DiskFullWaiting) {
@@ -2203,6 +2213,12 @@ impl DataCheckout {
             && self.work.checkout.last_failure().is_none()
     }
 
+    /// A queued or running first build with a candidate sibling publication.
+    #[doc(hidden)]
+    pub fn may_publish_seeded_view(&self) -> bool {
+        self.first_text_building() && self.work.checkout.has_sibling_seed_candidate()
+    }
+
     /// Runs the checkout's background work on `executor` from now on: the
     /// root's executor installed after the checkout was bound.
     #[doc(hidden)]
@@ -2271,7 +2287,7 @@ impl DataCheckout {
     #[doc(hidden)]
     pub fn note_paths(&self, paths: &[PathBuf]) {
         let root = std::fs::canonicalize(self.root()).unwrap_or_else(|_| self.root().to_path_buf());
-        record(&self.work.checkout, &root, paths);
+        record(&self.work.checkout, &root, &resolve_paths(paths));
         if let Some(settle) = &self.work.settle {
             settle.note_change();
         }
@@ -2292,14 +2308,44 @@ impl DataCheckout {
         self.work.catch_up(Publish::WhenMany, true);
     }
 
+    /// The view for a direct call-graph query, with extra time for the first build.
+    #[doc(hidden)]
+    pub fn fresh_callgraph_view(&self) -> Fresh {
+        self.fresh_view(self.callgraph_read_wait())
+    }
+
+    fn callgraph_read_wait(&self) -> Duration {
+        if self
+            .view()
+            .is_some_and(|view| view.status().callgraph_published)
+        {
+            super::query::READ_WAIT
+        } else {
+            FIRST_CALLGRAPH_READ_WAIT
+        }
+    }
+
     /// A view whose call graph covers every recorded change, for a reader
     /// that needs exact answers: refreshes now and waits for it, up to
     /// `wait`. Reports a failure at once when the last build or refresh
     /// failed and nothing is running to replace it.
     #[doc(hidden)]
     pub fn fresh_view(&self, wait: Duration) -> Fresh {
+        self.fresh_view_with(wait, Instant::now, |generation, wait| {
+            self.work
+                .checkout
+                .wait_for_readiness_change(generation, wait);
+        })
+    }
+
+    fn fresh_view_with(
+        &self,
+        wait: Duration,
+        now: impl Fn() -> Instant,
+        mut wait_for_change: impl FnMut(&mut u64, Duration),
+    ) -> Fresh {
         self.request_refresh();
-        let deadline = Instant::now() + wait;
+        let deadline = now() + wait;
         let checkout = &self.work.checkout;
         loop {
             // Take the generation before checking, so a change between the
@@ -2318,17 +2364,17 @@ impl DataCheckout {
                     return Fresh::Failed(failure);
                 }
             }
-            let now = Instant::now();
-            if now >= deadline {
+            let current = now();
+            if current >= deadline {
                 return Fresh::Building;
             }
             // Builds, refreshes, folds, rescans and failures each notify the
             // checkout's readiness when they end or change what it serves.
             // The bounded slice only limits what a missed notification
             // could cost.
-            checkout.wait_for_readiness_change(
+            wait_for_change(
                 &mut generation,
-                (deadline - now).min(FRESH_VIEW_RECHECK),
+                (deadline - current).min(FRESH_VIEW_RECHECK),
             );
         }
     }
@@ -2630,19 +2676,14 @@ pub fn root_bound(ctx: &dyn crate::data_layer::host::IndexHost) {
     }
 }
 
-/// Records changed absolute `paths` under `root`. The checkout scans each
+/// Records changed `paths` with resolved parents under `root`. The checkout scans each
 /// one again, a folder with everything under it, under the same rules as a
 /// build, so this only turns the paths into checkout-relative form. Returns
 /// how many paths lie under `root`.
 fn record(checkout: &Arc<Checkout>, root: &Path, paths: &[PathBuf]) -> usize {
-    let mut relative_paths = Vec::with_capacity(paths.len());
+    let mut relative_paths = Vec::new();
     for path in paths {
-        let canonical_parent = path
-            .parent()
-            .and_then(|parent| std::fs::canonicalize(parent).ok())
-            .map(|parent| parent.join(path.file_name().unwrap_or_default()))
-            .unwrap_or_else(|| path.clone());
-        let Ok(relative) = canonical_parent.strip_prefix(root) else {
+        let Ok(relative) = path.strip_prefix(root) else {
             continue;
         };
         let Some(relative) = relative.to_str().map(|text| text.replace('\\', "/")) else {
@@ -2768,7 +2809,7 @@ struct EditListener {
 }
 
 impl WriteIntentListener for EditListener {
-    fn record_change(&self, change: &WriteIntent, phase: WritePhase) {
+    fn record_change(&self, change: &WriteNotification<'_>, phase: WritePhase) {
         // After the write, the bytes are final (formatting and rollback
         // included).
         if phase != WritePhase::After {
@@ -2777,13 +2818,7 @@ impl WriteIntentListener for EditListener {
         let Some(checkout) = self.checkout.upgrade() else {
             return;
         };
-        let recorded = match change {
-            WriteIntent::Paths(paths) => record(&checkout, &self.root, paths),
-            // A folder is scanned again whole, under the scan's rules.
-            WriteIntent::Directory(path) => {
-                record(&checkout, &self.root, std::slice::from_ref(path))
-            }
-        };
+        let recorded = record(&checkout, &self.root, change.resolved_paths());
         // Every bound checkout hears every AFT edit. Only the checkout that
         // holds an edited path moves its deadlines; the others stay idle.
         if recorded == 0 {
@@ -2892,8 +2927,7 @@ impl DataCheckout {
 pub(crate) type StatusListener = Arc<dyn Fn() + Send + Sync>;
 
 impl DataCheckout {
-    /// Sets a test checkout's meaning configuration and requests a fill.
-    #[cfg(feature = "test-support")]
+    /// Applies a live meaning configuration and requests a fill if needed.
     #[doc(hidden)]
     pub fn configure_meaning(&self, config: Option<&crate::config::SemanticBackendConfig>) {
         self.work.meaning.configure(config);
@@ -3044,7 +3078,8 @@ impl DataCheckout {
     }
 
     /// Explicit censuses refresh invalidated figures immediately. Only the
-    /// background health rollup may defer a dirty walk to protect its CPU budget.
+    /// background health rollup may defer a dirty walk or substitute an older
+    /// figure when the current walk is incomplete.
     pub(crate) fn current_memory_figure(
         &self,
         counted_elsewhere: Option<usize>,
@@ -3100,16 +3135,19 @@ impl DataCheckout {
         MEMORY_FIGURE_WALKS.with(|walks| walks.set(walks.get() + 1));
         let figure = walk();
         if figure.shared.status == "busy" || !figure.shared.not_estimated.is_empty() {
-            // Keep a prior complete figure instead of discarding its bytes or
-            // extending busy. Rate-limit incomplete map walks too; their age
-            // and gaps remain visible until the next attempt can measure more.
+            // Preserve the last good figure for health and rate-limit its next
+            // attempt. An explicit census reports what this walk could read,
+            // including current edits even if it could not measure the engine.
             if let Some(previous) = slot.as_mut() {
                 previous.attempted_at = now;
                 previous.incomplete_attempt = true;
-                return previous.figure.clone().with_measurement_age(
-                    now.saturating_duration_since(previous.measured_at),
-                    true,
-                );
+                if reuse_dirty {
+                    return previous.figure.clone().with_measurement_age(
+                        now.saturating_duration_since(previous.measured_at),
+                        true,
+                    );
+                }
+                return figure.with_measurement_age(Duration::ZERO, version() != epoch);
             }
             if figure.shared.status == "busy" {
                 return figure;
@@ -3155,6 +3193,12 @@ pub fn with_memory_figure_baseline_for_test<T>(baseline: bool, measure: impl FnO
 
 #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
 #[doc(hidden)]
+pub fn with_uncached_callgraph_heap_for_test<T>(measure: impl FnOnce() -> T) -> T {
+    super::callgraph::with_uncached_owned_heap(measure)
+}
+
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[doc(hidden)]
 pub fn memory_profile_layer_for_test() -> Arc<DataLayer> {
     layer()
 }
@@ -3181,6 +3225,132 @@ pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+
+    #[test]
+    fn readme_only_checkouts_skip_automatic_meaning_fills_on_reopen() {
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        std::fs::write(root.join("README.md"), "# Canary\n").unwrap();
+        let config = crate::config::SemanticBackendConfig::default();
+        let fail_model = super::super::meaning::fail_model_loads_for_test(
+            &root,
+            "README-only checkout must not load a model",
+        );
+        let open = || {
+            let checkout = DataCheckout::open(&root, storage.path(), None).unwrap();
+            assert!(matches!(
+                checkout.fresh_view(Duration::from_secs(60)),
+                Fresh::Ready(_)
+            ));
+            wait_until(|| !checkout.work.running());
+            checkout
+        };
+
+        // A build can request a fill directly before a status read checks membership.
+        let checkout = open();
+        checkout.configure_meaning_without_fill_for_test(Some(&config));
+        checkout.work.start_fill();
+        wait_until(|| !checkout.work.filling.load(Ordering::Acquire));
+        assert_eq!(checkout.work.meaning.times().started_at_ms, None);
+        drop(checkout);
+
+        for _ in 0..3 {
+            let checkout = open();
+            checkout.configure_meaning(Some(&config));
+            assert_eq!(checkout.work.fill_requested.load(Ordering::Acquire), 0);
+            let MeaningState::Serving { snapshot, failure } = checkout.meaning_status() else {
+                panic!("a README-only checkout must be ready without a model");
+            };
+            assert!(failure.is_none());
+            assert_eq!(snapshot.coverage().files, 0);
+            assert_eq!(snapshot.chunks(), 0);
+            assert!(checkout.search_views_are_warm(true));
+        }
+
+        let checkout = open();
+        checkout.configure_meaning(Some(&config));
+        drop(fail_model);
+        let _model = super::super::meaning::fill_with_constant_vectors_for_test(&root, 2);
+        let source = root.join("canary.rs");
+        std::fs::write(&source, "pub fn answer() -> u32 { 42 }\n").unwrap();
+        checkout.note_paths(&[source]);
+        checkout.meaning_and_request_fill();
+        wait_until(|| {
+            matches!(checkout.meaning_status(), MeaningState::Serving { snapshot, .. }
+                if snapshot.coverage().files_embedded == 1 && snapshot.chunks() > 0)
+        });
+    }
+
+    fn while_meaning_probe_is_blocked<T: Send>(
+        checkout: &DataCheckout,
+        concurrent: impl FnOnce() -> T + Send,
+    ) -> (Result<T, std::sync::mpsc::RecvTimeoutError>, bool) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(move |scope| {
+            let release = release_tx;
+            let probe = scope.spawn(move || {
+                checkout
+                    .work
+                    .meaning
+                    .probe_plane_for_test(&checkout.work.checkout, || {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                    })
+            });
+            entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            scope.spawn(move || done_tx.send(concurrent()).unwrap());
+            let result = done_rx.recv_timeout(Duration::from_secs(30));
+            release.send(()).unwrap();
+            (result, probe.join().unwrap())
+        })
+    }
+
+    #[test]
+    fn grep_status_does_not_wait_for_a_meaning_fingerprint_probe() {
+        let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
+        let checkout = &fixture.handle;
+        let config = crate::config::SemanticBackendConfig::default();
+        checkout.configure_meaning_without_fill_for_test(Some(&config));
+        let (status, installed) = while_meaning_probe_is_blocked(checkout, || {
+            checkout.configure_meaning_without_fill_for_test(Some(&config));
+            // Grep reads the text field of the checkout status report.
+            super::super::surfaces::report_of(checkout).text.status
+        });
+        assert_eq!(
+            status.expect("grep status waited for the embedding probe"),
+            super::super::surfaces::READY,
+        );
+        assert!(installed);
+        assert!(checkout
+            .work
+            .meaning
+            .probe_plane_for_test(&checkout.work.checkout, || {
+                panic!("a plane with a known dimension must not probe again");
+            }));
+    }
+
+    #[test]
+    fn a_meaning_fingerprint_probe_cannot_install_after_reconfigure() {
+        let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
+        let checkout = &fixture.handle;
+        let config = crate::config::SemanticBackendConfig::default();
+        checkout.configure_meaning_without_fill_for_test(Some(&config));
+        let (changed, installed) = while_meaning_probe_is_blocked(checkout, || {
+            // Restore the same config so comparing backend values alone cannot detect the change.
+            checkout.configure_meaning_without_fill_for_test(None);
+            checkout.configure_meaning_without_fill_for_test(Some(&config));
+        });
+        changed.expect("meaning configuration waited for the embedding probe");
+        assert!(
+            !installed,
+            "the old probe installed a plane after reconfigure"
+        );
+        assert!(matches!(checkout.meaning_status(), MeaningState::Starting));
+    }
 
     #[test]
     fn missing_source_repair_leaves_a_file_recreated_before_the_stat_alone() {
@@ -3232,10 +3402,10 @@ pub(crate) mod tests {
         fixture
             .handle
             .rescan_watcher_gap(move |scanned| done_out.send(scanned).unwrap());
-        failed_in.recv_timeout(Duration::from_secs(5)).unwrap();
+        failed_in.recv_timeout(Duration::from_secs(30)).unwrap();
         drop(fixture);
         assert_eq!(
-            done_in.recv_timeout(Duration::from_secs(2)),
+            done_in.recv_timeout(Duration::from_secs(30)),
             Ok(true),
             "the removed checkout still counted toward the open gap"
         );
@@ -3252,7 +3422,7 @@ pub(crate) mod tests {
         fixture
             .handle
             .rescan_watcher_gap(move |scanned| done_tx.send(scanned).unwrap());
-        failure_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        failure_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(
             done_rx
                 .recv_timeout(Duration::from_secs(15))
@@ -3818,7 +3988,10 @@ pub(crate) mod tests {
     #[test]
     fn the_next_edit_gets_a_fresh_view_before_a_slow_publication() {
         let fixture = PublicationFixture::new(Duration::from_secs(60), QUIET);
-        *fixture.handle.work.publication_delay.lock() = Duration::from_secs(2);
+        // The publication takes 10 s and the fresh view gets 5 s: a view that
+        // waited behind the publication can't arrive in time, while the
+        // deferred path answers well inside the budget even on a slow runner.
+        *fixture.handle.work.publication_delay.lock() = Duration::from_secs(10);
         fixture.add("threshold", PUBLISH_AT);
         fixture.handle.request_refresh();
         // On the old inline path the publication starts and keeps the flag;
@@ -3829,7 +4002,7 @@ pub(crate) mod tests {
         fixture.add("next_edit", 1);
         assert!(
             matches!(
-                fixture.handle.fresh_view(Duration::from_secs(1)),
+                fixture.handle.fresh_view(Duration::from_secs(5)),
                 Fresh::Ready(_)
             ),
             "the next edit waited behind the previous edit's publication"
@@ -4037,6 +4210,32 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn edit_listener_follows_symlinked_parents_for_root_membership() {
+        use std::os::unix::fs::symlink;
+
+        let quiet = Duration::from_secs(120);
+        let fixture = PublicationFixture::new(quiet, quiet);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let escape = fixture.root().join("escape");
+        symlink(elsewhere.path(), &escape).unwrap();
+        let outside = escape.join("outside.rs");
+        let guard = crate::write_intent::record_paths([outside.as_path()]);
+        std::fs::write(&outside, "pub fn outside() {}\n").unwrap();
+        drop(guard);
+        assert!(!fixture.quiet_armed());
+
+        let alias = elsewhere.path().join("alias");
+        symlink(fixture.root().join("src"), &alias).unwrap();
+        let inside = alias.join("lib.rs");
+        let guard = crate::write_intent::record_paths([inside.as_path()]);
+        std::fs::write(&inside, "pub fn through_alias() {}\n").unwrap();
+        drop(guard);
+        assert!(fixture.quiet_armed());
+        assert!(fixture.pending());
+    }
+
     /// A reader waiting for a fresh view sleeps on the checkout's readiness
     /// rather than checking the view every 20 ms, and the refresh it waits
     /// for still wakes it when it ends.
@@ -4067,6 +4266,70 @@ pub(crate) mod tests {
             drop(release);
             assert!(matches!(reader.join().unwrap(), Fresh::Ready(_)));
         });
+    }
+
+    fn callgraph_read_on_paused_clock(
+        checkout: &DataCheckout,
+        mut on_wait: impl FnMut(Duration),
+    ) -> (Fresh, Duration) {
+        let start = Instant::now();
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        let result = checkout.fresh_view_with(
+            checkout.callgraph_read_wait(),
+            || start + elapsed.get(),
+            |_, wait| {
+                elapsed.set(elapsed.get() + wait);
+                on_wait(elapsed.get());
+            },
+        );
+        (result, elapsed.get())
+    }
+
+    #[test]
+    fn callgraph_read_answers_when_the_first_build_finishes_at_45_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let mut hold = Some(hold_builds_for_test(&root));
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = 'fixture'\n").unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "fn caller() { callee(); }\nfn callee() {}\n",
+        )
+        .unwrap();
+        let checkout = DataCheckout::open(&root, storage.path(), None).unwrap();
+        assert_eq!(checkout.callgraph_read_wait(), Duration::from_secs(60));
+
+        let (result, elapsed) = callgraph_read_on_paused_clock(&checkout, |elapsed| {
+            if elapsed >= Duration::from_secs(45) && hold.is_some() {
+                drop(hold.take());
+                // Keep the clock paused until the real publication wakes the reader.
+                assert!(matches!(
+                    checkout.fresh_view(Duration::from_secs(10)),
+                    Fresh::Ready(_)
+                ));
+            }
+        });
+        let Fresh::Ready(view) = result else {
+            panic!("initial call graph did not answer at {elapsed:?}");
+        };
+        assert_eq!(elapsed, Duration::from_secs(45));
+        assert_eq!(view.probe_query("callers", "src/lib.rs", "callee"), Ok(1));
+    }
+
+    #[test]
+    fn callgraph_read_refuses_a_held_refresh_at_30_seconds() {
+        let fixture = PublicationFixture::new(QUIET, QUIET);
+        let work = &fixture.handle.work;
+        work.refresh_hold.store(true, Ordering::Release);
+        let _release = ClearOnDrop(Arc::clone(&work.refresh_hold));
+        fixture.add("held_edit", 1);
+        assert!(fixture.pending());
+
+        let (result, elapsed) = callgraph_read_on_paused_clock(&fixture.handle, |_| {});
+        assert!(matches!(result, Fresh::Building));
+        assert_eq!(elapsed, Duration::from_secs(30));
     }
 
     #[test]
@@ -4246,6 +4509,53 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn memory_figure_explicit_census_counts_edits_while_the_engine_slot_is_held() {
+        let fixture = PublicationFixture::new(Duration::from_secs(3600), Duration::from_secs(3600));
+        let handle = &fixture.handle;
+        handle.set_background_refresh(false);
+        let checkout = handle.checkout();
+        let _keeper = checkout.hold_engine_keeper_for_test();
+        let walk = || {
+            let mut seen = aft_store::heap::Seen::new();
+            let memory = checkout.memory(&mut seen);
+            super::super::surfaces::checkout_estimate(memory, Some(0), seen.contended())
+        };
+
+        let before = handle.current_memory_figure(None, walk);
+        assert_eq!(before.shared.bytes_status, "estimated");
+        assert_eq!(before.shared.counts["changed_paths"], 0);
+        fixture.add("edited", 1);
+        let refresh = checkout.refresh_callgraph().unwrap().unwrap();
+        assert!(!refresh.cold_build);
+        assert_eq!(checkout.changed_paths(), 1);
+
+        // A keeper probe can hold the engine mutex without touching the live
+        // text overlay. Hold the same mutex across the entire census walk.
+        let current =
+            checkout.with_engine_lock_for_test(|| handle.current_memory_figure(None, walk));
+        assert_eq!(current.shared.counts["changed_paths"], 1, "{current:?}");
+        assert!(current.shared.counts["text_overlay_bytes"] > 0);
+        assert_eq!(current.shared.bytes_status, "partial");
+        assert_eq!(current.shared.not_estimated, ["callgraph_engine_busy"]);
+
+        checkout.with_live_write_lock_for_test(|| {
+            let busy = handle.current_memory_figure(None, walk);
+            assert_eq!(busy.shared.status, "busy");
+            assert_eq!(busy.shared.not_estimated, ["checkout_state_busy"]);
+            assert!(!busy.shared.counts.contains_key("changed_paths"));
+        });
+        let health =
+            handle.memory_figure(None, || panic!("health should reuse its last good walk"));
+        assert_eq!(health.shared.counts["changed_paths"], 0);
+        assert_eq!(health.shared.not_estimated, ["checkout_memory_stale"]);
+
+        let settled = handle.current_memory_figure(None, walk);
+        assert_eq!(settled.shared.counts["changed_paths"], 1);
+        assert!(settled.shared.counts["callgraph_engine_bytes"] > 0);
+        assert_eq!(settled.shared.bytes_status, "estimated");
+    }
+
+    #[test]
     fn memory_figure_tracks_real_engine_growth_within_thirty_seconds() {
         let fixture = PublicationFixture::new(Duration::from_secs(3600), Duration::from_secs(3600));
         fixture.add("seed", 1);
@@ -4317,6 +4627,53 @@ pub(crate) mod tests {
         assert_eq!(current.measured_age_ms(), 0);
         assert_eq!(current.shared.bytes_status, "estimated");
         assert_eq!(memory_figure_walks_for_test(), walks + 2);
+    }
+
+    #[test]
+    fn memory_figure_memo_matches_uncached_callgraph_bytes_across_edits() {
+        use super::super::{callgraph::with_uncached_owned_heap, surfaces::checkout_estimate};
+        let fixture = PublicationFixture::new(Duration::from_secs(3600), Duration::from_secs(3600));
+        let path = fixture.handle.root().join("src/lib.rs");
+        let write_methods = |count| {
+            let mut source = String::from("pub struct Runner;\nimpl Runner {\n");
+            for n in 0..count {
+                source.push_str(&format!("pub fn run_{n}(&self) {{}}\n"));
+            }
+            source.push_str("}\npub fn invoke(r: &Runner) { r.run_0(); }\n");
+            std::fs::write(&path, source).unwrap();
+            fixture.note_paths(std::slice::from_ref(&path));
+            fixture.refresh();
+        };
+        let estimate = || {
+            let mut seen = aft_store::heap::Seen::counting_map_set_entries();
+            let handle = &fixture.handle;
+            let memory = handle.checkout().memory(&mut seen);
+            let meaning = handle.meaning_memory(&mut seen);
+            let figure = checkout_estimate(memory, meaning, seen.contended());
+            assert_eq!(figure.shared.counts["callgraph_engine_started"], 1);
+            assert_eq!(figure.shared.bytes_status, "estimated");
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "shared": figure.shared, "callgraph": figure.callgraph,
+                "text": figure.text, "meaning": figure.meaning,
+            }))
+            .unwrap();
+            (bytes, seen.map_set_entries_visited())
+        };
+
+        for count in [1, 25, 2] {
+            write_methods(count);
+            let (expected, uncached_visits) = with_uncached_owned_heap(estimate);
+            assert_eq!(estimate().0, expected, "the first read after a graph edit");
+            let (cached, cached_visits) = estimate();
+            assert_eq!(
+                cached, expected,
+                "an unchanged graph reports the same bytes"
+            );
+            assert!(
+                cached_visits < uncached_visits,
+                "unchanged name maps were rewalked"
+            );
+        }
     }
 
     #[test]

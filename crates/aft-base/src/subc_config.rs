@@ -258,28 +258,42 @@ pub fn read_local_cortexkit_config_tiers_for_harness(
 /// differ per route) cannot shape it. A config the resolver rejects yields the
 /// default list, the same one a missing file gives.
 pub fn catalog_disabled_tools(user_config_path: Option<&Path>) -> Vec<String> {
-    let tiers: Vec<ConfigTier> = user_config_path
-        .and_then(|path| {
-            migrate_user_file(path);
-            let doc = crate::config::open_config_file(path)
-                .and_then(|file| crate::subc_config::read_bounded_config(file, CONFIG_READ_LIMIT))
-                .ok()?;
-            Some(ConfigTier {
+    match catalog_user_config(user_config_path) {
+        Ok(config) => config.disabled_tools,
+        Err(reason) => {
+            log::warn!("subc catalog: user config rejected ({reason}); filtering by the default disabled_tools");
+            crate::config::Config::default().disabled_tools
+        }
+    }
+}
+
+/// Read process-wide catalog settings from the user's file when the daemon does not supply managed settings.
+pub fn catalog_user_config(
+    user_config_path: Option<&Path>,
+) -> Result<crate::config::Config, String> {
+    use crate::config_resolve::{resolve_config_for_mode, ConfigMode};
+
+    let mut tiers = Vec::new();
+    if let Some(path) = user_config_path {
+        migrate_user_file(path);
+        match crate::config::open_config_file(path)
+            .and_then(|file| crate::subc_config::read_bounded_config(file, CONFIG_READ_LIMIT))
+        {
+            Ok(doc) => tiers.push(ConfigTier {
                 tier: "user".to_string(),
                 source: path.to_string_lossy().into_owned(),
                 doc,
-            })
-        })
-        .into_iter()
-        .collect();
-    let resolved = crate::config_resolve::resolve_config(&tiers);
-    if !resolved.errors.is_empty() {
-        log::warn!(
-            "subc catalog: user config rejected ({}); filtering by the default disabled_tools",
-            resolved.errors.join(", ")
-        );
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
     }
-    resolved.config.disabled_tools
+    let resolved = resolve_config_for_mode(&tiers, None, ConfigMode::Subc(None));
+    if resolved.errors.is_empty() {
+        Ok(resolved.config)
+    } else {
+        Err(resolved.errors.join(", "))
+    }
 }
 
 #[cfg(test)]
@@ -288,6 +302,27 @@ mod tests {
     use crate::config::Config;
     use crate::config_fix::with_backup_dir_for_test;
     use crate::config_resolve::resolve_config_onto;
+
+    #[test]
+    fn config_text_overrides_from_legacy_user_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("aft.jsonc");
+        let path = dir.path().join("bench.json");
+        std::fs::write(
+            &user,
+            serde_json::json!({"dev":{"text_overrides":{"bench": path}}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            catalog_user_config(Some(&user)).unwrap().text_overrides["bench"],
+            path
+        );
+        std::fs::remove_file(&user).unwrap();
+        assert!(catalog_user_config(Some(&user))
+            .unwrap()
+            .text_overrides
+            .is_empty());
+    }
 
     // ---- path resolution (pure, no env mutation) ----
 
@@ -632,7 +667,8 @@ mod tests {
     // The user file remains trusted; the project file is untrusted and its
     // privileged fields are dropped after that harness selection.
 
-    const PRIVILEGED_DOC: &str = r#"{ "semantic": { "api_key_env": "SECRET_KEY" } }"#;
+    const PRIVILEGED_DOC: &str =
+        r#"{ "semantic": { "base_url": "https://user.example.test/v1" } }"#;
 
     #[test]
     fn user_file_privileged_field_is_trusted_project_file_is_dropped() {
@@ -646,7 +682,7 @@ mod tests {
         std::fs::create_dir_all(&project_cfg_dir).unwrap();
         std::fs::write(
             project_cfg_dir.join("aft.jsonc"),
-            r#"{ "semantic": { "api_key_env": "PROJECT_INJECTED" } }"#,
+            r#"{ "semantic": { "base_url": "{env:PROJECT_INJECTED}" } }"#,
         )
         .unwrap();
 
@@ -656,13 +692,13 @@ mod tests {
 
         // The user FILE's privileged value is honored.
         assert_eq!(
-            base.semantic.api_key_env.as_deref(),
-            Some("SECRET_KEY"),
+            base.semantic.base_url.as_deref(),
+            Some("https://user.example.test/v1"),
             "user-file privileged field must be trusted"
         );
         // The project FILE's attempt to override it is dropped.
         assert!(
-            dropped.iter().any(|d| d.key == "semantic.api_key_env"),
+            dropped.iter().any(|d| d.key == "semantic.base_url"),
             "project-file privileged field must be dropped by the resolver"
         );
     }

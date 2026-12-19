@@ -10,9 +10,12 @@ pub mod ssh_sources;
 pub mod sudo;
 pub mod sudo_shape;
 pub mod trusted_binary;
+#[cfg(all(unix, any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub use crate::secret_proxy::GitSourcesForTest;
+pub use aft_db::local_secret::{cards, rules};
 #[cfg(windows)]
-pub use aft_base::local_secret::windows_job;
-pub use aft_base::local_secret::{
+pub use aft_net::local_secret::windows_job;
+pub use aft_net::local_secret::{
     authorization, caller, env_names, refusal, sealed_text, setting, statement,
 };
-pub use aft_db::local_secret::{cards, rules};

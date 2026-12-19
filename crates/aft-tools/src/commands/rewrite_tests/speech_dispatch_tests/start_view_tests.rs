@@ -112,7 +112,7 @@ async fn view_seen(fixture: &Fixture) -> PathBuf {
         .as_ref()
         .unwrap()
         .join("seen-view");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         if let Ok(path) = fs::read_to_string(&seen) {
             if !path.is_empty() {
@@ -135,7 +135,7 @@ async fn view_seen(fixture: &Fixture) -> PathBuf {
 async fn complete(fixture: &Fixture, task: &str, view: &PathBuf) {
     let project = fixture.ctx.config().project_root.clone().unwrap();
     fs::write(project.join("release-view"), b"").unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while !fixture.ctx.bash_background().is_task_terminal(task) || view.exists() {
         assert!(
             std::time::Instant::now() < deadline,

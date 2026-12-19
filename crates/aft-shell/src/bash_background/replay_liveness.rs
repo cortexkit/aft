@@ -4,12 +4,13 @@ use super::{
 };
 
 pub(super) fn has_live_launch_owner(metadata: &PersistedTask) -> bool {
-    // Before the shell has a durable PID, only its launcher can distinguish a
-    // launch in progress from an abandoned one. A peer must not turn the row
-    // terminal and let GC remove a shim the shell is about to execute.
+    // Other AFT instances must leave the launch to its owner before the shell
+    // has a durable PID. For Windows pipes, this also covers the resume step:
+    // a Starting record with a PID does not say whether the root has run.
+    let before_identity = metadata.child_pid.is_none() && metadata.pgid.is_none();
+    let pending_resume = cfg!(windows) && metadata.mode == super::BgMode::Pipes;
     metadata.status == BgTaskStatus::Starting
-        && metadata.child_pid.is_none()
-        && metadata.pgid.is_none()
+        && (before_identity || pending_resume)
         && metadata.launch_owner.as_ref().is_some_and(|owner| {
             is_process_alive(owner.pid)
                 && ProcessIdentity::of(owner.pid)
@@ -130,10 +131,7 @@ mod tests {
         task.launch_owner = Some(owner.clone());
         assert!(has_live_launch_owner(&task));
         task.child_pid = Some(owner.pid);
-        assert!(
-            !has_live_launch_owner(&task),
-            "keep normal recovery after the child checkpoint"
-        );
+        assert_eq!(has_live_launch_owner(&task), cfg!(windows));
     }
 }
 

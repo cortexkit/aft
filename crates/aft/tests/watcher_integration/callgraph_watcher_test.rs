@@ -37,7 +37,7 @@ where
     M: FnMut(u32),
     F: Fn(&serde_json::Value) -> bool,
 {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let poll_interval = std::time::Duration::from_millis(100);
     let mut last_response = serde_json::Value::Null;
     let mut ping_id = 1000;

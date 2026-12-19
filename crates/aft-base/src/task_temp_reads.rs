@@ -91,15 +91,29 @@ fn general_temp_check(absolute_path: &Path) -> Option<OpenCheck> {
 }
 
 pub fn open(path: &Path) -> io::Result<File> {
-    let Some(check) = check_path(path)? else {
-        return crate::bounded_io::open_content_file(path);
-    };
+    open_with_observation(path, false)
+}
+
+/// Open a regular file already observed by the caller, preserving temp checks.
+#[doc(hidden)]
+pub fn open_observed(path: &Path) -> io::Result<File> {
+    open_with_observation(path, true)
+}
+
+pub(crate) fn open_with_observation(path: &Path, observed_file: bool) -> io::Result<File> {
+    let check = check_path(path)?;
     // Sandbox task-temp directory names, and reads the general temp allowance
     // admitted, select stricter open checks so links cannot redirect the read
     // elsewhere. A matching name never grants access; the caller still needs
     // authorization from the task registry or the access policy.
-    let file = crate::bounded_io::open_content_file_no_follow(path)?;
-    validate_opened(path, &check, &file)?;
+    let file = crate::bounded_io::open_content_file_with_observation(
+        path,
+        check.is_some(),
+        observed_file,
+    )?;
+    if let Some(check) = check {
+        validate_opened(path, &check, &file)?;
+    }
     Ok(file)
 }
 

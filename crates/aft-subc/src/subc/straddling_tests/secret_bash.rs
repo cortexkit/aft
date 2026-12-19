@@ -274,17 +274,31 @@ fn code(response: &Response) -> Option<&str> {
 }
 
 #[test]
-fn secret_bash_sandbox_raise_host_refuses_before_scope_or_execution() {
+fn secret_bash_sandbox_escape_refuses_before_scope_or_execution() {
     let root = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
     let ctx = context(root.path(), storage.path());
-    ctx.update_config(|config| config.sandbox = Default::default());
+    ctx.update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Strict);
     let vault = Vault::new(443);
     let mut req = request("echo '{{ck-secret:test}}' > must-not-run");
-    req.params["params"]["sandbox"] = json!("host");
+    req.params["params"]["escape_sandbox"] = json!("Check the fixture.");
     let reply = with_vault(vault.clone(), || crate::commands::bash::handle(&req, &ctx));
-    assert_eq!(code(&reply), Some("secrets_sandbox_required"));
-    assert_eq!(reply.data["message"], "This command needs the strict sandbox because it uses a vault key, but a host-escalation request would bypass the strict sandbox. No command was started.");
+    let (expected_code, expected_message) = if cfg!(windows) {
+        (
+            "secrets_sandbox_required",
+            "Vault secrets in commands aren't supported in the Windows sandbox yet. The command didn't run.",
+        )
+    } else if cfg!(any(target_os = "macos", target_os = "linux")) {
+        (
+            "secrets_sandbox_required",
+            "This command needs the strict sandbox because it uses a vault key, but a host-escalation request would bypass the strict sandbox. No command was started.",
+        )
+    } else {
+        use aft_engine::sandbox_spawn::sandbox_escape::{UNAVAILABLE, UNAVAILABLE_CODE};
+        (UNAVAILABLE_CODE, UNAVAILABLE)
+    };
+    assert_eq!(code(&reply), Some(expected_code));
+    assert_eq!(reply.data["message"], expected_message);
     assert_eq!(vault.resolves.load(Ordering::SeqCst), 0);
     assert!(!root.path().join("must-not-run").exists());
     assert!(!storage.path().join("tasks").exists());
@@ -336,7 +350,7 @@ fn secret_bash_sandbox_raise_role_and_task_plans() {
     for worker in [false, true] {
         crate::sandbox_spawn::with_worker_jail(worker, || {
             let expected = if worker {
-                crate::config::SandboxMode::Relaxed
+                crate::config::SandboxMode::Standard
             } else {
                 crate::config::SandboxMode::Off
             };
@@ -653,6 +667,7 @@ fn secret_bash_legacy_remote_is_refused_before_any_job() {
         requested_network: false,
         configured_env_names: vec![],
         return_paths: Vec::new(),
+        approved_workdir_folders: Vec::new(),
         params: crate::exec_remote::FrozenParams {
             remote_exec: Some(crate::exec_remote::policy::RemoteExecPolicy {
                 enabled: true,
@@ -680,7 +695,10 @@ fn secret_bash_nonqualifying_plans_precede_scope_and_rewrite() {
     let vault = Vault::new(443);
     let plans = [
         SpawnPlan::Unsandboxed,
-        SpawnPlan::RelaxedUnenforced,
+        SpawnPlan::Unenforced {
+            mode: crate::config::SandboxMode::Standard,
+            worker_gh_fence: false,
+        },
         SpawnPlan::Host {
             shell_path: "/bin/sh".into(),
             environment: Default::default(),
@@ -696,17 +714,11 @@ fn secret_bash_nonqualifying_plans_precede_scope_and_rewrite() {
             })
         });
         assert_eq!(code(&reply), Some("secrets_sandbox_required"));
-        // Windows has no strict sandbox at all, so the platform reason comes
-        // before any plan is considered.
-        let reason = if cfg!(windows) {
-            "this platform has no strict native sandbox (Windows is unsupported)"
-        } else {
-            "the resolved plan has no strict native launcher"
-        };
-        assert_eq!(
-            reply.data["message"],
-            format!("This command needs the strict sandbox because it uses a vault key, but {reason}. No command was started.")
-        );
+        #[cfg(windows)]
+        let message = "Vault secrets in commands aren't supported in the Windows sandbox yet. The command didn't run.";
+        #[cfg(not(windows))]
+        let message = "This command needs the strict sandbox because it uses a vault key, but the resolved plan has no strict native launcher. No command was started.";
+        assert_eq!(reply.data["message"], message);
         assert!(!root.path().join("must-not-be-rewritten").exists());
     }
     assert_eq!(vault.resolves.load(Ordering::SeqCst), 0);
@@ -717,7 +729,7 @@ fn secret_bash_nonqualifying_plans_precede_scope_and_rewrite() {
 fn secret_bash_windows_refuses_all_profiles_without_a_job() {
     for mode in [
         crate::config::SandboxMode::Off,
-        crate::config::SandboxMode::Relaxed,
+        crate::config::SandboxMode::Standard,
         crate::config::SandboxMode::Strict,
     ] {
         let root = tempfile::tempdir().unwrap();
@@ -735,7 +747,7 @@ fn secret_bash_windows_refuses_all_profiles_without_a_job() {
             crate::commands::bash::handle(&request("echo '{{ck-secret:test}}'"), &ctx)
         });
         assert_eq!(code(&reply), Some("secrets_sandbox_required"));
-        assert_eq!(reply.data["message"], "This command needs the strict sandbox because it uses a vault key, but this platform has no strict native sandbox (Windows is unsupported). No command was started.");
+        assert_eq!(reply.data["message"], "Vault secrets in commands aren't supported in the Windows sandbox yet. The command didn't run.");
         assert_eq!(vault.resolves.load(Ordering::SeqCst), 0);
     }
 }
@@ -1204,17 +1216,15 @@ assert open(sys.argv[2], 'rb').read() in open(paths[0], 'rb').read().replace(b'\
         } else {
             ctx.bash_background().detach();
             assert!(
-                crate::bash_background::process::is_process_alive(pid as u32),
+                aft_base::process_identity::is_process_alive(pid as u32),
                 "detach should leave the child alive but revoke its proxy"
             );
             assert!(
                 std::net::TcpStream::connect(address).is_err(),
                 "detach left listener alive while child was alive"
             );
-            assert!(crate::bash_background::process::is_process_alive(
-                pid as u32
-            ));
-            crate::bash_background::process::terminate_pgid(pid, None);
+            assert!(aft_base::process_identity::is_process_alive(pid as u32));
+            aft_inspect::process::terminate_pgid(pid, None);
         }
         assert!(
             std::net::TcpStream::connect(address).is_err(),

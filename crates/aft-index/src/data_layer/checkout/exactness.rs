@@ -101,7 +101,11 @@ fn checked_failures(view: &CheckoutView) -> GateResult<()> {
     Ok(())
 }
 
-fn export(checkout: &Checkout, out: &Path, reference: Option<&Path>) -> GateResult<usize> {
+pub(super) fn export(
+    checkout: &Checkout,
+    out: &Path,
+    reference: Option<&Path>,
+) -> GateResult<usize> {
     std::fs::create_dir_all(out.join("sections"))?;
     let view = checkout.view().ok_or("no published view")?;
     let published = &view.published;
@@ -555,15 +559,23 @@ pub fn run(args: Vec<String>, dead_code: &dyn ExactnessDeadCode) -> GateResult<(
     let threads = args[4].parse()?;
     let cache = args[5].parse()?;
     let sample = args[6].parse()?;
+    let graph_only = std::env::var_os("AFT_EXACTNESS_GRAPH_ONLY").is_some();
     let reference = args.get(7).filter(|arg| arg.as_str() != "-").map(Path::new);
     std::fs::create_dir_all(out)?;
+    let started = std::time::Instant::now();
     let checkout = Checkout::bind(
         Arc::new(DataLayer::new(cache, threads)),
         store,
         FamilyId::from_digest(Digest128::of(b"callgraph exactness gate")),
         &root,
     )?;
-    match mode.as_str() {
+    let action = match mode.as_str() {
+        "cold-folded" | "cold-graph" => "cold",
+        "snapshot-folded" | "snapshot-graph" => "snapshot",
+        _ => mode.strip_prefix("step-").unwrap_or(mode),
+    };
+    let mut refresh = None;
+    match action {
         "cold" => {
             checkout.build()?;
         }
@@ -573,6 +585,16 @@ pub fn run(args: Vec<String>, dead_code: &dyn ExactnessDeadCode) -> GateResult<(
                     "restart lost the publication; refusing a cold-build substitute".into(),
                 );
             }
+            let published_state_number = || {
+                let view = checkout.view().ok_or("no published view")?;
+                view.published
+                    ._snapshot
+                    .manifest()
+                    .checkout(checkout.checkout)
+                    .map(|state| state.number)
+                    .ok_or("no published checkout state")
+            };
+            let before = published_state_number()?;
             let changes: Vec<String> = serde_json::from_slice(&std::fs::read(
                 args.get(8).ok_or("refresh requires changes JSON")?,
             )?)?;
@@ -582,16 +604,50 @@ pub fn run(args: Vec<String>, dead_code: &dyn ExactnessDeadCode) -> GateResult<(
                     .map(String::into_bytes)
                     .collect::<Vec<_>>(),
             )?;
-            checkout.refresh_callgraph()?;
+            refresh = checkout.refresh_callgraph()?;
+            let incremental = if mode.starts_with("step-") {
+                None
+            } else {
+                let stats = refresh.as_ref().ok_or("refresh did no work")?;
+                if stats.cold_build {
+                    return Err("refresh rebuilt cold; refusing a cold-build substitute".into());
+                }
+                if graph_only && stats.sites_resolved == 0 {
+                    return Err("refresh did not resolve any method-call sites".into());
+                }
+                Some(stats.sites_resolved)
+            };
             checked_failures(&checkout.view().ok_or("no published view")?)?;
             save(
                 &out.join("prepublish-health.json"),
                 &json!({"stored_slices_failures": []}),
             )?;
-            checkout.publish_changes()?;
+            let published_delta = checkout.publish_changes()?.is_some();
+            // A kept-graph restore publishes during refresh and leaves no
+            // delta pending. Require a newer saved state for this checkout.
+            if !published_delta && (mode != "step-refresh" || published_state_number()? <= before) {
+                return Err("refresh did not publish a delta".into());
+            }
+            if let Some(sites_resolved) = incremental {
+                println!("EXACTNESS incremental refresh published: {sites_resolved} site files");
+            }
         }
         "snapshot" => {}
         _ => return Err("unknown exactness mode".into()),
+    }
+    if mode.starts_with("step-") {
+        return save(
+            &out.join("step.json"),
+            &json!({
+                "seconds": started.elapsed().as_secs_f64(),
+                "refresh": refresh.map(|stats| json!({
+                    "cold_build": stats.cold_build,
+                    "changed_paths": stats.changed_paths,
+                    "resolved": stats.resolved,
+                    "sites_resolved": stats.sites_resolved,
+                })),
+            }),
+        );
     }
     if mode == "cold" {
         export(&checkout, &out.join("raw"), None)?;
@@ -603,11 +659,21 @@ pub fn run(args: Vec<String>, dead_code: &dyn ExactnessDeadCode) -> GateResult<(
         super::Folded::Done(_) => {}
         other => return Err(format!("fold did not finish: {other:?}").into()),
     }
-    let count = export(&checkout, out, reference)?;
-    if reference.is_none() {
-        native_plan(&checkout.view().ok_or("no published view")?, out)?;
+    let graph_mode = matches!(mode.as_str(), "cold-graph" | "snapshot-graph");
+    if graph_mode || matches!(mode.as_str(), "cold-folded" | "snapshot-folded") {
+        // The fold no longer needs the files it copied. These modes compare
+        // the new publication, so reclaim the retired files before export.
+        if let Some(mut writer) = checkout.family.try_write()? {
+            let _ = writer.reclaim()?;
+        }
     }
-    queries(&checkout, out, reference, sample, dead_code)?;
+    let count = export(&checkout, out, reference)?;
+    if !graph_only && !graph_mode {
+        if reference.is_none() {
+            native_plan(&checkout.view().ok_or("no published view")?, out)?;
+        }
+        queries(&checkout, out, reference, sample, dead_code)?;
+    }
     println!("EXACTNESS snapshot: {count} full FileResolutions; StoredSlices::failures()=[]");
     Ok(())
 }
@@ -615,6 +681,65 @@ pub fn run(args: Vec<String>, dead_code: &dyn ExactnessDeadCode) -> GateResult<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn step_refresh_reports_a_kept_graph_switchback() {
+        struct StepOnly;
+        impl crate::data_layer::dead_code_snapshot::EntryPoints for StepOnly {
+            fn resolve(&self, _: &Path, _: &[PathBuf]) -> BTreeSet<PathBuf> {
+                panic!("a step should not resolve dead-code entry points");
+            }
+        }
+        impl ExactnessDeadCode for StepOnly {
+            fn findings(&self, _: &CheckoutView, _: &Path) -> Result<Value, String> {
+                panic!("a step should not compute dead-code findings");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("checkout");
+        let store = dir.path().join("store");
+        let changes = dir.path().join("changes.json");
+        std::fs::create_dir(&root).unwrap();
+        save(&changes, &json!(["main.ts"])).unwrap();
+        let step = |mode: &str, name: &str| {
+            run(
+                vec![
+                    mode.into(),
+                    root.to_str().unwrap().into(),
+                    store.to_str().unwrap().into(),
+                    dir.path().join(name).to_str().unwrap().into(),
+                    "1".into(),
+                    (8 << 20).to_string(),
+                    "1".into(),
+                    "-".into(),
+                    changes.to_str().unwrap().into(),
+                ],
+                &StepOnly,
+            )
+        };
+        let source = root.join("main.ts");
+        let a = "export function alpha() {}\nalpha();\n";
+        std::fs::write(&source, a).unwrap();
+        step("step-cold", "a").unwrap();
+        std::fs::write(&source, "export function beta() {}\nbeta();\n").unwrap();
+        step("step-cold", "b").unwrap();
+        std::fs::write(&source, a).unwrap();
+        step("step-refresh", "back").unwrap();
+
+        let result: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("back/step.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            result["refresh"],
+            json!({"cold_build": false, "changed_paths": 0, "resolved": 0, "sites_resolved": 0})
+        );
+
+        save(&changes, &json!([])).unwrap();
+        let error = step("step-refresh", "unchanged").unwrap_err();
+        assert_eq!(error.to_string(), "refresh did not publish a delta");
+        assert!(!dir.path().join("unchanged/step.json").exists());
+    }
 
     #[test]
     fn positive_path_expectation_respects_test_endpoints() {

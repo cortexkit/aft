@@ -1,14 +1,16 @@
-//! `permissions/v1`: the person's saved answers to AFT's folder-access cards,
-//! listed for the desktop and phone permissions pages and revoked from them.
+//! `permissions/v1`: AFT's saved access and program grants, listed and revoked
+//! from the desktop and phone permissions pages.
 //!
 //! Cingulate fans `permissions.list {agent_id?}` out to every provider and
 //! forwards `permissions.revoke {id}` from the page. Alfonso Desktop can also
 //! call both on a direct route if the daemon identified it as
 //! `operator_app: alfonso-desktop` at bind time and the route carries no scope.
+//! Desktop revokes require a daemon confirmation; Cingulate confirms before
+//! forwarding the revoke, so AFT does not ask a second time.
 //! Requests arrive on a management route as `{"method", "params"}` and are
 //! answered `{"result"}`.
 //!
-//! One row is one saved folder (or file) grant of one holder: the head agent
+//! A saved folder (or file) grant has one holder: the head agent
 //! whose scope saved it, or a worker scope, which is listed under the head
 //! that owns it. Grants last until revoked or until the holder's scope ends,
 //! so no row carries `expires_at_ms`. A worker's rows carry
@@ -16,20 +18,67 @@
 //! worker instead of "until revoked"; a head's scope outlives its revivals,
 //! so its rows leave the member out. `scope` takes one of AFT's four tokens:
 //! `read` and `read_write` for a folder, `file_read` and `file_read_write`
-//! for a single file. `scope_label` is the sentence the page shows as given.
+//! for a single file. A `programs` row records one sandbox escape approval and
+//! lasts until revoked, even when its holder ends. `scope_label` is the
+//! sentence the page shows as given.
 use super::{
+    management_wait,
+    readiness::{ConfirmError, DaemonControl},
     remote_calls, send_provider_error, send_reliable_writer_frame, App, DispatchPathMetrics,
     ManagementIdentity, ResponseTaskGuard, SubcError, WriterSender,
 };
 use crate::access_policy::{AccessOperation, GrantKind};
-use crate::db::access_grant_rows::{GrantHolder, GrantRow};
+use crate::db::access_grant_rows::{self, GrantHolder, GrantRow, Revoke};
 use crate::db::access_grants::ScopeKey;
-use crate::db::remote_grant_rows;
+use crate::db::{program_grants, remote_grant_rows};
 use crate::executor::Executor;
+use crate::late_result_bus::grant_revokes::{self, Outcome};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use subc_protocol::{ErrorBody, Frame, FrameType, Principal};
+use std::sync::{Arc, Mutex};
+use subc_protocol::{error_codes, ErrorBody, Frame, FrameType, Principal};
+use tokio_util::sync::CancellationToken;
+
+type GrantDb = Mutex<crate::db::TrackedConnection>;
+
+struct DesktopConfirmation {
+    control: Arc<DaemonControl>,
+    wait: management_wait::Wait,
+    route_lifetime: CancellationToken,
+}
+
+impl DesktopConfirmation {
+    async fn confirm_grant(
+        mut self,
+        db: Option<Arc<GrantDb>>,
+        id: String,
+        frame: &Frame,
+    ) -> Result<bool, ErrorBody> {
+        let confirm = async {
+            let summary =
+                on_database_worker(move || confirmation_summary(db.as_deref(), &id)).await?;
+            let Some(summary) = summary else {
+                return Ok(false);
+            };
+            self.control
+                .confirm_operation(
+                    &summary,
+                    frame.header.channel,
+                    frame.header.epoch,
+                    REVOKE_OPERATION,
+                )
+                .await
+                .map_err(confirm_refusal)?;
+            Ok(true)
+        };
+        tokio::select! {
+            biased;
+            stop = self.wait.stopped() => Err(refusal(stop.code(), stop.message())),
+            _ = self.route_lifetime.cancelled() => Err(refusal("cancelled", "The desktop route closed. No access was removed.")),
+            result = confirm => result,
+        }
+    }
+}
 
 /// Answer a `permissions/v1` request off the frame loop: listing reads
 /// aft.db, and a revoke may stop running commands.
@@ -43,8 +92,19 @@ pub(super) fn spawn_request(
     shared_app: &Arc<App>,
     executor: &Arc<Executor>,
     bash: &remote_calls::RunningBash,
+    control: &Arc<DaemonControl>,
+    waits: &management_wait::Requests,
+    draining: bool,
 ) {
     let admitted = admit(identity, body);
+    let confirmation = admitted
+        .as_ref()
+        .is_ok_and(|request| request.needs_confirmation)
+        .then(|| DesktopConfirmation {
+            control: Arc::clone(control),
+            wait: waits.register(frame, draining),
+            route_lifetime: identity.lifetime.0.clone(),
+        });
     let tx = tx.clone();
     let frame = frame.clone();
     let metrics = Arc::clone(metrics);
@@ -53,17 +113,24 @@ pub(super) fn spawn_request(
     let bash = bash.clone();
     tokio::spawn(async move {
         let _response_task = ResponseTaskGuard::new(&metrics);
-        let result = match admitted {
-            Err(error) => Err(error),
-            Ok(request) => tokio::task::spawn_blocking(move || {
-                answer(db.as_deref(), &request, |grant| match grant {
-                    RevokedGrant::Remote(id) => bash.revoke(id),
-                    RevokedGrant::Local(row) => stop_folder_tasks(&executor, &row.scope, &row.path),
+        let result = async {
+            let request = admitted?;
+            if let Some(confirmation) = confirmation {
+                if !confirmation
+                    .confirm_grant(db.clone(), request.grant_id().to_owned(), &frame)
+                    .await?
+                {
+                    return Ok(not_found());
+                }
+            }
+            on_database_worker(move || {
+                answer(db.as_deref(), &request, |grant| {
+                    stop_revoked(&executor, &bash, grant)
                 })
             })
             .await
-            .unwrap_or_else(|error| Err(ErrorBody::new("internal_error", error.to_string()))),
-        };
+        }
+        .await;
         let sent = match result {
             Err(error) => send_provider_error(&tx, &metrics, &frame, error).await,
             Ok(answer) => match serde_json::to_vec(&json!({ "result": answer }))
@@ -90,6 +157,14 @@ pub(super) fn spawn_request(
             log::warn!("permissions/v1: could not queue the reply: {error}");
         }
     });
+}
+
+async fn on_database_worker<T: Send + 'static>(
+    action: impl FnOnce() -> Result<T, ErrorBody> + Send + 'static,
+) -> Result<T, ErrorBody> {
+    tokio::task::spawn_blocking(action)
+        .await
+        .unwrap_or_else(|error| Err(ErrorBody::new("internal_error", error.to_string())))
 }
 
 pub(super) const CAPABILITY: &str = "permissions/v1";
@@ -135,9 +210,10 @@ fn invalid(message: &str) -> ErrorBody {
 }
 
 /// A request that may run: its operation and its parameters object.
-pub(super) struct Request {
+pub struct Request {
     operation: &'static str,
     params: Map<String, Value>,
+    needs_confirmation: bool,
 }
 
 /// Check the caller and the parameters before any database work.
@@ -147,7 +223,8 @@ pub(super) fn admit(identity: &ManagementIdentity, body: &Value) -> Result<Reque
         Some(_) => REVOKE_OPERATION,
         None => return Err(refusal("unknown_method", "not a permissions/v1 operation")),
     };
-    if matches!(identity.principal, Some(Principal::Direct)) {
+    let direct = matches!(identity.principal, Some(Principal::Direct));
+    if direct {
         identity.require_desktop_operator(operation)?;
     } else if !is_cingulate(identity.principal.as_ref()) {
         return Err(operator_required());
@@ -169,7 +246,11 @@ pub(super) fn admit(identity: &ManagementIdentity, body: &Value) -> Result<Reque
             }
         }
     }
-    Ok(Request { operation, params })
+    Ok(Request {
+        operation,
+        params,
+        needs_confirmation: direct && operation == REVOKE_OPERATION,
+    })
 }
 
 impl Request {
@@ -207,7 +288,7 @@ pub(super) fn display_path(path: &Path, homes: &[PathBuf]) -> String {
 /// The person's home folder as written and as grants store it (grants keep
 /// the canonical path, so on macOS a home under /var or a symlinked home
 /// appears in its resolved form).
-pub(super) fn home_folders() -> Vec<PathBuf> {
+pub fn home_folders() -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -245,13 +326,12 @@ fn scope_label(row: &GrantRow, subject: &str) -> String {
     }
 }
 
-/// One `permissions/v1` row. A holder whose agent AFT could not determine
+/// A holder whose agent AFT could not determine
 /// (a worker whose head never registered an agent id here) carries no agent
 /// fields rather than a guessed one.
-pub(super) fn row_json(row: &GrantRow, homes: &[PathBuf]) -> Value {
-    let subject = display_path(&row.path, homes);
+fn holder_json(grant_holder: &GrantHolder) -> Map<String, Value> {
     let mut holder = Map::new();
-    match &row.holder {
+    match grant_holder {
         GrantHolder::Agent { agent_id } => {
             holder.insert("kind".into(), json!("agent"));
             if let Some(agent_id) = agent_id {
@@ -269,10 +349,15 @@ pub(super) fn row_json(row: &GrantRow, homes: &[PathBuf]) -> Value {
             holder.insert("scope_ref".into(), json!(scope_ref));
         }
     }
+    holder
+}
+
+pub(super) fn row_json(row: &GrantRow, homes: &[PathBuf]) -> Value {
+    let subject = display_path(&row.path, homes);
     let ends_with_holder = matches!(row.holder, GrantHolder::Worker { .. });
     let mut value = json!({
         "id": row.grant_id,
-        "holder": holder,
+        "holder": holder_json(&row.holder),
         "module": MODULE_ID,
         "subject_label": subject,
         "scope": scope_token(row),
@@ -301,8 +386,42 @@ pub(super) fn row_json(row: &GrantRow, homes: &[PathBuf]) -> Value {
     value
 }
 
+const PROGRAM_SCOPE: &str = "programs";
+
+fn program_row_json(row: program_grants::Row) -> Value {
+    let subject = row
+        .project_root
+        .file_name()
+        .unwrap_or(row.project_root.as_os_str());
+    let paths = |paths: &[PathBuf]| {
+        paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut scope_label = format!("Can run outside the sandbox: {}", paths(&row.programs));
+    if !row.worktrees.is_empty() {
+        scope_label.push_str(&format!(
+            ". Also in these checkouts: {}",
+            paths(&row.worktrees)
+        ));
+    }
+    json!({
+        "id": row.id,
+        "holder": {"kind": "project", "project_root": row.project_root},
+        "module": MODULE_ID,
+        "subject_label": subject.to_string_lossy(),
+        "scope": PROGRAM_SCOPE,
+        "scope_label": scope_label,
+        "granted_at_ms": row.granted_at_ms,
+        "source": "person",
+        "card_ref": row.card_ref,
+    })
+}
+
 /// `permissions.list`: every live saved grant, or one agent's.
-pub(super) fn list(
+pub fn list(
     conn: &rusqlite::Connection,
     agent_id: Option<&str>,
     homes: &[PathBuf],
@@ -327,6 +446,14 @@ pub(super) fn list(
             "card_ref": row.card_ref,
         }));
     }
+    if agent_id.is_none() {
+        grants.extend(
+            program_grants::list(conn, None)
+                .map_err(unavailable)?
+                .into_iter()
+                .map(program_row_json),
+        );
+    }
     Ok(json!({ "grants": grants }))
 }
 
@@ -335,6 +462,53 @@ pub(super) fn unavailable(error: impl std::fmt::Display) -> ErrorBody {
         "grants_unavailable",
         format!("saved grants unavailable: {error}"),
     )
+}
+
+fn confirmation_unavailable() -> ErrorBody {
+    refusal(
+        "permissions_confirm_unavailable",
+        "Couldn't confirm the removal. No access was removed.",
+    )
+}
+
+fn confirm_refusal(error: ConfirmError) -> ErrorBody {
+    let mut refused = match &error {
+        ConfirmError::Daemon(reply) if reply.code == error_codes::OPERATOR_DECLINED => refusal(
+            "permissions_confirm_declined",
+            "Confirmation was declined. No access was removed.",
+        ),
+        _ => confirmation_unavailable(),
+    };
+    match error {
+        ConfirmError::Daemon(reply) => refused.detail = reply.detail,
+        ConfirmError::Control(error) => log::warn!("permissions/v1: confirmation failed: {error}"),
+    }
+    refused
+}
+
+fn confirmation_summary(db: Option<&GrantDb>, id: &str) -> Result<Option<String>, ErrorBody> {
+    // Take only the path out of the database; a prompt can wait minutes for a person.
+    let path = {
+        let db = db.ok_or_else(|| unavailable("aft.db is not open"))?;
+        let conn = db
+            .lock()
+            .map_err(|_| unavailable("grant database lock poisoned"))?;
+        // The desktop confirmation names an agent's folder. Project program
+        // grants are revoked through Cingulate, which confirms on its own route.
+        if program_grants::exists(&conn, id).map_err(unavailable)? {
+            return Err(confirmation_unavailable());
+        }
+        match remote_grant_rows::folder(&conn, id).map_err(unavailable)? {
+            Some(folder) => Some(PathBuf::from(folder)),
+            None => crate::db::access_grant_rows::live_path(&conn, id).map_err(unavailable)?,
+        }
+    };
+    Ok(path.map(|path| {
+        format!(
+            "Remove the agent's access to {}",
+            display_path(&path, &home_folders())
+        )
+    }))
 }
 
 /// `permissions.revoke` once the grant row is gone: `stopped` counts the
@@ -365,7 +539,7 @@ pub(super) fn stop_folder_tasks(executor: &Executor, scope: &ScopeKey, path: &Pa
     stop_folder_tasks_in(&registries, scope, path)
 }
 
-pub(super) fn stop_folder_tasks_in(
+pub fn stop_folder_tasks_in(
     registries: &[crate::bash_background::registry::BgTaskRegistry],
     scope: &ScopeKey,
     path: &Path,
@@ -403,41 +577,98 @@ pub(super) fn stop_folder_tasks_in(
     count
 }
 
-pub(super) enum RevokedGrant<'a> {
+pub enum RevokedGrant<'a> {
     Local(&'a GrantRow),
     Remote(&'a str),
 }
 
+fn stop_revoked(
+    executor: &Executor,
+    bash: &remote_calls::RunningBash,
+    grant: RevokedGrant<'_>,
+) -> usize {
+    match grant {
+        RevokedGrant::Remote(id) => bash.revoke(id),
+        RevokedGrant::Local(row) => stop_folder_tasks(executor, &row.scope, &row.path),
+    }
+}
+
+pub(super) fn start_revoke_reader(
+    connection: &Path,
+    app: Arc<App>,
+    executor: Arc<Executor>,
+    bash: remote_calls::RunningBash,
+    storage: &Path,
+    using_registration: bool,
+) -> Option<grant_revokes::Worker> {
+    if !using_registration && !aft_base::registration::module_consumer_allowed() {
+        return None;
+    }
+    let path = storage.join("aft.db");
+    let gate = app.grant_revoke_gate().clone();
+    grant_revokes::start(connection.to_owned(), &gate, move |request| {
+        let db = app.open_db(&path).map_err(|error| error.to_string())?;
+        apply_revoke(
+            &db,
+            &request.grant_id,
+            Some(request.requested_at_ms),
+            |grant| stop_revoked(&executor, &bash, grant),
+        )
+        .map(|(outcome, _)| outcome)
+        .map_err(|error| error.message)
+    })
+}
+
 /// Delete before stopping commands, so later calls cannot get the revoked grant.
-pub(super) fn answer(
-    db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
+pub fn answer(
+    db: Option<&GrantDb>,
     request: &Request,
     stop: impl FnOnce(RevokedGrant<'_>) -> usize,
 ) -> Result<Value, ErrorBody> {
     let db = db.ok_or_else(|| unavailable("aft.db is not open"))?;
-    let lock = || {
-        db.lock()
-            .map_err(|_| unavailable("grant database lock poisoned"))
-    };
     if request.operation() == LIST_OPERATION {
-        let conn = lock()?;
+        let conn = db
+            .lock()
+            .map_err(|_| unavailable("grant database lock poisoned"))?;
         return list(&conn, request.agent_id(), &home_folders());
     }
-    let id = request.grant_id();
-    let remote = {
-        let conn = lock()?;
-        remote_grant_rows::revoke(&conn, id).map_err(unavailable)?
-    };
-    if remote {
-        return Ok(revoked(stop(RevokedGrant::Remote(id))));
+    let (outcome, stopped) = apply_revoke(db, request.grant_id(), None, stop)?;
+    Ok(if outcome == Outcome::Revoked {
+        revoked(stopped)
+    } else {
+        not_found()
+    })
+}
+
+pub fn apply_revoke(
+    db: &std::sync::Mutex<crate::db::TrackedConnection>,
+    id: &str,
+    requested_at_ms: Option<i64>,
+    stop: impl FnOnce(RevokedGrant<'_>) -> usize,
+) -> Result<(Outcome, usize), ErrorBody> {
+    let conn = db
+        .lock()
+        .map_err(|_| unavailable("grant database lock poisoned"))?;
+    match program_grants::revoke_through(&conn, id, requested_at_ms).map_err(unavailable)? {
+        Revoke::Revoked(()) => return Ok((Outcome::Revoked, 0)),
+        Revoke::KeptRegranted => return Ok((Outcome::KeptRegranted, 0)),
+        Revoke::NotFound => {}
     }
-    let row = {
-        let conn = lock()?;
-        crate::db::access_grant_rows::revoke_live(&conn, id).map_err(unavailable)?
-    };
-    Ok(match row {
-        None => not_found(),
-        Some(row) => revoked(stop(RevokedGrant::Local(&row))),
+    match remote_grant_rows::revoke_through(&conn, id, requested_at_ms).map_err(unavailable)? {
+        Revoke::Revoked(()) => {
+            drop(conn);
+            return Ok((Outcome::Revoked, stop(RevokedGrant::Remote(id))));
+        }
+        Revoke::KeptRegranted => return Ok((Outcome::KeptRegranted, 0)),
+        Revoke::NotFound => {}
+    }
+    let revoked =
+        access_grant_rows::revoke_live_through(&conn, id, requested_at_ms).map_err(unavailable)?;
+    drop(conn);
+    Ok(match revoked {
+        Revoke::NotFound => (Outcome::NotFound, 0),
+        Revoke::KeptRegranted => (Outcome::KeptRegranted, 0),
+        Revoke::Revoked(row) => (Outcome::Revoked, stop(RevokedGrant::Local(&row))),
     })
 }
 

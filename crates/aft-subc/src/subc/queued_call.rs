@@ -20,6 +20,9 @@ fn lane_for(
 ) -> Lane {
     use crate::data_layer::surfaces::DataCheckoutProbe;
 
+    if matches!(name, "outline" | "zoom") && reads_only_urls(arguments) {
+        return Lane::UrlFetch;
+    }
     // An explicit path may select another checkout. Don't resolve paths or
     // open views on the transport thread just to pick an executor lane.
     if name != "search"
@@ -49,9 +52,151 @@ fn lane_for(
     Lane::HeavyInit
 }
 
+/// Argument keys an outline or zoom call names a location under, at the top
+/// level or in each entry of `batch` (or the older `targets`).
+const LOCATION_KEYS: [&str; 5] = ["target", "url", "path", "filePath", "file"];
+
+/// True when an outline or zoom call names at least one location and every
+/// location it names is an http(s) URL. Such a call reads no file in the root
+/// (see [`Lane::UrlFetch`]). Any other location, an `issue://` or `pr://`
+/// target, or a value of an unexpected shape keeps the call on its usual lane.
+fn reads_only_urls(arguments: &Value) -> bool {
+    fn collect<'a>(value: &'a Value, locations: &mut Vec<&'a Value>) {
+        match value {
+            Value::Array(items) => locations.extend(items),
+            other => locations.push(other),
+        }
+    }
+    let Some(arguments) = arguments.as_object() else {
+        return false;
+    };
+    let mut locations = Vec::new();
+    for key in LOCATION_KEYS {
+        if let Some(value) = arguments.get(key) {
+            collect(value, &mut locations);
+        }
+    }
+    for key in ["batch", "targets"] {
+        let Some(entries) = arguments.get(key) else {
+            continue;
+        };
+        let Some(entries) = entries.as_array() else {
+            return false;
+        };
+        for entry in entries {
+            let Some(entry) = entry.as_object() else {
+                return false;
+            };
+            for key in LOCATION_KEYS {
+                if let Some(value) = entry.get(key) {
+                    collect(value, &mut locations);
+                }
+            }
+        }
+    }
+    !locations.is_empty()
+        && locations.iter().all(|location| {
+            location
+                .as_str()
+                .is_some_and(aft_net::url_fetch::is_http_url)
+        })
+}
+
 #[cfg(test)]
 #[path = "search_queue_tests.rs"]
 mod search_queue_tests;
+
+#[cfg(test)]
+#[path = "url_fetch_lane_tests.rs"]
+mod url_fetch_lane_tests;
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn bash_kill_wait_does_not_block_same_root_read() {
+    use aft_engine::test_bridge::bash_remote::bash_background::registry::install_kill_signal_gate_for_test;
+
+    let (_project, root) = test_support::test_root("bash-kill-lane");
+    let storage = tempfile::tempdir().unwrap();
+    let path = root.as_path().join("read-me.txt");
+    std::fs::write(&path, "still readable\n").unwrap();
+    let ctx = test_support::test_ctx();
+    ctx.update_config(|config| config.project_root = Some(root.as_path().to_path_buf()));
+    let executor = Executor::with_config(crate::executor::ExecutorConfig {
+        pool_size: 4,
+        read_cap: 2,
+        actor_cap: 2,
+        heavy_permits: 1,
+        drr_quantum: 1,
+    });
+    assert!(executor.register_actor(root.clone(), Arc::clone(&ctx)));
+    let session = "bash-kill-lane";
+    let task_id = ctx
+        .bash_background()
+        .spawn(
+            crate::sandbox_spawn::SpawnPlan::Unsandboxed,
+            "sleep 60",
+            session.into(),
+            root.as_path().to_path_buf(),
+            HashMap::new(),
+            crate::bash_background::HardKill::Default,
+            None,
+            storage.path().to_path_buf(),
+            8,
+            true,
+            false,
+            Some(root.as_path().to_path_buf()),
+        )
+        .expect("start piped background task");
+    let (waiting, release) = install_kill_signal_gate_for_test(&task_id);
+    let kill = RawRequest {
+        command: "bash_kill".into(),
+        id: "kill".into(),
+        session_id: Some(session.into()),
+        lsp_hints: None,
+        params: json!({ "task_id": task_id }),
+    };
+    let mut killed = executor.submit_async(
+        root.clone(),
+        lane(&executor, &root, &kill.command, &kill.params),
+        kill.id.clone(),
+        Box::new(move |ctx| crate::commands::bash_kill::handle(&kill, ctx)),
+    );
+    let deadline = Duration::from_secs(10);
+    waiting
+        .recv_timeout(deadline)
+        .expect("kill reaches the signal gate and stays there until released");
+
+    let read = RawRequest {
+        command: "read".into(),
+        id: "read".into(),
+        session_id: Some(session.into()),
+        lsp_hints: None,
+        params: json!({ "file": path }),
+    };
+    let read = executor.submit_async(
+        root.clone(),
+        lane(&executor, &root, &read.command, &read.params),
+        read.id.clone(),
+        Box::new(move |ctx| crate::commands::read::handle_read(&read, ctx)),
+    );
+    // The channel gate, not the command's runtime, orders the two replies.
+    // Release even if the read watchdog fires, so the task is cleaned up.
+    let read_reply = tokio::time::timeout(deadline, read).await;
+    let kill_still_waiting = matches!(killed.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    release.send(()).unwrap();
+    let kill_reply = tokio::time::timeout(deadline, killed)
+        .await
+        .unwrap()
+        .unwrap();
+    let read_reply = read_reply
+        .expect("same-root read must finish while bash_kill is still waiting")
+        .unwrap();
+    assert!(kill_still_waiting);
+    assert!(read_reply.success, "{:?}", read_reply.data);
+    assert!(read_reply.data.to_string().contains("still readable"));
+    assert!(kill_reply.success, "{:?}", kill_reply.data);
+    assert_eq!(kill_reply.data["status"], "killed");
+}
 
 impl PersistentCancelSignal {
     pub(super) fn cancel_once(&self) -> bool {
@@ -204,7 +349,7 @@ pub(super) async fn close_admissions(
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Deadline {
+pub struct Deadline {
     at: Instant,
     received_at: Instant,
     unix_ms: u64,
@@ -279,7 +424,11 @@ pub(super) fn release_route(
     let mut calls = active.lock().unwrap_or_else(|e| e.into_inner());
     let mut terminals = Vec::new();
     calls.retain(|(call_route, corr), call| {
-        if *call_route != route || call.answering || deferred.contains(corr) {
+        if *call_route != route
+            || call.answering
+            || call.detach_policy == RouteDetachPolicy::ReplyCustody
+            || deferred.contains(corr)
+        {
             return true;
         }
         if executor.cancel_job_before_execution(&call.root_id, &call.cancellation)

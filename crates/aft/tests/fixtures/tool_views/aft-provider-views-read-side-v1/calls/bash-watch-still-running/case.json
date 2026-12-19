@@ -1,0 +1,7 @@
+{
+  "tool": "bash_watch",
+  "isError": false,
+  "title": "Print a line, then keep running",
+  "second": null,
+  "ended": "Still running"
+}

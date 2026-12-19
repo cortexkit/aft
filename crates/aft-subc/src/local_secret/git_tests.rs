@@ -1,12 +1,12 @@
 use crate::local_secret::statement::fake::{Duration as VaultDuration, Record, StrictVault};
 use crate::local_secret::{cards, statement};
 use crate::secret::vault::{Material, SecretUseTransport};
-use aft_base::secret_proxy::{
+use aft_engine::local_secret::approval;
+use aft_engine::local_secret::GitSourcesForTest;
+use aft_net::secret_proxy::{
     tests::{scope, Client, Server, K1},
     GitApproval, LocalDelivery, ProxyConfig, SecretProxy,
 };
-use aft_engine::local_secret::approval;
-use aft_engine::secret_proxy::GitSourcesForTest;
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},

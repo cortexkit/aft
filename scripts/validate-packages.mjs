@@ -12,11 +12,13 @@
  *
  * Checks: os/cpu fields match directory, preferUnplugged, bin field,
  * optionalDependencies in core, plugins' aft-bridge dep version,
- * version alignment, required fields.
+ * version alignment, required fields. Pass --check-windows-packs after staging
+ * native artifacts to check the actual Windows npm pack file lists.
  *
  * Exit 0 = all pass. Exit 1 = failures printed to stderr.
  */
 
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,6 +36,7 @@ const PLATFORMS = [
 ];
 
 const errors = [];
+const windowsExecutables = ["bin/aft.exe", "bin/aft-mxc-launch.exe"];
 
 function fail(pkg, msg) {
   errors.push(`[${pkg}] ${msg}`);
@@ -53,8 +56,8 @@ function readPkg(path) {
 const platformVersions = [];
 
 for (const { dir, os, cpu } of PLATFORMS) {
-  const pkgPath = join(root, "packages", "npm", dir, "package.json");
-  const pkg = readPkg(pkgPath);
+  const pkgDir = join(root, "packages", "npm", dir);
+  const pkg = readPkg(join(pkgDir, "package.json"));
   if (!pkg) continue;
 
   const label = `@cortexkit/aft-${dir}`;
@@ -84,6 +87,30 @@ for (const { dir, os, cpu } of PLATFORMS) {
     fail(label, "missing 'bin' field");
   } else if (!pkg.bin.aft) {
     fail(label, "bin field missing 'aft' entry");
+  }
+
+  if (os === "win32") {
+    if (
+      !Array.isArray(pkg.files) ||
+      pkg.files.length !== windowsExecutables.length ||
+      !windowsExecutables.every((file) => pkg.files.includes(file))
+    ) {
+      fail(label, `files must list ${windowsExecutables.join(" and ")}`);
+    }
+    if (process.argv.includes("--check-windows-packs")) {
+      try {
+        const [pack] = JSON.parse(
+          execFileSync("npm", ["pack", "--dry-run", "--json", pkgDir], { encoding: "utf8" }),
+        );
+        for (const file of windowsExecutables) {
+          if (!pack.files.some((entry) => entry.path === file && entry.size > 0)) {
+            fail(label, `npm pack is missing nonempty ${file}`);
+          }
+        }
+      } catch (error) {
+        fail(label, `npm pack failed: ${error.message}`);
+      }
+    }
   }
 
   if (pkg.version) platformVersions.push({ name: label, version: pkg.version });

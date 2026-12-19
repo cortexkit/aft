@@ -6,8 +6,8 @@ use std::path::Path;
 use super::manifest_acceptance::{resolve_with_basis, DecisionBasis};
 use super::{
     api_request_shape, command_head, current_platform, delegate_after_invalid_manifest_notice,
-    enable_gate, gh_shim_state_dir_from, graphql_document_shape, invocation_verb, is_unbound_safe,
-    refuse, regressed_disposition, trust_root, unix_seconds, ManifestProblem, ManifestResolution,
+    enable_gate, governed_state, graphql_document_shape, invocation_verb, is_unbound_safe, refuse,
+    regressed_disposition, trust_root, unix_seconds, ManifestProblem, ManifestResolution,
     RefusalCode, RegressedDisposition, StatePaths, NO_TRUST_ROOT_REFUSAL,
 };
 
@@ -110,15 +110,11 @@ impl<'a> ManifestGuard<'a> {
 
     pub(super) fn unavailable_refusal(&self, args: &[OsString]) -> Option<i32> {
         if is_unbound_safe(args) {
-            return None;
+            return super::worker_reads::refuse_without_manifest(args, self.paths);
         }
         // An agent may select an empty state directory. Check the default too,
         // without constructing StatePaths there: that constructor tightens permissions.
-        let default_root = gh_shim_state_dir_from(
-            None,
-            crate::environment::non_empty_os_var("XDG_STATE_HOME").as_deref(),
-            crate::environment::non_empty_os_var("HOME").as_deref(),
-        );
+        let default_root = super::state_paths::default_root();
         let local_provisioned = manifest_state_was_provisioned(&self.paths.root);
         let governed_launch = enable_gate::launched_enabled();
         if local_provisioned || governed_launch {
@@ -131,7 +127,13 @@ impl<'a> ManifestGuard<'a> {
                 ));
             }
         }
-        if governed_launch || local_provisioned || manifest_state_was_provisioned(&default_root) {
+        let marker_blocks_write = !super::operator_bypass_requested()
+            && (governed_state::is_set(&self.paths.root) || governed_state::is_set(&default_root));
+        if governed_launch
+            || local_provisioned
+            || manifest_state_was_provisioned(&default_root)
+            || marker_blocks_write
+        {
             return Some(refuse(
                 RefusalCode::ManifestUnavailable,
                 "GitHub writes are refused because this machine's signed routing manifest is missing or invalid; without it the write would run as the operator's own account. Ask the operator to repair the manifest. Reads still work.",
@@ -152,22 +154,20 @@ impl<'a> ManifestGuard<'a> {
                 "GitHub routing policy changed before the command could run. Start the command again.",
             );
         }
-        if !is_unbound_safe(args) {
-            match current {
-                ManifestResolution::Invalid(_) | ManifestResolution::Dormant => {
-                    if let Some(status) = self.unavailable_refusal(args) {
-                        return status;
-                    }
+        match current {
+            ManifestResolution::Invalid(_) | ManifestResolution::Dormant => {
+                if let Some(status) = self.unavailable_refusal(args) {
+                    return status;
                 }
-                ManifestResolution::Regressed { manifest, problem } => {
-                    if let RegressedDisposition::Refuse { code, text } =
-                        regressed_disposition(args, &manifest, current_platform(), &problem)
-                    {
-                        return refuse(code, &text);
-                    }
-                }
-                ManifestResolution::Active(_) => {}
             }
+            ManifestResolution::Regressed { manifest, problem } if !is_unbound_safe(args) => {
+                if let RegressedDisposition::Refuse { code, text } =
+                    regressed_disposition(args, &manifest, current_platform(), &problem)
+                {
+                    return refuse(code, &text);
+                }
+            }
+            _ => {}
         }
         delegate(args)
     }
@@ -178,16 +178,28 @@ fn manifest_state_was_provisioned(root: &Path) -> bool {
         "gh-routing-manifest.json",
         trust_root::FILE_NAME,
         trust_root::HIGH_WATER,
+    ]
+    .iter()
+    .any(|name| artifact_present(root, name))
+        || manifest_was_accepted(root)
+}
+
+pub(super) fn manifest_was_accepted(root: &Path) -> bool {
+    [
         "last-valid-manifest.json",
         "manifest-version-high-water.json",
     ]
     .iter()
-    .any(|name| match std::fs::symlink_metadata(root.join(name)) {
+    .any(|name| artifact_present(root, name))
+}
+
+fn artifact_present(root: &Path, name: &str) -> bool {
+    match std::fs::symlink_metadata(root.join(name)) {
         Ok(_) => true,
         // An unreadable record cannot establish that the machine was never
         // provisioned. Only absence permits that fallback.
         Err(error) => error.kind() != io::ErrorKind::NotFound,
-    })
+    }
 }
 
 #[cfg(test)]

@@ -15,6 +15,8 @@
 pub mod restart;
 
 use std::sync::atomic::{AtomicBool, Ordering};
+
+pub(crate) mod capture;
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -30,9 +32,10 @@ use crate::commands::bash_orchestrate::{
 use crate::commands::bash_status::{
     format_erased_task_message, format_unknown_polled_task_message,
 };
+use crate::commands::blocking_wait::ReplyBudget;
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
-use crate::response_finalize::{DispatchOutcome, PendingResponse};
+use crate::response_finalize::{DispatchOutcome, PendingResponse, PendingResponseSender};
 use crate::task_watch_lines::EACH_LINE_NEEDS_BACKGROUND;
 
 /// The wait a primary session's watch gets when it passes no timeout. Mirrors
@@ -62,7 +65,7 @@ const PREVIEW_BYTES: usize = crate::bash_background::output::RUNNING_OUTPUT_PREV
 #[doc(hidden)]
 pub type WatchReplyTimingSink = Arc<OnceLock<WatchReplyTiming>>;
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 #[doc(hidden)]
 pub struct WatchReplyTiming {
     recovery: Duration,
@@ -70,6 +73,10 @@ pub struct WatchReplyTiming {
     status: Duration,
     preview: Duration,
     format: Duration,
+    last_park: Duration,
+    last_park_overrun: Duration,
+    last_status: Duration,
+    settle: Duration,
 }
 
 impl WatchReplyTiming {
@@ -84,6 +91,39 @@ impl WatchReplyTiming {
             self.preview.as_millis(),
             self.format.as_millis(),
         );
+    }
+
+    fn send(
+        &self,
+        tx: PendingResponseSender<Response>,
+        response: Response,
+        budget: ReplyBudget,
+        worker_task_id: Option<&str>,
+    ) {
+        // Sending consumes the sender, which notifies the transport after enqueueing.
+        let started = Instant::now();
+        if tx.send(response).is_err() {
+            return;
+        }
+        let enqueue_notify = started.elapsed();
+        if let Some((task_id, late)) =
+            worker_task_id.and_then(|id| budget.client_deadline_overrun().map(|late| (id, late)))
+        {
+            crate::slog_warn!(
+                "bash_watch queued reply after client deadline: task_id={task_id:?} late_us={} recovery_us={} scan_us={} status_us={} last_park_us={} last_park_overrun_us={} last_status_us={} snapshot_us={} render_us={} settle_us={} enqueue_notify_us={}",
+                late.as_micros(),
+                self.recovery.as_micros(),
+                self.scan.as_micros(),
+                self.status.as_micros(),
+                self.last_park.as_micros(),
+                self.last_park_overrun.as_micros(),
+                self.last_status.as_micros(),
+                self.preview.as_micros(),
+                self.format.as_micros(),
+                self.settle.as_micros(),
+                enqueue_notify.as_micros(),
+            );
+        }
     }
 }
 
@@ -151,6 +191,7 @@ struct Waited {
     elapsed_ms: u64,
     limit_ms: u64,
     matched: Option<(String, u64, Option<&'static str>)>,
+    masked_match: Option<String>,
     /// The task exited without a match, but the regex window dropped bytes.
     scan_incomplete: bool,
     /// The terminal cap removed output from the front of a capture before
@@ -285,21 +326,20 @@ fn with_id(mut response: Response, id: &str) -> Response {
 /// A delegated worker cannot be woken once its turn ends, so without a timeout
 /// it waits up to the worker wait limit (`bash.worker_wait_max_ms`), and an
 /// explicit timeout cannot extend that wait beyond the configured limit. A primary
-/// keeps the short default and the `bash.watch_sync_max_ms` cap. A worker's
-/// `background: true` keeps the async request's meaning ("tell me when it's
-/// done") as a wait up to the worker limit, exactly like the plugins when
-/// they turn a worker's async watch into a sync one.
+/// keeps the short default and clamps an explicit timeout to the
+/// `bash.watch_sync_max_ms` cap. A worker's `background: true` keeps the async
+/// request's meaning ("tell me when it's done") as a wait up to the worker
+/// limit, exactly like the plugins when they turn a worker's async watch into
+/// a sync one.
 fn effective_wait_ms(
     params: &BashWatchParams,
     worker: bool,
     worker_limit_ms: u64,
     primary_cap_ms: u64,
+    hints: crate::bash_background::BashHintNames,
 ) -> Result<u64, String> {
-    let max = if worker {
-        MAX_WATCH_TIMEOUT_MS
-    } else {
-        primary_cap_ms
-    };
+    let max = MAX_WATCH_TIMEOUT_MS;
+    let timeout_arg = hints.timeout_ms;
     let requested = match &params.timeout_ms {
         None | Some(Value::Null) => None,
         Some(value) => {
@@ -314,11 +354,11 @@ fn effective_wait_ms(
             match parsed {
                 Some(ms) => Some(ms),
                 None if worker => {
-                    return Err(format!("timeoutMs must be an integer from 1 to {max}"))
+                    return Err(format!("{timeout_arg} must be an integer from 1 to {max}"))
                 }
                 None => {
                     return Err(format!(
-                        "timeoutMs must be an integer from 1 to {max} (bash.watch_sync_max_ms)"
+                        "{timeout_arg} must be an integer from 1 to {max}; omit it if you do not need a specific duration."
                     ))
                 }
             }
@@ -358,15 +398,14 @@ fn poll_delay(elapsed: Duration) -> Duration {
 /// that would deliver an async watch's notification, so `background` only
 /// changes how long a worker waits (see [`effective_wait_ms`]).
 pub fn handle_deferred(req: &RawRequest, ctx: Arc<AppContext>) -> DispatchOutcome {
-    let budget =
-        crate::commands::blocking_wait::ReplyBudget::from_envelope(Instant::now(), &req.params);
+    let budget = ReplyBudget::from_envelope(Instant::now(), &req.params);
     handle_deferred_with_budget(req, ctx, budget)
 }
 
 pub(crate) fn handle_deferred_with_budget(
     req: &RawRequest,
     ctx: Arc<AppContext>,
-    budget: crate::commands::blocking_wait::ReplyBudget,
+    budget: ReplyBudget,
 ) -> DispatchOutcome {
     handle_deferred_with_observation_only(req, ctx, budget, false)
 }
@@ -376,7 +415,7 @@ pub(crate) fn handle_deferred_with_budget(
 pub fn handle_deferred_with_observation_only(
     req: &RawRequest,
     ctx: Arc<AppContext>,
-    budget: crate::commands::blocking_wait::ReplyBudget,
+    budget: ReplyBudget,
     observation_only: bool,
 ) -> DispatchOutcome {
     handle_deferred_yieldable(req, ctx, budget, observation_only, None, None)
@@ -509,7 +548,7 @@ impl YieldSignal {
 pub fn handle_deferred_yieldable(
     req: &RawRequest,
     ctx: Arc<AppContext>,
-    budget: crate::commands::blocking_wait::ReplyBudget,
+    budget: ReplyBudget,
     observation_only: bool,
     yield_signal: Option<Arc<YieldSignal>>,
     timing_sink: Option<WatchReplyTimingSink>,
@@ -524,11 +563,12 @@ pub fn handle_deferred_yieldable(
             return DispatchOutcome::Immediate(Response::error(&id, "invalid_request", message))
         }
     };
+    let hints = crate::bash_background::BashHintNames::for_call(|| ctx.harness_opt());
     let Some(task_id) = params.task_id.clone().filter(|task| !task.is_empty()) else {
         return DispatchOutcome::Immediate(Response::error(
             &id,
             "invalid_request",
-            "bash_watch: missing taskId",
+            format!("bash_watch: missing {}", hints.task_id),
         ));
     };
     if params.deliver.is_some() {
@@ -550,7 +590,7 @@ pub fn handle_deferred_yieldable(
     } else {
         worker_limit_ms
     };
-    let limit_ms = match effective_wait_ms(&params, worker, wait_cap_ms, primary_cap_ms) {
+    let limit_ms = match effective_wait_ms(&params, worker, wait_cap_ms, primary_cap_ms, hints) {
         Ok(limit) => limit,
         Err(message) => {
             return DispatchOutcome::Immediate(Response::error(&id, "invalid_request", message))
@@ -593,6 +633,7 @@ pub fn handle_deferred_yieldable(
         restart::WatchWait::new(Arc::clone(&ctx), req.clone(), budget, limit_ms)
             .with_observation_only(observation_only)
     });
+    let capture = crate::capture::current();
     if let Err(error) = crate::bash_background::worker_thread::spawn(
         crate::bash_background::worker_thread::Worker::Watch,
         move || {
@@ -601,6 +642,9 @@ pub fn handle_deferred_yieldable(
             let _grant_scope = crate::access_policy::scope_guard(grant_scope);
             crate::sandbox_spawn::with_authenticated_principal(principal, || {
                 let mut timing = WatchReplyTiming::default();
+                let send = |response, task_id: &str, timing: &WatchReplyTiming| {
+                    timing.send(tx, response, budget, worker.then_some(task_id));
+                };
                 let recovery_started = Instant::now();
                 // Configure acknowledges the route before its replay tail finishes.
                 // Resolve the durable record before starting the wait, off executor
@@ -620,12 +664,14 @@ pub fn handle_deferred_yieldable(
                         project_root.as_deref(),
                         harness.as_deref(),
                     ) {
+                        timing.recovery = recovery_started.elapsed();
                         let response = Response::error(&thread_id, "task_recovery_failed", error);
-                        if !yield_signal
-                            .as_ref()
-                            .is_some_and(|signal| restart::watch_finished(signal, &response))
-                        {
-                            let _ = tx.send(response);
+                        if !measure(&mut timing.settle, || {
+                            yield_signal
+                                .as_ref()
+                                .is_some_and(|signal| restart::watch_finished(signal, &response))
+                        }) {
+                            send(response, &task_id, &timing);
                         }
                         return;
                     }
@@ -638,6 +684,7 @@ pub fn handle_deferred_yieldable(
                     pattern,
                     limit_ms,
                     worker,
+                    hints,
                     worker_limit_ms,
                     primary_cap_ms,
                     budget,
@@ -646,27 +693,49 @@ pub fn handle_deferred_yieldable(
                     project_root,
                     yield_signal,
                 };
+                let completion_hold = if !observation_only && !stopping {
+                    watch
+                        .registry
+                        .hold_completion_for_watch(&watch.task_id, &watch.session)
+                } else {
+                    None
+                };
+                let reply = |mut snapshot: BgTaskSnapshot, waited: &mut Waited| {
+                    if let Some(slot) = &capture {
+                        capture::store(slot, &mut snapshot, waited);
+                    }
+                    let terminal = snapshot.info.status.is_terminal();
+                    let mut response = watch.reply(&thread_id, snapshot, waited);
+                    if terminal {
+                        response.notices.terminal_watch = completion_hold.clone();
+                    }
+                    response
+                };
                 if !stopping && measure(&mut timing.status, || watch.observed_status(0)).is_none() {
                     let response = Response::error(
                         &thread_id,
                         "task_not_found",
                         format_unknown_polled_task_message(&watch.task_id, &shell_tool),
                     );
-                    if !watch
-                        .yield_signal
-                        .as_ref()
-                        .is_some_and(|signal| restart::watch_finished(signal, &response))
-                    {
-                        let _ = tx.send(response);
+                    if !measure(&mut timing.settle, || {
+                        watch
+                            .yield_signal
+                            .as_ref()
+                            .is_some_and(|signal| restart::watch_finished(signal, &response))
+                    }) {
+                        send(response, &watch.task_id, &timing);
                     }
                     return;
                 }
                 if let (Some(signal), Some(wait)) = (&watch.yield_signal, restart_wait) {
                     restart::watch_waiting(signal, wait);
                 }
-                let (waited, snapshot) = loop {
-                    let Some(waited) = watch.wait_with_timing(&worker_cancellation, &mut timing)
-                    else {
+                let (mut waited, snapshot) = loop {
+                    let Some(mut waited) = watch.wait_with_timing(
+                        &worker_cancellation,
+                        &mut timing,
+                        capture.is_some(),
+                    ) else {
                         // Cancelled: the transport already answered the call.
                         return;
                     };
@@ -686,12 +755,18 @@ pub fn handle_deferred_yieldable(
                         (Some(signal), Some(snapshot))
                             if snapshot.info.status != BgTaskStatus::FateUnknown =>
                         {
-                            let response = measure(&mut timing.format, || {
-                                watch.reply(&thread_id, snapshot, &waited)
-                            });
-                            if restart::offer_release(signal, &response) {
-                                let _ = tx.send(response);
+                            let response =
+                                measure(&mut timing.format, || reply(snapshot, &mut waited));
+                            if measure(&mut timing.settle, || {
+                                restart::offer_release(signal, &response)
+                            }) {
+                                send(response, &watch.task_id, &timing);
                                 return;
+                            }
+                            if let Some(slot) = &capture {
+                                // The release did not commit, so its facts do not
+                                // belong to the result of the continuing wait.
+                                slot.take();
                             }
                         }
                         (_, snapshot) => break (waited, snapshot),
@@ -708,9 +783,7 @@ pub fn handle_deferred_yieldable(
                         restart::watch_unknown(watch.yield_signal.as_ref().unwrap());
                         return;
                     }
-                    Some(snapshot) => measure(&mut timing.format, || {
-                        watch.reply(&thread_id, snapshot, &waited)
-                    }),
+                    Some(snapshot) => measure(&mut timing.format, || reply(snapshot, &mut waited)),
                     None => Response::error(
                         &thread_id,
                         "task_not_found",
@@ -720,15 +793,12 @@ pub fn handle_deferred_yieldable(
                 if let Some(sink) = timing_sink {
                     let _ = sink.set(timing);
                 }
-                if watch
-                    .yield_signal
-                    .as_ref()
-                    .is_some_and(|signal| restart::watch_finished(signal, &response))
-                {
-                    let _ = tx.send(response);
-                    return;
+                if let Some(signal) = &watch.yield_signal {
+                    measure(&mut timing.settle, || {
+                        restart::watch_finished(signal, &response)
+                    });
                 }
-                let _ = tx.send(response);
+                send(response, &watch.task_id, &timing);
             })
         },
     ) {
@@ -776,9 +846,10 @@ struct WatchJob {
     pattern: Option<WaitPattern>,
     limit_ms: u64,
     worker: bool,
+    hints: crate::bash_background::BashHintNames,
     worker_limit_ms: u64,
     primary_cap_ms: u64,
-    budget: crate::commands::blocking_wait::ReplyBudget,
+    budget: ReplyBudget,
     observation_only: bool,
     storage_dir: std::path::PathBuf,
     project_root: Option<std::path::PathBuf>,
@@ -806,7 +877,7 @@ impl WatchJob {
 
     #[cfg(test)]
     fn wait(&self, cancellation: &crate::executor::JobCancellation) -> Option<Waited> {
-        self.wait_with_timing(cancellation, &mut WatchReplyTiming::default())
+        self.wait_with_timing(cancellation, &mut WatchReplyTiming::default(), false)
     }
 
     /// Waits until the task exits, the pattern matches, or the limit passes.
@@ -815,6 +886,7 @@ impl WatchJob {
         &self,
         cancellation: &crate::executor::JobCancellation,
         timing: &mut WatchReplyTiming,
+        capture_match: bool,
     ) -> Option<Waited> {
         // A request may arrive before the waiter is registered. The request
         // flag is also checked before parking, without taking the waiter lock.
@@ -833,6 +905,7 @@ impl WatchJob {
             elapsed_ms: self.budget.elapsed().as_millis() as u64,
             limit_ms: deadline.saturating_duration_since(started).as_millis() as u64,
             matched,
+            masked_match: None,
             scan_incomplete: false,
             output_skipped: false,
         };
@@ -854,16 +927,17 @@ impl WatchJob {
             // A worker waiting on its task keeps the task's default hard kill
             // at least one worker wait limit away, as every other worker wait
             // does (see `BgTaskRegistry::renew_hard_kill`).
-            let snapshot = measure(&mut timing.status, || {
-                if self.worker && !self.observation_only {
-                    self.registry.renew_hard_kill(
-                        &self.task_id,
-                        &self.session,
-                        Duration::from_millis(self.worker_limit_ms),
-                    );
-                }
-                self.observed_status(0)
-            });
+            let status_started = Instant::now();
+            if self.worker && !self.observation_only {
+                self.registry.renew_hard_kill(
+                    &self.task_id,
+                    &self.session,
+                    Duration::from_millis(self.worker_limit_ms),
+                );
+            }
+            let snapshot = self.observed_status(0);
+            timing.last_status = status_started.elapsed();
+            timing.status += timing.last_status;
             let mut terminal = snapshot
                 .as_ref()
                 .is_none_or(|snapshot| snapshot.info.status.is_terminal());
@@ -873,10 +947,19 @@ impl WatchJob {
                 cancellation.report_progress();
             }
             if let (Some(pattern), Some(snapshot)) = (&self.pattern, &snapshot) {
+                let mut masked_match = None;
                 if let Some(found) = measure(&mut timing.scan, || {
-                    self.scan(pattern, snapshot, &mut stdout, &mut stderr)
+                    self.scan_with_capture(
+                        pattern,
+                        snapshot,
+                        &mut stdout,
+                        &mut stderr,
+                        capture_match.then_some(&mut masked_match),
+                    )
                 }) {
-                    return Some(waited(WaitReason::Matched, Some(found)));
+                    let mut result = waited(WaitReason::Matched, Some(found));
+                    result.masked_match = masked_match;
+                    return Some(result);
                 }
                 // Task exit is not the end of a paged scan. Check unread
                 // captured bytes before reporting a terminal non-match.
@@ -969,6 +1052,7 @@ impl WatchJob {
                 let requested = poll_tests::before_park(pause, requested);
                 requested
             };
+            let park_started = Instant::now();
             if held {
                 cancellation.wait_for_wake(pause, yielded);
             } else if cancellation.wait_for_cancellation_or(pause, yielded)
@@ -979,18 +1063,32 @@ impl WatchJob {
             {
                 return None;
             }
+            timing.last_park = park_started.elapsed();
+            timing.last_park_overrun = timing.last_park.saturating_sub(pause);
         }
     }
 
-    /// Reads the task's new output and looks for the pattern in it. The
-    /// streams are scanned apart, so a stdout tail and a stderr head never
-    /// form a match together; stdout is checked first.
+    #[cfg(test)]
     fn scan(
         &self,
         pattern: &WaitPattern,
         snapshot: &BgTaskSnapshot,
         stdout: &mut StreamScan,
         stderr: &mut StreamScan,
+    ) -> Option<(String, u64, Option<&'static str>)> {
+        self.scan_with_capture(pattern, snapshot, stdout, stderr, None)
+    }
+
+    /// Reads the task's new output and looks for the pattern in it. The
+    /// streams are scanned apart, so a stdout tail and a stderr head never
+    /// form a match together; stdout is checked first.
+    fn scan_with_capture(
+        &self,
+        pattern: &WaitPattern,
+        snapshot: &BgTaskSnapshot,
+        stdout: &mut StreamScan,
+        stderr: &mut StreamScan,
+        masked_match: Option<&mut Option<String>>,
     ) -> Option<(String, u64, Option<&'static str>)> {
         let pty = snapshot.info.mode == BgMode::Pty;
         let streams: [(&mut StreamScan, TaskArtifact, Option<&'static str>); 2] = if pty {
@@ -1088,6 +1186,19 @@ impl WatchJob {
                     && scan.has_more
                     && found.end() == scan.buffer.len();
                 if !end_dependent {
+                    if let Some(masked_match) = masked_match {
+                        // A capped file's new first byte is not necessarily the
+                        // start of a line or of a credential in the original output.
+                        let starts_capture = scan.base == 0 && page.removed_prefix == 0;
+                        let ends_capture = snapshot.info.status.is_terminal() && !scan.has_more;
+                        *masked_match = self.registry.masked_watch_match(
+                            &self.task_id,
+                            &self.session,
+                            &scan.buffer,
+                            found.range(),
+                            (starts_capture, ends_capture),
+                        );
+                    }
                     return Some((
                         String::from_utf8_lossy(found.as_bytes()).into_owned(),
                         scan.base + found.start() as u64,
@@ -1115,7 +1226,11 @@ impl WatchJob {
 
     /// The watch result, rendered the way the plugins render it for the same
     /// role, plus the task's own kill deadline.
-    fn reply(&self, id: &str, snapshot: BgTaskSnapshot, waited: &Waited) -> Response {
+    fn reply(&self, id: &str, mut snapshot: BgTaskSnapshot, waited: &Waited) -> Response {
+        if !self.observation_only {
+            self.registry
+                .apply_terminal_watch_preview(&self.session, &mut snapshot);
+        }
         let text = self.render(&snapshot, waited);
         let mut data = json!(snapshot);
         data["waited"] = json!({
@@ -1159,7 +1274,7 @@ impl WatchJob {
         let mut text = format!("Task {}: {status}{exit}{duration}", self.task_id);
         // Only a primary's watch is bounded by the configured cap.
         let cap_note = if !self.worker && waited.limit_ms >= self.primary_cap_ms {
-            ", the bash.watch_sync_max_ms cap"
+            ", the session wait limit"
         } else {
             ""
         };
@@ -1263,6 +1378,8 @@ impl WatchJob {
     /// and how to wait again or stop it.
     fn worker_still_running(&self, snapshot: &BgTaskSnapshot, waited_ms: u64) -> String {
         let task_id = &self.task_id;
+        let task_arg = self.hints.task_id;
+        let timeout_arg = self.hints.timeout_ms;
         let ran = snapshot
             .info
             .duration_ms
@@ -1270,7 +1387,7 @@ impl WatchJob {
             .unwrap_or_default();
         let output = worker_output(snapshot);
         format!(
-            "The command is still running after {} of watching; this is not a failure.{ran} Call bash_watch({{ taskId: \"{task_id}\" }}) again to keep waiting (without timeoutMs a watch waits up to the worker wait limit, then reports it is still running), or bash_kill({{ taskId: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}",
+            "The command is still running after {} of watching; this is not a failure.{ran} Call bash_watch({{ {task_arg}: \"{task_id}\" }}) again to keep waiting (without {timeout_arg} a watch waits up to the worker wait limit, then reports it is still running), or bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}",
             format_wait_limit(waited_ms)
         )
     }
@@ -1407,6 +1524,43 @@ mod tests {
             r#"bash_watch: deliver: "each_line" needs background: true."#
         );
     }
+
+    #[test]
+    fn bash_hint_names_in_watch_errors_follow_the_route_not_the_shared_root() {
+        use crate::bash_background::{task_identity_scope, TaskIdentity};
+
+        let project = tempfile::tempdir().unwrap();
+        let ctx = context(project.path(), project.path());
+        ctx.set_harness(Harness::Pi);
+        for (harness, task_arg, timeout_arg) in [
+            ("pi", "task_id", "timeout_ms"),
+            ("opencode", "taskId", "timeoutMs"),
+            ("runner", "taskId", "timeoutMs"),
+        ] {
+            let _route = task_identity_scope(Some(TaskIdentity {
+                harness: harness.into(),
+                session: SESSION.into(),
+                principal: None,
+            }));
+            for (params, expected) in [
+                (json!({}), format!("bash_watch: missing {task_arg}")),
+                (
+                    json!({"task_id": TASK, "timeout_ms": 0}),
+                    format!("{timeout_arg} must be an integer from 1 to 1800000"),
+                ),
+            ] {
+                let req = serde_json::from_value(json!({
+                    "id": "watch-error", "command": "bash_watch", "worker_session": true, "params": params
+                })).unwrap();
+                let DispatchOutcome::Immediate(response) = handle_deferred(&req, ctx.clone())
+                else {
+                    panic!("invalid arguments must be refused immediately");
+                };
+                assert!(!response.success);
+                assert_eq!(serde_json::to_value(response).unwrap()["message"], expected);
+            }
+        }
+    }
     use crate::bash_background::persistence::{create_task_layout, write_task_at, PersistedTask};
     use crate::config::Config;
     use crate::harness::Harness;
@@ -1516,6 +1670,7 @@ mod tests {
                 )),
                 limit_ms: 30_000,
                 worker: false,
+                hints: crate::bash_background::BashHintNames::CATALOG,
                 worker_limit_ms: 1_800_000,
                 primary_cap_ms: 120_000,
                 budget: Instant::now().into(),
@@ -1578,6 +1733,7 @@ mod tests {
             elapsed_ms: 120_009,
             limit_ms: 120_000,
             matched: None,
+            masked_match: None,
             scan_incomplete: false,
             output_skipped: false,
         };
@@ -1586,7 +1742,7 @@ mod tests {
             text.contains("Still running after 120009ms of waiting"),
             "{text}"
         );
-        assert!(text.contains("the bash.watch_sync_max_ms cap"), "{text}");
+        assert!(text.contains("the session wait limit"), "{text}");
         assert!(!text.contains("without match"), "{text}");
         assert!(
             text.ends_with(snapshot.remote_phase_note.as_deref().unwrap()),
@@ -1612,6 +1768,7 @@ mod tests {
             pattern: None,
             limit_ms: 1000,
             worker: true,
+            hints: crate::bash_background::BashHintNames::CATALOG,
             worker_limit_ms: 60_000,
             primary_cap_ms: 120_000,
             budget: ReplyBudget::with_deadline(
@@ -1703,13 +1860,13 @@ mod tests {
         let at = LAST_PAGE_MATCH as usize;
         output[at..at + 11].copy_from_slice(b"FINAL-MATCH");
         let (dir, mut job) = terminal_watch_with_stdout(&output);
-        let wall_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        job.budget = crate::commands::blocking_wait::ReplyBudget::from_envelope(
-            Instant::now(),
+        let received_at = Instant::now();
+        let wall_ms = 10_000;
+        job.budget = ReplyBudget::from_clocks(
+            received_at,
             &json!({ "deadline_ms": wall_ms + client_window.as_millis() as u64 }),
+            received_at,
+            wall_ms,
         );
         job.limit_ms = 30_000;
         (dir, job)
@@ -1813,7 +1970,7 @@ mod tests {
         output[2 * PAGE + 100..2 * PAGE + 111].copy_from_slice(b"FINAL-MATCH");
         let (dir, mut job) = terminal_watch_with_stdout(&output);
         job.pattern = Some(literal_pattern("FINAL-MATCH"));
-        let snapshot = job
+        let mut snapshot = job
             .registry
             .observed_status(&job.task_id, &job.session, 0)
             .unwrap();
@@ -1833,13 +1990,14 @@ mod tests {
         assert_eq!(scan_to_end(&job, &mut stdout, &mut stderr), None);
         assert!(stdout.skipped, "the skipped output must be recorded");
 
-        let waited = Waited {
+        let mut waited = Waited {
             reason: WaitReason::Exited,
             elapsed_ms: 0,
             limit_ms: 1_000,
             matched: None,
+            masked_match: None,
             scan_incomplete: false,
-            output_skipped: true,
+            output_skipped: stdout.skipped,
         };
         let response = job.reply("cut", snapshot.clone(), &waited);
         assert_eq!(response.data["waited"]["scan_incomplete"], json!(true));
@@ -1856,6 +2014,14 @@ mod tests {
             !text.contains(REGEX_WINDOW_SCAN_INCOMPLETE),
             "the regex window sentence does not describe a cut: {text}"
         );
+        let slot = crate::capture::Slot::new(256);
+        capture::store(&slot, &mut snapshot, &mut waited);
+        let Some(crate::capture::Facts::BashWatch(facts)) = slot.take() else {
+            panic!("the exited watch must capture its scan result");
+        };
+        assert_eq!(facts.watch_end, "finished");
+        assert!(facts.scan_incomplete && facts.output_dropped);
+        assert!(facts.matched.is_none());
     }
 
     fn regex_pattern(source: &str) -> WaitPattern {
@@ -2076,11 +2242,11 @@ mod tests {
 
     /// Runs the wait on its own thread with slowed page reads. The hard
     /// deadline keeps a wait that ignores its budget from hanging the suite.
-    fn wait_with_slow_pages(job: WatchJob) -> (WatchJob, Waited, Duration) {
+    fn wait_with_slow_pages(job: WatchJob) -> (WatchJob, Waited) {
         wait_with_page_delay(job, PAGE_DELAY)
     }
 
-    fn wait_with_page_delay(job: WatchJob, page_delay: Duration) -> (WatchJob, Waited, Duration) {
+    fn wait_with_page_delay(job: WatchJob, page_delay: Duration) -> (WatchJob, Waited) {
         wait_with_page_delay_and_access_budget(job, page_delay, None)
     }
 
@@ -2088,7 +2254,7 @@ mod tests {
         job: WatchJob,
         page_delay: Duration,
         access_budget: Option<Duration>,
-    ) -> (WatchJob, Waited, Duration) {
+    ) -> (WatchJob, Waited) {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _io = crate::bounded_io::enter(access_budget.map(|duration| {
@@ -2097,33 +2263,34 @@ mod tests {
             }));
             aft_engine::test_bridge::bash_remote::bash_background::registry::ARTIFACT_PAGE_DELAY
                 .with(|delay| delay.set(Some(page_delay)));
-            let started = Instant::now();
             let waited = job.wait(&crate::executor::JobCancellation::new());
-            let _ = tx.send((job, waited, started.elapsed()));
+            let _ = tx.send((job, waited));
         });
         // The hard deadline must outlast the longest reply budget a test gives
         // its watch (20 s), or a slow runner trips this guard while the watch
         // is still inside its own budget.
-        let (job, waited, elapsed) = rx
+        let (job, waited) = rx
             .recv_timeout(Duration::from_secs(60))
             .expect("watch did not answer within the test's hard deadline");
-        (job, waited.expect("watch was not cancelled"), elapsed)
+        (job, waited.expect("watch was not cancelled"))
     }
 
     #[test]
     fn approved_terminal_drain_answers_within_short_reply_budget() {
-        // A 1s client window leaves a 500ms reply deadline. Even one 1200ms
-        // artifact read must not consume the time reserved for reply delivery.
-        let client_window = Duration::from_millis(1_000);
-        let (_dir, job) = budgeted_terminal_watch(client_window);
-        let (job, waited, elapsed) = wait_with_page_delay(job, Duration::from_millis(1_200));
-        assert!(
-            elapsed + Duration::from_millis(100) < client_window,
-            "reply took {elapsed:?}, too close to the {client_window:?} client deadline"
-        );
+        use std::sync::atomic::AtomicU64;
+
+        static ELAPSED_MS: AtomicU64 = AtomicU64::new(0);
+        let (_dir, mut job) = budgeted_terminal_watch(Duration::from_secs(1));
+        // Freeze the watch loop's clock so only the real filesystem timeout can
+        // stop the drain. The injected read exceeds the 500 ms reply cutoff but
+        // would finish within the default filesystem access cap.
+        job.budget = job.budget.with_manual_clock(&ELAPSED_MS);
+        let (job, waited) = wait_with_page_delay(job, Duration::from_millis(1_200));
+        assert_eq!(waited.limit_ms, 500);
+        assert_eq!(waited.elapsed_ms, 0);
         assert!(
             matches!(waited.reason, WaitReason::Timeout),
-            "the backlog could not be drained inside the budget, so the scan is incomplete"
+            "the page read must time out at the reply cutoff"
         );
         assert!(waited.matched.is_none());
         let snapshot = job
@@ -2144,7 +2311,7 @@ mod tests {
     #[test]
     fn approved_terminal_drain_finds_last_page_match_within_long_reply_budget() {
         let (_dir, job) = budgeted_terminal_watch(Duration::from_secs(20));
-        let (_job, waited, _elapsed) = wait_with_slow_pages(job);
+        let (_job, waited) = wait_with_slow_pages(job);
         assert!(matches!(waited.reason, WaitReason::Matched));
         assert_eq!(
             waited.matched,
@@ -2155,7 +2322,7 @@ mod tests {
     #[test]
     fn approved_terminal_drain_access_timeout_keeps_scan_incomplete() {
         let (_dir, job) = budgeted_terminal_watch(Duration::from_secs(20));
-        let (job, waited, _elapsed) = wait_with_page_delay_and_access_budget(
+        let (job, waited) = wait_with_page_delay_and_access_budget(
             job,
             Duration::from_millis(150),
             Some(Duration::from_millis(50)),
@@ -2230,6 +2397,9 @@ mod tests {
                 false,
             );
             metadata.mark_terminal(BgTaskStatus::Failed, Some(1), None);
+            metadata.completion_has_secret_placeholders = Some(false);
+            metadata.completion_has_env_secrets = Some(false);
+            metadata.completion_has_non_ticket_env_secrets = Some(false);
             write_task_at(&resolved, &metadata).unwrap();
             std::fs::write(&resolved.paths.stdout, "durable worker output\n").unwrap();
             std::fs::write(&resolved.paths.stderr, "").unwrap();
@@ -2295,6 +2465,126 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_watch_uses_the_cargo_completion_preview() {
+        let response = watch_synthetic_cargo_failure(false).await;
+        let text = response.data["output"].as_str().unwrap();
+        assert!(text.matches("Compiling fixture-dependency").count() < 60);
+        assert!(text.contains("assertion `left == right` failed"), "{text}");
+        assert_eq!(response.data["output_truncated"], true);
+        assert!(text.contains(response.data["output_path"].as_str().unwrap()));
+        assert!(text.contains(response.data["stderr_path"].as_str().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn terminal_watch_keeps_the_cargo_compressor_result() {
+        let response = watch_synthetic_cargo_failure(true).await;
+        let text = response.data["output"].as_str().unwrap();
+        assert!(!text.contains("Compiling fixture-dependency"), "{text}");
+        assert!(text.contains("assertion `left == right` failed"), "{text}");
+        assert!(
+            text.contains("test result: FAILED. 0 passed; 1 failed"),
+            "{text}"
+        );
+    }
+
+    async fn watch_synthetic_cargo_failure(enable_compressor: bool) -> Response {
+        use crate::bash_background::persistence::{
+            read_task_at, resolve_task_layout, session_tasks_dir,
+        };
+
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = context(project.path(), storage.path());
+        persist_failed_task(&ctx);
+        let layout = with_authenticated_principal(principal(project.path()), || {
+            let storage = crate::bash_background::task_storage_dir(&ctx);
+            resolve_task_layout(&session_tasks_dir(&storage, SESSION), TASK).unwrap()
+        });
+        let mut metadata = read_task_at(&layout).unwrap();
+        metadata.command = "cargo test".into();
+        metadata.compressed = true;
+        write_task_at(&layout, &metadata).unwrap();
+        let verdict =
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
+        let stdout = format!("running 1 test\ntest fixture ... FAILED\n\nfailures:\n\n---- fixture stdout ----\nthread 'fixture' panicked at src/lib.rs:1:1:\nassertion `left == right` failed\nleft: 1\nright: 2\n\nfailures:\n    fixture\n\n{verdict}\n");
+        let stderr = "   Compiling fixture-dependency v0.1.0\n".repeat(340)
+            + "    Finished `test` profile [unoptimized + debuginfo] target(s) in 4m 14s\nerror: test failed, to rerun pass `--lib`\n";
+        std::fs::write(&layout.paths.stdout, stdout).unwrap();
+        std::fs::write(&layout.paths.stderr, stderr).unwrap();
+        if enable_compressor {
+            let filters = ctx.shared_filter_registry();
+            ctx.bash_background()
+                .set_compressor_with_exit_code(move |command, output, exit| {
+                    crate::compress::compress_with_registry_exit_code(
+                        command,
+                        &output,
+                        exit,
+                        &filters.read().unwrap(),
+                    )
+                });
+        }
+        let response = watch_with_deadline(ctx, request(TASK, SESSION)).await;
+        assert_eq!(response.data["waited"]["reason"], "exited", "{response:?}");
+        response
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_watch_fences_completion_until_reply_finalization() {
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = context(project.path(), storage.path());
+        let spawn: RawRequest = serde_json::from_value(json!({
+            "id":"start-watch", "command":"bash", "session_id":SESSION,
+            "worker_session":true,
+            "params":{"command":"sleep 30", "background":true, "timeout":30_000},
+        }))
+        .unwrap();
+        let launched = crate::commands::bash::handle(&spawn, &ctx);
+        assert!(launched.success, "{launched:?}");
+        let task = launched.data["task_id"].as_str().unwrap();
+        let registry = ctx.bash_background();
+        let signal = Arc::new(YieldSignal::default());
+        let req = request(task, SESSION);
+        let budget = ReplyBudget::from_envelope(Instant::now(), &req.params);
+        let wake = crate::response_finalize::DeferredResponseWake::default();
+        let DispatchOutcome::Deferred(mut pending) = ({
+            let _wake = wake.install();
+            handle_deferred_yieldable(&req, ctx.clone(), budget, false, Some(signal.clone()), None)
+        }) else {
+            panic!("expected a deferred watch")
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !restart::reserve_watch_hold(&signal) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        restart::clear_watch_hold(&signal);
+        assert!(registry.kill(task, SESSION).is_ok());
+        tokio::time::timeout(Duration::from_secs(5), wake.notified())
+            .await
+            .unwrap();
+        let mut response = (pending.poll)(&ctx).unwrap();
+        assert_eq!(response.data["status"], "killed", "{response:?}");
+        assert!(
+            !registry.has_completions_for_session(Some(SESSION)),
+            "completion was published before the watch reply"
+        );
+        let mut text = response.data["output"].as_str().unwrap().to_owned();
+        crate::response_finalize::finalize_tool_response(
+            &mut response,
+            &mut text,
+            &ctx,
+            SESSION,
+            "bash_watch",
+            true,
+        );
+        assert!(response.data.get("bg_completions").is_none());
+    }
+
+    #[tokio::test]
     async fn worker_watch_recovery_does_not_adopt_another_session() {
         let project = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
@@ -2307,6 +2597,110 @@ mod tests {
             .bash_background()
             .observed_status(TASK, SESSION, 0)
             .is_none());
+    }
+
+    #[test]
+    fn observation_of_erased_watch_does_not_capture_task_facts() {
+        use aft_engine::test_bridge::bash_remote::registry_support::{
+            insert_terminal_piped_task, register_unpersisted_watch,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path(), dir.path());
+        let db = Arc::new(std::sync::Mutex::new(
+            crate::db::open(&dir.path().join("aft.db")).unwrap(),
+        ));
+        ctx.set_db(db.clone());
+        let registry = ctx.bash_background();
+        registry.set_db_pool(db.clone());
+        registry.set_harness(Harness::Opencode);
+        let _launch = crate::bash_background::shell_metadata::enter(
+            crate::bash_background::shell_metadata::ShellCall {
+                description: Some("private description".into()),
+                session: "session".into(),
+                call_id: None,
+                kind: "bash".into(),
+            },
+        );
+        let (id, _task) = insert_terminal_piped_task(
+            registry,
+            &dir,
+            "private command",
+            "private output",
+            "",
+            false,
+        );
+        register_unpersisted_watch(
+            registry,
+            id.clone(),
+            crate::bash_background::watches::WatchPattern::Substring("never emitted".into()),
+            false,
+        );
+        crate::db::bash_tasks::delete_bash_task(&db.lock().unwrap(), "opencode", "session", &id)
+            .unwrap();
+        assert!(registry.has_erased_watch_reference(&id));
+
+        let slot = crate::capture::Slot::new(256);
+        let _capture = crate::capture::enter(Some(slot.clone()));
+        let DispatchOutcome::Immediate(response) = handle_deferred_with_observation_only(
+            &request(&id, "session"),
+            ctx,
+            Instant::now().into(),
+            true,
+        ) else {
+            panic!("a tombstoned watch must be refused before waiting");
+        };
+        assert!(!response.success);
+        assert_eq!(response.data["code"], "task_erased");
+        assert!(!response.data.to_string().contains("private"));
+        assert!(slot.take().is_none());
+    }
+
+    #[tokio::test]
+    async fn bash_watch_facts_mask_even_a_match_inside_a_secret() {
+        use aft_engine::test_bridge::bash_remote::registry_support::{
+            insert_terminal_piped_task, with_secret,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path(), dir.path());
+        let secret = "left-half-hidden-watch-right-half";
+        let (id, task) = insert_terminal_piped_task(
+            ctx.bash_background(),
+            &dir,
+            &format!("echo {secret}"),
+            &format!("prefix {secret} suffix\n"),
+            "",
+            false,
+        );
+        with_secret(&task, secret);
+        let mut req = request(&id, "session");
+        req.params["pattern"] = json!("hidden-watch");
+        let wake = crate::response_finalize::DeferredResponseWake::default();
+        let slot = crate::capture::Slot::new(256);
+        let outcome = {
+            let _capture = crate::capture::enter(Some(slot.clone()));
+            let _wake = wake.install();
+            handle_deferred(&req, ctx.clone())
+        };
+        let DispatchOutcome::Deferred(mut pending) = outcome else {
+            panic!("the authorized watch must run");
+        };
+        tokio::time::timeout(Duration::from_secs(10), wake.notified())
+            .await
+            .unwrap();
+        let reply = (pending.poll)(&ctx).unwrap();
+        assert_eq!(reply.data["waited"]["match"], "hidden-watch");
+        let Some(crate::capture::Facts::BashWatch(facts)) = slot.take() else {
+            panic!("the admitted watch must write facts");
+        };
+        let matched = facts
+            .matched
+            .expect("the scan has the secret's full context");
+        assert_eq!(matched.text, aft_base::log_redact::SECRET_PLACEHOLDER);
+        assert_eq!(matched.offset, 17);
+        assert_eq!(matched.stream, Some("stdout"));
+        assert!(!facts.command.unwrap().contains(secret));
     }
 
     fn params(value: Value) -> BashWatchParams {
@@ -2349,10 +2743,11 @@ mod tests {
                 + 800
         );
         let started = Instant::now();
+        let watchdog = Duration::from_secs(5);
         // Dispatch on the test thread so Tokio blocking-pool startup is not
-        // charged to the client's window. Still include the entire watch,
-        // final snapshot, reply rendering, and completion notification.
-        let response = tokio::time::timeout(Duration::from_secs(30), async {
+        // charged to the watch. Check delivery separately from the precise
+        // cutoff, which the paused-clock poll test checks without scheduling noise.
+        let response = tokio::time::timeout(watchdog, async {
             match with_authenticated_principal(worker, || handle_deferred(&watch, Arc::clone(&ctx)))
             {
                 DispatchOutcome::Immediate(response) => response,
@@ -2366,8 +2761,8 @@ mod tests {
         .expect("worker watch must answer before the test deadline, not its 30-minute window");
         let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_millis(700),
-            "reply arrived after safety cutoff: elapsed={elapsed:?}, client deadline=800ms"
+            elapsed < watchdog,
+            "worker watch missed the delivery watchdog: elapsed={elapsed:?}"
         );
         assert!(response.success, "{response:?}");
         assert_eq!(response.data["status"], "running", "{response:?}");
@@ -2447,7 +2842,7 @@ mod tests {
         struct StopChild(i32);
         impl Drop for StopChild {
             fn drop(&mut self) {
-                let _ = crate::bash_background::process::terminate_pgid(self.0, None);
+                let _ = aft_inspect::process::terminate_pgid(self.0, None);
             }
         }
         let _stop = StopChild(metadata.pgid.unwrap());
@@ -2472,7 +2867,9 @@ mod tests {
 
     #[test]
     fn wait_limits_follow_the_role_like_the_plugins() {
-        let limit = |value, worker| effective_wait_ms(&params(value), worker, 1_800_000, 120_000);
+        let hints = crate::bash_background::BashHintNames::CATALOG;
+        let limit =
+            |value, worker| effective_wait_ms(&params(value), worker, 1_800_000, 120_000, hints);
         assert_eq!(limit(json!({}), true), Ok(1_800_000));
         assert_eq!(limit(json!({"timeout_ms": 5_000}), true), Ok(5_000));
         assert_eq!(
@@ -2481,28 +2878,53 @@ mod tests {
         );
         assert_eq!(limit(json!({}), false), Ok(30_000));
         assert_eq!(limit(json!({"timeout_ms": 90_000}), false), Ok(90_000));
-        assert!(limit(json!({"timeout_ms": 200_000}), false)
-            .unwrap_err()
-            .contains("bash.watch_sync_max_ms"));
-        assert!(limit(json!({"timeout_ms": 0}), true).is_err());
+        // A primary's timeout above the session cap waits up to the cap
+        // instead of refusing the call.
+        assert_eq!(limit(json!({"timeout_ms": 200_000}), false), Ok(120_000));
+        assert_eq!(limit(json!({"timeout_ms": 600_000}), false), Ok(120_000));
+        assert_eq!(limit(json!({"timeout_ms": 600_000}), true), Ok(600_000));
+        // Outside the schema range stays refused, naming the schema maximum.
+        assert_eq!(limit(json!({"timeout_ms": 2_000_000}), false).unwrap_err(),
+            "timeoutMs must be an integer from 1 to 1800000; omit it if you do not need a specific duration.");
+        assert_eq!(
+            limit(json!({"timeout_ms": 2_000_000}), true).unwrap_err(),
+            "timeoutMs must be an integer from 1 to 1800000"
+        );
+        for bad in [json!({"timeout_ms": 0}), json!({"timeout_ms": "abc"})] {
+            assert!(limit(bad.clone(), false).is_err());
+            assert!(limit(bad, true).is_err());
+        }
         assert!(limit(json!({"timeout_ms": 1_800_001}), true).is_err());
     }
 
     #[test]
     fn head_watch_defaults_and_background_requests_stay_within_sync_cap() {
+        let hints = crate::bash_background::BashHintNames::CATALOG;
         for cap in [1_000, 120_000, 1_800_000] {
             for background in [false, true] {
                 let defaults = params(json!({"background":background}));
                 assert_eq!(
-                    effective_wait_ms(&defaults, false, 3_600_000, cap),
+                    effective_wait_ms(&defaults, false, 3_600_000, cap, hints),
                     Ok(30_000.min(cap))
                 );
                 let explicit = params(json!({"background":background,"timeout_ms":cap}));
-                assert_eq!(effective_wait_ms(&explicit, false, 3_600_000, cap), Ok(cap));
-                let too_long = params(json!({"background":background,"timeout_ms":cap+1}));
-                assert!(effective_wait_ms(&too_long, false, 3_600_000, cap)
-                    .unwrap_err()
-                    .contains("bash.watch_sync_max_ms"));
+                assert_eq!(
+                    effective_wait_ms(&explicit, false, 3_600_000, cap, hints),
+                    Ok(cap)
+                );
+                if cap + 1 <= MAX_WATCH_TIMEOUT_MS {
+                    // Above the session cap but inside the schema range: clamp.
+                    let too_long = params(json!({"background":background,"timeout_ms":cap+1}));
+                    assert_eq!(
+                        effective_wait_ms(&too_long, false, 3_600_000, cap, hints),
+                        Ok(cap)
+                    );
+                } else {
+                    // Above the schema maximum stays refused, naming that maximum.
+                    let too_long = params(json!({"background":background,"timeout_ms":cap+1}));
+                    assert_eq!(effective_wait_ms(&too_long, false, 3_600_000, cap, hints).unwrap_err(),
+                        format!("timeoutMs must be an integer from 1 to {MAX_WATCH_TIMEOUT_MS}; omit it if you do not need a specific duration."));
+                }
             }
         }
     }

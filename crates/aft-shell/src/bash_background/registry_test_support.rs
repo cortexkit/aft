@@ -25,6 +25,14 @@ pub fn terminal_watch_acks_empty(registry: &BgTaskRegistry) -> bool {
 }
 
 impl BgTaskRegistry {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(in crate::bash_background) fn leave_tasks_unwatched_for_test(&self) {
+        self.inner.watchdog_started.store(true, Ordering::SeqCst);
+    }
+
+    // Only the Linux control-rollback tests replay live tasks, and the
+    // test-support bridge re-exports this for daemon tests.
+    #[cfg(any(feature = "test-support", all(test, target_os = "linux")))]
     pub(crate) fn replay_live_task_for_test(&self, storage: &Path, session: &str, task: &str) {
         let resolved =
             crate::bash_background::persistence::resolve_task(storage, session, task).unwrap();
@@ -113,6 +121,14 @@ pub fn display_bodies(
 #[cfg(unix)]
 #[path = "ordering_fixture.rs"]
 pub mod ordering;
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn finish_terminal_transition(
+    registry: &BgTaskRegistry,
+    task: &Arc<BgTask>,
+) -> Result<(), String> {
+    registry.finish_terminal_transition(task, true, CompletionTokenPolicy::Skip)
+}
 
 pub fn set_completion_secrets(task: &BgTask, values: crate::log_redact::SecretValues) {
     *task.completion_secrets.lock().unwrap() = Some(values);

@@ -69,7 +69,6 @@ Every unique failing test below is copied from the baseline logs. The first run 
 - subc transport parity sweep > subc parity: honest reporting > aft_outline array target keeps multi-file text output behavior
 - subc transport parity sweep > subc parity: honest reporting > ast_grep_search reports no_files_matched_scope separately from zero hits
 - subc transport parity sweep > subc parity: honest reporting > ast_grep_search reports searched-zero-hit result for valid scope
-- subc transport parity sweep > subc parity: honest reporting > aft_import remove reports successful no-op when import is absent
 - subc transport parity sweep > subc parity: apply_patch rollback > successful add+update patch changes disk and returns server summary
 - subc transport parity sweep > subc parity: apply_patch rollback > preview then denied edit permission leaves disk unchanged
 - subc transport parity sweep > subc parity: apply_patch rollback > total failure after preview throws the server error

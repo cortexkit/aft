@@ -8,7 +8,7 @@ use crate::local_secret::refusal::Refusal;
 use crate::local_secret::statement::ProxyTarget;
 use crate::local_secret::trusted_binary::TrustedBinary;
 use crate::secret::vault::{Material, SecretUseTransport};
-use aft_base::local_secret::git_proxy::Endpoint;
+use aft_net::local_secret::git_proxy::Endpoint;
 use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, Refusal<'static>>;

@@ -29,7 +29,7 @@ def save(path, value):
     MATRIX.save(path, value)
 
 
-def compare(left, right):
+def compare(left, right, graph_only=False):
     """Compare bytes, never a hash of an artifact against itself."""
     a = json.loads((left / "files.json").read_text())
     b = json.loads((right / "files.json").read_text())
@@ -42,7 +42,10 @@ def compare(left, right):
     other = {path.relative_to(right) for path in (right / "sections").iterdir()}
     if names != other:
         raise ValueError(f"section set differs: {names ^ other}")
-    for name in sorted(names | {Path("sections.json"), Path("resolutions.bin"), Path("queries.jsonl"), Path("dead-code.json"), Path("dead-code-findings.json")}):
+    names.update((Path("sections.json"), Path("resolutions.bin")))
+    if not graph_only:
+        names.update((Path("queries.jsonl"), Path("dead-code.json"), Path("dead-code-findings.json")))
+    for name in sorted(names):
         with (left / name).open("rb") as a, (right / name).open("rb") as b:
             position = 0
             while True:
@@ -83,13 +86,17 @@ INITIAL = {
 }
 
 
-def island(root, round_):
+def island(root, round_, graph_only=False):
     folder = root / "exactness_gate"
     folder.mkdir(exist_ok=True)
+    # Keep the byte gate on the incremental path even in projects where
+    # the usual witness name has thousands of unrelated readers.
+    initial = ({name: source.replace("run(", "exactnessGateDispatch(") for name, source in INITIAL.items()}
+               if graph_only else INITIAL)
     if round_ == 0:
         if any(folder.iterdir()):
             raise ValueError("witness island already exists")
-        for name, source in INITIAL.items():
+        for name, source in initial.items():
             (folder / name).write_text(source)
         return []
     changes = []
@@ -102,7 +109,7 @@ def island(root, round_):
         changes.append("exactness_gate/remove.ts")
         (folder / "rename_me.ts").rename(folder / "renamed.ts")
         changes.extend(["exactness_gate/rename_me.ts", "exactness_gate/renamed.ts"])
-        put("service.ts", INITIAL["service.ts"].replace("extends Base", "extends Other").replace("worker: Base", "worker: Other").replace("return value + 2", "return value + 7"))
+        put("service.ts", initial["service.ts"].replace("extends Base", "extends Other").replace("worker: Base", "worker: Other").replace("return value + 2", "return value + 7"))
         put("main.ts", INITIAL["main.ts"].replace("'./service'", "'@gate/service'"))
         put("tsconfig.json", '{"compilerOptions":{"baseUrl":".","paths":{"@gate/*":["./*","../*"]}}}\n')
         put("iface.go", INITIAL["iface.go"].replace("Run() }", "Run(); Extra() }"))
@@ -251,6 +258,9 @@ def probe(args, binary, mode, root, store, out, threads, reference=None, changes
     env = {k: v for k, v in os.environ.items() if not k.startswith("AFT_")}
     env.update(AFT_CALLGRAPH_BUILD_CACHE_BYTES=str(args.build_cache_bytes),
                AFT_CALLGRAPH_SPILL_BYTES=str(args.spill_bytes))
+    graph_only = getattr(args, "graph_only", False)
+    if graph_only:
+        env["AFT_EXACTNESS_GRAPH_ONLY"] = "1"
     if flip:
         env["AFT_EXACTNESS_FLIP_SITE"] = "exactness_gate/service.ts"
     started = time.monotonic()
@@ -270,7 +280,15 @@ def probe(args, binary, mode, root, store, out, threads, reference=None, changes
                 print(f"exactness {out.name}: {mode} still running ({time.monotonic()-started:.0f}s)", flush=True)
     elapsed = time.monotonic() - started
     row = {"mode": mode, "threads": threads, "seconds": elapsed, "exit_code": code, "command": command}
-    if code == 0:
+    if code == 0 and mode.startswith("step-"):
+        row["step"] = json.loads((out / "step.json").read_text())
+    elif code == 0 and (graph_only or mode.endswith("-graph")):
+        row["health"] = json.loads((out / "health.json").read_text())
+        if mode == "refresh":
+            row["incremental"] = "EXACTNESS incremental refresh published:" in (out / "probe.log").read_text()
+            if not row["incremental"]:
+                raise ValueError(f"{out}: missing incremental publication witness")
+    elif code == 0:
         operations = {}
         positive_paths = 0
         errors = 0
@@ -300,6 +318,7 @@ def run_repository(args, entry):
               "reference_sha256": MATRIX.sha256(args.reference), "candidate_sha256": MATRIX.sha256(args.candidate),
               "reference_source": args.reference_source, "candidate_source": args.candidate_source,
               "threads": args.threads, "cache_bytes": args.cache_bytes,
+              "graph_only": args.graph_only,
               "build_cache_bytes": args.build_cache_bytes, "spill_bytes": args.spill_bytes,
               "future_knobs": "AFT_CALLGRAPH_BUILD_CACHE_BYTES and AFT_CALLGRAPH_SPILL_BYTES passed through; legacy builder ignores them",
               "section_comparison": "byte equality by section ID after copy-only fold on both sides; physical order excluded",
@@ -308,24 +327,26 @@ def run_repository(args, entry):
     originals = {}
     native = None
     try:
-        island(root, 0)
+        island(root, 0, args.graph_only)
+        reference_threads = max(args.threads) if args.graph_only else 1
         reference = folder / "reference-0"
-        result["runs"].append(probe(args, args.reference, "cold", root, folder / "reference-store-0", reference, 1))
-        plan = json.loads((reference / "native.json").read_text())
-        native, originals = native_edits(args.reference, root, plan, args.seed)
-        save(folder / "native-edits.json", native)
+        result["runs"].append(probe(args, args.reference, "cold", root, folder / "reference-store-0", reference, reference_threads))
+        if not args.graph_only:
+            plan = json.loads((reference / "native.json").read_text())
+            native, originals = native_edits(args.reference, root, plan, args.seed)
+            save(folder / "native-edits.json", native)
         candidates = {}
         for threads in args.threads:
             out = folder / f"candidate-{threads}-0"
             store = folder / f"candidate-store-{threads}"
             result["runs"].append(probe(args, args.candidate, "cold", root, store, out, threads, reference))
-            compare(reference, out)
+            compare(reference, out, args.graph_only)
             candidates[threads] = store
         if args.negative_control:
             out = folder / "broken-candidate"
             try:
                 probe(args, args.candidate, "cold", root, folder / "broken-store", out, 1, reference, flip=True)
-                compare(reference, out)
+                compare(reference, out, args.graph_only)
             except ValueError as error:
                 message = str(error)
                 if "exactness_gate/service.ts" not in message or "CONTROL flipped" not in (out / "probe.log").read_text():
@@ -335,11 +356,13 @@ def run_repository(args, entry):
                 raise ValueError("deliberately broken candidate passed")
         for round_ in (1, 2):
             previous = reference
-            changed = island(root, round_) + apply_native(root, native, round_)
+            changed = island(root, round_, args.graph_only)
+            if native:
+                changed += apply_native(root, native, round_)
             changes = folder / f"changes-{round_}.json"
             save(changes, changed)
             reference = folder / f"reference-{round_}"
-            result["runs"].append(probe(args, args.reference, "cold", root, folder / f"reference-store-{round_}", reference, 1))
+            result["runs"].append(probe(args, args.reference, "cold", root, folder / f"reference-store-{round_}", reference, reference_threads))
             before = {row["path"]: row["fragment"] for row in json.loads((previous / "files.json").read_text())}
             after = {row["path"]: row["fragment"] for row in json.loads((reference / "files.json").read_text())}
             affected = [path for path in sorted(before.keys() | after.keys()) if path not in changed and before.get(path) != after.get(path)]
@@ -349,7 +372,11 @@ def run_repository(args, entry):
                 # the previous publication and the explicit changed paths.
                 out = folder / f"refresh-{threads}-{round_}"
                 result["runs"].append(probe(args, args.candidate, "refresh", root, store, out, threads, reference, changes))
-                compare(reference, out)
+                compare(reference, out, args.graph_only)
+                if args.graph_only:
+                    # The restarted publication was compared with a cold build
+                    # of the same tree using the unchanged resolver.
+                    continue
                 cold = folder / f"candidate-cold-{threads}-{round_}"
                 result["runs"].append(probe(args, args.candidate, "cold", root, folder / f"candidate-cold-store-{threads}-{round_}", cold, threads, reference))
                 compare(out, cold)
@@ -386,6 +413,8 @@ def main():
     parser.add_argument("--seed", type=int, default=1441)
     parser.add_argument("--timeout-s", type=int, default=14400, help="per probe, not whole project")
     parser.add_argument("--negative-control", action="store_true")
+    parser.add_argument("--graph-only", action="store_true",
+                        help="compare graph bytes and full resolutions; skip native edits and queries")
     args = parser.parse_args()
     for key in ("reference", "candidate", "manifest", "results"):
         setattr(args, key, getattr(args, key).resolve())

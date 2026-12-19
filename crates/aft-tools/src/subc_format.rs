@@ -46,16 +46,14 @@ impl Eq for dyn CodeSearchNotice {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormatContext {
+    /// Catalog spelling used by this call, including after deferred execution.
+    pub reply_tool_names: crate::host_tool_names::ReplyToolNames,
     pub agent_specified_range: bool,
     pub outline_mode: OutlineMode,
     pub callgraph_op: Option<String>,
     pub callgraph_include_unresolved: bool,
     pub zoom_target_label: Option<String>,
     pub ast_dry_run: bool,
-    pub import_op: Option<String>,
-    pub import_remove_name: Option<String>,
-    pub import_file_arg: Option<String>,
-    pub import_module_arg: Option<String>,
     pub move_file_arg: Option<String>,
     pub move_dest_arg: Option<String>,
     pub safety_op: Option<String>,
@@ -68,6 +66,7 @@ pub struct FormatContext {
     pub worker_session: bool,
     /// Whether the caller's tool catalog includes `bash_watch`.
     pub bash_watch_available: Option<bool>,
+    pub bash_hint_names: crate::bash_background::BashHintNames,
     /// The caller's names for AFT's command and patch tools, from the call's
     /// envelope; `None` when it sent none. Carried here because this context
     /// travels with a call through every deferred path, bash included.
@@ -157,16 +156,13 @@ impl BashCodeSearchHint {
 impl Default for FormatContext {
     fn default() -> Self {
         Self {
+            reply_tool_names: Default::default(),
             agent_specified_range: false,
             outline_mode: OutlineMode::Text,
             callgraph_op: None,
             callgraph_include_unresolved: false,
             zoom_target_label: None,
             ast_dry_run: false,
-            import_op: None,
-            import_remove_name: None,
-            import_file_arg: None,
-            import_module_arg: None,
             move_file_arg: None,
             move_dest_arg: None,
             safety_op: None,
@@ -175,6 +171,7 @@ impl Default for FormatContext {
             bash_output_mode: None,
             worker_session: false,
             bash_watch_available: None,
+            bash_hint_names: crate::bash_background::BashHintNames::CATALOG,
             host_tool_names: None,
             bash_code_search_hint: None,
             runner_notice: None,
@@ -183,8 +180,33 @@ impl Default for FormatContext {
 }
 
 impl FormatContext {
+    /// Recompute argument-derived fields without losing server-owned reply settings.
+    pub fn with_normalized_arguments(
+        &self,
+        bare_name: &str,
+        arguments: &Value,
+        project_root: &Path,
+    ) -> Self {
+        let mut context = Self::from_tool_call(bare_name, arguments, project_root);
+        context.reply_tool_names = self.reply_tool_names;
+        context.worker_session = self.worker_session;
+        context.bash_watch_available = self.bash_watch_available;
+        context.bash_hint_names = self.bash_hint_names;
+        context.host_tool_names = self.host_tool_names.clone();
+        context.bash_code_search_hint = self.bash_code_search_hint.clone();
+        context.runner_notice = self.runner_notice.clone();
+        if bare_name == "move" {
+            context.move_file_arg = move_string_arg_for_call(bare_name, arguments, "path");
+        }
+        if bare_name == "safety" {
+            context.safety_file_arg = safety_string_arg_for_call(bare_name, arguments, "path");
+        }
+        context
+    }
+
     pub fn from_tool_call(bare_name: &str, arguments: &Value, project_root: &Path) -> Self {
         Self {
+            reply_tool_names: Default::default(),
             agent_specified_range: agent_specified_read_range(arguments),
             outline_mode: outline_mode_for_call(bare_name, arguments, project_root),
             callgraph_op: callgraph_op_for_call(bare_name, arguments),
@@ -193,10 +215,6 @@ impl FormatContext {
             ),
             zoom_target_label: zoom_target_label_for_call(bare_name, arguments),
             ast_dry_run: ast_replace_dry_run_for_call(bare_name, arguments),
-            import_op: import_string_arg_for_call(bare_name, arguments, "op"),
-            import_remove_name: import_string_arg_for_call(bare_name, arguments, "removeName"),
-            import_file_arg: import_string_arg_for_call(bare_name, arguments, "filePath"),
-            import_module_arg: import_string_arg_for_call(bare_name, arguments, "module"),
             move_file_arg: move_string_arg_for_call(bare_name, arguments, "filePath"),
             move_dest_arg: move_string_arg_for_call(bare_name, arguments, "destination"),
             safety_op: safety_string_arg_for_call(bare_name, arguments, "op"),
@@ -205,6 +223,7 @@ impl FormatContext {
             bash_output_mode: bash_output_mode_for_call(bare_name, arguments),
             worker_session: false,
             bash_watch_available: None,
+            bash_hint_names: crate::bash_background::BashHintNames::CATALOG,
             host_tool_names: None,
             bash_code_search_hint: None,
             runner_notice: None,
@@ -216,9 +235,9 @@ fn bash_output_mode_for_call(bare_name: &str, arguments: &Value) -> Option<Strin
     if bare_name != "bash_status" {
         return None;
     }
-    let obj = arguments.as_object()?;
-    obj.get("outputMode")
-        .or_else(|| obj.get("output_mode"))
+    let obj = arguments.get("params").unwrap_or(arguments).as_object()?;
+    obj.get("output_mode")
+        .or_else(|| obj.get("outputMode"))
         .and_then(Value::as_str)
         .map(str::to_string)
 }
@@ -314,17 +333,6 @@ fn ast_replace_dry_run_for_call(bare_name: &str, arguments: &Value) -> bool {
         .is_some_and(coerce_boolean)
 }
 
-fn import_string_arg_for_call(bare_name: &str, arguments: &Value, key: &str) -> Option<String> {
-    if bare_name != "import" {
-        return None;
-    }
-    arguments
-        .as_object()
-        .and_then(|obj| obj.get(key))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-}
-
 fn move_string_arg_for_call(bare_name: &str, arguments: &Value, key: &str) -> Option<String> {
     if bare_name != "move" {
         return None;
@@ -397,6 +405,7 @@ pub(crate) fn format_response_unbounded(
     response: &Response,
     ctx: &FormatContext,
 ) -> String {
+    let _names = ctx.reply_tool_names.enter();
     // The inspect tool is registered as `aft_inspect`; standalone tool calls
     // keep that spelling while subc hoists it to `inspect`. Both must reach
     // the inspect renderer rather than the raw-JSON fallback for tools the
@@ -447,14 +456,21 @@ pub(crate) fn format_response_unbounded(
         "ast_replace" => format_ast_replace(data, ctx.ast_dry_run),
         "delete" => format_delete(data),
         "move" => format_move(data, ctx),
-        "import" => format_import(data, ctx),
         "safety" => format_safety(data, ctx),
-        "bash_status" => format_bash_status(
-            data,
-            ctx.bash_output_mode.as_deref(),
-            ctx.worker_session,
-            ctx.bash_watch_available.unwrap_or(ctx.worker_session),
-        ),
+        "bash_status" => {
+            let mut text = format_bash_status(
+                data,
+                ctx.bash_output_mode.as_deref(),
+                ctx.worker_session,
+                ctx.bash_watch_available.unwrap_or(ctx.worker_session),
+                ctx.bash_hint_names,
+            );
+            if let Some(warning) = data["timeout_cleanup_warning"].as_str() {
+                text.push('\n');
+                text.push_str(warning);
+            }
+            text
+        }
         "bash_kill" => format_bash_kill(data),
         "bash_write" => format_bash_write(data),
         _ => unreachable!("core agent tools are exhaustive"),
@@ -471,7 +487,9 @@ pub(crate) fn format_response_unbounded(
             };
         }
     }
-    crate::response_finalize::append_watcher_query_notice(&mut text, response);
+    if bare_name != "inspect" || !has_current_inspect_header(&text) {
+        crate::response_finalize::append_watcher_query_notice(&mut text, response);
+    }
     if bare_name == "callgraph" {
         crate::response_finalize::append_callgraph_pending_notice(&mut text, response);
         text = prepend_callgraph_skipped_denied(text, data);
@@ -543,18 +561,18 @@ fn created_file_syntax_error_line(data: &Value) -> Option<String> {
     Some(crate::edit::created_file_syntax_error_notice(line))
 }
 
-fn import_string_field(response: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+fn json_string_field(response: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
     response
         .get(key)
         .and_then(Value::as_str)
         .map(str::to_string)
 }
 
-fn import_number_field(response: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
-    response.get(key).and_then(import_number_value)
+fn json_number_field(response: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    response.get(key).and_then(json_number_value)
 }
 
-fn import_number_value(value: &Value) -> Option<String> {
+fn json_number_value(value: &Value) -> Option<String> {
     let number = value.as_number()?;
     if let Some(n) = number.as_i64() {
         Some(n.to_string())
@@ -563,18 +581,6 @@ fn import_number_value(value: &Value) -> Option<String> {
     } else {
         number.as_f64().map(|n| n.to_string())
     }
-}
-
-fn import_module_name(response: &serde_json::Map<String, Value>, ctx: &FormatContext) -> String {
-    import_string_field(response, "module")
-        .or_else(|| ctx.import_module_arg.clone())
-        .unwrap_or_else(|| "(module)".to_string())
-}
-
-fn import_file_name(response: &serde_json::Map<String, Value>, ctx: &FormatContext) -> String {
-    import_string_field(response, "file")
-        .or_else(|| ctx.import_file_arg.clone())
-        .unwrap_or_default()
 }
 
 fn format_apply_patch(data: &Value) -> String {
@@ -734,7 +740,7 @@ fn format_move(data: &Value, ctx: &FormatContext) -> String {
         .clone()
         .or_else(|| {
             response
-                .and_then(|record| import_string_field(record, "file"))
+                .and_then(|record| json_string_field(record, "file"))
                 .map(|path| shorten_path(&path))
         })
         .filter(|path| !path.is_empty())
@@ -746,7 +752,7 @@ fn format_move(data: &Value, ctx: &FormatContext) -> String {
         .clone()
         .or_else(|| {
             response
-                .and_then(|record| import_string_field(record, "destination"))
+                .and_then(|record| json_string_field(record, "destination"))
                 .map(|path| shorten_path(&path))
         })
         .filter(|path| !path.is_empty())
@@ -789,133 +795,6 @@ fn extract_move_source_delete_message(warning: &str) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn format_import(data: &Value, ctx: &FormatContext) -> String {
-    let Some(response) = data.as_object() else {
-        return "No import result.".to_string();
-    };
-
-    match ctx.import_op.as_deref() {
-        Some("organize") => {
-            let group_text = response
-                .get("groups")
-                .and_then(Value::as_array)
-                .filter(|groups| !groups.is_empty())
-                .map(|groups| {
-                    groups
-                        .iter()
-                        .map(|group| {
-                            let name = group
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("unknown");
-                            let count = group
-                                .get("count")
-                                .and_then(import_number_value)
-                                .unwrap_or_else(|| "0".to_string());
-                            format!("{name}: {count}")
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" · ")
-                })
-                .unwrap_or_else(|| "No imports found".to_string());
-            let removed_duplicates = import_number_field(response, "removed_duplicates")
-                .unwrap_or_else(|| "0".to_string());
-            [
-                format!("organized {}", import_file_name(response, ctx)),
-                format!("groups {group_text}"),
-                format!("duplicates removed {removed_duplicates}"),
-            ]
-            .join("\n")
-        }
-        Some("add") => {
-            let binding_names = |key| {
-                response
-                    .get(key)
-                    .and_then(Value::as_array)
-                    .map(|names| {
-                        names
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default()
-            };
-            let status = if response.contains_key("added_names") {
-                let added = binding_names("added_names");
-                let present = binding_names("already_imported_names");
-                let mut parts = Vec::new();
-                if !added.is_empty() {
-                    parts.push(format!("added {added}"));
-                }
-                if !present.is_empty() {
-                    parts.push(format!("{present} already imported"));
-                }
-                parts.join("; ")
-            } else {
-                let action =
-                    if response.get("already_present").and_then(Value::as_bool) == Some(true) {
-                        "already present"
-                    } else {
-                        "added"
-                    };
-                format!("{action} {}", import_module_name(response, ctx))
-            };
-            [
-                status,
-                format!("file {}", import_file_name(response, ctx)),
-                format!(
-                    "group {}",
-                    import_string_field(response, "group").unwrap_or_else(|| "—".to_string())
-                ),
-            ]
-            .join("\n")
-        }
-        Some("remove") => {
-            let module = import_module_name(response, ctx);
-            let removed = response.get("removed").and_then(Value::as_bool) != Some(false);
-            // Older producers have no remaining-binding metadata. Preserve their
-            // scope summary instead of inventing a zero remaining-name count.
-            if !response.contains_key("remaining_names") && !response.contains_key("only_name") {
-                let status = if removed { "removed" } else { "not present" };
-                let scope = ctx
-                    .import_remove_name
-                    .as_deref()
-                    .filter(|name| !name.is_empty())
-                    .map(|name| format!("name {name}"))
-                    .unwrap_or_else(|| "scope entire import".to_string());
-                return [
-                    format!("{status} {module}"),
-                    format!("file {}", import_file_name(response, ctx)),
-                    scope,
-                ]
-                .join("\n");
-            }
-            let status = if !removed {
-                format!("not present {module}")
-            } else if let Some(name) = ctx
-                .import_remove_name
-                .as_deref()
-                .filter(|name| !name.is_empty())
-            {
-                if response.get("only_name").and_then(Value::as_bool) == Some(true) {
-                    format!("removed the {module} import (its only name)")
-                } else {
-                    let remaining = response
-                        .get("remaining_names")
-                        .and_then(import_number_value)
-                        .unwrap_or_else(|| "0".to_string());
-                    format!("removed {name} from the {module} import ({remaining} names remain)")
-                }
-            } else {
-                format!("removed the {module} import")
-            };
-            [status, format!("file {}", import_file_name(response, ctx))].join("\n")
-        }
-        _ => "No import result.".to_string(),
-    }
-}
-
 fn format_safety(data: &Value, ctx: &FormatContext) -> String {
     let Some(response) = data.as_object() else {
         return "No safety result.".to_string();
@@ -924,9 +803,9 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
     match ctx.safety_op.as_deref() {
         Some("undo") => {
             if response.get("operation").and_then(Value::as_bool) == Some(true) {
-                let op_id = import_string_field(response, "op_id")
+                let op_id = json_string_field(response, "op_id")
                     .unwrap_or_else(|| "(operation)".to_string());
-                let files = import_number_field(response, "restored_count").unwrap_or_else(|| {
+                let files = json_number_field(response, "restored_count").unwrap_or_else(|| {
                     response
                         .get("restored")
                         .and_then(Value::as_array)
@@ -956,22 +835,22 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
                 let file = ctx
                     .safety_file_arg
                     .clone()
-                    .or_else(|| import_string_field(response, "path"))
+                    .or_else(|| json_string_field(response, "path"))
                     .unwrap_or_else(|| "(file)".to_string());
                 let backup =
-                    import_string_field(response, "backup_id").unwrap_or_else(|| "—".to_string());
+                    json_string_field(response, "backup_id").unwrap_or_else(|| "—".to_string());
                 let mut lines = vec![
                     format!("restored {}", shorten_path(&file)),
                     format!("backup {backup}"),
                 ];
-                if let Some(warning) = import_string_field(response, "warning") {
+                if let Some(warning) = json_string_field(response, "warning") {
                     lines.push(format!("warning {warning}"));
                 }
                 lines.join("\n")
             }
         }
         Some("history") => {
-            let file = import_string_field(response, "file")
+            let file = json_string_field(response, "file")
                 .or_else(|| ctx.safety_file_arg.clone())
                 .unwrap_or_else(|| "(file)".to_string());
             let entries = records_field(response, "entries");
@@ -1043,11 +922,11 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
             lines.join("\n")
         }
         Some("checkpoint") => {
-            let name = import_string_field(response, "name")
+            let name = json_string_field(response, "name")
                 .or_else(|| ctx.safety_name_arg.clone())
                 .unwrap_or_else(|| "(checkpoint)".to_string());
             let files =
-                import_number_field(response, "file_count").unwrap_or_else(|| "0".to_string());
+                json_number_field(response, "file_count").unwrap_or_else(|| "0".to_string());
             let file_count = number_field(response, "file_count").unwrap_or(0);
             let requested = number_field(response, "requested_count");
             let paths = string_array(response.get("paths"));
@@ -1108,17 +987,17 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
             if let Some(evicted) = evicted {
                 lines.push(format!("evicted {evicted}"));
             }
-            if let Some(durability) = import_string_field(response, "durability") {
+            if let Some(durability) = json_string_field(response, "durability") {
                 lines.push(durability);
             }
             lines.join("\n")
         }
         Some("restore") => {
-            let name = import_string_field(response, "name")
+            let name = json_string_field(response, "name")
                 .or_else(|| ctx.safety_name_arg.clone())
                 .unwrap_or_else(|| "(checkpoint)".to_string());
             let files =
-                import_number_field(response, "file_count").unwrap_or_else(|| "0".to_string());
+                json_number_field(response, "file_count").unwrap_or_else(|| "0".to_string());
             let file_count = number_field(response, "file_count").unwrap_or(0);
             let paths = string_array(response.get("paths"));
             let unchanged = string_array(response.get("unchanged"));
@@ -1148,14 +1027,14 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
                 ]
             };
             lines.extend(checkpoint_path_lines(&name, &paths, &unchanged));
-            if let Some(durability) = import_string_field(response, "durability") {
+            if let Some(durability) = json_string_field(response, "durability") {
                 lines.push(durability);
             }
             lines.join("\n")
         }
         Some("list") => {
             if let Some(paths) = response.get("paths") {
-                let name = import_string_field(response, "name")
+                let name = json_string_field(response, "name")
                     .or_else(|| ctx.safety_name_arg.clone())
                     .unwrap_or_else(|| "(checkpoint)".to_string());
                 let paths = string_array(Some(paths));
@@ -1187,7 +1066,7 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
                                 .unwrap_or_else(|| format!("checkpoint-{}", index + 1));
                             let file_count = checkpoint
                                 .get("file_count")
-                                .and_then(import_number_value)
+                                .and_then(json_number_value)
                                 .unwrap_or_else(|| "0".to_string());
                             let created = checkpoint
                                 .get("created_at")
@@ -1199,7 +1078,7 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
                         .join("\n"),
                 );
             }
-            if let Some(durability) = import_string_field(response, "durability") {
+            if let Some(durability) = json_string_field(response, "durability") {
                 lines.push(durability);
             }
             lines.join("\n")
@@ -1212,7 +1091,7 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
 /// Reply text for `aft_safety` op `purge`: what was removed, what could not
 /// be, and that none of it can be recovered.
 fn format_safety_purge(response: &serde_json::Map<String, Value>) -> String {
-    let path = import_string_field(response, "path").unwrap_or_else(|| "(path)".to_string());
+    let path = json_string_field(response, "path").unwrap_or_else(|| "(path)".to_string());
     let stacks = number_field(response, "undo_stacks_removed").unwrap_or(0);
     let entries = number_field(response, "undo_entries_removed").unwrap_or(0);
     let complete = response.get("complete").and_then(Value::as_bool) != Some(false);
@@ -1259,10 +1138,10 @@ fn format_safety_purge(response: &serde_json::Map<String, Value>) -> String {
             .unwrap_or("unknown error");
         lines.push(format!("not removed: {target}: {error}"));
     }
-    lines.push(
-        "This cannot be undone: the removed copies are gone and aft_safety undo or restore cannot bring them back."
-            .to_string(),
-    );
+    lines.push(format!(
+        "This cannot be undone: the removed copies are gone and {} undo or restore cannot bring them back.",
+        aft_base::host_tool_names::reply_tool_name("aft_safety")
+    ));
     lines.join("\n")
 }
 
@@ -1381,7 +1260,9 @@ pub(crate) fn format_bash_task_status_header(
     }
     let mut text = format!("Task {task_id}: {status}");
     if status == "killed" {
-        if let Some(label) = crate::bash_background::registry::scope_end_label(status_reason) {
+        if let Some(label) = crate::bash_background::registry::scope_end_label(status_reason)
+            .or_else(|| crate::bash_background::registry::person_stop_label(status_reason))
+        {
             text.push_str(&format!(" ({label})"));
         }
     }
@@ -1396,20 +1277,27 @@ fn format_bash_status(
     output_mode: Option<&str>,
     worker_session: bool,
     bash_watch_available: bool,
+    hints: crate::bash_background::BashHintNames,
 ) -> String {
     let task_id = bash_task_id(data);
     let status = data
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let status_reason = data.get("status_reason").and_then(Value::as_str);
+    let person = crate::bash_background::registry::person_stop_label(status_reason);
     let mut text = format_bash_task_status_header(
         task_id,
         status,
         data.get("exit_code").and_then(Value::as_i64),
-        data.get("status_reason").and_then(Value::as_str),
+        status_reason,
     );
+    let person_note = person.filter(|_| status == "fate_unknown");
     let mut paged = false;
-    for (stream, cursor) in [("output", "outputOffset"), ("stderr", "stderrOffset")] {
+    for (stream, cursor) in [
+        ("output", hints.output_offset),
+        ("stderr", hints.stderr_offset),
+    ] {
         if let Some(page) = data
             .get(format!("{stream}_page_text"))
             .and_then(Value::as_str)
@@ -1423,6 +1311,9 @@ fn format_bash_status(
         }
     }
     if paged {
+        if let Some(label) = person_note {
+            text.push_str(&format!("\n[{label}]"));
+        }
         return text;
     }
     if let Some(duration_ms) = data.get("duration_ms").and_then(Value::as_u64).filter(|_| {
@@ -1446,10 +1337,10 @@ fn format_bash_status(
     if let Some(note) = data.get("remote_phase_note").and_then(Value::as_str) {
         text.push_str(&format!(" · {note}"));
     }
-    let status_reason = data
-        .get("status_reason")
-        .and_then(Value::as_str)
-        .filter(|reason| !reason.is_empty());
+    if let Some(label) = person_note {
+        text.push_str(&format!("\n[{label}]"));
+    }
+    let status_reason = status_reason.filter(|reason| !reason.is_empty() && person.is_none());
     if data.get("output_incomplete").and_then(Value::as_bool) == Some(true)
         || (status == "failed" && status_reason.is_some())
     {
@@ -1490,8 +1381,10 @@ fn format_bash_status(
             }
         }
         if running {
+            let task_arg = hints.task_id;
+            let output_mode = hints.output_mode;
             text.push_str(&format!(
-                "\nPTY task is still running. Use bash_status({{ taskId: \"{task_id}\", outputMode: \"screen\" }}) to inspect, bash_write({{ taskId: \"{task_id}\", input: \"...\" }}) to send keystrokes."
+                "\nPTY task is still running. Use bash_status({{ {task_arg}: \"{task_id}\", {output_mode}: \"screen\" }}) to inspect, bash_write({{ {task_arg}: \"{task_id}\", input: \"...\" }}) to send keystrokes."
             ));
         }
     } else {
@@ -1740,8 +1633,9 @@ fn append_lsp_server_notes(output: &mut String, data: &Value) {
     if !pending.is_empty() {
         let status = status.unwrap_or("Diagnostics are incomplete for this call");
         output.push_str(&format!(
-            "\n\nNote: LSP server(s) did not respond in time: {}. {}; wait for the LSP update and use the next normal aft_inspect, not repeated polling.",
-            pending.join(", "), status
+            "\n\nNote: LSP server(s) did not respond in time: {}. {}; wait for the LSP update and use the next normal {inspect}, not repeated polling.",
+            pending.join(", "), status,
+            inspect = aft_base::host_tool_names::reply_tool_name("aft_inspect")
         ));
     } else if data.get("lsp_complete").and_then(Value::as_bool) == Some(false) {
         if let Some(status) = status {
@@ -2195,6 +2089,15 @@ pub(crate) fn format_read_footer(agent_specified_range: bool, data: &Value) -> S
     let start = data.get("start_line").and_then(Value::as_u64);
     let end = data.get("end_line").and_then(Value::as_u64);
     let total = data.get("total_lines").and_then(Value::as_u64);
+    // Keep the existing footer for an empty read. Its structured end can be
+    // one before its start so callers can retry the first unread row.
+    let end = end.map(|end| {
+        if data["lines_read"] == 0 {
+            end.max(start.unwrap_or(end))
+        } else {
+            end
+        }
+    });
     match (start, end, total) {
         (Some(start), Some(end), Some(total)) if end < total => format!(
             "\n(Showing lines {start}-{end} of {total}. Use startLine/endLine or offset/limit to read other sections.)"
@@ -2229,16 +2132,23 @@ fn format_glob_response(data: &Value) -> String {
     let envelope = data
         .get("files_list_envelope")
         .and_then(|v| serde_json::from_value::<crate::list_envelope::ListEnvelope>(v.clone()).ok());
+    let append_skips = |base: &str| {
+        if data.get("skipped_files_list_envelope").is_some() {
+            crate::bounded_io::append_skipped_files_text(base.to_string(), data)
+        } else {
+            append_ast_skipped_files(base.to_string(), data.get("skipped_files"))
+        }
+    };
     if let Some(env) = envelope {
         let trailer = render_envelope_trailer(&env).map(|trailer| format!("\n\n{trailer}"));
         let base = trailer
             .as_ref()
             .and_then(|trailer| base.strip_suffix(trailer))
             .unwrap_or(base);
-        let base = append_ast_skipped_files(base.to_string(), data.get("skipped_files"));
+        let base = append_skips(base);
         append_glob_envelope_trailer(&base, &env)
     } else {
-        append_ast_skipped_files(base.to_string(), data.get("skipped_files"))
+        append_skips(base)
     }
 }
 
@@ -2889,7 +2799,6 @@ fn format_outline(response: &Response, mode: OutlineMode) -> String {
     }
 }
 
-// Mirrors packages/opencode-plugin/src/tools/reading.ts formatOutlineFilesText.
 fn format_outline_files_text(data: &Value) -> String {
     let text = format_outline_text(data);
     // Structure maps already carry their file-budget/walk trailer. Appending
@@ -2934,6 +2843,25 @@ fn format_outline_files_text(data: &Value) -> String {
         || !unchecked.is_empty();
 
     if !is_partial {
+        return text;
+    }
+
+    // Each recovered row already carries its own warning. Keep the legacy
+    // footer only if another gap also made the files outline incomplete.
+    let has_entries = |key: &str| data[key].as_array().is_some_and(|items| !items.is_empty());
+    if unchecked.is_empty()
+        && data["walk_truncated"] != true
+        && data["collection_truncated"] != true
+        && data["skipped_foreign_mounts"].as_u64().unwrap_or(0) == 0
+        && !has_entries("skipped_files")
+        && !has_entries("line_count_gaps")
+        && data["gaps"].as_array().is_some_and(|gaps| {
+            !gaps.is_empty()
+                && gaps
+                    .iter()
+                    .all(|gap| gap["code"] == crate::commands::outline::PARTIAL_OUTLINE)
+        })
+    {
         return text;
     }
 
@@ -3374,6 +3302,9 @@ fn format_inspect(response: &Response) -> String {
         return text;
     }
     let body = if let Some(text) = response.data.get("text").and_then(Value::as_str) {
+        if has_current_inspect_header(text) {
+            return text.to_string();
+        }
         if response.data["inspect_terminal"] == "partial" {
             text.to_string()
         } else {
@@ -3394,6 +3325,10 @@ fn format_inspect(response: &Response) -> String {
     }
 }
 
+fn has_current_inspect_header(text: &str) -> bool {
+    text == "FRESH" || text.starts_with("FRESH\n") || text.starts_with("PARTIAL: ")
+}
+
 #[cfg(test)]
 pub(crate) fn format_inspect_for_test(response: &Response) -> String {
     format_inspect(response)
@@ -3405,10 +3340,14 @@ fn inspect_partial_header(data: &Value) -> Option<String> {
     if data.get("inspect_terminal").and_then(Value::as_str) != Some("partial") {
         return None;
     }
+    let inspect = aft_base::host_tool_names::reply_tool_name("aft_inspect");
     let reason = data
         .get("partial_reason")
         .and_then(Value::as_str)
-        .unwrap_or("analysis incomplete; retry aft_inspect.");
+        .map_or_else(
+            || format!("analysis incomplete; retry {inspect}."),
+            str::to_owned,
+        );
     Some(format!("PARTIAL — {reason}"))
 }
 
@@ -3584,9 +3523,10 @@ pub(crate) fn format_diagnostics_summary_with(
 
     match status {
         Some("pending") => Some(format!(
-            "diagnostics: {} — still pending (servers: {}); wait for the LSP update and use the next normal aft_inspect, not repeated polling",
+            "diagnostics: {} — still pending (servers: {}); wait for the LSP update and use the next normal {inspect}, not repeated polling",
             provisional_framing(),
-            diagnostics_server_summary(section)
+            diagnostics_server_summary(section),
+            inspect = aft_base::host_tool_names::reply_tool_name("aft_inspect")
         )),
         Some("incomplete") => Some(format!(
             "diagnostics: {} (incomplete — servers: {})",
@@ -3716,9 +3656,21 @@ pub fn format_callgraph(op: &str, response_data: &Value, include_unresolved: boo
             .and_then(Value::as_object)
             .and_then(|notice| string_field(notice, "message"))
     };
+    let coverage = record
+        .get("gaps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter(|gap| {
+            string_field(gap, "code")
+                == Some(crate::commands::callgraph_store_adapter::coverage::CODE)
+        })
+        .filter_map(|gap| string_field(gap, "message"));
     let mut lines: Vec<&str> = ["borrowed_callgraph", "borrowed_coverage"]
         .into_iter()
         .filter_map(notice)
+        .chain(coverage)
         .collect();
     if lines.is_empty() {
         return body;
@@ -4984,10 +4936,30 @@ fn format_status(data: &Value) -> String {
     if let Some(features) = data.get("features").and_then(Value::as_object) {
         let flags = features
             .iter()
-            .map(|(name, value)| match value {
-                Value::Bool(true) => format!("{name} on"),
-                Value::Bool(false) => format!("{name} off"),
-                other => format!("{name} {}", value_as_display(other)),
+            .map(|(name, value)| match (name.as_str(), value) {
+                ("format_on_edit", Value::Bool(on)) => {
+                    format!("formatting after edits: {}", if *on { "on" } else { "off" })
+                }
+                ("validate_on_edit", Value::String(mode)) => format!(
+                    "validation after edits: {}",
+                    if mode == "syntax" {
+                        "syntax only"
+                    } else {
+                        mode
+                    }
+                ),
+                ("restrict_to_project_root", Value::Bool(on)) => {
+                    format!(
+                        "file access limited to the project: {}",
+                        if *on { "yes" } else { "no" }
+                    )
+                }
+                ("backup", Value::Bool(on)) => {
+                    format!("undo backups: {}", if *on { "on" } else { "off" })
+                }
+                (_, Value::Bool(true)) => format!("{name} on"),
+                (_, Value::Bool(false)) => format!("{name} off"),
+                (_, other) => format!("{name} {}", value_as_display(other)),
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -5145,15 +5117,12 @@ fn format_inspect_terminal(data: &Value) -> Option<String> {
             let detail = compact_inspect_terminal_field(data.get("failure_detail"), "not supplied");
             let reason = compact_inspect_terminal_field(data.get("failure_reason"), "not supplied");
             Some(format!(
-                "PHASE-FAILED — inspect could not complete: {detail} ({reason}). Retry aft_inspect, or narrow the scope."
+                "PHASE-FAILED — inspect could not complete: {detail} ({reason}). Retry {}, or narrow the scope.", aft_base::host_tool_names::reply_tool_name("aft_inspect")
             ))
         }
-        "interrupted" => {
-            Some(
-                "INTERRUPTED — inspect stopped before it could complete; no fresh snapshot was produced. Retry aft_inspect, or narrow the scope."
-                    .to_string()
-            )
-        }
+        "interrupted" => Some(format!(
+            "INTERRUPTED — inspect stopped before it could complete; no fresh snapshot was produced. Retry {}, or narrow the scope.", aft_base::host_tool_names::reply_tool_name("aft_inspect")
+        )),
         _ => None,
     }
 }
@@ -5830,6 +5799,25 @@ mod outline_format_tests {
         assert!(!formatted.contains("walk truncated at 200 files"));
     }
 
+    #[test]
+    fn files_outline_recovery_warning_replaces_only_the_redundant_footer() {
+        let text = "code.ts\n  Partial outline: the parser encountered syntax it could not parse; some symbols may be missing or misplaced.";
+        let mut data = json!({
+            "text": text,
+            "complete": false,
+            "gaps": [{"path": "code.ts", "code": "partial_outline"}],
+        });
+        assert_eq!(format_outline_files_text(&data), text);
+
+        data["line_count_gaps"] = json!(["unreadable.txt"]);
+        let with_line_gap = format_outline_files_text(&data);
+        assert_eq!(with_line_gap.matches("Partial outline:").count(), 1);
+        assert!(
+            with_line_gap.contains("⚠ Partial result:"),
+            "{with_line_gap}"
+        );
+    }
+
     /// A repository walk finds many files no parser claims — ignore files,
     /// licences, lockfiles. Naming each one spends the reader's context on
     /// something they never asked about, so a discovered outline counts them.
@@ -5936,6 +5924,21 @@ mod bash_companion_format_tests {
     }
 
     #[test]
+    fn running_bash_status_includes_the_remote_timing_split() {
+        let text = status_text(
+            json!({
+                "task_id": "bash-1",
+                "status": "running",
+                "mode": "pipes",
+                "remote_job_id": "0192a64a-1234-7000-8000-000000000001",
+                "remote_phase_note": "queued 58m 45s, then running 1m 17s; the runner stops it 4200 s after it started",
+            }),
+            None,
+        );
+        assert_eq!(text.lines().next(), Some("Task bash-1: running · remote job 0192a64a-1234-7000-8000-000000000001 · queued 58m 45s, then running 1m 17s; the runner stops it 4200 s after it started"));
+    }
+
+    #[test]
     fn running_bash_status_without_an_assigned_remote_job_keeps_its_header() {
         let text = status_text(
             json!({
@@ -5999,6 +6002,25 @@ mod bash_companion_format_tests {
     }
 
     #[test]
+    fn bash_status_preserves_unconfirmed_sent_remote_cancel_advice() {
+        let job_id = "0192a64a-1234-7000-8000-000000000001";
+        let reason = format!("remote outcome unknown (job {job_id}); the remote job could not affect this machine or the network, so rerunning is safe; AFT sent a cancellation request for job {job_id}, but Remote Builds did not confirm that the job stopped. Before you rerun in this workspace, check that the job ended or wait until its queue and run time limits pass. A rerun before then can be refused with queue_wait_exceeded.");
+        let text = status_text(
+            json!({
+                "task_id": "bash-remote",
+                "status": "fate_unknown",
+                "mode": "pipes",
+                "status_reason": reason.clone(),
+                "output_preview": reason,
+            }),
+            None,
+        );
+
+        assert_eq!(text, format!("Task bash-remote: fate_unknown\n{reason}"));
+        assert!(!text.contains("cancel it with bash_kill"));
+    }
+
+    #[test]
     fn failed_bash_status_renders_its_reason_without_incomplete_output() {
         let reason = "failed to spawn background bash command: No such file or directory";
         let text = status_text(
@@ -6057,6 +6079,80 @@ mod bash_companion_format_tests {
                 Some("raw"),
             ),
             "Task bash-1: completed\nr"
+        );
+    }
+
+    #[test]
+    fn bash_hint_names_in_pty_status_follow_the_caller() {
+        let reply = crate::protocol::Response::success(
+            "status",
+            json!({
+                "task_id": "bash-1", "status": "running", "mode": "pty", "pty_screen": ">>> "
+            }),
+        );
+        for (harness, task_arg, mode_arg) in [
+            ("pi", "task_id", "output_mode"),
+            ("opencode", "taskId", "outputMode"),
+            ("runner", "taskId", "outputMode"),
+        ] {
+            let ctx = FormatContext {
+                bash_hint_names: crate::bash_background::BashHintNames::for_harness_label(harness),
+                ..Default::default()
+            };
+            assert_eq!(format_response_with_context("bash_status", &reply, &ctx), format!(
+                "Task bash-1: running\n>>> \nPTY task is still running. Use bash_status({{ {task_arg}: \"bash-1\", {mode_arg}: \"screen\" }}) to inspect, bash_write({{ {task_arg}: \"bash-1\", input: \"...\" }}) to send keystrokes."
+            ));
+        }
+    }
+
+    #[test]
+    fn bash_hint_names_in_status_page_cursors_follow_the_caller() {
+        let reply = crate::protocol::Response::success(
+            "status",
+            json!({
+                "task_id": "bash-1", "status": "completed",
+                "output_page_text": "stdout", "output_next_offset": 31, "output_has_more": true,
+                "stderr_page_text": "stderr", "stderr_next_offset": 10, "stderr_has_more": false
+            }),
+        );
+        for (harness, out, err) in [
+            ("pi", "output_offset", "stderr_offset"),
+            ("opencode", "outputOffset", "stderrOffset"),
+            ("runner", "outputOffset", "stderrOffset"),
+        ] {
+            let ctx = FormatContext {
+                bash_hint_names: crate::bash_background::BashHintNames::for_harness_label(harness),
+                ..Default::default()
+            };
+            assert_eq!(format_response_with_context("bash_status", &reply, &ctx), format!(
+                "Task bash-1: completed\noutput page (next {out}: 31, has_more: true):\nstdout\nstderr page (next {err}: 10, has_more: false):\nstderr"
+            ));
+        }
+    }
+
+    #[test]
+    fn bash_status_names_a_person_stop_without_hiding_unknown_fate() {
+        let hints = crate::bash_background::BashHintNames::CATALOG;
+        let mut data = json!({
+            "task_id": "bash-3f2a9c1d0e4b7a65", "status": "killed",
+            "status_reason": "stopped_by_person", "exit_code": 137, "duration_ms": 12000
+        });
+        assert_eq!(
+            format_bash_status(&data, None, false, false, hints),
+            "Task bash-3f2a9c1d0e4b7a65: killed (stopped by the person) (exit 137) 12s"
+        );
+        data["status"] = json!("fate_unknown");
+        data["exit_code"] = Value::Null;
+        assert_eq!(
+            format_bash_status(&data, None, false, false, hints),
+            "Task bash-3f2a9c1d0e4b7a65: fate_unknown 12s\n[stopped by the person]"
+        );
+        assert_eq!(format_bash_kill(&data),
+            "Task bash-3f2a9c1d0e4b7a65: fate_unknown\nTermination not confirmed. Check bash_status before starting a replacement.");
+        data["output_preview"] = json!("AFT could not confirm the kill: the command's processes could no longer be identified, so no signal was sent.");
+        assert_eq!(
+            format_bash_status(&data, None, false, false, hints),
+            "Task bash-3f2a9c1d0e4b7a65: fate_unknown 12s\n[stopped by the person]\nAFT could not confirm the kill: the command's processes could no longer be identified, so no signal was sent."
         );
     }
 
@@ -6170,6 +6266,34 @@ mod inspect_header_tests {
     use super::*;
 
     #[test]
+    fn reply_catalog_formatter_names_only_its_own_text() {
+        use aft_base::host_tool_names::ReplyToolNames::{Bare, Plugin};
+        for (catalog, names, inspect) in [
+            ("head", Bare, "inspect"),
+            ("plugin", Plugin, "aft_inspect"),
+            ("worker", Bare, "inspect"),
+        ] {
+            let ctx = FormatContext {
+                reply_tool_names: names,
+                ..Default::default()
+            };
+            let response = Response::success(
+                "1",
+                serde_json::json!({
+                    "inspect_terminal": "phase_failed",
+                    "failure_detail": "file aft_zoom.rs",
+                    "failure_reason": "reason mentions aft_inspect"
+                }),
+            );
+            assert_eq!(
+                format_response_with_context("inspect", &response, &ctx),
+                format!("PHASE-FAILED — inspect could not complete: file aft_zoom.rs (reason mentions aft_inspect). Retry {inspect}, or narrow the scope."),
+                "{catalog}"
+            );
+        }
+    }
+
+    #[test]
     fn inspect_header_passes_through_non_diagnostic_partial_without_a_second_status() {
         let text = "PARTIAL — dead code still building; retry aft_inspect.\ndiagnostics: 0 errors, 0 warnings, 0 info, 0 hints";
         let response = Response::success(
@@ -6196,47 +6320,6 @@ mod inspect_header_tests {
         assert_eq!(
             format_inspect(&response),
             "PARTIAL — dead code still building; retry aft_inspect.\nbody"
-        );
-    }
-}
-
-#[cfg(test)]
-mod import_format_tests {
-    use super::{format_import, FormatContext};
-    use serde_json::json;
-
-    #[test]
-    fn remove_reply_names_the_removed_specifier_and_import_scope() {
-        let context = FormatContext {
-            import_op: Some("remove".to_string()),
-            import_remove_name: Some("linkSync".to_string()),
-            ..FormatContext::default()
-        };
-        assert_eq!(
-            format_import(
-                &json!({
-                    "removed": true,
-                    "module": "node:fs",
-                    "file": "source.ts",
-                    "remaining_names": 8,
-                    "only_name": false
-                }),
-                &context
-            ),
-            "removed linkSync from the node:fs import (8 names remain)\nfile source.ts"
-        );
-        assert_eq!(
-            format_import(
-                &json!({
-                    "removed": true,
-                    "module": "node:fs",
-                    "file": "source.ts",
-                    "remaining_names": 0,
-                    "only_name": true
-                }),
-                &context
-            ),
-            "removed the node:fs import (its only name)\nfile source.ts"
         );
     }
 }
@@ -6281,12 +6364,13 @@ mod run_scope_status_tests {
 
     #[test]
     fn bash_status_names_scope_revocation() {
+        let hints = crate::bash_background::BashHintNames::CATALOG;
         for reason in [
             "scope revoked",
             crate::bash_background::registry::SCOPE_REVOKED_REASON,
         ] {
             let data = json!({"task_id":"bash-dead", "status":"killed", "status_reason":reason});
-            let text = format_bash_status(&data, None, false, false);
+            let text = format_bash_status(&data, None, false, false, hints);
             assert!(text.contains("killed (scope revoked)"), "{text}");
         }
         let ordinary = format_bash_status(
@@ -6294,6 +6378,7 @@ mod run_scope_status_tests {
             None,
             false,
             false,
+            hints,
         );
         assert_eq!(ordinary, "Task bash-dead: killed");
     }

@@ -148,13 +148,27 @@ const SEARCH_DIRECTORY: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
 /// really points before any byte is read.
 #[cfg(windows)]
 pub fn open_contents(_root: &Path, target: &Path) -> Result<File, OpenError> {
+    open_windows_contents(target, false)
+}
+
+/// Open the final entry without following a reparse point, after the caller
+/// has obtained its identity. The caller must still check the opened handle.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn open_observed_contents(target: &Path) -> Result<File, OpenError> {
+    open_windows_contents(target, true)
+}
+
+#[cfg(windows)]
+fn open_windows_contents(target: &Path, observed_file: bool) -> Result<File, OpenError> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     };
-    OpenOptions::new()
+    let mut options = OpenOptions::new();
+    options
         .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(target)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+    crate::windows_open_retry::retry_read_open(observed_file, None, || options.open(target))
         .map_err(open_error)
 }

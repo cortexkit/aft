@@ -9,10 +9,12 @@
 //! repository itself, so the parent names them as gaps instead of starting
 //! language servers or scanning children on the request path.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
+use super::super::inspect::{render_findings, summary_for, text_gaps};
 use crate::context::AppContext;
 use crate::inspect_category::InspectCategory;
 use crate::protocol::{RawRequest, Response};
@@ -123,6 +125,13 @@ fn requested_scopes(
         .collect()
 }
 
+fn no_category_result(value: &Value) -> bool {
+    value["callgraph_available"] == false
+        || value["unavailable"] == true
+        || value["not_computed"] == true
+        || value["status"] == "pending"
+}
+
 pub(super) fn answer(req: &RawRequest, ctx: &AppContext, session: &ParentSession) -> Response {
     let scopes = match requested_scopes(req, ctx, session) {
         Ok(scopes) => scopes,
@@ -132,6 +141,7 @@ pub(super) fn answer(req: &RawRequest, ctx: &AppContext, session: &ParentSession
     let config = ctx.config();
     let mut gaps = Gaps::default();
     let mut summary = Map::new();
+    let mut complexity_cutoffs = BTreeSet::new();
     for category in &categories {
         summary.insert(
             category.as_str().into(),
@@ -172,9 +182,63 @@ pub(super) fn answer(req: &RawRequest, ctx: &AppContext, session: &ParentSession
                 .as_ref()
                 .map(|cache| cache.project_aggregate(*category, &config));
             match aggregate {
-                Some(Ok(Some(Value::Object(payload)))) => {
+                Some(Ok(Some(mut payload @ Value::Object(_))))
+                    if payload.as_object().is_some_and(|fields| !fields.is_empty()) =>
+                {
+                    let no_result = no_category_result(&payload);
+                    let incomplete = no_result
+                        || payload["complete"] == false
+                        || payload["gaps"]
+                            .as_array()
+                            .is_some_and(|gaps| !gaps.is_empty());
+                    // Report gaps before merging: a complete peer must not hide
+                    // an unchecked category in another repository.
+                    if incomplete {
+                        let (kind, reason) = if no_result {
+                            (
+                                "parent_child_unavailable",
+                                "no current inspect results for this repository yet",
+                            )
+                        } else {
+                            (
+                                "parent_inspect_category",
+                                "inspect results do not cover the whole repository",
+                            )
+                        };
+                        gaps.push(
+                            kind,
+                            child.display(),
+                            format!("{}: {reason}", category.as_str()),
+                        );
+                    }
                     if let Some(Value::Object(merged)) = summary.get_mut(category.as_str()) {
-                        merge(merged, &payload, &child.relative);
+                        let payload = payload.as_object_mut().unwrap();
+                        match category {
+                            InspectCategory::Complexity => {
+                                let threshold = payload.remove("threshold");
+                                if !no_result {
+                                    complexity_cutoffs.insert(
+                                        threshold.and_then(|value| value.as_u64()).unwrap_or(10),
+                                    );
+                                }
+                            }
+                            InspectCategory::Cycles => {
+                                if let Some(largest) =
+                                    payload.remove("largest").and_then(|value| value.as_u64())
+                                {
+                                    let previous =
+                                        merged.get("largest").and_then(Value::as_u64).unwrap_or(0);
+                                    merged.insert("largest".into(), previous.max(largest).into());
+                                }
+                            }
+                            _ => {}
+                        }
+                        let incomplete =
+                            incomplete || merged.get("complete") == Some(&Value::Bool(false));
+                        merge(merged, payload, &child.relative);
+                        if incomplete {
+                            merged.insert("complete".into(), false.into());
+                        }
                     }
                 }
                 Some(Err(error)) => gaps.push(
@@ -196,44 +260,123 @@ pub(super) fn answer(req: &RawRequest, ctx: &AppContext, session: &ParentSession
     for scope in &scopes {
         gaps.scope(session, scope);
     }
+    if !complexity_cutoffs.is_empty() {
+        summary.get_mut("complexity").unwrap()["threshold"] = if complexity_cutoffs.len() == 1 {
+            json!(complexity_cutoffs.first())
+        } else {
+            Value::Null
+        };
+    }
     let mut lines = vec![format!(
         "Parent folder {}: {} repositories in scope.",
         display_relative(session.root(), session.root()),
         children.len()
     )];
-    for (category, merged) in &summary {
-        if merged["off"] == true {
-            lines.push(format!(
-                "{}: off (inspect.categories.{category})",
-                category.replace('_', " ")
-            ));
-            continue;
-        }
-        let count = merged
-            .get("count")
-            .or_else(|| merged.get("total"))
-            .and_then(Value::as_u64);
-        lines.push(match count {
-            Some(count) => format!("{category}: {count}"),
-            None => format!("{category}: see summary"),
-        });
-    }
+    let findings = summary
+        .iter()
+        .filter_map(|(name, merged)| {
+            let category = name.parse::<InspectCategory>().ok()?;
+            let fields = merged.as_object()?;
+            if fields.is_empty()
+                || merged["off"] == true
+                || merged["callgraph_available"] == false
+                || (merged["count"].is_null() && no_category_result(merged))
+            {
+                return None;
+            }
+            let mut finding = summary_for(category, merged);
+            if category == InspectCategory::Complexity && complexity_cutoffs.len() > 1 {
+                finding["thresholds"] = json!(complexity_cutoffs);
+                finding["worst"] = Value::Null;
+            }
+            Some((name.clone(), finding))
+        })
+        .collect::<Map<_, _>>();
+    // Include the cycle summary, but not the individual cycles.
+    let details = Map::from_iter([("cycles".into(), Value::Null)]);
+    render_findings(&mut lines, &findings, &details, false);
+    let gaps = gaps.into_values();
+    let mut text_gaps = parent_gaps(&gaps);
+    text_gaps.extend(
+        summary
+            .iter()
+            .filter(|(_, merged)| merged["off"] == true)
+            .map(|(category, _)| text_gaps::Gap::off(category)),
+    );
+    let text = text_gaps::render(lines, text_gaps);
     let mut body = json!({
         "summary": summary,
-        "text": lines.join("\n"),
         "scope_roots": scopes
             .iter()
             .map(|scope| display_relative(session.root(), scope))
             .collect::<Vec<_>>(),
         "complete": true,
     });
-    attach_gaps(&mut body, gaps.into_values());
+    attach_gaps(&mut body, gaps);
+    body["text"] = Value::String(text);
     Response::success(&req.id, body)
+}
+
+fn parent_gaps(gaps: &[Value]) -> Vec<text_gaps::Gap> {
+    let mut grouped = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut rendered = Vec::new();
+    for gap in gaps {
+        let repo = gap["path"].as_str().unwrap_or(".");
+        let reason = gap["reason"].as_str().unwrap_or_default();
+        let kind = gap["kind"].as_str().unwrap_or_default();
+        match (kind, reason.split_once(':')) {
+            ("parent_inspect_category" | "parent_child_unavailable", Some((name, _))) => {
+                grouped.entry((kind, name)).or_default().insert(repo);
+            }
+            _ => rendered.push(text_gaps::Gap::missing_result(format!("{repo}: {reason}"))),
+        }
+    }
+    rendered.extend(grouped.into_iter().map(|((kind, name), repos)| {
+        let repos = repos.into_iter().collect::<Vec<_>>();
+        let category = text_gaps::label(name);
+        let subject = text_gaps::joined(&repos, "and");
+        let line = match (kind, repos.len()) {
+            ("parent_child_unavailable", _) => format!("{category}: no result for {subject}."),
+            (_, 1) => {
+                format!("{category}: not checked in {subject}; open that repository to check it.")
+            }
+            _ => format!(
+                "{category}: not checked in {subject}; open those repositories to check it."
+            ),
+        };
+        if name == "diagnostics" {
+            text_gaps::Gap::diagnostics(line)
+        } else {
+            text_gaps::Gap::missing_result(line)
+        }
+    }));
+    rendered
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    #[test]
+    fn parent_inspect_explains_missing_results_after_findings() {
+        use super::{parent_gaps, text_gaps};
+        use serde_json::json;
+
+        let gaps = [
+            json!({"kind":"parent_child_unavailable", "path":"app", "reason":"dead_code: inspect results unreadable: error opening store"}),
+            json!({"kind":"parent_inspect_category", "path":"app", "reason":"diagnostics: computed only by a session opened in this repository"}),
+        ];
+        let mut gaps = parent_gaps(&gaps);
+        gaps.push(text_gaps::Gap::off("duplicates"));
+        let text = text_gaps::render(vec!["Dead code: 2".into()], gaps);
+        assert_eq!(text, concat!(
+            "PARTIAL: Diagnostics: not checked in app; open that repository to check it. 1 more gap at the end.\n\n",
+            "Dead code: 2\n\nNot checked:\n",
+            "- Diagnostics: not checked in app; open that repository to check it.\n",
+            "- Dead code: no result for app.\n",
+            "- Duplicates: off for this project."
+        ));
+    }
 
     #[test]
     fn inspect_merge_sums_counts_and_prefixes_item_paths() {

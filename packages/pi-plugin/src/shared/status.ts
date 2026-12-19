@@ -1,8 +1,11 @@
 import {
+  DEFAULT_OUTSIDE_PROJECT,
   diskPausedIndexLabel,
   formatSearchIndexLabel,
   formatSemanticIndexStatus,
   indexDiskPauseMessage,
+  OUTSIDE_PROJECT_VALUES,
+  type OutsideProject,
   type SemanticIndexStatusKind,
   semanticIndexStatusKind,
 } from "@cortexkit/aft-bridge";
@@ -77,7 +80,7 @@ export interface AftStatusSnapshot {
   features: {
     format_on_edit: boolean;
     validate_on_edit: string;
-    restrict_to_project_root: boolean;
+    file_access: { outside_project: OutsideProject };
     search_index: boolean;
     semantic_search: boolean;
     callgraph_store: boolean;
@@ -257,6 +260,7 @@ export function formatBytes(bytes: number): string {
 
 export function coerceAftStatus(response: Record<string, unknown>): AftStatusSnapshot {
   const features = asRecord(response.features);
+  const outsideProject = asRecord(features.file_access).outside_project;
   const searchIndex = asRecord(response.search_index);
   const semanticIndex = asRecord(response.semantic_index);
   const coordination = asRecord(semanticIndex.coordination_error);
@@ -282,7 +286,10 @@ export function coerceAftStatus(response: Record<string, unknown>): AftStatusSna
     features: {
       format_on_edit: readBoolean(features.format_on_edit),
       validate_on_edit: readString(features.validate_on_edit, "off"),
-      restrict_to_project_root: readBoolean(features.restrict_to_project_root),
+      file_access: {
+        outside_project:
+          OUTSIDE_PROJECT_VALUES.find((mode) => mode === outsideProject) ?? DEFAULT_OUTSIDE_PROJECT,
+      },
       search_index: readBoolean(features.search_index ?? features.experimental_search_index),
       semantic_search: readBoolean(
         features.semantic_search ?? features.experimental_semantic_search,

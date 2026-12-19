@@ -1,0 +1,21 @@
+name: Save CI Cargo target
+description: Save the verified build's target on main when cache writes are enabled
+inputs:
+  key:
+    description: Key produced by workspace-cache-restore
+    required: true
+  hit:
+    description: Exact hit produced by workspace-cache-restore
+    required: true
+runs:
+  using: composite
+  steps:
+    - if: ${{ github.ref == 'refs/heads/main' && env.AFT_CI_CACHE_READ_ONLY != 'true' && inputs.hit != 'true' }}
+      shell: bash
+      run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci-workspace-cache.py stamp --log "$RUNNER_TEMP/workspace-cache-cargo.jsonl"
+
+    - if: ${{ github.ref == 'refs/heads/main' && env.AFT_CI_CACHE_READ_ONLY != 'true' && inputs.hit != 'true' }}
+      uses: actions/cache/save@v4
+      with:
+        path: target
+        key: ${{ inputs.key }}

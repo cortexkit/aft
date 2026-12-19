@@ -5,9 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  cardCheckDropReason,
   DATA_LAYER_KEYS_REFUSED_FROM,
   DATA_LAYER_RETIRED_PATHS,
+  dropProjectFiltersOverride,
   dropRemovedDataLayerKeys,
+  dropSandboxEscapeOverride,
   getRunningRelease,
   LEGACY_TOOL_ALIASES,
   legacyConfigNoticeMessage,
@@ -19,6 +22,8 @@ import {
   RETIRED_ENABLED_FALSE_INDEXES_NOTE,
   RETIRED_HANG_THRESHOLD_NOTE,
   removedConfigKeyErrors,
+  resolveCardCheck,
+  resolveSandboxEscape,
   retiredIdleCheckoutHours,
   retiredIdleCheckoutHoursNote,
   SEMANTIC_COST_NOTICE,
@@ -29,6 +34,65 @@ import {
   validateResolvedConfig,
 } from "../feature-config.js";
 import { deliverMigrationNoticeOnce } from "../migration-notices.js";
+
+test("retired sandbox values get a notice identity distinct from current values", () => {
+  const current = { sandbox: { profile: { worker: "standard" } } };
+  const old = { sandbox: { profile: { worker: "relaxed" } } };
+  expect(noticeDigest(noticeProjection(old))).not.toBe(noticeDigest(noticeProjection(current)));
+  const translation = translateConfigDocument(old, "project");
+  expect(old).toEqual(current);
+  expect(translation.retiredKeys).toEqual(["sandbox.profile.worker"]);
+  expect(legacyConfigNoticeMessage("/project/aft.jsonc", translation)).toContain(
+    "uses retired keys (sandbox.profile.worker)",
+  );
+});
+
+test("approvals.card_check reports why each override is ignored", () => {
+  for (const [tier, reason] of [
+    ["user_harness", "This setting must be at the top level of the user settings file."],
+    [
+      "project",
+      "security: this setting only honors user-level config and project values are ignored",
+    ],
+  ] as const) {
+    expect(cardCheckDropReason({ card_check: "tap_and_check" }, tier)).toBe(reason);
+    expect(cardCheckDropReason({}, tier)).toBeUndefined();
+  }
+  expect(resolveCardCheck({ card_check: "tap_and_check" })).toBe("tap_and_check");
+  expect(resolveCardCheck()).toBe("tap");
+});
+
+test("bash.project_filters overrides drop only the filter policy and report why", () => {
+  for (const [tier, reason] of [
+    ["user", "This setting must be at the top level of the user settings file."],
+    [
+      "project",
+      "security: this setting only honors user-level config and project values are ignored",
+    ],
+  ] as const) {
+    const bash = { compress: false, project_filters: "always" as const };
+    expect(dropProjectFiltersOverride(bash, tier)).toBe(reason);
+    expect(bash).toEqual({ compress: false });
+    expect(dropProjectFiltersOverride(bash, tier)).toBeUndefined();
+  }
+});
+
+test("sandbox.escape overrides drop only the escape policy and report why", () => {
+  for (const [tier, reason] of [
+    ["user_harness", "This setting must be at the top level of the user settings file."],
+    [
+      "project",
+      "security: this setting only honors user-level config and project values are ignored",
+    ],
+  ] as const) {
+    const sandbox = { escape: "allow" as const, profile: { head: "strict" } };
+    expect(resolveSandboxEscape(sandbox)).toBe("allow");
+    expect(dropSandboxEscapeOverride(sandbox, tier)).toBe(reason);
+    expect(sandbox).toEqual({ profile: { head: "strict" } });
+    expect(resolveSandboxEscape(sandbox)).toBe("ask");
+    expect(dropSandboxEscapeOverride(sandbox, tier)).toBeUndefined();
+  }
+});
 
 test("retired runon gate translates user blocks and drops project gates with a notice", () => {
   for (const [legacy, enabled, expected] of [
@@ -176,6 +240,7 @@ describe("feature-config policy", () => {
       ["views.enabled", { views: { enabled: true } }],
       ["views.callgraph_copies", { views: { callgraph_copies: 2 } }],
       ["worktree.ram_overlay", { worktree: { ram_overlay: false } }],
+      ["restrict_to_project_root", { restrict_to_project_root: true }],
       ...Object.keys(LEGACY_TOOL_ALIASES).map((name): [string, Record<string, unknown>] => [
         name,
         { disabled_tools: [name] },
@@ -189,8 +254,12 @@ describe("feature-config policy", () => {
         ["harnesses.pi.", { harnesses: { pi: structuredClone(base) } }],
       ] as const) {
         const label = JSON.stringify(doc);
+        const note =
+          name === "restrict_to_project_root"
+            ? "The setting `restrict_to_project_root` is retired. In your user settings, use `file_access.outside_project` instead. Use `refuse` in place of `true`, and `ask` in place of `false`."
+            : "run npx @cortexkit/aft doctor --fix";
         expect(removedConfigKeyErrors(doc), label).toEqual([
-          `removed_config_key:${prefix}${name}; run npx @cortexkit/aft doctor --fix`,
+          `removed_config_key:${prefix}${name}; ${note}`,
         ]);
         // False keeps project files loadable; plugin user checks are stricter.
         expect(removedConfigKeyErrors(doc, getRunningRelease(), false), label).toEqual([]);
@@ -211,7 +280,7 @@ describe("feature-config policy", () => {
       expect(document.sandbox).toEqual({
         profile: enabled
           ? { worker: "strict", head: "strict" }
-          : { worker: "relaxed", head: "off" },
+          : { worker: "standard", head: "off" },
       });
       expect(translated.retiredKeys).toContain("sandbox.enabled");
     }

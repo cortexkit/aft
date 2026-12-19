@@ -5,7 +5,7 @@
 //! startup pruning. A lifetime scope remaining live cannot extend authorization.
 
 use super::cards::{decode_stamp, encode, AuthorizationStamp};
-pub use aft_base::local_secret::{GitOperation, RuleLease};
+pub use aft_base::local_secret_types::{GitOperation, RuleLease};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 

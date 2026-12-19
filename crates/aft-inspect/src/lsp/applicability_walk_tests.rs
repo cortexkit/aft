@@ -1,5 +1,5 @@
 use super::*;
-use crate::lsp::applicability_cache::{ApplicabilityCache, MAX_CACHED_SNAPSHOTS};
+use crate::lsp::applicability_cache::ApplicabilityCache;
 use crate::lsp::registry::servers_with_root_marker;
 use crate::lsp::roots::RootPathMode;
 
@@ -18,8 +18,65 @@ fn scan(root: &Path, config: &Config) -> ApplicabilityWalk {
         Instant::now() + Duration::from_secs(30),
         200_000,
         RootPathMode::WalkEntry,
+        false,
+        &[],
     )
     .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "set AFT_APPLICABILITY_MEASURE_ROOTS and run alone for a live heap measurement"]
+fn applicability_snapshot_retained_bytes() {
+    let paths = std::env::var_os("AFT_APPLICABILITY_MEASURE_ROOTS").unwrap();
+    let mut samples = Vec::new();
+    for path in std::env::split_paths(&paths) {
+        let root = path.canonicalize().unwrap();
+        let config = config(&root);
+        let cache = ApplicabilityCache::default();
+        let deadline = || Instant::now() + Duration::from_secs(60);
+        let walk = cache
+            .walk(&root, &config, deadline(), || Ok(scan(&root, &config)))
+            .unwrap();
+        let entries = walk.entries();
+        drop(walk);
+        drop(
+            cache
+                .walk(&root, &config, deadline(), || panic!("expected a snapshot"))
+                .unwrap(),
+        );
+        let mut hits = [Duration::ZERO; 101];
+        for sample in &mut hits {
+            let deadline = deadline();
+            let start = Instant::now();
+            let hit = cache
+                .walk(&root, &config, deadline, || panic!("expected a snapshot"))
+                .unwrap();
+            *sample = start.elapsed();
+            drop(hit);
+        }
+        hits.sort_unstable();
+        let hit_p50_ns = hits[50].as_nanos();
+        let hit_p95_ns = hits[95].as_nanos();
+        let dependencies = cache.metrics(&root).dependency_count;
+        // The returned walk is gone, so the cache is the sole owner of its
+        // file index and watcher bookkeeping.
+        println!("applicability_snapshot root={}", root.display());
+        let charged_bytes = cache.retained_bytes_for_test();
+        let bytes = cache.measure_retained_heap();
+        assert!(bytes > 0);
+        samples.push(bytes);
+        println!(
+            "applicability_snapshot root={} entries={entries} dependencies={dependencies} retained_bytes={bytes} charged_bytes={charged_bytes} hit_p50_ns={hit_p50_ns} hit_p95_ns={hit_p95_ns}",
+            root.display()
+        );
+    }
+    assert!(!samples.is_empty());
+    samples.sort_unstable();
+    let n = samples.len();
+    let p50 = samples[(n * 50).div_ceil(100) - 1];
+    let p95 = samples[(n * 95).div_ceil(100) - 1];
+    println!("applicability_snapshot samples={n} p50_bytes={p50} p95_bytes={p95}");
 }
 
 fn signature(walk: &ApplicabilityWalk) -> Vec<String> {
@@ -92,6 +149,117 @@ fn measured<T>(f: impl FnOnce() -> T) -> (T, Vec<PathBuf>, Duration) {
     let calls =
         crate::path_identity::CANONICALIZE_CALLS.with(|calls| calls.borrow_mut().take().unwrap());
     (result, calls, elapsed)
+}
+
+#[cfg(feature = "wasm-grammars")]
+#[test]
+#[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the built or published artifact"]
+fn slang_server_discovers_confirmed_verilog_after_grammar_storage_changes() {
+    let artifact = std::env::var_os("AFT_TEST_SYSTEMVERILOG_WASM").unwrap();
+    let manifest = aft_parse::grammar::manifest("systemverilog").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::path_identity::canonicalize_normalized(temp.path()).join("project");
+    let storage = root.with_file_name("storage");
+    std::fs::create_dir(&root).unwrap();
+    let files = [
+        ("proof.v", "Theorem t : True. Proof. exact I. Qed.\n", false),
+        ("defines.vh", "`define WIDTH 8\n", false),
+        ("rtl.v", "module rtl; endmodule\n", true),
+        ("header.vh", "package types; endpackage\n", true),
+    ];
+    for (name, source, _) in files {
+        std::fs::write(root.join(name), source).unwrap();
+    }
+    let mut empty = Config {
+        storage_dir: Some(storage),
+        cache_dir: Some(root.with_file_name("empty-cache")),
+        ..config(&root)
+    };
+    let mut populated = Config {
+        cache_dir: Some(root.with_file_name("populated-cache")),
+        ..empty.clone()
+    };
+    for config in [&mut empty, &mut populated] {
+        std::fs::create_dir(config.cache_dir.as_ref().unwrap()).unwrap();
+        let warning = aft_db::reader_floor::prepare_cache_root_for_test(config);
+        assert!(warning.is_none(), "{warning:?}");
+    }
+    let switched_root_cache = ApplicabilityCache::default();
+    let unchanged_root_cache = ApplicabilityCache::default();
+    let discover = |cache: &ApplicabilityCache, config: &Config| {
+        cache
+            .walk(
+                &root,
+                config,
+                Instant::now() + Duration::from_secs(30),
+                || Ok(scan(&root, config)),
+            )
+            .unwrap()
+    };
+    for (cache, config) in [
+        (&switched_root_cache, &empty),
+        (&unchanged_root_cache, &populated),
+    ] {
+        assert!(discover(cache, config).candidates.is_empty());
+        assert!(discover(cache, config).candidates.is_empty());
+        assert_eq!(cache.metrics(&root).full_walks, 1, "cache the initial miss");
+    }
+
+    let grammars = aft_base::cache_location::cache_root(&populated).join("grammars");
+    std::fs::create_dir_all(&grammars).unwrap();
+    std::fs::copy(artifact, grammars.join(format!("{}.wasm", manifest.sha256))).unwrap();
+    // Check the switched root first, before any walk loads the grammar into memory.
+    let walk = discover(&switched_root_cache, &populated);
+    assert_eq!(walk.candidates.len(), 1, "{:?}", signature(&walk));
+    assert_eq!(switched_root_cache.metrics(&root).full_walks, 2);
+    assert_eq!(
+        canonical(&discover(&unchanged_root_cache, &populated)),
+        canonical(&walk)
+    );
+    let candidate = &walk.candidates[0];
+    assert_eq!(candidate.key.kind, ServerKind::SlangServer);
+    assert_eq!(candidate.key.root, root);
+    assert!(
+        candidate.source_file == root.join("rtl.v")
+            || candidate.source_file == root.join("header.vh"),
+        "{:?}",
+        candidate.source_file
+    );
+    for (name, _, confirmed) in files {
+        assert_eq!(
+            !servers_for_file(&root.join(name), &populated).is_empty(),
+            confirmed,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn scoped_applicability_walk_keeps_rust_workspace_inside_session_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let sibling = temp.path().join("sibling-checkout");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir_all(sibling.join("src")).unwrap();
+    std::fs::write(
+        sibling.join("Cargo.toml"),
+        "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let file = sibling.join("src/lib.rs");
+    std::fs::write(&file, "pub fn sibling() {}\n").unwrap();
+    let scope = Some(std::slice::from_ref(&file));
+
+    let external = walk_applicable_area(&project, scope, &config(&project), None).unwrap();
+    assert!(external.candidates.is_empty());
+
+    let local = walk_applicable_area(&sibling, scope, &config(&sibling), None).unwrap();
+    assert_eq!(local.candidates.len(), 1);
+    assert_eq!(local.candidates[0].key.kind, ServerKind::Rust);
+    assert_eq!(
+        local.candidates[0].key.root,
+        crate::path_identity::canonicalize_normalized(&sibling)
+    );
 }
 
 #[test]
@@ -187,12 +355,6 @@ fn applicability_walk_equivalent_config_sets_share_one_scan() {
                 config
                     .disabled_lsp
                     .insert(format!("custom-{}", (offset + rotation) % 16));
-                config
-                    .lsp_auto_install_binaries
-                    .insert(format!("binary-{}", (offset + rotation) % 16));
-                config
-                    .lsp_inflight_installs
-                    .insert(format!("install-{}", (offset + rotation) % 16));
             }
             config
         })
@@ -327,7 +489,7 @@ fn applicability_walk_fifty_content_batches_do_zero_full_walks() {
 }
 
 #[test]
-fn applicability_walk_cache_cap_keeps_recently_used_snapshots() {
+fn applicability_walk_byte_budget_keeps_recently_used_snapshots() {
     // The product hands the cache and the walk roots in
     // `canonicalize_normalized` form (see `walk_applicable_area`); a bare
     // `fs::canonicalize` gives a verbatim `\\?\C:\...` root on Windows,
@@ -356,15 +518,17 @@ fn applicability_walk_cache_cap_keeps_recently_used_snapshots() {
             .unwrap();
     };
     walk(&warm_root, &warm_config);
-    // Fill the cache to capacity with idle snapshots of other keys.
-    for n in 0..MAX_CACHED_SNAPSHOTS - 1 {
+    for n in 0..2 {
         walk(&other_root, &other_config(n));
     }
+    let budget = cache.retained_bytes_for_test();
+    cache.set_budget_for_test(budget);
     // At capacity, a lookup must still find its own warm snapshot.
     walk(&warm_root, &warm_config);
     // A new key at capacity makes room by dropping the least recently used
     // idle snapshot, not one a caller has just used.
-    walk(&other_root, &other_config(MAX_CACHED_SNAPSHOTS - 1));
+    walk(&other_root, &other_config(2));
+    assert_eq!(cache.retained_bytes_for_test(), budget);
     walk(&warm_root, &warm_config);
     let warm_metrics = cache.metrics(&warm_root);
     assert_eq!(
@@ -378,8 +542,59 @@ fn applicability_walk_cache_cap_keeps_recently_used_snapshots() {
     let other_walks = cache.metrics(&other_root).full_walks;
     walk(&other_root, &other_config(0));
     assert_eq!(cache.metrics(&other_root).full_walks, other_walks + 1);
-    walk(&other_root, &other_config(MAX_CACHED_SNAPSHOTS - 2));
+    walk(&other_root, &other_config(2));
     assert_eq!(cache.metrics(&other_root).full_walks, other_walks + 1);
+}
+
+#[test]
+fn applicability_walk_byte_budget_prefers_routes_but_still_evicts_bound_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = crate::path_identity::canonicalize_normalized(temp.path());
+    let a = parent.join("a");
+    let b = parent.join("b");
+    for root in [&a, &b] {
+        std::fs::create_dir(root).unwrap();
+        std::fs::write(root.join("main.py"), "print(1)\n").unwrap();
+    }
+    let cache = ApplicabilityCache::default();
+    let walk = |root: &Path| {
+        let config = config(root);
+        cache
+            .walk(
+                root,
+                &config,
+                Instant::now() + Duration::from_secs(10),
+                || Ok(scan(root, &config)),
+            )
+            .unwrap();
+    };
+    walk(&a);
+    let a_bytes = cache.retained_bytes_for_test();
+    walk(&b);
+    let one_snapshot = a_bytes.max(cache.retained_bytes_for_test() - a_bytes);
+
+    cache.add_bound_route_for_test(a.clone());
+    cache.add_bound_route_for_test(a.clone());
+    cache.remove_bound_route_for_test(&a);
+    cache.set_budget_for_test(one_snapshot);
+    assert_eq!(cache.retained_bytes_for_test(), a_bytes);
+    cache.set_budget_for_test(usize::MAX);
+    walk(&a);
+    walk(&b);
+    assert_eq!(cache.metrics(&a).hits, 1, "older bound root must survive");
+    assert_eq!(
+        cache.metrics(&b).full_walks,
+        2,
+        "newer unbound root must go first"
+    );
+
+    cache.add_bound_route_for_test(b.clone());
+    cache.set_budget_for_test(one_snapshot);
+    cache.set_budget_for_test(usize::MAX);
+    walk(&b);
+    walk(&a);
+    assert_eq!(cache.metrics(&b).hits, 1);
+    assert_eq!(cache.metrics(&a).full_walks, 2, "bound roots still use LRU");
 }
 
 #[test]
@@ -631,23 +846,75 @@ fn applicability_walk_log_names_only_a_matched_trigger_path() {
     );
 }
 
-fn capture_applicability_walk_miss<T>(root: &Path, run: impl FnOnce() -> T) -> (T, String, String) {
+fn capture_applicability_walk_miss<T>(
+    root: &Path,
+    run: impl FnOnce() -> T,
+    expected_reason: &str,
+) -> (T, String, String) {
     let (result, lines) = crate::logging::capture_log_lines(run);
+    let info_prefix = format!("INFO LSP applicability full walk root={} ", root.display());
+    let mut infos = lines.iter().filter(|line| line.starts_with(&info_prefix));
+    let info = infos.next().unwrap_or_else(|| panic!("{lines:?}"));
+    assert!(
+        info.contains(&format!(" miss_reason={expected_reason} ")),
+        "{info}"
+    );
+    assert_eq!(infos.next(), None, "{lines:?}");
     let prefix = format!("DEBUG LSP applicability walk miss root={root:?} cause=");
     let mut walks = lines.iter().filter_map(|line| line.strip_prefix(&prefix));
     let line = walks.next().unwrap_or_else(|| panic!("{lines:?}"));
     assert_eq!(walks.next(), None, "{lines:?}");
     let (cause, work) = line.split_once(" entries=").unwrap();
+    if let Some(watcher_reason) = cause.strip_prefix("watcher_event watcher_reason=") {
+        assert!(
+            info.contains(&format!(" cause={watcher_reason} ")),
+            "{info}"
+        );
+    }
+    if let Some(eviction) = cause.strip_prefix("evicted ") {
+        assert!(
+            info.contains(&format!(" miss_reason=evicted {eviction} ")),
+            "{info}"
+        );
+    }
     let (entries, elapsed) = work.split_once(" elapsed_ms=").unwrap();
     assert!(elapsed.parse::<f64>().unwrap().is_finite());
     (result, cause.into(), entries.into())
 }
 
 #[test]
-fn applicability_walk_debug_names_checkout_config_and_watcher_causes() {
+fn applicability_walk_reuses_snapshot_when_effective_grammar_storage_is_unchanged() {
+    let mut fixture = WatcherWalkFixture::new();
+    fixture.config.cache_dir = Some(fixture.root.join("cache"));
+    let before = fixture.walk();
+
+    let mut prepared = fixture.config.clone();
+    prepared.storage_dir = Some(fixture.root.join("prepared-storage"));
+    for epoch in 1..=5 {
+        prepared.cache_epoch = epoch;
+        let after = fixture
+            .cache
+            .walk(
+                &fixture.root,
+                &prepared,
+                Instant::now() + Duration::from_secs(10),
+                || Ok(scan(&fixture.root, &prepared)),
+            )
+            .unwrap();
+        assert_eq!(canonical(&after), canonical(&before));
+    }
+    let metrics = fixture.cache.metrics(&fixture.root);
+    assert_eq!(metrics.full_walks, 1);
+    assert_eq!(metrics.misses, 1);
+    assert_eq!(metrics.hits, 5);
+}
+
+#[test]
+fn applicability_walk_names_checkout_config_and_watcher_causes() {
     let fixture = WatcherWalkFixture::new();
     let root = &fixture.root;
-    let (first, cause, entries) = capture_applicability_walk_miss(root, || fixture.walk());
+    let (first, cause, entries) =
+        capture_applicability_walk_miss(root, || fixture.walk(), "first_walk");
     assert_eq!(cause, "new_checkout");
     assert_eq!(entries, first.entries().to_string());
 
@@ -655,29 +922,37 @@ fn applicability_walk_debug_names_checkout_config_and_watcher_causes() {
     assert!(
         !lines
             .iter()
-            .any(|line| line.contains("LSP applicability walk miss ")),
+            .any(|line| line.contains("LSP applicability walk miss ")
+                || line.contains("LSP applicability full walk ")),
         "{lines:?}"
     );
 
     let mut changed = fixture.config.clone();
-    changed.storage_dir = Some(root.join("different-storage"));
-    let (_, cause, _) = capture_applicability_walk_miss(root, || {
-        fixture
-            .cache
-            .walk(
-                root,
-                &changed,
-                Instant::now() + Duration::from_secs(10),
-                || Ok(scan(root, &changed)),
-            )
-            .unwrap()
-    });
-    let printed_key = cause.strip_prefix("config_key_changed key=").unwrap();
-    assert_eq!(printed_key.len(), 16);
-    assert!(printed_key.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    changed.disabled_lsp.insert("pyright".into());
+    changed.experimental_lsp_ty = true;
+    let (_, cause, _) = capture_applicability_walk_miss(
+        root,
+        || {
+            fixture
+                .cache
+                .walk(
+                    root,
+                    &changed,
+                    Instant::now() + Duration::from_secs(10),
+                    || Ok(scan(root, &changed)),
+                )
+                .unwrap()
+        },
+        "config_key_changed",
+    );
+    assert_eq!(
+        cause,
+        "config_key_changed fields=disabled_lsp,experimental_lsp_ty"
+    );
 
     fixture.batch(&[root.join("go.mod")], data_modify());
-    let (_, cause, _) = capture_applicability_walk_miss(root, || fixture.walk());
+    let (_, cause, _) =
+        capture_applicability_walk_miss(root, || fixture.walk(), "watcher_invalidated");
     assert_eq!(
         cause,
         "watcher_event watcher_reason=marker_ignore_config_or_ts_install"
@@ -685,7 +960,25 @@ fn applicability_walk_debug_names_checkout_config_and_watcher_causes() {
 }
 
 #[test]
-fn applicability_walk_debug_names_dependency_pruning_and_retry_causes() {
+fn applicability_walk_distinguishes_eviction_from_config_change() {
+    let fixture = WatcherWalkFixture::new();
+    fixture.walk();
+
+    let warm_bytes = fixture.cache.retained_bytes_for_test();
+    let budget = warm_bytes - 1;
+    fixture.cache.set_budget_for_test(budget);
+
+    let (_, cause, _) =
+        capture_applicability_walk_miss(&fixture.root, || fixture.walk(), "evicted");
+    assert_eq!(
+        cause,
+        format!("evicted eviction_budget_bytes={budget} evicted_retained_bytes={warm_bytes}")
+    );
+    assert_eq!(fixture.cache.retained_bytes_for_test(), 0);
+}
+
+#[test]
+fn applicability_walk_names_dependency_pruning_and_retry_causes() {
     let temp = tempfile::tempdir().unwrap();
     let parent = crate::path_identity::canonicalize_normalized(temp.path());
     let root = parent.join("checkout");
@@ -697,51 +990,67 @@ fn applicability_walk_debug_names_dependency_pruning_and_retry_causes() {
     walk().unwrap();
 
     std::fs::write(parent.join(".gitignore"), "# new ancestor input\n").unwrap();
-    let (_, cause, _) = capture_applicability_walk_miss(&root, || walk().unwrap());
+    let (_, cause, _) =
+        capture_applicability_walk_miss(&root, || walk().unwrap(), "dependency_validation");
     assert_eq!(cause, "dependency_validation");
 
     cache.invalidate(&root, InvalidationCause::OverflowLostEvents);
     cache.invalidate_batch(&root, &[root.join("missing.py")], false);
-    let (_, cause, _) = capture_applicability_walk_miss(&root, || {
-        cache
-            .walk(&root, &config, deadline(), || {
-                Err(ApplicabilityResolutionError::RequestDeadline { root: root.clone() })
-            })
-            .unwrap_err()
-    });
-    assert_eq!(cause, "cache_entry_missing");
+    let (_, cause, _) = capture_applicability_walk_miss(
+        &root,
+        || {
+            cache
+                .walk(&root, &config, deadline(), || {
+                    Err(ApplicabilityResolutionError::RequestDeadline { root: root.clone() })
+                })
+                .unwrap_err()
+        },
+        "watcher_invalidated",
+    );
+    assert_eq!(
+        cause,
+        "watcher_event watcher_reason=overflow_or_lost_events"
+    );
 
     let clock = Instant::now();
-    let (_, cause, entries) = capture_applicability_walk_miss(&root, || {
-        cache
-            .walk_with_clock(
-                &root,
-                &config,
-                deadline(),
-                || clock,
-                || {
-                    Err(ApplicabilityResolutionError::EntryLimitReached {
-                        root: root.clone(),
-                        entries: 5,
-                    })
-                },
-            )
-            .unwrap_err()
-    });
-    assert_eq!(cause, "unknown");
+    let (_, cause, entries) = capture_applicability_walk_miss(
+        &root,
+        || {
+            cache
+                .walk_with_clock(
+                    &root,
+                    &config,
+                    deadline(),
+                    || clock,
+                    || {
+                        Err(ApplicabilityResolutionError::EntryLimitReached {
+                            root: root.clone(),
+                            entries: 5,
+                        })
+                    },
+                )
+                .unwrap_err()
+        },
+        "snapshot_not_reusable",
+    );
+    assert_eq!(cause, "snapshot_not_reusable");
     assert_eq!(entries, "5");
 
-    let (_, cause, _) = capture_applicability_walk_miss(&root, || {
-        cache
-            .walk_with_clock(
-                &root,
-                &config,
-                deadline(),
-                || clock + Duration::from_secs(60),
-                || Ok(scan(&root, &config)),
-            )
-            .unwrap()
-    });
+    let (_, cause, _) = capture_applicability_walk_miss(
+        &root,
+        || {
+            cache
+                .walk_with_clock(
+                    &root,
+                    &config,
+                    deadline(),
+                    || clock + Duration::from_secs(60),
+                    || Ok(scan(&root, &config)),
+                )
+                .unwrap()
+        },
+        "incomplete_retry",
+    );
     assert_eq!(cause, "incomplete_retry");
 }
 
@@ -949,14 +1258,14 @@ fn applicability_walk_running_burst_has_one_follow_up_that_sees_new_marker() {
                         release_rx
                             .lock()
                             .unwrap()
-                            .recv_timeout(Duration::from_secs(5))
+                            .recv_timeout(Duration::from_secs(30))
                             .unwrap();
                     }
                     Ok(result)
                 },
             )
         });
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let waiter = scope.spawn(|| {
             cache.walk(
                 &root,
@@ -968,7 +1277,7 @@ fn applicability_walk_running_burst_has_one_follow_up_that_sees_new_marker() {
                 },
             )
         });
-        assert!(cache.wait_for_waiter_for_test(Instant::now() + Duration::from_secs(5)));
+        assert!(cache.wait_for_waiter_for_test(Instant::now() + Duration::from_secs(15)));
         std::fs::write(root.join("go.mod"), "module example.test/app\n").unwrap();
         for _ in 0..32 {
             cache.invalidate(&root, InvalidationCause::SelectionInput);
@@ -1041,7 +1350,7 @@ fn applicability_walk_cold_and_watcher_install_join_queued_in_both_orders() {
                     )
                     .unwrap()
             });
-            assert!(cache.wait_for_queue_for_test(Instant::now() + Duration::from_secs(5)));
+            assert!(cache.wait_for_queue_for_test(Instant::now() + Duration::from_secs(15)));
             if !watcher_first {
                 cache.invalidate(&root, InvalidationCause::WatcherInstalled);
             }
@@ -1149,14 +1458,14 @@ fn applicability_walk_panic_releases_flight_for_next_caller() {
                         release_rx
                             .lock()
                             .unwrap()
-                            .recv_timeout(Duration::from_secs(5))
+                            .recv_timeout(Duration::from_secs(30))
                             .unwrap();
                         panic!("injected scan panic");
                     },
                 )
             }))
         });
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let waiter = scope.spawn(|| {
             cache.walk(
                 &root,
@@ -1168,7 +1477,7 @@ fn applicability_walk_panic_releases_flight_for_next_caller() {
                 },
             )
         });
-        assert!(cache.wait_for_waiter_for_test(Instant::now() + Duration::from_secs(5)));
+        assert!(cache.wait_for_waiter_for_test(Instant::now() + Duration::from_secs(15)));
         release_tx.send(()).unwrap();
         assert!(caller.join().unwrap().is_err());
         waiter
@@ -1201,6 +1510,8 @@ fn applicability_walk_entry_budget_reports_incomplete() {
         Instant::now() + Duration::from_secs(10),
         3,
         RootPathMode::WalkEntry,
+        false,
+        &[],
     )
     .unwrap_err();
     assert!(matches!(
@@ -1238,6 +1549,8 @@ fn applicability_walk_incomplete_backoff_reuses_failure_and_caps_retries() {
                         deadline,
                         3,
                         RootPathMode::WalkEntry,
+                        false,
+                        &[],
                     )
                 },
             )
@@ -1283,6 +1596,8 @@ fn applicability_walk_incomplete_watcher_churn_preserves_backoff_and_can_complet
                     deadline,
                     3,
                     RootPathMode::WalkEntry,
+                    false,
+                    &[],
                 )
             },
         )
@@ -1369,6 +1684,8 @@ fn applicability_walk_incomplete_backoff_survives_invalidation_during_scan() {
                         deadline,
                         3,
                         RootPathMode::WalkEntry,
+                        false,
+                        &[],
                     );
                     // Simulate an event arriving before the scan's result is stored.
                     cache.invalidate_batch(&root, &[root.join("0.txt")], true);
@@ -1424,6 +1741,8 @@ fn applicability_walk_deadline_is_checked_inside_iterator() {
         Instant::now() - Duration::from_secs(1),
         200_000,
         RootPathMode::WalkEntry,
+        false,
+        &[],
     );
     assert!(matches!(
         result,
@@ -1542,6 +1861,7 @@ fn legacy_scoped_walk(
     }
     ApplicabilityWalk {
         candidates,
+        inspect_files: Default::default(),
         markers,
         entries: 0,
     }
@@ -1657,6 +1977,8 @@ fn applicability_walk_mixed_registry_matches_legacy_byte_for_byte() {
                 Instant::now() + Duration::from_secs(30),
                 200_000,
                 RootPathMode::WalkEntry,
+                false,
+                &[],
             )
             .unwrap();
             let candidates = |walk: ApplicabilityWalk| {

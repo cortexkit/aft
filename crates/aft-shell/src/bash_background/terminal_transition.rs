@@ -1,218 +1,190 @@
-//! Terminal state transitions and process drain after the leader exits.
-
 use super::*;
 
 impl BgTaskRegistry {
-    /// Check the process group of a task whose terminal state was published by
-    /// someone else while this kill was in flight. That publisher saw the kill
-    /// still running and skipped the check, which would leave the task without
-    /// a list of what survived the kill. Does nothing once a check has started.
-    pub(super) fn check_group_after_kill(&self, task: &Arc<BgTask>) {
-        let due = task.lock_state().ok().is_some_and(|mut state| {
-            let due = state.metadata.status.is_terminal()
-                && !state.kill_in_flight
-                && !state.descendant_sampling_started
-                && (state.metadata.mode == BgMode::Pipes || state.metadata.group_kill_sent);
-            if due {
-                state.descendant_sampling_started = true;
-                state.descendant_sample_pending = true;
-            }
-            due
-        });
-        if due {
-            #[cfg(test)]
-            wait_on_group_sample_gate_for_test(&task.task_id);
-            let _ = self.sample_task_process_group(task);
+    #[cfg(target_os = "linux")]
+    pub(super) fn settle_project_controls(&self, task: &Arc<BgTask>) {
+        // The watchdog, a terminal reader and a kill can all observe exit. None
+        // may publish the terminal result until the sole rollback has finished.
+        let mut slot = task
+            .control_rollback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            return;
         }
-    }
-
-    /// Wait, without holding the task's state lock, for a kill that another
-    /// caller has in flight, so this caller also answers with the outcome.
-    /// Bounded by the longest a kill should take; past that the caller
-    /// answers with whatever state the task is in.
-    pub(super) fn await_kill_in_flight(&self, task: &Arc<BgTask>) {
-        let _ = task.wait_for_kill_settled(KILL_IN_FLIGHT_WAIT);
-    }
-
-    /// Start the normal-exit ConPTY close independently of terminal publication.
-    /// Closing can block while conhost flushes, so retain the reader's state and
-    /// let subsequent polls (or its completion wake) observe EOF or the deadline.
-    #[cfg(any(windows, test, feature = "test-support"))]
-    fn poll_windows_pty_output_drain(
-        &self,
-        task: &Arc<BgTask>,
-    ) -> Result<PtyOutputDrainPoll, String> {
-        let (master, outcome) = {
-            let mut state = task
-                .lock_state()
-                .map_err(|_| "background task lock poisoned".to_string())?;
-            if state.metadata.status.is_terminal() {
-                return Ok(PtyOutputDrainPoll::Ready);
+        let (pgid, scoped, fate_known) = {
+            let Ok(state) = task.lock_state() else { return };
+            if !state.metadata.status.is_terminal() || state.kill_in_flight {
+                return;
             }
-            let TaskRuntime::Pty(Some(pty)) = &mut state.runtime else {
-                return Ok(PtyOutputDrainPoll::Ready);
-            };
-            if pty.was_killed.load(Ordering::SeqCst) {
-                return Ok(PtyOutputDrainPoll::Ready);
-            }
-            let Some(drain) = &mut pty.output_drain else {
-                return Ok(PtyOutputDrainPoll::Ready);
-            };
-            if !pty.exit_observed.load(Ordering::SeqCst) {
-                return Ok(PtyOutputDrainPoll::Pending);
-            }
-            let deadline = *drain
-                .deadline
-                .get_or_insert_with(|| Instant::now() + PTY_OUTPUT_DRAIN_TIMEOUT);
-            let outcome = if pty.reader_done.load(Ordering::SeqCst) {
-                if pty.reader_eof.load(Ordering::SeqCst) {
-                    PtyOutputDrainPoll::Ready
-                } else {
-                    PtyOutputDrainPoll::Incomplete(pty_capture::CAPTURE_FAILED)
-                }
-            } else if Instant::now() >= deadline {
-                PtyOutputDrainPoll::Incomplete(pty_capture::DRAIN_EXPIRED)
-            } else {
-                PtyOutputDrainPoll::Pending
-            };
-            (pty.master.take(), outcome)
+            (
+                state.metadata.pgid,
+                state.metadata.task_scope_runtime_ms.is_some(),
+                state.metadata.status != BgTaskStatus::FateUnknown,
+            )
         };
-        close_pty_master_off_thread(master);
-        Ok(outcome)
+        let stopped = fate_known && self.project_control_task_stopped(&task.task_id, pgid, scoped);
+        let capture = slot.take().expect("rollback slot checked under lock");
+        let note = capture.finish(&task.paths, &task.project_root, stopped);
+        let mut db = DeferredDbWrites::new(self, task);
+        if let Ok(mut state) = task.lock_state() {
+            state.metadata.control_rollback = None;
+            append_rollback_note(&mut state.metadata, note);
+            if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
+                crate::slog_warn!(
+                    "failed to persist project control rollback for {}: {error}",
+                    task.task_id
+                );
+                return;
+            }
+        } else {
+            return;
+        }
+        drop(db);
+        super::super::control_rollback::DurableCapture::remove_files(&task.paths);
     }
 
-    pub(super) fn finalize_from_marker(
+    #[cfg(target_os = "linux")]
+    fn project_control_task_stopped(&self, task_id: &str, pgid: Option<i32>, scoped: bool) -> bool {
+        pgid.is_some_and(|pgid| {
+            live_process_group_members(pgid).is_ok_and(|listing| listing.is_clean())
+        }) && (!scoped
+            || self
+                .inner
+                .task_scopes
+                .get(task_id)
+                .is_some_and(|scope| !scope.has_members()))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn settle_replayed_project_controls(
         &self,
-        task: &Arc<BgTask>,
-        marker: ExitMarker,
-        reason: Option<String>,
+        metadata: &mut PersistedTask,
+        paths: &TaskPaths,
     ) -> Result<(), String> {
-        // A marker only proves the leader exited. Its pipes may still carry
-        // teardown output, and the final scrubber tail belongs in the reply.
-        if !self.inner.local_secret_masks.pipes_done(&task.task_id) {
+        let Some(saved) = metadata.control_rollback.take() else {
+            return Ok(());
+        };
+        if metadata.pgid.is_some() || metadata.status == BgTaskStatus::FateUnknown {
+            let project = canonicalized_path(
+                metadata
+                    .project_root
+                    .as_deref()
+                    .unwrap_or(&metadata.workdir),
+            );
+            let stopped = metadata.status != BgTaskStatus::FateUnknown
+                && self.project_control_task_stopped(
+                    &metadata.task_id,
+                    metadata.pgid,
+                    metadata.task_scope_runtime_ms.is_some(),
+                );
+            use super::super::control_rollback::PendingCapture;
+            let note = PendingCapture::Recovered(saved).finish(paths, &project, stopped);
+            append_rollback_note(metadata, note);
+        }
+        self.persist_task(paths, metadata)
+            .map_err(|error| error.to_string())?;
+        super::super::control_rollback::DurableCapture::remove_files(paths);
+        Ok(())
+    }
+
+    pub(super) fn enqueue_replay_completion_if_needed(
+        &self,
+        metadata: &mut PersistedTask,
+        paths: &TaskPaths,
+        binding_session_id: &str,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if metadata.status.is_terminal() {
+            self.settle_replayed_project_controls(metadata, paths)?;
+        }
+        if metadata.status.is_terminal()
+            && !metadata.completion_delivered
+            && metadata.launching_identity.is_none()
+            && self.should_retire_foreign_completion(&metadata.session_id, binding_session_id)
+        {
+            metadata.completion_delivered = true;
+            self.persist_task(paths, metadata).map_err(|error| {
+                format!(
+                    "failed to retire orphaned background completion {}: {error}",
+                    metadata.task_id
+                )
+            })?;
+            let _ = self.remove_pending_completion(&metadata.task_id);
+            self.ack_persisted_watches_for_task(&metadata.session_id, &metadata.task_id, true);
+            crate::slog_info!(
+                "retired orphaned background completion: task_id={} originating_session={}",
+                metadata.task_id,
+                metadata.session_id
+            );
             return Ok(());
         }
-        #[cfg(any(windows, test, feature = "test-support"))]
-        let output_incomplete = match self.poll_windows_pty_output_drain(task)? {
-            PtyOutputDrainPoll::Pending => return Ok(()),
-            PtyOutputDrainPoll::Ready => self.pty_capture_gap(task),
-            PtyOutputDrainPoll::Incomplete(reason) => Some(reason),
-        };
-        #[cfg(not(any(windows, test, feature = "test-support")))]
-        let output_incomplete = self.pty_capture_gap(task);
-        // The PTY runtime leaves the task under the lock and is dropped after
-        // it is released: dropping it closes the pseudoterminal, which on
-        // Windows can wait for conhost, and that must not hold the state lock.
-        let mut retired_pty_runtime = None;
-        {
-            // The aft.db mirror of the terminal row is written when this
-            // scope ends, after the state lock is released: the aft.db mutex
-            // is shared process-wide, and waiting on it here kept every
-            // reader of this task's state (the subc frame loop included)
-            // blocked behind unrelated database work.
-            let mut db = DeferredDbWrites::new(self, task);
-            let mut state = task
-                .lock_state()
-                .map_err(|_| "background task lock poisoned".to_string())?;
-            if state.metadata.status.is_terminal() {
-                state.pending_terminal_override = None;
-                return Ok(());
-            }
 
-            let memory_reason = pending_resource_stop_reason(&state);
-            let pending_override = state.pending_terminal_override.take();
-            let is_pty = state.metadata.mode == BgMode::Pty;
-            let committed_piped_override = if is_pty {
-                None
-            } else {
-                pending_override.clone()
-            };
-            // Before a piped kill commits, numeric markers remain natural exits.
-            // A known resource-limit breach or committed signal outcome takes precedence
-            // over later numeric waiter reports.
-            let inherited_reason = if state.metadata.status == BgTaskStatus::Killing
-                && matches!(marker, ExitMarker::Code(_))
-                && memory_reason.is_none()
-                && committed_piped_override.is_none()
-            {
-                None
-            } else {
-                state.metadata.status_reason.clone()
-            };
-            let reason = memory_reason.clone().or(reason).or(inherited_reason);
-            let reason = match (reason, output_incomplete) {
-                (Some(reason), Some(incomplete)) => Some(format!("{reason}; {incomplete}")),
-                (None, Some(incomplete)) => Some(incomplete.to_owned()),
-                (reason, None) => reason,
-            };
-            let sudo_refusal = state.metadata.sudo_refusal.clone();
-            let transition = |metadata: &mut PersistedTask| {
-                // This update reloads the durable record. Preserve the stderr
-                // reader's sudo outcome even if its earlier checkpoint failed.
-                if sudo_refusal.is_some() {
-                    metadata.sudo_refusal = sudo_refusal.clone();
-                }
-                let mut new_metadata = if memory_reason.is_some() {
-                    let mut metadata = metadata.clone();
-                    metadata.mark_terminal(BgTaskStatus::Failed, Some(137), reason.clone());
-                    metadata
-                } else if let Some(target_status) = committed_piped_override.clone() {
-                    let mut metadata = metadata.clone();
-                    let exit_code = terminal_exit_code_for_status(&target_status);
-                    metadata.mark_terminal(target_status, exit_code, reason.clone());
-                    metadata
-                } else if is_pty && marker == ExitMarker::Killed {
-                    let mut metadata = metadata.clone();
-                    let target_status = pending_override.clone().unwrap_or(BgTaskStatus::Killed);
-                    let exit_code = terminal_exit_code_for_status(&target_status);
-                    metadata.mark_terminal(target_status, exit_code, reason.clone());
-                    metadata
-                } else {
-                    terminal_metadata_from_marker(metadata.clone(), marker.clone(), reason.clone())
-                };
-                // Capture uncertainty must not turn a successful command
-                // into a failure: retrying it could repeat side effects.
-                new_metadata.output_incomplete |= output_incomplete.is_some();
-                *metadata = new_metadata;
-            };
-            let mut observed = state.metadata.clone();
-            transition(&mut observed);
-            state.metadata = match self.update_task_metadata_locked(task, &mut db, transition) {
-                Ok(updated) => updated,
-                Err(error) => {
-                    // The exit marker is authoritative even when storage is
-                    // unavailable. Keep a retryable write, not a running slot.
-                    task.terminal_persist_dirty.store(true, Ordering::SeqCst);
-                    crate::slog_warn!(
-                        "failed to persist terminal state for {}: {error}",
-                        task.task_id
-                    );
-                    observed
-                }
-            };
-            task.mark_terminal_now();
-            // A reader waiting out an in-flight kill can answer now.
-            task.kill_settled.notify_all();
-            match &mut state.runtime {
-                // Reap the exited direct child instead of dropping it, so it
-                // does not linger as a `<defunct>` zombie (issue #91). The
-                // wrapper writes the exit marker as its final act, so the
-                // child is already exiting and `wait()` returns immediately.
-                TaskRuntime::Piped(child_slot) => {
-                    if reap_piped_child(child_slot) {
-                        state.child_exit_observed = true;
-                    }
-                }
-                TaskRuntime::Pty(runtime) => retired_pty_runtime = runtime.take(),
+        self.enqueue_completion_if_needed(metadata, Some(paths), false);
+        Ok(())
+    }
+
+    pub(super) fn sample_task_process_group(&self, task: &Arc<BgTask>) -> Option<GroupListing> {
+        let pgid = task.lock_state().ok().map(|state| state.metadata.pgid)?;
+        let sample = match pgid {
+            Some(pgid) => {
+                #[cfg(test)]
+                self.inner
+                    .process_group_sample_count
+                    .fetch_add(1, Ordering::SeqCst);
+                live_process_group_members(pgid)
             }
-            state.detached = true;
+            None => Err(LiveDescendantsUnavailable::without_group()),
+        };
+        let mut db = DeferredDbWrites::new(self, task);
+        if let Ok(mut state) = task.lock_state() {
+            record_group_check(&mut state.metadata, &sample);
+            if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
+                crate::slog_warn!(
+                    "failed to persist live descendants for {}: {error}",
+                    task.task_id
+                );
+            }
+            state.descendant_sample_pending = false;
         }
-        if let Some(mut runtime) = retired_pty_runtime {
-            close_pty_master(runtime.master.take());
-            drop(runtime);
+        task.descendant_sample_saved.notify_all();
+        sample.ok()
+    }
+
+    pub(super) fn publish_uncaptured_drain_terminal(
+        &self,
+        task: &Arc<BgTask>,
+        metadata: &PersistedTask,
+    ) {
+        if metadata
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.explicit_runon && !remote.accepted)
+        {
+            // Publish the terminal diagnostics, hints and bounded-output metadata
+            // in the snapshot. The caller renders the reply without taking
+            // task-state locks.
+            let snapshot = self.snapshot_with_terminal_cache(
+                task,
+                super::super::output::RUNNING_OUTPUT_PREVIEW_BYTES,
+            );
+            let reply = Arc::new(snapshot);
+            task.drain_reply
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .uncaptured_terminal = Some(reply);
         }
-        // One final scan runs before terminal notification routing so bytes
-        // printed immediately before exit can win over the exit safety net.
-        self.scan_watches_then_post_terminal(task)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn append_rollback_note(metadata: &mut PersistedTask, note: Option<String>) {
+    if let Some(note) = note {
+        let text = metadata.execution_note.get_or_insert_with(String::new);
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&note);
     }
 }

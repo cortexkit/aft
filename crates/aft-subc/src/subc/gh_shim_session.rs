@@ -46,8 +46,14 @@ pub(super) fn with_refresh_worker(
     a0: A0Egress,
     connection_file: &Path,
     control: Arc<readiness::DaemonControl>,
+    app: &Arc<App>,
+    storage_dir: &Path,
 ) -> A0Egress {
-    aft_engine::agent_child_env::coauthor::install(connection_file.to_path_buf());
+    aft_engine::agent_child_env::coauthor::install(
+        connection_file.to_path_buf(),
+        app,
+        storage_dir.join("aft.db"),
+    );
     a0.with_manifest_sync(manifest_sync::start(
         connection_file.to_path_buf(),
         move || {

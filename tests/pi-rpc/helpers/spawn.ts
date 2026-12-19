@@ -68,13 +68,6 @@ export interface PiSpawnOptions {
   workdir: string;
   extraArgs?: string[];
   aftConfigOverrides?: Record<string, unknown>;
-  /**
-   * Force `restrict_to_project_root: true` in the generated AFT config so
-   * tests that exercise the `ui.confirm` external-directory prompt actually
-   * trigger it. Pi defaults this to false ("no restriction"), in which case
-   * the plugin defers to Rust without ever showing the prompt.
-   */
-  restrictToProjectRoot?: boolean;
 }
 
 function childEnv(configDir: string, stagedBinary: string | null): Record<string, string> {
@@ -218,13 +211,7 @@ function writeConfigs(opts: PiSpawnOptions, stagedBinary: string | null): string
       2,
     ),
   );
-  const baseConfig = readFileSync(join(import.meta.dir, "../fixtures/aft-pi-config.jsonc"), "utf8");
-  // Tests that exercise the `ui.confirm` external-directory prompt opt into
-  // strict mode by passing `restrictToProjectRoot: true`. Without this, the
-  // plugin defers to Rust (Pi default behavior) and the prompt never fires.
-  let aftConfig = opts.restrictToProjectRoot
-    ? baseConfig.replace(/\}\s*$/, ',\n  "restrict_to_project_root": true\n}\n')
-    : baseConfig;
+  let aftConfig = readFileSync(join(import.meta.dir, "../fixtures/aft-pi-config.jsonc"), "utf8");
   if (opts.aftConfigOverrides && Object.keys(opts.aftConfigOverrides).length > 0) {
     const additions = Object.entries(opts.aftConfigOverrides)
       .map(([key, value]) => `  ${JSON.stringify(key)}: ${JSON.stringify(value)}`)

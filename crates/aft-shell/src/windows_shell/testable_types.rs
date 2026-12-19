@@ -12,12 +12,10 @@ pub enum WindowsShell {
     /// Supports `&&` and `||` natively. Lacks PowerShell's piping/cmdlets but
     /// handles bash-style chained shell invocations correctly.
     Cmd,
-    /// User-supplied POSIX shell — typically Git for Windows' bash.exe,
+    /// POSIX shell — typically Git for Windows' bash.exe,
     /// resolved either from `$SHELL` or auto-detected next to `git` on PATH.
-    /// Invoked as `<binary> -c <command>` exactly like a Unix shell, so
-    /// agents that emit bash-syntax commands (`cmd /c "foo"`, `find . -name`,
-    /// quoting with backslash-escapes, etc.) work the same way they would
-    /// in a real bash session. The string is the absolute path to the binary.
+    /// Invoked as `<binary> -c <command>` like a Unix shell. The path is
+    /// absolute so launching uses the same binary that was selected.
     Posix(PathBuf),
 }
 

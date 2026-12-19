@@ -396,10 +396,17 @@ static UNREADABLE_PIN_ROOTS: std::sync::LazyLock<
 pub(crate) fn select(
     root: &Path,
     storage: &Path,
+    reader: Option<&mut LegacyPinReader>,
     choose: impl FnOnce(LegacyPin) -> io::Result<IdentityChoice>,
 ) -> io::Result<BoundIdentity> {
     let canonical = canonical_root(root);
-    let pins = legacy_pins(&canonical, storage);
+    let pins = classify_legacy_pins(
+        &canonical,
+        match reader {
+            Some(reader) => reader.read(&canonical, storage),
+            None => read_legacy_pins(&canonical, storage),
+        },
+    );
     let choice = choose_with_pins(&pins, choose)?;
     Ok(BoundIdentity {
         identity: choice.identity,
@@ -436,7 +443,11 @@ fn choose_with_pins(
 /// process may hold the database for a long time, and a bind must not fail or
 /// stall on it: a busy, locked or unopenable database reports `Unreadable`.
 fn legacy_pins(root: &Path, storage: &Path) -> LegacyPins {
-    match read_legacy_pins(root, storage) {
+    classify_legacy_pins(root, read_legacy_pins(root, storage))
+}
+
+fn classify_legacy_pins(root: &Path, read: io::Result<Vec<StandingPin>>) -> LegacyPins {
+    match read {
         Ok(pins) => {
             UNREADABLE_PIN_ROOTS
                 .lock()
@@ -473,15 +484,45 @@ fn read_legacy_pins(root: &Path, storage: &Path) -> io::Result<Vec<StandingPin>>
     if !database.try_exists()? {
         return Ok(Vec::new());
     }
-    let connection = crate::db::open_readonly(&database).map_err(io::Error::other)?;
+    read_legacy_pins_from(root, &open_legacy_pins(&database)?)
+}
+
+/// A standing census can reuse a connection without keeping a read
+/// transaction open between roots. Pin queries still use a zero busy timeout.
+#[derive(Default)]
+pub(crate) struct LegacyPinReader(Option<(PathBuf, crate::db::TrackedConnection)>);
+
+impl LegacyPinReader {
+    fn read(&mut self, root: &Path, storage: &Path) -> io::Result<Vec<StandingPin>> {
+        let database = storage.join("aft.db");
+        if !database.try_exists()? {
+            self.0 = None;
+            return Ok(Vec::new());
+        }
+        if self.0.as_ref().is_none_or(|(path, _)| path != &database) {
+            self.0 = Some((database.clone(), open_legacy_pins(&database)?));
+        }
+        read_legacy_pins_from(root, &self.0.as_ref().expect("opened pin reader").1)
+    }
+}
+
+fn open_legacy_pins(database: &Path) -> io::Result<crate::db::TrackedConnection> {
+    let connection = crate::db::open_readonly(database).map_err(io::Error::other)?;
     connection
         .busy_timeout(std::time::Duration::ZERO)
         .map_err(io::Error::other)?;
-    let exists: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='standing_roots')", [], |row| row.get(0)).map_err(io::Error::other)?;
+    Ok(connection)
+}
+
+fn read_legacy_pins_from(
+    root: &Path,
+    connection: &crate::db::TrackedConnection,
+) -> io::Result<Vec<StandingPin>> {
+    let exists: bool = connection.prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='standing_roots')").and_then(|mut statement| statement.query_row([], |row| row.get(0))).map_err(io::Error::other)?;
     if !exists {
         return Ok(Vec::new());
     }
-    let mut statement = connection.prepare("SELECT resolved_git_toplevel, scoped_relative_path FROM standing_roots WHERE resolved_target = ?1").map_err(io::Error::other)?;
+    let mut statement = connection.prepare_cached("SELECT resolved_git_toplevel, scoped_relative_path FROM standing_roots WHERE resolved_target = ?1").map_err(io::Error::other)?;
     let pins = statement
         .query_map([root.to_string_lossy().as_ref()], |row| {
             Ok((

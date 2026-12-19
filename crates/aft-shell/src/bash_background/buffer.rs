@@ -123,6 +123,9 @@ impl DiskTruncation {
 #[path = "buffer_types.rs"]
 pub(crate) mod buffer_types;
 pub(crate) use buffer_types::{ArtifactSource, BgBuffer};
+#[path = "buffer_structured.rs"]
+mod structured;
+pub use structured::StructuredOutput;
 impl ArtifactSource {
     fn open(&self) -> io::Result<ValidatedArtifact> {
         retry_artifact_read(|| self.open_once())
@@ -294,7 +297,8 @@ impl BgBuffer {
         bump_tail_read_count(self);
         match self {
             Self::Pipes { stdout, stderr } => read_two_file_tails(stdout, stderr, max_bytes),
-            Self::Pty { combined } => match read_source_tail(combined, max_bytes) {
+            Self::Pty { combined } => match read_source_tail_with_notice(combined, max_bytes, true)
+            {
                 Ok((bytes, truncated)) => (
                     String::from_utf8_lossy(&bytes).into_owned(),
                     truncated,
@@ -385,6 +389,21 @@ impl BgBuffer {
     pub(crate) fn stream_len_checked(&self, stream: StreamKind) -> io::Result<u64> {
         let source = self.source(stream).ok_or(io::ErrorKind::NotFound)?;
         source.sampled().map(|(_, len)| len)
+    }
+
+    /// Pin the file used by all display reads and report its discarded prefix.
+    pub(crate) fn sample_for_display(
+        &self,
+        stream: StreamKind,
+    ) -> io::Result<(ValidatedArtifact, u64, u64)> {
+        let source = self.source(stream).ok_or(io::ErrorKind::NotFound)?;
+        match source {
+            ArtifactSource::Registered { paths, artifact } => {
+                super::capture_cut::sample_with_cut(paths, *artifact)
+            }
+            #[cfg(test)]
+            ArtifactSource::Exact(_) => source.sampled().map(|(file, len)| (file, len, 0)),
+        }
     }
 
     /// Raw bytes `start..start + len` of one stream, fewer at end of file,
@@ -574,19 +593,43 @@ pub fn combine_streams(stdout: &str, stderr: &str) -> String {
 }
 
 fn read_source_tail(source: &ArtifactSource, max_bytes: usize) -> io::Result<(Vec<u8>, bool)> {
-    let (mut bytes, truncated) = retry_artifact_read(|| {
+    read_source_tail_with_notice(source, max_bytes, false)
+}
+
+fn read_source_tail_with_notice(
+    source: &ArtifactSource,
+    max_bytes: usize,
+    keep_notice: bool,
+) -> io::Result<(Vec<u8>, bool)> {
+    retry_artifact_read(|| {
         let mut file = source.open_once()?;
         if max_bytes == 0 {
             return Ok((Vec::new(), source.len(&file)? > 0));
         }
-        source.record_result("read_tail", file.tail(max_bytes), |(bytes, _)| {
-            Some(bytes.len() as u64)
-        })
-    })?;
-    if truncated {
-        bytes = align_start_to_utf8(bytes);
-    }
-    Ok((bytes, truncated))
+        let (mut bytes, truncated) =
+            source.record_result("read_tail", file.tail(max_bytes), |(bytes, _)| {
+                Some(bytes.len() as u64)
+            })?;
+        if truncated {
+            let mut first = if keep_notice {
+                source
+                    .read_range(&mut file, 0, super::escape_output::MAX_HEADER_BYTES)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let header = super::escape_output::header_len(&first);
+            let from = bytes.len().saturating_sub(max_bytes.saturating_sub(header));
+            bytes.drain(..from);
+            bytes = align_start_to_utf8(bytes);
+            if header > 0 {
+                first.truncate(header);
+                first.extend(bytes);
+                bytes = first;
+            }
+        }
+        Ok((bytes, truncated))
+    })
 }
 
 #[cfg(test)]
@@ -838,8 +881,8 @@ fn read_two_file_tails(
         );
     }
     let (first_budget, second_budget) = split_stream_budget(first_len, second_len, max_bytes);
-    let (first_bytes, first_truncated) =
-        read_source_tail(first, first_budget).unwrap_or_else(|error| {
+    let (first_bytes, first_truncated) = read_source_tail_with_notice(first, first_budget, true)
+        .unwrap_or_else(|error| {
             note(0, &error);
             (Vec::new(), first_len > first_budget as u64)
         });

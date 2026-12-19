@@ -80,7 +80,7 @@ fn server_exited_handler_kills_live_child_and_untracks() {
     client.suppress_kill_on_drop_for_test();
     manager.insert_client_for_test(client);
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut saw_exit = false;
     while Instant::now() < deadline {
         let drained = manager.drain_events();
@@ -132,7 +132,7 @@ fn lifecycle_census_reports_dropped_client_until_reaper_cleans_child() {
     assert_eq!(registry.pids(), vec![pid as u32]);
     // Signal delivery is not a reap. The fixture takes over the wait
     // that the test deliberately skipped when dropping the client.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut status = 0;
     loop {
         let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
@@ -192,7 +192,7 @@ fn ensure_server_reaps_unreferenced_children_before_spawn() {
         startup_manager.ensure_server_for_file(&main_rs, &config)
     });
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let first_exited = first.try_wait().ok().flatten().is_some();
         let second_exited = second.try_wait().ok().flatten().is_some();

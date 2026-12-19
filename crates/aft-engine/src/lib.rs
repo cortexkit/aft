@@ -83,15 +83,13 @@ pub mod callgraph;
 #[cfg(test)]
 pub(crate) use aft_base::clock;
 pub use aft_base::cold_build_limiter;
-pub use aft_base::compress;
+pub use aft_compress::compress;
 pub use aft_edit::checkpoint;
 pub mod callgraph_store;
 pub use aft_index::calls;
 pub use aft_parse::callgraph_extractor;
 #[cfg(test)]
 mod compress_boundary_tests;
-#[cfg(test)]
-mod fleet_status_boundary_tests;
 pub use aft_base::config;
 pub use aft_base::config_fix;
 pub mod config_live;
@@ -125,7 +123,6 @@ pub(crate) use aft_base::file_identity;
 pub use aft_edit::extract;
 pub use aft_index::feature_status;
 pub mod file_kind;
-pub use aft_base::fleet_status;
 pub use aft_base::gh_shim_paths;
 pub use aft_db::fs_lock;
 #[doc(hidden)]
@@ -187,12 +184,15 @@ pub use aft_base::launch_nonce;
 #[doc(hidden)]
 pub mod lifecycle_census;
 pub use aft_base::list_envelope;
-pub use aft_base::list_surfaces;
+pub use aft_index::list_surfaces;
 pub mod live_db_files;
 pub use aft_base::log_ctx;
 pub use aft_base::log_redact;
 pub use aft_index::local_embed;
 pub mod logging;
+mod lsp_install;
+#[cfg(any(test, feature = "test-support"))]
+pub use lsp_install::{LspInstallerInputs, NpmCandidate};
 pub mod lsp {
     pub use aft_inspect::lsp::*;
 }
@@ -239,8 +239,8 @@ pub use aft_base::protocol;
 #[doc(hidden)]
 pub mod provisional_identity_retry;
 pub use aft_base::pty_render;
-pub use aft_base::query_shape;
 pub use aft_base::read_policy;
+pub use aft_index::query_shape;
 #[doc(hidden)]
 pub mod read_trace;
 pub use aft_db::reader_floor;
@@ -257,11 +257,14 @@ pub use aft_db::scoped_key;
 pub use aft_index::search_b2;
 pub use aft_index::search_index;
 pub use aft_index::search_state;
-pub mod secret;
+#[cfg(test)]
+mod secret;
 pub use aft_index::semantic_admission;
 pub use aft_index::semantic_index;
+#[cfg(not(test))]
+pub use aft_net::secret;
+pub use aft_net::secret_proxy;
 pub use aft_shell::local_secret;
-pub use aft_shell::secret_proxy;
 pub mod setup_plan;
 pub use aft_base::shell_format;
 #[doc(hidden)]
@@ -295,10 +298,10 @@ use aft_base::view_disk_full;
 pub(crate) use aft_base::volume;
 pub(crate) use aft_base::walk_boundary;
 pub use aft_base::write_counters;
-pub use aft_index::url_fetch;
 #[doc(hidden)]
 pub use aft_index::watcher_backend;
 pub use aft_index::watcher_filter;
+pub use aft_net::url_fetch;
 pub mod write_intent;
 pub mod write_ledger;
 // Compiled on all platforms so cross-platform unit tests in
@@ -308,7 +311,7 @@ pub mod write_ledger;
 #[allow(unused_imports)]
 pub(crate) use aft_base::windows_command;
 pub use aft_base::windows_path;
-pub use aft_base::worker_jail_canary;
+pub use aft_github::worker_jail_canary;
 pub use aft_shell::windows_shell;
 #[cfg(test)]
 mod gate_hermeticity_tests;

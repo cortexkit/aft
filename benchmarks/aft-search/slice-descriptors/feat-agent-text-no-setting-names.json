@@ -1,0 +1,9 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "note": "Agent-visible prose stops naming AFT settings and their defaults (approved wording). Semantic-search files change only in result and refusal text, so every query must keep the reference ranking and result order."
+}

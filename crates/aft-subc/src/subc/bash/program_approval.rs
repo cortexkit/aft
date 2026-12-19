@@ -1,18 +1,97 @@
 use super::*;
 use crate::subc::{access_grants, consent, secret_consent, stop_session};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Default)]
-pub(in crate::subc) struct DenialHandoffGate {
-    pub(in crate::subc) ready: Notify,
-    pub(in crate::subc) release: Notify,
-    pub(in crate::subc) done: Notify,
-    pub(in crate::subc) terminal: StdMutex<Option<bool>>,
+pub struct DenialHandoffGate {
+    pub ready: Notify,
+    pub release: Notify,
+    pub done: Notify,
+    pub terminal: StdMutex<Option<bool>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 tokio::task_local! {
-    pub(in crate::subc) static TEST_DENIAL_HANDOFF: Arc<DenialHandoffGate>;
+    pub static TEST_DENIAL_HANDOFF: Arc<DenialHandoffGate>;
+}
+
+#[cfg(all(any(test, feature = "test-hooks"), unix))]
+tokio::task_local! {
+    static TEST_BASH_TIMING: Arc<BashTimingForTest>;
+}
+
+#[cfg(all(feature = "test-hooks", unix))]
+pub struct ProgramReplyWindowForTest(Arc<BashTimingForTest>);
+
+#[cfg(all(feature = "test-hooks", unix))]
+impl ProgramReplyWindowForTest {
+    pub fn new() -> Self {
+        Self(BashTimingForTest::new(Instant::now()))
+    }
+
+    pub async fn scope<F: std::future::Future>(&self, call: F) -> F::Output {
+        TEST_BASH_TIMING.scope(self.0.clone(), call).await
+    }
+
+    pub async fn armed(&self) {
+        self.0.reply.armed.notified().await;
+    }
+
+    pub fn expire(&self) {
+        self.0.reply.fire.notify_one();
+    }
+
+    pub async fn expire_startup_after_registration(&self) -> String {
+        self.0.committed.notified().await;
+        self.0.startup.fire.notify_one();
+        self.0.task_id.lock().unwrap().take().unwrap()
+    }
+
+    pub fn hold_startup_response(response: &Response) {
+        if let Some(task) = response.data["task_id"]
+            .as_str()
+            .filter(|_| response.success)
+        {
+            let timing = BASH_TIMING_FOR_TEST.with(|slot| slot.borrow().clone().unwrap());
+            *timing.task_id.lock().unwrap() = Some(task.to_owned());
+            timing.committed.notify_one();
+            BashTimingForTest::wait(&timing.result, "approved bash startup response");
+        }
+    }
+}
+
+#[cfg(all(feature = "test-hooks", unix))]
+impl Drop for ProgramReplyWindowForTest {
+    fn drop(&mut self) {
+        BashTimingForTest::release(&self.0.result);
+    }
+}
+
+/// The grants an approved rerun carries. A first-party head without a run
+/// owner answers the shell scanner's asks itself and retries with those
+/// grants in its own arguments; they are kept beside the approved grants so
+/// the rerun still passes the scanner. An escape grant comes only from the
+/// person's approval card, so the head's own `esc_` entries are dropped.
+/// Every other caller reruns with the approved grants alone.
+pub(super) fn rerun_grants(
+    approved: Vec<String>,
+    args: &serde_json::Map<String, Value>,
+    head: bool,
+) -> Vec<String> {
+    let mut grants = approved;
+    if head {
+        let own: Vec<String> = args
+            .get("permissions_granted")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|grant| !grant.starts_with("esc_") && !grants.iter().any(|g| g == grant))
+            .map(str::to_owned)
+            .collect();
+        grants.extend(own);
+    }
+    grants
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -48,8 +127,10 @@ pub(super) fn submit(
     remote_source: crate::subc::remote_policy::RemoteSource,
     reply_budget: crate::blocking_wait::ReplyBudget,
 ) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     let handoff = TEST_DENIAL_HANDOFF.try_with(Clone::clone).ok();
+    #[cfg(all(any(test, feature = "test-hooks"), unix))]
+    let timing = TEST_BASH_TIMING.try_with(Clone::clone).ok();
     let executor = executor.clone();
     let completion_tx = completion_tx.clone();
     let poll_touch_tx = poll_touch_tx.clone();
@@ -78,14 +159,16 @@ pub(super) fn submit(
         active: Arc::default(),
         connection_cancel: cancel.connection.clone(),
         drain: cancel.drain.clone(),
-        ledger_key: call_key.as_ref().map(|key| crate::db::call_ledger::Key {
-            carrier: identity.run_owner.as_ref().unwrap().ledger_carrier(),
-            call_key: key.clone(),
-        }),
+        ledger_key: call_key
+            .as_deref()
+            .map(|key| crate::subc::tool_provider::LedgerEdge::key(&identity, key)),
         shell_claim: Some(approval.claim.clone()),
     };
     tokio::spawn(async move {
         let handed_off = Arc::new(AtomicBool::new(false));
+        // Consent handles the reply body and may replace it with a refusal.
+        // Keep the worker's display capture for the matching task reply only.
+        let display_handoff = StdMutex::new(None);
         let launch = |ask_route: crate::access_policy::AskRoute, permissions: Vec<String>| {
             let approved_budget = if permissions.is_empty() {
                 reply_budget
@@ -104,50 +187,60 @@ pub(super) fn submit(
                 let _ask = crate::access_policy::ask_route_guard(Some(ask_route));
                 // The program's permission wait has its own budget. Startup
                 // and command execution get their ordinary fresh reply window.
-                submit_deferred_bash(
-                    handles_progress,
-                    &executor,
-                    &tx,
-                    &poll_touch_tx,
-                    &metrics,
-                    dispatch,
-                    root.clone(),
-                    project_root.clone(),
-                    session_id.clone(),
-                    request_id.clone(),
-                    route,
-                    corr,
-                    flags,
-                    ver,
-                    arguments.clone(),
-                    format_context.clone(),
-                    cancel.clone(),
-                    bind_trust.clone(),
-                    spawn_principal.clone(),
-                    edit_slot_survives,
-                    call_key.clone(),
-                    schema_pin.clone(),
-                    Some(permissions),
-                    repeat.clone(),
-                    worker_session,
-                    worker_preset,
-                    worker_jail,
-                    server_completion,
-                    remote_source.clone(),
-                    approved_budget,
-                );
+                let submit = || {
+                    submit_deferred_bash(
+                        handles_progress,
+                        &executor,
+                        &tx,
+                        &poll_touch_tx,
+                        &metrics,
+                        dispatch,
+                        root.clone(),
+                        project_root.clone(),
+                        session_id.clone(),
+                        request_id.clone(),
+                        route,
+                        corr,
+                        flags,
+                        ver,
+                        arguments.clone(),
+                        format_context.clone(),
+                        cancel.clone(),
+                        bind_trust.clone(),
+                        spawn_principal.clone(),
+                        edit_slot_survives,
+                        call_key.clone(),
+                        schema_pin.clone(),
+                        Some(permissions),
+                        repeat.clone(),
+                        worker_session,
+                        worker_preset,
+                        worker_jail,
+                        server_completion,
+                        remote_source.clone(),
+                        approved_budget,
+                    )
+                };
+                #[cfg(all(any(test, feature = "test-hooks"), unix))]
+                with_bash_timing_for_test(timing.clone(), submit);
+                #[cfg(not(all(any(test, feature = "test-hooks"), unix)))]
+                submit();
                 rx
             });
             let metrics = metrics.clone();
             let request_id = request_id.clone();
             let completion_tx = completion_tx.clone();
             let handed_off = handed_off.clone();
+            let display_handoff = &display_handoff;
             async move {
                 let mut rx = rx?;
                 match rx.recv().await {
                     Some(done) => {
                         decrement_counted_channel(&metrics.bash_deferred_queued);
-                        if done.result.is_none() {
+                        if let Some(result) = done.result {
+                            *display_handoff.lock().unwrap() = done.display_handoff;
+                            Some((result.response, result.text))
+                        } else {
                             handed_off.store(true, Ordering::SeqCst);
                             let _ = send_counted_channel(
                                 &completion_tx,
@@ -156,8 +249,6 @@ pub(super) fn submit(
                             )
                             .await;
                             None
-                        } else {
-                            done.result.map(|result| (result.response, result.text))
                         }
                     }
                     None => Some((
@@ -186,7 +277,14 @@ pub(super) fn submit(
                 String::new(),
             ))
         } else {
-            launch(initial_route, Vec::new()).await
+            #[cfg(unix)]
+            let pending = consent::sandbox_escape::resume_live_escape(&held).await;
+            #[cfg(not(unix))]
+            let pending = None;
+            match pending {
+                Some(pending) => Some(pending),
+                None => launch(initial_route, Vec::new()).await,
+            }
         };
         let Some(first) = first else {
             if approval.stop_owns_terminal() && !handed_off.load(Ordering::SeqCst) {
@@ -206,7 +304,13 @@ pub(super) fn submit(
             }
             return;
         };
-        let needs_permission = first.0.data["code"] == crate::protocol::ERROR_PERMISSION_REQUIRED;
+        let needs_permission = matches!(
+            first.0.data["code"].as_str(),
+            Some(
+                crate::protocol::ERROR_PERMISSION_REQUIRED
+                    | aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE
+            )
+        );
         if needs_permission {
             if let Err(terminal_owned) = approval.wait_for_permission() {
                 let result = (!terminal_owned).then(|| {
@@ -270,6 +374,7 @@ pub(super) fn submit(
                     request_id: request_id.clone(),
                     result: None,
                     held_frame: None,
+                    display_handoff: None,
                     fatal: false,
                     settles_hold: false,
                 },
@@ -295,7 +400,7 @@ pub(super) fn submit(
         if result.is_none() && handed_off.load(Ordering::SeqCst) {
             return;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(gate) = &handoff {
             gate.ready.notify_one();
             gate.release.notified().await;
@@ -303,22 +408,32 @@ pub(super) fn submit(
         // A stop that claimed this reply sends the terminal itself. Complete
         // the hold without a result so the receive loop only retires the wait.
         let result = result.filter(|_| approval.claim_terminal());
-        #[cfg(test)]
+        let display_handoff = display_handoff.into_inner().unwrap().filter(|handoff| {
+            result
+                .as_ref()
+                .is_some_and(|result| handoff.matches_reply(&result.response))
+        });
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(gate) = &handoff {
             *gate.terminal.lock().unwrap() = Some(result.is_some());
             gate.done.notify_one();
         }
-        send_bash_deferred_completion(
+        let _ = send_counted_channel(
             &completion_tx,
-            &metrics,
-            route,
-            corr,
-            flags,
-            ver,
-            root,
-            request_id,
-            result,
-            fatal,
+            &metrics.bash_deferred_queued,
+            BashDeferredCompletion {
+                route,
+                corr,
+                flags,
+                ver,
+                root,
+                request_id,
+                result,
+                held_frame: None,
+                display_handoff,
+                fatal,
+                settles_hold: true,
+            },
         )
         .await;
     });

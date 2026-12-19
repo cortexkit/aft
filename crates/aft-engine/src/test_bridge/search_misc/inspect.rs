@@ -7,7 +7,7 @@ pub use crate::inspect::scanners::todos::{
     outcomes_for_test, todos_job, uncached_aggregate_for_test,
 };
 pub use crate::inspect::{
-    filter_payload_for_scope_for_test, InspectBuilderState, MetricsWaitForTest,
+    filter_payload_for_scope_for_test, InspectBuilderState, ScannerWaitForTest,
 };
 
 pub use inspect::compatibility_test::{InspectCacheTest, InspectManagerTest};

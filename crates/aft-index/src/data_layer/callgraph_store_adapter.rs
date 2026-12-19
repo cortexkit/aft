@@ -2725,11 +2725,6 @@ pub fn response_with_admitted_view(
                     .as_str(),
             )
         };
-        let family = |label: &str| match label {
-            "typescript" | "tsx" | "javascript" => 0,
-            "c" | "cpp" | "cuda" | "metal" | "objc" => 1,
-            _ => 2,
-        };
         let languages: BTreeSet<_> = queried_paths
             .iter()
             .filter_map(|path| language(path))
@@ -2742,8 +2737,7 @@ pub fn response_with_admitted_view(
                 |path| {
                     language(path).is_some_and(|label| {
                         languages.iter().any(|queried| {
-                            *queried == label
-                                || (family(label) != 2 && family(label) == family(queried))
+                            *queried == label || coverage::family(queried).contains(&label)
                         })
                     }) && admitted(path)
                 },
@@ -2752,6 +2746,9 @@ pub fn response_with_admitted_view(
     }
     response
 }
+
+#[doc(hidden)]
+pub mod coverage;
 
 pub fn serialization_error_response(
     req_id: &str,
@@ -2860,7 +2857,7 @@ pub fn not_indexed_response_with_ignore(
     Response::error_with_data(
         req_id,
         "not_indexed",
-        format!("{operation}: not_indexed: {detail}: {}; use grep or aft_search with pattern to find references", path.display()),
+        format!("{operation}: not_indexed: {detail}: {}; use grep or {} with pattern to find references", path.display(), aft_base::host_tool_names::reply_tool_name("aft_search")),
         serde_json::json!({ "reason": reason, "file": path, "results": serde_json::Value::Null }),
     )
 }
@@ -2868,6 +2865,16 @@ pub fn not_indexed_response_with_ignore(
 #[cfg(test)]
 mod serialization_tests {
     use super::*;
+
+    #[test]
+    fn reply_catalog_callgraph_coverage_refusal() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let reply =
+                not_indexed_response_with_ignore("1", "callers", Path::new("aft_search.rs"), true);
+            let search = if bare { "search" } else { "aft_search" };
+            assert_eq!(reply.data["message"], format!("callers: not_indexed: path is ignored by the project's ignore rules: aft_search.rs; use grep or {search} with pattern to find references"), "{catalog}");
+        });
+    }
 
     #[test]
     fn sqlite_contention_is_retryable_but_other_store_errors_are_not() {
@@ -2974,11 +2981,11 @@ pub fn index_refusal_response(
 
 /// The callgraph index is turned off in the resolved configuration. Nothing
 /// was started; the user can enable `indexes.callgraph` to use this query.
-pub fn off_response(req_id: &str, operation: &str) -> Response {
+pub fn off_response(req_id: &str, _operation: &str) -> Response {
     callgraph_index_refusal(
         req_id,
         "callgraph_off",
-        format!("{operation}: the callgraph index is off (indexes.callgraph: false); enable it with aft setup to use callgraph queries"),
+        "The call-graph index is off. Use zoom or grep for a local check, or ask the person to enable call-graph indexing.".into(),
         IndexObservation::off(),
     )
 }
@@ -2988,7 +2995,7 @@ pub fn building_response(req_id: &str) -> Response {
     callgraph_index_refusal(
         req_id,
         "callgraph_building",
-        "Call graph is building in the background. Use zoom on the symbol or grep for its name; neither gives a resolved call graph.".into(),
+        "The call graph for this folder is still being built. Retry in about a minute; meanwhile zoom on the symbol or grep for its name, which don't give resolved callers.".into(),
         IndexObservation::building(),
     )
 }
@@ -3073,7 +3080,7 @@ pub fn unavailable_response(req_id: &str, operation: &str, worktree: bool) -> Re
             req_id,
             "callgraph_unavailable",
             format!(
-                "{operation}: no call graph has been built for this repository yet; it is built when the main checkout is opened; use grep or aft_search with pattern to find references in this checkout"
+                "{operation}: no call graph has been built for this repository yet; it is built when the main checkout is opened; use grep or {} with pattern to find references in this checkout", aft_base::host_tool_names::reply_tool_name("aft_search")
             ),
             IndexObservation::unavailable(cause::READ_ONLY_STORE_NOT_BUILT),
         );
@@ -3669,6 +3676,9 @@ fn data_layer_record_keys(file: &str, current: blake3::Hash) -> Vec<String> {
         .is_some_and(|extension| extension == "h")
     {
         vec!["c".to_string(), "cpp".to_string(), "objc".to_string()]
+    } else if let Some(language) = crate::data_layer::grammar::downloaded_language(Path::new(file))
+    {
+        vec![language.to_string()]
     } else {
         language_for(file, &[]).into_iter().collect()
     };

@@ -1,0 +1,7 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens", "crates/aft/tests/integration/tool_call_parity_test.rs"],
+  "note": "The slice moves URL fetching, secret consent, and the secret proxy to their own crate. The import and re-export changes do not change search routing, ranking, or replies."
+}

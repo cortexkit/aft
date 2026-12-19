@@ -1,0 +1,7 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens", "crates/aft/tests/integration/tool_call_parity_test.rs"],
+  "note": "The fenced aft-base lib.rs edit only declares the text-boundary helper module. Shared helper bodies are relocated without changing search routing, ranking, or output."
+}

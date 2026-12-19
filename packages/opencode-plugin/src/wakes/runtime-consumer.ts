@@ -10,6 +10,7 @@ import type {
   BridgeOptions,
 } from "@cortexkit/aft-bridge";
 import {
+  BashReminderFreshness,
   canonicalizeProjectRoot,
   WatchBatchProgress,
   watchBatchHasContent,
@@ -19,6 +20,7 @@ import { Effect } from "effect";
 import { interruptBashWaitsForChatMessage } from "../bash-wait-detach.js";
 import {
   consumeBgCompletion,
+  existingBgReminderFreshness,
   formatLongRunningReminder,
   formatPatternMatchReminder,
   formatSystemReminder,
@@ -70,7 +72,7 @@ interface WakeRoute {
   ): Promise<void>;
   patternMatch?(match: PatternMatchEntry, bridge: AftProjectTransport): Promise<boolean>;
   /** Record a status-only long-running reminder in its session. */
-  longRunning(reminder: BashLongRunningPayload): Promise<void>;
+  longRunning(reminder: BashLongRunningPayload, bridge: AftProjectTransport): Promise<void>;
   /** Optional for route registrations created before pattern-match delivery was added. */
   standalonePatternMatch?(match: PatternMatchEntry, bridge: AftProjectTransport): Promise<void>;
   drainPatterns?(sessionID: string, root?: string): Promise<void>;
@@ -244,10 +246,10 @@ async function routeCompletion(
 
 async function routeLongRunning(
   reminder: BashLongRunningPayload,
-  _bridge: AftProjectTransport,
+  bridge: AftProjectTransport,
 ): Promise<void> {
   const route = wakeRouteState().routes.get(reminder.session_id);
-  if (route) return route.longRunning(reminder);
+  if (route) return route.longRunning(reminder, bridge);
 
   // A long-running reminder only says a task is still running; holding it for
   // later delivery could report a task that has finished since, so it is not held.
@@ -475,6 +477,14 @@ export function createV2RuntimeConsumer(
     ]);
   const draining = new Map<string, Promise<void>>();
   let disposed = false;
+  // Pushes need local terminal evidence even when no tool call created shared
+  // notification state. Keep that evidence with the Location that receives it.
+  const reminderFreshness = new BashReminderFreshness();
+  const rememberReminderTerminal = (sessionID: string, taskID: string): void => {
+    if (disposed || v2SessionDeleted(context, sessionID)) return;
+    reminderFreshness.rememberTerminal(taskID);
+    existingBgReminderFreshness(sessionID)?.rememberTerminal(taskID);
+  };
   const retryDelays = options.standaloneRetryDelaysMs ?? STANDALONE_RETRY_DELAYS_MS;
   /**
    * Automatic retries of failed standalone wakes, keyed like `completing`
@@ -727,6 +737,9 @@ export function createV2RuntimeConsumer(
   };
   const route: WakeRoute = {
     standalonePatternMatch: async (match, bridge) => {
+      if (match.reason === "task_exit" || match.batch?.terminal_summary) {
+        rememberReminderTerminal(match.session_id, match.task_id);
+      }
       if (!match.batch) return deliverStandalonePatternMatch(match, bridge);
       const watch = watchKey(match);
       const active = eachLineWork.get(watch);
@@ -805,6 +818,7 @@ export function createV2RuntimeConsumer(
       return attempt;
     },
     completion: async (completion, bridge, acknowledge = true) => {
+      rememberReminderTerminal(completion.session_id, completion.task_id);
       if (
         !v2SessionDeleted(context, completion.session_id) &&
         (await resolveIsSubagent(context, completion.session_id))
@@ -902,6 +916,9 @@ export function createV2RuntimeConsumer(
       return true;
     },
     patternMatch: async (match, bridge) => {
+      if (match.reason === "task_exit" || match.batch?.terminal_summary) {
+        rememberReminderTerminal(match.session_id, match.task_id);
+      }
       // A deleted session has no one to tell. Report the match handled so the
       // drain acknowledges it instead of queueing it for the session again.
       if (v2SessionDeleted(context, match.session_id)) return true;
@@ -953,6 +970,7 @@ export function createV2RuntimeConsumer(
         await route.completion(completion, bridge);
         return;
       }
+      rememberReminderTerminal(completion.session_id, completion.task_id);
       const key = JSON.stringify([completion.session_id, completion.task_id]);
       // As in `completion`: a deleted session gets no wake and no per-session
       // state, but the completion is still acknowledged so the bridge does not
@@ -1071,19 +1089,29 @@ export function createV2RuntimeConsumer(
       completing.set(key, attempt);
       return attempt;
     },
-    longRunning: (reminder) =>
-      Effect.runPromise(
+    longRunning: async (reminder, bridge) => {
+      const { session_id: sessionID, task_id: taskID } = reminder;
+      const canDeliver = () =>
+        !disposed &&
+        !v2SessionDeleted(context, sessionID) &&
+        wakeRouteState().routes.get(sessionID) === route &&
+        !existingBgReminderFreshness(sessionID)?.isTerminal(taskID);
+      if (!canDeliver()) return;
+      const current = await reminderFreshness.retainCurrent([reminder], sessionID, () => bridge);
+      if (current.length === 0 || !canDeliver()) return;
+      await Effect.runPromise(
         delivery.status({
-          sessionID: reminder.session_id,
+          sessionID,
           text: formatLongRunningReminder([reminder]),
           description: "Background bash status",
           metadata: {
             source: "aft",
             kind: "bash_long_running",
-            task_id: reminder.task_id,
+            task_id: taskID,
           },
         }),
-      ),
+      );
+    },
   };
 
   const registerSession = (sessionID: string | undefined, bridge?: AftProjectTransport): void => {

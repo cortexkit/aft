@@ -1,8 +1,10 @@
 use aft::list_envelope::{render_trailer, ListEnvelope, Reason, Total, Unit};
-use aft::list_surfaces::outline::{build_outline_files_envelope, outline_measure_trailer_len};
 use aft::ndjson_text::build_ndjson_text;
 use aft::protocol::Response;
 use aft::subc_format::{format_response_with_context, FormatContext};
+use aft_index::list_surfaces::outline::{
+    build_outline_files_envelope, outline_measure_trailer_len,
+};
 use serde_json::Value;
 
 fn legacy_rollup_sentence(rollup_count: usize, max_bytes: usize) -> String {

@@ -10,10 +10,13 @@ The unified `@cortexkit/aft` CLI works across every supported harness:
 | `npx @cortexkit/aft@latest doctor lsp <file>` | Show exactly which LSP servers AFT would spawn for a file, where each binary resolves, and why a server failed to start |
 | `npx @cortexkit/aft@latest doctor --clear` | Interactive cache cleanup — pick which caches to clear (plugin packages, binary, LSP, semantic) |
 | `npx @cortexkit/aft@latest doctor --issue` | Collect diagnostics and open a GitHub issue with sanitized logs |
-| `npx @cortexkit/aft@latest backups purge --path <p> [--session <id>] [--yes]` | Remove undo backups early for a file or directory, a session, or both (dry run unless `--yes`) |
-| `npx @cortexkit/aft@latest cache prune-legacy [--yes]` | Delete the index folders AFT used before 0.64 (dry run unless `--yes`) |
+| `npx @cortexkit/aft@latest doctor --profile [<seconds>] [options]` | Profile a running AFT daemon |
+| `npx @cortexkit/aft@latest backups purge [options]` | Remove undo backups early for a file or directory, a session, or both (dry run unless `--yes`) |
 
-Add `--harness opencode` or `--harness pi` to any command to target one harness explicitly.
+Run `npx @cortexkit/aft --help` or `aft --help` to list commands. Add `--help` or `-h` to
+any command or subcommand to see its own options, for example
+`npx @cortexkit/aft doctor filters trust --help` or `aft cache --help`. Commands that list
+`--harness` can target one harness explicitly; check the command's help for valid values.
 
 ---
 
@@ -28,7 +31,7 @@ run `doctor --reconfigure`, to change them. For scripts, three modes skip the pr
   (`off`, `building`, `ready`, `unavailable`) as JSON.
 - `aft setup --answers <file|->` applies `{"plan_version":1,"selections":{"<feature-id>":true}}`;
   features you leave out keep their setting.
-- `aft setup --yes` saves the defaults for settings your file does not have yet.
+- `aft setup --yes` (or `-y`) saves defaults for settings not yet present in the settings file.
 
 All three accept `--harness opencode|pi|omp`.
 
@@ -74,7 +77,7 @@ before mutating state.
 
 **`doctor lsp <file>`** — Per-file LSP triage. Shows which servers AFT registered for the
 file's extension, where each binary resolves (Python workspace virtualenv, project
-`node_modules/.bin`, `lsp_paths_extra`, `PATH`, or not found), whether the workspace root marker
+`node_modules/.bin`, managed AFT cache, `PATH`, or not found), whether the workspace root marker
 resolves walking up from the file, the spawn outcome, and the diagnostics returned (if any). Use
 this when `lsp_diagnostics` returns `total: 0` and you can't tell whether the file is genuinely
 clean or no server ever spawned. Pass `--harness opencode` or `--harness pi` if you have both
@@ -85,7 +88,7 @@ $ npx @cortexkit/aft@latest doctor lsp ./python/main.py
 
 Server attempts:
   ✗ ty
-    Binary: ty (NOT FOUND in workspace virtualenv, node_modules/.bin, lsp_paths_extra, or PATH)
+    Binary: ty (NOT FOUND in workspace virtualenv, project node_modules/.bin, AFT's managed cache, or PATH)
     Workspace root: /repo/python (markers: requirements.txt)
     Status: binary not installed
     Action: Install with `uv tool install ty` or `pip install ty`.
@@ -96,6 +99,12 @@ an old version and updating doesn't seem to take effect (some harness installers
 packages aggressively), or when you want to reset the LSP server cache to force a fresh
 download. Targets harness plugin cache, binary cache, downloaded LSP servers, and semantic
 index storage.
+
+**`doctor --profile [<seconds>] [options]`** — Profile a running daemon. Use `--memory`
+to see memory usage or `--writes` to see where the daemon has written data; otherwise it
+samples CPU use.
+The native command is `aft profile [--memory | --writes] [options]` and uses `--seconds`
+instead of a positional duration. Use `--json` for a report or error as one JSON document.
 
 **`doctor --issue`** — Collects a full diagnostic report and sanitizes secrets, your username,
 and home path out of the logs. It always writes the report to `./aft-issue-<timestamp>.md`
@@ -109,7 +118,7 @@ idle for 72 hours, so a long-running session keeps every backup it made, includi
 taken by a large delete. The native binary runs the same command as `aft backups purge`.
 
 ```
-aft backups purge [--path <file-or-dir>] [--session <id>] [--harness <name>] [--yes] [--json]
+aft backups purge [options]
 ```
 
 - `--path` selects every backup recorded for that file, or for anything under that directory,
@@ -123,8 +132,8 @@ aft backups purge [--path <file-or-dir>] [--session <id>] [--harness <name>] [--
 - At least one of `--path` or `--session` is required.
 - Without `--yes` the command is a dry run: it prints what it examined and what it would
   remove (backup stacks, entries, files, bytes, database rows, the sessions affected, and a
-  few sample paths) and removes nothing. With `--yes` it also prints what it removed.
-- `--json` prints the same report as JSON.
+  few sample paths) and removes nothing. With `--yes` (or `-y`) it also prints what it removed.
+- `--json` prints the report as JSON, or a JSON error if no report is available.
 
 The command exits non-zero when any selected backup could not be fully removed and lists
 each one, saying whether undo can still see it or only leftover files remain.
@@ -145,53 +154,4 @@ examined: 2 namespace(s) [opencode, pi], 9 session dir(s), 12410 disk stack(s), 
 matched: 12124 stack(s), 12124 entries, 24248 file(s), 3214567890 byte(s), 12124 database row(s), 1 session(s) [ses_abc]
 sample paths:
   /Users/me/projects/engram/keystore/a.key
-```
-
-**`cache prune-legacy`** — Deletes the index folders AFT used before version 0.64. From
-0.64, AFT keeps all its indexes in the `data/` folder of its storage folder and never reads
-the old ones, which can take hundreds of gigabytes. AFT does not delete them on its own in
-this release. The native binary runs the same command as `aft cache prune-legacy`.
-
-```
-aft cache prune-legacy [--yes]
-```
-
-- It looks in the AFT storage folder (`AFT_STORAGE_DIR`, or `~/.local/share/cortexkit/aft`)
-  and, when `storage.cache_dir` is set, in the `aft` folder inside that cache folder. The
-  storage folder must hold `aft.db` or AFT's owner marker, and the cache folder must be
-  registered to that storage folder; otherwise it is left alone.
-- It deletes `views/`, `blobs/`, `callgraph/`, `index/`, `symbols/`, `artifact-owners/`,
-  `migration/`, `semantic-batch-leases-v1/`, every old index inside `semantic/` (each
-  per-project folder there except `semantic/models/`), and the `callgraph/` folder inside each
-  harness folder (`opencode/`, `pi/`, ...). It never deletes `data/`, `semantic/models/` (the
-  embedding and reranker models AFT downloaded), `inspect/`, `retention/`, `root-identities/`,
-  `cache-keys.json`, `aft.db`, your settings, your backups or anything else in a harness folder.
-- Without `--yes` it is a dry run: it lists each folder with its size and the total, and deletes
-  nothing. A size that says "at least" comes from a walk that stopped early on a very large
-  folder.
-- With `--yes` it first moves each folder into a `.prune-legacy-<time>` folder beside it, on the
-  same disk, and then deletes that folder. A folder that cannot be moved (on Windows, a file in
-  it may be open) is skipped and listed with the reason. A symbolic link, a mount point or a
-  folder on another disk is never followed or deleted. If a run stops early, the next run
-  deletes the `.prune-legacy-*` folders it left behind.
-- AFT can keep running while the command runs. If a repository's meaning search has not finished
-  its first fill, deleting the old indexes in `semantic/` means its remaining chunks are embedded
-  again instead of reused.
-
-Exit codes: 0 done, 1 error, 2 wrong arguments, 3 refused (not an AFT storage folder, or another
-cleanup is running), 5 a folder was skipped.
-
-```
-$ aft cache prune-legacy
-Old index folders in /Users/me/.local/share/cortexkit/aft:
-  blobs/  at least 129.0 GB
-  callgraph/  19.2 GB
-  index/  7.1 GB
-  opencode/callgraph/  310.4 MB
-  semantic/ (all but semantic/models/)  8.5 GB
-  symbols/  1.0 GB
-  views/  30.3 GB
-If a repository's meaning search has not finished its first fill, deleting the old indexes in semantic/ means its remaining chunks are embedded again instead of reused.
-Total: at least 195.4 GB in 7 folders.
-This was a dry run. Nothing was deleted. Run `aft cache prune-legacy --yes` to delete these folders.
 ```

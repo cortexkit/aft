@@ -1,0 +1,21 @@
+{
+  "name": "github-read-mismatching",
+  "reply": {
+    "error": {
+      "code": "action_digest_unsupported",
+      "retryable": false,
+      "transmission": "not_sent"
+    }
+  },
+  "request": {
+    "arguments": {
+      "action": "github.repo.get",
+      "action_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "args": {
+        "path": ""
+      },
+      "repository": "org/repo"
+    },
+    "name": "github_read"
+  }
+}

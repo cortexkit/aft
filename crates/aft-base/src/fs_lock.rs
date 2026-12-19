@@ -2315,6 +2315,9 @@ pub struct MacosKinfo {
     pub comm: String,
     pub ruid: u32,
     pub pgid: i32,
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    pub ppid: u32,
     #[cfg(any(test, feature = "test-support"))]
     pub state: u8,
     #[cfg(not(any(test, feature = "test-support")))]
@@ -2326,7 +2329,8 @@ pub struct MacosKinfo {
     #[cfg(any(test, feature = "test-support"))]
     pub started_at_us: Option<u64>,
     #[cfg(not(any(test, feature = "test-support")))]
-    pub(crate) started_at_us: Option<u64>,
+    #[doc(hidden)]
+    pub started_at_us: Option<u64>,
 }
 
 #[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
@@ -2363,6 +2367,8 @@ fn decode_macos_kinfo(bytes: &[u8]) -> Option<MacosKinfo> {
     const P_COMM_LEN: usize = 17;
     const P_RUID_OFFSET: usize = 392;
     const E_PGID_OFFSET: usize = 564;
+    #[cfg(target_os = "macos")]
+    const E_PPID_OFFSET: usize = 560;
     if bytes.len() != MACOS_KINFO_SIZE {
         return None;
     }
@@ -2389,6 +2395,8 @@ fn decode_macos_kinfo(bytes: &[u8]) -> Option<MacosKinfo> {
         comm: String::from_utf8_lossy(&comm[..end]).into_owned(),
         ruid: read_u32(P_RUID_OFFSET),
         pgid: read_u32(E_PGID_OFFSET) as i32,
+        #[cfg(target_os = "macos")]
+        ppid: read_u32(E_PPID_OFFSET),
         state: bytes[P_STAT_OFFSET],
         flags: read_u32(P_FLAG_OFFSET),
         started_at_us,
@@ -2931,10 +2939,17 @@ mod tests {
                 write_synthetic_lock(&replace_path, &replacement);
             }))
         });
+        // A wall-clock timeout can expire before the reclaim hook runs on a
+        // slow runner, leaving the original malformed file untouched.
+        let _clock = retry_clock::Guard::install(Duration::ZERO);
         let result = acquire_with_config(&path, Some(Duration::from_millis(100)), test_config());
         assert!(
             matches!(result, Err(AcquireError::Timeout)),
             "replacement owner must block acquisition"
+        );
+        assert!(
+            BEFORE_MALFORMED_RECLAIM.with(|slot| slot.borrow().is_none()),
+            "acquisition must reach the malformed reclaim hook before timing out"
         );
         assert_eq!(
             read_lock_metadata(&path).unwrap().writer_epoch,
@@ -3727,7 +3742,7 @@ mod tests {
         let initial_metadata = read_lock_metadata(&path).expect("read initial metadata");
         let initial = initial_metadata.heartbeat_at_ms;
 
-        // Poll for up to 2s rather than sleeping a fixed multiple of the
+        // Poll for the heartbeat rather than sleeping a fixed multiple of the
         // heartbeat interval. `park_timeout` is a *maximum* wait, not a
         // guaranteed periodic timer — under load (shared macOS CI runners
         // running other cargo-test threads concurrently) the heartbeat
@@ -3736,7 +3751,7 @@ mod tests {
         // heartbeat advances eventually", not "it advances within N
         // heartbeat intervals".
         //
-        let deadline = std::time::Instant::now() + Duration::from_millis(2_000);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         let mut updated = initial;
         while std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(50));
@@ -4448,7 +4463,7 @@ mod tests {
         guard.heartbeat_once().expect("initial beat");
         let mut harness = spawn_test_harness(HARNESS_MODE_INSPECT, &path);
         let ready = harness
-            .read_observation("ready:", Instant::now() + Duration::from_secs(10))
+            .read_observation("ready:", Instant::now() + Duration::from_secs(30))
             .unwrap_or_else(|error| {
                 panic!(
                     "observer startup failed: {error}\n{}",
@@ -4502,7 +4517,7 @@ mod tests {
         write_synthetic_lock(&path, &current_process_metadata());
         let mut harness = spawn_test_harness(HARNESS_MODE_INSPECT, &path);
         harness
-            .read_observation("ready:", Instant::now() + Duration::from_secs(10))
+            .read_observation("ready:", Instant::now() + Duration::from_secs(30))
             .expect("observer ready");
         let pid = harness.child.id() as libc::pid_t;
         drop(harness);
@@ -4967,7 +4982,7 @@ mod tests {
         // heartbeat_at_ms with a current value. Poll for that recovery. The
         // window covers the beat that finds the restored lease but is still
         // failing on the earlier corrupt state, plus several retries after it.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         let mut recovered = false;
         while std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(25));

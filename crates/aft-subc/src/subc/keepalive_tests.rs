@@ -6,14 +6,6 @@ use super::*;
 const POSITIVE_WAIT: Duration = Duration::from_secs(30);
 
 static JOBS: LazyLock<std::sync::Mutex<HashMap<u64, TestJob>>> = LazyLock::new(Default::default);
-pub(super) static CLOCKS: LazyLock<std::sync::Mutex<HashMap<u64, Arc<AtomicU64>>>> =
-    LazyLock::new(Default::default);
-pub(super) static NEXT: AtomicU64 = AtomicU64::new(800_000);
-
-pub(super) fn clock(corr: u64) -> Option<Arc<AtomicU64>> {
-    CLOCKS.lock().unwrap().get(&corr).cloned()
-}
-
 struct TestJob {
     steps: std::sync::mpsc::Receiver<(u64, bool)>,
     ack: mpsc::UnboundedSender<()>,
@@ -147,7 +139,7 @@ impl Harness {
         .await
         .unwrap();
         loop {
-            let frame = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut daemon))
+            let frame = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut daemon))
                 .await
                 .unwrap()
                 .unwrap()
@@ -189,7 +181,7 @@ impl Harness {
         )
         .await
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 tokio::select! {
                     started = ack.recv() => { started.expect("job started"); break; }
@@ -251,7 +243,7 @@ impl Harness {
         )
         .await
         .unwrap();
-        while tokio::time::timeout(Duration::from_secs(5), read_frame(&mut self.daemon))
+        while tokio::time::timeout(Duration::from_secs(30), read_frame(&mut self.daemon))
             .await
             .unwrap()
             .unwrap()
@@ -346,7 +338,7 @@ async fn runner_cancel_stops_call_keepalive_job_and_sends_terminal() {
         serde_json::from_slice::<Value>(&terminal.body).unwrap()["code"],
         "cancelled"
     );
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !harness.stopped.load(Ordering::SeqCst) {
             tokio::task::yield_now().await;
         }

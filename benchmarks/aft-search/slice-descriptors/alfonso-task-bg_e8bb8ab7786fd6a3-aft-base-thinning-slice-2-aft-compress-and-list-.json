@@ -1,0 +1,7 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens", "crates/aft/tests/integration/tool_call_parity_test.rs"],
+  "note": "The slice relocates bash compression and list-envelope adapters and updates their imports. Search routing, ranking, and envelope output do not change."
+}

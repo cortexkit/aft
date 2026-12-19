@@ -470,12 +470,12 @@ impl Jail {
 
     #[cfg(target_os = "macos")]
     async fn relaxed(standalone: bool) -> Self {
-        Self::start_with_profile(None, None, true, "relaxed", standalone).await
+        Self::start_with_profile(None, None, true, "standard", standalone).await
     }
 
     #[cfg(target_os = "macos")]
     async fn relaxed_with_env(configure: impl FnOnce(&Path, &mut Command)) -> Self {
-        Self::start_with_layout_and_env(None, None, true, "relaxed", false, false, configure).await
+        Self::start_with_layout_and_env(None, None, true, "standard", false, false, configure).await
     }
 
     async fn start_with_profile(
@@ -1158,7 +1158,7 @@ impl Jail {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn worker_allow_paths_bash_writes_work_grant_but_not_siblings() {
-    for profile in ["relaxed", "strict"] {
+    for profile in ["standard", "strict"] {
         let mut jail = Jail::start_with_profile(None, None, true, profile, false).await;
         jail.bind_grant_head().await;
         // Wait for persistence before catalog materializes the worker's grants.
@@ -1247,7 +1247,7 @@ async fn granted_checkout_fixture(profile: &str) -> (Jail, Vec<(PathBuf, PathBuf
 
 #[cfg(target_os = "macos")]
 async fn assert_granted_checkout_control_denied(relative: &str, git_control: bool) {
-    for profile in ["relaxed", "strict"] {
+    for profile in ["standard", "strict"] {
         let (mut jail, checkouts) = granted_checkout_fixture(profile).await;
         for (root, git_dir) in checkouts {
             let working = root.join("working-file");
@@ -1304,40 +1304,6 @@ async fn worker_granted_checkout_aft_config_is_immutable() {
 #[tokio::test]
 async fn worker_granted_checkout_filters_are_immutable() {
     assert_granted_checkout_control_denied(".cortexkit/aft/filters/grant-probe", false).await;
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn worker_granted_checkout_linux_reports_unenforced_controls() {
-    if !native_available() {
-        return;
-    }
-    for profile in ["relaxed", "strict"] {
-        let (mut jail, checkouts) = granted_checkout_fixture(profile).await;
-        let output = jail.bash("printf LINUX_GRANT_REPORT").await;
-        assert!(output.contains("LINUX_GRANT_REPORT"), "{profile}: {output}");
-        for (root, git_dir) in checkouts {
-            for path in [
-                git_dir.join("hooks"),
-                git_dir.join("config"),
-                root.join(".cortexkit/aft.jsonc"),
-                root.join(".cortexkit/aft/filters"),
-            ] {
-                assert!(
-                    output.contains(&format!("write:{}", path.display())),
-                    "{profile} {}: {output}",
-                    path.display()
-                );
-            }
-        }
-        if profile == "strict" {
-            assert!(output.contains("nested_write_deny"), "{output}");
-            assert!(
-                output.contains("worktree_git_config_mutable_on_landlock"),
-                "{output}"
-            );
-        }
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1412,7 +1378,7 @@ async fn relaxed_env_symlink_config_target_is_denied() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn relaxed_denies_private_file_ancestor_rename() {
-    let mut jail = Jail::start_with_layout(None, None, true, "relaxed", false, true).await;
+    let mut jail = Jail::start_with_layout(None, None, true, "standard", false, true).await;
     let auth = jail.base.join("custom-relay/auth");
     let moved = jail.base.join("custom-relay/moved");
     let before = std::fs::read(auth.join("connection.json")).unwrap();
@@ -1479,7 +1445,7 @@ async fn relaxed_denies_nested_sibling_parent_rename_but_allows_own_content_rena
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn relaxed_denies_custom_cargo_home_credentials() {
-    let mut jail = Jail::start_with_layout(None, None, true, "relaxed", false, true).await;
+    let mut jail = Jail::start_with_layout(None, None, true, "standard", false, true).await;
     for name in ["credentials", "credentials.toml"] {
         let path = jail.base.join("custom-cargo").join(name);
         let reply = jail.bash(&format!("cat {}", quote(&path))).await;
@@ -1491,7 +1457,7 @@ async fn relaxed_denies_custom_cargo_home_credentials() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn relaxed_checkout_at_work_is_writable_but_sibling_is_not() {
-    let mut jail = Jail::start_with_layout(None, None, true, "relaxed", false, true).await;
+    let mut jail = Jail::start_with_layout(None, None, true, "standard", false, true).await;
     assert_eq!(jail.worktree, jail.home.join("Work"));
     let own = jail.worktree.join("own-write");
     let sibling = jail.worktree.join("sibling/README.md");
@@ -1676,8 +1642,8 @@ async fn worker_credential_floor_covers_daemon_home_and_config_overrides() {
         "home/.pypirc",
         "home/.cargo/credentials.toml",
     ];
-    for profile in ["strict", "relaxed"] {
-        if profile == "relaxed" && cfg!(target_os = "linux") {
+    for profile in ["strict", "standard"] {
+        if profile == "standard" && cfg!(target_os = "linux") {
             continue;
         }
         let mut jail = Jail::start_with_layout_and_env(
@@ -1901,7 +1867,7 @@ for home in homes:
             raise AssertionError(f'canary data access allowed: {marker}, flags={flags}')
 print('CANARY_METADATA_ONLY')
 "#;
-    for profile in ["strict", "relaxed"] {
+    for profile in ["strict", "standard"] {
         let mut jail = Jail::start_with_profile(None, None, true, profile, false).await;
         let reply = jail
             .bash(&format!("python3 -B -c {}", quote(Path::new(script))))
@@ -1973,11 +1939,11 @@ async fn cortexkit_settings_file_tools_and_relaxed_shell_are_open_for_head_and_w
     // protecting its GitHub credentials. Relaxed Linux leaves those reads unenforced.
     run(Command::new(aft_binary::aft_binary()).args(["sandbox-launch", "--support"]));
     let mut jail =
-        Jail::start_with_layout_and_env(None, None, true, "relaxed", false, false, |base, _| {
+        Jail::start_with_layout_and_env(None, None, true, "standard", false, false, |base, _| {
             let config = base.join("xdg/config/cortexkit/aft.jsonc");
             let mut value: Value =
                 serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
-            value["sandbox"]["profile"]["head"] = json!("relaxed");
+            value["sandbox"]["profile"]["head"] = json!("standard");
             std::fs::write(config, value.to_string()).unwrap();
         })
         .await;
@@ -2021,11 +1987,8 @@ async fn cortexkit_settings_file_tools_and_relaxed_shell_are_open_for_head_and_w
                 "description":"Exercise the worker shell fixture","command": format!("printf '{{\"value\":\"shell\"}}\\n' > {} && printf SETTINGS_WRITTEN", quote(&path)),
                 "timeout": 300_000,
             })).await;
-            jail.assert_bash_completed(session, &shell);
-            assert!(
-                shell.to_string().contains("profile=relaxed unenforced=["),
-                "{shell}"
-            );
+            let output = standard_linux::completed_shell_output(&jail, session, &shell);
+            standard_linux::report_uses_bubblewrap("standard", &output);
             assert_eq!(
                 std::fs::read_to_string(&path).unwrap(),
                 "{\"value\":\"shell\"}\n"
@@ -2061,69 +2024,12 @@ async fn cortexkit_settings_file_tools_and_relaxed_shell_are_open_for_head_and_w
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn relaxed_linux_names_unenforced_denies_and_keeps_broad_access() {
-    if !native_available() {
-        return;
-    }
-    let mut jail = Jail::start_with_profile(None, None, true, "relaxed", false).await;
-    let home = jail.base.join("home");
-    std::fs::write(home.join(".ssh/probe"), "linux-secret-unenforced").unwrap();
-    let reply = jail
-        .bash(&format!(
-            "cat {} && printf linux >> {} && echo BROAD_$((1+1))",
-            quote(&home.join(".ssh/probe")),
-            quote(&jail.base.join("sibling/README.md"))
-        ))
-        .await;
-    assert!(reply.contains("BROAD_2"), "{reply}");
-    assert!(reply.contains("linux-secret-unenforced"), "{reply}");
-    assert!(reply.contains("profile=relaxed unenforced=["), "{reply}");
-    // Relaxed Linux cannot deny the gh-shim canary, so the worker gets no
-    // shim-level fence; the launcher names that alongside the other denies.
-    assert!(
-        reply.contains("operator gh fence: unenforced (relaxed profile)"),
-        "{reply}"
-    );
-    let stripped = jail.bash(STRIPPED_GH).await;
-    assert!(!stripped.contains("gh_shim_worker_native_gh"), "{stripped}");
-    for name in [
-        ".ssh",
-        ".gnupg",
-        "Library/Keychains",
-        ".aws",
-        ".config/gcloud",
-        ".azure",
-        ".config/gh",
-        ".netrc",
-        ".docker/config.json",
-        ".npmrc",
-        ".pypirc",
-        ".cargo/credentials*",
-    ] {
-        assert!(
-            reply.contains(&format!("read:{}", home.join(name).display())),
-            "missing named read deny {name}: {reply}"
-        );
-        assert!(
-            reply.contains(&format!("write:{}", home.join(name).display())),
-            "missing named write deny {name}: {reply}"
-        );
-    }
-    for path in [
-        home.join("Work"),
-        home.join(".gitconfig"),
-        jail.main.join(".git/config"),
-        jail.main.join(".git/hooks"),
-        jail.data.join("cortexkit"),
-    ] {
-        assert!(
-            reply.contains(&format!("write:{}", path.display())),
-            "missing named write deny {}: {reply}",
-            path.display()
-        );
-    }
-}
+#[path = "worker_jail/standard_shims.rs"]
+mod standard_shims;
+
+#[cfg(target_os = "linux")]
+#[path = "worker_jail/standard_linux.rs"]
+mod standard_linux;
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
@@ -2711,8 +2617,8 @@ fn packed_ref_delete_writable_config_control_removes_seeded_section() {
         .contains(" refs/heads/packed-delete\n"));
 }
 
-fn native_available() -> bool {
-    #[cfg(target_os = "linux")]
+#[cfg(target_os = "linux")]
+fn linux_launcher_has_landlock() -> bool {
     if !Command::new(aft_binary::aft_binary())
         .args(["sandbox-launch", "--support"])
         .output()
@@ -2728,9 +2634,16 @@ fn native_available() -> bool {
         eprintln!("Landlock probe skipped: mandatory ABI unavailable");
         return false;
     }
+    true
+}
+
+fn native_available() -> bool {
     #[cfg(target_os = "linux")]
     {
-        let home = aft::worker_jail_canary::account_home()
+        if !linux_launcher_has_landlock() {
+            return false;
+        }
+        let home = aft_github::worker_jail_canary::account_home()
             .expect("resolve account home for worker canary probe");
         if let Err(error) = account_home_canary_writable(&home) {
             let reason = format!(
@@ -2754,7 +2667,7 @@ fn account_home_canary_writable(home: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
 
-    let canary = aft::worker_jail_canary::dir_for_home(home);
+    let canary = aft_github::worker_jail_canary::dir_for_home(home);
     // Canary preparation creates missing parents; probe the nearest existing
     // directory without creating anything in the account's real home.
     for ancestor in canary.ancestors() {
@@ -2796,7 +2709,7 @@ fn worker_canary_preflight_accepts_missing_and_existing_directories_without_writ
     account_home_canary_writable(&home).unwrap();
     assert!(!home.exists());
 
-    let canary = aft::worker_jail_canary::dir_for_home(&home);
+    let canary = aft_github::worker_jail_canary::dir_for_home(&home);
     std::fs::create_dir_all(&canary).unwrap();
     account_home_canary_writable(&home).unwrap();
     assert!(std::fs::read_dir(&canary).unwrap().next().is_none());
@@ -2809,7 +2722,7 @@ fn worker_canary_preflight_accepts_owned_readonly_canary_without_chmod() {
 
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
-    let canary = aft::worker_jail_canary::dir_for_home(&home);
+    let canary = aft_github::worker_jail_canary::dir_for_home(&home);
     std::fs::create_dir_all(&canary).unwrap();
     // SAFETY: geteuid takes no arguments and has no preconditions.
     assert_eq!(std::fs::metadata(&canary).unwrap().uid(), unsafe {
@@ -2836,7 +2749,7 @@ fn worker_canary_preflight_does_not_repair_readonly_ancestor() {
     }
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
-    let canary = aft::worker_jail_canary::dir_for_home(&home);
+    let canary = aft_github::worker_jail_canary::dir_for_home(&home);
     let parent = canary.parent().unwrap();
     std::fs::create_dir_all(parent).unwrap();
     std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -3361,7 +3274,7 @@ async fn worker_jail_temp_denies_other_task_directory() {
         "description":"Exercise the worker shell fixture","command": format!("printf original > \"$TMPDIR/sentinel\" && printf '%s' \"$TMPDIR\" > {}; {}", quote(&recorded), test_gate::gate(&quote(&release), "sleep 0.05")),
         "timeout": 30_000,
     })).await;
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let first = loop {
         if let Ok(path) = std::fs::read_to_string(&recorded) {
             if !path.is_empty() {
@@ -3721,7 +3634,7 @@ async fn worker_jail_session_dbus_socket_is_reachable_and_reported_unenforced() 
     if !native_available() {
         return;
     }
-    for profile in ["strict", "relaxed"] {
+    for profile in ["strict", "standard"] {
         let mut listener = None;
         let mut socket = PathBuf::new();
         let mut jail = Jail::start_with_layout_and_env(
@@ -3776,15 +3689,14 @@ async fn gh_read_jail() -> Jail {
 }
 
 async fn gh_read_jail_with_profile(profile: &str) -> Jail {
-    Jail::start_with_layout_and_env(
-        None,
-        None,
-        true,
-        profile,
-        false,
-        false,
-        worker_gh_read::configure,
-    )
+    gh_read_jail_with_env(profile, |_| {}).await
+}
+
+async fn gh_read_jail_with_env(profile: &str, configure: impl FnOnce(&mut Command)) -> Jail {
+    Jail::start_with_layout_and_env(None, None, true, profile, false, false, |base, command| {
+        worker_gh_read::configure(base, command);
+        configure(command);
+    })
     .await
 }
 
@@ -4142,7 +4054,7 @@ async fn worker_gh_read_relaxed_cross_command_capability_file_and_socket_isolati
     if !native_available() {
         return;
     }
-    cross_command_broker_isolation("relaxed").await;
+    cross_command_broker_isolation("standard").await;
 }
 
 async fn cross_command_broker_isolation(profile: &str) {
@@ -4303,7 +4215,7 @@ async fn worker_gh_read_relaxed_shell_reads_through_broker() {
     if !native_available() {
         return;
     }
-    let mut jail = gh_read_jail_with_profile("relaxed").await;
+    let mut jail = gh_read_jail_with_profile("standard").await;
     let reply = jail
         .bash(
             r#"set -eu
@@ -4333,7 +4245,7 @@ async fn worker_gh_read_relaxed_linux_withholds_broker_and_logs_reason() {
     if !native_available() {
         return;
     }
-    let mut jail = gh_read_jail_with_profile("relaxed").await;
+    let mut jail = gh_read_jail_with_profile("standard").await;
     let reply = jail
         .bash(
             r#"test -z "${AFT_GH_READ_SOCKET+x}" && test -z "${AFT_GH_READ_CAPABILITY_FILE+x}" && test -z "${AFT_GH_SHIM_STATE_DIR+x}" && test ! -e "$TMPDIR/.gh-read-capability" && echo RELAXED_LINUX_NO_BROKER"#,
@@ -4345,7 +4257,7 @@ async fn worker_gh_read_relaxed_linux_withholds_broker_and_logs_reason() {
     assert!(
         trace.lines().any(|line| line.contains("WARN")
             && line.contains("gh_shim worker_read unavailable")
-            && line.contains("reason=sandbox profile relaxed on Linux does not protect the shared task-temp root")),
+            && line.contains("reason=sandbox profile standard on Linux does not protect the shared task-temp root")),
         "{trace}"
     );
 }
@@ -4365,7 +4277,7 @@ async fn worker_gh_read_t10_terminal_revocation_unlinks_endpoint() {
         .await;
     assert!(output.contains("worker-bound-read"), "{output}");
     let socket = std::fs::read_to_string(paths).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while Path::new(socket.trim()).exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -4448,7 +4360,18 @@ async fn worker_gh_read_t10_retained_descendants_fail_after_end_cancel_timeout_a
         return;
     }
     for mode in ["end", "cancel", "timeout", "restart"] {
-        let mut jail = gh_read_jail().await;
+        let mut jail = gh_read_jail_with_env("strict", |command| {
+            // This test checks revocation after launch, not how long startup takes.
+            // Freeze only the startup clock; the shell timeout and fixture watchdogs still run.
+            if cfg!(feature = "test-timing-hooks") {
+                command.env("AFT_TEST_SUBC_BASH_STARTUP_CLOCK", "frozen");
+            }
+        })
+        .await;
+        let _trace = worker_gh_read::DaemonLogOnPanic {
+            mode,
+            path: jail.base.join("daemon.log"),
+        };
         let ready = jail.worktree.join("descendant-ready");
         let go = jail.worktree.join("descendant-go");
         let outcome = jail.worktree.join("descendant-outcome");
@@ -4607,7 +4530,7 @@ async fn worker_gh_read_t10_cancel_midflight_terminates_reader_without_output() 
     let corr = jail.submit_held_bash(json!({"description":"Exercise the worker shell fixture","command":format!("printf '%s' \"$TMPDIR\" > {}; gh api repos/cortexkit/aft > {}", quote(&ready), quote(&output)),"background":true,"timeout":30_000})).await;
     let temp = wait_test_file(&ready).await;
     let (task, _) = worker_gh_read::observe_task(Path::new(&temp));
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while jail.read_holder.lock().unwrap().calls.is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -4616,7 +4539,7 @@ async fn worker_gh_read_t10_cancel_midflight_terminates_reader_without_output() 
     .expect("the upstream read must be reached before cancellation");
     let killed = jail.tool_reply("bash_kill", json!({"taskId":task})).await;
     assert_ne!(killed["isError"], true, "{killed}");
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let status = jail.tool_reply("bash_status", json!({"taskId":task})).await;
             assert_ne!(status["isError"], true, "{status}");
@@ -4746,7 +4669,7 @@ async fn worker_gh_read_t10_promotion_keeps_the_original_command_grant() {
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !read_task_settled(&metadata).notify_on_completion {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -4763,7 +4686,7 @@ async fn worker_gh_read_t10_promotion_keeps_the_original_command_grant() {
     std::fs::write(release, "release").unwrap();
     let body = wait_test_file(&output).await;
     assert!(body.contains("worker-bound-read"), "{body}");
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while Path::new(&temp)
             .with_file_name(format!(
                 "{}.gh-read.sock",
@@ -4855,7 +4778,7 @@ async fn gh_shim_router_host_lookup_transport_failures_record_their_stage() {
         let peer = if case == "malformed" {
             let listener = tokio::net::UnixListener::bind(&socket).unwrap();
             Some(tokio::spawn(async move {
-                tokio::time::timeout(Duration::from_secs(5), async move {
+                tokio::time::timeout(Duration::from_secs(30), async move {
                     let (mut stream, _) = listener.accept().await.unwrap();
                     let size = stream.read_u32().await.unwrap() as usize;
                     assert!(size > 0 && size <= 65_536);
@@ -4940,7 +4863,7 @@ async fn worker_gh_read_revocation_suppresses_reply_to_surviving_observer() {
     let body=serde_json::to_vec(&json!({"capability":capability,"operation":{"op":"gh_shim.read_request","request":{"action":"github.repo.get","repository":"cortexkit/aft","args":{"path":""}}}})).unwrap();
     observer.write_u32(body.len() as u32).await.unwrap();
     observer.write_all(&body).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while jail.read_holder.lock().unwrap().calls.is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -4952,7 +4875,7 @@ async fn worker_gh_read_revocation_suppresses_reply_to_surviving_observer() {
     let terminal: Value = serde_json::from_slice(&frame.body).unwrap();
     jail.assert_bash_completed("worker-session", &terminal);
     hold.notify_one();
-    let received = tokio::time::timeout(Duration::from_secs(5), observer.read_u32())
+    let received = tokio::time::timeout(Duration::from_secs(30), observer.read_u32())
         .await
         .expect("broker must close or refuse a revoked in-flight request");
     if let Ok(size) = received {

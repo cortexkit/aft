@@ -1,13 +1,14 @@
 /**
- * Commands AFT's bash scanner could not parse, kept asking on OpenCode 2.
+ * Unreadable shell requests that still need OpenCode 2 to ask.
  *
  * When the scanner cannot read a command it fails closed with one bash ask
  * for `*`, marked `unreadable`. On OpenCode 2 a rule such as `"*": allow`
  * matches that `*` and would run the command without a prompt, while a deny
  * rule such as `git stash *` can never match it, because nobody knows which
  * commands are inside. The plugin therefore tags the permission request for
- * such an ask, records its tool call while OpenCode evaluates it, and turns
- * an `allow` into `ask` in OpenCode's `permission.evaluate` hook.
+ * such an ask. Unless the request can use the native opaque-shell guard
+ * and the configured shell rules are allow-only, the plugin records its
+ * tool call and turns `allow` into `ask` in `permission.evaluate`.
  *
  * OpenCode checks configured deny rules before plugin hooks, so a deny that
  * matches `*` still denies. In a session with an unattended ruleset (work
@@ -19,18 +20,30 @@
 /** Tags a permission request for an unreadable command. A symbol key, so it
  * is copied by object spread but never reaches the host or any JSON. */
 export const UNREADABLE_COMMAND: unique symbol = Symbol("aft.unreadableCommand");
+const KEEP_UNREADABLE_PROMPT: unique symbol = Symbol("aft.keepUnreadablePrompt");
 
 export interface UnreadableCommandTag {
   [UNREADABLE_COMMAND]?: true;
+  [KEEP_UNREADABLE_PROMPT]?: true;
 }
 
 /** Tag `request` as asking for a command the scanner could not parse. */
-export function tagUnreadableCommand<T extends object>(request: T): T & UnreadableCommandTag {
-  return Object.assign(request, { [UNREADABLE_COMMAND]: true as const });
+export function tagUnreadableCommand<T extends object>(
+  request: T,
+  keepPrompt = false,
+): T & UnreadableCommandTag {
+  return Object.assign(request, {
+    [UNREADABLE_COMMAND]: true as const,
+    ...(keepPrompt ? { [KEEP_UNREADABLE_PROMPT]: true as const } : {}),
+  });
 }
 
 export function isUnreadableCommandRequest(request: object): boolean {
   return (request as UnreadableCommandTag)[UNREADABLE_COMMAND] === true;
+}
+
+export function keepsUnreadablePrompt(request: object): boolean {
+  return (request as UnreadableCommandTag)[KEEP_UNREADABLE_PROMPT] === true;
 }
 
 /** Tool calls whose unreadable-command request OpenCode is evaluating now. */

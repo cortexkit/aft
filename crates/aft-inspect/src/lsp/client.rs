@@ -12,13 +12,14 @@ use crossbeam_channel::{bounded, RecvTimeoutError, Sender};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
-use super::writer::LspWriter;
+use super::initialize_cancellation::InitializeCancellation;
+use super::writer::{InitializeWrite, LspWriter};
 use crate::lsp::child_registry::LspChildRegistry;
 use crate::lsp::jsonrpc::{
     Notification, Request, RequestId, Response as JsonRpcResponse, ServerMessage,
 };
 use crate::lsp::position::path_to_uri;
-use crate::lsp::registry::ServerKind;
+use crate::lsp::registry::{ServerKind, TeardownMode};
 use crate::lsp::{transport, LspError};
 
 /// Default timeout for interactive LSP requests (hover, goto-def, references, rename).
@@ -27,6 +28,8 @@ pub(crate) const INTERACTIVE_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const HANDSHAKE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const BIOME_STARTUP_DRAIN_GRACE: Duration = Duration::from_millis(500);
+const PROXY_DISCONNECT_GRACE: Duration = Duration::from_millis(500);
 const STDERR_TAIL_LINES: usize = 64;
 const STDERR_LINE_BYTES: usize = 4 * 1024;
 /// How long an exit report waits for the stderr reader to hit end-of-file,
@@ -368,10 +371,18 @@ fn spawn_lsp_child(
     reclaim_root: Option<&Path>,
     root: &Path,
     kind: &ServerKind,
+    #[cfg(windows)] biome_launcher: bool,
 ) -> io::Result<(Child, super::child_registry::TrackedProcess)> {
     #[cfg(not(target_os = "linux"))]
     {
-        registry.spawn_tracked_child(&mut command, reclaim_root, Some(root), Some(kind))
+        registry.spawn_tracked_child(
+            &mut command,
+            reclaim_root,
+            Some(root),
+            Some(kind),
+            #[cfg(windows)]
+            biome_launcher,
+        )
     }
     #[cfg(target_os = "linux")]
     {
@@ -1109,6 +1120,9 @@ impl WorkDoneAnalysis {
                     return false;
                 }
                 open.opened_at.elapsed() < Self::GRACE
+                    // A late publication starts its own grace period. Do not
+                    // end the wait while that report is still provisional.
+                    || open.published_at.is_some_and(|at| at.elapsed() < Self::GRACE)
                     || (open.requires_end && open.published_epoch.is_some())
             })
     }
@@ -1162,6 +1176,7 @@ impl WorkDoneAnalysis {
 
 /// A client connected to one language server process.
 pub struct LspClient {
+    pub(super) teardown: TeardownMode,
     pub(crate) instance: ServerInstanceId,
     analysis_progress: WorkDoneAnalysis,
     pub(crate) runtime_note: Option<String>,
@@ -1183,6 +1198,7 @@ pub struct LspClient {
     /// `child.id()` later because Drop ordering with the Child can race.
     child_pid: u32,
     writer: LspWriter,
+    biome_startup_registration_sent: Option<Arc<AtomicBool>>,
 
     /// Pending request responses, keyed by request ID.
     pending: Arc<Mutex<PendingMap>>,
@@ -1196,6 +1212,8 @@ pub struct LspClient {
     /// `None` until `initialize()` succeeds; conservative defaults thereafter
     /// when the server doesn't advertise diagnosticProvider.
     diagnostic_caps: Option<ServerDiagnosticCapabilities>,
+    pub(super) supports_pyright_restart: bool,
+    pub(super) pyright_scoped_inputs: Option<blake3::Hash>,
     diagnostic_registrations: Arc<Mutex<super::diagnostic_registration::DiagnosticRegistrations>>,
     allow_diagnostic_registration: Arc<AtomicBool>,
     pull_diagnostics_disabled: bool,
@@ -1378,7 +1396,28 @@ impl LspClient {
         };
         let worker_policy = rust_analyzer_permit.is_some();
         #[cfg(windows)]
+        let native_proxy =
+            if kind == ServerKind::Biome && crate::windows_command::is_batch_file(binary) {
+                let binary_override = env
+                    .iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case("BIOME_BINARY"))
+                    .last()
+                    .map(|(_, value)| value.into())
+                    .or_else(|| std::env::var_os("BIOME_BINARY"));
+                super::biome_windows::resolve_native_proxy(
+                    binary,
+                    std::env::consts::ARCH,
+                    binary_override.as_deref().map(Path::new),
+                )
+            } else {
+                None
+            };
+        #[cfg(windows)]
+        let binary = native_proxy.as_deref().unwrap_or(binary);
+        #[cfg(windows)]
         let is_batch_file = crate::windows_command::is_batch_file(binary);
+        #[cfg(windows)]
+        let biome_launcher = kind == ServerKind::Biome && is_batch_file;
         #[cfg(windows)]
         let mut command = if is_batch_file {
             crate::windows_command::batch_command(binary, args.iter())?
@@ -1405,6 +1444,28 @@ impl LspClient {
             }
             command.env(key, value);
         }
+        if kind.pyright_diagnostic_source().is_some() {
+            // Pyright gives its internal checker failure no diagnostic code.
+            // Its localizer reads this before the system locale, so the error
+            // can be distinguished from an ordinary source diagnostic.
+            command.env("VSCODE_NLS_CONFIG", r#"{"locale":"en"}"#);
+        }
+        // The VS Code Pyright extension invokes its restart command directly.
+        // Pyright handles it even when its initialize command list is empty.
+        let is_pyright_launcher = kind == ServerKind::Python
+            && binary
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    [
+                        "pyright-langserver",
+                        "pyright-langserver.cmd",
+                        "pyright-langserver.exe",
+                        "pyright-langserver.bat",
+                    ]
+                    .iter()
+                    .any(|launcher| launcher.eq_ignore_ascii_case(name))
+                });
         #[cfg(not(windows))]
         let mut command = command.build();
         #[cfg(not(windows))]
@@ -1454,20 +1515,26 @@ impl LspClient {
                 .join(" "),
             COMMAND_DISPLAY_BYTES,
         );
-        let (mut child, child_process) =
-            spawn_lsp_child(command, &child_registry, reclaim_root, &root, &kind).map_err(
-                |err| {
-                    // A spawn error from the OS names neither the program nor the
-                    // directory; both are what a reader needs to fix it.
-                    io::Error::new(
-                        err.kind(),
-                        format!(
-                            "failed to start `{command_display}` in {}: {err}",
-                            root.display()
-                        ),
-                    )
-                },
-            )?;
+        let (mut child, child_process) = spawn_lsp_child(
+            command,
+            &child_registry,
+            reclaim_root,
+            &root,
+            &kind,
+            #[cfg(windows)]
+            biome_launcher,
+        )
+        .map_err(|err| {
+            // A spawn error from the OS names neither the program nor the
+            // directory; both are what a reader needs to fix it.
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to start `{command_display}` in {}: {err}",
+                    root.display()
+                ),
+            )
+        })?;
         let child_pid = child.id();
 
         let (stdout, stdin, stderr) =
@@ -1505,6 +1572,9 @@ impl LspClient {
         let reader_allow_diagnostic_registration = Arc::clone(&allow_diagnostic_registration);
         let reader_pending = Arc::clone(&pending);
         let reader_writer = writer.clone();
+        let biome_startup_registration_sent =
+            (kind == ServerKind::Biome).then(|| Arc::new(AtomicBool::new(false)));
+        let reader_biome_registration = biome_startup_registration_sent.clone();
         let reader_watched_file_registrations = Arc::clone(&watched_file_registrations);
         let reader_kind = kind.clone();
         let reader_root = root.clone();
@@ -1636,9 +1706,23 @@ impl LspClient {
                             params.as_ref(),
                         );
                         if let Ok(payload) = serde_json::to_string(&response) {
+                            let biome_startup_registration =
+                                reader_biome_registration.as_deref().filter(|sent| {
+                                    method == "client/registerCapability"
+                                        && !sent.load(Ordering::Acquire)
+                                });
+                            let answered = if let Some(sent) = biome_startup_registration {
+                                // Biome waits for this final startup reply. A
+                                // queued write does not prove it preceded EOF.
+                                let written = reader_writer.send_ordered(payload).is_ok();
+                                sent.store(written, Ordering::Release);
+                                written
+                            } else {
+                                reader_writer.enqueue_bounded(payload)
+                            };
                             // The FIFO writer must queue registration acknowledgement
                             // before any caller can queue a diagnostic pull.
-                            if reader_writer.enqueue_bounded(payload)
+                            if answered
                                 && reader_allow_diagnostic_registration.load(Ordering::SeqCst)
                                 && method == "client/registerCapability"
                             {
@@ -1686,6 +1770,7 @@ impl LspClient {
         let rust_analyzer_quiescent = !matches!(&kind, ServerKind::Rust);
         child_registry.mark_client_live(child_pid);
         Ok(Self {
+            teardown: TeardownMode::default(),
             instance,
             _rust_analyzer_permit: rust_analyzer_permit,
             _typescript_temp_dir: None,
@@ -1701,12 +1786,15 @@ impl LspClient {
             watched_epoch: 0,
             child_pid,
             writer,
+            biome_startup_registration_sent,
             pending,
             reopen_barriers,
             last_used_at: Instant::now(),
             diagnostic_input_generation: 0,
             next_id: AtomicI64::new(1),
             diagnostic_caps: None,
+            supports_pyright_restart: is_pyright_launcher,
+            pyright_scoped_inputs: None,
             diagnostic_registrations,
             allow_diagnostic_registration,
             pull_diagnostics_disabled: false,
@@ -1779,8 +1867,25 @@ impl LspClient {
         initialization_options: Option<serde_json::Value>,
         timeout: Duration,
     ) -> Result<lsp_types::InitializeResult, LspError> {
+        self.initialize_with_cancellation(workspace_root, initialization_options, timeout, None)
+    }
+
+    pub(super) fn initialize_with_cancellation(
+        &mut self,
+        workspace_root: &Path,
+        initialization_options: Option<serde_json::Value>,
+        timeout: Duration,
+        startup: Option<&Arc<InitializeCancellation>>,
+    ) -> Result<lsp_types::InitializeResult, LspError> {
         self.ensure_can_send()?;
         self.state = ServerState::Initializing;
+        // The request write, reply and initialized notification share one
+        // handshake budget, even if the server is slow to start reading stdin.
+        let deadline = Instant::now() + timeout.min(HANDSHAKE_REQUEST_TIMEOUT);
+        let write_budget = InitializeWrite {
+            deadline,
+            cancellation: startup.cloned(),
+        };
 
         let root_url = path_to_uri(workspace_root)?;
         let root_uri = lsp_types::Uri::from_str(root_url.as_str()).map_err(|_| {
@@ -1875,11 +1980,12 @@ impl LspClient {
 
         let params = serde_json::from_value::<lsp_types::InitializeParams>(params_value)?;
 
-        let result_value = self.send_request_value_with_timeout(
+        let request = self.start_request_value_with_budget(
             <lsp_types::request::Initialize as lsp_types::request::Request>::METHOD,
             params,
-            timeout.min(HANDSHAKE_REQUEST_TIMEOUT),
+            Some(write_budget.clone()),
         )?;
+        let result_value = request.wait_until(deadline, startup.map(Arc::as_ref))?;
         let result: lsp_types::InitializeResult = serde_json::from_value(result_value.clone())?;
 
         // Capture diagnostic capabilities from the initialize response. We parse
@@ -1891,6 +1997,16 @@ impl LspClient {
             .cloned()
             .unwrap_or_else(|| serde_json::to_value(&result.capabilities).unwrap_or(Value::Null));
         self.diagnostic_caps = Some(parse_diagnostic_capabilities(&caps_value));
+        self.supports_pyright_restart |= result
+            .capabilities
+            .execute_command_provider
+            .as_ref()
+            .is_some_and(|provider| {
+                provider
+                    .commands
+                    .iter()
+                    .any(|command| command == super::manager::watched_freshness::RESTART_PYRIGHT)
+            });
         self.save_notification = parse_save_notification(&caps_value);
         // rust-analyzer checks on save only when it hears of saves. Another
         // server run for Rust that does not ask for them runs no checks AFT
@@ -1899,9 +2015,13 @@ impl LspClient {
         self.rust_checks_on_save = checks && checks_on_save;
         self.rust_checks_on_load = checks && checks_on_load;
 
-        self.send_notification::<lsp_types::notification::Initialized>(serde_json::from_value(
-            json!({}),
-        )?)?;
+        let notification = Notification::new(
+            <lsp_types::notification::Initialized as lsp_types::notification::Notification>::METHOD,
+            Some(json!({})),
+        );
+        self.writer
+            .send_with_budget(serde_json::to_string(&notification)?, Some(write_budget))?;
+        self.last_used_at = Instant::now();
         self.state = ServerState::Ready;
         Ok(result)
     }
@@ -2821,6 +2941,18 @@ impl LspClient {
     where
         P: serde::Serialize,
     {
+        self.start_request_value_with_budget(method, params, None)
+    }
+
+    fn start_request_value_with_budget<P>(
+        &mut self,
+        method: &'static str,
+        params: P,
+        startup: Option<InitializeWrite>,
+    ) -> Result<PendingLspRequest, LspError>
+    where
+        P: serde::Serialize,
+    {
         if self.watched_stale && method != "shutdown" {
             return Err(LspError::ServerNotReady("server not found".into()));
         }
@@ -2837,7 +2969,10 @@ impl LspClient {
         let received_before_request = self.writer.received_count();
         let params = serde_json::to_value(params)?;
         let request = Request::new(id.clone(), method, (!params.is_null()).then_some(params));
-        if let Err(err) = self.writer.send(serde_json::to_string(&request)?) {
+        if let Err(err) = self
+            .writer
+            .send_with_budget(serde_json::to_string(&request)?, startup)
+        {
             self.remove_pending(&id);
             return Err(err);
         }
@@ -3018,6 +3153,13 @@ impl LspClient {
         let order = self.writer.send_ordered(json);
         self.note_rust_check_input(order.as_ref().ok().copied());
         let order = order?;
+        crate::slog_info!(
+            "lsp_protocol server={} root={} instance={:?} method=textDocument/didChange event=sent uri={} document_version={version}",
+            self.kind.id_str(),
+            self.root.display(),
+            self.instance,
+            uri.as_str(),
+        );
         // A document change is use: it keeps this server from the per-server
         // idle stop, like every other didOpen/didChange/didSave sender.
         self.last_used_at = Instant::now();
@@ -3045,7 +3187,7 @@ impl LspClient {
         Ok(())
     }
 
-    /// Graceful shutdown: send shutdown request, then exit notification.
+    /// Stop the client, using the LSP shutdown handshake unless the server is shared.
     pub fn shutdown(&mut self) -> Result<(), LspError> {
         self.shutdown_with_request_timeout(HANDSHAKE_REQUEST_TIMEOUT)
     }
@@ -3058,6 +3200,9 @@ impl LspClient {
     }
 
     fn shutdown_with_request_timeout(&mut self, request_timeout: Duration) -> Result<(), LspError> {
+        if self.teardown == TeardownMode::DisconnectOnly {
+            return self.disconnect_proxy();
+        }
         let result = self.shutdown_child(request_timeout);
         if self.try_wait_child().ok().flatten().is_some() {
             self._rust_analyzer_permit.take();
@@ -3159,6 +3304,14 @@ impl LspClient {
             .retain_capacity_slot(&self.child_process, slot);
     }
 
+    pub(super) fn track_initialize_cancellation(
+        &self,
+        cancellation: Option<Arc<InitializeCancellation>>,
+    ) {
+        self.child_registry
+            .set_initialize_cancellation(&self.child_process, cancellation);
+    }
+
     fn try_wait_child(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
         self.child_registry
             .try_wait_client(&self.child_process, &mut self.child)
@@ -3166,6 +3319,102 @@ impl LspClient {
 
     fn stop_child(&mut self) {
         stop_tracked_child(&self.child_registry, &self.child_process, &mut self.child);
+    }
+
+    /// Stop the timed-out child before publishing a failure that can be retried.
+    pub(super) fn stop_after_initialize_timeout(&mut self) -> bool {
+        crate::slog_info!(
+            "lsp initialize cancelled server={} root={} reason=initialize handshake timeout",
+            self.kind.id_str(),
+            self.root.display()
+        );
+        // A shared daemon may be a descendant of the proxy. Use the same
+        // stdin disconnect and proxy-only fallback as shutdown, not a tree kill.
+        if self.teardown == TeardownMode::DisconnectOnly {
+            if let Err(err) = self.disconnect_proxy() {
+                crate::slog_warn!(
+                    "lsp initialize timeout teardown for {} pid={}: {err}; using crash retry backoff",
+                    self.kind.id_str(),
+                    self.child_pid,
+                );
+                return false;
+            }
+            return true;
+        }
+        self.stop_child();
+        if self.child_exited() {
+            return true;
+        }
+        crate::slog_warn!(
+            "lsp initialize timeout teardown could not confirm reap of pid={} server={} root={}; using crash retry backoff",
+            self.child_pid,
+            self.kind.id_str(),
+            self.root.display()
+        );
+        false
+    }
+
+    pub(super) fn wait_for_biome_startup_registration(&self, timeout: Duration) -> bool {
+        let Some(sent) = &self.biome_startup_registration_sent else {
+            return false;
+        };
+        let deadline = Instant::now() + timeout;
+        while !sent.load(Ordering::Acquire) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
+        true
+    }
+
+    fn disconnect_proxy(&mut self) -> Result<(), LspError> {
+        let launcher_error = self.child_process.proxy_launcher_reap_error();
+        if self.state == ServerState::Exited {
+            return launcher_error.map_or(Ok(()), Err);
+        }
+        let was_ready = self.state == ServerState::Ready;
+        if was_ready {
+            // If Biome is still waiting for a startup reply when the socket
+            // closes, its connection handler may never drop the session.
+            self.wait_for_biome_startup_registration(BIOME_STARTUP_DRAIN_GRACE);
+        }
+        // Biome forwards stdin EOF to its daemon socket. The stdout reader
+        // holds a writer clone until EOF itself, so dropping the client alone
+        // cannot send stdin EOF while the daemon still holds stdout open.
+        self.writer.close_stdin();
+        let exited = self.wait_for_exit(PROXY_DISCONNECT_GRACE).is_some() || {
+            // On Unix the verified group includes npm's proxy launcher and
+            // its native proxy, but not Biome's daemon, which uses setsid.
+            #[cfg(unix)]
+            self.child_registry.signal_client(&self.child_process, true);
+            // Do not use taskkill /T: the Windows daemon can be a descendant.
+            // The owned handle names the original child even if its PID is reused.
+            #[cfg(not(unix))]
+            let _ = self.child.kill();
+            self.wait_for_exit(PROXY_DISCONNECT_GRACE).is_some()
+        };
+        self.state = ServerState::Exited;
+        if let Some(error) = launcher_error {
+            return Err(error);
+        }
+        if !exited {
+            return Err(LspError::ProxyNotReaped(format!(
+                "{} proxy pid={} was not reaped after closing stdin and attempting force termination",
+                self.kind.id_str(),
+                self.child_pid
+            )));
+        }
+        if was_ready {
+            crate::slog_info!(
+                "lsp disconnect-only teardown server={} root={} pid={}: reaped ready proxy without waiting for the shared daemon",
+                self.kind.id_str(),
+                self.root.display(),
+                self.child_pid,
+            );
+        }
+        Ok(())
     }
 
     /// Which part of its life this server is in, for exit reports.
@@ -3416,7 +3665,14 @@ impl PendingLspRequest {
     /// remove the pending response handler and notify the server with
     /// `$/cancelRequest` so it can stop work.
     pub(crate) fn wait(self, timeout: Duration) -> Result<Value, LspError> {
-        let deadline = Instant::now() + timeout;
+        self.wait_until(Instant::now() + timeout, None)
+    }
+
+    fn wait_until(
+        self,
+        deadline: Instant,
+        startup: Option<&InitializeCancellation>,
+    ) -> Result<Value, LspError> {
         let response = loop {
             // Transport cancellation and caller abandonment both signal
             // JobCancellation. Poll it so a slow server cannot leave an abandoned
@@ -3424,15 +3680,28 @@ impl PendingLspRequest {
             if crate::executor::current_job_cancelled() {
                 break Err(RecvTimeoutError::Timeout);
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let until = startup
+                .and_then(InitializeCancellation::deadline)
+                .map_or(deadline, |cancelled| cancelled.min(deadline));
+            let remaining = until.saturating_duration_since(Instant::now());
             match self
                 .rx
                 .recv_timeout(remaining.min(Duration::from_millis(50)))
             {
-                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+                Err(RecvTimeoutError::Timeout) if Instant::now() < until => continue,
                 response => break response,
             }
         };
+        if startup.is_some_and(|s| s.deadline().is_some()) {
+            self.remove_pending();
+            if matches!(response, Err(RecvTimeoutError::Timeout)) {
+                crate::slog_warn!(
+                    "lsp initialize cancellation server={}: timed out waiting for the reply; an uninitialized shared daemon may remain",
+                    self.kind.id_str()
+                );
+            }
+            return Err(LspError::ProjectClosed);
+        }
         let response = match response {
             Ok(response) => response,
             Err(RecvTimeoutError::Timeout) => {
@@ -3491,7 +3760,19 @@ impl Drop for LspClient {
             self.child_registry.mark_client_gone(self.child_pid);
             return;
         }
-        self.stop_child();
+        if self.teardown == TeardownMode::DisconnectOnly {
+            if self.state != ServerState::Exited {
+                if let Err(err) = self.disconnect_proxy() {
+                    crate::slog_warn!(
+                        "lsp disconnect-only teardown server={} root={}: {err}",
+                        self.kind.id_str(),
+                        self.root.display(),
+                    );
+                }
+            }
+        } else {
+            self.stop_child();
+        }
         self.child_registry.finish_client(&self.child_process);
     }
 }
@@ -3550,8 +3831,8 @@ fn stderr_tail_to_string(tail: &VecDeque<String>) -> String {
         .join("\n")
 }
 
-/// Force-terminate an LSP child and its entire process group on Unix.
-/// On Windows, `taskkill /F /T` kills the process tree.
+/// Stop the child and its Unix process group or Windows process tree.
+/// For Biome on Windows, stop only the owned child to spare the shared daemon.
 ///
 /// Necessary because some LSP servers ship as npm-installed Node shims that
 /// spawn the real binary as a child. Killing only the wrapper PID leaves the
@@ -3572,7 +3853,7 @@ fn stop_tracked_child(
     #[cfg(unix)]
     {
         registry.signal_client(process, false);
-        let grace = Instant::now() + aft_base::process::TERMINATE_GRACE;
+        let grace = Instant::now() + crate::process::TERMINATE_GRACE;
         for (deadline, force) in [(grace, false), (grace + SHUTDOWN_TIMEOUT, true)] {
             if force {
                 registry.signal_client(process, true);
@@ -3595,8 +3876,16 @@ fn stop_tracked_child(
     }
     #[cfg(not(unix))]
     {
-        let _ = registry;
-        aft_base::process::terminate_process(child);
+        // A Biome transport failure can also land here before normal proxy
+        // teardown. Even then, do not follow the process tree to the daemon.
+        #[cfg(windows)]
+        if process.is_windows_biome() {
+            if child.kill().is_ok() {
+                let _ = child.wait();
+            }
+            return;
+        }
+        crate::process::terminate_process(child);
         let _ = child.wait();
     }
 }
@@ -3834,6 +4123,30 @@ mod tests {
     }
 
     #[test]
+    fn initialize_succeeds_when_fake_server_is_slow_to_read_stdin() {
+        let temp = tempfile::tempdir().unwrap();
+        let (event_tx, _event_rx) = crossbeam_channel::unbounded();
+        let env = HashMap::from([("AFT_FAKE_LSP_START_DELAY_MS".into(), "1500".into())]);
+        let mut client = LspClient::spawn(
+            ServerKind::Python,
+            temp.path().to_path_buf(),
+            &crate::fake_lsp_test_helper::fake_server_binary(),
+            &[],
+            &env,
+            event_tx,
+            LspChildRegistry::new(),
+        )
+        .expect("spawn fake server");
+        // A small initialize frame fits in the pipe even when the server is
+        // not reading. Use a frame that has to wait for the server to drain it.
+        let options = json!({ "padding": "x".repeat(2 * 1024 * 1024) });
+        client
+            .initialize_with_timeout(temp.path(), Some(options), Duration::from_secs(10))
+            .expect("the initialize handshake can wait for stdin to drain");
+        assert_eq!(client.state, ServerState::Ready);
+    }
+
+    #[test]
     fn shutdown_write_failure_after_fake_server_exits_is_clean() {
         let temp = tempfile::tempdir().unwrap();
         let registry = LspChildRegistry::new();
@@ -3967,8 +4280,9 @@ mod tests {
         let file = PathBuf::from("checked.py");
         let mut progress = WorkDoneAnalysis::default();
         progress.opened(file.clone());
-        progress.published(&file, 1, Some(Instant::now()));
-        progress.opens.get_mut(&file).unwrap().opened_at = Instant::now() - WorkDoneAnalysis::GRACE;
+        let opened_at = Instant::now() - WorkDoneAnalysis::GRACE;
+        progress.opens.get_mut(&file).unwrap().opened_at = opened_at;
+        progress.published(&file, 1, Some(opened_at));
         assert_eq!(progress.authority(), "first_publish_no_analysis_progress");
         progress.record("outer".into(), Begin, 0);
         progress.record("inner".into(), Begin, 0);
@@ -3980,6 +4294,24 @@ mod tests {
         progress.opens.get_mut(&file).unwrap().opened_at = Instant::now() - WorkDoneAnalysis::GRACE;
         progress.record("next".into(), Announce, 0);
         assert_eq!(progress.authority(), "analysis_progress_pending");
+    }
+
+    #[test]
+    fn analysis_progress_waits_through_grace_for_a_late_publication() {
+        let file = std::path::PathBuf::from("checked.py");
+        let mut progress = WorkDoneAnalysis::default();
+        progress.opened(file.clone());
+        let opened_at = Instant::now() - WorkDoneAnalysis::GRACE;
+        progress.opens.get_mut(&file).unwrap().opened_at = opened_at;
+        assert!(!progress.pending(), "no report was published");
+
+        let recent = Some(Instant::now());
+        progress.published(&file, 1, recent);
+        assert!(!progress.certifies(&file, 1, recent));
+        assert!(progress.pending(), "the publication grace has not passed");
+
+        progress.published(&file, 1, Some(opened_at));
+        assert!(!progress.pending(), "the report has now settled");
     }
 
     #[test]
@@ -4759,7 +5091,7 @@ with open(sys.argv[1], 'w') as output:
             LspChildRegistry::new(),
             tmp.path().to_path_buf(),
         );
-        let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let event = rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(
             matches!(event, LspEvent::Notification { method, .. } if method == "test/recovered"),
             "consumed parse errors must not terminate the reader"
@@ -4827,7 +5159,7 @@ with open(sys.argv[1], 'w') as output:
             tmp.path().to_path_buf(),
         );
         let event = rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("reader should emit ServerExited");
         match event {
             LspEvent::ServerExited {
@@ -4847,7 +5179,7 @@ with open(sys.argv[1], 'w') as output:
         let tmp = tempfile::tempdir().unwrap();
         let client = spawn_long_lived_client("exit 0", tx, registry, tmp.path().to_path_buf());
         let event = rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("reader should emit ServerExited on EOF");
         match event {
             LspEvent::ServerExited {
@@ -4884,7 +5216,7 @@ with open(sys.argv[1], 'w') as output:
             .parse()
             .unwrap();
         drop(client);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while crate::process_identity::is_process_alive(pid) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }

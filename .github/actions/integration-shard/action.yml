@@ -23,6 +23,21 @@ runs:
         components: rustfmt, clippy, rust-analyzer
     - uses: ./.github/actions/windows-unit-rust
       if: inputs.platform == 'windows'
+    - name: Install and verify rust-src before Windows integration tests
+      # Self-hosted runners must already have rust-src in their managed toolchain.
+      if: inputs.platform == 'windows' && runner.environment == 'github-hosted'
+      shell: bash
+      run: |
+        # Concurrent rust-analyzer processes share this sysroot. Preinstalling
+        # rust-src prevents locked Cargo metadata from seeing a partial install.
+        rustup component add rust-src
+        sysroot=$(rustc --print sysroot)
+        lockfile="$(cygpath -u "$sysroot")/lib/rustlib/src/rust/library/Cargo.lock"
+        if [[ ! -f "$lockfile" ]]; then
+          echo "::error::rust-src lockfile missing: $lockfile"
+          exit 1
+        fi
+        echo "Verified rust-src lockfile: $lockfile"
 
     - uses: ./.github/actions/setup-nextest
 
@@ -60,9 +75,19 @@ runs:
       with:
         name: ${{ inputs.platform == 'windows' && runner.arch == 'ARM64' && 'windows-arm64' || inputs.platform }}-nextest-archive
         path: ${{ env.AFT_CI_ARCHIVE_DIR || runner.temp }}
-        # A transfer that passes the artifact digest can still leave a truncated
-        # zstd frame on this runner; test the archive and download again if so.
         verify-zstd: ${{ inputs.platform }}-nextest.tar.zst
+
+    - name: Prepare the archived fake LSP server
+      if: runner.environment == 'github-hosted'
+      shell: bash
+      env:
+        ARCHIVE_DIR: ${{ env.AFT_CI_ARCHIVE_DIR || runner.temp }}
+      run: |
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          python scripts/ci-fake-lsp-helper.py prepare "$ARCHIVE_DIR"
+        else
+          python3 scripts/ci-fake-lsp-helper.py prepare "$ARCHIVE_DIR"
+        fi
 
     - name: Require the installed rust-analyzer
       if: inputs.platform == 'linux' || inputs.platform == 'macos' || inputs.platform == 'windows'
@@ -97,6 +122,7 @@ runs:
         ./scripts/rust-test-gate.sh
       env:
         AFT_TEST_DIAG: "1"
+        AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS: "1"
         NEXTEST_TEST_THREADS: "4"
         AFT_GATE_PHASES: nextest
         AFT_NEXTEST_ARCHIVE_FILE: ${{ env.AFT_CI_ARCHIVE_DIR || runner.temp }}/windows-nextest.tar.zst

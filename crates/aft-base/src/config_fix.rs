@@ -1,11 +1,10 @@
 //! The retired-key configuration migration behind `aft doctor --fix` and the
 //! automatic rewrite of the user config file.
 //!
-//! Ordinary loading refuses the names retired in 0.62 or earlier
-//! ([`feature_config::REFUSED_RETIRED_PATHS`] and the prefixed `aft_*` host
-//! names) with `removed_config_key`, and translates the more recently retired
-//! `bridge.hang_threshold` and `views.idle_checkout_hours` in memory. This
-//! module rewrites a config file so that it states the same intent with
+//! Ordinary loading refuses [`feature_config::REFUSED_RETIRED_PATHS`] and the
+//! prefixed `aft_*` host names with `removed_config_key`, and handles some
+//! retired names, such as `bridge.hang_threshold`, in memory. This module
+//! rewrites a config file so that it states the same intent with
 //! canonical keys, whichever of those groups its retired names belong to, and
 //! splices the changes into the original text so comments, formatting and
 //! unrelated keys survive.
@@ -22,7 +21,9 @@
 //! names) are dropped from what it materializes and reported, matching what
 //! the resolver would ignore anyway.
 
-use std::fs::{self, Permissions, TryLockError};
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fs::{self, File, Permissions, TryLockError};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -30,9 +31,10 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::feature_config::{self, INDEX_INPUTS, RETIRED_PATHS};
+use crate::feature_config::{self, INDEX_INPUTS, RETIRED_OUTSIDE_PROJECT, RETIRED_PATHS};
 use crate::fs_lock::AdvisoryLockGuard;
 use crate::jsonc_edit;
+use crate::pinned_dir::PinnedDir;
 
 /// Which trust tier a config file belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -47,24 +49,27 @@ pub enum FixTier {
 pub struct Migration {
     pub text: String,
     pub changed: bool,
-    /// Human-readable notes: conflicts resolved by precedence and ignored
-    /// protected project disables.
+    /// Old setting names and aliases removed or rewritten. A name appears once
+    /// even if it was used in both the base settings and a per-harness override.
+    pub retired_keys: BTreeSet<String>,
+    /// Human-readable notes about repairs and settings left in place.
     pub notes: Vec<String>,
 }
 
-struct Document(String);
+struct Document(String, BTreeSet<String>);
 
 impl Document {
     fn value(&self) -> Result<Value, String> {
-        parse_document(&self.0).map_err(|error| format!("parse document at /: {error}"))
+        parse_document(&self.0).map_err(|error| format!("parse document at /: {}", error.reason))
     }
 
-    fn set(&mut self, path: &[&str], value: &Value) -> Result<(), String> {
+    /// Set a value and return whether it replaced a different value.
+    fn set(&mut self, path: &[&str], value: &Value) -> Result<bool, String> {
         let pointer = jsonc_edit::pointer(path);
         let current = self.value()?;
         let old = current.pointer(&pointer);
         if old == Some(value) {
-            return Ok(());
+            return Ok(false);
         }
         if let (Some(Value::Array(old)), Value::Array(new)) = (old, value) {
             for (i, (old, new)) in old.iter().zip(new).enumerate() {
@@ -90,7 +95,7 @@ impl Document {
         if self.value()?.pointer(&pointer) != Some(value) {
             return Err(format!("verify set at {pointer}: edited value is shadowed"));
         }
-        Ok(())
+        Ok(old.is_some())
     }
 
     fn remove(&mut self, path: &[&str]) -> Result<(), String> {
@@ -116,16 +121,59 @@ impl Document {
         }
         Ok(())
     }
+
+    fn remove_retired(&mut self, prefix: &[String], path: &[&str]) -> Result<(), String> {
+        self.remove(&path_of(prefix, path))?;
+        self.1.insert(path.join("."));
+        Ok(())
+    }
+
+    fn rewrite_retired(
+        &mut self,
+        prefix: &[String],
+        path: &[&str],
+        value: &Value,
+    ) -> Result<(), String> {
+        if self.set(&path_of(prefix, path), value)? {
+            self.1.insert(path.join("."));
+        }
+        Ok(())
+    }
 }
 
-fn parse_document(text: &str) -> Result<Value, String> {
-    let strict = subc_jsonc::jsonc_to_json(text)?;
+/// A syntax error in the original settings file, before attempting any edits.
+#[derive(Debug)]
+pub struct SettingsSyntax {
+    pub line: Option<usize>,
+    pub reason: String,
+}
+
+pub fn check_settings_syntax(text: &str) -> Result<(), SettingsSyntax> {
+    parse_document(text).map(drop)
+}
+
+fn parse_document(text: &str) -> Result<Value, SettingsSyntax> {
+    let strict = subc_jsonc::jsonc_to_json(text).map_err(|reason| SettingsSyntax {
+        line: jsonc_edit::syntax_error_line(text),
+        reason,
+    })?;
     if strict.trim().is_empty() {
         return Ok(Value::Object(Map::new()));
     }
-    let value: Value = serde_json::from_str(&strict).map_err(|error| error.to_string())?;
+    let value: Value = serde_json::from_str(&strict).map_err(|error| SettingsSyntax {
+        line: (error.line() != 0).then_some(error.line()),
+        reason: error.to_string(),
+    })?;
     if !value.is_object() {
-        return Err("the root value must be an object".to_string());
+        return Err(SettingsSyntax {
+            line: Some(
+                1 + strict[..strict.len() - strict.trim_start().len()]
+                    .bytes()
+                    .filter(|&byte| byte == b'\n')
+                    .count(),
+            ),
+            reason: "the root value must be an object".to_string(),
+        });
     }
     Ok(value)
 }
@@ -155,6 +203,76 @@ fn lookup<'a>(value: &'a Value, prefix: &[String]) -> Option<&'a Map<String, Val
 
 fn get_bool(block: &Map<String, Value>, container: &str, leaf: &str) -> Option<bool> {
     block.get(container)?.as_object()?.get(leaf)?.as_bool()
+}
+
+/// Choose the current value for a block with the retired `restrict_to_project_root` key.
+/// A default inserted by the daemon is not an explicit setting.
+#[doc(hidden)]
+pub fn outside_project_replacement(
+    block: &Map<String, Value>,
+    canonical_is_default: bool,
+) -> Option<&str> {
+    let (old, new) = RETIRED_OUTSIDE_PROJECT;
+    let legacy = block.get(old)?;
+    let (container, leaf) = new.split_once('.').expect("outside-project leaf path");
+    let container = block.get(container);
+    let canonical = container.and_then(|object| object.get(leaf));
+    match (
+        container,
+        canonical.filter(|_| !canonical_is_default),
+        legacy.as_bool(),
+    ) {
+        (_, Some(Value::String(value)), _)
+            if matches!(value.as_str(), "allow" | "ask" | "refuse") =>
+        {
+            Some(value.as_str())
+        }
+        (None | Some(Value::Object(_)), None, Some(restricted)) => {
+            Some(if restricted { "refuse" } else { "ask" })
+        }
+        _ => None,
+    }
+}
+
+/// Repair the retired outside-project setting before the other repairs. False
+/// means this user block needs a manual fix and must be left alone.
+fn repair_outside_project(
+    doc: &mut Document,
+    prefix: &[String],
+    raw: &Map<String, Value>,
+    tier: FixTier,
+    notes: &mut Vec<String>,
+) -> Result<bool, String> {
+    let (old, new) = RETIRED_OUTSIDE_PROJECT;
+    if !raw.contains_key(old) {
+        return Ok(true);
+    }
+    let old_path = path_of(prefix, &[old]);
+    let old_key = old_path.join(".");
+    if tier == FixTier::Project {
+        doc.remove_retired(prefix, &[old])?;
+        notes.push(format!(
+            "Removed {old_key}. This setting had no effect in a project file."
+        ));
+        return Ok(true);
+    }
+
+    let (container, leaf) = new.split_once('.').expect("outside-project leaf path");
+    let canonical = raw.get(container).and_then(|object| object.get(leaf));
+    let new_path = path_of(prefix, &[container, leaf]);
+    let new_key = new_path.join(".");
+    let Some(value) = outside_project_replacement(raw, false) else {
+        notes.push(format!(
+            "AFT did not change {old_key}. Set {new_key} to `allow`, `ask` or `refuse`, then remove {old_key}."
+        ));
+        return Ok(false);
+    };
+    if canonical.is_none() {
+        doc.set(&new_path, &Value::from(value))?;
+    }
+    doc.remove_retired(prefix, &[old])?;
+    notes.push(format!("Removed {old_key}. {new_key} is set to {value}."));
+    Ok(true)
 }
 
 /// Repair the already-retired GitHub enable aliases of one block. Precedence:
@@ -190,14 +308,14 @@ fn repair_github_aliases(
         ),
     ];
     if block.contains_key("gh_read") {
-        doc.remove(&path_of(prefix, &["gh_read"]))?;
+        doc.remove_retired(prefix, &["gh_read"])?;
     }
     if block
         .get("gh_shim")
         .and_then(Value::as_object)
         .is_some_and(|shim| shim.contains_key("enabled"))
     {
-        doc.remove(&path_of(prefix, &["gh_shim", "enabled"]))?;
+        doc.remove_retired(prefix, &["gh_shim", "enabled"])?;
         doc.remove_if_empty_object(&path_of(prefix, &["gh_shim"]))?;
     }
     for (alias, leaf, alias_value) in aliases {
@@ -248,6 +366,9 @@ fn migrate_block(
     notes: &mut Vec<String>,
 ) -> Result<(), String> {
     let label = block_label(prefix);
+    if tier == FixTier::User && removed_keys == RemovedKeys::Delete {
+        migrate_provider_env_keys(doc, prefix, raw)?;
+    }
     let mut emptied = Vec::new();
     remove_retired_members(doc, prefix, raw, removed_keys, &mut emptied)?;
     let document_tier = if tier == FixTier::User {
@@ -260,28 +381,32 @@ fn migrate_block(
     // before writing their replacements into the staged text.
     edits.sort_by_key(|edit| edit.value.is_some());
     for edit in edits {
-        let path: Vec<_> = prefix
-            .iter()
-            .chain(&edit.path)
-            .map(String::as_str)
-            .collect();
+        let old: Vec<_> = edit.path.iter().map(String::as_str).collect();
         match edit.value {
-            Some(value) => doc.set(&path, &value)?,
-            None => {
-                doc.remove(&path)?;
-            }
+            Some(value) => doc.rewrite_retired(prefix, &old, &value)?,
+            None => doc.remove_retired(prefix, &old)?,
         }
     }
-    if let Some(profile) = translated
+    if let Some(Value::Object(profile)) = translated
         .get("sandbox")
         .and_then(|sandbox| sandbox.get("profile"))
     {
-        if raw
+        let previous = raw
             .get("sandbox")
-            .and_then(|sandbox| sandbox.get("profile"))
-            != Some(profile)
-        {
-            doc.set(&path_of(prefix, &["sandbox", "profile"]), profile)?;
+            .and_then(|sandbox| sandbox.get("profile"));
+        if previous.is_none() {
+            doc.set(
+                &path_of(prefix, &["sandbox", "profile"]),
+                &Value::Object(profile.clone()),
+            )?;
+        } else {
+            for role in ["worker", "head"] {
+                if let Some(value) = profile.get(role) {
+                    if previous.and_then(|previous| previous.get(role)) != Some(value) {
+                        doc.rewrite_retired(prefix, &["sandbox", "profile", role], value)?;
+                    }
+                }
+            }
         }
     }
 
@@ -318,6 +443,12 @@ fn migrate_block(
                 &path_of(prefix, &["disabled_tools"]),
                 &Value::Array(kept.into_iter().map(Value::String).collect()),
             )?;
+            doc.1.extend(
+                current
+                    .into_iter()
+                    .flatten()
+                    .filter(|name| feature_config::legacy_tool_alias(name).is_some()),
+            );
         }
     }
 
@@ -400,6 +531,45 @@ fn migrate_block(
     Ok(())
 }
 
+fn migrate_provider_env_keys(
+    doc: &mut Document,
+    prefix: &[String],
+    raw: &Map<String, Value>,
+) -> Result<(), String> {
+    for (parents, block) in [
+        (&["semantic"][..], raw.get("semantic")),
+        (
+            &["search", "rerank"][..],
+            raw.get("search").and_then(|search| search.get("rerank")),
+        ),
+    ] {
+        let Some(block) = block.and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(old) = block.get("api_key_env") else {
+            continue;
+        };
+        let mut path = parents.to_vec();
+        if !block.contains_key("api_key") {
+            if let Some(name) = old
+                .as_str()
+                .map(str::trim)
+                .filter(|name| crate::config::valid_env_name(name))
+            {
+                path.push("api_key");
+                doc.set(
+                    &path_of(prefix, &path),
+                    &Value::String(format!("{{env:{name}}}")),
+                )?;
+                path.pop();
+            }
+        }
+        path.push("api_key_env");
+        doc.remove_retired(prefix, &path)?;
+    }
+    Ok(())
+}
+
 fn remove_retired_members(
     doc: &mut Document,
     prefix: &[String],
@@ -413,6 +583,7 @@ fn remove_retired_members(
     };
     for (path, _) in RETIRED_PATHS
         .into_iter()
+        .filter(|entry| *entry != RETIRED_OUTSIDE_PROJECT)
         .chain(feature_config::REMOVED_INSPECT_LSP_PATHS)
         .chain(feature_config::REMOVED_NO_EFFECT_PATHS)
         .chain(feature_config::REMOVED_OPENCODE_PATHS)
@@ -434,7 +605,7 @@ fn remove_retired_members(
             _ => false,
         };
         if present {
-            doc.remove(&path_of(prefix, &segments))?;
+            doc.remove_retired(prefix, &segments)?;
             // An empty bash object keeps its precedence over retired
             // experimental bash defaults after the old remote gate is gone.
             if segments.len() == 2 && path != "bash.runon_enabled" {
@@ -466,11 +637,11 @@ fn migrate_config_text_with(
     tier: FixTier,
     removed_keys: RemovedKeys,
 ) -> Result<Migration, String> {
-    let mut doc = Document(text.to_string());
+    let mut doc = Document(text.to_string(), BTreeSet::new());
     let mut notes = Vec::new();
 
-    let harness_names: Vec<String> = doc
-        .value()?
+    let original = doc.value()?;
+    let harness_names: Vec<String> = original
         .get("harnesses")
         .and_then(Value::as_object)
         .map(|harnesses| {
@@ -488,8 +659,13 @@ fn migrate_config_text_with(
             .map(|name| vec!["harnesses".to_string(), name.clone()]),
     );
 
-    for prefix in &prefixes {
-        repair_github_aliases(&mut doc, prefix, &mut notes)?;
+    let mut repairable = Vec::new();
+    for prefix in prefixes {
+        let raw_block = lookup(&original, &prefix).expect("object prefix from the original config");
+        if repair_outside_project(&mut doc, &prefix, raw_block, tier, &mut notes)? {
+            repair_github_aliases(&mut doc, &prefix, &mut notes)?;
+            repairable.push(prefix);
+        }
     }
 
     let raw = doc.value()?;
@@ -500,7 +676,7 @@ fn migrate_config_text_with(
     };
     feature_config::translate_document(&mut translated, document_tier);
     let translated = Value::Object(translated);
-    for prefix in &prefixes {
+    for prefix in &repairable {
         let (Some(raw_block), Some(translated_block)) =
             (lookup(&raw, prefix), lookup(&translated, prefix))
         else {
@@ -521,6 +697,7 @@ fn migrate_config_text_with(
     Ok(Migration {
         text: doc.0,
         changed,
+        retired_keys: doc.1,
         notes,
     })
 }
@@ -603,8 +780,8 @@ pub enum UserConfigMigration {
         notice: String,
     },
     /// The file still uses retired keys because it could not be rewritten.
-    /// Loading translates the recently retired ones in memory and refuses the
-    /// names retired in 0.62 or earlier.
+    /// Loading translates the keys that still have an in-memory mapping and
+    /// refuses the keys that require a rewrite.
     NotMigrated {
         path: PathBuf,
         reason: String,
@@ -669,24 +846,40 @@ enum LockAttempt {
     Failed(std::io::Error),
 }
 
+fn migration_lock_name(name: &OsStr) -> String {
+    format!(".{}.migrate.lock", name.to_string_lossy())
+}
+
 fn acquire_migration_lock(target: &Path) -> LockAttempt {
-    let name = target
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "aft.jsonc".to_string());
-    let path = target.with_file_name(format!(".{name}.migrate.lock"));
-    let deadline = Instant::now() + MIGRATION_LOCK_WAIT;
-    // Never unlink the lock file: waiters may already have it open, and a new
-    // file at the same path would let two holders lock different files. The
-    // OS releases the lock on exit; the file's age and contents don't matter.
-    let file = loop {
-        match fs::OpenOptions::new()
+    let name = target.file_name().unwrap_or(OsStr::new("aft.jsonc"));
+    let path = target.with_file_name(migration_lock_name(name));
+    lock_migration_file(|| {
+        fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&path)
-        {
+    })
+}
+
+/// Share the startup migration lock without following links out of the pinned directory.
+pub fn acquire_pinned_user_config_migration_lock(dir: &PinnedDir) -> io::Result<AdvisoryLockGuard> {
+    let name = migration_lock_name(OsStr::new("aft.jsonc"));
+    match lock_migration_file(|| dir.repair_coordination_file(OsStr::new(&name))) {
+        LockAttempt::Acquired(lock) => Ok(lock),
+        LockAttempt::Busy => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+        LockAttempt::Failed(error) => Err(error),
+    }
+}
+
+fn lock_migration_file(mut open: impl FnMut() -> io::Result<File>) -> LockAttempt {
+    let deadline = Instant::now() + MIGRATION_LOCK_WAIT;
+    // Never unlink the lock file: waiters may already have it open, and a new
+    // file at the same path would let two holders lock different files. The
+    // OS releases the lock on exit; the file's age and contents don't matter.
+    let file = loop {
+        match open() {
             Ok(file) => break file,
             // Windows can deny access while a lock file's deletion is pending.
             // Retry within the deadline; a persistent denial still fails.
@@ -719,7 +912,7 @@ fn acquire_migration_lock(target: &Path) -> LockAttempt {
 }
 
 /// The old bytes may contain credentials, even if the settings file is public.
-fn write_backup(dir: &Path, text: &str) -> io::Result<PathBuf> {
+pub fn write_backup(dir: &Path, text: &str) -> io::Result<PathBuf> {
     crate::production_storage::refuse_write(dir)?;
     crate::private_storage::create_dir_all(dir)?;
     let stamp = std::time::SystemTime::now()
@@ -863,9 +1056,8 @@ fn auto_migrate_user_config_with_reader(
     }
     let not_migrated =
         |reason: String, translation: Option<&feature_config::DocumentTranslation>, text: &str| {
-            // Loading refuses a file that still names a key retired in 0.62 or
-            // earlier, and that refusal names the key and `doctor --fix`. A notice
-            // saying AFT applied the current equivalents would be wrong for it.
+            // Loading names any refused key in its error. A notice saying AFT
+            // applied its current equivalent would be wrong for that file.
             let notice = translation
                 .filter(|_| !names_refused_key(text))
                 .map_or_else(String::new, |translation| {
@@ -966,8 +1158,22 @@ fn auto_migrate_user_config_with_reader(
     if !relocating && translation.is_none() {
         return None;
     }
+    let has_outside_project = translation.as_ref().is_some_and(|translation| {
+        translation
+            .retired_keys
+            .iter()
+            .any(|key| feature_config::names_path(key, RETIRED_OUTSIDE_PROJECT.0))
+    });
     let migration = match migrate_user_config_text(&text) {
         Ok(migration) if migration.changed || relocating => migration,
+        Ok(migration) if has_outside_project => {
+            let notice = migration.notes.join(" ");
+            return Some(UserConfigMigration::NotMigrated {
+                path: source.to_path_buf(),
+                reason: notice.clone(),
+                notice,
+            });
+        }
         Ok(_) => return None,
         Err(error) => return not_migrated(error, translation.as_ref(), &text),
     };
@@ -1014,7 +1220,19 @@ fn auto_migrate_user_config_with_reader(
             crate::slog_warn!("config user: could not finish removing legacy settings {} after publishing {}: {error}", source.display(), target.display());
         }
     }
-    let notice = translation
+    let mut translation = translation;
+    if has_outside_project {
+        // An unrepairable block can coexist with a repaired one. Only describe
+        // the keys actually removed as having been migrated.
+        if let (Some(before), Some(after)) =
+            (&mut translation, retired_key_translation(&migration.text))
+        {
+            before
+                .retired_keys
+                .retain(|key| !after.retired_keys.contains(key));
+        }
+    }
+    let mut notice = translation
         .as_ref()
         .map_or_else(String::new, |translation| {
             feature_config::user_config_migrated_notice(
@@ -1023,6 +1241,12 @@ fn auto_migrate_user_config_with_reader(
                 translation,
             )
         });
+    if has_outside_project && !migration.notes.is_empty() {
+        if !notice.is_empty() {
+            notice.push(' ');
+        }
+        notice.push_str(&migration.notes.join(" "));
+    }
     Some(UserConfigMigration::Migrated {
         path: destination.to_path_buf(),
         notice,

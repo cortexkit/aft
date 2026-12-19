@@ -39,6 +39,7 @@ export function conflictTools(ctx: PluginContext): Record<string, ToolDefinition
           const projectRoot = await resolveProjectRoot(ctx, context);
           const resolved = resolvePathFromProjectRoot(projectRoot, expanded);
           const denied = await assertExternalDirectoryPermission(ctx, context, resolved, {
+            operation: "read",
             kind: "directory",
           });
           if (denied) return permissionDeniedResponse(denied, context);

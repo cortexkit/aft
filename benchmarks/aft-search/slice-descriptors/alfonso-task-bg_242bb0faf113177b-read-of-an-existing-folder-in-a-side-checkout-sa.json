@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Keeps filesystem stat errors distinct from missing paths and covers directory reads after bash copies files into another checkout. Search ranking and routing are unchanged."
+}

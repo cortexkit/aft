@@ -1,0 +1,12 @@
+{
+  "batch": [
+    {
+      "target": "src/display.rs",
+      "symbols": [
+        "publish",
+        "emit",
+        "retire"
+      ]
+    }
+  ]
+}

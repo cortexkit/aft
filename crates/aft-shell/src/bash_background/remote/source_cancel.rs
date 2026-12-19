@@ -1,5 +1,6 @@
 use super::*;
 use crate::bash_background::buffer::{running_disk_limit_bytes, OUTPUT_LIMIT_REASON};
+use remote_types::CallerCancel;
 use std::cell::Cell;
 
 const PLATFORM_MISMATCH_NOTE: &str = "remote outcome unknown: Windows platform was not acknowledged; cancel requested; result not trusted";
@@ -14,13 +15,12 @@ impl TaskSink {
     ) -> io::Result<bool> {
         let progress = self.output_progress;
         let previous = progress.output_limit_dropped_bytes;
-        let total = progress
-            .stdout_len
-            .saturating_add(progress.stderr_len)
-            .saturating_add(progress.unknown_len)
-            .saturating_add(bytes);
         if bytes == 0
-            || (previous == 0 && total <= running_disk_limit_bytes(&self.task.paths.session_dir))
+            || (previous == 0
+                && progress.retains(
+                    bytes,
+                    running_disk_limit_bytes(&self.task.paths.session_dir),
+                ))
         {
             return Ok(false);
         }
@@ -59,7 +59,24 @@ impl TaskSink {
     }
 }
 
-pub(super) fn with_output_limit_reason(
+pub(super) fn terminal_note_reason(
+    metadata: &PersistedTask,
+    status: &BgTaskStatus,
+    mut reason: Option<String>,
+    kill_unconfirmed: bool,
+) -> Option<String> {
+    if *status == BgTaskStatus::Killed
+        && super::scope_end_label(metadata.status_reason.as_deref()).is_some()
+    {
+        reason = metadata.status_reason.clone();
+    }
+    if kill_unconfirmed {
+        return reason;
+    }
+    with_output_limit_reason(metadata, status, reason)
+}
+
+fn with_output_limit_reason(
     metadata: &PersistedTask,
     status: &BgTaskStatus,
     reason: Option<String>,
@@ -75,6 +92,59 @@ pub(super) fn with_output_limit_reason(
         (BgTaskStatus::Killed, _) | (_, None) => Some(OUTPUT_LIMIT_REASON.into()),
         (_, Some(reason)) => Some(format!("{reason}\n{OUTPUT_LIMIT_REASON}")),
     }
+}
+
+pub(super) fn terminal_proof_reason(
+    metadata: &PersistedTask,
+    status: &BgTaskStatus,
+    reason: Option<String>,
+) -> Option<String> {
+    let reason = remote_oom_kill(metadata)
+        .map(|oom| oom.message())
+        .or(reason);
+    terminal_status_reason(
+        metadata,
+        status,
+        with_output_limit_reason(metadata, status, reason),
+    )
+}
+
+pub(super) fn terminal_status_reason(
+    metadata: &PersistedTask,
+    status: &BgTaskStatus,
+    note_reason: Option<String>,
+) -> Option<String> {
+    if matches!(status, BgTaskStatus::Killed | BgTaskStatus::FateUnknown)
+        && metadata.status_reason.as_deref() == Some(STOPPED_BY_PERSON_REASON)
+    {
+        Some(STOPPED_BY_PERSON_REASON.into())
+    } else {
+        note_reason
+    }
+}
+
+fn observed_execution(remote: &RemoteTask) -> bool {
+    remote.started.is_some()
+        || remote.output_received
+        || remote.stdout_len != 0
+        || remote.stderr_len != 0
+        || remote.unknown_len != 0
+        || remote
+            .gap_recovery
+            .as_ref()
+            .is_some_and(exec::GapRecovery::observed_execution)
+}
+
+pub(super) fn proves_no_start(record: &TerminalRecord) -> bool {
+    // Unknown or expired history does not prove a command never ran. A kill
+    // reason or a sequence cursor would contradict a pre-dispatch result.
+    record.ran == Some(Ran::None)
+        && record.killed.is_none()
+        && record.last_seq.is_none()
+        && matches!(
+            record.outcome,
+            Outcome::Cancelled | Outcome::RefusedBeforeStart { .. }
+        )
 }
 
 impl BgTaskRegistry {
@@ -117,6 +187,36 @@ impl BgTaskRegistry {
         }
     }
 
+    pub(super) fn finish_unacknowledged_platform_terminal(
+        &self,
+        task: &Arc<BgTask>,
+    ) -> Result<(), String> {
+        // A queued job can be cancelled before it ever sends Accepted, which
+        // is the only record that can acknowledge the platform. Trust only
+        // a terminal cancellation that proves the command never started.
+        let proof = {
+            let state = task.state.lock().map_err(|_| "task lock poisoned")?;
+            state.metadata.remote.as_ref().and_then(|remote| {
+                let record = remote.terminal.as_ref()?;
+                (!remote.accepted
+                    && remote.cancel_requested
+                    && remote.last_seq.is_none()
+                    && !observed_execution(remote)
+                    && matches!(record.outcome, Outcome::Cancelled)
+                    && proves_no_start(record))
+                .then(|| record.clone())
+            })
+        };
+        let Some(record) = proof else {
+            return Err(
+                "remote outcome unknown: Windows platform was not acknowledged; result not trusted"
+                    .into(),
+            );
+        };
+        self.remote_terminal_with_note(task, RemoteFinish::NeverStarted(record), None, None);
+        Ok(())
+    }
+
     pub(super) async fn cancel_unacknowledged_platform(
         &self,
         task: &Arc<BgTask>,
@@ -132,16 +232,7 @@ impl BgTaskRegistry {
                 gap_recovery: None,
                 last_output_seq: remote.last_output_seq(),
             };
-            let observed = remote.started.is_some()
-                || remote.output_received
-                || remote.stdout_len != 0
-                || remote.stderr_len != 0
-                || remote.unknown_len != 0
-                || remote
-                    .gap_recovery
-                    .as_ref()
-                    .is_some_and(exec::GapRecovery::observed_execution);
-            Some((point, observed))
+            Some((point, observed_execution(remote)))
         });
         if let Some((point, observed)) = resume {
             let observed = Cell::new(observed);
@@ -238,22 +329,8 @@ impl BgTaskRegistry {
             let runner_ended = proof
                 .as_ref()
                 .is_some_and(terminal_proof::has_terminal_proof);
-            // Only a refusal or a pre-dispatch cancellation supports no start.
-            // Unknown or expired history says nothing about whether a process
-            // ran. A kill describes a process that existed, and a sequence
-            // cursor means the runner emitted records. See
-            // cortexkit-exec-remote-types 0.2.24, src/types.rs:589–590, 615–617,
-            // 1173–1174, 1225–1232.
-            if let Some(record) = proof.filter(|record| {
-                !observed.get()
-                    && record.ran == Some(Ran::None)
-                    && record.killed.is_none()
-                    && record.last_seq.is_none()
-                    && matches!(
-                        record.outcome,
-                        Outcome::Cancelled | Outcome::RefusedBeforeStart { .. }
-                    )
-            }) {
+            if let Some(record) = proof.filter(|record| !observed.get() && proves_no_start(record))
+            {
                 self.remote_terminal_with_note(
                     task,
                     RemoteFinish::NeverStarted(record),
@@ -302,8 +379,15 @@ impl BgTaskRegistry {
         &self,
         task: &Arc<BgTask>,
     ) -> Result<bool, String> {
-        self.reserve_remote_cancel(task, true, &mut KillStateSave::default(), false, false)
-            .map(|claim| claim.is_some_and(|(_, first)| first))
+        self.reserve_remote_cancel(
+            task,
+            true,
+            &mut KillStateSave::default(),
+            false,
+            false,
+            false,
+        )
+        .map(|claim| claim.is_some_and(|(_, first)| first))
     }
 
     pub(super) fn record_remote_cancel_with_saves(
@@ -312,7 +396,7 @@ impl BgTaskRegistry {
         owed: bool,
         saves: &mut KillStateSave,
     ) -> Result<bool, String> {
-        self.reserve_remote_cancel(task, owed, saves, false, false)
+        self.reserve_remote_cancel(task, owed, saves, false, false, false)
             .map(|reserved| reserved.is_some())
     }
 
@@ -323,6 +407,7 @@ impl BgTaskRegistry {
         saves: &mut KillStateSave,
         reply_kill: bool,
         bound_kill_wait: bool,
+        person_stop: bool,
     ) -> Result<Option<(bool, bool)>, String> {
         let mut reply_reserved = false;
         let mut first = false;
@@ -338,8 +423,12 @@ impl BgTaskRegistry {
                 };
                 first = !remote.cancel_requested;
                 request_cancel(remote, &task.paths, owed);
+                remote.caller_cancel.get_or_insert(CallerCancel::Requested);
                 if let Some(deadline) = deadline {
                     remote.kill_deadline_ms.get_or_insert(deadline);
+                }
+                if first && person_stop {
+                    state.metadata.status_reason = Some(STOPPED_BY_PERSON_REASON.into());
                 }
                 if first && reply_kill {
                     reply_reserved = self.reserve_awaited_kill_reply(task, &mut state);
@@ -358,7 +447,7 @@ impl BgTaskRegistry {
 
     #[cfg(test)]
     pub(super) fn kill_remote_task(&self, task: &Arc<BgTask>) -> Result<BgTaskSnapshot, String> {
-        self.kill_remote_task_with_saves(task, KillStateSave::default(), false)
+        self.kill_remote_task_with_saves(task, KillStateSave::default(), false, false)
     }
 
     pub(in crate::bash_background::registry) fn kill_remote_task_with_saves(
@@ -366,13 +455,17 @@ impl BgTaskRegistry {
         task: &Arc<BgTask>,
         mut saves: KillStateSave,
         reply_kill: bool,
+        person_stop: bool,
     ) -> Result<BgTaskSnapshot, String> {
         let metadata = task
             .lock_state()
             .map_err(|_| "task lock poisoned")?
             .metadata
             .clone();
-        if let Some(job_id) = unknown_remote_cancel_job(&metadata) {
+        if let Some(job_id) = (!person_stop)
+            .then(|| unknown_remote_cancel_job(&metadata))
+            .flatten()
+        {
             // The job may still be running after AFT marked its fate unknown.
             // Probe without replacing the saved outcome with a cancel receipt.
             let bound = remote_kill_settle_bound().min(ReattachBudget::until_job_end(&metadata).0);
@@ -430,12 +523,26 @@ impl BgTaskRegistry {
             let _ = reply_built.send(());
             return Ok(snapshot);
         }
-        let Some((reply_reserved, _)) =
-            self.reserve_remote_cancel(task, false, &mut saves, reply_kill, true)?
+        let Some((reply_reserved, first)) =
+            self.reserve_remote_cancel(task, false, &mut saves, reply_kill, true, person_stop)?
         else {
+            if person_stop {
+                return self
+                    .kill_with_reply_intent(
+                        &task.task_id,
+                        &task.session_id,
+                        BgTaskStatus::Killed,
+                        Some(STOPPED_BY_PERSON_REASON.into()),
+                        reply_kill,
+                    )
+                    .map_err(|error| error.to_string());
+            }
             return self.kill(&task.task_id, &task.session_id);
         };
-        let bound = remote_kill_settle_bound();
+        let mut bound = remote_kill_settle_bound();
+        if person_stop && !first {
+            bound = bound.min(KILL_IN_FLIGHT_WAIT);
+        }
         let state = task.state.lock().map_err(|_| "task lock poisoned")?;
         let (mut state, _) = task
             .kill_settled
@@ -647,23 +754,41 @@ pub(super) async fn cancel_job(
     task: &BgTask,
     job_id: Uuid,
 ) -> Result<(), String> {
-    let placement = task.state.lock().is_ok_and(|state| {
+    let (placement, caller_cancel) = task.state.lock().map_or((false, false), |state| {
         state
             .metadata
             .remote
             .as_ref()
-            .is_some_and(|remote| remote.kill_deadline_ms.is_some() && unstarted_job(remote))
+            .map_or((false, false), |remote| {
+                (
+                    remote.kill_deadline_ms.is_some() && unstarted_job(remote),
+                    remote.caller_cancel.is_some(),
+                )
+            })
     });
     let cancel = client.cancel_job(job_id);
     // Leave time to attach for terminal proof even when the cancel RPC stalls.
     let result = if placement {
-        tokio::time::timeout(REMOTE_PLACEMENT_CANCEL_ACK_WAIT, cancel)
-            .await
-            .map_err(|_| "runner confirmation timed out".to_string())?
+        tokio::time::timeout(REMOTE_PLACEMENT_CANCEL_ACK_WAIT, cancel).await
     } else {
-        cancel.await
+        Ok(cancel.await)
     };
-    result.map(|_| ()).map_err(|error| error.to_string())
+    if caller_cancel
+        && !matches!(&result, Ok(Err(exec::Error::Transport(error))) if
+            worker::call_not_sent(error) || error.never_forwarded() == Some(true))
+    {
+        // A missing receipt is not a failed send. Keep the job ID with the
+        // metadata so the next progress or terminal write preserves it.
+        if let Ok(mut state) = task.lock_state() {
+            if let Some(remote) = state.metadata.remote.as_mut() {
+                remote.caller_cancel = Some(CallerCancel::Sent(job_id));
+            }
+        }
+    }
+    result
+        .map_err(|_| "runner confirmation timed out".to_string())?
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 pub(super) fn runner_wall_now_ms(_root: Option<&Path>) -> u64 {

@@ -1,0 +1,13 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "fenced_files": [
+    "crates/aft-tools/src/commands/semantic_search/folder_scope.rs",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs"
+  ],
+  "note": "The fenced changes add an outside-project permission test and update a test fixture to use the new setting. Neither changes search ranking or routing."
+}

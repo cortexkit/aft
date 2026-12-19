@@ -640,7 +640,7 @@ fn probe_command(
     let mut command = {
         if !matches!(
             plan,
-            SpawnPlan::Unsandboxed | SpawnPlan::RelaxedUnenforced | SpawnPlan::Host { .. }
+            SpawnPlan::Unsandboxed | SpawnPlan::Unenforced { .. } | SpawnPlan::Host { .. }
         ) {
             return Err(unverified());
         }
@@ -837,7 +837,7 @@ fn probe_job(command: &mut std::process::Command) -> Result<std::os::windows::io
     Ok(job)
 }
 
-use aft_base::local_secret::process_arguments::process_arguments;
+use aft_net::local_secret::process_arguments::process_arguments;
 
 #[cfg(test)]
 mod tests {

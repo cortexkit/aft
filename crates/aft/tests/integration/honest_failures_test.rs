@@ -17,92 +17,6 @@ fn send(aft: &mut AftProcess, request: serde_json::Value) -> serde_json::Value {
     aft.send(&request.to_string())
 }
 
-fn send_remove_import(
-    aft: &mut AftProcess,
-    id: &str,
-    file: &Path,
-    module: &str,
-    name: Option<&str>,
-) -> serde_json::Value {
-    let mut request = json!({
-        "id": id,
-        "command": "remove_import",
-        "file": file,
-        "module": module,
-    });
-
-    if let Some(name) = name {
-        request["name"] = json!(name);
-    }
-
-    send(aft, request)
-}
-
-#[test]
-fn remove_import_reports_not_removed_when_name_is_absent() {
-    let dir = tempdir().unwrap();
-    let file = write_file(
-        dir.path(),
-        "imports.ts",
-        "import { useEffect } from 'react';\n\nexport function App() {}\n",
-    );
-
-    let before = fs::read_to_string(&file).unwrap();
-    let mut aft = AftProcess::spawn();
-
-    let resp = send_remove_import(
-        &mut aft,
-        "rm-missing-name",
-        &file,
-        "react",
-        Some("useState"),
-    );
-
-    assert_eq!(resp["success"], true, "request should complete: {resp:?}");
-    assert_eq!(resp["removed"], false, "name was not present: {resp:?}");
-    assert_eq!(resp["reason"], "name_not_found");
-    assert_eq!(resp["name"], "useState");
-    assert_eq!(fs::read_to_string(&file).unwrap(), before);
-
-    assert!(aft.shutdown().success());
-}
-
-#[test]
-fn remove_import_reports_removed_when_name_is_present() {
-    let dir = tempdir().unwrap();
-    let file = write_file(
-        dir.path(),
-        "imports.ts",
-        "import { useEffect, useState } from 'react';\n\nexport function App() {}\n",
-    );
-
-    let mut aft = AftProcess::spawn();
-
-    let resp = send_remove_import(
-        &mut aft,
-        "rm-present-name",
-        &file,
-        "react",
-        Some("useState"),
-    );
-
-    assert_eq!(resp["success"], true, "remove should succeed: {resp:?}");
-    assert_eq!(resp["removed"], true, "file should change: {resp:?}");
-    assert_eq!(resp["name"], "useState");
-
-    let content = fs::read_to_string(&file).unwrap();
-    assert!(
-        content.contains("useEffect"),
-        "remaining import should stay: {content}"
-    );
-    assert!(
-        !content.contains("useState"),
-        "removed import should be gone: {content}"
-    );
-
-    assert!(aft.shutdown().success());
-}
-
 #[test]
 fn outline_files_reports_unsupported_language_skips() {
     let dir = tempdir().unwrap();
@@ -143,6 +57,11 @@ fn outline_directory_reports_parse_error_skips() {
     let dir = tempdir().unwrap();
     write_file(dir.path(), "src/valid.ts", "export function valid() {}\n");
     write_file(dir.path(), "src/invalid.ts", "export function broken( {\n");
+    // TypeScript recovers a declaration from the invalid source, so outline
+    // shows it as partial. Markdown beyond the nesting guard is a true parse
+    // failure and preserves the parse_error skip coverage.
+    let deep_markdown = format!("# Title\n\n{}x\n", "> ".repeat(129));
+    write_file(dir.path(), "src/unparseable.md", &deep_markdown);
 
     let mut aft = AftProcess::spawn();
     assert_eq!(aft.configure(dir.path())["success"], true);
@@ -163,9 +82,16 @@ fn outline_directory_reports_parse_error_skips() {
         "valid file should render: {text}"
     );
     assert!(
-        !text.contains("invalid.ts"),
-        "parse-error file should not render: {text}"
+        text.contains("invalid.ts"),
+        "recovered file should render as a partial outline: {text}"
     );
+    assert_eq!(
+        text.matches("Partial outline:").count(),
+        1,
+        "recovered file should have one warning: {text}"
+    );
+    assert_eq!(resp["complete"], false, "response: {resp:?}");
+    assert_eq!(resp["gaps"][0]["code"], "partial_outline");
 
     let skipped = resp["skipped_files"]
         .as_array()
@@ -173,7 +99,7 @@ fn outline_directory_reports_parse_error_skips() {
     assert_eq!(skipped.len(), 1, "one file should be skipped: {resp:?}");
     assert_eq!(
         skipped[0]["file"].as_str().unwrap().replace('\\', "/"),
-        "src/invalid.ts"
+        "src/unparseable.md"
     );
     assert_eq!(skipped[0]["reason"], "parse_error");
 

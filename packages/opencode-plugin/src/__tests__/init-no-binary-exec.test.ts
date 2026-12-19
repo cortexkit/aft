@@ -1,6 +1,6 @@
 /// <reference path="../bun-test.d.ts" />
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -67,7 +67,6 @@ describe.skipIf(posixOnly)("OpenCode plugin init never executes the aft binary",
       resolveStorageRoot: () => join(root, "storage"),
       buildConfigureParams: (_directory, state) => ({ ...state }),
       ensureOnnxRuntime: async () => null,
-      startLspAutoInstall: () => null,
       ...overrides,
     };
   }
@@ -76,7 +75,6 @@ describe.skipIf(posixOnly)("OpenCode plugin init never executes the aft binary",
     return prepareBridgeEnvironment(
       {
         configRoot: root,
-        lspDirectory: root,
         config,
         pluginVersion: VERSION,
         notify: () => {},
@@ -92,6 +90,20 @@ describe.skipIf(posixOnly)("OpenCode plugin init never executes the aft binary",
 
     expect(environment.binaryPath).toBe(cachedAft);
     expect(existsSync(execLog) ? readFileSync(execLog, "utf8") : "").toBe("");
+  });
+
+  test("missing binary instructions tell OpenCode users to install aft-opencode", async () => {
+    rmSync(cachedAft, { force: true });
+    const download = spyOn(globalThis, "fetch").mockImplementation(async () => {
+      return new Response(null, { status: 404 });
+    });
+    try {
+      await expect(boot({}, dependencies())).rejects.toThrow(
+        "  npm install @cortexkit/aft-opencode        # installs platform-specific binary via npm",
+      );
+    } finally {
+      download.mockRestore();
+    }
   });
 
   test("subc mode resolves no local binary at all", async () => {

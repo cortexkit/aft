@@ -43,6 +43,7 @@ pub use format::{
 };
 pub use open_files::{MAX_OPEN_SEGMENT_FILES, open_segment_files};
 pub use reader::{KnownSection, SectionHandle, SectionInfo, Segment};
+pub(crate) use writer::copy_with_meta;
 pub use writer::{SectionSpec, SegmentMeta, SegmentSummary, SegmentWriter};
 
 /// The refusal [`Segment::open`] would give the file at `path` because a
@@ -50,6 +51,15 @@ pub use writer::{SectionSpec, SegmentMeta, SegmentSummary, SegmentWriter};
 /// from the header's magic and version alone. `None` for any other file.
 pub(crate) fn newer_version(path: &std::path::Path) -> Option<SegmentError> {
     format::Header::newer_version(path)
+}
+
+/// Reads just the immutable header to find a linked segment's family-store name.
+pub(crate) fn linked_id(file: &std::fs::File) -> std::io::Result<crate::ids::SegmentId> {
+    let mut bytes = [0; format::HEADER_LEN];
+    crate::fs::read_exact_at(file, &mut bytes, 0)?;
+    format::Header::decode(&bytes)
+        .map(|header| header.segment)
+        .map_err(|error| std::io::Error::other(error.to_string()))
 }
 
 #[cfg(test)]

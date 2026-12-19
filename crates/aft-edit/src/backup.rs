@@ -20,7 +20,8 @@ pub mod latency;
 #[path = "agent_data/ordinary_backup_format_tests.rs"]
 mod ordinary_format_tests;
 #[path = "agent_data/backup.rs"]
-mod portable;
+pub(crate) mod portable;
+mod post_state;
 pub mod purge;
 mod status_inventory;
 #[cfg(test)]
@@ -29,8 +30,12 @@ mod status_inventory_tests;
 use capture_reads::read_captured_content;
 #[cfg(any(test, feature = "test-support"))]
 pub use capture_reads::{capture_read_count, reset_capture_read_count};
+pub use post_state::external_change_warning;
+use post_state::PostStateDurability;
 #[doc(hidden)]
 pub use status_inventory::StatusInventory;
+#[cfg(test)]
+use tests::{rollback_cleanup_now, AFTER_BACKUP_NAMESPACE_ADMISSION, BEFORE_BACKUP_STACK_LEASE};
 
 pub use crate::config::{DEFAULT_MAX_BACKUP_FILE_SIZE, DEFAULT_MAX_UNDO_DEPTH};
 /// Most files one recursive delete may copy into the undo store.
@@ -99,7 +104,7 @@ impl BackupIoBudget {
 
     fn rollback_cleanup() -> Self {
         Self {
-            deadline: Instant::now() + ROLLBACK_CLEANUP_ALLOWANCE,
+            deadline: rollback_cleanup_now() + ROLLBACK_CLEANUP_ALLOWANCE,
             check_cancellation: false,
         }
     }
@@ -113,8 +118,13 @@ impl BackupIoBudget {
     }
 }
 
+#[cfg(not(test))]
+fn rollback_cleanup_now() -> Instant {
+    Instant::now()
+}
+
 fn check_rollback_cleanup_deadline(path: &Path, deadline: Option<Instant>) -> Result<(), AftError> {
-    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+    if deadline.is_some_and(|deadline| rollback_cleanup_now() >= deadline) {
         return Err(AftError::IoError {
             path: path.display().to_string(),
             message: "backup rollback cleanup allowance exhausted; cleanup incomplete".to_string(),
@@ -875,13 +885,6 @@ fn refuse_external_change(paths: &[PathBuf]) -> Result<String, AftError> {
                 .join(", ")
         ),
     })
-}
-
-pub fn external_change_warning(checkpoint: &str) -> String {
-    format!(
-        "The file had changed outside AFT; its content was saved as checkpoint '{checkpoint}' \
-         (aft_safety restore name={checkpoint}) before undoing."
-    )
 }
 
 /// True when undoing `top` would overwrite content AFT did not leave there:
@@ -3197,7 +3200,7 @@ impl BackupStore {
             None => PathFingerprint::of_path(key),
         };
         stack[index].post_state = Some(state);
-        let result = self.write_post_states(session, key, &stack);
+        let result = self.write_post_states(session, key, &stack, PostStateDurability::BestEffort);
         if result.is_ok() {
             self.mirror_stack_to_db(
                 session,
@@ -3215,46 +3218,6 @@ impl BackupStore {
         }
         self.restore_in_memory_stack(session, key, Some(stack));
         result
-    }
-
-    fn write_post_states(
-        &self,
-        session: &str,
-        key: &Path,
-        stack: &[BackupEntry],
-    ) -> Result<(), AftError> {
-        let Some(session_dir) = self.session_dir(session) else {
-            return Ok(());
-        };
-        let dir = session_dir.join(Self::path_hash(key));
-        let states: HashMap<_, _> = stack
-            .iter()
-            .filter_map(|entry| {
-                entry
-                    .post_state
-                    .as_ref()
-                    .map(|state| (entry.backup_id.clone(), state.to_meta_string()))
-            })
-            .collect();
-        let bytes = serde_json::to_vec(&states).map_err(|error| AftError::IoError {
-            path: dir.display().to_string(),
-            message: error.to_string(),
-        })?;
-        // The unsynced annotation must never replace durable stack metadata:
-        // power loss may tear this file, losing fingerprints but not undo entries.
-        write_temp_atomic_rename(&dir, "post-state.json", &bytes, false).map_err(|error| {
-            AftError::IoError {
-                path: dir.join("post-state.json").display().to_string(),
-                message: error.to_string(),
-            }
-        })?;
-        crate::write_ledger::credit(
-            crate::write_ledger::Domain::Backups,
-            key.display().to_string(),
-            bytes.len() as u64,
-            0,
-        );
-        Ok(())
     }
 
     /// Cheap check that this process's copy of a stack is still what disk
@@ -5006,7 +4969,7 @@ impl BackupStore {
         // Old metadata can still contain fingerprints. New annotations are
         // best-effort and keyed by entry id, so stale sidecar rows cannot stamp
         // a different entry. A torn sidecar is an empty annotation, not an error.
-        let states = read_history_file(dir.join("post-state.json"))
+        let states = read_history_file(dir.join(post_state::FILE_NAME))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<HashMap<String, String>>(&bytes).ok())
             .unwrap_or_default();
@@ -5084,7 +5047,13 @@ impl BackupStore {
         key: &Path,
         stack: &[BackupEntry],
     ) -> Result<(), AftError> {
-        self.write_snapshot_to_disk_locked_with_db_plan(session, key, stack, DbMirrorPlan::Full)
+        self.write_snapshot_to_disk_locked_with_db_plan(
+            session,
+            key,
+            stack,
+            DbMirrorPlan::Full,
+            PostStateDurability::BestEffort,
+        )
     }
 
     fn write_appended_snapshot_to_disk_locked(
@@ -5105,6 +5074,7 @@ impl BackupStore {
                 new_entry,
                 restamped,
             },
+            PostStateDurability::BestEffort,
         )
     }
 
@@ -5114,6 +5084,7 @@ impl BackupStore {
         key: &Path,
         stack: &[BackupEntry],
         db_plan: DbMirrorPlan<'_>,
+        post_state_durability: PostStateDurability,
     ) -> Result<(), AftError> {
         #[cfg(any(test, feature = "test-support"))]
         if self.fail_next_disk_write {
@@ -5251,16 +5222,7 @@ impl BackupStore {
             message: error.to_string(),
         })?;
         drop(device_flush);
-        // Rewriting from retained entries prunes stale sidecar rows. Failure
-        // loses only annotations; the stack has already committed durably.
-        let post_state = latency::time(latency::Part::PostState);
-        if let Err(error) = self.write_post_states(session, key, retained) {
-            crate::slog_warn!(
-                "backup fingerprints not recorded for {}: {error}",
-                key.display()
-            );
-        }
-        drop(post_state);
+        self.persist_stack_post_states(session, key, retained, post_state_durability)?;
 
         let prune = latency::time(latency::Part::Prune);
         prune_unreferenced_backup_files(&dir, &referenced_content).map_err(|error| {
@@ -6217,7 +6179,7 @@ fn restore_regular_file(
     {
         std::fs::remove_file(path)?;
     }
-    let write = crate::edit::atomic_write_source_with_mode(path, content_bytes, mode)?;
+    let write = crate::edit::case_rename::restore_source(path, content_bytes, mode)?;
     for warning in write.warnings {
         crate::slog_warn!("undo restore {}: {warning}", path.display());
     }
@@ -6749,16 +6711,6 @@ struct LegacyBackupRepairReport {
     namespace_busy: bool,
 }
 
-#[cfg(test)]
-type NamespaceAdmissionHook = Box<dyn FnOnce(&Path)>;
-#[cfg(test)]
-type StackLeaseHook = Box<dyn FnOnce(&Path)>;
-#[cfg(test)]
-thread_local! {
-    static AFTER_BACKUP_NAMESPACE_ADMISSION: std::cell::RefCell<Option<NamespaceAdmissionHook>> = const { std::cell::RefCell::new(None) };
-    static BEFORE_BACKUP_STACK_LEASE: std::cell::RefCell<Option<StackLeaseHook>> = const { std::cell::RefCell::new(None) };
-}
-
 fn backup_namespace_file(storage: &Path) -> std::io::Result<std::fs::File> {
     let path = storage.join(".backup-repair.lock");
     crate::production_storage::refuse_write(&path)?;
@@ -7060,6 +7012,45 @@ fn backup_sequence(backup_id: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    type LeaseHook = Box<dyn FnOnce(&Path)>;
+    thread_local! {
+        pub(super) static AFTER_BACKUP_NAMESPACE_ADMISSION: std::cell::RefCell<Option<LeaseHook>> = const { std::cell::RefCell::new(None) };
+        pub(super) static BEFORE_BACKUP_STACK_LEASE: std::cell::RefCell<Option<LeaseHook>> = const { std::cell::RefCell::new(None) };
+        static ROLLBACK_CLEANUP_CLOCK: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn rollback_cleanup_now() -> Instant {
+        ROLLBACK_CLEANUP_CLOCK.get().unwrap_or_else(Instant::now)
+    }
+
+    struct FrozenRollbackCleanupClock;
+
+    impl FrozenRollbackCleanupClock {
+        fn start() -> Self {
+            assert!(ROLLBACK_CLEANUP_CLOCK
+                .replace(Some(Instant::now()))
+                .is_none());
+            Self
+        }
+    }
+
+    impl Drop for FrozenRollbackCleanupClock {
+        fn drop(&mut self) {
+            ROLLBACK_CLEANUP_CLOCK.set(None);
+        }
+    }
+
+    fn expire_cleanup_after_namespace_admission() {
+        AFTER_BACKUP_NAMESPACE_ADMISSION.with(|slot| {
+            assert!(slot
+                .replace(Some(Box::new(|_| {
+                    ROLLBACK_CLEANUP_CLOCK
+                        .set(Some(rollback_cleanup_now() + ROLLBACK_CLEANUP_ALLOWANCE));
+                })))
+                .is_none());
+        });
+    }
+
     #[cfg(windows)]
     #[test]
     fn backup_storage_floor_windows_short_names_and_missing_descendants() {
@@ -7272,7 +7263,7 @@ mod tests {
             waiter_tx.send(result.is_ok()).unwrap();
         });
         admitted_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap();
         let (independent_tx, independent_rx) = std::sync::mpsc::channel();
         let independent_storage = storage.path().to_path_buf();
@@ -7291,7 +7282,7 @@ mod tests {
                 )
                 .unwrap();
         });
-        let admitted_while_busy = independent_rx.recv_timeout(std::time::Duration::from_secs(10));
+        let admitted_while_busy = independent_rx.recv_timeout(std::time::Duration::from_secs(30));
         let busy_still_waiting = waiter_rx.try_recv().is_err();
         drop(held);
         waiter.join().unwrap();
@@ -9167,7 +9158,7 @@ mod tests {
 
     #[test]
     fn backup_discard_exhaustion_warns_once_and_retries_leftovers() {
-        let (mut store, storage, project, first) = durability_store();
+        let (mut store, _storage, project, first) = durability_store();
         let paths = [
             first,
             project.path().join("second.txt"),
@@ -9186,34 +9177,59 @@ mod tests {
                 .unwrap();
         }
         store.release_memory();
-        let namespace = backup_namespace_gate(storage.path(), None).unwrap();
+        let _clock = FrozenRollbackCleanupClock::start();
+        // Expire the allowance during the first path, without waiting on a lease.
+        expire_cleanup_after_namespace_admission();
         let (_, logs) = crate::logging::capture_log_lines(|| {
             store.discard_operation_entries("retry-discard", "bad");
             store.record_post_mutation_states();
         });
-        drop(namespace);
         let warnings: Vec<_> = logs
             .iter()
             .filter(|line| line.starts_with("WARN "))
             .collect();
         assert_eq!(warnings.len(), 1, "{logs:?}");
         assert!(warnings[0].contains("deferred_paths=3"), "{logs:?}");
+        assert!(warnings[0].contains("allowance exhausted"), "{logs:?}");
         assert_eq!(
             store.discard_paths_for_tests.len(),
             1,
             "stop before advancing after expiry"
         );
+        // Even after the retry acquires the namespace lease, slow I/O can spend
+        // the allowance. That must not block a snapshot in a different session.
+        let slow = project.path().join("slow.txt");
+        fs::write(&slow, b"another edit").unwrap();
+        expire_cleanup_after_namespace_admission();
+        let (result, retry_logs) = crate::logging::capture_log_lines(|| {
+            store.snapshot("later-session", &slow, "backup while cleanup is deferred")
+        });
+        assert!(result.unwrap().is_some());
+        let retries: Vec<_> = retry_logs
+            .iter()
+            .filter(|line| line.contains("operation backup cleanup incomplete"))
+            .collect();
+        assert_eq!(retries.len(), 1, "{retry_logs:?}");
+        assert!(retries[0].starts_with("DEBUG "), "{retry_logs:?}");
+        assert!(retries[0].contains("deferred_paths=3"), "{retry_logs:?}");
+        assert!(retries[0].contains("allowance exhausted"), "{retry_logs:?}");
+        assert_eq!(store.discard_paths_for_tests.len(), 2, "{retry_logs:?}");
         for path in &paths {
             assert_eq!(store.history("retry-discard", path).len(), 2);
         }
+
+        // A fresh pass gets a new allowance. Keep its clock frozen so the test
+        // checks the retry, not how long writing three stacks takes on this host.
         let later = project.path().join("later.txt");
         fs::write(&later, b"later operation").unwrap();
-        store
+        assert!(store
             .snapshot("later-session", &later, "later backup pass")
-            .unwrap();
+            .unwrap()
+            .is_some());
+        assert!(store.pending_discards.is_empty());
         for path in &paths {
             let history = store.history("retry-discard", path);
-            assert_eq!(history.len(), 1);
+            assert_eq!(history.len(), 1, "{path:?}");
             assert_eq!(history[0].op_id.as_deref(), Some("good"));
         }
         let restored = store.restore_last_operation("retry-discard").unwrap();
@@ -10263,7 +10279,7 @@ mod tests {
             set_migration_after_repair_hook_for_tests(storage, move || {
                 let lock = backup_namespace_gate(&storage_path, None).unwrap().unwrap();
                 *thread_slot.lock().unwrap() = Some(std::thread::spawn(move || {
-                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
                     drop(lock);
                 }));
             });

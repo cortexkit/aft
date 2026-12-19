@@ -22,41 +22,45 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   # The aft binary reports the commit it was built from when it registers
   # with the daemon. The crate has no build script, so the release sets it here;
   # cross runs the Linux builds in a container and needs it passed through.
   AFT_BUILD_GIT_SHA: ${{ github.sha }}
-  CROSS_BUILD_ENV_PASSTHROUGH: AFT_BUILD_GIT_SHA
+  CROSS_BUILD_ENV_PASSTHROUGH: AFT_BUILD_GIT_SHA CARGO_INCREMENTAL
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   SCCACHE_IDLE_TIMEOUT: "0"
   # Tags restore the main baseline without creating tag-private compiler caches.
   SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
 jobs:
-  narli-window:
-    name: Check narli rehearsal window
+  # GitHub can start a scheduled run hours after its cron time. Reject late
+  # runs before they queue for the shared Mac mini. The hold action checks
+  # again on the runner and won't wait past the end of the window.
+  # For tags and manual runs, pass without checking the clock. Skipping the
+  # window job itself could propagate through the builds to their consumers.
+  mac-mini-window:
+    name: Check Mac mini rehearsal window
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      actions: read
+    permissions: {}
     outputs:
       allowed: ${{ steps.window.outputs.allowed }}
     steps:
-      - name: Check scheduled run start time
+      - name: Check UTC quiet hours
         id: window
-        env:
-          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           allowed=true
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then
-            started_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" --jq .run_started_at)
-            hour=$(date -u -d "$started_at" +%H)
-            if (( 10#$hour < 2 || 10#$hour >= 6 )); then
+            started_at=$(date -u +%H:%M)
+            hour=${started_at%%:*}
+            if (( 10#$hour < 1 || 10#$hour >= 6 )); then
               allowed=false
-              echo 'Windows builds skipped: the scheduled run started outside 02:00-06:00 UTC (narli is shared)' >> "$GITHUB_STEP_SUMMARY"
+              printf 'Mac mini builds skipped: scheduled run started at %sZ, outside 01:00-06:00 UTC. %s\n' "$started_at" \
+                'macOS E2E and the full packaging rehearsal (crates.io dry run, crate size checks, Linux glibc audit, npm dry run, and candidate publication checks) are also skipped.' >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
-          echo "allowed=$allowed" >> "$GITHUB_OUTPUT"
+          printf 'allowed=%s\n' "$allowed" >> "$GITHUB_OUTPUT"
 
   # Main CI remains a prerequisite on the exact tagged commit. Its stage
   # binaries keep landing fast; the release-only E2E lanes below test shipped
@@ -140,15 +144,29 @@ jobs:
           run_id = os.environ["GITHUB_RUN_ID"]
           attempt = os.environ["GITHUB_RUN_ATTEMPT"]
           build_names = {
-              "Build JS packages", "Build macOS ARM64", "Build macOS x64",
+              "Build JS packages",
+              "Build macOS / Build macOS ARM64", "Build macOS / Build macOS x64",
               "Build Linux ARM64", "Build Linux x64",
               "Build Windows ARM64", "Build Windows x64",
           }
+          misses = 0
           while True:
-              pages = json.loads(subprocess.check_output([
-                  "gh", "api", "--paginate", "--slurp",
-                  f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
-              ], text=True))
+              # A transient API error (such as an HTTP 502) must not fail this
+              # job: it only reads, and the builds keep running without it.
+              # Give up only after ten failed polls in a row.
+              try:
+                  pages = json.loads(subprocess.check_output([
+                      "gh", "api", "--paginate", "--slurp",
+                      f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+                  ], text=True))
+              except (subprocess.CalledProcessError, json.JSONDecodeError) as error:
+                  misses += 1
+                  if misses >= 10:
+                      raise
+                  print(f"::warning::reading the build jobs failed ({error}); retrying", flush=True)
+                  time.sleep(30)
+                  continue
+              misses = 0
               builds = [job for page in pages for job in page["jobs"] if job["name"] in build_names]
               failed = [job for job in builds if job["status"] == "completed" and job["conclusion"] != "success"]
               if failed:
@@ -165,14 +183,16 @@ jobs:
     name: Publish to crates.io
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    # v0.62.0: 4 min; v0.63.3 reached crates.io's size refusal at 6.1 min.
-    # Allow over twice the latter duration for packaging and upload.
-    timeout-minutes: 15
+    # Since the crate split, every release publishes 15 crates in order and
+    # cargo verifies each one with a full build. v0.70.0 had published 14 of
+    # them when it hit the old 15-minute limit while verifying the last one.
+    # The script skips crates already at the target version, so a rerun
+    # resumes, but the job itself should finish in one run.
+    timeout-minutes: 45
     needs:
       - gate
       - build-js-packages
-      - build-darwin-arm64
-      - build-darwin-x64
+      - build-macos
       - build-linux-arm64
       - build-linux-x64
       - build-win32-arm64
@@ -203,87 +223,24 @@ jobs:
   # Budgets below use recent release durations on the current runner types,
   # rather than the slower macOS GitHub-hosted runners used for v0.62.0.
   # ---------------------------------------------------------------------------
-  build-darwin-arm64:
-    name: Build macOS ARM64
-    # The macOS release jobs run on CortexKit's own Mac mini (Apple M6, 12
-    # cores, 16 GB, one job at a time, checkouts kept warm between jobs).
-    # GitHub's free 7 GB runner swaps on the shipped-profile library compile,
-    # which peaks near 12 GB, and needed close to its 360-minute maximum. The
-    # rented Mac used before downloads GitHub artifacts and caches at about
-    # 80 KB/s, too slow for these jobs. The Mac mini has no Rust or Bun on its
-    # PATH, so every job installs its toolchains.
-    runs-on: [self-hosted, mac-mini]
-    # Allow 50 minutes for the fleet VM scheduler to grant exclusive use.
-    timeout-minutes: 200
-    outputs:
-      rust_version: ${{ steps.bundle.outputs.rust_version }}
+  # The runner group allows the reusable release workflow at main, so tag
+  # releases can reach the Mac mini without allowlisting release.yml per tag.
+  # GitHub matches the group's allowlist entry
+  # (`.../_release-macos.yml@refs/heads/main`) against the called workflow's
+  # ref, but `uses:` itself takes the plain branch name; a fully qualified
+  # `refs/heads/main` here fails to resolve.
+  # A public repo's reusable workflow can be called from elsewhere; its job
+  # guards reject forks and PR events before any Mac mini runner is assigned.
+  build-macos:
+    name: Build macOS
+    needs: mac-mini-window
+    if: needs.mac-mini-window.outputs.allowed == 'true'
+    uses: cortexkit/aft/.github/workflows/_release-macos.yml@main
+    # Called jobs can reduce, but not elevate, the permissions granted here.
     permissions:
-      contents: read
+      contents: write
+      id-token: write
       actions: read
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - uses: actions/checkout@v5
-        id: checkout
-
-      - uses: ./.github/actions/native-ci-state
-        id: python-preflight
-        with:
-          phase: python
-
-      - name: Acquire MOTOR macOS hold
-        uses: ./.github/actions/macos-hold
-        with:
-          phase: acquire
-
-      # The job timeout includes the drain wait. Cap the work separately so an
-      # early grant cannot leave the build running past its renewed lease.
-      - name: Build and package macOS ARM64
-        id: bundle
-        uses: ./.github/actions/release-darwin-arm64
-        timeout-minutes: 150
-
-      - name: Release MOTOR macOS hold
-        if: always() && steps.python-preflight.outcome == 'success'
-        uses: ./.github/actions/macos-hold
-        with:
-          phase: release
-
-  build-darwin-x64:
-    name: Build macOS x64
-    # Same runner and limit as the ARM64 build; see the note there.
-    runs-on: [self-hosted, mac-mini]
-    # Allow 50 minutes for the fleet VM scheduler to grant exclusive use.
-    timeout-minutes: 200
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - uses: actions/checkout@v5
-        id: checkout
-
-      - uses: ./.github/actions/native-ci-state
-        id: python-preflight
-        with:
-          phase: python
-
-      - name: Acquire MOTOR macOS hold
-        uses: ./.github/actions/macos-hold
-        with:
-          phase: acquire
-
-      - name: Build and package macOS x64
-        uses: ./.github/actions/release-darwin-x64
-        timeout-minutes: 150
-
-      - name: Release MOTOR macOS hold
-        if: always() && steps.python-preflight.outcome == 'success'
-        uses: ./.github/actions/macos-hold
-        with:
-          phase: release
 
   build-linux-arm64:
     name: Build Linux ARM64
@@ -341,7 +298,7 @@ jobs:
         env:
           # ARM64 Linux kernels use 4K, 16K or 64K pages; build for the largest.
           JEMALLOC_SYS_WITH_LG_PAGE: "16"
-          CROSS_BUILD_ENV_PASSTHROUGH: AFT_BUILD_GIT_SHA JEMALLOC_SYS_WITH_LG_PAGE
+          CROSS_BUILD_ENV_PASSTHROUGH: AFT_BUILD_GIT_SHA CARGO_INCREMENTAL JEMALLOC_SYS_WITH_LG_PAGE
           # Cross runs this script inside the target build image, before Cargo.
           CROSS_TARGET_AARCH64_UNKNOWN_LINUX_GNU_PRE_BUILD: scripts/check-cmake.sh
           CROSS_BUILD_OPTS: --no-cache
@@ -441,13 +398,11 @@ jobs:
           if-no-files-found: error
 
   build-win32-arm64:
-    # Hosted runner for 0.69.0 only while narli is offline; revert this commit afterwards.
+    # Windows release builds run on GitHub-hosted runners.
     name: Build Windows ARM64
     runs-on: windows-11-arm
     # Hosted rehearsal took 55m 08s; allow extra time for a cold build.
     timeout-minutes: 120
-    env:
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -471,74 +426,7 @@ jobs:
 
       - uses: ./.github/actions/windows-ci-defender
 
-      - name: Raise Windows commit limit for fat LTO
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
-            throw 'Page-file setup is restricted to disposable GitHub-hosted Windows runners'
-          }
-
-          # Use the local volume with the most free space and leave room for build outputs.
-          $size = 32GB
-          $disk = Get-CimInstance Win32_LogicalDisk -Filter 'DriveType = 3' |
-            Sort-Object FreeSpace -Descending | Select-Object -First 1
-          if ($null -eq $disk -or $disk.FreeSpace -lt ($size + 14GB)) {
-            throw 'No fixed drive has 32 GiB for paging plus 14 GiB for build outputs'
-          }
-          $path = "$($disk.DeviceID)\aft-ci-pagefile.sys"
-          $before = (Get-CimInstance Win32_PerfRawData_PerfOS_Memory).CommitLimit
-          if (-not $before) { throw 'Cannot read the Windows commit limit' }
-
-          # Settings written through CIM only take effect on reboot. Create a live page file instead.
-          Add-Type -TypeDefinition @'
-          using System;
-          using System.Runtime.InteropServices;
-
-          public static class AftCiPagingFile {
-              [StructLayout(LayoutKind.Sequential)]
-              private struct UnicodeString {
-                  public ushort Length, MaximumLength;
-                  public IntPtr Buffer;
-              }
-
-              [DllImport("ntdll.dll")]
-              private static extern int RtlAdjustPrivilege(uint privilege, byte enable, byte thread, out byte previous);
-              [DllImport("ntdll.dll")]
-              private static extern void RtlInitUnicodeString(out UnicodeString name, IntPtr path);
-              [DllImport("ntdll.dll")]
-              private static extern int NtCreatePagingFile(ref UnicodeString name, ref long minimum, ref long maximum, uint flags);
-
-              public static void Create(string path, long size) {
-                  const uint SeCreatePagefilePrivilege = 15;
-                  int status = RtlAdjustPrivilege(SeCreatePagefilePrivilege, 1, 0, out byte previous);
-                  if (status < 0) throw new InvalidOperationException($"Enable page-file privilege: NTSTATUS 0x{status:X8}");
-                  IntPtr buffer = IntPtr.Zero;
-                  try {
-                      buffer = Marshal.StringToHGlobalUni(@"\??\" + path);
-                      RtlInitUnicodeString(out UnicodeString name, buffer);
-                      long maximum = size;
-                      status = NtCreatePagingFile(ref name, ref size, ref maximum, 0);
-                      if (status < 0) throw new InvalidOperationException($"Create page file {path}: NTSTATUS 0x{status:X8}");
-                  } finally {
-                      Marshal.FreeHGlobal(buffer);
-                      RtlAdjustPrivilege(SeCreatePagefilePrivilege, previous, 0, out _);
-                  }
-              }
-          }
-          '@
-          [AftCiPagingFile]::Create($path, $size)
-
-          # Verify the running OS actually gained commit space before starting Cargo.
-          for ($attempt = 0; $attempt -lt 5; $attempt++) {
-            $after = (Get-CimInstance Win32_PerfRawData_PerfOS_Memory).CommitLimit
-            if ($after -ge ($before + 31GB)) { break }
-            Start-Sleep -Seconds 1
-          }
-          if ($after -lt ($before + 31GB)) {
-            throw "Paging file did not raise the live commit limit: $before -> $after bytes"
-          }
-          Write-Host ('32 GiB paging file at {0}; commit limit {1:N1} -> {2:N1} GiB' -f $path, ($before / 1GB), ($after / 1GB))
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -640,6 +528,12 @@ jobs:
       - name: Verify and package Windows PDB
         shell: pwsh
         run: python scripts/release-debug-symbols.py windows --binary target/aarch64-pc-windows-msvc/release/aft.exe --pdb "$env:AFT_CI_JOB_DIR/aft.pdb" --archive release-debug/aft-windows-arm64-pdb.zip
+      - name: Build pinned MXC launcher for Windows ARM64
+        shell: pwsh
+        run: |
+          cargo fetch --locked --target aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --offline --target aarch64-pc-windows-msvc --target-dir target -p aft-mxc-launch
       - uses: actions/upload-artifact@v4
         with:
           name: windows-arm64-pdb
@@ -651,7 +545,9 @@ jobs:
         with:
           name: win32-arm64
           retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
-          path: target/aarch64-pc-windows-msvc/release/aft.exe
+          path: |
+            target/aarch64-pc-windows-msvc/release/aft.exe
+            target/aarch64-pc-windows-msvc/release/aft-mxc-launch.exe
           if-no-files-found: error
 
       - uses: ./.github/actions/native-ci-state
@@ -660,7 +556,7 @@ jobs:
           phase: cleanup
 
   build-win32-x64:
-    # Hosted runner for 0.69.0 only while narli is offline; revert this commit afterwards.
+    # Windows release builds run on GitHub-hosted runners.
     name: Build Windows x64
     runs-on: windows-2025
     # The unmitigated run failed after 74 min; allow extra time for paging during LTO.
@@ -670,8 +566,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -695,74 +589,7 @@ jobs:
 
       - uses: ./.github/actions/windows-ci-defender
 
-      - name: Raise Windows commit limit for fat LTO
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
-            throw 'Page-file setup is restricted to disposable GitHub-hosted Windows runners'
-          }
-
-          # Use the local volume with the most free space and leave room for build outputs.
-          $size = 32GB
-          $disk = Get-CimInstance Win32_LogicalDisk -Filter 'DriveType = 3' |
-            Sort-Object FreeSpace -Descending | Select-Object -First 1
-          if ($null -eq $disk -or $disk.FreeSpace -lt ($size + 14GB)) {
-            throw 'No fixed drive has 32 GiB for paging plus 14 GiB for build outputs'
-          }
-          $path = "$($disk.DeviceID)\aft-ci-pagefile.sys"
-          $before = (Get-CimInstance Win32_PerfRawData_PerfOS_Memory).CommitLimit
-          if (-not $before) { throw 'Cannot read the Windows commit limit' }
-
-          # Settings written through CIM only take effect on reboot. Create a live page file instead.
-          Add-Type -TypeDefinition @'
-          using System;
-          using System.Runtime.InteropServices;
-
-          public static class AftCiPagingFile {
-              [StructLayout(LayoutKind.Sequential)]
-              private struct UnicodeString {
-                  public ushort Length, MaximumLength;
-                  public IntPtr Buffer;
-              }
-
-              [DllImport("ntdll.dll")]
-              private static extern int RtlAdjustPrivilege(uint privilege, byte enable, byte thread, out byte previous);
-              [DllImport("ntdll.dll")]
-              private static extern void RtlInitUnicodeString(out UnicodeString name, IntPtr path);
-              [DllImport("ntdll.dll")]
-              private static extern int NtCreatePagingFile(ref UnicodeString name, ref long minimum, ref long maximum, uint flags);
-
-              public static void Create(string path, long size) {
-                  const uint SeCreatePagefilePrivilege = 15;
-                  int status = RtlAdjustPrivilege(SeCreatePagefilePrivilege, 1, 0, out byte previous);
-                  if (status < 0) throw new InvalidOperationException($"Enable page-file privilege: NTSTATUS 0x{status:X8}");
-                  IntPtr buffer = IntPtr.Zero;
-                  try {
-                      buffer = Marshal.StringToHGlobalUni(@"\??\" + path);
-                      RtlInitUnicodeString(out UnicodeString name, buffer);
-                      long maximum = size;
-                      status = NtCreatePagingFile(ref name, ref size, ref maximum, 0);
-                      if (status < 0) throw new InvalidOperationException($"Create page file {path}: NTSTATUS 0x{status:X8}");
-                  } finally {
-                      Marshal.FreeHGlobal(buffer);
-                      RtlAdjustPrivilege(SeCreatePagefilePrivilege, previous, 0, out _);
-                  }
-              }
-          }
-          '@
-          [AftCiPagingFile]::Create($path, $size)
-
-          # Verify the running OS actually gained commit space before starting Cargo.
-          for ($attempt = 0; $attempt -lt 5; $attempt++) {
-            $after = (Get-CimInstance Win32_PerfRawData_PerfOS_Memory).CommitLimit
-            if ($after -ge ($before + 31GB)) { break }
-            Start-Sleep -Seconds 1
-          }
-          if ($after -lt ($before + 31GB)) {
-            throw "Paging file did not raise the live commit limit: $before -> $after bytes"
-          }
-          Write-Host ('32 GiB paging file at {0}; commit limit {1:N1} -> {2:N1} GiB' -f $path, ($before / 1GB), ($after / 1GB))
+      - uses: ./.github/actions/windows-ci-pagefile
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -828,6 +655,13 @@ jobs:
         run: target/x86_64-pc-windows-msvc/release/aft.exe --version
         shell: pwsh
 
+      - name: Build pinned MXC launcher for Windows x64
+        shell: pwsh
+        run: |
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target -p aft-mxc-launch
+
       - name: Bundle shipped Windows binary
         id: bundle
         run: python scripts/native-release-artifact.py pack-binary --target x86_64-pc-windows-msvc --archive "$env:RUNNER_TEMP/release.tar"
@@ -850,20 +684,19 @@ jobs:
   # only on success. Publication consumes these tested bundles, not build output.
   e2e-darwin-arm64:
     name: Shipped E2E (macOS ARM64)
-    needs: build-darwin-arm64
+    needs: build-macos
+    if: needs.build-macos.outputs.darwin_arm64_hold_granted == 'true'
     # Stays on GitHub's runner: the rented Mac downloads the 135 MB tested
     # bundle at about 160 KB/s (14 minutes), while the suite itself takes a
     # few minutes here.
     runs-on: macos-26
     # Existing E2E takes about 3 min; allow the isolated ONNX/model downloads too.
     timeout-minutes: 15
-    env:
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: ${{ needs.build-darwin-arm64.outputs.rust_version }}
+          toolchain: ${{ needs.build-macos.outputs.rust_version }}
       - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
@@ -944,14 +777,12 @@ jobs:
           if-no-files-found: warn
 
   e2e-win32-x64:
-    # Hosted runner for 0.69.0 only while narli is offline; revert this commit afterwards.
+    # Windows release builds run on GitHub-hosted runners.
     name: Shipped E2E (Windows x64)
     needs: build-win32-x64
     runs-on: windows-2025
     # Recent self-hosted Windows runs took under 4 min. Hosted setup and downloads are unmeasured.
     timeout-minutes: 30
-    env:
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -1098,9 +929,14 @@ jobs:
 
   # Consume the same built/tested bytes as npm publishing, but never use registry
   # credentials or upload externally. The main-CI gate is only for tag releases.
+  # A complete candidate requires all six binaries, so let skipped Mac mini
+  # builds skip the packaging rehearsal rather than run incomplete checks.
   rehearse-publish:
     name: Rehearse crates.io and npm packaging
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: >-
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      needs.build-macos.outputs.darwin_arm64_hold_granted == 'true' &&
+      needs.build-macos.outputs.darwin_x64_hold_granted == 'true'
     runs-on: ubuntu-latest
     # No rehearsal timing yet: v0.63.4 Linux builds peaked at 27.2 min and
     # v0.62.0 npm took 5.8. Allow over twice their sum for package verification.
@@ -1110,8 +946,7 @@ jobs:
       actions: read
     needs:
       - build-js-packages
-      - build-darwin-arm64
-      - build-darwin-x64
+      - build-macos
       - build-linux-arm64
       - build-linux-x64
       - build-win32-arm64
@@ -1147,12 +982,12 @@ jobs:
       # Cargo's local registry overlay, without needing unpublished siblings on
       # crates.io. Stable Cargo >=1.90 supports this selection mode.
       - name: Rehearse crates.io publishing
-        run: cargo publish --dry-run --locked --allow-dirty -p aft-tokenizer -p aft-secret-rules -p aft-store -p aft-base -p aft-db -p aft-parse -p aft-edit -p aft-index -p aft-inspect -p aft-github -p aft-shell -p aft-engine -p aft-tools -p aft-subc -p agent-file-tools
+        run: cargo publish --dry-run --locked --allow-dirty -p aft-tokenizer -p aft-secret-rules -p aft-store -p aft-base -p aft-compress -p aft-net -p aft-db -p aft-parse -p aft-edit -p aft-index -p aft-inspect -p aft-github -p aft-shell -p aft-lsp-install -p aft-engine -p aft-tools -p aft-subc -p agent-file-tools
 
       # Cargo can discard the dry-run staging archives after verification.
       # Keep a package copy for inspection without compiling the crates again.
       - name: Materialize crate archives for inspection
-        run: cargo package --locked --allow-dirty --no-verify -p aft-tokenizer -p aft-secret-rules -p aft-store -p aft-base -p aft-db -p aft-parse -p aft-edit -p aft-index -p aft-inspect -p aft-github -p aft-shell -p aft-engine -p aft-tools -p aft-subc -p agent-file-tools
+        run: cargo package --locked --allow-dirty --no-verify -p aft-tokenizer -p aft-secret-rules -p aft-store -p aft-base -p aft-compress -p aft-net -p aft-db -p aft-parse -p aft-edit -p aft-index -p aft-inspect -p aft-github -p aft-shell -p aft-lsp-install -p aft-engine -p aft-tools -p aft-subc -p agent-file-tools
 
       # Mirrors the inline 10 MiB check in scripts/release.sh (crates.io package
       # sizes). A publish dry run does not enforce the registry's upload limit.
@@ -1171,7 +1006,7 @@ jobs:
           crate_dir = Path(metadata["target_directory"]) / "package"
           # Check both top-level archives and any copies in Cargo's staging folders.
           crates = sorted(crate_dir.rglob("*.crate"))
-          expected = {"aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-db", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools"}
+          expected = {"aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-compress", "aft-net", "aft-db", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools"}
           filenames = {crate.name for crate in crates}
           found = {
               package["name"] for package in metadata["packages"]
@@ -1240,36 +1075,20 @@ jobs:
       # Both binaries came from the tag path's cross@0.2.5 release builds.
       # readelf is architecture-independent; do not execute ARM64 on this host.
       - name: Audit Linux glibc floor
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-          import subprocess
-
-          floor = (2, 23)
-          for platform in ("linux-x64", "linux-arm64"):
-              binary = Path("packages/npm") / platform / "bin/aft"
-              symbols = subprocess.check_output(["readelf", "--dyn-syms", "--wide", str(binary)], text=True)
-              required = set(re.findall(r"@GLIBC_([\w.]+)", "\n".join(line for line in symbols.splitlines() if " UND " in line)))
-              if not required:
-                  raise SystemExit(f"::error::{platform}: no required GLIBC versions found")
-              for version in sorted(required):
-                  if not re.fullmatch(r"\d+(?:\.\d+)+", version) or tuple(map(int, version.split("."))) > floor:
-                      raise SystemExit(f"::error::{platform} requires GLIBC_{version}, above the glibc 2.23 floor")
-              print(f"{platform}: required GLIBC versions {', '.join(sorted(required))}; floor 2.23 passed")
-          PY
+        run: python3 scripts/check-glibc-floor.py packages/npm/linux-x64/bin/aft packages/npm/linux-arm64/bin/aft
 
       - name: Prepare npm packages
         run: |
           chmod +x packages/npm/{darwin-arm64,darwin-x64,linux-arm64,linux-x64}/bin/aft
-          node scripts/validate-packages.mjs
+          node scripts/validate-packages.mjs --check-windows-packs
           bun install
           bun run --cwd packages/aft-bridge build
           bun run --filter '*' build
 
       - name: Rehearse every npm package
         run: |
-          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-arm64 win32-x64; do
+          # The Windows packages were dry-packed during validation above.
+          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
             npm pack --dry-run "./packages/npm/$platform"
           done
           for package in aft-bridge opencode-plugin pi-plugin aft-cli; do
@@ -1294,8 +1113,7 @@ jobs:
     needs:
       - gate
       - build-js-packages
-      - build-darwin-arm64
-      - build-darwin-x64
+      - build-macos
       - build-linux-arm64
       - build-linux-x64
       - build-win32-arm64
@@ -1380,7 +1198,7 @@ jobs:
         run: node scripts/version-sync.mjs --from-tag
 
       - name: Validate packages
-        run: node scripts/validate-packages.mjs
+        run: node scripts/validate-packages.mjs --check-windows-packs
 
       - name: Install workspace dependencies
         run: bun install --frozen-lockfile
@@ -1520,8 +1338,7 @@ jobs:
     needs:
       - gate
       - build-js-packages
-      - build-darwin-arm64
-      - build-darwin-x64
+      - build-macos
       - build-linux-arm64
       - build-linux-x64
       - build-win32-arm64
@@ -1583,7 +1400,7 @@ jobs:
       - name: Verify tested macOS binary for release
         run: python3 scripts/native-release-artifact.py unpack-published --target aarch64-apple-darwin --archive "$RUNNER_TEMP/tested-darwin-arm64/release.tar" --binary release-assets/aft-darwin-arm64 --dsym release-assets/aft-darwin-arm64-dsym.zip
       - name: Verify tested Windows binary for release
-        run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-pc-windows-msvc --archive "$RUNNER_TEMP/tested-win32-x64/release.tar" --binary release-assets/aft-win32-x64.exe
+        run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-pc-windows-msvc --archive "$RUNNER_TEMP/tested-win32-x64/release.tar" --binary artifacts/win32-x64/aft.exe
       - name: Verify tested Linux binary for release
         run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-unknown-linux-gnu --archive "$RUNNER_TEMP/tested-linux-x64/release.tar" --binary release-assets/aft-linux-x64
 
@@ -1592,7 +1409,10 @@ jobs:
           mkdir -p release-assets
           cp artifacts/darwin-x64/aft release-assets/aft-darwin-x64
           cp artifacts/linux-arm64/aft release-assets/aft-linux-arm64
-          cp artifacts/win32-arm64/aft.exe release-assets/aft-win32-arm64.exe
+          for arch in arm64 x64; do
+            cp "artifacts/win32-$arch/aft.exe" "release-assets/aft-win32-$arch.exe"
+            cp "artifacts/win32-$arch/aft-mxc-launch.exe" "release-assets/aft-mxc-launch-win32-$arch.exe"
+          done
           chmod +x release-assets/aft-*
           # Split debug info (dSYM) for the darwin release binaries, so a
           # deployed binary's thread-stack samples symbolicate by name instead
@@ -1602,8 +1422,9 @@ jobs:
       # Alpha-distribution asset contract (ck setup / ck upgrade): the installer
       # spec fixes the managed binary name as ck-aft, so the archives are
       # ck-aft-<os>-<arch>.zip with ck-aft (ck-aft.exe on Windows) at the
-      # archive root, beside <name>.zip.sha256 holding the shasum -a 256 line
-      # for the ZIP bytes. The release inventory gate keys on these exact
+      # archive root. The Windows ZIPs carry the sandbox launcher
+      # (aft-mxc-launch.exe) next to ck-aft.exe. Each <name>.zip.sha256 holds
+      # the shasum -a 256 line for the whole ZIP. The gate keys on these exact
       # names. Additive: the bare aft-* binary assets above stay untouched for
       # existing consumers (npm resolver, binary downloader, fleet staging).
       - name: Package alpha distribution zips
@@ -1623,7 +1444,8 @@ jobs:
           for arch in arm64 x64; do
             mkdir -p "zip-stage-windows-$arch"
             cp "../release-assets/aft-win32-$arch.exe" "zip-stage-windows-$arch/ck-aft.exe"
-            (cd "zip-stage-windows-$arch" && zip -q "../ck-aft-windows-$arch.zip" ck-aft.exe)
+            cp "../artifacts/win32-$arch/aft-mxc-launch.exe" "zip-stage-windows-$arch/"
+            (cd "zip-stage-windows-$arch" && zip -q "../ck-aft-windows-$arch.zip" ck-aft.exe aft-mxc-launch.exe)
             rm -rf "zip-stage-windows-$arch"
             shasum -a 256 "ck-aft-windows-$arch.zip" > "ck-aft-windows-$arch.zip.sha256"
           done

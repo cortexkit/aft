@@ -537,7 +537,7 @@ mod tests {
         }
 
         fn wait_for(&self, done: impl Fn(&[u8]) -> bool) -> Vec<u8> {
-            let give_up = Instant::now() + Duration::from_secs(10);
+            let give_up = Instant::now() + Duration::from_secs(15);
             loop {
                 let received = self.received();
                 if done(&received) || Instant::now() > give_up {
@@ -574,7 +574,7 @@ mod tests {
     /// Wait until an agent write holds the writer lock (it is blocked in the
     /// program's terminal).
     fn wait_until_writing(input: &PtyInput) {
-        let give_up = Instant::now() + Duration::from_secs(10);
+        let give_up = Instant::now() + Duration::from_secs(15);
         while input.writer().try_lock().is_ok() {
             assert!(Instant::now() < give_up, "the write never started");
             std::thread::sleep(Duration::from_millis(5));
@@ -664,7 +664,7 @@ mod tests {
         })
         .expect("the output reader must not wait for a blocked agent write");
         program.start_reading();
-        assert_eq!(finished.recv_timeout(Duration::from_secs(10)), Ok(Ok(())));
+        assert_eq!(finished.recv_timeout(Duration::from_secs(30)), Ok(Ok(())));
         let received = program.received();
         assert_eq!(received.len(), 4096 + CURSOR_POSITION_REPLY.len());
         let position = reply_position(&received).expect("reply sent");

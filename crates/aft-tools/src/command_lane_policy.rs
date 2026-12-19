@@ -17,7 +17,9 @@ pub fn command_lane_explicit(command: &str) -> Option<Lane> {
         | "bash_drain_completions"
         | "bash_regex_match"
         | "bash_artifact_owned"
+        | "outside_grant_covers"
         | "bash_owned_tasks"
+        | "bash_wake_sessions"
         | "bash_wait_detach"
         | "db_get_state"
         | "db_get_host_state"
@@ -47,6 +49,10 @@ pub fn command_lane_explicit(command: &str) -> Option<Lane> {
         // lane that wait would queue every other call on the root.
         "bash_write" => Some(Lane::PureRead),
 
+        // The task registry orders kills and persists their outcomes. Waiting
+        // for the process to stop must not reserve the project writer lane.
+        "bash_kill" => Some(Lane::PureRead),
+
         "status"
         | "inspect"
         | "lsp_diagnostics"
@@ -68,7 +74,6 @@ pub fn command_lane_explicit(command: &str) -> Option<Lane> {
         | "bash_notify"
         | "bash_unnotify"
         | "bash_promote"
-        | "bash_kill"
         | "db_set_state"
         | "db_set_host_state"
         | "undo"
@@ -86,10 +91,6 @@ pub fn command_lane_explicit(command: &str) -> Option<Lane> {
         | "edit_symbol"
         | "edit_match"
         | "batch"
-        | "add_import"
-        | "import"
-        | "remove_import"
-        | "organize_imports"
         | "configure"
         | "move_symbol"
         | "extract_function"

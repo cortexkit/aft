@@ -12,6 +12,11 @@ pub(super) struct WatcherGap {
 
 impl App {
     #[doc(hidden)]
+    pub fn install_provider_vault(&self, vault: aft_base::provider_vault::ProviderVault) {
+        let _ = self.provider_vault.set(vault);
+    }
+
+    #[doc(hidden)]
     pub fn set_subc_connection_file(&self, path: PathBuf) {
         *self.subc_connection_file.write() = Some(path);
     }
@@ -29,12 +34,6 @@ pub(super) fn configure_background_scope(registry: &BgTaskRegistry, app: &App, c
     );
 }
 
-impl Drop for App {
-    fn drop(&mut self) {
-        self.local_secret_masks.clear();
-    }
-}
-
 pub(super) fn new_background_registry(
     progress_sender: SharedProgressSender,
     app: &App,
@@ -44,7 +43,7 @@ pub(super) fn new_background_registry(
         progress_sender,
         Arc::clone(&app.local_secret_masks),
     );
-    registry.set_local_secret_scrubbing(aft_base::local_secret::setting::enabled(config));
+    registry.set_local_secret_scrubbing(aft_net::local_secret::setting::enabled(config));
     configure_background_scope(&registry, app, config);
     registry
 }
@@ -82,6 +81,26 @@ impl App {
         // A busy or unreadable peek is not evidence that there are no cards.
         self.open_db(path).map(Some)
     }
+}
+
+pub(super) fn history_stores(app: &App, config: &Config) -> (BackupStore, CheckpointStore) {
+    #[cfg(any(test, feature = "test-support"))]
+    let mut backup = if app.has_isolated_test_storage() {
+        BackupStore::new_for_unit_test()
+    } else {
+        BackupStore::new()
+    };
+    #[cfg(not(any(test, feature = "test-support")))]
+    let mut backup = BackupStore::new();
+    let storage = crate::storage_path::storage_dir(config.storage_dir.as_deref());
+    let mut checkpoints = CheckpointStore::for_storage(storage);
+    if let Some(connection_file) = app.subc_connection_file() {
+        let registry =
+            Arc::new(aft_edit::agent_data::transport::EntorhinalRegistry::for_aft(connection_file));
+        backup.set_portable_registry(registry.clone());
+        checkpoints.set_portable_registry(registry);
+    }
+    (backup, checkpoints)
 }
 
 impl AppContext {
@@ -147,7 +166,7 @@ impl AppContext {
         let Some(mut data_checkout) = self.data_checkout.try_lock() else {
             return false;
         };
-        let Some(mut data_external) = self.data_external.try_lock() else {
+        let Some(mut data_external) = self.data_external.checkouts.try_lock() else {
             return false;
         };
         let Some(mut side_callgraphs) = self.try_idle_side_callgraphs() else {
@@ -243,7 +262,7 @@ impl AppContext {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) async fn await_watcher_gap_rescan_for_test(&self) {
         while self.watcher_gap_pending() {
             let cleared = self.watcher_gap.cleared.notified();
@@ -381,6 +400,22 @@ impl AppContext {
         self.clear_tsconfig_membership_cache();
     }
 
+    /// Shut down a deleted root's analyzers before reclaiming their on-disk state.
+    pub(super) fn shutdown_deleted_root_lsp(&self) {
+        let cache_dir = self.cache_dir();
+        let mut manager = self.lsp_manager.lock();
+        manager.shutdown_all();
+        let Some(root) = self
+            .canonical_cache_root_opt()
+            .or_else(|| self.config().project_root.clone())
+        else {
+            return;
+        };
+        // Removal is best effort so a foreign or busy directory cannot extend
+        // shutdown after the deleted root's resources have been released.
+        let _ = manager.remove_sourcekit_scratch_for_deleted_root(&cache_dir, &root);
+    }
+
     pub fn app(&self) -> Arc<App> {
         Arc::clone(&self.app)
     }
@@ -397,5 +432,107 @@ impl AppContext {
 
     pub fn stdout_writer(&self) -> SharedStdoutWriter {
         self.app.stdout_writer()
+    }
+}
+
+#[cfg(test)]
+mod sourcekit_scratch_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn deleted_root_teardown_removes_only_its_sourcekit_scratch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let other_root = temp.path().join("other-project");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&other_root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let other_root = fs::canonicalize(other_root).unwrap();
+        let cache_parent = temp.path().join("cache");
+        fs::create_dir(&cache_parent).unwrap();
+        let mut config = Config {
+            project_root: Some(root.clone()),
+            storage_dir: Some(temp.path().join("storage")),
+            cache_dir: Some(cache_parent),
+            ..Config::default()
+        };
+        let warning = crate::root_cache::prepare_cache_root_for_test(&mut config);
+        assert!(warning.is_none(), "cache root not enrolled: {warning:?}");
+        let ctx = AppContext::new(Box::new(crate::parser::TreeSitterProvider::new()), config);
+        ctx.set_canonical_cache_root(root.clone());
+        let source = |workspace: &Path| {
+            let source = workspace.join("Sources/Example/Example.swift");
+            fs::create_dir_all(source.parent().unwrap()).unwrap();
+            fs::write(
+                workspace.join("Package.swift"),
+                "// swift-tools-version: 5.9\n",
+            )
+            .unwrap();
+            fs::write(source.clone(), "struct Example {}\n").unwrap();
+            source
+        };
+        let root_source = source(&root);
+        let nested_root = root.join("packages/Example");
+        fs::create_dir_all(&nested_root).unwrap();
+        let nested_root = fs::canonicalize(nested_root).unwrap();
+        let nested_source = source(&nested_root);
+        {
+            let mut lsp = ctx.lsp();
+            lsp.override_binary(
+                crate::lsp::registry::ServerKind::SourceKit,
+                crate::fake_lsp_test_helper::fake_server_binary(),
+            );
+            let config = ctx.config();
+            for source in [&root_source, &nested_source] {
+                let outcomes = crate::lsp::manager::settled_lsp(&mut lsp, |startup_manager| {
+                    startup_manager.ensure_server_for_file_detailed(source, &config)
+                });
+                assert_eq!(outcomes.successful.len(), 1, "outcomes: {outcomes:?}");
+            }
+        }
+        let scratch = |workspace: &Path| {
+            let workspace = crate::path_identity::canonicalize_normalized(workspace);
+            ctx.cache_dir()
+                .join("inspect")
+                .join(crate::path_identity::project_scope_key(&workspace))
+                .join("sourcekit-lsp")
+        };
+        let root_scratch = scratch(&root);
+        let nested_scratch = scratch(&nested_root);
+        let other_scratch = scratch(&other_root);
+        let external_scratch = temp.path().join("user-configured-scratch");
+        for directory in [
+            &root_scratch,
+            &nested_scratch,
+            &other_scratch,
+            &external_scratch,
+        ] {
+            fs::create_dir_all(directory).unwrap();
+            fs::write(directory.join("index.mdb"), "index").unwrap();
+        }
+
+        ctx.teardown_deleted_root();
+        assert!(root_scratch.is_dir(), "a live checkout keeps its index");
+        assert!(
+            nested_scratch.is_dir(),
+            "a live nested package keeps its index"
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+        ctx.teardown_deleted_root();
+        assert!(!root_scratch.exists(), "a deleted checkout loses its index");
+        assert!(
+            !nested_scratch.exists(),
+            "a deleted checkout loses nested package indexes"
+        );
+        assert!(
+            other_scratch.is_dir(),
+            "another checkout's index is untouched"
+        );
+        assert!(
+            external_scratch.is_dir(),
+            "cleanup never follows a user-configured external path"
+        );
     }
 }

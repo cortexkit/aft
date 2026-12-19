@@ -53,6 +53,7 @@ const AstLang = StringEnum(
     "r",
     "objc",
     "nix",
+    "systemverilog",
   ] as const,
   {
     description: "Target language",
@@ -136,20 +137,21 @@ async function resolveAstPaths(
 }
 
 async function assertAstPathsPermission(
+  ctx: PluginContext,
   extCtx: ExtensionContext,
   paths: string[] | undefined,
   restrictToProjectRoot: boolean,
-  readContext?: PluginContext,
+  read = false,
 ): Promise<void> {
   if (paths === undefined || paths.length === 0) return;
   const checked = new Set<string>();
   for (const path of paths) {
     if (checked.has(path)) continue;
     checked.add(path);
-    if (readContext) {
-      await assertExternalReadPermission(readContext, extCtx, path, restrictToProjectRoot);
+    if (read) {
+      await assertExternalReadPermission(ctx, extCtx, path, restrictToProjectRoot);
     } else {
-      await assertExternalDirectoryPermission(extCtx, path, { restrictToProjectRoot });
+      await assertExternalDirectoryPermission(ctx, extCtx, path, { restrictToProjectRoot });
     }
   }
 }
@@ -165,6 +167,11 @@ export function buildAstSearchSections(payload: unknown, theme: Theme): string[]
     asNumber(response.files_with_matches) ??
     groupByFile(matches, (match) => asString(match.file)).size;
   const filesSearched = asNumber(response.files_searched);
+  const gaps = asRecords(response.skipped_files).filter((entry) => typeof entry.code === "string");
+  const gapLines = gaps.map(
+    (gap) =>
+      `  ${asString(gap.file) ?? "unknown file"}: ${asString(gap.reason) ?? "unknown reason"}`,
+  );
   const header = [
     theme.fg("success", `${totalMatches} match${totalMatches === 1 ? "" : "es"}`),
     theme.fg("accent", `${filesWithMatches} file${filesWithMatches === 1 ? "" : "s"}`),
@@ -173,15 +180,21 @@ export function buildAstSearchSections(payload: unknown, theme: Theme): string[]
     .filter(Boolean)
     .join(" · ");
 
+  const sections = [header];
+  if (gaps.length > 0) {
+    sections.push(
+      `${theme.fg("warning", `Incomplete: skipped ${gaps.length} file(s)`)}\n${gapLines.join("\n")}`,
+    );
+  }
+
   if (matches.length === 0) {
-    const sections = [header, theme.fg("muted", "No AST matches found.")];
+    sections.push(theme.fg("muted", "No AST matches found."));
     appendScopeSections(response, sections, theme);
     appendHintSection(response, sections, theme);
     return sections;
   }
 
   const grouped = groupByFile(matches, (match) => asString(match.file));
-  const sections = [header];
   for (const [file, fileMatches] of grouped.entries()) {
     const lines = [theme.fg("accent", shortenPath(file))];
     fileMatches.forEach((match, index) => {
@@ -342,7 +355,7 @@ export function registerAstTools(pi: ExtensionAPI, ctx: PluginContext, surface: 
       name: "ast_grep_search",
       label: "ast search",
       description:
-        "Search code patterns across the filesystem using AST-aware matching. Use `$VAR` to match a single AST node, `$$$` for multiple. Pattern must be a complete, valid code fragment (include braces, params, etc.).",
+        "Search code patterns across the filesystem using AST-aware matching. Use `$VAR` to match a single AST node, `$$$` for multiple. Pattern must be a complete, valid code fragment (include braces, params, etc.). SystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement, such as `assign $LHS = $RHS;`. Lowercase system tasks such as `$display` are literal.",
       parameters: SearchParams,
       async execute(
         _toolCallId: string,
@@ -353,10 +366,11 @@ export function registerAstTools(pi: ExtensionAPI, ctx: PluginContext, surface: 
       ) {
         const paths = await resolveAstPaths(extCtx, params.paths);
         await assertAstPathsPermission(
+          ctx,
           extCtx,
           paths,
-          ctx.config.restrict_to_project_root ?? false,
-          ctx,
+          ctx.config.file_access?.outside_project === "refuse",
+          true,
         );
 
         const bridge = bridgeFor(ctx, extCtx.cwd);
@@ -390,7 +404,7 @@ export function registerAstTools(pi: ExtensionAPI, ctx: PluginContext, surface: 
       name: "ast_grep_replace",
       label: "ast replace",
       description:
-        "Replace code patterns across the filesystem with AST-aware rewriting. Applies by default — pass `dryRun: true` to preview. Use meta-variables in `rewrite` to preserve captured content from the pattern.",
+        "Replace code patterns across the filesystem with AST-aware rewriting. Applies by default — pass `dryRun: true` to preview. Use meta-variables in `rewrite` to preserve captured content from the pattern. SystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.",
       parameters: ReplaceParams,
       async execute(
         _toolCallId: string,
@@ -400,7 +414,12 @@ export function registerAstTools(pi: ExtensionAPI, ctx: PluginContext, surface: 
         extCtx,
       ) {
         const paths = await resolveAstPaths(extCtx, params.paths);
-        await assertAstPathsPermission(extCtx, paths, ctx.config.restrict_to_project_root ?? false);
+        await assertAstPathsPermission(
+          ctx,
+          extCtx,
+          paths,
+          ctx.config.file_access?.outside_project === "refuse",
+        );
 
         const bridge = bridgeFor(ctx, extCtx.cwd);
         const rawArgs: Record<string, unknown> = {

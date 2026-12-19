@@ -14,7 +14,29 @@ const WORKER_ANCESTOR_CARGO_CONFIG_FILES: &[&str] = &[".cargo/config.toml", ".ca
 pub(super) const WORKER_CONTAINER_FILES: &[&str] = &[".cargo/alfonso-test-threads"];
 pub(super) const WORKER_CONTAINER_DIRS: &[&str] = &[".rust-build-seeds"];
 
-#[cfg(any(target_os = "macos", test))]
+pub(super) fn default_cache_roots(home: &Path) -> Vec<PathBuf> {
+    let paths = [
+        ".cargo/registry",
+        ".cargo/git",
+        ".rustup/downloads",
+        ".npm",
+        ".bun/install/cache",
+        ".cache/pip",
+        ".cache/uv",
+        ".cache/go-build",
+        ".gradle/caches",
+        ".m2/repository",
+        #[cfg(target_os = "macos")]
+        "Library/Caches/pip",
+        #[cfg(target_os = "macos")]
+        "Library/Caches/uv",
+        #[cfg(target_os = "macos")]
+        "Library/Caches/go-build",
+    ];
+    paths.into_iter().map(|path| home.join(path)).collect()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub(super) fn worker_pool_read_files(home: &Path, roots: &[PathBuf]) -> Vec<PathBuf> {
     // Missing Cargo probes keep exact-file intent rather than becoming a
     // recursive directory grant if they appear before launch.
@@ -26,7 +48,7 @@ pub(super) fn worker_pool_read_files(home: &Path, roots: &[PathBuf]) -> Vec<Path
     worker_pool_read_paths(home, roots, &names)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub(super) fn worker_pool_read_dirs(home: &Path, roots: &[PathBuf]) -> Vec<PathBuf> {
     worker_pool_read_paths(home, roots, WORKER_CONTAINER_DIRS)
         .into_iter()
@@ -34,7 +56,7 @@ pub(super) fn worker_pool_read_dirs(home: &Path, roots: &[PathBuf]) -> Vec<PathB
         .collect()
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn worker_pool_read_paths(home: &Path, roots: &[PathBuf], names: &[&str]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for data in [
@@ -66,9 +88,24 @@ pub(super) fn worker_cargo_configs(
     home: &Path,
     project_roots: &[PathBuf],
 ) -> Vec<(PathBuf, Option<PathBuf>)> {
+    let cargo_home = absolute_env_path("CARGO_HOME").unwrap_or_else(|| home.join(".cargo"));
+    worker_cargo_config_candidates(&cargo_home, project_roots)
+        .into_iter()
+        .filter_map(|(path, base)| {
+            let path = canonicalize_profile_candidate(&path).ok()?;
+            (profile_candidate_is_file(&path)
+                && !project_roots.iter().any(|root| path.starts_with(root)))
+            .then_some((path, base))
+        })
+        .collect()
+}
+
+pub(super) fn worker_cargo_config_candidates(
+    cargo_home: &Path,
+    project_roots: &[PathBuf],
+) -> Vec<(PathBuf, Option<PathBuf>)> {
     // Cargo walks every ancestor, but only configurations outside the worker's
     // own checkout may authorize shared build locations.
-    let cargo_home = absolute_env_path("CARGO_HOME").unwrap_or_else(|| home.join(".cargo"));
     let mut configs = vec![
         (
             cargo_home.join("config.toml"),
@@ -89,15 +126,7 @@ pub(super) fn worker_cargo_configs(
     let mut seen = std::collections::BTreeSet::new();
     configs
         .into_iter()
-        .filter_map(|(path, base)| {
-            if !seen.insert(path.clone()) {
-                return None;
-            }
-            let path = canonicalize_profile_candidate(&path).ok()?;
-            (profile_candidate_is_file(&path)
-                && !project_roots.iter().any(|root| path.starts_with(root)))
-            .then_some((path, base))
-        })
+        .filter(|(path, _)| seen.insert(path.clone()))
         .collect()
 }
 
@@ -139,14 +168,13 @@ pub(super) fn worker_target_roots(
     roots
 }
 
-/// Adds a macOS worker's read-only exceptions above its own checkout to a data
+/// Adds a worker's read-only exceptions above its own checkout to a data
 /// policy: the exact Cargo and container files, and the `.rust-build-seeds`
 /// directories (prebuilt dependency outputs a new worktree's build copies from)
 /// read recursively. Each path is also denied for writing. The links beside
 /// the checkout get metadata reads only, so lookups can follow them (see
 /// [`worker_container_links`]).
-#[cfg(any(target_os = "macos", test))]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn grant_worker_pool_reads(
     home: &Path,
     roots: &[PathBuf],
@@ -159,6 +187,7 @@ pub(super) fn grant_worker_pool_reads(
     let dirs = worker_pool_read_dirs(home, roots);
     stores.read_allow.extend(dirs.iter().cloned());
     write_deny.extend(dirs);
+    #[cfg(target_os = "macos")]
     stores
         .read_metadata_allow
         .extend(worker_container_links(home, roots));

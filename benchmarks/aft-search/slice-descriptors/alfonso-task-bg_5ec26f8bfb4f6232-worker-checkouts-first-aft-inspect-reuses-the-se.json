@@ -1,0 +1,7 @@
+{
+  "targeted_mechanism": "none",
+  "kind": "readiness",
+  "slice_class": "non_ranking",
+  "fixtures": ["harness-goldens"],
+  "note": "Inspect waits briefly for a sibling-seeded inventory and reuses per-content analysis facts. Search ranking, admission and results are unchanged."
+}

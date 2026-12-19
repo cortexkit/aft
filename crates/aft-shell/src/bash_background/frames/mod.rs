@@ -65,9 +65,11 @@ pub(crate) fn bash_bodies(
     if !terminal {
         record["taskId"] = json!(metadata.task_id);
     }
+    let person_stopped =
+        super::registry::person_stop_label(metadata.status_reason.as_deref()).is_some();
     if metadata.status == BgTaskStatus::FateUnknown
         || (metadata.status == BgTaskStatus::Killed
-            && (!metadata.group_kill_sent
+            && ((!metadata.group_kill_sent && !person_stopped)
                 || metadata
                     .live_descendants
                     .as_ref()
@@ -146,7 +148,9 @@ static HOOKS: OnceLock<Hooks> = OnceLock::new();
 pub fn register(hooks: Hooks) {
     let _ = HOOKS.set(hooks);
 }
-#[cfg(any(test, feature = "test-support"))]
+// Only the test-support bridge re-exports this; no test in this crate
+// calls it directly, so plain test builds leave it unused.
+#[cfg(feature = "test-support")]
 pub(crate) fn registered() -> bool {
     HOOKS.get().is_some()
 }

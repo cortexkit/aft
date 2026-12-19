@@ -1,0 +1,1 @@
+Permission to read /srv/shared/notes.txt was declined.

@@ -611,7 +611,8 @@ pub fn render_outline_for_resource(document: &GithubDocument, resource: &GithubR
         }
     }
     lines.push(format!(
-        "Zoom items: aft_zoom {} <k>[,k..] · full: read {}",
+        "Zoom items: {} {} <k>[,k..] · full: read {}",
+        aft_base::host_tool_names::reply_tool_name("aft_zoom"),
         resource.base_spelling(),
         resource.base_spelling()
     ));

@@ -342,7 +342,9 @@ fn language_spec(language: LangId) -> Option<LanguageSpec> {
         | LangId::Yaml
         | LangId::Toml
         | LangId::Pascal
-        | LangId::Nix => return None,
+        | LangId::Hlsl
+        | LangId::Nix
+        | LangId::SystemVerilog => return None,
     };
     Some(spec)
 }
@@ -415,13 +417,22 @@ pub(crate) fn aggregate_complexity_contributions_with_limit(
     contributions: &[FileContribution],
     drill_down_limit: Option<usize>,
 ) -> Value {
+    let roles = crate::inspect::entry_points::resolve_project_roles(project_root);
+    aggregate_cached_complexity(contributions, drill_down_limit, &roles)
+}
+
+pub(in crate::inspect) fn aggregate_cached_complexity(
+    contributions: &[FileContribution],
+    drill_down_limit: Option<usize>,
+    roles: &crate::inspect::entry_points::ProjectRoles,
+) -> Value {
     let scans = contributions
         .iter()
         .filter_map(|contribution| {
             serde_json::from_value::<ComplexityContribution>(contribution.contribution.clone()).ok()
         })
         .collect::<Vec<_>>();
-    aggregate_contributions(project_root, &scans, drill_down_limit)
+    aggregate_with_roles(&scans, drill_down_limit, roles)
 }
 
 /// Scan one scope file. `Ok(None)` means the file vanished between the walk
@@ -456,15 +467,13 @@ fn scan_file(project_root: &Path, path: &Path) -> Result<Option<FileComplexitySc
     // file (JSON, YAML, Markdown, ...) can never contribute, so its bytes,
     // whatever their encoding, are never opened, and its stat is enough to
     // notice a change.
-    let analyzable =
-        detect_language(path).is_some_and(|language| language_spec(language).is_some());
     if metadata.len() > super::source_text::MAX_SOURCE_BYTES {
         return scan(
             metadata_freshness,
             unreadable_contribution(project_root, path, TOO_LARGE),
         );
     }
-    if !analyzable {
+    if !analyzable(path) {
         // `scan_source` reports the language as skipped before it looks at
         // the source text, so no text is needed here.
         return scan(metadata_freshness, scan_source(project_root, path, ""));
@@ -497,6 +506,14 @@ fn scan_file(project_root: &Path, path: &Path) -> Result<Option<FileComplexitySc
         Err(_) => unreadable_contribution(project_root, path, NOT_VALID_UTF8),
     };
     scan(freshness, contribution)
+}
+
+pub(crate) fn analyzable(path: &Path) -> bool {
+    detect_language(path).is_some_and(supports_language)
+}
+
+pub(crate) fn supports_language(language: LangId) -> bool {
+    language_spec(language).is_some()
 }
 
 /// A file whose read failed. Its freshness carries no real mtime and no
@@ -726,6 +743,15 @@ fn aggregate_contributions(
     contributions: &[ComplexityContribution],
     drill_down_limit: Option<usize>,
 ) -> Value {
+    let roles = crate::inspect::entry_points::resolve_project_roles(project_root);
+    aggregate_with_roles(contributions, drill_down_limit, &roles)
+}
+
+fn aggregate_with_roles(
+    contributions: &[ComplexityContribution],
+    drill_down_limit: Option<usize>,
+    roles: &crate::inspect::entry_points::ProjectRoles,
+) -> Value {
     let mut hotspots = Vec::new();
     let mut parse_errors = Vec::new();
     let mut skipped_files = Vec::new();
@@ -772,9 +798,8 @@ fn aggregate_contributions(
             .then_with(|| left["line"].as_u64().cmp(&right["line"].as_u64()))
     });
     let count = hotspots.len();
-    let roles = crate::inspect::entry_points::resolve_project_roles(project_root);
     let items =
-        crate::inspect::entry_points::rank_and_truncate_items(hotspots, &roles, drill_down_limit);
+        crate::inspect::entry_points::rank_and_truncate_items(hotspots, roles, drill_down_limit);
     let limit = drill_down_limit.unwrap_or(usize::MAX);
     let mut aggregate = json!({
         "count": count,

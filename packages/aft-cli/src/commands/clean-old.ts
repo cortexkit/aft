@@ -9,10 +9,6 @@ export function runOldCacheCleanup(argv: string[]): number {
     console.error(missingAftBinaryMessage(`${CLI} cache clean-old`));
     return 1;
   }
-  if (argv.some((arg) => !["--yes", "--help", "-h"].includes(arg))) {
-    console.error("usage: aft cache clean-old [--yes]");
-    return 2;
-  }
   const result = spawnSync(binary, ["cache", "clean-old", ...argv], {
     stdio: "inherit",
     env: process.env,

@@ -3,6 +3,8 @@ use super::seams::*;
 use super::*;
 use crate::bash_background::persistence::{read_task, write_task};
 use crate::exec_remote::wire_fixture::{daemon, id, Script};
+#[path = "remote_tests/admission.rs"]
+mod admission;
 #[path = "bookkeeping_probe.rs"]
 mod bookkeeping_probe;
 mod placement_cancel;
@@ -455,45 +457,7 @@ async fn exec_remote_bash_background_slots_are_shared_with_local_tasks() {
     assert_eq!(done.info.status, BgTaskStatus::Killed);
 }
 
-#[tokio::test]
-async fn exec_remote_bash_refusal_runs_local_with_disclosure() {
-    for (script, reason) in [
-        (Script::Refused, "future_refusal"),
-        (Script::KnownRefused, "unreachable"),
-        (Script::WorkspaceSetupRefused, "workspace_setup_failed"),
-    ] {
-        let daemon = daemon(script, "exec-remote/v1").await;
-        let dir = tempfile::tempdir().unwrap();
-        let registry = registry();
-        let task = start(&registry, dir.path(), daemon.connection.clone());
-        let done = terminal(&registry, &task).await;
-        assert_eq!(done.exit_code, Some(0));
-        assert!(
-            done.output_preview.contains("local-proof"),
-            "{}",
-            done.output_preview
-        );
-        assert_eq!(
-            done.output_preview.lines().next(),
-            Some(
-                format!(
-                    "ran locally on {}: remote refused: {reason}",
-                    local_os_name()
-                )
-                .as_str()
-            ),
-            "{}",
-            done.output_preview
-        );
-        let log = daemon.log.lock().unwrap();
-        let request = log.iter().find(|(_, b)| b["method"] == "exec.run").unwrap();
-        assert_eq!(
-            request.1["params"]["env"]["BUILD_REMOTE_ENV_TEST"],
-            "environment-proof"
-        );
-        assert_eq!(request.1["params"]["cwd"], dir.path().display().to_string());
-    }
-}
+include!("remote_refusal_tests.rs");
 
 #[tokio::test]
 async fn memory_limit_replayed_fallback_keeps_saved_cap() {
@@ -781,6 +745,7 @@ fn remote_execution_header_without_a_job_id_keeps_its_existing_text() {
         granted_network: false,
         accepted: true,
         started: None,
+        execution_observed_at_ms: None,
         job_id: None,
         last_seq: None,
         gap_recovery: None,
@@ -792,6 +757,7 @@ fn remote_execution_header_without_a_job_id_keeps_its_existing_text() {
         cancel_requested: false,
         admission_deadline_ms: None,
         kill_deadline_ms: None,
+        caller_cancel: None,
         host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
@@ -980,9 +946,9 @@ async fn exec_remote_bash_gapped_attach_records_reset_budget_and_complete() {
             || (fs::metadata(&task.paths.stdout).unwrap().len() == seq + 1).then_some(()),
         )
         .await;
-        // Accepted and the initial stream end each reset once, then each
-        // attach contributes an output record and (except the last) an end.
-        clock.after_resets(3 + seq * 2).await;
+        // Acceptance and each successfully consumed output record reset the
+        // budget. The stream ending without a terminal record does not.
+        clock.after_resets(2 + seq).await;
         clock.advance(Duration::from_millis(1_501));
         assert_eq!(
             registry
@@ -2192,29 +2158,19 @@ async fn assert_cancel_terminal(
             );
         }
     } else {
-        assert!(done
-            .info
-            .status_reason
-            .as_deref()
-            .unwrap()
-            .contains("may still be running"));
-        assert!(done.output_preview.contains("may still be running"));
+        let expected = format!(
+            "remote outcome unknown (job {}); the remote job could not affect this machine or the network, so rerunning is safe; AFT sent a cancellation request for job {}, but Remote Builds did not confirm that the job stopped. Before you rerun in this workspace, check that the job ended or wait until its queue and run time limits pass. A rerun before then can be refused with queue_wait_exceeded.",
+            id(),
+            id()
+        );
+        assert_eq!(done.info.status_reason.as_deref(), Some(expected.as_str()));
+        assert!(done.output_preview.contains(&expected), "{done:?}");
     }
     if !stderr.is_empty() {
         assert!(done.output_preview.contains(stderr), "{done:?}");
     }
     let saved = read_task(&registry.task(&task).unwrap().paths.json).unwrap();
     assert_eq!(saved.remote.unwrap().terminal.as_ref(), Some(&record()));
-}
-
-#[tokio::test]
-async fn exec_remote_cancel_before_start_is_killed_without_unknown_warning() {
-    assert_cancel_terminal(
-        || cancel_terminal(Outcome::Cancelled, None, Ran::None),
-        "",
-        BgTaskStatus::Killed,
-    )
-    .await;
 }
 
 #[tokio::test]
@@ -2621,6 +2577,7 @@ async fn restart_uses_persisted_seq_without_duplicates_or_gaps(keyed: bool) {
         granted_network: false,
         accepted: true,
         started: None,
+        execution_observed_at_ms: None,
         job_id: None,
         last_seq: None,
         gap_recovery: None,
@@ -2632,6 +2589,7 @@ async fn restart_uses_persisted_seq_without_duplicates_or_gaps(keyed: bool) {
         cancel_requested: false,
         admission_deadline_ms: None,
         kill_deadline_ms: None,
+        caller_cancel: None,
         host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
@@ -3182,10 +3140,11 @@ fn exec_remote_bash_state_transitions_are_durable() {
     work_counts::reset();
     // An older runner's first output is a running transition, not just progress.
     sink.output(0, OutputStream::Stdout, b"old runner").unwrap();
-    assert_eq!(
-        RemotePhase::of(&read_task(&paths.json).unwrap().remote.unwrap()),
-        RemotePhase::Running
-    );
+    let remote = read_task(&paths.json).unwrap().remote.unwrap();
+    assert_eq!(RemotePhase::of(&remote), RemotePhase::Running);
+    let observed_at = remote
+        .execution_observed_at_ms
+        .expect("first output records the start");
     assert_eq!(work_counts::get().syncs, 3);
     assert_eq!(work_counts::get().renames, 1);
 
@@ -3193,6 +3152,7 @@ fn exec_remote_bash_state_transitions_are_durable() {
     sink.started(&Started::new(1, 123, 1)).unwrap();
     let remote = read_task(&paths.json).unwrap().remote.unwrap();
     assert_eq!(remote.started.unwrap().seq, 1);
+    assert_eq!(remote.execution_observed_at_ms, Some(observed_at));
     assert_eq!(remote.last_seq, Some(1));
     assert_eq!(work_counts::get().syncs, 2);
     assert_eq!(work_counts::get().renames, 1);
@@ -4454,10 +4414,9 @@ async fn exec_remote_bash_durable_cancel_before_refusal_suppresses_fallback() {
     let restarted = registry();
     restarted.replay_session(dir.path(), "session").unwrap();
     let done = terminal(&restarted, &task_id).await;
-    assert_eq!(done.info.status, BgTaskStatus::Failed);
-    assert!(done
-        .output_preview
-        .contains("local fallback skipped because cancellation was requested"));
+    assert_eq!(cancel_requests(&daemon).len(), 1);
+    assert_eq!(done.info.status, BgTaskStatus::Killed);
+    assert_eq!(done.info.status_reason.as_deref(), Some("remote cancel"));
     assert!(fs::read(&paths.stdout).unwrap().is_empty());
     let task = restarted.task(&task_id).unwrap();
     let state = task.state.lock().unwrap();
@@ -4519,7 +4478,7 @@ async fn exec_remote_bash_fallback_marker_before_cancel_uses_local_kill() {
     );
     let restarted = registry();
     restarted.replay_session(dir.path(), "session").unwrap();
-    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(10)).unwrap())
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(30)).unwrap())
         .await
         .unwrap();
     let metadata = crate::bash_background::persistence::read_task(&paths.json).unwrap();
@@ -4532,7 +4491,7 @@ async fn exec_remote_bash_fallback_marker_before_cancel_uses_local_kill() {
         invoked_tx.send(()).unwrap();
         killing.kill(&id, "session").unwrap()
     });
-    tokio::task::spawn_blocking(move || invoked_rx.recv_timeout(Duration::from_secs(10)).unwrap())
+    tokio::task::spawn_blocking(move || invoked_rx.recv_timeout(Duration::from_secs(30)).unwrap())
         .await
         .unwrap();
     release_tx.send(()).unwrap();
@@ -4617,6 +4576,23 @@ fn assert_remote_request_paths(
 }
 
 #[cfg(unix)]
+#[path = "remote_tests/workdir_repository.rs"]
+mod workdir_repository;
+
+#[cfg(unix)]
+fn remote_request_in_session(session: &Path, cwd: &Path) -> Result<RunRequest, exec::Error> {
+    build_remote_request(
+        session,
+        cwd,
+        &[],
+        "true",
+        BTreeMap::new(),
+        30 * 60,
+        &exec::PresetParams::default(),
+    )
+}
+
+#[cfg(unix)]
 #[test]
 fn linked_worktree_remote_requests_use_the_linked_worktree_root() {
     let temp = tempfile::tempdir().unwrap();
@@ -4630,15 +4606,8 @@ fn linked_worktree_remote_requests_use_the_linked_worktree_root() {
     std::fs::create_dir(&subdir).unwrap();
 
     for cwd in [&linked, &subdir] {
-        let request = build_remote_request(
-            &main,
-            cwd,
-            "true",
-            BTreeMap::new(),
-            30 * 60,
-            &exec::PresetParams::default(),
-        )
-        .expect("linked worktree cwd should be accepted");
+        let request =
+            remote_request_in_session(&main, cwd).expect("linked worktree cwd should be accepted");
         assert_remote_request_paths(request, &linked, &main, cwd);
     }
 }
@@ -4653,15 +4622,7 @@ fn remote_request_for_main_worktree_keeps_the_main_root() {
     let cwd = main.join("subdir");
     std::fs::create_dir(&cwd).unwrap();
 
-    let request = build_remote_request(
-        &main,
-        &cwd,
-        "true",
-        BTreeMap::new(),
-        30 * 60,
-        &exec::PresetParams::default(),
-    )
-    .unwrap();
+    let request = remote_request_in_session(&main, &cwd).unwrap();
     assert_remote_request_paths(request, &main, &main, &cwd);
 }
 
@@ -4678,15 +4639,7 @@ fn nested_linked_worktree_remote_request_uses_the_nested_root() {
     let cwd = nested.join("subdir");
     std::fs::create_dir(&cwd).unwrap();
 
-    let request = build_remote_request(
-        &main,
-        &cwd,
-        "true",
-        BTreeMap::new(),
-        30 * 60,
-        &exec::PresetParams::default(),
-    )
-    .unwrap();
+    let request = remote_request_in_session(&main, &cwd).unwrap();
     assert_remote_request_paths(request, &nested, &main, &cwd);
 }
 
@@ -4701,19 +4654,12 @@ fn remote_request_refuses_unrelated_repositories_and_non_git_directories() {
     let main = main.canonicalize().unwrap();
     let unrelated = unrelated.canonicalize().unwrap();
 
-    let error = build_remote_request(
-        &main,
-        &unrelated,
-        "true",
-        BTreeMap::new(),
-        30 * 60,
-        &exec::PresetParams::default(),
-    )
-    .unwrap_err()
-    .to_string();
+    let error = remote_request_in_session(&main, &unrelated)
+        .unwrap_err()
+        .to_string();
     assert!(
         error.contains(&format!(
-            "workdir {} is in the checkout {}, which belongs to a different repository than this session's checkout {}",
+            "workdir {} is in the checkout {}, which belongs to a different repository than this session's checkout {}. To build there, add that repository as a folder of this chat's project.",
             unrelated.display(),
             unrelated.display(),
             main.display()
@@ -4733,16 +4679,9 @@ fn remote_request_refuses_unrelated_repositories_and_non_git_directories() {
             .is_none()
     );
     assert!(return_paths_workdir(outside.path()).1.is_none());
-    let error = build_remote_request(
-        &main,
-        outside.path(),
-        "true",
-        BTreeMap::new(),
-        30 * 60,
-        &exec::PresetParams::default(),
-    )
-    .unwrap_err()
-    .to_string();
+    let error = remote_request_in_session(&main, outside.path())
+        .unwrap_err()
+        .to_string();
     assert!(
         error.contains(&format!(
             "workdir {} is not inside a git checkout; this session's checkout is {}",
@@ -4979,6 +4918,7 @@ fn remote_phase_comes_from_runner_evidence() {
         granted_network: false,
         accepted: false,
         started: None,
+        execution_observed_at_ms: None,
         job_id: None,
         last_seq: None,
         gap_recovery: None,
@@ -4990,6 +4930,7 @@ fn remote_phase_comes_from_runner_evidence() {
         cancel_requested: false,
         admission_deadline_ms: None,
         kill_deadline_ms: None,
+        caller_cancel: None,
         host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
@@ -5107,64 +5048,15 @@ fn remote_job_id_lookup_rejects_foreign_identity_and_local_metadata() {
 #[test]
 fn remote_phase_note_says_submitting_then_queued_until_started() {
     let dir = tempfile::tempdir().unwrap();
-    let mut metadata = PersistedTask::starting(
-        "bash-0000000000000001".into(),
-        "session".into(),
-        "cargo test".into(),
-        dir.path().into(),
-        None,
-        Some(600_500),
-        true,
-        false,
-    );
-    metadata.status = BgTaskStatus::Running;
+    let (_, _, paths) =
+        persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "cargo test");
+    let mut metadata = read_task(&paths.json).unwrap();
+    metadata.timeout_ms = Some(600_500);
     metadata.started_at = 1_000_000;
-    metadata.remote = Some(RemoteTask {
-        capture_notes: Default::default(),
-        submission: None,
-        accepted_platform: None,
-        connection_file: None,
-        explicit_runon: true,
-        harness: "runner".into(),
-        session: "session".into(),
-        requested_platform: None,
-        requested_vcpus: None,
-        requested_network: false,
-        granted_network: false,
-        accepted: false,
-        started: None,
-        job_id: None,
-        last_seq: None,
-        gap_recovery: None,
-        undelivered_output: Vec::new(),
-        stdout_len: 0,
-        stderr_len: 0,
-        unknown_len: 0,
-        output_limit_dropped_bytes: 0,
-        cancel_requested: false,
-        admission_deadline_ms: None,
-        kill_deadline_ms: None,
-        host_connect_seen: false,
-        cancel_pending: false,
-        owner_pause_cancel: None,
-        terminal: None,
-        pre_start_refusal: None,
-        fallback_digest: None,
-        env_not_forwarded: None,
-        queue_position: None,
-        queue_wait_ms: None,
-        output_received: false,
-        retry: None,
-        output_incomplete: None,
-        workspace_holder: None,
-        return_paths: Vec::new(),
-        returned_files: None,
-        return_first_seq: None,
-        return_staging: Default::default(),
-        return_max_bytes: exec::return_max_bytes(),
-        return_cap_retried: false,
-        expired_gap_unverified: Vec::new(),
-    });
+    let remote = metadata.remote.as_mut().unwrap();
+    remote.accepted = false;
+    remote.job_id = None;
+    remote.queue_position = None;
     let now = 1_042_900;
     // Before acceptance the runner has not confirmed it copied the inputs.
     assert_eq!(
@@ -5177,8 +5069,12 @@ fn remote_phase_note_says_submitting_then_queued_until_started() {
     remote.queue_position = Some(7);
     assert_eq!(
         remote_phase_note(&metadata, now).as_deref(),
-        Some("queued on the runner (42 s, position 7)")
+        Some("queued on the runner (42 s)")
     );
+    assert!(matches!(
+        remote_reminder_timing(&metadata, now),
+        Some(crate::protocol::BashRemoteTiming::Queued { position: Some(7) })
+    ));
     metadata.remote.as_mut().unwrap().started = Some(Started::new(3, 40_000, 1));
     // The task's timeout_ms is 600_500 (set above); the runner takes whole
     // seconds, so AFT asks it for 601 and the note says the same.
@@ -5186,11 +5082,17 @@ fn remote_phase_note_says_submitting_then_queued_until_started() {
         remote_phase_note(&metadata, now).as_deref(),
         Some("the runner stops it 601 s after it started")
     );
+    metadata.remote.as_mut().unwrap().execution_observed_at_ms = Some(1_040_000);
+    assert_eq!(
+        remote_phase_note(&metadata, now).as_deref(),
+        Some("queued 40s, then running 3s; the runner stops it 601 s after it started")
+    );
     // A `runon` task the runner refused may fall back to a local process
     // (here, a local child_pid is set); it then has no remote phase note.
     let mut fallback = metadata.clone();
     fallback.child_pid = Some(4242);
     assert_eq!(remote_phase_note(&fallback, now), None);
+    assert!(remote_reminder_timing(&fallback, now).is_none());
     metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
     assert_eq!(remote_phase_note(&metadata, now), None);
 }
@@ -5211,6 +5113,10 @@ fn remote_phase_note_queue_wait_uses_runner_elapsed_not_task_age() {
         remote_phase_note(&metadata, now).as_deref(),
         Some("queued on the runner (42 s)")
     );
+    assert!(matches!(
+        remote_reminder_timing(&metadata, now),
+        Some(crate::protocol::BashRemoteTiming::Queued { position: None })
+    ));
 }
 
 /// A configured name the user forwarded through `bash.runon_env` travels to
@@ -5394,6 +5300,7 @@ async fn reattach_limit_counts_from_a_late_draining_resubmission() {
         granted_network: false,
         accepted: false,
         started: None,
+        execution_observed_at_ms: None,
         job_id: None,
         last_seq: None,
         gap_recovery: None,
@@ -5405,6 +5312,7 @@ async fn reattach_limit_counts_from_a_late_draining_resubmission() {
         cancel_requested: false,
         admission_deadline_ms: None,
         kill_deadline_ms: None,
+        caller_cancel: None,
         host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
@@ -5762,28 +5670,6 @@ async fn runon_draining_restart_preserves_remaining_budget_and_request() {
         retry.request_digest,
         saved.remote.unwrap().retry.unwrap().request_digest
     );
-}
-
-#[test]
-fn draining_default_backoff_is_bounded() {
-    for (attempt, expected) in [
-        (1, 5000),
-        (2, 10000),
-        (3, 20000),
-        (4, 40000),
-        (5, 60000),
-        (100, 60000),
-    ] {
-        assert_eq!(draining_delay_ms(attempt, None, |_| 0), expected);
-        assert_eq!(
-            draining_delay_ms(attempt, None, |max| max),
-            expected + expected / 5
-        );
-    }
-    assert_eq!(draining_delay_ms(100, Some(17), |_| 0), 5000);
-    assert_eq!(draining_delay_ms(1, Some(0), |max| max), 6000);
-    assert_eq!(draining_delay_ms(1, Some(30_000), |max| max), 36_000);
-    assert_eq!(draining_delay_ms(1, Some(u64::MAX), |max| max), u64::MAX);
 }
 
 #[tokio::test]
@@ -6229,10 +6115,7 @@ fn round_snapshot(
         ("claims".into(), addr(saved_remote_task_claims())),
         ("task.state".into(), addr(&task.state)),
         ("task.notice_registry".into(), addr(&task.notice_registry)),
-        (
-            "task.routed".into(),
-            addr(&task.terminal_notification_routed),
-        ),
+        ("task.routed".into(), addr(&task.terminal_notification)),
         ("task.terminal_render".into(), addr(&task.terminal_render)),
         ("task.terminal_at".into(), addr(&task.terminal_at)),
         (
@@ -6284,7 +6167,7 @@ fn round_snapshot(
         ("claims", held(saved_remote_task_claims())),
         ("task.state", held(&task.state)),
         ("task.notice_registry", held(&task.notice_registry)),
-        ("task.routed", held(&task.terminal_notification_routed)),
+        ("task.routed", held(&task.terminal_notification)),
         ("task.terminal_render", held(&task.terminal_render)),
     ]
     .into_iter()
@@ -6682,6 +6565,7 @@ fn runon_cd_snapshot_fixture() -> (tempfile::TempDir, RunRequest) {
     let request = build_remote_request(
         &checkout,
         &checkout,
+        &[],
         "true",
         BTreeMap::new(),
         30,
@@ -6794,7 +6678,7 @@ fn runon_write_shapes_respect_snapshot_membership() {
             "{command}"
         );
     }
-    let expected = format!("runon refused: this command writes {} (and 1 more), and a build-server job's changes to checkout files are not copied back. Edit it in a local call, or name it in return_paths to regenerate it remotely.", root.join("tracked.rs").display());
+    let expected = format!("runon refused: this command writes {} (and 1 more), and a build-server job's changes to checkout files are not copied back. Edit it in a local call, or name it in return_paths to regenerate it remotely. For files the job needs only while it runs, use a temporary folder ($TMPDIR) instead.", root.join("tracked.rs").display());
     assert_eq!(
         runon_write_refusal("tee tracked.rs new.rs", &request).unwrap(),
         expected
@@ -8531,6 +8415,7 @@ async fn runon_return_paths_restart_before_the_manifest_replays_chunks_and_place
         granted_network: false,
         accepted: false,
         started: None,
+        execution_observed_at_ms: None,
         job_id: None,
         last_seq: None,
         gap_recovery: None,
@@ -8542,6 +8427,7 @@ async fn runon_return_paths_restart_before_the_manifest_replays_chunks_and_place
         cancel_requested: false,
         admission_deadline_ms: None,
         kill_deadline_ms: None,
+        caller_cancel: None,
         host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,

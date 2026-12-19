@@ -1,0 +1,9 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "note": "Adds HLSL (.hlsl, .hlsli) as a downloadable grammar. Language identification and parser routing change only for HLSL files, which the search fixtures do not contain, so every query must keep the reference ranking and result order."
+}

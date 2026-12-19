@@ -65,17 +65,36 @@ pub(super) fn encode_checked(
     file: &FileResolution,
     guard: Option<&super::refresh_memory::RefreshMemory>,
 ) -> Result<Vec<u8>, super::refresh_memory::RefreshStop> {
-    Ok(strings::encode(&encode_expanded(file, guard)?))
+    encode_with_sites(file, &file.sites, &file.site_dependencies, guard)
+}
+
+/// Encodes new method-call site results without copying the unchanged rows,
+/// binding, or dispatch data from the earlier resolution.
+pub(super) fn encode_with_sites(
+    file: &FileResolution,
+    sites: &[SiteResolution],
+    dependencies: &BTreeSet<String>,
+    guard: Option<&super::refresh_memory::RefreshMemory>,
+) -> Result<Vec<u8>, super::refresh_memory::RefreshStop> {
+    Ok(strings::encode(&encode_expanded(
+        file,
+        sites,
+        dependencies,
+        guard,
+    )?))
 }
 
 /// The string table in the format used by older builds, without a magic header.
 #[cfg(test)]
 pub(crate) fn encode_legacy(file: &FileResolution) -> Vec<u8> {
-    encode_expanded(file, None).expect("an unguarded fragment cannot stop")
+    encode_expanded(file, &file.sites, &file.site_dependencies, None)
+        .expect("an unguarded fragment cannot stop")
 }
 
 fn encode_expanded(
     file: &FileResolution,
+    sites: &[SiteResolution],
+    dependencies: &BTreeSet<String>,
     guard: Option<&super::refresh_memory::RefreshMemory>,
 ) -> Result<Vec<u8>, super::refresh_memory::RefreshStop> {
     use super::refresh_memory::RefreshChecks;
@@ -105,8 +124,8 @@ fn encode_expanded(
     let mut answers = Vec::new();
     let mut by_value = HashMap::<&Resolution, usize>::new();
     let mut by_pointer = HashMap::new();
-    let mut site_answers = Vec::with_capacity(file.sites.len());
-    for kept in &file.sites {
+    let mut site_answers = Vec::with_capacity(sites.len());
+    for kept in sites {
         guard.site()?;
         // A memoized answer can be wide; hash its contents only the first
         // time we see its pointer, but also merge equal non-memoized answers.
@@ -144,8 +163,8 @@ fn encode_expanded(
         out.usize(resolution.external);
         out.usize(resolution.dynamic);
     }
-    out.usize(file.sites.len());
-    for (kept, index) in file.sites.iter().zip(site_answers) {
+    out.usize(sites.len());
+    for (kept, index) in sites.iter().zip(site_answers) {
         let site = &kept.site;
         out.u32(site.ordinal);
         out.opt_str(site.caller.as_deref());
@@ -155,8 +174,8 @@ fn encode_expanded(
         out.bool(site.dynamic);
         out.usize(index);
     }
-    out.usize(file.site_dependencies.len());
-    for key in &file.site_dependencies {
+    out.usize(dependencies.len());
+    for key in dependencies {
         out.str(key);
     }
     Ok(out.finish())

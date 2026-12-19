@@ -179,8 +179,12 @@ fn open_error(error: io::Error) -> ReadExactRefusal {
     }
 }
 
-fn open_contents(root: &Path, target: &Path) -> Result<File, ReadExactRefusal> {
-    aft_base::no_follow_file::open_contents(root, target).map_err(Into::into)
+fn open_contents(_root: &Path, target: &Path) -> Result<File, ReadExactRefusal> {
+    #[cfg(windows)]
+    let result = aft_base::no_follow_file::open_observed_contents(target);
+    #[cfg(not(windows))]
+    let result = aft_base::no_follow_file::open_contents(_root, target);
+    result.map_err(Into::into)
 }
 
 #[doc(hidden)]

@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import type { HostEvent } from "../../harness/event-stream.js";
 import {
   assertBashAftExecutionIdentity,
+  assertBashDeadTransportReadRequest,
   assertBashDeadTransportRefusal,
   assertBashExecutionPathIdentity,
   assertConfigDenyHidesTool,
@@ -102,6 +103,27 @@ describe("bash OpenCode 2 scenarios", () => {
       }
     }
   });
+
+  test.each(["complete", "incomplete"])(
+    "changed-files %s fixture arms the extended watcher marker wait",
+    async (kind) => {
+      const project = await mkdtemp(join(tmpdir(), "aft-bash-changed-files-"));
+      try {
+        const gitDir = join(project, ".git");
+        await mkdir(gitDir);
+        await extension.beforeScenario?.({
+          scenario: scenario(`bash/T6/bash-changed-files/${kind}`),
+          project_root: project,
+          run_root: project,
+          forensic_dir: project,
+          host_generation: "v2",
+        });
+        expect(existsSync(join(gitDir, "aft-test-extended-bash-marker-wait"))).toBe(true);
+      } finally {
+        await rm(project, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe("bash abort ordering", () => {
@@ -278,6 +300,33 @@ describe("the break-glass ask belongs to the path that can prove the command was
     expect(() =>
       assertBashExecutionPathIdentity(unrecorded, { resultText: refusal, events: [] }),
     ).toThrow("n/a:<reason>");
+  });
+});
+
+describe("a refusing row refused because the bash request was sent", () => {
+  test("passes once the transport-dead stand-in has read the bash request", () => {
+    for (const id of ["bash/T3/fallback_ask_allow", "bash/T3/fallback_ask_deny"]) {
+      expect(() =>
+        assertBashDeadTransportReadRequest(scenario(id), ["configure", "version", "bash"]),
+      ).not.toThrow();
+    }
+  });
+
+  test("a refusal that followed only the bridge's own traffic proves nothing about bash", () => {
+    for (const id of ["bash/T3/fallback_ask_allow", "bash/T3/fallback_ask_deny"]) {
+      expect(() =>
+        assertBashDeadTransportReadRequest(scenario(id), ["configure", "bash_drain_completions"]),
+      ).toThrow("never read a bash request");
+      expect(() => assertBashDeadTransportReadRequest(scenario(id), [])).toThrow(
+        "never read a bash request",
+      );
+    }
+  });
+
+  test("says nothing about rows that do not declare a refusal", () => {
+    for (const id of ["bash/T3/fallback_config_deny", "bash/T3/loop_ask_allow"]) {
+      expect(() => assertBashDeadTransportReadRequest(scenario(id), [])).not.toThrow();
+    }
   });
 });
 

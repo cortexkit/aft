@@ -25,7 +25,7 @@ fn local_secret_registration_preserves_native_host_and_refused_plans() {
     let bundle = root.path().join("ca.pem");
     std::fs::write(&bundle, "test CA").unwrap();
     let bundle = bundle.canonicalize().unwrap();
-    for mode in [SandboxMode::Strict, SandboxMode::Relaxed, SandboxMode::Off] {
+    for mode in [SandboxMode::Strict, SandboxMode::Standard, SandboxMode::Off] {
         let mut profile = SandboxProfile::build(
             vec![],
             vec![],
@@ -67,7 +67,10 @@ fn local_secret_registration_preserves_native_host_and_refused_plans() {
     }
     for mut plan in [
         SpawnPlan::Unsandboxed,
-        SpawnPlan::RelaxedUnenforced,
+        SpawnPlan::Unenforced {
+            mode: SandboxMode::Standard,
+            worker_gh_fence: false,
+        },
         SpawnPlan::Host {
             shell_path: PathBuf::from("/bin/sh"),
             environment: ChildEnvironment::new(),

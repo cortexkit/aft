@@ -1,0 +1,54 @@
+running 223 tests
+....................................................................................... 87/223
+successes:
+
+---- family::tests::pinned_wire_families_agree stdout ----
+served: compared 42 rows
+{SUCCESS_OUTPUT}
+
+successes:
+    family::tests::pinned_wire_families_agree
+
+test result: ok. 223 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.22s
+
+running 1462 tests
+....................................................................................... 87/1462
+successes:
+
+---- store_reads::tests::concurrent_readers_share_one_load stdout ----
+readers shared one load
+
+successes:
+    store_reads::tests::concurrent_readers_share_one_load
+
+failures:
+
+---- store_actor::differential::warm::startup_shapes::startup_request_shape_warm_spends_its_budget_on_the_newest_idle_heads stdout ----
+
+thread 'store_actor::differential::warm::startup_shapes::startup_request_shape_warm_spends_its_budget_on_the_newest_idle_heads' (22917) panicked at crates/broca-module/src/store_actor/differential/warm/startup_shapes.rs:83:9:
+expected one warm-pass summary, got [{EVENTS}]
+
+failures:
+    store_actor::differential::warm::startup_shapes::startup_request_shape_warm_spends_its_budget_on_the_newest_idle_heads
+
+test result: FAILED. 1448 passed; 1 failed; 13 ignored; 0 measured; 0 filtered out; finished in 28.61s
+
+error: test failed, to rerun pass `-p broca-module --lib`
+
+running 143 tests
+successes:
+
+---- account_routing::tests::transport_reopens_after_the_open_task_panics stdout ----
+
+thread 'open_task' (24017) panicked at account_routing_transport_tests.rs:255:9:
+route opener panicked
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+successes:
+    account_routing::tests::transport_reopens_after_the_open_task_panics
+
+test result: ok. 143 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+
+error: 1 target failed:
+    `-p broca-module --lib`
+lib/bin executed=1814 ignored=13 excluded=0 binaries=3

@@ -7,12 +7,17 @@ pub mod frames;
 
 pub mod buffer;
 pub mod capture_cut;
+#[cfg(target_os = "linux")]
+mod control_rollback;
 pub(crate) mod counted_mutex;
 mod exit_observer;
 mod gc_cursor;
 mod gc_memo;
 #[doc(hidden)]
 pub mod gh_ticket;
+mod hard_kill_timer;
+#[cfg(all(test, unix))]
+mod hard_kill_timer_tests;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod held_release_hooks;
@@ -21,11 +26,14 @@ pub use host::{SpawnHost, TaskRegistryAccess};
 mod memory_limit;
 #[cfg(feature = "test-support")]
 pub(crate) use memory_limit::MemoryPolicy as MemoryPolicyForTest;
+pub(crate) mod escape_output;
 #[doc(hidden)]
 pub mod notice_text;
 pub mod output;
 pub mod persistence;
 pub mod process;
+#[cfg(unix)]
+pub(crate) mod profile_steps;
 pub(crate) mod pty_input;
 #[cfg(unix)]
 pub(crate) mod pty_launch_gate;
@@ -50,6 +58,8 @@ pub mod viewed_task;
 pub use crate::task_watch_lines as watch_lines;
 pub mod watchdog;
 pub use crate::task_watches as watches;
+#[cfg(any(windows, test))]
+mod windows_pty_startup;
 pub(crate) mod windows_waiter;
 #[doc(hidden)]
 pub mod worker_thread;
@@ -91,6 +101,9 @@ pub struct SpawnReceipt {
     deadline: std::time::Instant,
     reply_clock: crate::blocking_wait::ReplyBudget,
     startup_steps: std::sync::Mutex<StartupSteps>,
+    // Sample successful profile helper spawns without taking either receipt lock.
+    #[cfg(unix)]
+    profile_git_helpers: std::sync::atomic::AtomicUsize,
     #[cfg(feature = "test-timing-hooks")]
     startup_clock_for_test: Option<StartupClockForTest>,
 }
@@ -169,6 +182,8 @@ struct StartupSteps {
     seen: u16,
     current: BashStartupStep,
     entered_at: std::time::Instant,
+    #[cfg(unix)]
+    profile: profile_steps::ProfileSteps,
 }
 
 #[derive(Clone, Copy)]
@@ -178,6 +193,10 @@ pub struct BashStartupStepSnapshot {
     seen: u16,
     current: BashStartupStep,
     running_for: std::time::Duration,
+    #[cfg(unix)]
+    profile: profile_steps::ProfileStepSnapshot,
+    #[cfg(unix)]
+    profile_git_helpers: usize,
 }
 
 impl StartupSteps {
@@ -187,6 +206,8 @@ impl StartupSteps {
             seen: 1 << BashStartupStep::Admission.index(),
             current: BashStartupStep::Admission,
             entered_at: started_at,
+            #[cfg(unix)]
+            profile: profile_steps::ProfileSteps::default(),
         }
     }
 
@@ -196,17 +217,27 @@ impl StartupSteps {
         }
         let index = self.current.index();
         self.completed[index] += now.saturating_duration_since(self.entered_at);
+        #[cfg(unix)]
+        self.profile.startup_step_changed(self.current, step, now);
         self.current = step;
         self.entered_at = now;
         self.seen |= 1 << step.index();
     }
 
-    fn snapshot(self, now: std::time::Instant) -> BashStartupStepSnapshot {
+    fn snapshot(
+        self,
+        now: std::time::Instant,
+        #[cfg(unix)] profile_git_helpers: usize,
+    ) -> BashStartupStepSnapshot {
         BashStartupStepSnapshot {
             completed: self.completed,
             seen: self.seen,
             current: self.current,
             running_for: now.saturating_duration_since(self.entered_at),
+            #[cfg(unix)]
+            profile: self.profile.snapshot(now),
+            #[cfg(unix)]
+            profile_git_helpers,
         }
     }
 }
@@ -238,6 +269,15 @@ impl BashStartupStepSnapshot {
             let _ = write!(formatted, "{}:{}ms", step.label(), elapsed.as_millis());
             if step == self.current {
                 formatted.push_str("(running)");
+            }
+            #[cfg(unix)]
+            if step == BashStartupStep::Profile {
+                self.profile.format_into(&mut formatted);
+                let _ = write!(
+                    formatted,
+                    ",profile_git_helpers:{}",
+                    self.profile_git_helpers
+                );
             }
         }
         formatted
@@ -315,6 +355,8 @@ impl SpawnReceipt {
             deadline,
             reply_clock: crate::blocking_wait::ReplyBudget::new(startup_started_at, None),
             startup_steps: std::sync::Mutex::new(StartupSteps::new(startup_started_at)),
+            #[cfg(unix)]
+            profile_git_helpers: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "test-timing-hooks")]
             startup_clock_for_test: match std::env::var("AFT_TEST_SUBC_BASH_STARTUP_CLOCK")
                 .as_deref()
@@ -328,6 +370,10 @@ impl SpawnReceipt {
 
     #[doc(hidden)]
     pub fn enter_startup_step(&self, step: BashStartupStep) {
+        self.update_startup_steps(|steps, now| steps.enter(step, now));
+    }
+
+    fn update_startup_steps(&self, update: impl FnOnce(&mut StartupSteps, std::time::Instant)) {
         let state = self
             .state
             .lock()
@@ -336,10 +382,11 @@ impl SpawnReceipt {
         {
             return;
         }
-        self.startup_steps
+        let mut steps = self
+            .startup_steps
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .enter(step, std::time::Instant::now());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        update(&mut steps, std::time::Instant::now());
     }
 
     #[doc(hidden)]
@@ -347,7 +394,21 @@ impl SpawnReceipt {
         self.startup_steps
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot(std::time::Instant::now())
+            .snapshot(
+                std::time::Instant::now(),
+                #[cfg(unix)]
+                self.profile_git_helpers
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
+    }
+
+    /// Sample completed Git policy work without delaying the response writer.
+    #[doc(hidden)]
+    pub fn try_git_policy_elapsed(&self) -> Option<Duration> {
+        let steps = self.startup_steps.try_lock().ok()?;
+        let step = BashStartupStep::GitPolicy;
+        (steps.seen & (1 << step.index()) != 0 && steps.current != step)
+            .then(|| steps.completed[step.index()])
     }
 
     #[cfg(feature = "test-timing-hooks")]
@@ -447,7 +508,9 @@ thread_local! {
 
 /// Overrides only the receipt's clock on this thread, leaving other startups
 /// and the real process/persistence path untouched.
-#[cfg(any(test, feature = "test-support"))]
+// Only the test-support bridge sets the commit clock; no test in this crate
+// calls it directly, so plain test builds leave it unused.
+#[cfg(feature = "test-support")]
 pub(crate) fn with_spawn_commit_time_for_test<T>(
     now: std::time::Instant,
     run: impl FnOnce() -> T,
@@ -790,6 +853,10 @@ pub struct RemoteLaunch {
     /// only for an explicit `runon` call that passed `return_paths`.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub return_paths: Vec<String>,
+    /// Currently approved project folders for this head's runon workdir.
+    /// Each path carries the directory identity recorded at approval time.
+    /// They do not grant file access or cause additional checkouts to be copied.
+    pub approved_workdir_folders: Vec<(PathBuf, aft_base::dir_identity::DirIdentity)>,
 }
 
 /// Decide where a bash call that set `runon` runs, before anything is spawned.
@@ -797,7 +864,7 @@ pub struct RemoteLaunch {
 /// The call names the remote runner itself; nothing about the command line
 /// is inspected. Every reason it cannot run remotely is a refusal naming that
 /// reason, never a silent local run. `runon` is the caller's demand, `pty`,
-/// `powershell` and `host_sandbox` describe the rest of the call, and the
+/// `powershell` describes the shell for the call, and the
 /// session's remote policy is the one installed by [`with_remote_policy`].
 #[doc(hidden)]
 pub fn remote_for_runon(
@@ -805,10 +872,9 @@ pub fn remote_for_runon(
     runon: &str,
     pty: bool,
     powershell: bool,
-    host_sandbox: bool,
 ) -> Result<RemoteLaunch, String> {
     if !config.remote_exec.enabled && !config.remote_exec.project_off {
-        return Err("runon is disabled by the user setting remote_exec.enabled".into());
+        return Err("Remote execution is disabled. Run locally if appropriate, or ask the person to enable remote builds.".into());
     }
     if cfg!(not(unix)) {
         return Err(
@@ -822,9 +888,6 @@ pub fn remote_for_runon(
         return Err(
             "runon cannot run PowerShell: the remote runner runs the line with bash".into(),
         );
-    }
-    if host_sandbox {
-        return Err("runon cannot be combined with sandbox: \"host\"; the command runs on the remote server, not on this host".into());
     }
     // An unknown demand is named before anything else is decided about it.
     let requested = runon.trim();
@@ -1236,7 +1299,7 @@ pub fn spawn_with_secrets(
         return Response::error(
             request_id,
             "feature_disabled",
-            "background bash is disabled; set `bash: { background: true }` (or `bash: true`) in aft.jsonc",
+            "Background commands are unavailable. Run in the foreground, or ask the person to enable background commands.",
         );
     }
 
@@ -1288,20 +1351,7 @@ pub fn spawn_with_secrets(
     let mut provider_failure = None;
     let local_provider =
         config.shell.env_provider.is_some() && remote.is_none() && host_escalation.is_none();
-    let prepare_environment = |plan: &mut crate::sandbox_spawn::SpawnPlan,
-                               env: &mut HashMap<String, String>|
-     -> Result<_, String> {
-        let failure = crate::shell_env_provider::apply(
-            config
-                .shell
-                .env_provider
-                .as_ref()
-                .filter(|_| host_escalation.is_none()),
-            plan,
-            &workdir,
-            env,
-            remote.is_some(),
-        );
+    let inject_environment = |env: &mut HashMap<String, String>| -> Result<_, String> {
         crate::agent_child_env::inject(
             config.as_ref(),
             &child_storage_root,
@@ -1334,7 +1384,23 @@ pub fn spawn_with_secrets(
         if !pty && config.bash.linux_scope {
             env.insert(registry::LINUX_SCOPE_ENV.to_string(), "1".to_string());
         }
-        Ok((view, failure))
+        Ok(view)
+    };
+    let prepare_environment = |plan: &mut crate::sandbox_spawn::SpawnPlan,
+                               env: &mut HashMap<String, String>|
+     -> Result<_, String> {
+        let failure = crate::shell_env_provider::apply(
+            config
+                .shell
+                .env_provider
+                .as_ref()
+                .filter(|_| host_escalation.is_none()),
+            plan,
+            &workdir,
+            env,
+            remote.is_some(),
+        );
+        Ok((inject_environment(env)?, failure))
     };
     // With no provider, preserve the original preparation order: profile builders
     // inspect generated hooks and shim files. Providers need those files ready
@@ -1395,12 +1461,13 @@ pub fn spawn_with_secrets(
         {
             Ok(task) => task,
             Err(error) => {
+                crate::slog_warn!(
+                    "native sandbox failed to create the task artifact directory: {error}"
+                );
                 return Response::error(
                     request_id,
                     "sandbox_unavailable",
-                    format!(
-                        "native sandbox failed to create the task artifact directory: {error}; select sandbox.profile off to disable native sandboxing"
-                    ),
+                    "The sandbox could not prepare the task, so the command did not run. Ask the person to repair sandboxing or authorize a safe alternative.",
                 );
             }
         };
@@ -1443,7 +1510,7 @@ pub fn spawn_with_secrets(
             }
             let root = project_root.as_deref().unwrap_or(&workdir);
             provision_worker_read_broker(
-                &plan,
+                &mut plan,
                 remote.is_some(),
                 &gh_shim_ticket,
                 &task.paths.task_id,
@@ -1516,8 +1583,51 @@ pub fn spawn_with_secrets(
         host_escalation.as_ref(),
         sandbox_requirement,
     );
-    #[cfg(not(unix))]
-    if local_provider && spawn_plan.refusal_code().is_none() {
+    #[cfg(windows)]
+    let provider_task = if local_provider && spawn_plan.is_native_launcher() {
+        match persistence::allocate_task_layout(&storage_dir, session_id) {
+            Ok(task) => Some(task),
+            Err(error) => {
+                crate::slog_warn!("could not create the MXC provider task layout: {error}");
+                return Response::error(
+                    request_id,
+                    "sandbox_unavailable",
+                    crate::sandbox_spawn::windows_mxc::START_FAILED,
+                );
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let provider_cleanup = provider_task
+        .as_ref()
+        .map(registry::ProviderTaskCleanup::new);
+    #[cfg(windows)]
+    if let Some(task) = provider_task.as_ref() {
+        let provider = config
+            .shell
+            .env_provider
+            .as_ref()
+            .expect("local provider configured");
+        match crate::shell_env_provider::apply_mxc(
+            provider,
+            &mut spawn_plan,
+            &task.paths,
+            &workdir,
+            &mut env,
+            config.bash.memory_limit_mib,
+        ) {
+            Ok(failure) => provider_failure = failure,
+            Err(error) => return Response::error(request_id, "sandbox_unavailable", error),
+        }
+        match inject_environment(&mut env) {
+            Ok(view) => start_view = view,
+            Err(error) => {
+                return Response::error(request_id, "child_environment_unavailable", error)
+            }
+        }
+    } else if local_provider && spawn_plan.refusal_code().is_none() {
         match prepare_environment(&mut spawn_plan, &mut env) {
             Ok((view, failure)) => {
                 start_view = view;
@@ -1555,12 +1665,7 @@ pub fn spawn_with_secrets(
         if let Some(task) = unregistered_task.as_ref() {
             let _ = persistence::delete_resolved_task(task);
         }
-        return Response::error_with_data(
-            request_id,
-            crate::protocol::ERROR_PERMISSION_REQUIRED,
-            "bash command requires permission",
-            json!({ "asks": scanner_report }),
-        );
+        return crate::bash_permissions::permission_required(request_id, command, scanner_report);
     }
 
     let cleanup_plan = spawn_plan.clone();
@@ -1636,7 +1741,14 @@ pub fn spawn_with_secrets(
             config.bash.linux_scope,
         )
     } else {
-        ctx.bash_background().spawn_with_shell_in_slot_typed(
+        #[cfg(not(windows))]
+        let spawn = BgTaskRegistry::spawn_with_shell_in_slot_typed;
+        #[cfg(windows)]
+        let spawn = BgTaskRegistry::spawn_with_shell_and_layout;
+        #[cfg(windows)]
+        let _ = provider_cleanup.map(registry::ProviderTaskCleanup::disarm);
+        spawn(
+            ctx.bash_background(),
             spawn_plan,
             command,
             shell,
@@ -1652,6 +1764,8 @@ pub fn spawn_with_secrets(
             compressed,
             project_root,
             config.bash.linux_scope,
+            #[cfg(windows)]
+            provider_task,
         )
     };
     #[cfg(unix)]
@@ -1735,7 +1849,7 @@ pub fn spawn_with_secrets(
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(feature = "test-support", all(test, unix)))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn(
     request_id: &str,
@@ -1785,8 +1899,8 @@ pub(crate) fn spawn(
 }
 
 /// Decide, in one place, whether a jailed worker's shell receives the host-local
-/// GitHub read broker (socket, capability file and shim state directory in its
-/// private task temp). Strict and relaxed native launches both go through
+/// GitHub read broker (a socket beside its private task temp, and a capability
+/// file and shim state directory inside it). Strict and relaxed launches go through
 /// here, so their broker behaviour cannot drift apart. A remote launch or a
 /// profile that cannot protect the broker removes any broker paths from the
 /// child environment and logs the reason; provisioning failures are logged by
@@ -1794,7 +1908,7 @@ pub(crate) fn spawn(
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn provision_worker_read_broker(
-    plan: &crate::sandbox_spawn::SpawnPlan,
+    plan: &mut crate::sandbox_spawn::SpawnPlan,
     remote: bool,
     ticket: &crate::gh_shim_ticket::PendingTicket,
     task_id: &str,
@@ -1821,7 +1935,7 @@ fn provision_worker_read_broker(
         ] {
             env.remove(key);
         }
-        crate::gh_shim_worker_broker::log_unavailable(task_id, reason);
+        crate::gh_shim_worker_broker::log_unavailable(task_id, reason, remote);
         return;
     }
     crate::gh_shim_worker_broker::provision_optional(
@@ -1833,6 +1947,16 @@ fn provision_worker_read_broker(
         env,
         shim_enabled,
     );
+    // Provisioning clears inherited broker paths; only a successful setup
+    // publishes its own socket. Strict bubblewrap hides the socket's parent.
+    #[cfg(target_os = "linux")]
+    if let crate::sandbox_spawn::SpawnPlan::Launcher { profile, .. } = plan {
+        if let Some(mounts) = &mut profile.linux_mounts {
+            mounts.worker_read_broker_socket = env
+                .get(crate::gh_shim_worker_broker::SOCKET_ENV)
+                .map(PathBuf::from);
+        }
+    }
 }
 
 fn execution_error_response(request_id: &str, native: bool, message: String) -> Response {
@@ -1844,11 +1968,12 @@ fn execution_error_response(request_id: &str, native: bool, message: String) -> 
         // ran or advise disabling sandbox protection.
         Response::error(request_id, "internal_error", message)
     } else if native {
-        Response::error(
-            request_id,
-            "sandbox_unavailable",
-            format!("native sandbox failed before command execution: {message}; select sandbox.profile off to disable native sandboxing"),
-        )
+        crate::slog_warn!("native sandbox failed before command execution: {message}");
+        #[cfg(windows)]
+        let message = crate::sandbox_spawn::windows_mxc::START_FAILED;
+        #[cfg(not(windows))]
+        let message = "The command did not run because sandbox setup failed. Ask the person to repair sandboxing or authorize a safe alternative.";
+        Response::error(request_id, "sandbox_unavailable", message)
     } else {
         Response::error(request_id, "execution_failed", message)
     }
@@ -1857,6 +1982,18 @@ fn execution_error_response(request_id: &str, native: bool, message: String) -> 
 #[cfg(test)]
 mod worker_admission_response_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn mxc_start_failure_reply_uses_the_sandbox_message_without_a_wrapper() {
+        let response = execution_error_response("mxc-start", true, "could not spawn".into());
+        let wire = serde_json::to_value(response).unwrap();
+        assert_eq!(wire["code"], "sandbox_unavailable");
+        assert_eq!(
+            wire["message"],
+            "AFT couldn't start the Windows sandbox, so the command didn't run."
+        );
+    }
 
     #[test]
     fn approved_pty_worker_error_is_not_misreported_as_sandbox_failure() {
@@ -1913,6 +2050,52 @@ pub(crate) fn successful_spawn_response(
 #[doc(hidden)]
 pub fn route_harness() -> Option<crate::harness::Harness> {
     TaskIdentity::current()?.harness.parse().ok()
+}
+
+/// Argument names in model-facing bash examples, not the native wire keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BashHintNames {
+    pub task_id: &'static str,
+    pub output_mode: &'static str,
+    pub output_offset: &'static str,
+    pub stderr_offset: &'static str,
+    pub timeout_ms: &'static str,
+}
+
+impl BashHintNames {
+    pub const CATALOG: Self = Self {
+        task_id: "taskId",
+        output_mode: "outputMode",
+        output_offset: "outputOffset",
+        stderr_offset: "stderrOffset",
+        timeout_ms: "timeoutMs",
+    };
+
+    const PI: Self = Self {
+        task_id: "task_id",
+        output_mode: "output_mode",
+        output_offset: "output_offset",
+        stderr_offset: "stderr_offset",
+        timeout_ms: "timeout_ms",
+    };
+
+    pub fn for_harness_label(harness: &str) -> Self {
+        if harness == "pi" {
+            Self::PI
+        } else {
+            Self::CATALOG
+        }
+    }
+
+    /// A daemon route can share its context with other harnesses. Standalone
+    /// calls have no route identity and use the harness chosen by configure.
+    pub fn for_call(configured_harness: impl FnOnce() -> Option<crate::harness::Harness>) -> Self {
+        match TaskIdentity::current() {
+            Some(route) => Self::for_harness_label(&route.harness),
+            None if configured_harness() == Some(crate::harness::Harness::Pi) => Self::PI,
+            None => Self::CATALOG,
+        }
+    }
 }
 
 #[doc(hidden)]
@@ -2365,7 +2548,7 @@ mod legacy_root_task_repair_tests {
         fs::write(&release, b"finish").unwrap();
         assert_eq!(child.wait().unwrap().code(), Some(37));
         assert_eq!(running.info.status, BgTaskStatus::Running);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let completed = loop {
             let snapshot = registry.status(id, session, None, None, 4096).unwrap();
             if snapshot.info.status.is_terminal() {

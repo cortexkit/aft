@@ -81,10 +81,14 @@ describe("Pi aft_inspect surface", () => {
     expect(renderInspectTerminal(terminal, "FRESH\nfresh result body")).toBe(
       "FRESH\nfresh result body",
     );
+    expect(renderInspectTerminal(terminal, "FRESH")).toBe("FRESH");
     const partial = parseInspectTerminal({ ...freshTerminal(), terminal: "PARTIAL" })!;
     const serverText =
       "PARTIAL — diagnostics unknown: rust-analyzer is still checking (1 file); retry aft_inspect.\nscope: 1 root, 1 file";
     expect(renderInspectTerminal(partial, serverText)).toBe(serverText);
+    const newText =
+      "PARTIAL: Rust wasn't checked for errors (the Rust checker was busy).\n\nNot checked:\n- Rust errors: 1 file; the Rust checker was busy. Retry in about a minute.";
+    expect(renderInspectTerminal(partial, newText)).toBe(newText);
   });
   test("heads unknown diagnostics PARTIAL, never FRESH, and keeps repeated phases out of text", () => {
     const phases = [

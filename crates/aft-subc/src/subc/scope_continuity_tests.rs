@@ -77,7 +77,7 @@ impl Fixture {
             control,
             executor,
             Duration::from_millis(80),
-            move || work_scopes(source_executor.clone(), watched_runs.clone()),
+            erase_scope_source(move || work_scopes(source_executor.clone(), watched_runs.clone())),
             Some(crate::subc::speech_startup::Readiness::from_started_service_for_test(speech)),
             Some(runs),
             grant_sweep,

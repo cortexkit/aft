@@ -23,12 +23,9 @@ const EXTENDED_MARKER_WAIT_FILE: &str = ".git/aft-test-extended-bash-marker-wait
 // Shared by both Git queries, including process startup and pipe collection.
 const GIT_CAPTURE_LIMIT: Duration = Duration::from_secs(1);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
-    /// Lets a correctness test give the git before-image capture an ample
-    /// budget on its own thread, so a loaded runner's slow git startup cannot
-    /// turn the result into the over-budget path the test is not about.
-    pub(crate) static TEST_GIT_CAPTURE_BUDGET: std::cell::Cell<Option<Duration>> =
+    static TEST_GIT_CAPTURE_BUDGET: std::cell::Cell<Option<Duration>> =
         const { std::cell::Cell::new(None) };
 }
 const HEADER: &str =
@@ -274,6 +271,9 @@ pub struct Capture {
     /// deadline behaviour set an explicit call deadline instead.
     #[cfg(test)]
     render_time_for_test: Duration,
+    /// Bounds the native ordering test without testing production latency.
+    #[cfg(test)]
+    flush_time_for_test: Duration,
 }
 #[derive(Debug)]
 struct GitStart {
@@ -485,6 +485,8 @@ impl Capture {
             diff_delay_for_test: Duration::ZERO,
             #[cfg(test)]
             render_time_for_test: MAX_RENDER_TIME,
+            #[cfg(test)]
+            flush_time_for_test: crate::watcher_backend::flush::BASH_FLUSH_LIMIT,
         })
     }
     #[doc(hidden)]
@@ -502,6 +504,21 @@ impl Capture {
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) fn finished_without_worktree_changes(&self, checkout: &Path) -> bool {
+        // Use the watcher's completed report as evidence, not as the runner's
+        // file list. It excludes Git internals (including index stat refreshes),
+        // agent-tool folders, node_modules, any target component, gitignored
+        // paths even when tracked, and permission-only changes.
+        self.root == checkout
+            && self.mode != BashChangedFiles::Off
+            && self.report.get().is_some_and(|report| {
+                report.files.is_empty()
+                    && report.incomplete.is_empty()
+                    && report.changed_files_list_envelope.reason.is_none()
+            })
+    }
+
     pub(crate) fn finish(&self) -> &Report {
         self.report.get_or_init(|| {
             let started = Instant::now();
@@ -517,7 +534,10 @@ impl Capture {
             let cap_to_reply =
                 |deadline| reply_deadline.map_or(deadline, |call| call.min(deadline));
             let deadline = cap_to_reply(started + render_time);
+            #[cfg(not(test))]
             let flush_limit = crate::watcher_backend::flush::BASH_FLUSH_LIMIT;
+            #[cfg(test)]
+            let flush_limit = self.flush_time_for_test;
             let flush_deadline = deadline.min(started + flush_limit);
             #[cfg(all(unix, feature = "test-hooks"))]
             let flush_deadline = if self.extend_marker_wait_for_test {
@@ -1024,10 +1044,8 @@ impl GitStart {
             .filter(|value| *value <= 30_000)
             .map(Duration::from_millis)
             .unwrap_or(budget);
-        #[cfg(test)]
-        let budget = TEST_GIT_CAPTURE_BUDGET
-            .with(|slot| slot.get())
-            .unwrap_or(budget);
+        #[cfg(any(test, feature = "test-support"))]
+        let budget = TEST_GIT_CAPTURE_BUDGET.get().unwrap_or(budget);
         Self::read_with_git(root, budget, |directory, args, deadline| {
             crate::git_revision::bounded_git_bytes(directory, args, deadline, MAX_REPORT_BYTES)
         })

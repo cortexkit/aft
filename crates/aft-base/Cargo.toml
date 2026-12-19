@@ -1,6 +1,6 @@
 [package]
 name = "aft-base"
-version = "0.69.0"
+version = "0.74.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -19,8 +19,7 @@ test-timing-hooks = []
 secret-test-fake = []
 
 [dependencies]
-aft-store = { path = "../aft-store", version = "0.69.0" }
-secret-rules = { path = "../secret-rules", version = "0.69.0", package = "aft-secret-rules" }
+aft-store = { path = "../aft-store", version = "0.74.0" }
 log = "0.4"
 env_logger = "0.11"
 serde = { version = "1", features = ["derive"] }
@@ -33,47 +32,32 @@ getrandom = { version = "0.3", features = ["std"] }
 crc32fast = { version = "1", optional = true }
 ignore = "0.4"
 regex = "1"
-toml = { version = "0.8", default-features = false, features = ["parse"] }
+regex-automata = { version = "0.4", default-features = false, features = ["meta"] }
 sha2 = { version = "0.10", features = ["compress"] }
 blake3 = "1"
 tempfile = "3"
 filetime = { version = "0.2", optional = true }
 rusqlite = { version = "0.43", features = ["bundled", "backup", "trace", "functions"] }
 zeroize = "1"
-hpke = { version = "0.11", default-features = false, features = ["alloc", "x25519"] }
-# HPKE disables the Dalek defaults; erase temporary private keys.
-x25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
 bytes = "1"
-http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
-hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
-tokio-rustls.workspace = true
 tokio-util = { version = "0.7", features = ["io"] }
-futures-util = "0.3"
-async-compression = { version = "0.4", features = ["tokio", "gzip", "zlib", "brotli"] }
-rcgen = "0.13"
 cortexkit-paths = "0.1"
 cortexkit-store-types = "=0.2.2"
 glob = "0.3"
 which = "7"
 url = "2"
-base64 = "0.22"
 memchr = "2"
 rayon = "1"
 reqwest.workspace = true
-tower-layer = "0.3"
-tower-service = "0.3"
 rustls.workspace = true
 rustls-platform-verifier = "0.6"
-htmd = "0.5.4"
-markup5ever_rcdom = "0.38"
-cortexkit-role-tool-provider = "=0.15.26"
+cortexkit-role-tool-provider = "=0.15.35"
 schemars = "1"
-subc-protocol = "=0.39.2"
-subc-transport = { version = "=0.19.0", optional = true }
-subc-client-rs = ">=0.47.3, <0.48"
+subc-protocol = "=0.40.0"
+subc-transport = { version = "=0.20.0", optional = true }
+subc-client-rs = ">=0.49.1, <0.50"
 subc-jsonc = "=0.1.4"
-subc-os = { version = "=0.1.61", features = ["tokio"] }
+subc-os = { version = "=0.1.63", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros", "process"] }
 vt100 = "0.16"
 jsonc-parser = { version = "0.33", features = ["cst"] }
@@ -83,19 +67,15 @@ jsonc-parser = { version = "0.33", features = ["cst"] }
 rustc-demangle = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-tikv-jemallocator = { version = "=0.6.1", features = ["background_threads", "unprefixed_malloc_on_supported_platforms"] }
+tikv-jemallocator = { version = "=0.6.1", features = ["background_threads_runtime_support", "unprefixed_malloc_on_supported_platforms"] }
 tikv-jemalloc-ctl = { version = "=0.6.1", features = ["stats"] }
 tikv-jemalloc-sys = "=0.6.1"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-libproc = "0.14"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
-    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Ioctl",
@@ -103,16 +83,12 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
     "Win32_System_JobObjects",
-    "Win32_System_Pipes",
-    "Win32_NetworkManagement_IpHelper",
-    "Win32_Networking_WinSock",
     "Win32_UI_Shell",
 ] }
 
 [dev-dependencies]
 crc32fast = "1"
-flate2 = "1.1"
 tempfile = "3"
 filetime = "0.2"
-subc-transport = "=0.19.0"
+subc-transport = "=0.20.0"
 tokio = { version = "1", features = ["test-util"] }

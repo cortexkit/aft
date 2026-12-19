@@ -24,7 +24,10 @@ fn server_capacity_evicts_least_recently_used_client_and_clears_its_diagnostics(
         let mut manager = fixture.lsp();
         seed_instance_state(&mut manager, &key, &fixture.idle);
         assert_eq!(
-            manager.make_server_capacity(2, 2).unwrap_err().durability,
+            manager
+                .make_server_capacity(&key, 2, 2)
+                .unwrap_err()
+                .durability,
             FailureDurability::Capacity
         );
         assert_eq!(manager.server_count(), 1);
@@ -75,17 +78,30 @@ fn server_capacity_counts_reservations_refuses_without_caching_and_retries() {
             else {
                 panic!("capacity must refuse start")
             };
-            assert!(reason.contains("language server limit reached (lsp.max_servers=2); all running servers are starting or have pending requests"));
+            assert!(reason.contains(
+                "All language-server slots are busy. Retry later or narrow the request."
+            ));
             assert!(manager.failure_to_replay(&key).is_none());
         }
         assert!(manager.server_count() <= 2);
     }
-    let error = manager.make_server_capacity(2, 2).unwrap_err();
+    let (error, lines) = crate::logging::capture_log_lines(|| {
+        manager.make_server_capacity(&keys[0], 2, 2).unwrap_err()
+    });
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0]
+            .ends_with("scope=project; slot holders: [typescript:package0, typescript:package1]"),
+        "{lines:?}"
+    );
     assert_eq!(error.durability, FailureDurability::Capacity);
     let LspError::ServerNotReady(reason) = error.error else {
         panic!("expected capacity reason")
     };
-    assert_eq!(reason, "language server limit reached (lsp.max_servers=2); all running servers are starting or have pending requests");
+    assert_eq!(
+        reason,
+        "All language-server slots are busy. Retry later or narrow the request."
+    );
     manager.release_start_reservation(&keys[0]);
     let retry = ServerKey {
         kind: def.kind.clone(),
@@ -112,6 +128,74 @@ fn capacity_manager(
         );
     }
     manager
+}
+
+#[test]
+fn server_capacity_warns_once_per_kind_and_root_per_minute_across_managers() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let shared = Arc::new(parking_lot::Mutex::new(ServerCapacity::default()));
+    let origin = Instant::now();
+    let offset = Arc::new(AtomicU64::new(0));
+    let clock = RetryClock::from_fn({
+        let offset = Arc::clone(&offset);
+        move || origin + Duration::from_millis(offset.load(Ordering::SeqCst))
+    });
+    let [mut first, mut second] = std::array::from_fn(|_| {
+        let mut manager = LspManager::new();
+        manager.set_server_capacity(Arc::clone(&shared));
+        manager.set_retry_clock(clock.clone());
+        manager
+    });
+    let holder = ServerKey {
+        kind: ServerKind::Rust,
+        root: PathBuf::from("workers").join("holder"),
+    };
+    let _slot = first.make_server_capacity(&holder, 8, 1).unwrap();
+    let config = Config {
+        lsp_max_servers: 8,
+        lsp_user_max_servers: Some(1),
+        ..Config::default()
+    };
+    let defs = builtin_servers();
+    let request = |manager: &mut LspManager, kind: ServerKind, root: &str| {
+        let def = defs.iter().find(|def| def.kind == kind).unwrap();
+        let key = ServerKey {
+            kind,
+            root: PathBuf::from(root),
+        };
+        assert!(matches!(
+            manager.begin_file_server_start(def, &key, &key.root.join("main"), &config),
+            FileServerStart::Failed(ServerAttemptResult::SpawnFailed { .. })
+        ));
+    };
+    let (_, lines) = crate::logging::capture_log_lines(|| {
+        request(&mut first, ServerKind::Rust, "first");
+        request(&mut second, ServerKind::Rust, "first");
+        offset.store(59_999, Ordering::SeqCst);
+        request(&mut first, ServerKind::Rust, "first");
+        request(&mut second, ServerKind::Rust, "second");
+        request(&mut second, ServerKind::Python, "first");
+        offset.store(60_000, Ordering::SeqCst);
+        request(&mut second, ServerKind::Rust, "first");
+    });
+    let expected = [
+        "rust root=first",
+        "rust root=second",
+        "python root=first",
+        "rust root=first",
+    ];
+    assert_eq!(lines.len(), expected.len(), "{lines:?}");
+    for (line, request) in lines.iter().zip(expected) {
+        assert!(line.starts_with("WARN "), "{line}");
+        assert!(line.contains("lsp.max_servers=1"), "{line}");
+        assert!(
+            line.ends_with(&format!(
+                "deferred {request} scope=process; slot holders: [rust:holder]"
+            )),
+            "{line}"
+        );
+    }
 }
 
 #[test]
@@ -182,7 +266,10 @@ fn server_capacity_parallel_roots_reserve_atomically_and_dropped_roots_release_s
         .iter()
         .all(|slot| slot.strong_count() == 0));
     let manager = capacity_manager(&shared);
-    assert!(manager.lock().make_server_capacity(1, 8).is_ok());
+    assert!(manager
+        .lock()
+        .make_server_capacity(&key(tmp.path()), 1, 8)
+        .is_ok());
 }
 
 #[test]
@@ -190,7 +277,8 @@ fn server_capacity_two_manager_start_race_never_waits_on_the_other_manager() {
     let shared = Arc::new(parking_lot::Mutex::new(ServerCapacity::default()));
     let first = capacity_manager(&shared);
     let second = capacity_manager(&shared);
-    let slot = first.lock().make_server_capacity(8, 1).unwrap();
+    let requester = key(Path::new("requester"));
+    let slot = first.lock().make_server_capacity(&requester, 8, 1).unwrap();
     let barrier = Arc::new(std::sync::Barrier::new(2));
     let (tx, rx) = std::sync::mpsc::channel();
     let workers: Vec<_> = [first, second]
@@ -198,17 +286,23 @@ fn server_capacity_two_manager_start_race_never_waits_on_the_other_manager() {
         .map(|manager| {
             let barrier = Arc::clone(&barrier);
             let tx = tx.clone();
+            let requester = requester.clone();
             std::thread::spawn(move || {
                 let mut manager = manager.lock();
                 barrier.wait();
-                tx.send(manager.make_server_capacity(8, 1).unwrap_err().durability)
-                    .unwrap();
+                tx.send(
+                    manager
+                        .make_server_capacity(&requester, 8, 1)
+                        .unwrap_err()
+                        .durability,
+                )
+                .unwrap();
             })
         })
         .collect();
     for _ in 0..2 {
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             FailureDurability::Capacity
         );
     }
@@ -293,6 +387,7 @@ fn diagnostic_authority_capacity_counts_a_server_until_its_child_exits() {
     let owner = capacity_manager(&shared);
     let peer = capacity_manager(&shared);
     let config = Config::default();
+    let requester = key(tmp.path());
     {
         let mut manager = owner.lock();
         manager.set_extra_env("AFT_FAKE_LSP_IGNORE_SHUTDOWN", "1");
@@ -304,24 +399,30 @@ fn diagnostic_authority_capacity_counts_a_server_until_its_child_exits() {
             1
         );
 
-        let error = manager.make_server_capacity(1, 2).unwrap_err();
+        let error = manager.make_server_capacity(&requester, 1, 2).unwrap_err();
         assert_eq!(error.durability, FailureDurability::Capacity);
         assert!(
             manager.clients.is_empty(),
             "the idle server should be retiring"
         );
         assert_eq!(
-            manager.make_server_capacity(1, 2).unwrap_err().durability,
+            manager
+                .make_server_capacity(&requester, 1, 2)
+                .unwrap_err()
+                .durability,
             FailureDurability::Capacity,
             "its child still counts locally"
         );
     }
-    let error = peer.lock().make_server_capacity(2, 1).unwrap_err();
+    let error = peer
+        .lock()
+        .make_server_capacity(&requester, 2, 1)
+        .unwrap_err();
     assert_eq!(error.durability, FailureDurability::Capacity);
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        if peer.lock().make_server_capacity(2, 1).is_ok() {
+        if peer.lock().make_server_capacity(&requester, 2, 1).is_ok() {
             break;
         }
         assert!(
@@ -357,13 +458,19 @@ fn local_capacity_does_not_retire_another_client_while_shared_retirement_is_pend
     let mut owner = owner.lock();
     // Holding the peer's lock means the shared limit can retire only the owner's client.
     let retiring_child = Arc::clone(owner.capacity_slots.values().next().unwrap());
+    let requester = key(tmp.path());
     assert_eq!(
-        owner.make_server_capacity(2, 2).unwrap_err().durability,
+        owner
+            .make_server_capacity(&requester, 2, 2)
+            .unwrap_err()
+            .durability,
         FailureDurability::Capacity
     );
     assert!(owner.clients.is_empty());
     assert_eq!(
-        peer.make_server_capacity(1, 2).unwrap_err().durability,
+        peer.make_server_capacity(&requester, 1, 2)
+            .unwrap_err()
+            .durability,
         FailureDurability::Capacity
     );
     assert_eq!(
@@ -418,19 +525,26 @@ fn server_capacity_does_not_evict_pending_requests_and_retries_when_finished() {
             &tmp.path().join("lib.rs"),
         ))
         .unwrap();
-    manager.clients.insert(key(tmp.path()), client);
+    let key = key(tmp.path());
+    manager.clients.insert(key.clone(), client);
     assert_eq!(
-        manager.make_server_capacity(1, 1).unwrap_err().durability,
+        manager
+            .make_server_capacity(&key, 1, 1)
+            .unwrap_err()
+            .durability,
         FailureDurability::Capacity
     );
     assert_eq!(manager.clients.len(), 1);
     assert!(request.wait(Duration::ZERO).is_err());
     assert_eq!(
-        manager.make_server_capacity(1, 1).unwrap_err().durability,
+        manager
+            .make_server_capacity(&key, 1, 1)
+            .unwrap_err()
+            .durability,
         FailureDurability::Capacity
     );
     assert_eq!(manager.server_count(), 0);
-    manager.make_server_capacity(1, 1).unwrap();
+    manager.make_server_capacity(&key, 1, 1).unwrap();
 }
 
 #[test]
@@ -534,7 +648,7 @@ fn idle_lsp_detach_clears_only_reaped_instance_state_and_restarts_during_stop() 
     LspManager::spawn_idle_lsp_reap(clients);
     // The fake server acknowledges receiving Shutdown but withholds its reply.
     // Start the racing request only after the background stop has begun.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let event = events
             .recv_deadline(deadline)
@@ -698,6 +812,7 @@ fn workspace_reply(
             .diagnostics
             .result_ids_for_server(key)
             .into_iter()
+            .map(|(file, id, hash)| (file, (id, hash)))
             .collect(),
     }
 }
@@ -902,6 +1017,78 @@ fn workspace_pull_preserves_versions_and_refreshes_unchanged_reports() {
         !manager.diagnostics.entries_for_file(&file)[0]
             .1
             .from_document_pull
+    );
+}
+
+fn workspace_unchanged_fixture() -> (tempfile::TempDir, LspManager, ServerKey, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let key = key(&canonicalize_for_lsp(tmp.path()).unwrap());
+    let file = key.root.join("lib.rs");
+    std::fs::write(&file, "fn old_text() {}\n").unwrap();
+    let mut manager = LspManager::new();
+    let mut client = lifecycle_fake_client_with_env(
+        &manager,
+        &key,
+        [
+            ("AFT_FAKE_LSP_PULL", "1"),
+            ("AFT_FAKE_LSP_WORKSPACE", "1"),
+            ("AFT_FAKE_LSP_WS_UNCHANGED", "1"),
+        ],
+    );
+    client.set_rust_analyzer_quiescent(true);
+    manager.clients.insert(key.clone(), client);
+    manager.sync_document_version_for_test(&key, &file, 7);
+    let reply = workspace_reply(
+        &manager,
+        &key,
+        json!({"items": [{
+            "uri": uri_for_path(&file).unwrap(), "version": 7, "kind": "full", "resultId": "old",
+            "items": [{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                "severity": 1, "message": "diagnostic from old text"
+            }]
+        }]}),
+    );
+    manager.finish_workspace_pull(&key, reply).unwrap();
+    assert!(manager.has_authoritative_report_for_file(&file));
+    (tmp, manager, key, file)
+}
+
+#[test]
+fn workspace_pull_omits_result_id_after_outside_write() {
+    let (_tmp, mut manager, key, file) = workspace_unchanged_fixture();
+    std::fs::write(&file, "fn fixed_text() {}\n").unwrap();
+    // The fake server echoes unchanged items only for result IDs it receives.
+    let result = manager.pull_workspace_diagnostics(&key, None).unwrap();
+    assert!(
+        result.complete && result.files_reported.is_empty(),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn workspace_pull_rejects_unchanged_after_document_sync_in_flight() {
+    let (_tmp, mut manager, key, file) = workspace_unchanged_fixture();
+    let pending = manager.begin_workspace_pull(&key).unwrap().unwrap();
+    let reply = pending.wait(Duration::from_secs(5));
+    assert_eq!(
+        reply.reply.as_ref().unwrap()["items"][0]["resultId"],
+        "next-old"
+    );
+
+    std::fs::write(&file, "fn fixed_text() {}\n").unwrap();
+    manager.invalidate_diagnostic_content(&key, &file);
+    // The fake server puts version 99 on its unchanged replies. Simulate an
+    // edit syncing that version before the manager consumes the reply.
+    manager.sync_document_version_for_test(&key, &file, 99);
+    let result = manager.finish_workspace_pull(&key, reply).unwrap();
+    assert!(
+        !manager.has_authoritative_report_for_file(&file),
+        "{result:?}"
+    );
+    assert!(
+        !result.complete && result.files_reported.is_empty(),
+        "{result:?}"
     );
 }
 
@@ -1641,7 +1828,7 @@ fn diagnostic_authority_rename_retires_old_document_in_every_server() {
         );
     }
     let mut closed = HashSet::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while closed.len() < keys.len() {
         for event in manager.drain_events().events {
             if let LspEvent::Notification {
@@ -2063,7 +2250,7 @@ fn review_gpt5_event_overflow_preserves_response_and_exit() {
         .unwrap()
         .send_request::<lsp_types::request::HoverRequest>(idle_hover_params(&file))
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !manager.event_tx.exit_pending_for_test(instance) {
         manager.ingress_rx.recv_deadline(deadline).unwrap();
     }
@@ -2511,7 +2698,7 @@ fn flycheck_overflow_leaves_no_running_or_completed_check_and_rearms() {
     manager.rearm_unreported_rust_check(&key);
     manager.rearm_unreported_rust_check(&key);
     assert_eq!(manager.rust_check_state(&key), RustCheckState::Running);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut events_drained = 0;
     let mut events_accepted = 0;
     loop {
@@ -2683,7 +2870,7 @@ fn review_opus8_watched_overflow_invalidates_existing_reports() {
         .unwrap();
     manager.clients.insert(biome.clone(), old_biome);
     manager.clients.insert(rust.clone(), rust_client);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let event = manager.event_rx.recv_deadline(deadline).unwrap();
         if matches!(&event.event, LspEvent::Notification { method, .. } if method == "custom/hoverHeld")

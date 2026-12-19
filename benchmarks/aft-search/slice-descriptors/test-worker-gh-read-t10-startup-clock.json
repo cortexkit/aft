@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Makes the retained-descendant worker jail regression independent of Bash startup timing. No production or search ranking changes."
+}

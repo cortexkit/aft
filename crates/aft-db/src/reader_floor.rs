@@ -154,7 +154,8 @@ pub fn read(storage_root: &Path) -> Result<Option<ReaderFloor>, FloorError> {
     parse(&path, &bytes).map(Some)
 }
 
-fn parse(path: &Path, bytes: &[u8]) -> Result<ReaderFloor, FloorError> {
+/// Interpret a floor read by a caller that supplies its own I/O constraints.
+pub fn parse(path: &Path, bytes: &[u8]) -> Result<ReaderFloor, FloorError> {
     #[cfg(test)]
     tests::PARSE_COUNT.with(|count| count.set(count.get() + 1));
     let unparseable = |detail: String| FloorError::Unparseable {

@@ -1,0 +1,1 @@
+{"arguments":{"body":{"durationMs":1,"outcome":"error","path":"src/missing.rs","reason":"file_not_found","targetCount":1},"call_key":"outline-not-found","kind":"record","runner":{"kind":"reserved","module_id":"broca"},"schema_pin":"tp2:outline:264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf:1"},"name":"display.write"}

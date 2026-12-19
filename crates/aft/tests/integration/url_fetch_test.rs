@@ -1,8 +1,7 @@
 use super::helpers::AftProcess;
 use aft::context::AppContext;
 use aft::protocol::Response;
-use aft::subc_format::{format_response_with_context, FormatContext};
-use aft::url_fetch::{
+use aft_net::url_fetch::{
     cache_content_path_for_url, cache_meta_path_for_url, fetch_url_to_cache,
     is_private_ip_for_test, UrlFetchOptions,
 };
@@ -16,6 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+
+#[cfg(unix)]
+mod cache_deadline;
 
 struct MockServer {
     addr: SocketAddr,
@@ -723,41 +725,37 @@ fn url_outline_and_zoom_outputs_hide_cache_paths() {
     let url = server.url("/docs/cache-safety.md");
     let mut aft = configure_with_storage(project.path(), storage.path());
 
+    // Test the agent-facing text through the plugin's tool_call route. It
+    // allows the full URL fetch ceiling, unlike a bare outline request.
     let outline = aft.send(
         &json!({
             "id": "cache-safe-outline",
-            "command": "outline",
-            "file": &url,
-            "allow_private": true,
+            "command": "tool_call",
+            "name": "outline",
+            "arguments": {"target": &url},
         })
         .to_string(),
     );
     assert_eq!(outline["success"], true, "URL outline failed: {outline:?}");
     let outline_text = outline["text"].as_str().expect("outline text");
+    let cache_path = cache_content_path_for_url(storage.path(), &url, ".md");
+    assert!(
+        cache_path.is_file(),
+        "missing URL cache entry: {cache_path:?}"
+    );
 
     let zoom = aft.send(
         &json!({
             "id": "cache-safe-zoom",
-            "command": "zoom",
-            "file": &url,
-            "symbol": "Cache safety",
-            "allow_private": true,
+            "command": "tool_call",
+            "name": "zoom",
+            "arguments": {"batch": [{"target": &url, "symbols": ["Cache safety"]}]},
         })
         .to_string(),
     );
     assert_eq!(zoom["success"], true, "URL zoom failed: {zoom:?}");
-    let mut zoom_data = zoom.clone();
-    zoom_data.as_object_mut().unwrap().remove("id");
-    zoom_data.as_object_mut().unwrap().remove("success");
-    let zoom_response = Response::success("cache-safe-zoom", zoom_data);
-    let zoom_context = FormatContext::from_tool_call(
-        "zoom",
-        &json!({"url": &url, "symbol": "Cache safety"}),
-        project.path(),
-    );
-    let zoom_text = format_response_with_context("zoom", &zoom_response, &zoom_context);
+    let zoom_text = zoom["text"].as_str().expect("zoom text");
 
-    let cache_path = cache_content_path_for_url(storage.path(), &url, ".md");
     let cache_filename = cache_path.file_name().unwrap().to_string_lossy();
     assert_eq!(
         outline_text,
@@ -778,7 +776,7 @@ fn url_outline_and_zoom_outputs_hide_cache_paths() {
                 && line.contains("heading")),
         "outline must explain how to read a section: {outline_text}"
     );
-    for (label, visible) in [("outline", outline_text), ("zoom", zoom_text.as_str())] {
+    for (label, visible) in [("outline", outline_text), ("zoom", zoom_text)] {
         assert!(
             !visible.contains("url_cache"),
             "{label} exposed a cache path: {visible}"
@@ -799,6 +797,10 @@ fn url_outline_and_zoom_outputs_hide_cache_paths() {
     assert!(
         zoom_text.starts_with(&url),
         "URL must head its zoom output: {zoom_text}"
+    );
+    assert!(
+        zoom_text.contains("The URL is the section handle."),
+        "zoom must show the cached section body: {zoom_text}"
     );
     assert!(aft.shutdown().success());
 }
@@ -1365,6 +1367,67 @@ fn url_markdown_rendering_and_heading_misses_are_bounded() {
         }
     }
     assert!(aft.shutdown().success());
+}
+
+#[test]
+fn changelog_url_zoom_respects_final_byte_and_line_limits() {
+    const MARKDOWN: &str = include_str!("../fixtures/url_markdown/changelog.md");
+    let project = TempDir::new().unwrap();
+    let storage = TempDir::new().unwrap();
+    let ctx = large_url_context(project.path(), storage.path());
+    let server = spawn_mock_server(2, |path, stream| {
+        let notes = match path.as_str() {
+            "/many-bytes" => "界".repeat(400_000),
+            "/many-lines" => "* Note\n".repeat(2_400),
+            _ => panic!("unexpected URL: {path}"),
+        };
+        let body = MARKDOWN.replace("<!-- release notes -->", &notes);
+        write_response(stream, "200 OK", "text/markdown", body.as_bytes());
+    });
+    for (path, continuation) in [
+        (
+            "/many-bytes",
+            "narrow with one symbol, a smaller section, or a filtered URL",
+        ),
+        ("/many-lines", "read it with read and a line range"),
+    ] {
+        let url = server.url(path);
+        let outline = send_large_url(
+            &ctx,
+            json!({"id":"outline", "command":"outline", "url":url, "allow_private":true}),
+        );
+        assert!(outline.success, "{}", outline.data);
+        let outline_text = outline.data["text"].as_str().unwrap();
+        assert!(outline_text.contains("# Changelog"), "{outline_text}");
+        assert!(
+            outline_text.len() < 1_024,
+            "outline expanded the large section"
+        );
+        assert!(!outline_text.contains("Fixed the sample command."));
+
+        let mut response = send_large_url(
+            &ctx,
+            json!({"id":path, "command":"zoom", "url":url,
+                "symbols":"Changelog", "allow_private":true}),
+        );
+        assert!(response.success, "{}", response.data);
+        let mut text = aft::subc_format::format_response("zoom", &response, false);
+        aft::response_finalize::finalize_tool_response(
+            &mut response,
+            &mut text,
+            &ctx,
+            "changelog",
+            "zoom",
+            false,
+        );
+        assert!(text.len() <= 51_200, "{path}: {} bytes", text.len());
+        assert!(text.lines().count() <= 2_000, "{path}: too many lines");
+        assert!(text.contains("Changelog"), "{path}: missing section");
+        assert!(text.contains(continuation), "{path}: missing continuation");
+        if path == "/many-lines" {
+            assert!(text.contains("[output cut at 2,000 lines of "));
+        }
+    }
 }
 
 #[test]

@@ -567,6 +567,73 @@ fn actions_log_dispatch_failure_accepts_nested_and_top_level_transmission() {
     assert_eq!(decode(&value).unwrap_err().status(), REFUSAL_EXIT_STATUS);
 }
 
+pub(super) const READ_DISPATCH_FAILURE_CASES: &[(&str, &[u8], i32, &str)] = &[
+    (
+        "permanent Plexus refusal",
+        br#"{"error":{"code":"read_dispatch_failed","outcome":{"code":"handle_credential_unresolvable{class: permanent}","message":"GitHub read dispatch did not complete","retryable":false,"transmission":"not_sent"},"retryable":false,"transmission":"not_sent"}}"#,
+        REFUSAL_EXIT_STATUS,
+        "read_dispatch_failed: the GitHub read was not sent, and trying again won't help (handle_credential_unresolvable{class: permanent})",
+    ),
+    (
+        "explicitly retryable",
+        br#"{"error":{"code":"read_dispatch_failed","outcome":{"code":"transport_transient","message":"connection dropped","retryable":true,"transmission":"not_sent"},"retryable":true,"transmission":"not_sent"}}"#,
+        1,
+        "read_dispatch_failed: connection dropped",
+    ),
+    (
+        "legacy nested reply",
+        br#"{"error":{"code":"read_dispatch_failed","outcome":{"transmission":"unknown","code":null,"message":"connection dropped"}}}"#,
+        1,
+        "read_dispatch_failed: connection dropped",
+    ),
+    (
+        "legacy top-level transmission",
+        br#"{"error":{"code":"read_dispatch_failed","transmission":"unknown","outcome":{"transmission":"unknown","code":null,"message":"connection dropped"}}}"#,
+        1,
+        "read_dispatch_failed: connection dropped",
+    ),
+    (
+        "top-level false with empty reason code",
+        br#"{"error":{"code":"read_dispatch_failed","message":"top-level reason","retryable":false,"transmission":"not_sent","outcome":{"code":"","retryable":true}}}"#,
+        REFUSAL_EXIT_STATUS,
+        "read_dispatch_failed: the GitHub read was not sent, and trying again won't help (top-level reason)",
+    ),
+    (
+        "nested false with non-string reason code",
+        br#"{"error":{"code":"read_dispatch_failed","message":"top-level reason","retryable":true,"outcome":{"code":null,"retryable":false,"transmission":"not_sent"}}}"#,
+        REFUSAL_EXIT_STATUS,
+        "read_dispatch_failed: the GitHub read was not sent, and trying again won't help (top-level reason)",
+    ),
+    (
+        "permanent refusal with unknown transmission",
+        br#"{"error":{"code":"read_dispatch_failed","outcome":{"code":"dispatch_failed","message":"connection dropped","retryable":false,"transmission":"unknown"},"retryable":false,"transmission":"unknown"}}"#,
+        REFUSAL_EXIT_STATUS,
+        "read_dispatch_failed: connection dropped",
+    ),
+    (
+        "non-boolean top-level retryable",
+        br#"{"error":{"code":"read_dispatch_failed","message":"connection dropped","transmission":"not_sent","retryable":"false","outcome":{"retryable":false}}}"#,
+        REFUSAL_EXIT_STATUS,
+        "malformed Plexus github_read reply (code read_dispatch_failed): error.retryable must be a boolean",
+    ),
+    (
+        "non-boolean nested retryable",
+        br#"{"error":{"code":"read_dispatch_failed","message":"connection dropped","transmission":"not_sent","retryable":false,"outcome":{"retryable":null}}}"#,
+        REFUSAL_EXIT_STATUS,
+        "malformed Plexus github_read reply (code read_dispatch_failed): error.outcome.retryable must be a boolean",
+    ),
+];
+
+#[test]
+fn read_dispatch_failure_decodes_retryability_and_reason() {
+    for &(case, bytes, status, message) in READ_DISPATCH_FAILURE_CASES {
+        let value = serde_json::from_slice(bytes).unwrap();
+        let error = decode(&value).unwrap_err();
+        assert_eq!(error.status(), status, "{case}");
+        assert_eq!(error.message("bot"), message, "{case}");
+    }
+}
+
 #[test]
 fn actions_log_invalid_response_needs_no_transmission() {
     let value = br#"{"error":{"code":"read_response_invalid","message":"invalid response body"}}"#;

@@ -14,6 +14,43 @@ fn measured(source: &str, language: &str) -> (CallgraphBlob, Work) {
 }
 
 #[test]
+fn wrapped_class_fields_separate_callback_calls_from_class_initialization() {
+    let source = r#"class View {
+  static render = memoize(() => paint());
+  resize = throttle(() => tick(), wait());
+  #submit = useCallback(function () { send(); }, []);
+}"#;
+    for language in ["typescript", "tsx", "javascript"] {
+        let (blob, _) = measured(source, language);
+        let refs = &blob.parse().unwrap().refs;
+        let mut calls: Vec<_> = refs
+            .iter()
+            .filter(|reference| reference.kind == BlobRefKind::Call)
+            .map(|reference| {
+                (
+                    reference.caller_symbol.as_deref().unwrap(),
+                    reference.short_name.as_deref().unwrap(),
+                )
+            })
+            .collect();
+        calls.sort_unstable();
+        assert_eq!(
+            calls,
+            [
+                ("View", "memoize"),
+                ("View", "throttle"),
+                ("View", "useCallback"),
+                ("View", "wait"),
+                ("View::#submit", "send"),
+                ("View::render", "paint"),
+                ("View::resize", "tick"),
+            ],
+            "{language}"
+        );
+    }
+}
+
+#[test]
 fn extraction_uses_one_whole_file_parse() {
     for (source, language) in [
         (synthetic(32), "typescript"),

@@ -214,10 +214,11 @@ async fn read_flows(fixture: &Path) {
         let body: Value = serde_json::from_slice(&reply.body).unwrap();
         outcomes.insert(case.into(), json!({"stage":"file.read_exact", "success":reply.header.ty == FrameType::Response, "body":body}));
     }
-    let result = fixture.join("basal-flow-read.result");
-    let temp = result.with_extension("tmp");
-    std::fs::write(&temp, serde_json::to_vec(&outcomes).unwrap()).unwrap();
-    std::fs::rename(temp, result).unwrap();
+    super::publish_json_atomic(
+        fixture,
+        "basal-flow-read.result",
+        &serde_json::to_vec(&outcomes).unwrap(),
+    );
 }
 
 async fn exchange(

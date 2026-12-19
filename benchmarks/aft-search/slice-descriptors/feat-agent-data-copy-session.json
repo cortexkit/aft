@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["agent-data-copy-session"],
+  "note": "Adds a management operation for copying a chat's undo and checkpoint history. No search ranking or routing changes."
+}

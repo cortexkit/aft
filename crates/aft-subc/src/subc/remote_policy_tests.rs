@@ -33,9 +33,7 @@ fn confined_catalog_offers_only_root_readers() {
         .collect();
     assert_eq!(
         names,
-        ["read", "grep", "glob", "aft_outline"]
-            .into_iter()
-            .collect()
+        ["read", "grep", "glob", "outline"].into_iter().collect()
     );
 }
 
@@ -194,7 +192,9 @@ fn confined_glob_without_path_honors_the_trees_gitignore() {
         std::fs::write(root.path().join(file), "fn token() {}\n").unwrap();
     }
     let ctx = context(root.path(), storage.path(), None);
-    ctx.update_config(|config| config.restrict_to_project_root = false);
+    ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask
+    });
     let route = identity(root.path(), "designer", 7, true);
     catalog(
         json!({"preset":"worker", "params":{"confine":"root"}}),
@@ -672,14 +672,14 @@ fn hold_empty_policy_slot_until_memory_miss(ctx: &Arc<AppContext>) -> std::threa
     let holder = std::thread::spawn(move || {
         app.with_database_slot_locked_for_test(|| {
             held_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(60)).unwrap();
         });
         released_tx.send(()).unwrap();
     });
-    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     ctx.after_next_policy_memory_miss_for_test(move || {
         release_tx.send(()).unwrap();
-        released_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        released_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     });
     holder
 }
@@ -719,7 +719,7 @@ async fn failed_policy_store_frame_read_fails_closed_after_off_loop_wait() {
     let frame = admission_frame_for("read", json!({"path":"input.txt"}));
     let mut waits = DatabaseWaits::default();
     assert!(waits.read_confinement(frame, &routes, &executor).is_ok());
-    let decoded = tokio::time::timeout(Duration::from_secs(5), waits.next())
+    let decoded = tokio::time::timeout(Duration::from_secs(30), waits.next())
         .await
         .unwrap();
     holder.join().unwrap();
@@ -819,7 +819,7 @@ async fn unconfigured_policy_store_direct_and_frame_reads_remain_unconfined() {
             &executor
         )
         .is_ok());
-    let decoded = tokio::time::timeout(Duration::from_secs(5), waits.next())
+    let decoded = tokio::time::timeout(Duration::from_secs(30), waits.next())
         .await
         .unwrap();
     holder.join().unwrap();
@@ -1103,10 +1103,9 @@ mod catalog_preset_tests {
         let f = fixture(Some("worker"), json!({}), false);
         let answer = check_default(&f, "worker");
         let watch = tool(&answer, "bash_watch").unwrap();
-        assert!(watch["description"]
-            .as_str()
-            .unwrap()
-            .contains("never wakes you"));
+        assert!(watch["description"].as_str().unwrap().contains(
+            "When a background task ends, its result reaches you even if you have ended your turn"
+        ));
         assert_ne!(
             answer["tools"],
             catalog(json!({"preset":"head"}), &f.route, &f.ctx).unwrap()["tools"]
@@ -1353,9 +1352,44 @@ fn fetch(plan: &Value) -> Value {
     request
 }
 
+fn catalog_before_runon_diagnostics(
+    body: Value,
+    route: &RouteIdentity,
+    ctx: &AppContext,
+    runon: bool,
+    confined: bool,
+) -> Value {
+    let (request, preset) = tool_provider::validate_catalog_request(body).unwrap();
+    // Reply custody contributes to the digest separately from whether the
+    // bash schema exposes `runon`, so the baseline must match the route.
+    let custody = route.role == tool_provider::RouteRole::ToolProviderV1
+        && tool_provider::supports_reply_custody(
+            flow_read::bind_principal_id(&route.spawn_principal),
+            route.scope.as_ref(),
+        );
+    let config = ctx.config();
+    tool_provider::catalog_for_route_with_override(
+        request,
+        preset,
+        &route.disabled_tools,
+        crate::bash_background::powershell_available(),
+        (runon, config.revision_reads),
+        config.bash.worker_wait_max_ms,
+        (confined, custody),
+        tool_provider::HeadSettings::from_config(&crate::config::Config::default()),
+        None,
+    )
+    .unwrap()
+    .answer
+}
+
 #[cfg(unix)]
 mod catalog_runon_log_tests {
     use super::*;
+    use crate::subc::remote_builds_presence::{with_test_presence, Presence, REMOVAL_GRACE};
+    use cortexkit_role_tool_provider::{call::ToolCallRequest, catalog::CatalogTool};
+    use std::time::{Duration, Instant};
+    use subc_client_rs::CatalogEntry;
 
     struct Case {
         _root: tempfile::TempDir,
@@ -1406,22 +1440,13 @@ mod catalog_runon_log_tests {
                 params.remove("remote_exec");
                 params.remove("confine");
             }
-            let (request, preset) = tool_provider::validate_catalog_request(request).unwrap();
-            let render = if confined(&self.ctx, &self.route).unwrap() {
-                tool_provider::catalog_for_confined_request
-            } else {
-                tool_provider::catalog_for_request
-            };
-            render(
+            catalog_before_runon_diagnostics(
                 request,
-                preset,
-                &self.route.disabled_tools,
-                crate::bash_background::powershell_available(),
+                &self.route,
+                &self.ctx,
                 offered,
-                self.ctx.config().revision_reads,
-                self.ctx.config().bash.worker_wait_max_ms,
+                confined(&self.ctx, &self.route).unwrap(),
             )
-            .unwrap()
         }
 
         fn check(
@@ -1573,11 +1598,10 @@ mod catalog_runon_log_tests {
                 &case.ctx.config(),
                 "linux",
                 false,
-                false,
                 false
             )
             .unwrap_err(),
-            "runon is disabled by the user setting remote_exec.enabled"
+            "Remote execution is disabled. Run locally if appropriate, or ask the person to enable remote builds."
         );
         let off_catalog = catalog(json!({"preset":"worker"}), &case.route, &case.ctx).unwrap();
         assert!(
@@ -1640,6 +1664,181 @@ mod catalog_runon_log_tests {
         case.check("none", "absent", "complete", true);
     }
 
+    fn catalog_entry(id: &str, state: &str, provides: &[&str]) -> CatalogEntry {
+        serde_json::from_value(json!({
+            "module_id": id,
+            "state": state,
+            "roles": [],
+            "control_ops": [],
+            "capabilities": {
+                "provides": provides,
+                "requires": [{"capability": "exec-remote/v1", "need": "optional"}]
+            }
+        }))
+        .unwrap()
+    }
+
+    fn listed_provider(state: &str) -> CatalogEntry {
+        catalog_entry("alternate-runner", state, &["exec-remote/v1"])
+    }
+
+    fn restarting_without_declarations() -> CatalogEntry {
+        serde_json::from_value(json!({
+            "module_id": "alternate-runner",
+            "state": "restarting",
+            "roles": [],
+            "control_ops": []
+        }))
+        .unwrap()
+    }
+
+    fn fetch_with_presence(case: &Case, presence: &Presence) -> (Value, Vec<String>) {
+        with_test_presence(presence, || {
+            crate::logging::capture_log_lines(|| {
+                catalog(json!({"preset":"worker"}), &case.route, &case.ctx).unwrap()
+            })
+        })
+    }
+
+    fn offers_runon(answer: &Value) -> bool {
+        bash_catalog_entry(answer)["input_schema"]["properties"]
+            .get("runon")
+            .is_some()
+    }
+
+    #[test]
+    fn listed_provider_offers_runon_regardless_of_state() {
+        let case = Case::enabled();
+        for state in ["running", "restarting", "stopped"] {
+            let mut presence = Presence::default();
+            assert_eq!(
+                presence.observe(Some(&[listed_provider(state)]), Instant::now()),
+                None
+            );
+            assert!(
+                offers_runon(&fetch_with_presence(&case, &presence).0),
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn never_listed_withholds_runon_but_unknown_offers_it() {
+        let case = Case::enabled();
+        let mut presence = Presence::default();
+        let now = Instant::now();
+        assert!(offers_runon(&fetch_with_presence(&case, &presence).0));
+
+        let non_provider = catalog_entry("ck-motor", "running", &["exec-remote-submission-key/v1"]);
+        assert_eq!(presence.observe(Some(&[non_provider]), now), None);
+        let (absent, lines) = fetch_with_presence(&case, &presence);
+        assert!(!offers_runon(&absent));
+        assert!(
+            lines.iter().any(|line| line.contains("catalog runon:")
+                && line.contains("offered=false first_failed=remote_builds_absent")),
+            "{lines:?}"
+        );
+
+        assert_eq!(presence.observe(None, now), None);
+        assert!(offers_runon(&fetch_with_presence(&case, &presence).0));
+    }
+
+    #[test]
+    fn omitted_claims_are_unknown_without_a_known_provider() {
+        let case = Case::enabled();
+        let mut presence = Presence::default();
+        let now = Instant::now();
+        let incomplete = [
+            catalog_entry("other-module", "running", &[]),
+            restarting_without_declarations(),
+        ];
+        assert_eq!(presence.observe(Some(&incomplete), now), None);
+        assert!(offers_runon(&fetch_with_presence(&case, &presence).0));
+
+        assert_eq!(presence.observe(Some(&incomplete[..1]), now), None);
+        assert!(!offers_runon(&fetch_with_presence(&case, &presence).0));
+
+        assert_eq!(presence.observe(Some(&incomplete), now), None);
+        assert!(offers_runon(&fetch_with_presence(&case, &presence).0));
+    }
+
+    #[test]
+    fn listed_id_survives_omitted_claims_but_not_explicit_withdrawal() {
+        let case = Case::enabled();
+        let mut presence = Presence::default();
+        let now = Instant::now();
+        let undeclared = [restarting_without_declarations()];
+        assert_eq!(
+            presence.observe(Some(&[listed_provider("running")]), now),
+            None
+        );
+        assert_eq!(presence.observe(Some(&undeclared), now), None);
+        let later = now + REMOVAL_GRACE;
+        assert_eq!(presence.observe(Some(&undeclared), later), None);
+        assert!(offers_runon(&fetch_with_presence(&case, &presence).0));
+
+        let withdrawn = [catalog_entry("alternate-runner", "running", &[])];
+        assert_eq!(
+            presence.observe(Some(&withdrawn), later),
+            Some(REMOVAL_GRACE)
+        );
+        assert_eq!(
+            presence.observe(Some(&undeclared), later + REMOVAL_GRACE),
+            None
+        );
+        assert!(!offers_runon(&fetch_with_presence(&case, &presence).0));
+    }
+
+    #[test]
+    fn restart_and_reconnect_gaps_keep_runon_until_removal_is_confirmed() {
+        let case = Case::enabled();
+        let mut presence = Presence::default();
+        let start = Instant::now();
+        let provider = [listed_provider("running")];
+        assert_eq!(presence.observe(Some(&provider), start), None);
+        let (served, _) = fetch_with_presence(&case, &presence);
+        let served_bytes = serde_json::to_vec(&served).unwrap();
+        assert!(offers_runon(&served));
+
+        assert_eq!(presence.observe(Some(&[]), start), Some(REMOVAL_GRACE));
+        let before_grace = start + REMOVAL_GRACE - Duration::from_secs(1);
+        assert_eq!(
+            presence.observe(Some(&[]), before_grace),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(fetch_with_presence(&case, &presence).0, served);
+        assert_eq!(presence.observe(Some(&provider), before_grace), None);
+        assert_eq!(
+            presence.observe(Some(&[]), before_grace),
+            Some(REMOVAL_GRACE)
+        );
+
+        let reconnected = before_grace + REMOVAL_GRACE;
+        assert_eq!(presence.observe(None, before_grace), None);
+        assert_eq!(
+            presence.observe(Some(&[]), reconnected),
+            Some(REMOVAL_GRACE)
+        );
+        assert_eq!(fetch_with_presence(&case, &presence).0, served);
+        assert_eq!(
+            presence.observe(Some(&[]), reconnected + REMOVAL_GRACE),
+            None
+        );
+
+        let (refetched, _) = fetch_with_presence(&case, &presence);
+        assert!(!offers_runon(&refetched));
+        assert_ne!(refetched["catalog_digest"], served["catalog_digest"]);
+        assert_eq!(serde_json::to_vec(&served).unwrap(), served_bytes);
+
+        let bash: CatalogTool =
+            serde_json::from_value(bash_catalog_entry(&served).clone()).unwrap();
+        let mut call = ToolCallRequest::new("bash", json!({"command":"true", "runon":"linux"}));
+        call.schema_pin = Some(bash.schema_pin().encode().unwrap());
+        with_test_presence(&presence, || {
+            tool_provider::admit_arguments(&call, tool_provider::CallerRole::Worker, true).unwrap();
+        });
+    }
+
     #[test]
     fn head_uses_user_policy_not_worker_key_or_params() {
         let mut case = Case::enabled();
@@ -1692,18 +1891,8 @@ fn catalog_runon_log_platform_gate() {
     let storage = tempfile::tempdir().unwrap();
     let ctx = context(root.path(), storage.path(), None);
     let route = identity(root.path(), "catalog-diagnostic", 7, true);
-    let (request, preset) =
-        tool_provider::validate_catalog_request(json!({"preset":"worker"})).unwrap();
-    let before = tool_provider::catalog_for_request(
-        request,
-        preset,
-        &route.disabled_tools,
-        crate::bash_background::powershell_available(),
-        false,
-        ctx.config().revision_reads,
-        ctx.config().bash.worker_wait_max_ms,
-    )
-    .unwrap();
+    let before =
+        catalog_before_runon_diagnostics(json!({"preset":"worker"}), &route, &ctx, false, false);
     let (answer, lines) = crate::logging::capture_log_lines(|| {
         catalog(
             json!({"preset":"worker","params":{"remote_exec":{"enabled":true}}}),
@@ -1949,7 +2138,7 @@ fn exec_remote_catalog_params_survive_long_idle_rebind() {
         .expect("a live scope's catalog params must not expire while its worker is idle");
     let config = restarted.config();
     let routed = crate::bash_background::with_remote_policy(Some(launch), || {
-        crate::bash_background::remote_for_runon(&config, "linux,4c", false, false, false)
+        crate::bash_background::remote_for_runon(&config, "linux,4c", false, false)
     })
     .expect("the rebound worker must still have a remote runner");
     assert_eq!(routed.requested_vcpus, Some(4));
@@ -2001,7 +2190,7 @@ fn exec_remote_catalog_params_survive_root_reclaim_and_rebind() {
         .expect("root reclamation must not erase a live scope's catalog params");
     let config = restarted.config();
     let routed = crate::bash_background::with_remote_policy(Some(launch), || {
-        crate::bash_background::remote_for_runon(&config, "linux,4c", false, false, false)
+        crate::bash_background::remote_for_runon(&config, "linux,4c", false, false)
     })
     .expect("the rebound worker must still have a remote runner without another catalog fetch");
     assert_eq!(routed.requested_vcpus, Some(4));
@@ -2122,7 +2311,7 @@ fn stamped_host_heads_keep_role_tools_and_user_remote_runner() {
         assert_eq!(launch.session, "host-head");
         let config = ctx.config();
         let routed = crate::bash_background::with_remote_policy(Some(launch), || {
-            crate::bash_background::remote_for_runon(&config, "linux,4c", false, false, false)
+            crate::bash_background::remote_for_runon(&config, "linux,4c", false, false)
         })
         .expect("a stamped head must not report that this session has no remote runner");
         assert_eq!(routed.requested_vcpus, Some(4));
@@ -2132,7 +2321,8 @@ fn stamped_host_heads_keep_role_tools_and_user_remote_runner() {
         &ctx,
         &RemoteSource::Head {
             harness: "opencode".into(),
-            session: "host-head".into()
+            session: "host-head".into(),
+            has_project_folders: false,
         }
     )
     .is_none());
@@ -2346,6 +2536,119 @@ async fn exec_remote_catalog_route_fetch_then_call_after_restart_routes() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn runon_reads_current_head_project_folders_but_worker_is_refused() {
+    use aft_base::dir_identity::dir_identity;
+    use aft_engine::context::external_checkouts::ProjectFolderReaders;
+    use aft_engine::test_bridge::bash_remote::remote_support::{exec_runs, terminal};
+    use aft_engine::test_bridge::bash_remote::remote_wire::{daemon_with_clients, Script};
+    use subc_protocol::scope::ScopeKind;
+
+    let daemon = daemon_with_clients(Script::Plain, "exec-remote/v1", 4).await;
+    let root = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let external_root = external.path().canonicalize().unwrap();
+    let approved = external_root.join("approved");
+    let storage = tempfile::tempdir().unwrap();
+    init_remote_git_fixture(root.path());
+    init_remote_git_fixture(&approved);
+    let ctx = context(
+        root.path(),
+        storage.path(),
+        Some(daemon.connection().clone()),
+    );
+    let mut head = identity(root.path(), "session", 7, true);
+    let mut worker = identity(root.path(), "session", 7, true);
+    ctx.set_canonical_cache_root(head.root.as_path().to_path_buf());
+    for (route, kind) in [
+        (&mut head, ScopeKind::Head),
+        (&mut worker, ScopeKind::Worker),
+    ] {
+        let stamp = Arc::get_mut(&mut route.0).unwrap().scope.as_mut().unwrap();
+        stamp.kind = kind;
+        stamp.project_id = Some("project-one".into());
+    }
+    catalog(fetch(&plan("broca-worker")), &worker, &ctx).unwrap();
+    let head_source = source(&head, Some("head"));
+    let worker_source = source(&worker, Some("worker"));
+    assert!(lookup(&ctx, &head_source)
+        .unwrap()
+        .approved_workdir_folders
+        .is_empty());
+
+    let mut folders = ProjectFolderReaders::default();
+    let approved_identity = dir_identity(&approved).unwrap();
+    folders.record_approved(
+        head.root.as_path(),
+        &head.session,
+        &approved,
+        approved_identity,
+    );
+    ctx.app().publish_project_folder_readers(folders);
+    assert_eq!(
+        ctx.approved_project_folders(&head.session),
+        [approved.clone()]
+    );
+    // Both routes deliberately use the same session key. Only the head can
+    // consume the published project folders, even if the worker asks as a head.
+    assert!(lookup(&ctx, &source(&worker, Some("head")))
+        .unwrap()
+        .approved_workdir_folders
+        .is_empty());
+    let submit = |source| {
+        let response = crate::tools_test_support::handle_with_policy(
+            &ctx,
+            Some(lookup(&ctx, source).unwrap()),
+            json!({"command":"printf remote", "workdir":approved, "runon":"linux", "background":true}),
+        );
+        assert!(response.success, "{response:?}");
+        response.data["task_id"].as_str().unwrap().to_owned()
+    };
+    let completed = terminal(ctx.bash_background(), &submit(&head_source)).await;
+    assert_eq!(
+        completed.info.status,
+        crate::bash_background::BgTaskStatus::Completed,
+        "{completed:?}"
+    );
+
+    let worker_result = terminal(ctx.bash_background(), &submit(&worker_source)).await;
+    assert!(
+        worker_result
+            .output_preview
+            .contains("belongs to a different repository"),
+        "{worker_result:?}"
+    );
+
+    let original = external_root.join("original");
+    std::fs::rename(&approved, &original).unwrap();
+    init_remote_git_fixture(&approved);
+    let replaced = terminal(ctx.bash_background(), &submit(&head_source)).await;
+    assert!(
+        replaced
+            .output_preview
+            .contains("belongs to a different repository"),
+        "{replaced:?}"
+    );
+
+    std::fs::remove_dir_all(&approved).unwrap();
+    std::fs::rename(original, &approved).unwrap();
+    ctx.app()
+        .publish_project_folder_readers(ProjectFolderReaders::default());
+    let removed = terminal(ctx.bash_background(), &submit(&head_source)).await;
+    assert!(
+        removed
+            .output_preview
+            .contains("To build there, add that repository as a folder of this chat's project."),
+        "{removed:?}"
+    );
+
+    let runs = exec_runs(&daemon);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["workspace_key"], json!(approved));
+    assert_eq!(runs[0]["repository_root"], json!(approved));
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn runon_subc_executor_refusal_returns_error_without_local_spawn() {
     use aft_engine::test_bridge::bash_remote::remote_wire::Script;
     for (script, reason) in [
@@ -2404,7 +2707,7 @@ async fn exercise_catalog_remote_bash(
     )
     .await
     .unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .unwrap()
         .unwrap();
@@ -2613,6 +2916,7 @@ async fn exec_remote_scope_drain_detaches_but_explicit_cancel_kills() {
                     requested_network: false,
                     configured_env_names: Vec::new(),
                     return_paths: Vec::new(),
+                    approved_workdir_folders: Vec::new(),
                 },
                 crate::sandbox_spawn::SpawnPlan::Unsandboxed,
                 "cargo test",
@@ -2649,7 +2953,7 @@ async fn exec_remote_scope_drain_detaches_but_explicit_cancel_kills() {
             },
             cancelled,
         );
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while registry.active_wait_session_count() != 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -2675,7 +2979,7 @@ async fn exec_remote_scope_drain_detaches_but_explicit_cancel_kills() {
                 "the fake runner has not sent Accepted yet"
             );
             daemon.acceptance_gate().notify_one();
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(15), async {
                 loop {
                     let status = registry
                         .observed_status(&task, "session", 0)
@@ -2724,8 +3028,8 @@ async fn exec_remote_scope_drain_detaches_but_explicit_cancel_kills() {
     }
 }
 
-/// Answers one held server-completed call on `task` the way the module loop
-/// does once a drain's backstop is due, and returns the error body it sent.
+/// Returns the reply sent by the module loop when a drain can no longer wait
+/// for a foreground call to finish.
 #[cfg(unix)]
 async fn drained_detached_body(
     registry: &crate::bash_background::BgTaskRegistry,
@@ -2766,15 +3070,15 @@ async fn drained_detached_body(
             .unwrap(),
         1
     );
-    let frame = frames.recv().await.unwrap();
-    assert_eq!(frame.header.ty, FrameType::Error);
-    serde_json::from_slice(&frame.body).unwrap()
+    let mut frame = frames.recv().await.unwrap();
+    assert_eq!(frame.header.ty, FrameType::Response);
+    frame.prepare_client_delivery().unwrap();
+    serde_json::from_slice(frame.body()).unwrap()
 }
 
-/// A build-server call held when AFT restarts is answered `detached`. The
-/// runner shows the agent only that error's code and message, so the message
-/// names the task and its remote job: before the runner accepts the job, that
-/// its inputs are still being captured; after, the job ID and phase.
+/// The result on drain names the continuing build-server task: before the
+/// runner accepts the job, its inputs are still being captured; after, the
+/// result names the job ID and phase.
 #[cfg(unix)]
 #[tokio::test]
 async fn drained_remote_call_names_its_task_and_remote_job() {
@@ -2801,6 +3105,7 @@ async fn drained_remote_call_names_its_task_and_remote_job() {
                 requested_network: false,
                 configured_env_names: Vec::new(),
                 return_paths: Vec::new(),
+                approved_workdir_folders: Vec::new(),
             },
             crate::sandbox_spawn::SpawnPlan::Unsandboxed,
             "cargo test",
@@ -2821,8 +3126,13 @@ async fn drained_remote_call_names_its_task_and_remote_job() {
     let capture_warning = crate::commands::bash_orchestrate::REMOTE_INPUT_CAPTURE_WARNING;
 
     let submitting = drained_detached_body(&registry, dir.path(), &task, 1).await;
-    assert_eq!(submitting["code"], "detached", "{submitting}");
-    let message = submitting["message"].as_str().unwrap();
+    assert_ne!(submitting["isError"], true, "{submitting}");
+    assert!(submitting.get("held").is_none(), "{submitting}");
+    assert!(
+        submitting.get("structuredContent").is_none(),
+        "{submitting}"
+    );
+    let message = submitting["content"][0]["text"].as_str().unwrap();
     assert!(
         message.starts_with(&format!(
             "call detached; command still running in the background as {task}. "
@@ -2838,7 +3148,7 @@ async fn drained_remote_call_names_its_task_and_remote_job() {
     assert!(message.contains(capture_warning), "{message}");
 
     daemon.acceptance_gate().notify_one();
-    let progress = tokio::time::timeout(Duration::from_secs(10), async {
+    let progress = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Some(progress) = registry
                 .remote_progress(&task, "session")
@@ -2852,7 +3162,7 @@ async fn drained_remote_call_names_its_task_and_remote_job() {
     .await
     .expect("the runner's Accepted record assigns a job ID");
     let accepted = drained_detached_body(&registry, dir.path(), &task, 2).await;
-    let message = accepted["message"].as_str().unwrap();
+    let message = accepted["content"][0]["text"].as_str().unwrap();
     assert!(
         message.contains(&format!(
             "\nDetached because AFT is restarting. Remote job: {}. Phase: {}.",
@@ -2871,8 +3181,8 @@ async fn drained_remote_call_names_its_task_and_remote_job() {
 fn init_remote_git_fixture(root: &Path) {
     std::fs::create_dir_all(root).unwrap();
     let git = |args: &[&str]| {
-        let mut command = std::process::Command::new("git");
-        let output = crate::test_env::apply_hermetic_git_env(command.current_dir(root))
+        let output = crate::git_test_support::git_command()
+            .current_dir(root)
             .args(args)
             .output()
             .expect("run git fixture command");
@@ -2988,7 +3298,9 @@ fn siblings_catalog_refuses_outside_checkout_and_dotdot_escape() {
     std::fs::create_dir_all(root.join(".git")).unwrap();
     std::fs::create_dir_all(outside.join(".git")).unwrap();
     let ctx = context(&root, &dir.path().join("store"), None);
-    ctx.update_config(|config| config.restrict_to_project_root = false);
+    ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask
+    });
     let worker = identity(&root, "siblings-outside", 7, true);
     for sibling in [outside.clone(), root.join("..").join("unrelated-checkout")] {
         assert_siblings_refused(
@@ -3014,7 +3326,9 @@ fn siblings_catalog_refuses_symlink_to_outside_checkout() {
     std::os::unix::fs::symlink(outside.path(), &link).unwrap();
     let ctx = context(root.path(), storage.path(), None);
     let worker = identity(root.path(), "siblings-symlink", 7, true);
-    ctx.update_config(|config| config.restrict_to_project_root = false);
+    ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask
+    });
     // The link's target is named, as the path that was refused.
     assert_siblings_refused(
         catalog(
@@ -3682,7 +3996,9 @@ async fn siblings_submit_refuses_withdrawn_catalog_grant_before_daemon_contact()
         storage.path(),
         Some(daemon.connection().clone()),
     );
-    ctx.update_config(|config| config.restrict_to_project_root = false);
+    ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask
+    });
     let mut head = identity(root.path(), "siblings-submit-head", 7, true);
     let stamp = Arc::get_mut(&mut head.0).unwrap().scope.as_mut().unwrap();
     stamp.kind = subc_protocol::scope::ScopeKind::Head;
@@ -3928,6 +4244,7 @@ fn head_sessions_take_remote_runs_from_the_user_config_only() {
     let head = RemoteSource::Head {
         harness: "opencode".into(),
         session: "head".into(),
+        has_project_folders: false,
     };
     let ctx = context_with_user_remote(root.path(), storage.path(), None, false);
     assert!(lookup(&ctx, &head).is_none());

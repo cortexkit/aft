@@ -2,7 +2,7 @@
 use super::*;
 use crate::exec_remote::persistence::{self as store, PolicyKey};
 
-pub(super) fn key(identity: &RouteIdentity, preset: Option<&str>) -> Option<PolicyKey> {
+pub fn key(identity: &RouteIdentity, preset: Option<&str>) -> Option<PolicyKey> {
     // A requested worker preset cannot turn a head scope into a worker or
     // make an old head-scoped row an enforceable routing policy. A codemode
     // call is judged by its owner route: an agent run's head never has one, a
@@ -93,10 +93,20 @@ pub(super) fn catalog_records_edit_mode(body: &Value, identity: &RouteIdentity) 
         && tool_provider::head_catalog_key(identity).is_some()
 }
 
-pub(super) fn catalog(
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn catalog(
     body: Value,
     identity: &RouteIdentity,
     ctx: &AppContext,
+) -> Result<Value, subc_protocol::ErrorBody> {
+    catalog_with_overrides(body, identity, ctx, &Default::default())
+}
+
+pub(super) fn catalog_with_overrides(
+    body: Value,
+    identity: &RouteIdentity,
+    ctx: &AppContext,
+    overrides: &tool_provider::text_overrides::Registry,
 ) -> Result<Value, subc_protocol::ErrorBody> {
     // The transport already gave this open a bounded asynchronous wait. Do not
     // re-enter the open or silently skip a required preset/policy persistence.
@@ -129,7 +139,7 @@ pub(super) fn catalog(
     }
     let preset = body.get("preset").and_then(Value::as_str).unwrap_or("head");
     let key = catalog_preset_key(identity, preset);
-    let answer = catalog_inner(body, identity, ctx)?;
+    let answer = catalog_inner(body, identity, ctx, overrides)?;
     if let Some(key) = key {
         // An absent pool allows discovery without an attestation. Once a pool
         // exists, do not acknowledge a fetch whose attestation could not commit.
@@ -169,22 +179,15 @@ fn default_catalog_preset(identity: &RouteIdentity) -> tool_provider::CatalogPre
     }
 }
 
-fn catalog_inner(
-    mut body: Value,
-    identity: &RouteIdentity,
-    ctx: &AppContext,
-) -> Result<Value, subc_protocol::ErrorBody> {
-    let needs_database = catalog_needs_policy_database(&body, identity);
-    let preset = body
-        .get("preset")
-        .and_then(Value::as_str)
-        .unwrap_or("head")
-        .to_owned();
-    let original = body
-        .get("params")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+pub(super) fn take_catalog_routing_params(
+    body: &mut Value,
+    preset: &str,
+    identity: Option<&RouteIdentity>,
+) -> Result<serde_json::Map<String, Value>, subc_protocol::ErrorBody> {
+    let Some(args) = body.get_mut("params").and_then(Value::as_object_mut) else {
+        return Ok(serde_json::Map::new());
+    };
+    let original = args.clone();
     if let Some(value) = original.get("confine") {
         if value != "root" {
             return Err(subc_protocol::ErrorBody::new(
@@ -192,45 +195,79 @@ fn catalog_inner(
                 "params.confine accepts only \"root\"",
             ));
         }
-        if policy_key(identity, Some(&preset)).is_err() {
+        if !identity.is_some_and(|identity| policy_key(identity, Some(preset)).is_ok()) {
             return Err(subc_protocol::ErrorBody::new(
                 "confine_requires_scoped_worker",
                 "params.confine requires a scoped worker with an authenticated principal",
             ));
         }
     }
-    // Routing params also support unscoped plan preflights. Confinement is
-    // different: it requires a scoped, authenticated worker plan, checked above.
-    // Remove recognized params before the generic catalog validator runs.
-    if let Some(args) = body.get_mut("params").and_then(Value::as_object_mut) {
-        for (name, value) in &original {
-            let valid = match name.as_str() {
-                "behavior" => matches!(value.as_str(), Some("autonomous" | "interactive")),
-                "tool_descs" => matches!(value.as_str(), Some("concise" | "full")),
-                "scope" => match preset.as_str() {
-                    "reader" => value == "read",
-                    "head" | "worker" => value == "readwrite" || value == "all",
-                    _ => false,
-                },
-                "host" => value.as_str().is_some_and(|s| !s.is_empty()),
-                "mode" => {
-                    serde_json::from_value::<crate::access_policy::ApprovalMode>(value.clone())
-                        .is_ok()
-                }
-                "remote_exec" | "siblings" if preset == "worker" => true,
-                "allow_paths" if preset == "worker" => true,
-                "confine" => true,
-                _ => continue,
-            };
-            if !valid {
-                return Err(cortexkit_role_tool_provider::errors::invalid_request(
-                    &format!("params.{name}"),
-                    format!("unsupported {name} value {value}"),
-                ));
+    // Rendering does not consume routing hints; the route still needs the
+    // original params to validate and save any session policy.
+    for (name, value) in &original {
+        let valid = match name.as_str() {
+            "behavior" => matches!(value.as_str(), Some("autonomous" | "interactive")),
+            "tool_descs" => matches!(value.as_str(), Some("concise" | "full")),
+            "scope" => match preset {
+                "reader" => value == "read",
+                "head" | "worker" => value == "readwrite" || value == "all",
+                _ => false,
+            },
+            "host" => value.as_str().is_some_and(|s| !s.is_empty()),
+            "mode" => {
+                serde_json::from_value::<crate::access_policy::ApprovalMode>(value.clone()).is_ok()
             }
-            args.remove(name);
+            "remote_exec" | "siblings" | "allow_paths" if preset == "worker" => true,
+            "confine" => true,
+            _ => continue,
+        };
+        if !valid {
+            return Err(cortexkit_role_tool_provider::errors::invalid_request(
+                &format!("params.{name}"),
+                format!("unsupported {name} value {value}"),
+            ));
         }
+        args.remove(name);
     }
+    Ok(original)
+}
+
+pub(super) fn decode_catalog_worker_routing(
+    params: &serde_json::Map<String, Value>,
+) -> Result<Option<crate::exec_remote::FrozenParams>, subc_protocol::ErrorBody> {
+    if !["remote_exec", "siblings", "confine"]
+        .iter()
+        .any(|name| params.contains_key(*name))
+    {
+        return Ok(None);
+    }
+    crate::exec_remote::FrozenParams::decode(params)
+        .map(Some)
+        .map_err(|error| {
+            let field = if error.starts_with("remote_exec:") {
+                "params.remote_exec"
+            } else if error.starts_with("confine:") {
+                "params.confine"
+            } else {
+                "params.siblings"
+            };
+            cortexkit_role_tool_provider::errors::invalid_request(field, error)
+        })
+}
+
+fn catalog_inner(
+    mut body: Value,
+    identity: &RouteIdentity,
+    ctx: &AppContext,
+    overrides: &tool_provider::text_overrides::Registry,
+) -> Result<Value, subc_protocol::ErrorBody> {
+    let needs_database = catalog_needs_policy_database(&body, identity);
+    let preset = body
+        .get("preset")
+        .and_then(Value::as_str)
+        .unwrap_or("head")
+        .to_owned();
+    let original = take_catalog_routing_params(&mut body, &preset, Some(identity))?;
     let powershell = crate::bash_background::powershell_available();
     let worker_wait_max_ms = ctx.config().bash.worker_wait_max_ms;
     // Keep the request's preset absent for discovery and persistence semantics;
@@ -239,6 +276,7 @@ fn catalog_inner(
         body,
         default_catalog_preset(identity),
     )?;
+    let selected = overrides.resolve(&request)?;
     if super::carrier_read_only::restricted(identity) {
         // Catalog discovery must not let a read-only route persist policy or
         // grants on behalf of the session it is observing.
@@ -258,25 +296,11 @@ fn catalog_inner(
             worker_wait_max_ms,
             confined(ctx, identity)?,
             tool_provider::HeadSettings::from_config(&ctx.config()),
+            selected.as_ref(),
         );
     }
-    let mut routing_policy = if preset == "worker"
-        && (original.contains_key("remote_exec")
-            || original.contains_key("siblings")
-            || original.contains_key("confine"))
-    {
-        Some(
-            crate::exec_remote::FrozenParams::decode(&original).map_err(|error| {
-                let field = if error.starts_with("remote_exec:") {
-                    "params.remote_exec"
-                } else if error.starts_with("confine:") {
-                    "params.confine"
-                } else {
-                    "params.siblings"
-                };
-                cortexkit_role_tool_provider::errors::invalid_request(field, error)
-            })?,
-        )
+    let mut routing_policy = if preset == "worker" {
+        decode_catalog_worker_routing(&original)?
     } else {
         None
     };
@@ -302,19 +326,29 @@ fn catalog_inner(
     let render = |request, runon, confined| {
         let mut head = tool_provider::HeadSettings::from_config(&ctx.config());
         head.local_secrets = local_secrets_for_catalog(ctx, identity, &preset)?;
+        head.escape_sandbox = catalog_preset == default_catalog_preset(identity)
+            && super::consent::sandbox_escape::offered(ctx, identity);
         // A runner head's hashline catalog needs a record to decode later edits.
         if tool_provider::head_catalog_key(identity).is_none() || ctx.db().is_none() {
             head.hashline = false;
         }
-        tool_provider::catalog_for_route(
+        tool_provider::catalog_for_route_with_override(
             request,
             catalog_preset,
             &identity.disabled_tools,
             powershell,
             (runon, ctx.config().revision_reads),
             worker_wait_max_ms,
-            confined,
+            (
+                confined,
+                identity.role == tool_provider::RouteRole::ToolProviderV1
+                    && tool_provider::supports_reply_custody(
+                        flow_read::bind_principal_id(&identity.spawn_principal),
+                        identity.scope.as_ref(),
+                    ),
+            ),
             head,
+            selected.as_ref(),
         )
     };
     if request.params.contains_key("tools")
@@ -626,9 +660,14 @@ fn catalog_runon_policy(
     if !enabled {
         return Err("remote_exec");
     }
+    if super::remote_builds_presence::known_absent() {
+        return Err("remote_builds_absent");
+    }
     Ok(())
 }
 
+/// A root-confined catalog offers `read`, `grep`, `glob`, and `outline`.
+/// Admission also accepts the `aft_outline` spelling from older catalogs.
 pub(super) fn confined_tool(name: &str) -> bool {
     matches!(name, "read" | "grep" | "glob" | "outline" | "aft_outline")
 }
@@ -654,7 +693,8 @@ pub(super) fn confined(ctx: &AppContext, identity: &RouteIdentity) -> Confinemen
     }
     #[cfg(test)]
     ctx.run_after_policy_memory_miss_hook_for_test();
-    let (Some(key), Some(db)) = (key(identity, Some("worker")), ctx.db()) else {
+    use super::persistence::timing;
+    let (Some(key), Some(db)) = (key(identity, Some("worker")), timing::slot(|| ctx.db())) else {
         // A busy handle slot can hide an empty, never-configured store from
         // the memory probe. Recheck after waiting for the slot off the loop.
         return if ctx.database_runtime_unconfigured() {
@@ -669,7 +709,7 @@ pub(super) fn confined(ctx: &AppContext, identity: &RouteIdentity) -> Confinemen
     for _ in 0..3 {
         let generation = ctx.policy_confinement_generation();
         ctx.note_policy_confinement_read();
-        let conn = db.lock().map_err(|_| policy_unavailable())?;
+        let conn = timing::connection(|| db.lock()).map_err(|_| policy_unavailable())?;
         let confined = store::confined(&conn, &key).map_err(|_| policy_unavailable())?;
         drop(conn);
         #[cfg(test)]
@@ -697,7 +737,7 @@ pub(super) type ConfinementRead = Result<bool, subc_protocol::ErrorBody>;
 /// Saving confinement for the older epoch therefore invalidates carried
 /// unconfined answers for the later epoch too.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct CarriedConfinement {
+pub struct CarriedConfinement {
     pub(super) read: ConfinementRead,
     generation: u64,
 }
@@ -708,7 +748,7 @@ impl CarriedConfinement {
         confinement_from_memory(ctx, identity).map(|read| Self { read, generation })
     }
 
-    pub(super) fn read(ctx: &AppContext, identity: &RouteIdentity) -> Self {
+    pub fn read(ctx: &AppContext, identity: &RouteIdentity) -> Self {
         let generation = ctx.policy_confinement_generation();
         Self {
             read: confined(ctx, identity),
@@ -844,11 +884,15 @@ pub(super) fn with_call_policy<R>(
 
 /// Where a bash call's remote-run policy comes from.
 #[derive(Clone, Debug)]
-pub(crate) enum RemoteSource {
+pub enum RemoteSource {
     /// No remote runs: the call came through a path that never offers them.
     None,
     /// A head session: the user config's `remote_exec` decides.
-    Head { harness: String, session: String },
+    Head {
+        harness: String,
+        session: String,
+        has_project_folders: bool,
+    },
     /// A delegated worker: only the policy frozen from its plan decides, and
     /// a worker whose route carries no frozen policy has none.
     Worker(Option<PolicyKey>),
@@ -859,9 +903,19 @@ pub(super) fn source(identity: &RouteIdentity, preset: Option<&str>) -> RemoteSo
     if preset == Some("worker") {
         RemoteSource::Worker(key(identity, preset))
     } else {
+        let owner_route = identity
+            .run_owner
+            .as_ref()
+            .map_or(identity, |owner| &owner.owner_route);
         RemoteSource::Head {
             harness: identity.harness.clone(),
             session: identity.session.clone(),
+            has_project_folders: owner_route.trust == BindTrust::FirstParty
+                && owner_route
+                    .scope
+                    .as_ref()
+                    .and_then(super::project_folders::project_id)
+                    .is_some(),
         }
     }
 }
@@ -881,7 +935,11 @@ pub(super) fn lookup(
 ) -> Option<crate::bash_background::RemoteLaunch> {
     match source {
         RemoteSource::None => None,
-        RemoteSource::Head { harness, session } => {
+        RemoteSource::Head {
+            harness,
+            session,
+            has_project_folders,
+        } => {
             let config = ctx.config();
             config
                 .remote_exec
@@ -905,6 +963,11 @@ pub(super) fn lookup(
                     requested_network: false,
                     configured_env_names: Vec::new(),
                     return_paths: Vec::new(),
+                    approved_workdir_folders: if *has_project_folders {
+                        ctx.approved_project_folder_identities(session)
+                    } else {
+                        Vec::new()
+                    },
                 })
         }
         RemoteSource::Worker(key) => {
@@ -922,6 +985,7 @@ pub(super) fn lookup(
                 requested_network: false,
                 configured_env_names: Vec::new(),
                 return_paths: Vec::new(),
+                approved_workdir_folders: Vec::new(),
             })
         }
     }

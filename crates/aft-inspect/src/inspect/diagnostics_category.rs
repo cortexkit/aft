@@ -5,24 +5,27 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use aft_base::host_tool_names::{reply_tool_name, ReplyToolNames};
+
 use super::diagnostics_host::DiagnosticsHost;
-use super::job::{InspectSnapshot, JobOutcome, JobScope};
+use super::job::{language_name, InspectSnapshot, JobOutcome, JobScope};
 use super::scoped_diagnostics_sweep::{
-    producer_keys_for_file, sweep_scoped_files, ScopedSweep, SCOPED_SWEEP_FILE_CAP,
-    STILL_CHECKING_REASON,
+    producer_key_for_server, producer_keys_for_file, still_checking_reason, sweep_scoped_files,
+    sweep_scoped_files_in_pass, ScopedSweep, SCOPED_SWEEP_FILE_CAP,
 };
 use crate::config::{
     Config, MAX_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MIN_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
 };
 use crate::lsp::client::RustCheckState;
 use crate::lsp::completed_rust_check::SavedCheck;
-use crate::lsp::diagnostics::{DiagnosticSeverity, StoredDiagnostic};
+use crate::lsp::diagnostics::{DiagnosticSeverity, StoredDiagnostic, NO_CURRENT_DIAGNOSTIC_REPORT};
 use crate::lsp::manager::{
-    ApplicableServerFailure, LspManager, NotApplicableServer, ServerAttemptResult,
+    language_id_for_extension, ApplicableServerFailure, LspManager, NotApplicableServer,
+    ServerAttemptResult,
 };
 use crate::lsp::registry::{servers_for_file, ServerKind};
-use crate::lsp::roots::ServerKey;
-use crate::lsp::tsconfig_membership::TsconfigMembershipCache;
+use crate::lsp::roots::{ServerKey, XcodeProjectMarkers};
+use crate::lsp::tsconfig_membership::{is_ts_js_file, TsconfigMembershipCache};
 
 /// Why diagnostics are unknown while rust-analyzer's `cargo check` (started
 /// by an edit's save, or by the server's first analysis) has not finished,
@@ -42,16 +45,89 @@ pub const RUST_CHECK_CERTIFICATION_PENDING_REASON: &str =
 /// Why diagnostics are unknown after inspect's own `cargo check` finished in
 /// this request but the follow-up check that the Rust inputs did not change
 /// meanwhile ran out of time. The next request reuses the saved result.
-pub(crate) const EXPLICIT_CHECK_UNVERIFIED_REASON: &str = "cargo check for aft_inspect completed, but Rust inputs could not be re-verified before the inspect deadline; retry aft_inspect";
+fn explicit_check_unverified_reason() -> String {
+    let inspect = reply_tool_name("aft_inspect");
+    format!("cargo check for {inspect} completed, but Rust inputs could not be re-verified before the inspect deadline; retry {inspect}")
+}
 
-const EXPLICIT_CHECK_RUNNING_REASON: &str = "cargo check running for aft_inspect; retry";
+fn explicit_check_running_reason() -> String {
+    format!(
+        "cargo check running for {}; retry",
+        reply_tool_name("aft_inspect")
+    )
+}
 
 /// Reason for a file whose diagnostics don't yet match its current content.
 /// It names a coverage gap and is never used as a checked-clean fallback.
 /// Agents see this text, so changing it needs product approval.
 #[doc(hidden)]
-pub const CURRENT_CONTENT_UNVERIFIED_REASON: &str =
-    "no diagnostics for the current file content arrived in time; retry aft_inspect";
+pub fn current_content_unverified_reason() -> &'static str {
+    // Coverage rows borrow the same reason for many files. Keep one copy per
+    // spelling rather than allocating a separate reason string for each row.
+    static TEXT: std::sync::LazyLock<[String; 2]> = std::sync::LazyLock::new(|| {
+        [ReplyToolNames::Plugin, ReplyToolNames::Bare].map(|names| {
+            format!(
+                "no diagnostics for the current file content arrived in time; retry {}",
+                names.name("aft_inspect")
+            )
+        })
+    });
+    &TEXT[usize::from(ReplyToolNames::current() == ReplyToolNames::Bare)]
+}
+
+const NO_DIAGNOSTICS_PRODUCER_REASON: &str = "no LSP producer is registered for this file type";
+#[doc(hidden)]
+pub const UNSUPPORTED_DIAGNOSTICS_REASON_CODE: &str = "language_unsupported";
+#[doc(hidden)]
+pub const EXCLUDED_BY_TSCONFIG_REASON_CODE: &str = "excluded_by_tsconfig";
+#[doc(hidden)]
+pub const OUTSIDE_PROJECT_REASON_CODE: &str = "outside_project_folders";
+#[doc(hidden)]
+pub const OUTSIDE_PROJECT_REASON: &str = "outside this session's project folder";
+#[doc(hidden)]
+pub const XCODE_PROJECT_ONLY_REASON_CODE: &str = "xcode_project_only";
+#[doc(hidden)]
+pub const XCODE_PROJECT_ONLY_REASON: &str =
+    "they belong to an Xcode project; only Swift packages with a Package.swift are checked";
+
+#[doc(hidden)]
+pub enum InspectProducerWaitGap {
+    /// The startup wait expired, but the handshake can register the client later.
+    StartupTimedOut(Instant),
+    /// A started producer was still indexing or checking at the end of the wait.
+    Quiescence(String),
+}
+
+#[doc(hidden)]
+pub fn indexing_wait_reason(elapsed: Duration) -> String {
+    format!(
+        "still indexing after {:.1}s; retry {} after the server settles",
+        elapsed.as_secs_f64(),
+        reply_tool_name("aft_inspect")
+    )
+}
+
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_indexing_and_coverage_reasons() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let inspect = if bare { "inspect" } else { "aft_inspect" };
+            assert_eq!(
+                super::indexing_wait_reason(super::Duration::from_secs(2)),
+                format!("still indexing after 2.0s; retry {inspect} after the server settles"),
+                "{catalog}"
+            );
+            assert_eq!(
+                super::current_content_unverified_reason(),
+                format!(
+                    "no diagnostics for the current file content arrived in time; retry {inspect}"
+                ),
+                "{catalog}"
+            );
+        });
+    }
+}
 
 /// The cargo check inspect runs itself for one Rust producer whose automatic
 /// checks are off. Its outcome arrives on `outcome`: `Ok` once the result is
@@ -85,17 +161,19 @@ pub fn start_inspect_rust_checks(
             let worker_policy = worker_policy.clone();
             let (sender, outcome) = std::sync::mpsc::sync_channel(1);
             let cancellation = crate::executor::current_job_cancellation();
+            let reply_names = ReplyToolNames::current();
             // A thread that cannot start drops the sender, which the
             // diagnostics phase reports as a check that stopped without a result.
             let _ = std::thread::Builder::new()
                 .name("aft-inspect-cargo-check".into())
                 .spawn(move || {
+                    let _names = reply_names.enter();
                     let _cancellation = cancellation.map(crate::executor::install_job_cancellation);
                     let result = match check.try_lock_until(deadline) {
-                        None => (Err(EXPLICIT_CHECK_RUNNING_REASON.to_string()), Vec::new()),
+                        None => (Err(explicit_check_running_reason()), Vec::new()),
                         Some(mut check) => {
                             let result = check.run_for_inspect(deadline, || {
-                                worker_policy.load(std::sync::atomic::Ordering::Acquire)
+                                worker_policy.is_worker()
                                     || crate::executor::current_job_cancellation()
                                         .is_some_and(|token| token.cancel_requested_before_commit())
                             });
@@ -154,6 +232,7 @@ struct CoverageCause {
     /// no producer applies.
     root: Option<PathBuf>,
     reason: String,
+    reason_code: Option<&'static str>,
 }
 
 impl CoverageCause {
@@ -162,6 +241,7 @@ impl CoverageCause {
             producer: None,
             root: None,
             reason: reason.to_string(),
+            reason_code: None,
         }
     }
 
@@ -170,6 +250,7 @@ impl CoverageCause {
             producer: Some(server_id(key)),
             root: Some(key.root.clone()),
             reason,
+            reason_code: None,
         }
     }
 
@@ -268,25 +349,99 @@ pub fn run_diagnostics_category(
     producer_failures: &[ApplicableServerFailure],
     not_applicable: &[NotApplicableServer],
     expected_producers: &[ServerKey],
-    indexing_gaps: &[(ServerKey, String)],
+    producer_wait_gaps: &[(ServerKey, InspectProducerWaitGap)],
     sweep_deadline: Option<Instant>,
     rust_checks: Vec<InspectRustCheck>,
+    include_tests: bool,
 ) -> JobOutcome {
+    match collect_diagnostics_category(
+        ctx,
+        snapshot,
+        scope,
+        scope_was_provided,
+        scope_candidates,
+        applicability_is_empty,
+        producer_failures,
+        not_applicable,
+        expected_producers,
+        producer_wait_gaps,
+        sweep_deadline,
+        rust_checks,
+        include_tests,
+        None,
+    ) {
+        Ok(batch) => batch.into_outcome(snapshot),
+        Err(outcome) => outcome,
+    }
+}
+
+mod batches;
+pub use batches::InspectDiagnosticBatches;
+use batches::{BatchFilter, CollectedBatch, ScopedBatchCoverage};
+
+fn collect_diagnostics_category(
+    ctx: &dyn DiagnosticsHost,
+    snapshot: &InspectSnapshot,
+    scope: &JobScope,
+    scope_was_provided: bool,
+    scope_candidates: Option<&ScopedCoverageCandidates>,
+    applicability_is_empty: bool,
+    producer_failures: &[ApplicableServerFailure],
+    not_applicable: &[NotApplicableServer],
+    expected_producers: &[ServerKey],
+    producer_wait_gaps: &[(ServerKey, InspectProducerWaitGap)],
+    sweep_deadline: Option<Instant>,
+    rust_checks: Vec<InspectRustCheck>,
+    include_tests: bool,
+    batch: Option<BatchFilter<'_>>,
+) -> Result<CollectedBatch, JobOutcome> {
     let manager = ctx.lsp_manager();
+    let (keys, include_unmatched, pass_files) = match batch {
+        Some(batch) => (
+            Some(batch.keys),
+            batch.include_unmatched,
+            Some(batch.pass_files),
+        ),
+        None => (None, true, None),
+    };
+    let accepts = |key: &ServerKey| keys.is_none_or(|keys| keys.contains(key));
     // A scoped request reports on the servers of its own files only, so a
     // server started earlier for another part of the project cannot add its
     // notes or failures to this answer.
     let scoped = scope_was_provided.then(|| {
-        let candidates = scope_candidates.map_or_else(
-            || scoped_coverage_candidates(snapshot, scope, &snapshot.config, sweep_deadline),
+        let mut membership = TsconfigMembershipCache::new();
+        let mut applicable_keys = |file: &Path| {
+            let mut keys = inspect_producer_keys_for_file(snapshot, file);
+            keys.retain(|key| !membership.excludes_producer(file, key));
+            keys
+        };
+        let mut candidates = scope_candidates.map_or_else(
+            || {
+                scoped_coverage_candidates(
+                    snapshot,
+                    scope,
+                    &snapshot.config,
+                    sweep_deadline,
+                    include_tests,
+                )
+            },
             Clone::clone,
         );
+        let scope_files = candidates.files.len();
+        if let Some(batch_keys) = keys {
+            candidates.files.retain(|file| {
+                let keys = applicable_keys(file);
+                keys.iter().any(|key| batch_keys.contains(key))
+                    || (include_unmatched && keys.is_empty())
+            });
+        }
         let producer_keys = candidates
             .files
             .iter()
-            .flat_map(|file| producer_keys_for_file(file, &snapshot.config, &snapshot.project_root))
+            .flat_map(|file| applicable_keys(file))
+            .filter(accepts)
             .collect::<HashSet<_>>();
-        (candidates, producer_keys)
+        (candidates, producer_keys, scope_files)
     });
     let mut explicit_check_reasons = HashMap::new();
     let mut explicit_checks_completed = HashSet::new();
@@ -294,9 +449,9 @@ pub fn run_diagnostics_category(
     for check in rust_checks {
         let outcome = loop {
             if crate::executor::current_job_cancelled() {
-                return JobOutcome::Failed {
+                return Err(JobOutcome::Failed {
                     message: "inspect request cancelled".into(),
-                };
+                });
             }
             let wait = sweep_deadline.map_or(Duration::ZERO, |deadline| {
                 deadline.saturating_duration_since(Instant::now())
@@ -322,42 +477,99 @@ pub fn run_diagnostics_category(
                 explicit_check_reasons.insert(check.key, reason);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                explicit_check_reasons.insert(check.key, EXPLICIT_CHECK_RUNNING_REASON.into());
+                explicit_check_reasons.insert(check.key, explicit_check_running_reason());
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 explicit_check_reasons.insert(
                     check.key,
-                    "aft_inspect: cargo check stopped without a result; retry aft_inspect".into(),
+                    format!(
+                        "{inspect}: cargo check stopped without a result; retry {inspect}",
+                        inspect = reply_tool_name("aft_inspect")
+                    ),
                 );
             }
         }
     }
-    let saved = crate::lsp::manager::LspManager::saved_rust_checks_unlocked(
-        &manager,
-        sweep_deadline
+    let validate_saved = || {
+        let deadline = sweep_deadline
             .unwrap_or_else(|| Instant::now() + crate::lsp::completed_rust_check::BUDGET)
-            .min(Instant::now() + crate::lsp::completed_rust_check::BUDGET),
-    );
+            .min(Instant::now() + crate::lsp::completed_rust_check::BUDGET);
+        let mut saved =
+            crate::lsp::manager::LspManager::saved_rust_checks_unlocked(&manager, deadline);
+        // An external check must not mark a producer as ready for an unscoped
+        // inspect, even when the session still has approval for the folder.
+        saved.retain(|key, _| {
+            accepts(key) && (scoped.is_some() || key.root.starts_with(&snapshot.project_root))
+        });
+        saved
+    };
+    let collect = |sweep: Option<&ScopedSweep>| {
+        if applicability_is_empty {
+            // With no applicable producer, there is no diagnostic artifact to wait for.
+            DiagnosticsCollection {
+                applicability_is_empty: true,
+                ..DiagnosticsCollection::default()
+            }
+        } else {
+            collect_warm_batch(
+                ctx,
+                snapshot,
+                expected_producers,
+                scoped.as_ref().map(|(_, producer_keys, _)| producer_keys),
+                scoped
+                    .as_ref()
+                    .map(|(candidates, _, _)| candidates.files.as_slice()),
+                sweep,
+                producer_wait_gaps,
+                keys,
+            )
+        }
+    };
+    let warming_inputs = if scoped.is_some()
+        && sweep_deadline.is_some()
+        && !applicability_is_empty
+        && !expected_producers.is_empty()
+    {
+        let lsp = manager.lock();
+        expected_producers
+            .iter()
+            .map(|key| Some((key, lsp.warming_rust_check_input_stamp(key)?)))
+            .collect::<Option<HashMap<_, _>>>()
+    } else {
+        None
+    };
+    // Read the warm store before validating a cold Rust record. If it avoids
+    // all per-file work, the validation already follows the last read and does
+    // not need a second, potentially slow, fingerprint.
+    let early_collection = warming_inputs.as_ref().map(|_| collect(None));
+    let saved = validate_saved();
     let warm_files = if scoped.is_none() {
-        manager
-            .lock()
-            .diagnostic_working_files()
+        let files = manager.lock().diagnostic_working_files();
+        files
             .into_iter()
             .filter(|file| file.starts_with(&snapshot.project_root))
+            .filter(|file| {
+                keys.is_none()
+                    || inspect_producer_keys_for_file(snapshot, file)
+                        .iter()
+                        .any(accepts)
+            })
             .collect::<Vec<_>>()
     } else {
         Vec::new()
     };
     let mut sweep = match (&scoped, sweep_deadline) {
-        (Some((candidates, _)), Some(deadline)) if !applicability_is_empty => {
-            Some(sweep_scoped_files(
+        (Some((candidates, _, _)), Some(deadline)) if !applicability_is_empty => {
+            Some(sweep_scoped_files_in_pass(
                 ctx,
                 &snapshot.config,
                 &snapshot.project_root,
+                &snapshot.approved_project_folders,
                 &candidates.files,
                 expected_producers,
                 |key, file| saved.get(key).is_some_and(|check| check.covers(file)),
                 deadline,
+                pass_files,
             ))
         }
         (None, Some(deadline)) if !applicability_is_empty && !warm_files.is_empty() => {
@@ -377,29 +589,47 @@ pub fn run_diagnostics_category(
     if let Some(sweep) = &mut sweep {
         sweep.revalidate_requested_reports();
     }
-    let mut collection = if applicability_is_empty {
-        // No applicable producer means there is no diagnostic artifact to wait
-        // for; the empty category is authoritative for this applicability snapshot.
-        DiagnosticsCollection {
-            applicability_is_empty: true,
-            ..DiagnosticsCollection::default()
-        }
-    } else {
-        collect_warm_working_set(
-            ctx,
-            snapshot,
-            expected_producers,
-            scoped.as_ref().map(|(_, producer_keys)| producer_keys),
-            scoped
-                .as_ref()
-                .map(|(candidates, _)| candidates.files.as_slice()),
-            sweep.as_ref(),
-        )
+    let inputs_unchanged = || {
+        warming_inputs.as_ref().is_some_and(|inputs| {
+            let lsp = manager.lock();
+            inputs
+                .iter()
+                .all(|(key, stamp)| lsp.warming_rust_check_input_stamp(key) == Some(*stamp))
+        })
     };
-    collection.indexing_gaps = indexing_gaps
-        .iter()
-        .map(|(server, reason)| ((server_id(server), server.root.clone()), reason.clone()))
-        .collect();
+    let reuse_saved = warming_inputs.as_ref().is_some_and(|inputs| {
+        !saved.is_empty()
+            && saved.keys().all(|key| inputs.contains_key(key))
+            && sweep
+                .as_ref()
+                .is_some_and(|sweep| sweep.eligible_files.is_empty())
+    });
+    let early_collection = if reuse_saved {
+        // A watcher edit can arrive after the fingerprint. Deliver queued events
+        // before checking the input stamps, even though no files were opened.
+        ctx.forward_queued_watcher_changes();
+        early_collection.filter(|_| inputs_unchanged())
+    } else {
+        None
+    };
+    let reuse_saved = early_collection.is_some();
+    let mut collection = early_collection.unwrap_or_else(|| collect(sweep.as_ref()));
+    // Collection may have replaced a startup timeout with a live indexing
+    // gap. Record only the failures it didn't replace before adding gaps
+    // from the earlier quiescence wait.
+    collection.record_producer_failures(producer_failures, &snapshot.project_root);
+    collection
+        .indexing_gaps
+        .extend(
+            producer_wait_gaps
+                .iter()
+                .filter_map(|(server, gap)| match gap {
+                    InspectProducerWaitGap::Quiescence(reason) => {
+                        Some(((server_id(server), server.root.clone()), reason.clone()))
+                    }
+                    InspectProducerWaitGap::StartupTimedOut(_) => None,
+                }),
+        );
     for key in expected_producers {
         if let Some(authority) = manager.lock().analysis_progress_authority(key) {
             collection.producer_authority.push((
@@ -440,9 +670,8 @@ pub fn run_diagnostics_category(
                 .map(|key| (server_id(key), key.root.clone())),
         );
     }
-    collection.record_producer_failures(producer_failures, &snapshot.project_root);
     if scoped.is_none() && !collection.producer_failures_by_key.is_empty() {
-        collection.record_unscoped_failure_files(snapshot, scope, sweep_deadline);
+        collection.record_unscoped_failure_files(snapshot, scope, sweep_deadline, include_tests);
     }
     collection.not_applicable = not_applicable
         .iter()
@@ -450,27 +679,12 @@ pub fn run_diagnostics_category(
         .collect();
     if scoped.is_none() {
         let lsp = manager.lock();
-        for (key, file) in lsp.unverified_diagnostic_files() {
-            if !file.starts_with(&snapshot.project_root)
-                || sweep.as_ref().is_some_and(|sweep| {
-                    matches!(
-                        sweep.requested_reports.get(&(file.clone(), key.clone())),
-                        Some(Ok(_))
-                    )
-                })
-            {
-                continue;
-            }
-            collection.scope_coverage_gaps.push(ScopedCoverageGap {
-                file,
-                reason: CURRENT_CONTENT_UNVERIFIED_REASON,
-                cause: CoverageCause {
-                    producer: Some(server_id(&key)),
-                    root: Some(key.root),
-                    reason: CURRENT_CONTENT_UNVERIFIED_REASON.into(),
-                },
-            });
-        }
+        collection.record_unscoped_unverified_files(
+            &snapshot.project_root,
+            lsp.unverified_diagnostic_files(),
+            sweep.as_ref(),
+            accepts,
+        );
         // An opened document with no publication is unknown too. A report with
         // no document version must never turn that absence into checked-clean.
         for file in &warm_files {
@@ -486,17 +700,21 @@ pub fn run_diagnostics_category(
                         .any(|((path, _), result)| path == file && result.is_ok())
                 })
             {
-                let keys = producer_keys_for_file(file, &snapshot.config, &snapshot.project_root);
+                let mut keys = inspect_producer_keys_for_file(snapshot, file);
+                keys.retain(accepts);
+                if keys.is_empty() && !include_unmatched {
+                    continue;
+                }
                 let causes = if keys.is_empty() {
                     vec![CoverageCause::unattributed(
-                        CURRENT_CONTENT_UNVERIFIED_REASON,
+                        current_content_unverified_reason(),
                     )]
                 } else {
                     keys.iter()
                         .map(|key| {
                             CoverageCause::for_producer(
                                 key,
-                                CURRENT_CONTENT_UNVERIFIED_REASON.into(),
+                                current_content_unverified_reason().into(),
                             )
                         })
                         .collect()
@@ -505,7 +723,7 @@ pub fn run_diagnostics_category(
                     .scope_coverage_gaps
                     .extend(causes.into_iter().map(|cause| ScopedCoverageGap {
                         file: file.clone(),
-                        reason: CURRENT_CONTENT_UNVERIFIED_REASON,
+                        reason: current_content_unverified_reason(),
                         cause,
                     }));
             }
@@ -524,25 +742,24 @@ pub fn run_diagnostics_category(
 
     // Revalidate after per-file work. A successful early validation only skips
     // the cold wait; it cannot certify inputs which changed during that wait.
-    let saved = crate::lsp::manager::LspManager::saved_rust_checks_unlocked(
-        &manager,
-        sweep_deadline
-            .unwrap_or_else(|| Instant::now() + crate::lsp::completed_rust_check::BUDGET)
-            .min(Instant::now() + crate::lsp::completed_rust_check::BUDGET),
-    );
+    let saved = if reuse_saved && inputs_unchanged() {
+        saved
+    } else {
+        validate_saved()
+    };
     // A cargo check that completed during this request still needs this
     // re-verification, which is bounded by the same phase deadline the check
     // used. When it runs out of time the producer stays unknown, but its reason
     // must say the check finished rather than that one is still required.
     for key in explicit_checks_completed {
         if !saved.contains_key(&key) && !explicit_check_reasons.contains_key(&key) {
-            explicit_check_reasons.insert(key, EXPLICIT_CHECK_UNVERIFIED_REASON.to_string());
+            explicit_check_reasons.insert(key, explicit_check_unverified_reason());
         }
     }
     for (key, check) in saved {
         if scoped
             .as_ref()
-            .is_some_and(|(_, producers)| !producers.contains(&key))
+            .is_some_and(|(_, producers, _)| !producers.contains(&key))
         {
             continue;
         }
@@ -553,9 +770,10 @@ pub fn run_diagnostics_category(
                 .insert((server_id(&key), key.root.clone()));
         }
         collection.apply_saved_check(
+            snapshot,
             &key,
             check,
-            scoped.as_ref().map(|(files, _)| &*files.files),
+            scoped.as_ref().map(|(files, _, _)| &*files.files),
             |row| lsp.is_compiler_only_merge_input(&key, row),
         );
     }
@@ -570,8 +788,8 @@ pub fn run_diagnostics_category(
     if manager.lock().rust_cargo_disabled_for_worker() {
         let scope_producers = scoped
             .as_ref()
-            .map(|(_, keys)| keys.clone())
-            .unwrap_or_else(|| scope_producer_keys(snapshot, scope));
+            .map(|(_, keys, _)| keys.clone())
+            .unwrap_or_else(|| scope_producer_keys(snapshot, scope, include_tests));
         for key in expected_producers
             .iter()
             .chain(producer_failures.iter().map(|failure| &failure.server_key))
@@ -595,7 +813,7 @@ pub fn run_diagnostics_category(
                 }),
         );
 
-    if let Some((candidates, _)) = &scoped {
+    if let Some((candidates, _, scope_files)) = &scoped {
         // A registered document pull certifies only its own scoped file. Other
         // open files may still have workspace progress; that cannot downgrade
         // successful file pulls or certify any unrequested file.
@@ -608,10 +826,7 @@ pub fn run_diagnostics_category(
                 let files = candidates
                     .files
                     .iter()
-                    .filter(|file| {
-                        producer_keys_for_file(file, &snapshot.config, &snapshot.project_root)
-                            .contains(key)
-                    })
+                    .filter(|file| inspect_producer_keys_for_file(snapshot, file).contains(key))
                     .collect::<Vec<_>>();
                 if !files.is_empty()
                     && files
@@ -627,7 +842,13 @@ pub fn run_diagnostics_category(
         }
         collection.apply_scope(scope);
         collection.scope_walk_truncated = !candidates.walk_complete;
-        collection.record_scope_coverage_gaps(ctx, snapshot, &candidates.files, sweep.as_ref());
+        collection.record_scope_coverage_gaps(
+            ctx,
+            snapshot,
+            &candidates.files,
+            sweep.as_ref(),
+            keys,
+        );
         // Per-file gaps account for enumerated files; a truncated walk adds a
         // separate gap for files we could not inventory. Neither needs global
         // quiescence signals that may describe files outside the scope.
@@ -665,51 +886,43 @@ pub fn run_diagnostics_category(
                 row.provisional |= row_is_uncovered(row);
             }
         }
-        let saved_files = collection.saved_files.keys().cloned().collect::<Vec<_>>();
-        let not_examined = sweep.as_ref().map_or(0, |sweep| sweep.not_examined.len());
-        let mut payload = collection.into_payload(snapshot);
-        // File inventory is independent of analysis: warm collection performs
-        // no sweep, and another scanner may exhaust its budget before reporting
-        // a count. Keep uncovered files from being mistaken for an empty scope.
-        payload["scope_files"] = serde_json::json!(candidates.files.len());
-        if let Some(sweep) = sweep.as_mut() {
-            // Include files covered only by a saved `cargo check` result,
-            // counting each file once even if the native sweep tried it too.
-            let eligible = sweep
-                .eligible_files
-                .iter()
-                .chain(saved_files.iter())
-                .collect::<HashSet<_>>();
-            let authoritative = eligible
-                .iter()
-                .copied()
-                .filter(|file| !uncovered.contains(*file))
-                .count();
-            payload["coverage"] = serde_json::json!({
-                "files": eligible.len(),
-                "examined": eligible.len() - not_examined,
-                "authoritative": authoritative,
-                "not_examined": not_examined,
-                "file_cap": SCOPED_SWEEP_FILE_CAP,
-            });
+        let coverage = sweep.as_mut().map(|sweep| {
+            let coverage = ScopedBatchCoverage {
+                eligible: sweep
+                    .eligible_files
+                    .iter()
+                    .chain(collection.saved_files.keys())
+                    .cloned()
+                    .collect(),
+                not_examined: sweep.not_examined.keys().cloned().collect(),
+            };
             sweep.close_opened(ctx);
-        }
-        return JobOutcome::Fresh { payload };
+            coverage
+        });
+        return Ok(CollectedBatch {
+            collection,
+            scope_files: Some(*scope_files),
+            coverage,
+        });
     }
 
-    if collection.is_reportable()
+    if keys.is_some()
+        || collection.is_reportable()
         || !collection.indexing_gaps.is_empty()
         || !collection.checking_producers.is_empty()
         || !collection.cargo_disabled_producers.is_empty()
     {
-        JobOutcome::Fresh {
-            payload: collection.into_payload(snapshot),
-        }
+        Ok(CollectedBatch {
+            collection,
+            scope_files: None,
+            coverage: None,
+        })
     } else {
-        JobOutcome::pending(true)
+        Err(JobOutcome::pending(true))
     }
 }
 
+#[cfg(test)]
 fn collect_warm_working_set(
     ctx: &dyn DiagnosticsHost,
     snapshot: &InspectSnapshot,
@@ -717,10 +930,34 @@ fn collect_warm_working_set(
     scope_producers: Option<&HashSet<ServerKey>>,
     scoped_files: Option<&[PathBuf]>,
     sweep: Option<&ScopedSweep>,
+    producer_wait_gaps: &[(ServerKey, InspectProducerWaitGap)],
+) -> DiagnosticsCollection {
+    collect_warm_batch(
+        ctx,
+        snapshot,
+        expected_producers,
+        scope_producers,
+        scoped_files,
+        sweep,
+        producer_wait_gaps,
+        None,
+    )
+}
+
+fn collect_warm_batch(
+    ctx: &dyn DiagnosticsHost,
+    snapshot: &InspectSnapshot,
+    expected_producers: &[ServerKey],
+    scope_producers: Option<&HashSet<ServerKey>>,
+    scoped_files: Option<&[PathBuf]>,
+    sweep: Option<&ScopedSweep>,
+    producer_wait_gaps: &[(ServerKey, InspectProducerWaitGap)],
+    batch_keys: Option<&HashSet<ServerKey>>,
 ) -> DiagnosticsCollection {
     let manager = ctx.lsp_manager();
     let mut collection = DiagnosticsCollection::default();
     let mut tsconfig_membership = TsconfigMembershipCache::new();
+    let accepts_producer = |key: &ServerKey| batch_keys.is_none_or(|keys| keys.contains(key));
     // External workspace servers can publish unrelated files too. Retain only
     // the requested files outside the project; unscoped collection stays local.
     let scoped_files = scoped_files.map(|files| {
@@ -757,9 +994,11 @@ fn collect_warm_working_set(
         collection.producer_reports = lsp
             .authoritative_diagnostic_reports()
             .filter(|(server, file, _)| {
-                !replaced_by_scoped_request(server, file)
+                accepts_producer(server)
+                    && !replaced_by_scoped_request(server, file)
                     && accepts_file(file)
-                    && !tsconfig_membership.should_skip_diagnostics(file)
+                    && accepts_diagnostics_boundary(snapshot, server, file)
+                    && !tsconfig_membership.excludes_producer(file, server)
             })
             .map(|(server, file, diagnostics)| {
                 (
@@ -786,8 +1025,34 @@ fn collect_warm_working_set(
         } else {
             expected_producers.to_vec()
         };
+        producers.retain(accepts_producer);
         if let Some(scope_producers) = scope_producers {
             producers.retain(|server| scope_producers.contains(server));
+        } else if producer_wait_gaps
+            .iter()
+            .any(|(_, gap)| matches!(gap, InspectProducerWaitGap::StartupTimedOut(_)))
+        {
+            // A detached handshake may register after the startup wait gave
+            // up. Observe it under the same lock as the settlement check so
+            // its live warming state and its gap agree.
+            let active = lsp.active_server_keys();
+            for (key, gap) in producer_wait_gaps {
+                let InspectProducerWaitGap::StartupTimedOut(started) = gap else {
+                    continue;
+                };
+                if active.contains(key)
+                    && lsp.server_is_warming(key)
+                    && !lsp.producer_has_settled(key)
+                {
+                    if !producers.contains(key) {
+                        producers.push(key.clone());
+                    }
+                    collection.indexing_gaps.insert(
+                        (server_id(key), key.root.clone()),
+                        indexing_wait_reason(started.elapsed()),
+                    );
+                }
+            }
         }
         for server in &producers {
             if let Some(note) = lsp.producer_warning(server) {
@@ -838,18 +1103,28 @@ fn collect_warm_working_set(
                         .authoritative_empty_producers
                         .insert(server_id(server));
                 } else if !reported {
-                    let reason = "producer exited without an authoritative diagnostic result; retry aft_inspect";
+                    let reason = format!(
+                        "producer exited without an authoritative diagnostic result; retry {}",
+                        reply_tool_name("aft_inspect")
+                    );
                     collection
                         .producer_failures
-                        .insert(server_id(server), reason.into());
+                        .insert(server_id(server), reason.clone());
                     // Keyed by server as well, so the gap row names the
                     // workspace root like every other failed-producer row.
                     collection
                         .producer_failures_by_key
-                        .insert(server.clone(), reason.into());
+                        .insert(server.clone(), reason);
                 }
             }
-            if !lsp.producer_has_settled(server) && !collection.checking_producers.contains(&key) {
+            // Pyright's in-process refresh can still be reporting workspace
+            // progress after all requested document pulls have already answered.
+            let scoped_pyright_answered = scope_producers.is_some()
+                && sweep.is_some_and(|sweep| sweep.pyright_pull_covers_scope(server));
+            if !scoped_pyright_answered
+                && !lsp.producer_has_settled(server)
+                && !collection.checking_producers.contains(&key)
+            {
                 collection.servers_pending.insert(key);
             }
         }
@@ -857,7 +1132,9 @@ fn collect_warm_working_set(
             !producers.is_empty() && collection.servers_pending.is_empty();
         collection.diagnostics = lsp
             .current_diagnostic_reports()
-            .filter(|(server, file, _)| !replaced_by_scoped_request(server, file))
+            .filter(|(server, file, _)| {
+                accepts_producer(server) && !replaced_by_scoped_request(server, file)
+            })
             .flat_map(|(server, _, entry)| {
                 entry
                     .diagnostics
@@ -873,7 +1150,7 @@ fn collect_warm_working_set(
 
     if let Some(sweep) = sweep {
         for ((file, server), result) in &sweep.requested_reports {
-            if !accepts_file(file) || tsconfig_membership.should_skip_diagnostics(file) {
+            if !accepts_file(file) || tsconfig_membership.excludes_producer(file, server) {
                 continue;
             }
             if let Ok(diagnostics) = result {
@@ -896,7 +1173,10 @@ fn collect_warm_working_set(
 
     collection.diagnostics.retain(|diagnostic| {
         accepts_file(&diagnostic.diagnostic.file)
-            && !tsconfig_membership.should_skip_diagnostics(&diagnostic.diagnostic.file)
+            && diagnostic.producer.as_ref().is_none_or(|key| {
+                accepts_diagnostics_boundary(snapshot, key, &diagnostic.diagnostic.file)
+                    && !tsconfig_membership.excludes_producer(&diagnostic.diagnostic.file, key)
+            })
     });
     collection
 }
@@ -914,8 +1194,6 @@ enum ScopedFileCoverage {
     /// Only warming (provisional) reports exist: the reporting server has not
     /// reached quiescence yet.
     Warming,
-    /// An explicitly scoped external file is excluded from its TypeScript project.
-    ExcludedByTsconfig,
 }
 
 /// Test hook: force every scoped file to read as authoritatively covered.
@@ -936,23 +1214,47 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+// A server can outlive a folder's approval, but its reports cannot certify
+// files for a request that no longer has that workspace boundary.
+fn accepts_diagnostics_boundary(snapshot: &InspectSnapshot, key: &ServerKey, file: &Path) -> bool {
+    !key.kind.is_project_bounded()
+        || file.starts_with(&snapshot.project_root)
+        || snapshot
+            .diagnostics_project_folder(file)
+            .is_some_and(|folder| key.root.starts_with(folder))
+}
+
 fn scoped_file_coverage(
     ctx: &dyn DiagnosticsHost,
-    config: &Config,
+    snapshot: &InspectSnapshot,
     file: &Path,
+    batch_keys: Option<&HashSet<ServerKey>>,
+    excluded_typescript: bool,
 ) -> ScopedFileCoverage {
     if FORCE_SCOPED_DIAGNOSTIC_COVERAGE.with(std::cell::Cell::get) {
         return ScopedFileCoverage::Covered;
     }
-    if servers_for_file(file, config).is_empty() {
+    if servers_for_file(file, &snapshot.config).is_empty() {
         return ScopedFileCoverage::NoProducer;
     }
+    let file = crate::path_identity::normalize_path(file);
     let manager = ctx.lsp_manager();
     let lsp = manager.lock();
-    if lsp.has_authoritative_report_for_file(file) {
+    let accepts = |key: &ServerKey| {
+        batch_keys.is_none_or(|keys| keys.contains(key))
+            && accepts_diagnostics_boundary(snapshot, key, &file)
+            && !(excluded_typescript && key.kind.is_typescript())
+    };
+    if lsp.has_authoritative_report_for_file_matching(&file, accepts) {
         return ScopedFileCoverage::Covered;
     }
-    if lsp.has_diagnostic_report_for_file(file) {
+    if batch_keys.map_or_else(
+        || !excluded_typescript && lsp.has_diagnostic_report_for_file(&file),
+        |keys| {
+            keys.iter()
+                .any(|key| accepts(key) && lsp.has_diagnostic_report_for_server_file(key, &file))
+        },
+    ) {
         // Reports exist but every one is warming (provisional): the server
         // published before reaching quiescence, so its view is not
         // authoritative yet.
@@ -1015,7 +1317,7 @@ pub fn scope_walk_gap() -> Value {
     serde_json::json!({
         "kind": "analysis_incomplete",
         "producer": "scoped file walk",
-        "reason": "scope_walk_truncated: the scoped file walk reached its entry limit or deadline; file counts are lower bounds and unvisited files remain unchecked; narrow scope or retry aft_inspect",
+        "reason": format!("scope_walk_truncated: the scoped file walk reached its entry limit or deadline; file counts are lower bounds and unvisited files remain unchecked; narrow scope or retry {}", reply_tool_name("aft_inspect")),
     })
 }
 
@@ -1027,16 +1329,23 @@ pub fn scope_walk_gap() -> Value {
 /// project census and the language-server discovery exclusions;
 /// only files with a registered producer are candidates there, because
 /// directories inevitably contain non-code files nobody expects diagnostics
-/// for. In-root files a tsconfig excludes are skipped. Explicit external files
-/// remain candidates so an excluded file is named as unchecked rather than clean.
+/// for. Files excluded by TypeScript's config remain candidates if another
+/// producer applies. Explicit file roots stay candidates even when excluded.
 #[doc(hidden)]
 pub fn scoped_coverage_candidates(
     snapshot: &InspectSnapshot,
     scope: &JobScope,
     config: &Config,
     deadline: Option<Instant>,
+    include_tests: bool,
 ) -> ScopedCoverageCandidates {
-    scoped_coverage_candidates_with_budget(snapshot, scope, config, ScopeWalkBudget::new(deadline))
+    scoped_coverage_candidates_with_budget(
+        snapshot,
+        scope,
+        config,
+        ScopeWalkBudget::new(deadline),
+        include_tests,
+    )
 }
 
 fn scoped_coverage_candidates_with_budget(
@@ -1044,6 +1353,7 @@ fn scoped_coverage_candidates_with_budget(
     scope: &JobScope,
     config: &Config,
     budget: ScopeWalkBudget,
+    include_tests: bool,
 ) -> ScopedCoverageCandidates {
     let roots = if scope.roots().is_empty() {
         vec![snapshot.project_root.clone()]
@@ -1060,11 +1370,6 @@ fn scoped_coverage_candidates_with_budget(
     let mut tsconfig_membership = TsconfigMembershipCache::new();
     for root in roots {
         if root.is_file() {
-            if root.starts_with(&snapshot.project_root)
-                && tsconfig_membership.should_skip_diagnostics(&root)
-            {
-                continue;
-            }
             candidates.insert(root);
             continue;
         }
@@ -1081,17 +1386,37 @@ fn scoped_coverage_candidates_with_budget(
                 let depth = path
                     .strip_prefix(&walk_root)
                     .map_or(0, |path| path.components().count());
-                !crate::lsp::roots::skip_in_server_walk(
+                !crate::lsp::roots::skip_in_server_walk_with_tests(
                     &path.file_name().unwrap_or_default().to_string_lossy(),
                     depth,
+                    include_tests,
                 )
             },
             move || walk_budget.keep_walking(),
         );
         for path in walker {
-            let has_producer = !servers_for_file(&path, config).is_empty();
-            if tsconfig_membership.should_skip_diagnostics(&path) || !has_producer {
+            let servers = servers_for_file(&path, config);
+            if servers.is_empty() {
                 continue;
+            }
+            if servers.iter().any(|server| server.kind.is_typescript()) {
+                let mut keys = servers
+                    .into_iter()
+                    .filter_map(|def| {
+                        producer_key_for_server(
+                            &path,
+                            config,
+                            &snapshot.project_root,
+                            &snapshot.approved_project_folders,
+                            def,
+                        )
+                    })
+                    .peekable();
+                if keys.peek().is_some()
+                    && keys.all(|key| tsconfig_membership.excludes_producer(&path, &key))
+                {
+                    continue;
+                }
             }
             candidates.insert(path);
         }
@@ -1105,22 +1430,48 @@ fn scoped_coverage_candidates_with_budget(
 
 /// The language servers that would analyze the files of a request scope.
 #[doc(hidden)]
-pub fn scope_producer_keys(snapshot: &InspectSnapshot, scope: &JobScope) -> HashSet<ServerKey> {
-    scoped_coverage_candidates(snapshot, scope, &snapshot.config, None)
+pub fn scope_producer_keys(
+    snapshot: &InspectSnapshot,
+    scope: &JobScope,
+    include_tests: bool,
+) -> HashSet<ServerKey> {
+    let mut membership = TsconfigMembershipCache::new();
+    scoped_coverage_candidates(snapshot, scope, &snapshot.config, None, include_tests)
         .files
         .iter()
-        .flat_map(|file| producer_keys_for_file(file, &snapshot.config, &snapshot.project_root))
+        .flat_map(|file| {
+            let mut keys = inspect_producer_keys_for_file(snapshot, file);
+            keys.retain(|key| !membership.excludes_producer(file, key));
+            keys
+        })
         .collect()
+}
+
+fn inspect_producer_keys_for_file(snapshot: &InspectSnapshot, file: &Path) -> Vec<ServerKey> {
+    producer_keys_for_file(
+        file,
+        &snapshot.config,
+        &snapshot.project_root,
+        &snapshot.approved_project_folders,
+    )
 }
 
 impl DiagnosticsCollection {
     fn apply_saved_check(
         &mut self,
+        snapshot: &InspectSnapshot,
         key: &ServerKey,
         check: crate::lsp::completed_rust_check::SavedCheck,
         scoped_files: Option<&[PathBuf]>,
         is_compiler_only: impl Fn(&StoredDiagnostic) -> bool,
     ) {
+        // Saved checks can contain files outside the server's workspace. Apply
+        // the folder boundary before enqueuing their rows; scoped collection
+        // also intersects the saved rows with the requested paths in apply_scope.
+        let accepts_file = |file: &Path| {
+            (scoped_files.is_some() || file.starts_with(&snapshot.project_root))
+                && accepts_diagnostics_boundary(snapshot, key, file)
+        };
         let producer = (server_id(key), key.root.clone());
         self.checking_producers.remove(&producer);
         self.authoritative_empty_producers.insert(server_id(key));
@@ -1138,7 +1489,10 @@ impl DiagnosticsCollection {
                 || !is_compiler_only(&row.diagnostic)
         });
         if let Some(files) = scoped_files {
-            for file in files.iter().filter(|file| check.covers(file)) {
+            for file in files
+                .iter()
+                .filter(|file| accepts_file(file) && check.covers(file))
+            {
                 self.saved_files
                     .entry(file.clone())
                     .or_default()
@@ -1146,6 +1500,9 @@ impl DiagnosticsCollection {
             }
         }
         for (file, diagnostics) in check.diagnostics {
+            if !accepts_file(&file) {
+                continue;
+            }
             let rows = diagnostics
                 .into_iter()
                 .map(|diagnostic| CollectedDiagnostic {
@@ -1164,6 +1521,13 @@ impl DiagnosticsCollection {
         project_root: &Path,
     ) {
         for failure in failures {
+            let key = &failure.server_key;
+            if self
+                .indexing_gaps
+                .contains_key(&(server_id(key), key.root.clone()))
+            {
+                continue;
+            }
             let mut reason = if failure.server_key.kind == ServerKind::Dockerfile
                 && matches!(
                     failure.result,
@@ -1183,9 +1547,7 @@ impl DiagnosticsCollection {
                     ServerAttemptResult::BinaryNotInstalled { .. }
                 )
             {
-                // Both plugins register this package in their npm auto-install
-                // table. The CLI has a doctor, not an `lsp install` command.
-                reason.push_str("; AFT plugins auto-install dockerfile-language-server-nodejs with lsp.auto_install enabled (user config) into <AFT cache>/lsp-packages/dockerfile-language-server-nodejs/node_modules/.bin; diagnose with `npx @cortexkit/aft doctor lsp <file>`");
+                reason.push_str(". Dockerfile diagnostics are unavailable. Ask the person to set up the Dockerfile language server.");
             }
             self.producer_failures_by_key
                 .entry(failure.server_key.clone())
@@ -1201,11 +1563,13 @@ impl DiagnosticsCollection {
         snapshot: &InspectSnapshot,
         scope: &JobScope,
         deadline: Option<Instant>,
+        include_tests: bool,
     ) {
-        let candidates = scoped_coverage_candidates(snapshot, scope, &snapshot.config, deadline);
+        let candidates =
+            scoped_coverage_candidates(snapshot, scope, &snapshot.config, deadline, include_tests);
         self.scope_walk_truncated |= !candidates.walk_complete;
         for file in candidates.files {
-            for key in producer_keys_for_file(&file, &snapshot.config, &snapshot.project_root) {
+            for key in inspect_producer_keys_for_file(snapshot, &file) {
                 if self.producer_failures_by_key.contains_key(&key) {
                     self.producer_failure_files
                         .entry(key)
@@ -1233,6 +1597,43 @@ impl DiagnosticsCollection {
         });
     }
 
+    fn record_unscoped_unverified_files(
+        &mut self,
+        project_root: &Path,
+        files: impl IntoIterator<Item = (ServerKey, PathBuf, Option<&'static str>)>,
+        sweep: Option<&ScopedSweep>,
+        accepts: impl Fn(&ServerKey) -> bool,
+    ) {
+        for (key, file, crash) in files {
+            if !accepts(&key) || !file.starts_with(project_root) {
+                continue;
+            }
+            let (reason, cause) = if let Some(crash) = crash {
+                // A failed check can replace a report collected earlier in the
+                // sweep. Neither that report nor an idle server covers the file.
+                self.authoritative_empty_producers.remove(&server_id(&key));
+                (NO_CURRENT_DIAGNOSTIC_REPORT, crash)
+            } else if sweep.is_some_and(|sweep| {
+                matches!(
+                    sweep.requested_reports.get(&(file.clone(), key.clone())),
+                    Some(Ok(_))
+                )
+            }) {
+                continue;
+            } else {
+                (
+                    current_content_unverified_reason(),
+                    current_content_unverified_reason(),
+                )
+            };
+            self.scope_coverage_gaps.push(ScopedCoverageGap {
+                file,
+                reason,
+                cause: CoverageCause::for_producer(&key, cause.into()),
+            });
+        }
+    }
+
     /// Name every scoped file that no producer has authoritatively analyzed.
     /// The global `server_ran` signal is per-root, not per-file, so without
     /// this check a scoped request for a file nothing ever analyzed would
@@ -1244,6 +1645,7 @@ impl DiagnosticsCollection {
         snapshot: &InspectSnapshot,
         candidates: &[PathBuf],
         sweep: Option<&ScopedSweep>,
+        batch_keys: Option<&HashSet<ServerKey>>,
     ) {
         if candidates.is_empty() {
             return;
@@ -1259,27 +1661,68 @@ impl DiagnosticsCollection {
                 .collect()
         };
         let mut tsconfig_membership = TsconfigMembershipCache::new();
+        let mut xcode_projects = XcodeProjectMarkers::default();
         for file in candidates {
+            let mut excluded_typescript = false;
+            if is_ts_js_file(file) {
+                let keys = inspect_producer_keys_for_file(snapshot, file);
+                if let Some(key) = keys
+                    .iter()
+                    .find(|key| tsconfig_membership.excludes_producer(file, key))
+                {
+                    let reason = "the file is excluded from diagnostics by its tsconfig";
+                    self.scope_coverage_gaps.push(ScopedCoverageGap {
+                        file: file.clone(),
+                        reason,
+                        cause: CoverageCause {
+                            reason_code: Some(EXCLUDED_BY_TSCONFIG_REASON_CODE),
+                            ..CoverageCause::for_producer(key, reason.into())
+                        },
+                    });
+                    excluded_typescript = true;
+                    if keys.iter().all(|key| key.kind.is_typescript()) {
+                        continue;
+                    }
+                }
+            }
+            let accepts = |key: &ServerKey| {
+                batch_keys.is_none_or(|keys| keys.contains(key))
+                    && accepts_diagnostics_boundary(snapshot, key, file)
+                    && !(excluded_typescript && key.kind.is_typescript())
+            };
+            let failed = manager.lock().failed_diagnostic_producer(file, accepts);
+            if let Some(key) = failed {
+                let reason = manager.lock().checker_crash_reason(&key, file);
+                self.scope_coverage_gaps.push(ScopedCoverageGap {
+                    file: file.clone(),
+                    reason: NO_CURRENT_DIAGNOSTIC_REPORT,
+                    cause: CoverageCause::for_producer(&key, reason.into()),
+                });
+                continue;
+            }
             if self.saved_files.contains_key(file) {
-                let gaps =
-                    self.saved_file_gaps(snapshot, file, sweep, &manager, &active, &authoritative);
+                let gaps = self.saved_file_gaps(
+                    snapshot,
+                    file,
+                    sweep,
+                    &manager,
+                    &active,
+                    &authoritative,
+                    batch_keys,
+                );
                 self.scope_coverage_gaps.extend(gaps);
                 continue;
             }
-            let coverage = if !file.starts_with(&snapshot.project_root)
-                && tsconfig_membership.should_skip_diagnostics(file)
-            {
-                ScopedFileCoverage::ExcludedByTsconfig
-            } else {
-                scoped_file_coverage(ctx, &snapshot.config, file)
-            };
+            let coverage =
+                scoped_file_coverage(ctx, snapshot, file, batch_keys, excluded_typescript);
             let requested = sweep
-                .filter(|_| !matches!(coverage, ScopedFileCoverage::ExcludedByTsconfig))
                 .map(|sweep| {
                     sweep
                         .requested_reports
                         .iter()
-                        .filter(|((requested, _), _)| requested == file)
+                        .filter(|((requested, key), _)| {
+                            requested == file && !(excluded_typescript && key.kind.is_typescript())
+                        })
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
@@ -1293,6 +1736,7 @@ impl DiagnosticsCollection {
                                 producer: Some(server_id(key)),
                                 root: Some(key.root.clone()),
                                 reason: reason.clone(),
+                                reason_code: None,
                             },
                         });
                     }
@@ -1305,7 +1749,7 @@ impl DiagnosticsCollection {
             // A report published while `cargo check` was still running lacks
             // the compiler's errors, so it cannot certify the file.
             let checking = sweep.and_then(|sweep| {
-                producer_keys_for_file(file, &snapshot.config, &snapshot.project_root)
+                inspect_producer_keys_for_file(snapshot, file)
                     .into_iter()
                     .find(|key| sweep.still_checking.contains(key))
             });
@@ -1319,11 +1763,12 @@ impl DiagnosticsCollection {
                         reason: {
                             let reason = manager.lock().rust_check_running_reason(&key);
                             if reason == RUST_CHECK_RUNNING_REASON {
-                                STILL_CHECKING_REASON.to_string()
+                                still_checking_reason()
                             } else {
                                 reason
                             }
                         },
+                        reason_code: None,
                     },
                 });
                 continue;
@@ -1348,50 +1793,54 @@ impl DiagnosticsCollection {
                         producer: Some(server_id(key)),
                         root: Some(key.root.clone()),
                         reason: reason.clone(),
+                        reason_code: None,
                     },
                 });
                 continue;
             }
             if !matches!(
                 coverage,
-                ScopedFileCoverage::Covered
-                    | ScopedFileCoverage::NoProducer
-                    | ScopedFileCoverage::ExcludedByTsconfig
-            ) && manager.lock().unverified_diagnostic_file(file).is_some()
+                ScopedFileCoverage::Covered | ScopedFileCoverage::NoProducer
+            ) && manager
+                .lock()
+                .unverified_diagnostic_file(file)
+                .is_some_and(|key| accepts(&key))
             {
                 self.scope_coverage_gaps.push(ScopedCoverageGap {
                     file: file.clone(),
-                    reason: CURRENT_CONTENT_UNVERIFIED_REASON,
+                    reason: current_content_unverified_reason(),
                     cause: sweep
                         .and_then(|sweep| sweep_cause(sweep, file))
                         .unwrap_or_else(|| {
-                            CoverageCause::unattributed(CURRENT_CONTENT_UNVERIFIED_REASON)
+                            CoverageCause::unattributed(current_content_unverified_reason())
                         }),
                 });
                 continue;
             }
             let reason = match coverage {
                 ScopedFileCoverage::Covered => continue,
-                ScopedFileCoverage::NoProducer => {
-                    "no LSP producer is registered for this file type"
-                }
+                ScopedFileCoverage::NoProducer => NO_DIAGNOSTICS_PRODUCER_REASON,
                 ScopedFileCoverage::NoReport => NO_CURRENT_DIAGNOSTIC_REPORT,
                 ScopedFileCoverage::Warming => {
                     "the reporting LSP server has not reached quiescence yet"
                 }
-                ScopedFileCoverage::ExcludedByTsconfig => {
-                    "the file is excluded from diagnostics by its tsconfig"
-                }
             };
-            let cause = if matches!(
-                coverage,
-                ScopedFileCoverage::NoProducer | ScopedFileCoverage::ExcludedByTsconfig
-            ) {
+            let cause = if coverage == ScopedFileCoverage::NoProducer {
                 CoverageCause::unattributed(reason)
             } else {
                 sweep
                     .and_then(|sweep| sweep_cause(sweep, file))
-                    .or_else(|| self.uncovered_file_cause(ctx, snapshot, &active, file))
+                    .or_else(|| {
+                        self.uncovered_file_cause(
+                            ctx,
+                            snapshot,
+                            &active,
+                            file,
+                            batch_keys,
+                            excluded_typescript,
+                            &mut xcode_projects,
+                        )
+                    })
                     .unwrap_or_else(|| CoverageCause::unattributed(reason))
             };
             self.scope_coverage_gaps.push(ScopedCoverageGap {
@@ -1410,10 +1859,12 @@ impl DiagnosticsCollection {
         manager: &parking_lot::Mutex<crate::lsp::manager::LspManager>,
         active: &HashSet<ServerKey>,
         authoritative: &HashSet<(&ServerKey, &PathBuf)>,
+        batch_keys: Option<&HashSet<ServerKey>>,
     ) -> Vec<ScopedCoverageGap> {
         let covered = &self.saved_files[file];
-        producer_keys_for_file(file, &snapshot.config, &snapshot.project_root)
+        inspect_producer_keys_for_file(snapshot, file)
             .into_iter()
+            .filter(|key| batch_keys.is_none_or(|keys| keys.contains(key)))
             .filter_map(|key| {
                 let requested = sweep
                     .and_then(|sweep| sweep.requested_reports.get(&(file.clone(), key.clone())));
@@ -1470,35 +1921,76 @@ impl DiagnosticsCollection {
         snapshot: &InspectSnapshot,
         active: &HashSet<ServerKey>,
         file: &Path,
+        batch_keys: Option<&HashSet<ServerKey>>,
+        excluded_typescript: bool,
+        xcode_projects: &mut XcodeProjectMarkers,
     ) -> Option<CoverageCause> {
         let config = &snapshot.config;
+        let project_root = config
+            .project_root
+            .as_deref()
+            .unwrap_or(&snapshot.project_root);
+        let servers = servers_for_file(file, config);
+        if let Some(server) = servers.first().filter(|_| {
+            snapshot.diagnostics_project_folder(file).is_none()
+                && servers
+                    .iter()
+                    .all(|server| server.kind.is_project_bounded())
+        }) {
+            return Some(CoverageCause {
+                producer: Some(server.kind.id_str().to_string()),
+                root: None,
+                reason: OUTSIDE_PROJECT_REASON.to_string(),
+                reason_code: Some(OUTSIDE_PROJECT_REASON_CODE),
+            });
+        }
         let manager = ctx.lsp_manager();
-        let lsp = manager.lock();
         let mut best: Option<(u8, CoverageCause)> = None;
-        for def in servers_for_file(file, config) {
+        for def in servers {
+            if excluded_typescript && def.kind.is_typescript() {
+                continue;
+            }
             let producer = def.kind.id_str().to_string();
-            let root = def.workspace_root_for_file_with_project_root(
+            let root = def.workspace_root_with_approved_folders(
                 file,
-                config
-                    .project_root
-                    .as_deref()
-                    .or(Some(snapshot.project_root.as_path())),
+                Some(project_root),
+                &snapshot.approved_project_folders,
+                crate::lsp::roots::RootPathMode::Resolve,
             );
-            let (rank, reason) = match &root {
+            let (rank, reason, reason_code) = match &root {
+                None if def.kind == ServerKind::SourceKit
+                    && def
+                        .root_markers
+                        .iter()
+                        .any(|marker| marker == "Package.swift")
+                    && snapshot
+                        .diagnostics_project_folder(file)
+                        .is_some_and(|boundary| xcode_projects.matches(file, &boundary)) =>
+                {
+                    (
+                        4,
+                        XCODE_PROJECT_ONLY_REASON.to_string(),
+                        Some(XCODE_PROJECT_ONLY_REASON_CODE),
+                    )
+                }
                 None => (
                     4,
                     format!(
                         "no workspace root marker found (looked for {})",
                         def.root_markers.join(", ")
                     ),
+                    None,
                 ),
                 Some(root) => {
                     let key = ServerKey {
                         kind: def.kind.clone(),
                         root: root.clone(),
                     };
-                    let (rank, cause) = self.keyed_coverage_cause(&lsp, active, &key);
-                    (rank, cause.reason)
+                    if batch_keys.is_some_and(|keys| !keys.contains(&key)) {
+                        continue;
+                    }
+                    let (rank, cause) = self.keyed_coverage_cause(&manager.lock(), active, &key);
+                    (rank, cause.reason, cause.reason_code)
                 }
             };
             if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
@@ -1508,6 +2000,7 @@ impl DiagnosticsCollection {
                         producer: Some(producer),
                         root,
                         reason,
+                        reason_code,
                     },
                 ));
             }
@@ -1699,8 +2192,12 @@ impl DiagnosticsCollection {
                     })
                 }),
         );
-        gaps.extend(self.scope_coverage_gaps.iter().map(|gap| {
-            serde_json::json!({
+        let mut tsconfig_exclusions = HashSet::new();
+        gaps.extend(self.scope_coverage_gaps.iter().filter(|gap| {
+            gap.cause.reason_code != Some(EXCLUDED_BY_TSCONFIG_REASON_CODE)
+                || tsconfig_exclusions.insert(&gap.file)
+        }).map(|gap| {
+            let mut row = serde_json::json!({
                 "kind": "uncovered_file",
                 "file": display_path(snapshot, &gap.file),
                 "reason": if gap.file.starts_with(&snapshot.project_root) {
@@ -1713,7 +2210,24 @@ impl DiagnosticsCollection {
                     "root": gap.cause.root.as_deref().map(|root| display_root(snapshot, root)),
                     "reason": gap.cause.reason,
                 },
-            })
+            });
+            if let Some(code) = gap.cause.reason_code {
+                row["cause"]["reason_code"] = code.into();
+            } else if gap.reason == NO_DIAGNOSTICS_PRODUCER_REASON {
+                let language = aft_base::lang_id::language_by_extension(&gap.file)
+                    .map(language_name)
+                    .unwrap_or_else(|| {
+                        language_id_for_extension(
+                            gap.file
+                                .extension()
+                                .and_then(|ext| ext.to_str())
+                                .unwrap_or_default(),
+                        )
+                    });
+                row["cause"]["reason_code"] = UNSUPPORTED_DIAGNOSTICS_REASON_CODE.into();
+                row["cause"]["language"] = language.into();
+            }
+            row
         }));
         if self.scope_walk_truncated {
             gaps.push(scope_walk_gap());
@@ -1899,8 +2413,6 @@ const RUNNING_WITHOUT_REPORT: &str = "running, but has not published diagnostics
 
 const UNANSWERED_DIAGNOSTICS_REQUEST: &str =
     "the reporting LSP server has not answered the diagnostics request for this file";
-const NO_CURRENT_DIAGNOSTIC_REPORT: &str =
-    "no LSP producer has a current diagnostic report for this file";
 
 /// The cause the scoped sweep recorded for an uncovered file: past the file
 /// cap, or opened without a report before the budget ran out.
@@ -1912,6 +2424,7 @@ fn sweep_cause(sweep: &ScopedSweep, file: &Path) -> Option<CoverageCause> {
             reason: format!(
                 "not examined: a scoped inspect opens at most {SCOPED_SWEEP_FILE_CAP} files; narrow the scope"
             ),
+            reason_code: None,
         });
     }
     sweep
@@ -1921,6 +2434,7 @@ fn sweep_cause(sweep: &ScopedSweep, file: &Path) -> Option<CoverageCause> {
             producer: Some(server_id(key)),
             root: Some(key.root.clone()),
             reason: reason.clone(),
+            reason_code: None,
         })
 }
 
@@ -2005,6 +2519,7 @@ fn warm_diagnostics_refresh_files(
 
 #[cfg(test)]
 mod payload_count_tests {
+    use std::collections::HashSet;
     use std::path::PathBuf;
     use std::sync::{Arc, RwLock};
     use std::time::Instant;
@@ -2050,6 +2565,101 @@ mod payload_count_tests {
             }],
             server_ran: true,
             ..DiagnosticsCollection::default()
+        }
+    }
+
+    #[test]
+    fn unscoped_failed_check_takes_precedence_over_the_sweeps_earlier_success() {
+        let snapshot = snapshot();
+        let key = ServerKey {
+            kind: ServerKind::Python,
+            root: snapshot.project_root.clone(),
+        };
+        let broken = snapshot.project_root.join("broken.py");
+        let stale = snapshot.project_root.join("stale.py");
+        let mut sweep = super::ScopedSweep::default();
+        for file in [&broken, &stale] {
+            sweep
+                .requested_reports
+                .insert((file.clone(), key.clone()), Ok(Vec::new()));
+        }
+        let mut collection = DiagnosticsCollection::default();
+        collection
+            .authoritative_empty_producers
+            .insert("python".into());
+        collection.record_unscoped_unverified_files(
+            &snapshot.project_root,
+            [
+                (
+                    key.clone(),
+                    broken,
+                    Some(crate::lsp::manager::checker_crash_restart::CHECKER_CRASHED_REASON),
+                ),
+                (key, stale, None),
+            ],
+            Some(&sweep),
+            |_| true,
+        );
+
+        let report = collection.into_payload(&snapshot);
+        let gaps = report["gaps"].as_array().expect("diagnostic gaps");
+        assert_eq!(gaps.len(), 1, "{report:#}");
+        assert_eq!(gaps[0]["file"], "broken.py", "{report:#}");
+        assert_eq!(
+            gaps[0]["cause"]["reason"],
+            crate::lsp::manager::checker_crash_restart::CHECKER_CRASHED_REASON,
+            "{report:#}"
+        );
+        assert_eq!(report["complete"], false, "{report:#}");
+        assert!(
+            report["by_producer"]["python"]["errors"].is_null(),
+            "{report:#}"
+        );
+    }
+
+    #[test]
+    fn scoped_coverage_marks_only_files_without_applicable_producers_unsupported() {
+        let ctx = crate::inspect::test_support::DiagnosticsFixture::default();
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(temp.path());
+        let snapshot = InspectSnapshot::new(
+            root.clone(),
+            root.join(".aft"),
+            Arc::new(Config {
+                disabled_lsp: ["yaml".into()].into(),
+                ..Config::default()
+            }),
+            Arc::new(RwLock::new(SymbolCache::new())),
+        );
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let fixtures = [
+            ("data.json", "{}", Some("json")),
+            ("data.yaml", "key: value", Some("yaml")),
+            (
+                "index.html",
+                "<!doctype html><title>Example</title>",
+                Some("html"),
+            ),
+            ("notes.txt", "notes", Some("plaintext")),
+            ("main.py", "x = 1", None),
+        ];
+        let files = fixtures.map(|(file, text, _)| {
+            let path = root.join(file);
+            std::fs::write(&path, text).unwrap();
+            path
+        });
+        let mut collection = DiagnosticsCollection::default();
+        collection.record_scope_coverage_gaps(&ctx, &snapshot, &files, None, None);
+        let report = collection.into_payload(&snapshot);
+        let gaps = report["gaps"].as_array().expect("scoped gaps");
+        for (file, _, language) in fixtures {
+            let cause = &gaps.iter().find(|gap| gap["file"] == file).unwrap()["cause"];
+            assert_eq!(cause["language"].as_str(), language, "{report:#}");
+            assert_eq!(
+                cause["reason_code"].as_str(),
+                language.map(|_| "language_unsupported"),
+                "{report:#}"
+            );
         }
     }
 
@@ -2127,22 +2737,24 @@ mod payload_count_tests {
             store.publish(key.clone(), file.clone(), vec![diagnostic]);
             store.certify_content(key, &file, crate::lsp::document::file_content_hash(&file));
         }
-        let mut collected = super::collect_warm_working_set(&ctx, &snapshot, &[], None, None, None);
+        let mut collected =
+            super::collect_warm_working_set(&ctx, &snapshot, &[], None, None, None, &[]);
         assert_eq!(collected.diagnostics.len(), 3);
         for key in [&rust, &custom, &other_rust] {
             collected.scope_coverage_gaps.push(ScopedCoverageGap {
                 file: file.clone(),
-                reason: super::CURRENT_CONTENT_UNVERIFIED_REASON,
+                reason: super::current_content_unverified_reason(),
                 cause: CoverageCause {
                     producer: Some(super::server_id(key)),
                     root: Some(key.root.clone()),
-                    reason: super::CURRENT_CONTENT_UNVERIFIED_REASON.into(),
+                    reason: super::current_content_unverified_reason().into(),
+                    reason_code: None,
                 },
             });
         }
         let check = crate::lsp::completed_rust_check::SavedCheck::fixture(&rust.root);
         assert!(check.covers(&file));
-        collected.apply_saved_check(&rust, check, None, |row| {
+        collected.apply_saved_check(&snapshot, &rust, check, None, |row| {
             row.message == "replaced compiler error"
         });
 
@@ -2171,6 +2783,36 @@ mod payload_count_tests {
     }
 
     #[test]
+    fn saved_compiler_rows_respect_the_file_boundary_even_for_a_local_producer() {
+        let (_temp, mut snapshot, local, [rust, _]) = saved_rust_fixture();
+        let approved = tempfile::tempdir().unwrap();
+        let external_root = crate::path_identity::canonicalize_normalized(approved.path());
+        let external = external_root.join("external.rs");
+        std::fs::write(&external, "pub fn external() {}\n").unwrap();
+        snapshot.approved_project_folders.push(external_root);
+
+        let mut check = crate::lsp::completed_rust_check::SavedCheck::fixture(&rust.root);
+        let mut diagnostic = collection().diagnostics.remove(0).diagnostic;
+        for file in [&local, &external] {
+            diagnostic.file = file.clone();
+            check
+                .diagnostics
+                .insert(file.clone(), vec![diagnostic.clone()]);
+        }
+
+        let scoped = [local, external];
+        for selected in [None, Some(scoped.as_slice())] {
+            let mut collected = DiagnosticsCollection::default();
+            collected.apply_saved_check(&snapshot, &rust, check.clone(), selected, |_| false);
+            let payload = collected.into_payload(&snapshot);
+            assert_eq!(payload["items"].as_array().unwrap().len(), 1, "{payload:#}");
+            assert_eq!(payload["items"][0]["file"], "src/lib.rs", "{payload:#}");
+            assert_eq!(payload["errors"], 1, "{payload:#}");
+            assert_eq!(payload["by_producer"]["rust"]["errors"], 1, "{payload:#}");
+        }
+    }
+
+    #[test]
     fn saved_compiler_snapshot_does_not_replace_native_rust_rows_or_cover_missing_native_reports() {
         let (_temp, snapshot, file, [rust, _]) = saved_rust_fixture();
         let ctx = super::super::test_support::DiagnosticsFixture::default();
@@ -2185,18 +2827,20 @@ mod payload_count_tests {
             store.publish(rust.clone(), file.clone(), vec![diagnostic]);
             store.certify_content(&rust, &file, crate::lsp::document::file_content_hash(&file));
         }
-        let mut collected = super::collect_warm_working_set(&ctx, &snapshot, &[], None, None, None);
+        let mut collected =
+            super::collect_warm_working_set(&ctx, &snapshot, &[], None, None, None, &[]);
         assert_eq!(collected.diagnostics.len(), 1);
         collected.scope_coverage_gaps.push(ScopedCoverageGap {
             file: file.clone(),
-            reason: super::CURRENT_CONTENT_UNVERIFIED_REASON,
+            reason: super::current_content_unverified_reason(),
             cause: CoverageCause {
                 producer: Some(super::server_id(&rust)),
                 root: Some(rust.root.clone()),
-                reason: super::CURRENT_CONTENT_UNVERIFIED_REASON.into(),
+                reason: super::current_content_unverified_reason().into(),
+                reason_code: None,
             },
         });
-        collected.apply_saved_check(&rust, check, Some(&[file]), |_| false);
+        collected.apply_saved_check(&snapshot, &rust, check, Some(&[file]), |_| false);
         let payload = collected.into_payload(&snapshot);
         assert_eq!(
             payload["items"][0]["message"], "live native Rust diagnostic",
@@ -2288,6 +2932,153 @@ mod payload_count_tests {
     }
 
     #[test]
+    fn scoped_inspect_keeps_restored_compiler_evidence_while_rust_is_indexing() {
+        let (payload, probes) = restore_during_rust_startup(false);
+        assert_eq!(
+            payload["coverage"]["files"], 1,
+            "{probes} validation probes; {payload:#}"
+        );
+        assert_eq!(probes, 2);
+        assert!(
+            payload["by_producer"]["rust"]["errors"].is_null(),
+            "{payload:#}"
+        );
+        assert_eq!(payload["complete"], false, "{payload:#}");
+        assert!(
+            payload["notes"]
+                .to_string()
+                .contains("last completed check"),
+            "{payload:#}"
+        );
+    }
+
+    #[test]
+    fn scoped_inspect_revalidates_restored_check_if_rust_input_changes_after_validation() {
+        let (payload, probes) = restore_during_rust_startup(true);
+        assert_eq!(probes, 3, "{payload:#}");
+        assert_eq!(payload["coverage"]["files"], 0, "{payload:#}");
+        assert!(
+            payload["by_producer"]["rust"]["errors"].is_null(),
+            "{payload:#}"
+        );
+        assert!(
+            !payload["notes"]
+                .to_string()
+                .contains("last completed check"),
+            "{payload:#}"
+        );
+    }
+
+    fn restore_during_rust_startup(edit_after_validation: bool) -> (serde_json::Value, usize) {
+        use crate::inspect::diagnostics_host::DiagnosticsHost;
+        use crate::inspect::test_support::DiagnosticsFixture;
+        use crate::lsp::completed_rust_check::{CompletedRustCheck, Runtime};
+        use crate::lsp::manager::{start_servers_for_file_unlocked, LspManager};
+        use std::time::Duration;
+
+        struct Host<'a> {
+            fixture: DiagnosticsFixture,
+            before_forward: &'a dyn Fn(&DiagnosticsFixture),
+        }
+
+        impl DiagnosticsHost for Host<'_> {
+            fn lsp_manager(&self) -> Arc<parking_lot::Mutex<LspManager>> {
+                self.fixture.lsp_manager()
+            }
+
+            fn forward_queued_watcher_changes(&self) {
+                (self.before_forward)(&self.fixture);
+            }
+        }
+
+        let (_temp, mut snapshot, file, [rust, _]) = saved_rust_fixture();
+        snapshot.config = Arc::new(Config::default());
+        let storage = tempfile::tempdir().unwrap();
+        let fixture = DiagnosticsFixture::default();
+        let binary = crate::fake_lsp_test_helper::fake_server_binary();
+        {
+            let mut lsp = fixture.lsp();
+            lsp.override_binary(ServerKind::Rust, binary.clone());
+            lsp.set_extra_env("AFT_FAKE_LSP_SERVER_STATUS", "disabled");
+            lsp.set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
+        }
+        start_servers_for_file_unlocked(|| fixture.lsp(), &file, &snapshot.config);
+        assert!(fixture.lsp().server_is_warming(&rust));
+
+        let (entered, probes) = crossbeam_channel::unbounded();
+        let (release, proceed) = crossbeam_channel::unbounded();
+        let check = CompletedRustCheck::restored_fixture(
+            &rust.root,
+            storage.path(),
+            Runtime {
+                binary,
+                args: Vec::new(),
+                env: Default::default(),
+                options: None,
+                launch_env: None,
+                validation_gate: Some((entered, proceed)),
+            },
+        );
+        fixture
+            .lsp()
+            .install_completed_rust_check_for_test(&rust, check);
+
+        // Let both initial validations finish: the one that skips waiting for
+        // Rust to settle, and the one that skips opening covered files.
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        // Without an edit, hold any later probe past the reply deadline. With
+        // an edit, let the new fingerprint prove that the saved record is stale.
+        if edit_after_validation {
+            release.send(()).unwrap();
+        }
+        let saved = LspManager::saved_rust_checks_unlocked(
+            &fixture.lsp_manager(),
+            Instant::now() + Duration::from_secs(10),
+        );
+        assert!(saved[&rust].covers(&file));
+        let forwards = std::cell::Cell::new(0);
+        let edited = std::cell::Cell::new(false);
+        let ctx = Host {
+            fixture,
+            before_forward: &|fixture| {
+                forwards.set(forwards.get() + 1);
+                // The second flush is after validation skipped the file sweep.
+                if edit_after_validation && forwards.get() == 2 {
+                    let text = "pub fn answer() -> u8 { missing }\n";
+                    std::fs::write(&file, text).unwrap();
+                    let mut lsp = fixture.lsp();
+                    let before = lsp.warming_rust_check_input_stamp(&rust).unwrap();
+                    lsp.notify_file_changed_if_running(&file, text, &snapshot.config)
+                        .unwrap();
+                    assert_ne!(lsp.warming_rust_check_input_stamp(&rust), Some(before));
+                    edited.set(true);
+                }
+            },
+        };
+        let super::JobOutcome::Fresh { payload } = super::run_diagnostics_category(
+            &ctx,
+            &snapshot,
+            &JobScope::for_project(&rust.root),
+            true,
+            None,
+            false,
+            &[],
+            &[],
+            std::slice::from_ref(&rust),
+            &[],
+            Some(Instant::now() + Duration::from_secs(10)),
+            Vec::new(),
+            false,
+        ) else {
+            panic!("scoped diagnostics must return a payload")
+        };
+        drop(release);
+        assert_eq!(edited.get(), edit_after_validation);
+        (payload, probes.try_iter().count())
+    }
+
+    #[test]
     fn ready_rust_analyzer_still_answers_native_pull_when_saved_compiler_check_covers_file() {
         let (_temp, snapshot, file, [rust, _]) = saved_rust_fixture();
         let ctx = super::super::test_support::DiagnosticsFixture::default();
@@ -2336,15 +3127,12 @@ mod payload_count_tests {
         let (_temp, snapshot, file, [rust, custom]) = saved_rust_fixture();
         let ctx = super::super::test_support::DiagnosticsFixture::default();
         let files = [file];
-        assert!(
-            super::producer_keys_for_file(&files[0], &snapshot.config, &snapshot.project_root)
-                .contains(&custom)
-        );
+        assert!(super::inspect_producer_keys_for_file(&snapshot, &files[0]).contains(&custom));
         let check = crate::lsp::completed_rust_check::SavedCheck::fixture(&rust.root);
         assert!(check.covers(&files[0]));
         let mut collected = DiagnosticsCollection::default();
-        collected.apply_saved_check(&rust, check, Some(&files), |_| false);
-        collected.record_scope_coverage_gaps(&ctx, &snapshot, &files, None);
+        collected.apply_saved_check(&snapshot, &rust, check, Some(&files), |_| false);
+        collected.record_scope_coverage_gaps(&ctx, &snapshot, &files, None, None);
         let payload = collected.into_payload(&snapshot);
         assert_eq!(payload["complete"], false, "{payload:#}");
         assert!(
@@ -2391,7 +3179,7 @@ mod payload_count_tests {
             root: PathBuf::from("/repo"),
         });
         let collection =
-            super::collect_warm_working_set(&ctx, &snapshot(), &expected, None, None, None);
+            super::collect_warm_working_set(&ctx, &snapshot(), &expected, None, None, None, &[]);
         assert!(!collection.is_complete());
         let payload = collection.into_payload(&snapshot());
         assert!(payload["errors"].is_null(), "{payload:#}");
@@ -2413,28 +3201,94 @@ mod payload_count_tests {
     fn external_reports_are_collected_only_for_the_requested_files() {
         let ctx = crate::inspect::test_support::DiagnosticsFixture::default();
         let external = tempfile::tempdir().unwrap();
-        let outside = external.path().join("selected.rs");
-        let unrelated = external.path().join("unrelated.rs");
+        let root = crate::path_identity::canonicalize_normalized(external.path());
+        let outside = root.join("selected.rs");
+        let unrelated = root.join("unrelated.rs");
+        let key = ServerKey {
+            kind: ServerKind::Rust,
+            root: root.clone(),
+        };
         for file in [&outside, &unrelated] {
             std::fs::write(file, "pub fn f() {}\n").unwrap();
             let mut diagnostic = collection().diagnostics.remove(0).diagnostic;
             diagnostic.file = file.clone();
-            ctx.lsp()
-                .diagnostics_store_mut_for_test()
-                .publish_with_kind(ServerKind::Rust, file.clone(), vec![diagnostic]);
+            ctx.lsp().diagnostics_store_mut_for_test().publish(
+                key.clone(),
+                file.clone(),
+                vec![diagnostic],
+            );
             ctx.lsp().certify_diagnostic_content_for_test(file);
         }
         let files = [outside.clone()];
+        let mut approved = snapshot();
+        approved.approved_project_folders.push(root);
         let scoped =
-            super::collect_warm_working_set(&ctx, &snapshot(), &[], None, Some(&files), None);
+            super::collect_warm_working_set(&ctx, &approved, &[], None, Some(&files), None, &[]);
         assert_eq!(scoped.diagnostics.len(), 1);
         assert_eq!(scoped.diagnostics[0].diagnostic.file, outside);
         assert_eq!(scoped.producer_reports.len(), 1);
         assert_eq!(scoped.producer_reports[0].1, outside);
 
-        let unscoped = super::collect_warm_working_set(&ctx, &snapshot(), &[], None, None, None);
+        let unscoped = super::collect_warm_working_set(&ctx, &approved, &[], None, None, None, &[]);
         assert!(unscoped.diagnostics.is_empty());
         assert!(unscoped.producer_reports.is_empty());
+
+        approved.approved_project_folders.clear();
+        let revoked =
+            super::collect_warm_working_set(&ctx, &approved, &[], None, Some(&files), None, &[]);
+        assert!(revoked.diagnostics.is_empty());
+        assert!(revoked.producer_reports.is_empty());
+    }
+
+    #[test]
+    fn scoped_batch_does_not_certify_an_unanswered_file_from_another_producers_report() {
+        let ctx = crate::inspect::test_support::DiagnosticsFixture::default();
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("selected.rs");
+        std::fs::write(&file, "pub fn f() {}\n").unwrap();
+        // The store is keyed by the normalized path used at LSP ingestion.
+        // The lookup can still use the verbatim spelling Windows returns.
+        let lookup = std::fs::canonicalize(&file).unwrap();
+        let file = crate::path_identity::normalize_path(&lookup);
+        let root = file.parent().unwrap().to_path_buf();
+        let producer = ServerKey {
+            kind: ServerKind::Rust,
+            root: root.clone(),
+        };
+        ctx.lsp().diagnostics_store_mut_for_test().publish(
+            producer.clone(),
+            file.clone(),
+            Vec::new(),
+        );
+        ctx.lsp().certify_diagnostic_content_for_test(&file);
+        let snapshot = InspectSnapshot::new(
+            root.clone(),
+            root.join(".aft-inspect"),
+            Arc::default(),
+            Default::default(),
+        );
+        assert_eq!(
+            super::scoped_file_coverage(&ctx, &snapshot, &lookup, None, false),
+            super::ScopedFileCoverage::Covered
+        );
+        assert_eq!(
+            super::scoped_file_coverage(
+                &ctx,
+                &snapshot,
+                &lookup,
+                Some(&HashSet::from([producer])),
+                false
+            ),
+            super::ScopedFileCoverage::Covered
+        );
+        let batch = HashSet::from([ServerKey {
+            kind: ServerKind::Custom(Arc::from("custom-lint")),
+            root,
+        }]);
+        assert_eq!(
+            super::scoped_file_coverage(&ctx, &snapshot, &lookup, Some(&batch), false),
+            super::ScopedFileCoverage::NoReport
+        );
     }
 
     #[cfg(unix)]
@@ -2451,15 +3305,21 @@ mod payload_count_tests {
         std::fs::write(&file, "pub fn f() {}\n").unwrap();
         let mut diagnostic = collection().diagnostics.remove(0).diagnostic;
         diagnostic.file = file.clone();
+        let key = ServerKey {
+            kind: ServerKind::Rust,
+            root: real.clone(),
+        };
         ctx.lsp()
             .diagnostics_store_mut_for_test()
-            .publish_with_kind(ServerKind::Rust, file.clone(), vec![diagnostic]);
+            .publish(key, file.clone(), vec![diagnostic]);
         ctx.lsp().certify_diagnostic_content_for_test(&file);
 
         let files = [alias.join("selected.rs")];
         assert_ne!(files[0], file);
+        let mut approved = snapshot();
+        approved.approved_project_folders.push(real);
         let scoped =
-            super::collect_warm_working_set(&ctx, &snapshot(), &[], None, Some(&files), None);
+            super::collect_warm_working_set(&ctx, &approved, &[], None, Some(&files), None, &[]);
         assert_eq!(scoped.diagnostics.len(), 1);
         assert_eq!(scoped.diagnostics[0].diagnostic.file, file);
         assert_eq!(scoped.producer_reports[0].1, file);
@@ -2520,9 +3380,16 @@ mod payload_count_tests {
             .requested_reports
             .retain(|(file, _), _| file != &included);
         let files = [excluded.clone()];
-        let mut collected =
-            super::collect_warm_working_set(&ctx, &snapshot, &[], None, Some(&files), Some(&sweep));
-        collected.record_scope_coverage_gaps(&ctx, &snapshot, &files, Some(&sweep));
+        let mut collected = super::collect_warm_working_set(
+            &ctx,
+            &snapshot,
+            &[],
+            None,
+            Some(&files),
+            Some(&sweep),
+            &[],
+        );
+        collected.record_scope_coverage_gaps(&ctx, &snapshot, &files, Some(&sweep), None);
         assert_eq!(collected.scope_coverage_gaps.len(), 1);
         assert_eq!(collected.scope_coverage_gaps[0].file, excluded);
         assert_eq!(
@@ -2537,8 +3404,15 @@ mod payload_count_tests {
     fn typescript_sync_membership_keeps_producer_counts_equal_to_diagnostic_totals() {
         let (_temp, ctx, snapshot, included, excluded, sweep) = typescript_sync_exclusion_fixture();
         let files = [included, excluded];
-        let collected =
-            super::collect_warm_working_set(&ctx, &snapshot, &[], None, Some(&files), Some(&sweep));
+        let collected = super::collect_warm_working_set(
+            &ctx,
+            &snapshot,
+            &[],
+            None,
+            Some(&files),
+            Some(&sweep),
+            &[],
+        );
         assert_eq!(collected.diagnostics.len(), 1);
         assert_eq!(
             collected
@@ -2555,6 +3429,58 @@ mod payload_count_tests {
             "{payload:#}"
         );
         assert_eq!(payload["items"].as_array().unwrap().len(), 1, "{payload:#}");
+    }
+
+    #[test]
+    fn warm_jsconfig_exclusion_suppresses_only_typescript_reports() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(temp.path());
+        std::fs::write(root.join("jsconfig.json"), r#"{"include":["src"]}"#).unwrap();
+        let file = root.join("other.mjs");
+        std::fs::write(&file, "debugger;\n").unwrap();
+        let ctx = crate::inspect::test_support::DiagnosticsFixture::default();
+        for (kind, message) in [
+            (ServerKind::TypeScript(None), "TypeScript finding"),
+            (
+                ServerKind::TypeScriptNative(Arc::from("7")),
+                "native TypeScript finding",
+            ),
+            (ServerKind::Biome, "Biome finding"),
+        ] {
+            let key = ServerKey {
+                kind,
+                root: root.clone(),
+            };
+            let mut diagnostic = collection().diagnostics.remove(0).diagnostic;
+            diagnostic.file = file.clone();
+            diagnostic.message = message.into();
+            ctx.lsp()
+                .diagnostics_store_mut_for_test()
+                .publish(key, file.clone(), vec![diagnostic]);
+        }
+        ctx.lsp().certify_diagnostic_content_for_test(&file);
+        let snapshot = InspectSnapshot::new(
+            root.clone(),
+            root.join(".aft"),
+            Arc::default(),
+            Default::default(),
+        );
+        let payload = super::collect_warm_working_set(&ctx, &snapshot, &[], None, None, None, &[])
+            .into_payload(&snapshot);
+        assert_eq!(payload["errors"], 1, "{payload:#}");
+        assert_eq!(
+            payload["items"][0]["message"], "Biome finding",
+            "{payload:#}"
+        );
+        assert_eq!(payload["by_producer"]["biome"]["errors"], 1, "{payload:#}");
+        assert!(
+            payload["by_producer"]["typescript"].is_null(),
+            "{payload:#}"
+        );
+        assert!(
+            payload["by_producer"]["typescript-native"].is_null(),
+            "{payload:#}"
+        );
     }
 
     #[test]
@@ -2576,9 +3502,16 @@ mod payload_count_tests {
             .requested_reports
             .insert((python.clone(), key.clone()), Ok(vec![diagnostic]));
         let files = [included.clone(), excluded.clone(), python.clone()];
-        let mut collected =
-            super::collect_warm_working_set(&ctx, &snapshot, &[], None, Some(&files), Some(&sweep));
-        collected.record_scope_coverage_gaps(&ctx, &snapshot, &files, Some(&sweep));
+        let mut collected = super::collect_warm_working_set(
+            &ctx,
+            &snapshot,
+            &[],
+            None,
+            Some(&files),
+            Some(&sweep),
+            &[],
+        );
+        collected.record_scope_coverage_gaps(&ctx, &snapshot, &files, Some(&sweep), None);
         assert_eq!(collected.diagnostics.len(), 2);
         assert_eq!(collected.producer_reports.len(), 2);
         assert!(collected
@@ -2594,9 +3527,16 @@ mod payload_count_tests {
             .requested_reports
             .insert((python.clone(), key), Err("python pull timed out".into()));
         let files = [included, python.clone()];
-        let mut collected =
-            super::collect_warm_working_set(&ctx, &snapshot, &[], None, Some(&files), Some(&sweep));
-        collected.record_scope_coverage_gaps(&ctx, &snapshot, &files, Some(&sweep));
+        let mut collected = super::collect_warm_working_set(
+            &ctx,
+            &snapshot,
+            &[],
+            None,
+            Some(&files),
+            Some(&sweep),
+            &[],
+        );
+        collected.record_scope_coverage_gaps(&ctx, &snapshot, &files, Some(&sweep), None);
         assert_eq!(collected.producer_reports.len(), 1);
         assert_eq!(collected.scope_coverage_gaps.len(), 1);
         assert_eq!(collected.scope_coverage_gaps[0].file, python);
@@ -2739,6 +3679,7 @@ mod payload_count_tests {
                 producer: Some("rust".into()),
                 root: Some(PathBuf::from("/repo")),
                 reason: "rust-analyzer is unavailable".into(),
+                reason_code: None,
             },
         });
 
@@ -2798,7 +3739,7 @@ mod payload_count_tests {
     }
 
     #[test]
-    fn inspect_noise_missing_docker_server_names_files_and_install_path() {
+    fn inspect_noise_missing_docker_server_names_files_and_next_step() {
         let temp = tempfile::tempdir().expect("tempdir");
         let project = crate::path_identity::canonicalize_normalized(temp.path());
         std::fs::create_dir_all(project.join("images")).unwrap();
@@ -2839,6 +3780,7 @@ mod payload_count_tests {
                 &[],
                 None,
                 Vec::new(),
+                false,
             ) else {
                 panic!("missing producer must return a named gap")
             };
@@ -2853,17 +3795,7 @@ mod payload_count_tests {
             serde_json::json!(["images/app.dockerfile", "images/base.dockerfile"])
         );
         let reason = gap["reason"].as_str().unwrap();
-        assert!(reason.contains("docker-language-server"), "{reason}");
-        assert!(reason.contains("docker-langserver"), "{reason}");
-        assert!(reason.contains("is unavailable"), "{reason}");
-        assert!(
-            reason.contains("dockerfile-language-server-nodejs"),
-            "{reason}"
-        );
-        assert!(
-            reason.contains("lsp-packages/dockerfile-language-server-nodejs/node_modules/.bin"),
-            "{reason}"
-        );
+        assert_eq!(reason, "docker-language-server or docker-langserver is unavailable. Dockerfile diagnostics are unavailable. Ask the person to set up the Dockerfile language server.");
         let scope = JobScope::from_roots(&project, vec![project.join("images/app.dockerfile")]);
         let scoped = run(&scope, true);
         assert_eq!(scoped["complete"], false);
@@ -3055,6 +3987,7 @@ mod ignore_rule_candidate_tests {
             &JobScope::for_project(root.clone()),
             &snapshot.config,
             None,
+            false,
         );
         assert!(files.walk_complete);
         fixture::relative_set(&root, &files.files)
@@ -3091,6 +4024,7 @@ mod ignore_rule_candidate_tests {
             &scope,
             &snapshot.config,
             super::ScopeWalkBudget::with_entry_limit(None, 4),
+            false,
         );
         assert!(files.files.is_empty());
         let ctx = crate::inspect::test_support::DiagnosticsFixture::default();
@@ -3107,6 +4041,7 @@ mod ignore_rule_candidate_tests {
             &[],
             None,
             Vec::new(),
+            false,
         );
         let crate::inspect::job::JobOutcome::Fresh { payload } = outcome else {
             panic!("expected diagnostics payload");
@@ -3136,6 +4071,7 @@ mod ignore_rule_candidate_tests {
             &snapshot,
             &JobScope::for_project(root),
             Some(std::time::Instant::now()),
+            false,
         );
         assert!(collection.scope_walk_truncated);
         assert!(collection.producer_failure_files.is_empty());
@@ -3157,6 +4093,7 @@ mod ignore_rule_candidate_tests {
             &JobScope::for_project(root),
             &snapshot.config,
             Some(std::time::Instant::now()),
+            false,
         );
         assert!(files.files.is_empty());
         assert!(!files.walk_complete);
@@ -3188,6 +4125,7 @@ mod ignore_rule_candidate_tests {
                 &JobScope::from_roots(project_root.to_path_buf(), vec![root.clone()]),
                 &snapshot.config,
                 None,
+                false,
             );
             assert!(candidates.walk_complete);
             fixture::relative_set(&root, &candidates.files)

@@ -1,0 +1,7 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["crates/aft/tests/integration/tool_call_parity_test.rs"],
+  "note": "An explicitly named folder in another Git checkout now bounds both indexed search and the unindexed fallback walk. Scoring rules and comparators are unchanged; searches without that scope must keep the reference results and order."
+}

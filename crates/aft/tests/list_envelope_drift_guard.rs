@@ -2,13 +2,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use aft::list_envelope::{render_trailer, ListEnvelope, Reason, Total, Unit};
-use aft::list_surfaces::{ExclusionEntry, EXCLUSIONS, LIST_SURFACES};
+use aft_index::list_surfaces::{ExclusionEntry, EXCLUSIONS, LIST_SURFACES};
 
 #[path = "list_envelope/test_source_exclusions.rs"]
 mod test_source_exclusions;
 use serde_json::Value;
 
-use crate::list_cut_item::extract_item_name;
+use crate::list_cut_item::{contains_cut_primitive, extract_item_name};
 
 /// Recursively collect all `.rs` files under a directory.
 fn collect_rs_files(dir: &Path) -> Vec<PathBuf> {
@@ -64,23 +64,26 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     let tools_dir = manifest.join("../aft-tools/src");
     let engine_dir = manifest.join("../aft-engine/src");
     let subc_dir = manifest.join("../aft-subc/src");
-    let base_dir = manifest.join("../aft-base/src");
+    let compress_dir = manifest.join("../aft-compress/src");
+    let net_dir = manifest.join("../aft-net/src");
     let parse_dir = manifest.join("../aft-parse/src");
     let shell_dir = manifest.join("../aft-shell/src");
     let index_dir = manifest.join("../aft-index/src");
     let edit_dir = manifest.join("../aft-edit/src");
+    let inspect_dir = manifest.join("../aft-inspect/src");
     let mut files_to_scan = collect_rs_files(&tools_dir.join("commands"));
     files_to_scan.extend(collect_rs_files(&index_dir.join("search_state")));
     files_to_scan.extend(collect_rs_files(&index_dir.join("search_index")));
     files_to_scan.push(index_dir.join("data_layer/callgraph_store_adapter.rs"));
     files_to_scan.push(shell_dir.join("bash_background/scoped_tasks.rs"));
+    files_to_scan.push(shell_dir.join("bash_background/registry/wake_sessions.rs"));
     files_to_scan.push(tools_dir.join("run_tool_call.rs"));
     files_to_scan.push(tools_dir.join("subc_format.rs"));
     files_to_scan.push(subc_dir.join("subc/bind_log.rs"));
     files_to_scan.push(subc_dir.join("subc/diagnostics_findings.rs"));
     // Remote downloads and the emergency rendered-reply ceiling also cut
     // bytes and must remain registered even though they are not list payloads.
-    files_to_scan.push(index_dir.join("url_fetch.rs"));
+    files_to_scan.push(net_dir.join("url_fetch.rs"));
     files_to_scan.push(tools_dir.join("response_finalize.rs"));
     files_to_scan.push(tools_dir.join("tool_output.rs"));
     files_to_scan.push(shell_dir.join("output_store.rs"));
@@ -90,8 +93,9 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     files_to_scan.push(parse_dir.join("parser/todo_markers.rs"));
     files_to_scan.push(parse_dir.join("parser/dead_code_facts.rs"));
     files_to_scan.push(edit_dir.join("edit.rs"));
+    files_to_scan.push(inspect_dir.join("inspect/scoped_diagnostics_sweep.rs"));
     files_to_scan.push(shell_dir.join("bash_permissions/scan.rs"));
-    files_to_scan.extend(collect_rs_files(&base_dir.join("compress")));
+    files_to_scan.extend(collect_rs_files(&compress_dir.join("compress")));
 
     let primitives: &[&'static str] = &[
         "budget.exhausted()",
@@ -121,7 +125,9 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
                 .or_else(|_| file.strip_prefix(&subc_dir))
                 .or_else(|_| file.strip_prefix(&index_dir))
                 .or_else(|_| file.strip_prefix(&edit_dir))
-                .or_else(|_| file.strip_prefix(&base_dir))
+                .or_else(|_| file.strip_prefix(&inspect_dir))
+                .or_else(|_| file.strip_prefix(&compress_dir))
+                .or_else(|_| file.strip_prefix(&net_dir))
                 .or_else(|_| file.strip_prefix(&parse_dir))
                 .or_else(|_| file.strip_prefix(&shell_dir))
                 .unwrap_or(&file),
@@ -140,18 +146,8 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
             if trimmed.starts_with("//") || trimmed.starts_with('*') {
                 continue;
             }
-            // Skip Option::take()
-            if trimmed.ends_with(".take();")
-                || trimmed.contains(".take() ")
-                || trimmed.contains(".take()?")
-                || trimmed.contains(".take().")
-                || trimmed.ends_with(".take()")
-            {
-                continue;
-            }
-
             for &prim in primitives {
-                if trimmed.contains(prim) {
+                if contains_cut_primitive(trimmed, prim) {
                     let enclosing_item = find_enclosing_item(&raw_lines, idx);
                     discovered.push(DiscoveredCut {
                         file: rel_path.clone(),

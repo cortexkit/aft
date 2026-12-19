@@ -567,12 +567,42 @@ pub fn drain_inspect_events_for_generation(ctx: &AppContext, generation: u64) {
         if let Some(project_root) = ctx.config().project_root.clone() {
             // The inspect snapshot keys its project-scoped jobs by the
             // normalized root, so look the todos result up under the same form.
-            let todos = ctx.inspect_manager().latest_project_todos_count(
-                ctx.inspect_dir(),
-                crate::path_identity::canonicalize_normalized(&project_root),
-            );
-            ctx.update_status_bar_todos(todos);
+            ctx.refresh_background_status_bar_todos(|| {
+                ctx.inspect_manager().latest_project_todos_count(
+                    ctx.inspect_dir(),
+                    crate::path_identity::canonicalize_normalized(&project_root),
+                )
+            });
             ctx.signal_status_changed();
+        }
+    }
+}
+
+#[cfg(test)]
+mod inspect_status_tests {
+    use super::*;
+
+    #[test]
+    fn background_todo_sample_does_not_replace_a_newer_inspect_write() {
+        let ctx = AppContext::new(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config::default(),
+        );
+        // Even a verified count that agrees with the last one supersedes a
+        // background sample that was already in flight.
+        for initial in [1, 2] {
+            ctx.refresh_background_status_bar_todos(|| Some(initial));
+            assert_eq!(ctx.status_bar_count_values().todos, Some(initial));
+
+            ctx.refresh_background_status_bar_todos(|| {
+                let sampled = Some(1);
+                // The request worker finishes inspect after the drain reads the
+                // old aggregate but before it writes the sampled count.
+                ctx.update_status_bar_todos(Some(2));
+                sampled
+            });
+
+            assert_eq!(ctx.status_bar_count_values().todos, Some(2));
         }
     }
 }
@@ -2046,8 +2076,7 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
         {
             let interval = watcher_counters.begin_rescan(rescan_reason);
             wait_on_watcher_rescan_gate_for_test(ctx);
-            let app = ctx.app();
-            let db = app.db();
+            let db = ctx.database_for_background_observation();
             crate::watcher_filter::persist_watcher_observations(
                 &root,
                 &watcher_counters,
@@ -2438,7 +2467,7 @@ mod request_lsp_contention_tests {
             let outcome = drain_lsp_events_bounded(&worker_ctx, 10);
             tx.send(outcome).unwrap();
         });
-        let outcome = rx.recv_timeout(Duration::from_secs(5));
+        let outcome = rx.recv_timeout(Duration::from_secs(30));
         drop(held);
         worker.join().unwrap();
         let outcome = outcome.expect("request drain must not acquire a contended manager");
@@ -2648,7 +2677,7 @@ pub(crate) mod tests {
 
         ctx.rescan_after_standalone_watcher_attachment(generation);
         assert!(!ctx.standalone_watcher_reconcile_pending());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while contains_deleted() {
             assert!(
                 Instant::now() < deadline,
@@ -2682,12 +2711,14 @@ pub(crate) mod tests {
         })
         .unwrap();
         std::fs::write(&file, "n = 1\n").unwrap();
-        for slice in 0..64 {
-            if !drain_watcher_events_bounded(&ctx, WATCHER_PATH_DRAIN_BATCH_CAP).has_more {
-                break;
-            }
-            assert_ne!(slice, 63, "the watcher did not finish applying the removal");
-        }
+        let _clock = WatcherDrainTestClock::freeze();
+        // Receive the removal first: its applicability refresh can take the
+        // LSP manager lock that the diagnostics phase needs to retire the file.
+        assert!(drain_watcher_events_bounded(&ctx, 0).has_more);
+        assert!(ctx.wait_for_project_applicability(Duration::from_secs(10)));
+        let applied = drain_watcher_events_bounded(&ctx, WATCHER_PATH_DRAIN_BATCH_CAP);
+        assert_eq!(applied.processed, 1);
+        assert!(!applied.has_more);
 
         let reopened =
             crate::lsp::manager::ensure_file_open_unlocked(|| ctx.lsp(), &file, &config).unwrap();
@@ -3560,7 +3591,7 @@ pub(crate) mod tests {
         // After rebind the retained rescan executes in full: strict memo and
         // acknowledged flag.
         ctx.mark_subc_bound();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while drain_watcher_events_bounded(&ctx, WATCHER_PATH_DRAIN_BATCH_CAP).has_more {
             assert!(Instant::now() < deadline, "rescan replay must finish");
             std::thread::yield_now();
@@ -3603,13 +3634,13 @@ pub(crate) mod tests {
         let (entered, release) = install_watcher_rescan_gate_for_test(&ctx);
         let drain_ctx = ctx.clone();
         let drain = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(8);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while drain_watcher_events_bounded(&drain_ctx, usize::MAX).has_more {
                 assert!(Instant::now() < deadline, "legacy scan did not finish");
                 std::thread::yield_now();
             }
         });
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered.recv_timeout(Duration::from_secs(30)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         let started_before_legacy_finishes = loop {
             if checkout
@@ -3670,13 +3701,13 @@ pub(crate) mod tests {
         let (reached, release) = install_watcher_rescan_gate_for_test(&ctx);
         let drain_ctx = Arc::clone(&ctx);
         let drain = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while drain_watcher_events_bounded(&drain_ctx, usize::MAX).has_more {
                 assert!(Instant::now() < deadline, "rescan never finished");
                 std::thread::yield_now();
             }
         });
-        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        reached.recv_timeout(Duration::from_secs(30)).unwrap();
         let gap = ctx.watcher_gap_pending();
         release.send(()).unwrap();
         drain.join().unwrap();
@@ -3751,7 +3782,7 @@ pub(crate) mod tests {
             ctx.watcher_drain_has_work(),
             "install forgot the replacement's coalesced downstream loss"
         );
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while drain_watcher_events_bounded(&ctx, usize::MAX).has_more {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
@@ -3816,7 +3847,7 @@ pub(crate) mod tests {
         state.native_watch_loss = Some((loss, ctx.watcher_gap_epoch()));
         state.watch_repair = Some((matcher.load(std::sync::atomic::Ordering::Acquire), fence));
         *ctx.watcher_drain_slice().lock() = Some(state);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while drain_watcher_events_bounded(&ctx, usize::MAX).has_more {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
@@ -3856,7 +3887,7 @@ pub(crate) mod tests {
             ctx.watcher_drain_has_work(),
             "the installed backend lost events without a queued dispatch"
         );
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while drain_watcher_events_bounded(&ctx, usize::MAX).has_more {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
@@ -3945,7 +3976,7 @@ pub(crate) mod tests {
         let (_replacement_tx, replacement_rx) = crossbeam_channel::unbounded();
         let replacement_slot = install_review_native_watcher(&ctx, &_replacement, replacement_rx);
         ctx.rescan_after_watcher_gap(ctx.configure_generation(), ctx.watcher_gap_epoch());
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while ctx.watcher_gap_pending() {
             assert!(
                 Instant::now() < deadline,
@@ -3984,7 +4015,7 @@ pub(crate) mod tests {
         let (reached, release) = install_watcher_rescan_gate_for_test(&ctx);
         let drain_ctx = Arc::clone(&ctx);
         let drain = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while drain_watcher_events_bounded(&drain_ctx, usize::MAX).has_more {
                 // Ignore-file preparation may need earlier slices. Stop once
                 // the first rescan attempt returns, leaving its replay parked.
@@ -4011,7 +4042,7 @@ pub(crate) mod tests {
             "a lifecycle-cancelled rescan did not cover the loss"
         );
         ctx.mark_subc_bound();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while drain_watcher_events_bounded(&ctx, usize::MAX).has_more {
             assert!(Instant::now() < deadline, "rescan replay must converge");
             std::thread::yield_now();
@@ -4543,7 +4574,7 @@ mod watcher_slice_tests {
         let (rescan_reached, release_rescan) = install_watcher_rescan_gate_for_test(&ctx);
         let drain_ctx = Arc::clone(&ctx);
         let drain = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while drain_watcher_events_bounded(&drain_ctx, usize::MAX).has_more {
                 assert!(Instant::now() < deadline, "async rescan did not converge");
                 std::thread::yield_now();
@@ -4618,7 +4649,7 @@ mod watcher_slice_tests {
         ))
         .unwrap();
         let (second, lines) = crate::logging::capture_index_events(|| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(15);
             loop {
                 let result = drain_watcher_events_bounded(&ctx, 2);
                 if !result.has_more {

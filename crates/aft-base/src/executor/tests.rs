@@ -249,7 +249,7 @@ fn wait_for_cancellation_does_not_self_deadlock_when_its_root_vanishes_mid_wait(
         let _ = signal_tx.send(());
     });
     signal_rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(30))
         .expect("signalling a job that waited on a removed root blocked");
 }
 

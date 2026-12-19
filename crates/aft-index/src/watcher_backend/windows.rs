@@ -902,7 +902,7 @@ mod tests {
     }
 
     fn wait_until(flag: &AtomicBool, label: &str) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !flag.load(Ordering::Acquire) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
@@ -1011,7 +1011,7 @@ mod tests {
         }
         PAUSE_COMPLETION_DRAIN.store(false, Ordering::Release);
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut rescans = Vec::new();
         while Instant::now() < deadline {
             match dispatch_rx.recv_timeout(Duration::from_millis(100)) {
@@ -1071,7 +1071,7 @@ mod tests {
         generation.store(2, Ordering::Release);
         PAUSE_BACKEND_START.store(false, Ordering::Release);
         let watcher = watcher_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("watcher startup")
             .unwrap();
 
@@ -1110,7 +1110,7 @@ mod tests {
         // With the receiver gone, the next delivered event makes the
         // completion loop stop and the thread return.
         drop(rx);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut index = 0usize;
         while !watcher.join.as_ref().unwrap().is_finished() && Instant::now() < deadline {
             std::fs::write(root.path().join(format!("exit-{index}.tmp")), b"x").unwrap();

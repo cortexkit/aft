@@ -163,19 +163,40 @@ maybeDescribe("aft_outline + aft_zoom (real bridge)", () => {
       "export function good() { return 1; }\n",
       "utf8",
     );
-    await writeFile(harness.path("outline-small", "bad.ts"), "export function bad( {\n", "utf8");
 
     const result = await harness.callTool("aft_outline", { target: "outline-small" });
     const response = result.details as Record<string, unknown>;
 
     expect(response.complete).toBe(true);
     expect(response.walk_truncated).toBe(false);
-    const skipped = response.skipped_files as Array<{ file: string; reason: string }>;
-    expect(skipped).toHaveLength(1);
-    expect(skipped[0].file).toMatch(/outline-small[/\\]bad\.ts$/);
-    expect(skipped[0].reason).toBe("parse_error");
+    expect(response.skipped_files).toEqual([]);
     expect(harness.text(result)).toContain("good.ts");
     expect(harness.text(result)).toContain("good");
+  });
+
+  test("outline directory target reports recovered files as partial", async () => {
+    await mkdir(harness.path("outline-recovered"), { recursive: true });
+    await writeFile(
+      harness.path("outline-recovered", "good.ts"),
+      "export function good() { return 1; }\n",
+      "utf8",
+    );
+    await writeFile(
+      harness.path("outline-recovered", "bad.ts"),
+      "export function bad( {\n",
+      "utf8",
+    );
+
+    const result = await harness.callTool("aft_outline", { target: "outline-recovered" });
+    const response = result.details as Record<string, unknown>;
+    const text = harness.text(result);
+
+    expect(response.complete).toBe(false);
+    expect(response.walk_truncated).toBe(false);
+    expect(response.skipped_files).toEqual([]);
+    expect(text).toContain("good.ts");
+    expect(text).toContain("bad.ts");
+    expect(text.match(/Partial outline:/g)).toHaveLength(1);
   });
 
   test("outline directory target returns complete false when Rust walk truncates", async () => {

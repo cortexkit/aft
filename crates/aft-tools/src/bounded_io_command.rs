@@ -28,6 +28,16 @@ pub(crate) fn command(
     } else {
         IO_BUDGET
     };
+    #[cfg(feature = "test-hooks")]
+    let duration = if req.command == "outline"
+        && std::env::var_os("AFT_TEST_OUTLINE_IGNORE_REQUEST_DEADLINE").is_some()
+    {
+        // Keep the request deadline beyond the test harness timeout without
+        // removing bounded I/O or changing the timeout for individual accesses.
+        std::time::Duration::from_secs(60 * 60)
+    } else {
+        duration
+    };
     let _scope = enter_if_absent(duration);
     // Probe explicit target roots before canonicalization/stat can cross a
     // protected location. Files themselves are never opened by this probe.

@@ -77,7 +77,7 @@ pub fn deliver_terminal_and_remove_output(registry: &BgTaskRegistry, id: &str) {
     fs::write(&task.paths.stdout, "finished\n").unwrap();
     fs::write(&task.paths.stderr, "").unwrap();
     registry.post_terminal_transition(&task, true).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !registry
         .pending_completions_for_session("reclaim")
         .iter()

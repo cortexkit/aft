@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Test-only: a Luau inspect TODO test separates 'waited for a missing record' from a slow runner with a long test store wait; no search code changes."
+}

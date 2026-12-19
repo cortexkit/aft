@@ -29,6 +29,19 @@ does not fall back to the file. A refusal from the daemon never permits file
 fallback. Standalone AFT and older daemons that do not advertise `config.gate`
 keep the existing file-based settings behavior.
 
+`dev.text_overrides` is a hidden, user-only setting for benchmarks. **Do not use
+it outside a dedicated benchmark stack.** Map override names to absolute JSON file paths, for
+example `{"dev":{"text_overrides":{"short-bash":"/srv/bench/short-bash.json"}}}`.
+Select one for a `tool.catalog` request with `params.text_override`, and check
+the reply's `text_override` for the name and SHA-256 digest of the loaded file.
+The file must have `"v": 1`; its optional `tools`, `system_text`, and `guides`
+objects replace catalog text. `system_text` accepts `code`, `commands`, and
+`scope`, and replaces only sections that would otherwise render. Tool parameter
+paths use dots for properties and `[]` for array items (e.g. `edits[].oldString`).
+Files reload when changed; `aft.status` shows loaded and invalid overrides.
+Hiding `read` does not change the edit schema. Turn off hashline when benchmarking
+an override that hides `read`, since the model can no longer get the line tags that edits need.
+
 For the removal order and harness-specific registration steps, see [Uninstall](../README.md#uninstall).
 
 OMP uses this same CortexKit user file; register its Pi-compatible plugin with `npx @cortexkit/aft@latest setup --harness omp`.
@@ -349,7 +362,7 @@ Omit an optional setting instead of using `null`.
   // Tools that are NOT registered. Every other AFT tool is registered:
   // read, write, edit, apply_patch, grep, glob, bash (plus the independent
   // bash_status/bash_watch/bash_write/bash_kill companions), aft_outline,
-  // aft_zoom, aft_search, aft_callgraph, aft_inspect, aft_import, aft_safety,
+  // aft_zoom, aft_search, aft_callgraph, aft_inspect, aft_safety,
   // aft_conflicts, aft_delete, aft_move, ast_grep_search, ast_grep_replace.
   // Absent from the user config => ["aft_move", "aft_delete"]. An explicit list
   // replaces that default: [] enables both, ["aft_search"] disables only search.
@@ -367,7 +380,7 @@ Omit an optional setting instead of using `null`.
     // Trigram index for indexed grep/glob and the lexical aft_search lane.
     // With false, no text index is built, and grep and glob walk the folder.
     "trigram": true,
-    // Semantic index for the semantic aft_search lane. The local default backend
+    // Semantic index for the semantic aft_search lane. The standalone backend
     // may download an ONNX runtime and model and use CPU.
     "semantic": true,
     // Persisted call-graph store for aft_callgraph and enrichment.
@@ -377,29 +390,30 @@ Omit an optional setting instead of using `null`.
   // When project_root is exactly $HOME, every index is force-disabled because the
   // home directory is not treated as a project root.
 
-  // Optional embedding-backend configuration for aft_search. Omit this block to use
-  // the local fastembed default. Three backends are supported: "fastembed" (default,
-  // local ONNX), "openai_compatible" (any /v1/embeddings endpoint — OpenAI, Together,
-  // Voyage, vLLM, LM Studio, etc.), and "ollama" (self-hosted at /api/embeddings).
+  // Optional embedding-backend configuration for aft_search. If "backend" is omitted,
+  // AFT uses Local AI Engine ("synapse") under CortexKit and "fastembed" (local ONNX)
+  // in standalone mode. Other providers are "openai_compatible" (any /v1/embeddings
+  // endpoint) and "ollama" (self-hosted at /api/embeddings).
   //
-  // USER-only fields: "backend", "base_url", "api_key_env" (project config cannot
+  // USER-only fields: "backend", "base_url", and "api_key" (project config cannot
   // inject these — strict-allowlist trust boundary). Project config can tune
   // "model", "query_instruction", "timeout_ms", "max_batch_size", "max_files",
   // and "max_input_tokens".
   //
   // Switching "backend", "model", or "base_url" deletes the persisted index and
   // rebuilds from scratch on next session start (necessary because dimensions and
-  // semantic spaces differ across models). Rotating an API key without changing
-  // "api_key_env" does NOT trigger a rebuild.
+  // semantic spaces differ across models). Rotating an API key does NOT trigger a rebuild.
   "semantic": {
-    "backend": "fastembed",            // "fastembed" | "openai_compatible" | "ollama"
-    "model": "all-MiniLM-L6-v2",       // model id understood by the backend
+    "backend": "fastembed",            // "fastembed" | "openai_compatible" | "ollama" | "synapse"
+    "model": "all-MiniLM-L6-v2",       // model id; omit for Synapse's default embedding model
     "query_instruction": "auto",        // QUERY-only: "auto" (default), "off", or literal task text.
                                          // Auto applies Qwen3-Embedding's model-card retrieval task;
                                          // fastembed and other model families remain bare. This does not
                                          // change document vectors or trigger an index rebuild.
     // "base_url": "https://api.openai.com/v1",   // required for openai_compatible / ollama
-    // "api_key_env": "OPENAI_API_KEY",            // env var name (not the key itself)
+    // "base_url": "{env:EMBEDDING_BASE_URL}/v1", // environment variable in a URL
+    // "api_key": "{vault:apikey:openai}",         // CortexKit: vault reference (not the key)
+    // "api_key": "{env:OPENAI_API_KEY}",         // standalone only: environment variable reference
     "timeout_ms": 25000,                // INDEX BUILD request floor. HTTP batch deadlines scale with
                                          // batch size and a successful wall-time-per-item EMA (25% new,
                                          // 75% prior) with 2x safety. Before the first success, the
@@ -422,21 +436,18 @@ Omit an optional setting instead of using `null`.
                                         // Measured 2026-09: longer bodies did not improve retrieval.
   },
 
-  // Restrict all file operations to the project root directory.
-  // Default: false. Matches OpenCode's and Pi's native behavior — neither host
-  // hard-rejects out-of-root paths from their built-in tools (OpenCode prompts
-  // the user; Pi just allows). Set to true to enforce a strict project-root
-  // boundary on every AFT tool call. USER-only — strict-allowlist trust
-  // boundary refuses to honor this field from project-level config so a
-  // hostile repository cannot weaken your file boundary.
-  "restrict_to_project_root": false,
+  // Choose whether AFT allows access outside the project ("allow"), asks you
+  // ("ask"), or refuses access ("refuse"). This applies to reads and writes.
+  // An existing grant can still permit access, and other safety checks still
+  // apply. Default: "ask". Set this in user config only.
+  "file_access": { "outside_project": "ask" },
 
   "pi": {
     // Plain Pi: ask in Pi's own terminal UI before an AFT tool reaches a path
     // outside the project. Default: true. Off, outside access is allowed
     // without asking. Print, JSON and RPC sessions have no screen to ask on
     // and never ask. Credentials, AFT's data folder, `sandbox.read_deny` and
-    // `restrict_to_project_root: true` refuse either way. Only user config can
+    // `file_access.outside_project: refuse` refuse either way. Only user config can
     // turn it off; a project config may only turn it on. Not used on OMP,
     // where OMP's own `tools.approvalMode` decides: AFT reports a call that
     // names an outside path as the "exec" tier there.
@@ -631,7 +642,7 @@ Omit an optional setting instead of using `null`.
 
   // Shell profiles by role; untrusted routes always use strict.
   "sandbox": {
-    "profile": { "worker": "relaxed", "head": "off" },
+    "profile": { "worker": "standard", "head": "off" },
     // Additional strict-profile writable roots. User config only.
     "write_allow": [],
     // Additional paths to hide from sandboxed commands.
@@ -690,18 +701,20 @@ Hashline mode needs both the `read` and `edit` tools. If `disabled_tools` remove
 
 ## Search reranking
 
-`search.rerank` lets a cross-encoder reorder the head of `aft_search` results. It is off by default.
+`search.rerank` lets a model reorder the top `aft_search` results. It defaults to Local AI Engine (`synapse`) under CortexKit and `off` in standalone mode.
 
 ```jsonc
 {
   "search": {
     "rerank": {
-      "backend": "off",          // "off" (default) | "onnx" | "remote" | "synapse"
+      "backend": "off",          // "off" | "onnx" | "remote" | "synapse"
       // "model": "...",           // onnx: bge-reranker-base (default), bge-reranker-v2-m3,
                                   //   jina-reranker-v1-turbo or gte-reranker-modernbert-base.
-                                  // remote and synapse: required; the model the service serves.
+                                  // remote: required; synapse: omit for its default reranking model.
       // "endpoint": "https://host/v1",   // remote only: base URL; AFT appends /rerank
-      // "api_key_env": "RERANK_API_KEY",  // remote only: env var holding the key (not the key)
+      // "endpoint": "{env:RERANK_BASE_URL}/v1", // environment variable in a URL
+      // "api_key": "{vault:apikey:voyage}", // remote on CortexKit: vault reference (not the key)
+      // "api_key": "{env:RERANK_API_KEY}",  // remote in standalone: environment variable reference
       "top_n": 20,                // results reranked per search (default 20, at most 200; the
                                   //   backend caps it too: 64 for onnx, 20 for remote and synapse)
       "timeout_ms": 1500          // budget per search (default 1500, clamped to 50..15000)
@@ -717,11 +730,15 @@ What gets reranked:
 - Each candidate is scored as `path:line`, a name line (the symbol's name, or for a whole-file result the query's identifier found in the file, else the file name), and up to about 1 KB of its text.
 - Scoring never blocks a search. While a backend is still being built, or when it times out, is busy or fails, the search keeps the fused order and appends `(rerank skipped: <reason>)` to the response. The first outcome for a result list (an order or a skip) is reused for every later page of that list, so pages never repeat or lose results.
 
-**Trust boundary:** `search.rerank` is user config. A project config may only set `"backend": "off"`; any other project-tier rerank key, including `backend` set to something else, `model`, `endpoint`, `api_key_env`, `top_n` and `timeout_ms`, is dropped with a configuration warning. The same applies to a project `harnesses.<name>.search` block. A repository can turn reranking off for itself, but it cannot turn it on or point it at a server.
+**Trust boundary:** `search.rerank` is user config. A project config may only set `"backend": "off"`; any other project-tier rerank key, including `backend` set to something else, `model`, `endpoint`, `api_key`, `top_n` and `timeout_ms`, is dropped with a configuration warning. The same applies to a project `harnesses.<name>.search` block. A repository can turn reranking off for itself, but it cannot turn it on or point it at a server.
+
+Under CortexKit, use a `{vault:<credential id>}` reference in user config for `semantic.api_key` and `search.rerank.api_key`. AFT declares read access to the vault's embedding-provider group; keys in that group work with no extra grant. AFT refuses literal keys in both settings. It reads vault keys ahead of use and refreshes them every five minutes. If the embedding key is unavailable, meaning search falls back to word matches. If the reranking key is unavailable, search keeps the original result order.
+
+In standalone mode, including standalone OpenCode and Pi, use `{env:NAME}` in these API key settings instead. In either mode, `semantic.base_url` and `search.rerank.endpoint` accept `{env:NAME}` as the whole value or as part of the URL. `NAME` must match `[A-Za-z_][A-Za-z0-9_]*`; file references, nested references and defaults are not supported. If a variable is missing or empty, AFT warns and treats the setting as unset. Run `aft doctor --fix` to migrate an existing `api_key_env` setting.
 
 Backends:
 
-- **`synapse`** runs the model in CortexKit Synapse. It needs AFT running under the CortexKit daemon with Synapse registered; outside it the backend reports itself unavailable and searches keep the fused order. `model` names the Synapse rerank model.
+- **`synapse`** runs the model in CortexKit Synapse. It needs AFT running under the CortexKit daemon with Synapse registered; otherwise the backend reports itself unavailable and searches keep their original result order. Set `model` to override Synapse's default reranking model. AFT estimates tokens at 2.5 bytes per token and shortens candidate bodies to a common byte limit when needed to fit Synapse's 8,192-token call budget. The budget includes the query and three special tokens for each candidate. AFT keeps each candidate's path and name lines whole. If the query and those lines alone exceed the budget, AFT skips reranking without calling Synapse.
 - **`onnx`** runs a pinned model locally through ONNX Runtime. The model is downloaded and hash-checked in the background on first use (about 0.15 to 2.3 GB depending on the model), and searches are not reranked until it is loaded. It is CPU-heavy: about 2 s and several CPU-seconds per reranked search on a laptop, more when the machine is busy, so it suits idle machines. With the default `timeout_ms` a busy CPU often skips instead of reranking.
 - **`remote`** calls a Cohere-style `POST <endpoint>/rerank` (`model`, `query`, `documents`, `top_n` in; `results[{index, relevance_score}]` out, scores in [0, 1]). This works with OpenRouter, Voyage, Cohere and other compatible services, and with a Hugging Face TEI server when the endpoint carries the `tei+` prefix (`tei+http://host:8080`). At most 20 candidates are sent per search. Redirects are refused, and errors never include the key or response bodies.
 
@@ -853,7 +870,7 @@ The setting is honored only in user config; a project config can't select a prov
 
 When an agent's tool reaches a folder outside what its session may use, AFT asks you through a folder-access card in the CortexKit apps. An answer you save there is kept for that agent or worker until its session ends. Under the daemon, the apps' Permissions pages list these saved answers (one row per folder per agent or worker) and can revoke them. A revoke takes effect at once: the next tool call asks again, and shell commands still running with that folder in their sandbox are stopped and end as `killed (folder access revoked)`. Commands running on a build server (`runon`) work on a copy of the checkout outside this machine's sandbox and are not stopped. Grants saved before AFT recorded grant times show the time of the upgrade instead.
 
-Head agents can use AFT's read-only tools in the main checkout and linked worktrees of their own Git repository without a folder-access card. Protected paths and `restrict_to_project_root: true` still take precedence; writes, shell commands, and other session roles are unchanged.
+Head agents can use AFT's read-only tools in the main checkout and linked worktrees of their own Git repository without a folder-access card. Protected paths and `file_access.outside_project: refuse` still take precedence; writes, shell commands, and other session roles are unchanged.
 
 ## Native command sandbox
 
@@ -862,32 +879,47 @@ Head agents can use AFT's read-only tools in the main checkout and linked worktr
 ```jsonc
 {
   "sandbox": {
-    "profile": { "worker": "relaxed", "head": "off" }
+    "profile": { "worker": "standard", "head": "off" }
   }
 }
 ```
 
-These are the defaults. Stamped Alfonso workers use `worker`; heads, unstamped routes, standalone invocations and default sessions use `head`. Untrusted binds, including `mcp:*` and unverified principals, always use `strict`, even when both configured roles are `off`. A project may only harden a role (`off` < `relaxed` < `strict`), never loosen the user's choice. Project `read_deny` entries accumulate; `write_allow` is user-only and adds grants to `strict`, not exceptions to `relaxed`'s fixed denies. Live changes apply to new commands; running tasks keep their original profile.
+These are the defaults. Sessions authenticated as Alfonso workers use `worker`; heads, standalone invocations and other trusted sessions without that worker identity use `head`. Untrusted binds, including `mcp:*` and unverified principals, always use `strict`, even when both configured roles are `off`. A project may only harden a role (`off` < `credentials` < `standard` < `strict`), never loosen the user's choice. If a project sets only one role, the other stays unchanged. Project `read_deny` entries accumulate. The user-only `write_allow` adds grants to `strict` only; it does not carve out exceptions to fixed denies. Live changes apply to new commands; running tasks keep their original profile.
+
+`sandbox.close_cortexkit_data` defaults to `false`. Turn it on to restore the AFT 0.68.0 file-tool refusal for the whole CortexKit data folder, including files directly in it (`~/.local/share/cortexkit` or `$XDG_DATA_HOME/cortexkit`). A session can still read its own command output and saved tool output. Worker checkouts under `alfonso/worktrees` and the `staging` folder keep their usual access rules. A project can turn the setting on but cannot override a user's `true`. Live changes apply to new file-tool calls; this setting does not change the shell sandbox.
 
 - **`off`** installs no OS sandbox. AFT's file-tool permission asks still apply. Governed `gh`, Git co-author hooks and credential stripping are independent of the OS policy; Unix worker launches retain the short private task temporary directory even with this profile.
-- **`relaxed`** is allow-by-default on macOS, with the fixed denies below. Caches, `~/Library` outside protected paths, `/tmp`, `/var/folders`, Mach services, network access, browsers, Xcode and Unix sockets remain available. Shared compile servers such as sccache and configured rustc wrappers are allowed.
-- **`strict`** retains the existing native jail: writes are limited to the project, private task temp, configured write grants and build caches. Stamped workers additionally get narrowly scoped shared Git metadata and operator-configured build-target grants. Their sccache channels and rustc wrappers remain blocked because a compile server could write outside that jail. Strict's existing secret floor, socket denies and platform limitations are unchanged.
+- **`credentials`** is allow-by-default on macOS. It blocks the credential sources and `sandbox.read_deny` paths below, and limits worker signals. Other paths remain open: for example, a head can read CortexKit data and write to other checkouts. See the Linux and Windows limits below.
+- **`standard`** replaces `relaxed`. It adds the fixed denies below to the macOS Credentials policy. Caches, `~/Library` outside protected paths, `/tmp`, `/var/folders`, other Mach services, network access, browsers, Xcode and other Unix sockets remain available. Shared compile servers such as sccache and configured rustc wrappers are allowed.
+- **`strict`** retains the native jail: writes are limited to the project, private task temp, configured write grants and build caches. On macOS, protected names, their enclosing directory renames, and future Cargo credential filenames stay blocked inside writable roots. Authenticated Alfonso workers additionally get narrowly scoped shared Git metadata and operator-configured build-target grants. Their connections to shared sccache servers and their rustc wrappers remain blocked because a compile server could write outside that jail.
 
 Sandboxed commands receive `/private/tmp/aft-w/<hex>` on macOS (`/tmp/aft-w/<hex>` on Linux) through `TMPDIR`, `TMP` and `TEMP`. The AFT-managed `gh` shim (the command wrapper that routes GitHub operations through AFT's permission checks) stays first on the command PATH, Git co-author hooks still run, and child environments do not inherit daemon credentials.
 
-**Worker signals:** on macOS, worker commands in both `strict` and `relaxed` can signal only processes that the same command started. On Linux, both modes enforce this limit only when the kernel supports Landlock signal scoping (ABI 6 or newer); older kernels do not enforce it, and the command reports `signal_scope=not_enforced`. To stop a process from an earlier command, use `bash_kill`. On macOS a `kill -0` existence check of any process still works. On Linux kernels that enforce the limit, Landlock has no exception for it, so `kill -0` of a process outside the command fails with `EPERM`. That error still means the process exists; only `ESRCH` means it is gone.
+**Worker signals:** on macOS, worker commands in `credentials`, `standard` and `strict` can signal only processes that the same command started. On Linux, the limit is enforced only when the kernel supports Landlock signal scoping (ABI 6 or newer); older kernels do not enforce it, and the command reports `signal_scope=not_enforced`. To stop a process from an earlier command, use `bash_kill`. On macOS a `kill -0` existence check of any process still works. On Linux kernels that enforce the limit, Landlock has no exception for it, so `kill -0` of a process outside the command fails with `EPERM`. That error still means the process exists; only `ESRCH` means it is gone.
 
-**Worker `gh` fence:** strict Linux/macOS and relaxed macOS worker shells deny a canary under the account home returned by the password database, and under the daemon's `HOME` when its canonical path differs. Launch refuses if the password-database account home cannot be resolved or its canary cannot be prepared, a grant overlaps a canary, or any canary remains readable after sandbox application. Head shells retain read access to both canaries. macOS permits only marker/ancestor metadata for the probe, not data reads or writes.
+**Worker `gh` fence:** strict Linux/macOS and standard macOS worker shells deny a canary under the account home returned by the password database, and under the daemon's `HOME` when its canonical path differs. Launch refuses if the password-database account home cannot be resolved or its canary cannot be prepared, a grant overlaps a canary, or any canary remains readable after sandbox application. Head shells retain read access to both canaries. macOS permits only marker/ancestor metadata for the probe, not data reads or writes.
 
-**No proven fence on `off`, relaxed Linux, or Windows.** These modes report `operator gh fence: unenforced` in their unenforced list. Their ticket and worker environment markers still refuse native `gh` while present, but clearing the environment can remove that protection. Do not treat these modes as an environment-proof worker boundary. An outer sandbox alone does not identify a worker. If it also denies the same canary file, the shim may mistake that denial for AFT's worker-jail fence.
+On Linux, `standard` with bubblewrap uses a per-user anchor under `/tmp` instead of writing to either home. The launcher refuses an unsafe anchor or one not denied on a read-only mount. The shim can find that marker even when the worker clears its environment.
 
-The canary governs dispatch through the shim only. Running the upstream `gh` binary directly bypasses the shim. Credential files, environment tokens, keychain services, and requests to launch commands through host services (for example, launchd or systemd) require independent sandbox policies. Denying keychain files alone does not prove that login-keychain service queries are blocked.
+**No proven fence on `off`, `credentials`, standard Linux without bubblewrap, or Windows.** These modes report `operator gh fence: unenforced` for workers. The worker markers in the child environment still let the shim refuse native `gh`, but clearing the environment can remove that protection. Do not treat these modes as an environment-proof worker boundary. An outer sandbox alone does not identify a worker. If it also denies a home-based canary, the shim may mistake that denial for a worker launch.
 
-Strict native profiles and relaxed macOS profiles enforce credential-file denies for both the daemon's `HOME` and the password-database account home, subject to the Linux limitations below. Relaxed Linux includes these paths in its unenforced report instead. GitHub config denies cover each home's `.config/gh` and configured `GH_CONFIG_DIR` and `XDG_CONFIG_HOME/gh` paths; defaults remain protected when overrides are set. SSH, cloud CLI, GnuPG, netrc, Git credential-store, Docker, npm, PyPI, Kubernetes and Cargo credential paths follow the same home handling. Relative overrides resolve from the checkout, and both symlink aliases and targets are protected. Unresolvable credential paths or failures to inspect an existing Cargo credential directory refuse the launch rather than silently dropping part of the floor.
+The canary governs dispatch through the shim only. Running the upstream `gh` binary directly bypasses the shim. Credential files, environment tokens, keychain services, and requests to launch commands through host services (for example, launchd or systemd) require independent sandbox policies.
+
+On macOS, `credentials`, `standard` and `strict` protect the credential files listed below and `sandbox.read_deny` paths from reads, writes and enclosing-directory renames. On Linux, enforcement depends on the backend, as described below. The credential floor covers both the daemon's `HOME` and the password-database account home. GitHub config denies cover each home's `.config/gh` and configured `GH_CONFIG_DIR` and `XDG_CONFIG_HOME/gh` paths; defaults remain protected when overrides are set. SSH, cloud CLI, GnuPG, netrc, Git credential-store, Docker, npm, PyPI, Kubernetes and Cargo credential paths follow the same home handling. Relative overrides resolve from the checkout, and both symlink aliases and targets are protected. Failure to resolve the password-database home or a credential path, or to inspect an existing Cargo credential directory, refuses the launch rather than silently dropping part of the floor.
+
+**macOS keychain and SSH agent:** `credentials`, `standard` and `strict` deny Mach lookups to `com.apple.SecurityServer` (file-based keychains), `com.apple.securityd.xpc` (data-protection keychain), and `com.apple.securityd.systemkeychain` (system keychain in recovery). Certificate trust (`trustd`) remains available for HTTPS. These profiles also deny connections to the operator's `SSH_AUTH_SOCK` pathname and its resolved target. They do not block other sockets in that directory or a separate per-call agent socket.
 
 **macOS setuid limitation:** Seatbelt refuses to execute setuid tools, including `/bin/ps` and `top`, even with an allow-default profile. `pgrep` and `pkill` work in sandboxed shells. Select `off` when a command genuinely needs `ps`; AFT does not add an unsandboxed-exec exception or copy platform binaries to evade this restriction.
 
-### Relaxed deny list (macOS)
+### Sandbox escape
+
+On macOS and Linux, a trusted local session with a command sandbox can use `bash`'s `escape_sandbox` argument to request that an exact command run outside the sandbox. AFT still checks the shell's ordinary permission asks first. If there is no matching saved approval, the person can approve the command once or decline it on a CortexKit approval card.
+
+When the card offers **Always allow these programs for this project**, that choice saves the resolved executable paths for the project and any registered worktrees selected on the card. A later escape in one of those sessions runs without a card only when AFT can verify every program in the command and all are still covered. Newly added or detached worktrees are not covered. The list is shared by the project's heads and workers; there is no setting for adding programs. Untrusted sessions, remote runs (`runon`), and sessions without a sandbox do not use the list.
+
+A command authorized by the list starts its output with `sandbox escape: ran outside the sandbox (programs allowed for this project)`. It keeps AFT's prepared environment, task limits, and output capture, but the approved programs and anything they start run without the OS sandbox. Saved program approvals appear in the Permissions page. Revoking one stops future matches that relied on it; it does not kill a running command or remove other approvals.
+
+### Standard deny list (macOS)
 
 Read and write protection covers:
 
@@ -903,28 +935,46 @@ Additional write denies cover:
 - `~/.zshrc`, `~/.zprofile`, `~/.bashrc`, `~/.profile`, `~/.gitconfig`, `~/.config/git` and `~/Library/LaunchAgents`.
 - The repository's Git `config`, linked `config.worktree`, default and effective hooks directories, core's hook stubs, and the resolved `mason.originalHooksPath` target. Git binding files and executable project policy (`.cortexkit/aft.jsonc`, `.cortexkit/aft/filters`) remain protected too.
 
-Deny targets are re-canonicalized at launch, including missing/dangling targets; relaxed also retains alias paths and matches ASCII case aliases for protected names on case-insensitive volumes. Write protection includes replacing enclosing governance directories, not just overwriting their files.
+Deny targets are re-canonicalized at launch, including missing/dangling targets; standard also retains alias paths and matches ASCII case aliases for protected names on case-insensitive volumes. Write protection includes replacing enclosing governance directories, not just overwriting their files.
+
+### Worker project execution controls
+
+In `standard` and `strict`, worker shells add editor, agent and shell-tooling controls to the checkout write denies. The paths are relative to each writable project, worktree or granted checkout root. They include `.mcp.json`, `.vscode/`, `.idea/`, `.claude/commands/`, `.claude/agents/`, `.claude/settings.json`, `.claude/settings.local.json`, `.cursor/`, `.zed/`, `.opencode/`, `opencode.json`, `opencode.jsonc`, `.pi/`, `.codex/` and `.github/copilot-instructions.md`. Startup and tooling controls include `.bashrc`, `.bash_profile`, `.profile`, `.zshrc`, `.zshenv`, `.zprofile`, `.envrc`, `.gitconfig`, `.gitmodules` and `.ripgreprc`.
+
+On macOS these pathname denies also cover direct creation of missing controls and ASCII case variants. They do not affect shells run by the coordinating agent (the head), or any shell at the `off` or `credentials` level.
 
 ### Linux and Windows guarantee boundary
 
-**Linux `relaxed` does not enforce these denies.** Landlock grants are additive: root-wide read/write grants cannot subtract a credential, sibling checkout, config file or hooks subtree. To preserve default-allow semantics, relaxed grants broad access and prints every unenforced read and write deny by path, including the `~/.cargo/credentials*` filename prefix, in `sandbox-launch: profile=relaxed unenforced=[...]`. It must not be treated as a secret or write boundary on Linux. No extra sandbox dependency is installed.
+**Linux with bubblewrap:** Local launches use `/usr/bin/bwrap` when its user-namespace probe succeeds. `credentials` masks the credential floor and configured `sandbox.read_deny` paths but otherwise leaves filesystem access broad. `standard` also masks private stores, with explicit checkout and task exceptions, and uses read-only mounts for protected checkout controls and sibling trees. The mount layer can hide protected socket paths and protect existing nested paths that Landlock cannot subtract from a writable root. An absent mount target can be reported as unenforced; for example, an existing common Git `info/` directory can be mounted read-only before `info/attributes` exists, but an absent `info/` directory cannot be bound. The same applies to the worker project controls: a worker can still create an absent `.mcp.json` or a missing `.vscode/` tree inside a writable checkout, but an existing `.vscode/` can be mounted read-only even before `tasks.json` exists. These profiles do not isolate general network access or all Unix sockets. `strict` combines its Landlock allowlist with the mount layer on these local launches.
 
-Linux `strict` retains the existing Landlock allowlist and requires ABI V3 or newer. Invalid profiles, unavailable kernels and writable grants that overlap mandatory credential/private-store denies fail closed with `sandbox_unavailable`: Landlock cannot subtract those secrets from a writable parent. The strict guarantee applies to canonical paths without pre-existing aliases into a granted tree:
+**Linux direct Landlock:** AFT falls back when `/usr/bin/bwrap` is missing or its probe reports that unprivileged user namespaces are unavailable. Other probe or sandbox setup errors refuse the launch rather than silently dropping the mount layer. `credentials` and `standard` split their broad read grants around the built-in and configured read denies. Without bubblewrap neither profile is a filesystem write boundary. AFT does not install bubblewrap automatically.
 
-- Nested write denies inside writable roots cannot protect `.git/hooks`, `config.worktree` or `.cortexkit`; each limitation is reported. `REFER` is granted only with writable roots to prevent newly created hard links from widening access. Pre-existing hard links, bind mounts, case-insensitive/overlay aliases and pre-opened descriptors remain outside this guarantee.
+- A new entry in a folder whose read grant was split stays unreadable to the running command until the next command recomputes the grants.
+- A command can still list names in a denied folder, even when it cannot read the contents of the files inside it.
+- Landlock does not control Unix-socket connections. A command may be able to ask a service outside the sandbox to read a denied path for it.
+- The launch report (`sandbox-launch: profile=… backend=… unenforced=[...]`) lists only restrictions that are not enforced. If AFT cannot list a folder at launch, `credentials` and `standard` leave reads allowed there and report the denies below it as unenforced.
+
+Linux `strict` retains the allowlist and requires Landlock ABI version 3 or newer. Invalid profiles, unavailable kernels and writable grants that overlap mandatory credential/private-store denies fail closed with `sandbox_unavailable`: Landlock cannot subtract those secrets from a writable parent. Its direct-Landlock guarantee applies to canonical paths without pre-existing aliases into a granted tree:
+
+- Nested write denies inside writable roots cannot protect `.git/hooks`, `config.worktree`, `.cortexkit` or the worker project execution controls; each limitation is reported. A worker can create or modify any of those project controls inside its writable checkout with direct Landlock. `REFER` is granted only with writable roots to prevent newly created hard links from widening access. Pre-existing hard links, bind mounts, case-insensitive/overlay aliases and pre-opened descriptors remain outside this guarantee.
 - Unix-domain socket connects are not mediated. TCP/DNS remain open; strict's default/operator-selected sccache loopback ports are reported as unenforced because blocking only those destinations would require restricting all other ports too.
 - Project reads may be split around nested denies using children present at launch. Newly created root-level files may remain unreadable until the next command recomputes grants. Shared `/tmp` and sensitive runtime trees are not granted by strict.
 - `/proc` is readable for tooling. With Yama `ptrace_scope=0`, another same-UID process can expose environment or memory; missing/unreadable Yama configuration produces a conservative exposure warning.
-- In Linux strict, Cargo credential files found by the launch-time scan and their resolved symlink targets receive denies. Landlock cannot express credential filename-prefix denies, so future matching filenames are reported as `credential_filename_prefix_future_entries_unenforced_on_landlock` rather than claimed protected by a prefix rule. Relaxed Linux reports the entire credential floor as unenforced.
+- In Linux strict, Cargo credential files found by the launch-time scan and their resolved symlink targets receive denies. Landlock cannot express credential filename-prefix denies, so future matching filenames are reported as `credential_filename_prefix_future_entries_unenforced_on_landlock` rather than claimed protected by a prefix rule.
 
-Windows has no OS sandbox backend. `relaxed` runs with full user rights and reports `profile=relaxed unenforced=[all filesystem read/write denies,operator gh fence: unenforced]` in captured output, including PTY output. Like Linux relaxed, it is **not** a secret or write boundary. `strict` refuses execution with `sandbox_unavailable`: `sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux`. Untrusted and MCP routes are forced strict and therefore refuse. `off` runs without an OS sandbox; worker commands report the unenforced `gh` fence, while head commands remain quiet.
+On Windows, sandboxed commands can reach the internet and localhost, but not other computers on the local network.
 
-### Retired `sandbox.enabled`
+On Windows, sandboxed commands can write only to the project, approved folders, temp and tool caches.
 
-From v0.64 a config file that still sets this key is refused with `removed_config_key:sandbox.enabled; run npx @cortexkit/aft doctor --fix`. `doctor --fix` rewrites it as below while preserving JSONC comments and unrelated keys. AFT rewrites the user file the same way, with a backup, when it loads it; shared project config is not rewritten automatically.
+### Retired sandbox settings
+
+AFT replaces `"relaxed"` with `"standard"` in `sandbox.profile.worker` or `sandbox.profile.head`. It rewrites the user file once, with a notice and a backup of the original. It translates project files in memory with a notice and leaves them untouched. The translated value follows the same raise-only rule: a project worker at `relaxed` raises a user worker at `off` to `standard`. Run `npx @cortexkit/aft doctor --fix` to rewrite retired values explicitly.
+
+`sandbox.enabled` is also retired. AFT rewrites it in the user file on load, with a backup, but does not automatically rewrite shared project config. From v0.64, a user file that still contains the key after an attempted rewrite is refused with `removed_config_key:sandbox.enabled; run npx @cortexkit/aft doctor --fix`. `doctor --fix` rewrites it as below while preserving JSONC comments and unrelated keys.
 
 - `true` becomes `{ "worker": "strict", "head": "strict" }`.
-- `false` (or an absent key) uses the new defaults, `{ "worker": "relaxed", "head": "off" }`.
+- Explicit `false` becomes `{ "worker": "standard", "head": "off" }`.
+- An absent `sandbox.enabled` key contributes no values and does not itself trigger a rewrite. Other retired settings are still migrated.
 - Explicit `sandbox.profile` role values take precedence over the legacy boolean.
 
 Heads previously ran without an OS sandbox unless `sandbox.enabled: true` was set. Thus default head `off` preserves default head behavior, while the translation preserves confinement for explicit `true`. The old boolean never controlled the forced stamped-worker jail; explicit `false` does **not** pin workers to strict after this cutover.
@@ -1163,7 +1213,7 @@ AFT sets `GIT_OPTIONAL_LOCKS=0` for every language server so Git status calls by
 | Dockerfile Language Server | `.dockerfile` | `docker-language-server start --stdio` (preferred); `docker-langserver --stdio` fallback |
 
 Docker's `docker-language-server` is preferred when available and runs with `start --stdio`.
-The npm `docker-langserver` server remains a fallback; AFT's plugins continue to auto-install
+The npm `docker-langserver` server remains a fallback; AFT can auto-install
 `dockerfile-language-server-nodejs` when `lsp.auto_install` is enabled.
 
 **TypeScript 7 and later** ship no `tsserver.js`, so `typescript-language-server` cannot
@@ -1243,11 +1293,15 @@ hosts, no Bun required); standalone binaries (clangd, lua-ls, zls, tinymist, tex
 GitHub releases. The cache lives at `~/.cache/aft/lsp-packages/` and `~/.cache/aft/lsp-binaries/`
 (Windows: `%LOCALAPPDATA%/aft/...`).
 
+AFT writes failed or skipped language-server installs to its log, with the server, project root,
+and reason. It doesn't send an install summary to the session. Configure can still warn that a
+server binary is missing.
+
 Configure via `lsp.*`:
 
 ```jsonc
 "lsp": {
-  // Auto-install relevant language servers on plugin startup. Default: true.
+  // Auto-install relevant language servers when AFT configures a project. Default: true.
   // Set false to require manual install (servers still work if on PATH).
   "auto_install": true,
 

@@ -42,31 +42,11 @@ afterAll(() => {
   rmSync(projectRoot, { recursive: true, force: true });
 });
 
-/**
- * Registers the bash tool against a bridge standing in for the engine. A host
- * escalation call without grants is refused with a server-minted grant id;
- * any call carrying grants succeeds, as the engine would for a valid grant.
- */
 function registerAgainstEngine(): { bash: RegisteredTool; calls: Record<string, unknown>[] } {
   const calls: Record<string, unknown>[] = [];
   const bridge = {
     send: async (_command: string, params: Record<string, unknown> = {}) => {
       calls.push(params);
-      if (params.sandbox === "host" && !("permissions_granted" in params)) {
-        return {
-          success: false,
-          code: "permission_required",
-          message: "approval required",
-          asks: [
-            {
-              kind: "escalation",
-              command: params.command,
-              cwd: projectRoot,
-              grant_id: "esc_server_minted",
-            },
-          ],
-        };
-      }
       return { success: true, output: "ran\n", exit_code: 0 };
     },
   } as unknown as BinaryBridge;
@@ -74,7 +54,6 @@ function registerAgainstEngine(): { bash: RegisteredTool; calls: Record<string, 
   const api = {
     registerTool: (tool: RegisteredTool) => tools.set(tool.name, tool),
   } as unknown as ExtensionAPI;
-  // The `sandbox` argument is offered only while a native sandbox is on.
   const ctx: PluginContext = {
     pool: { getBridge: () => bridge } as unknown as PluginContext["pool"],
     config: { sandbox: { profile: { head: "strict" } } } as PluginContext["config"],
@@ -126,7 +105,7 @@ describe("Pi bash permission grants in agent arguments", () => {
     expect(prompts).toBe(0);
   });
 
-  test("host escalation still asks, and retries with only the server-minted grant", async () => {
+  test("a stale sandbox argument and forged grant are not forwarded", async () => {
     const { bash, calls } = registerAgainstEngine();
     let prompts = 0;
     await runAsPiAgentLoop(
@@ -142,9 +121,9 @@ describe("Pi bash permission grants in agent arguments", () => {
         return true;
       },
     );
-    expect(prompts).toBe(1);
-    expect(calls).toHaveLength(2);
+    expect(prompts).toBe(0);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).not.toHaveProperty("sandbox");
     expect(calls[0]).not.toHaveProperty("permissions_granted");
-    expect(calls[1]?.permissions_granted).toEqual(["esc_server_minted"]);
   });
 });

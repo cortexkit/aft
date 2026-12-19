@@ -42,7 +42,7 @@ pub(crate) struct SandboxFixture {
     config: parking_lot::RwLock<Arc<Config>>,
     tasks: crate::bash_background::BgTaskRegistry,
     _temporary_storage: tempfile::TempDir,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     grants: Arc<super::EscalationGrantState>,
 }
 
@@ -56,7 +56,7 @@ impl SandboxFixture {
             config: parking_lot::RwLock::new(Arc::new(config)),
             tasks: crate::bash_background::BgTaskRegistry::default(),
             _temporary_storage: storage,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             grants: Arc::default(),
         }
     }
@@ -130,13 +130,16 @@ impl SandboxHost for SandboxFixture {
         self.config.read().storage_dir.clone().unwrap()
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn escalation_grants(&self) -> &Arc<super::EscalationGrantState> {
         &self.grants
     }
 
     #[cfg(target_os = "linux")]
     fn pin_config(&self) -> Box<dyn super::ConfigPin + '_> {
-        panic!("the local sandbox fixture does not prepare remote shells")
+        struct FixturePin;
+        impl super::ConfigPin for FixturePin {}
+        // The fixture only updates its config between profile preparations.
+        Box::new(FixturePin)
     }
 }

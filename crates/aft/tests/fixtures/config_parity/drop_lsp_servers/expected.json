@@ -7,6 +7,9 @@
   "experimental_bash_background": true,
   "experimental_bash_compress": true,
   "experimental_bash_rewrite": true,
+  "file_access": {
+    "outside_project": "ask"
+  },
   "indexes": {
     "callgraph": true,
     "semantic": true,
@@ -22,6 +25,5 @@
         ".git"
       ]
     }
-  ],
-  "restrict_to_project_root": false
+  ]
 }

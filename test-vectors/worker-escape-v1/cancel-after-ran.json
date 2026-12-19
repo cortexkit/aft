@@ -1,0 +1,19 @@
+{
+  "frame": "response",
+  "reply": {
+    "cancelled": false,
+    "decision": "ran",
+    "output": "Published prefrontal-core 0.4.0."
+  },
+  "request": {
+    "method": "worker.escape_cancel",
+    "params": {
+      "request_id": "esc_0000000000000002"
+    }
+  },
+  "route": {
+    "principal": "reserved:aft",
+    "scope_kind": "worker",
+    "surface": "management"
+  }
+}

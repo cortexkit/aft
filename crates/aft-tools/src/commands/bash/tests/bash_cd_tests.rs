@@ -261,6 +261,110 @@ fn leading_cd_outside_project_gets_the_same_permission_refusal_as_explicit_workd
 }
 
 #[test]
+fn outside_workdir_uses_saved_read_and_write_grants() {
+    use crate::access_policy::{scope_guard, AccessGrant, AccessOperation, GrantKind};
+    use crate::config::OutsideProject;
+    use crate::db::access_grants::{self, ScopeKey};
+    use std::sync::{Arc, Mutex};
+
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    // Outside the project and outside the temp folder, which bash may write
+    // without a grant. Read at run time so the test binary embeds no checkout path.
+    let manifest_dir =
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+    let outside = tempfile::tempdir_in(manifest_dir).unwrap();
+    let dir = outside.path().canonicalize().unwrap();
+    let ctx = local_context(project.path(), storage.path());
+    ctx.update_config(|config| config.bash_permissions = true);
+    let db = Arc::new(Mutex::new(
+        crate::db::open(&storage.path().join("aft.db")).unwrap(),
+    ));
+    ctx.set_db(db.clone());
+    let scope = ScopeKey {
+        owner: "test-owner".into(),
+        scope_ref: "outside-workdir".into(),
+        epoch: 1,
+    };
+    access_grants::register_scope(&db.lock().unwrap(), &scope, None, &ctx.config()).unwrap();
+    let _scope = scope_guard(Some(scope.clone()));
+
+    let request = |id: &str, body: &str, explicit: bool| {
+        let command = if explicit {
+            body.to_owned()
+        } else {
+            format!("cd {} && {body}", dir.display())
+        };
+        let mut req = spawn_test_request(id, &command, false);
+        req.params["params"]["permissions_granted"] = json!([body]);
+        if explicit {
+            req.params["params"]["workdir"] = json!(dir);
+        }
+        req
+    };
+    for explicit in [false, true] {
+        let response = handle(
+            &request(&format!("workdir-ask-{explicit}"), "ls", explicit),
+            &ctx,
+        );
+        assert_eq!(
+            response.data["code"], ERROR_PERMISSION_REQUIRED,
+            "{response:?}"
+        );
+        assert!(response.data["asks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ask| ask["kind"] == "external_directory"));
+    }
+
+    ctx.update_config(|config| config.file_access.outside_project = OutsideProject::Refuse);
+    for explicit in [false, true] {
+        let response = handle(
+            &request(&format!("workdir-refuse-{explicit}"), "ls", explicit),
+            &ctx,
+        );
+        assert_eq!(response.data["code"], "path_outside_root", "{response:?}");
+    }
+
+    let save_grant = |operation| {
+        let grant = AccessGrant {
+            path: dir.clone(),
+            kind: GrantKind::Subtree,
+            operation,
+        };
+        access_grants::insert(&db.lock().unwrap(), &scope, &grant).unwrap();
+    };
+    save_grant(AccessOperation::Read);
+    for explicit in [false, true] {
+        let read = request(&format!("workdir-read-{explicit}"), "ls", explicit);
+        let (snapshot, _) = run_native(&ctx, project.path(), &read);
+        assert_eq!(snapshot.exit_code, Some(0), "{snapshot:?}");
+
+        for (index, body) in ["touch marker", "printf fixture > marker"]
+            .into_iter()
+            .enumerate()
+        {
+            let write = request(
+                &format!("workdir-read-no-write-{explicit}-{index}"),
+                body,
+                explicit,
+            );
+            let response = handle(&write, &ctx);
+            assert_eq!(response.data["code"], "path_outside_root", "{response:?}");
+        }
+    }
+    let marker = dir.join("marker");
+    assert!(!marker.exists());
+
+    save_grant(AccessOperation::Write);
+    let write = request("workdir-write", "printf fixture > marker", false);
+    let (snapshot, _) = run_native(&ctx, project.path(), &write);
+    assert_eq!(snapshot.exit_code, Some(0), "{snapshot:?}");
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "fixture");
+}
+
+#[test]
 fn leading_cd_declines_nonliteral_words_and_cdpath_lookups() {
     let project = tempfile::tempdir().unwrap();
     for dir in ["nested", "'nested'", "$ROOT", "nested;", "-", "~otheruser"] {

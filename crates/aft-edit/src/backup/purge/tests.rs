@@ -114,6 +114,27 @@ fn final_directory_symlink_purge_selects_only_the_link_entry() {
 }
 
 #[test]
+fn purge_sqlite_sync_pragmas() {
+    let fx = Fixture::new();
+    for dry_run in [false, true] {
+        let pool = open_purge_db(fx.storage.path(), dry_run).unwrap().unwrap();
+        let conn = pool.lock().unwrap();
+        for (pragma, expected) in [
+            (
+                "checkpoint_fullfsync",
+                i64::from(!dry_run && cfg!(target_os = "macos")),
+            ),
+            ("fullfsync", 0),
+        ] {
+            let actual: i64 = conn
+                .pragma_query_value(None, pragma, |row| row.get(0))
+                .unwrap();
+            assert_eq!(actual, expected, "{pragma}, dry_run={dry_run}");
+        }
+    }
+}
+
+#[test]
 fn dry_run_reports_counts_and_removes_nothing() {
     let fx = Fixture::new();
     let file = fx.file("a/b/x.txt", "v0");

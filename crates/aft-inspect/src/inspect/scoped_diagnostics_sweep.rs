@@ -19,10 +19,15 @@ use super::diagnostics_host::DiagnosticsHost;
 use crate::config::Config;
 use crate::lsp::client::RustCheckState;
 use crate::lsp::diagnostics::StoredDiagnostic;
-use crate::lsp::manager::PullFileOutcome;
-use crate::lsp::registry::{servers_for_file, ServerKind};
-use crate::lsp::roots::ServerKey;
+use crate::lsp::manager::checker_crash_restart::{
+    start_replacement_unlocked, RESTARTED_WHILE_PULLING_REASON,
+};
+use crate::lsp::manager::{PullFileOutcome, START_IN_PROGRESS_REASON};
+use crate::lsp::registry::{servers_for_file, ServerDef, ServerKind};
+use crate::lsp::roots::{RootPathMode, ServerKey};
 use crate::lsp::tsconfig_membership::TsconfigMembershipCache;
+
+mod pyright;
 
 /// The maximum number of scoped files one inspect opens for analysis. Opening a document
 /// makes the server hold and analyze it, so a scope over a whole large tree
@@ -38,20 +43,33 @@ const PULL_WINDOW: usize = 16;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Why a file the sweep opened still has no report when the budget ran out.
-pub(crate) const NO_PUBLISH_REASON: &str =
-    super::diagnostics_category::CURRENT_CONTENT_UNVERIFIED_REASON;
+use super::diagnostics_category::current_content_unverified_reason as no_publish_reason;
+use aft_base::host_tool_names::reply_tool_name;
 
 /// Why a scoped file is unknown when its document is open in a server, the
 /// file changed on disk since AFT last sent the server its text, and sending
 /// the current text failed (the file is not valid UTF-8 text, or the server
 /// rejected the change). The server's analysis describes the older text.
-pub(crate) const DRIFT_RESYNC_FAILED_REASON: &str =
-    "changed on disk since the server last analyzed it, and AFT could not send it the current text; retry aft_inspect";
+fn drift_resync_failed_reason() -> String {
+    format!("changed on disk since the server last analyzed it, and AFT could not send it the current text; retry {}", reply_tool_name("aft_inspect"))
+}
 
 /// Why Rust files are incomplete while rust-analyzer's check of the current
 /// files is running, or was expected and never began.
-pub(crate) const STILL_CHECKING_REASON: &str =
-    "still checking: rust-analyzer's cargo check of the current files had not finished within the inspect budget, so compiler errors may be missing or out of date; retry aft_inspect";
+pub(crate) fn still_checking_reason() -> String {
+    format!("still checking: rust-analyzer's cargo check of the current files had not finished within the inspect budget, so compiler errors may be missing or out of date; retry {}", reply_tool_name("aft_inspect"))
+}
+
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_resync_failure_reason() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let inspect = if bare { "inspect" } else { "aft_inspect" };
+            assert_eq!(super::drift_resync_failed_reason(), format!("changed on disk since the server last analyzed it, and AFT could not send it the current text; retry {inspect}"), "{catalog}");
+        });
+    }
+}
 
 /// The servers that would analyze `file`, keyed the way the language-server
 /// manager keys running servers (server kind plus workspace root).
@@ -59,20 +77,33 @@ pub(crate) fn producer_keys_for_file(
     file: &Path,
     config: &Config,
     project_root: &Path,
+    approved_folders: &[PathBuf],
 ) -> Vec<ServerKey> {
     servers_for_file(file, config)
         .into_iter()
         .filter_map(|def| {
-            let root = def.workspace_root_for_file_with_project_root(
-                file,
-                config.project_root.as_deref().or(Some(project_root)),
-            )?;
-            Some(ServerKey {
-                kind: def.kind.clone(),
-                root,
-            })
+            producer_key_for_server(file, config, project_root, approved_folders, def)
         })
         .collect()
+}
+
+pub(super) fn producer_key_for_server(
+    file: &Path,
+    config: &Config,
+    project_root: &Path,
+    approved_folders: &[PathBuf],
+    def: ServerDef,
+) -> Option<ServerKey> {
+    let root = def.workspace_root_with_approved_folders(
+        file,
+        config.project_root.as_deref().or(Some(project_root)),
+        approved_folders,
+        RootPathMode::Resolve,
+    )?;
+    Some(ServerKey {
+        kind: def.kind,
+        root,
+    })
 }
 
 /// What the sweep did, so uncovered scoped files can be given the right
@@ -80,6 +111,7 @@ pub(crate) fn producer_keys_for_file(
 #[derive(Debug, Default)]
 pub(crate) struct ScopedSweep {
     requested_content: HashMap<(PathBuf, ServerKey), [u8; 32]>,
+    pyright_expected_pulls: HashMap<ServerKey, usize>,
     /// Explicit per-file results take precedence over that server's previously
     /// published diagnostics, even if the request failed. TypeScript results
     /// are used only for this sweep; Python pulls also update the diagnostics
@@ -110,6 +142,19 @@ pub(crate) struct ScopedSweep {
 }
 
 impl ScopedSweep {
+    pub(crate) fn pyright_pull_covers_scope(&self, key: &ServerKey) -> bool {
+        self.pyright_expected_pulls
+            .get(key)
+            .is_some_and(|expected| {
+                *expected
+                    == self
+                        .requested_reports
+                        .iter()
+                        .filter(|((_, producer), result)| producer == key && result.is_ok())
+                        .count()
+            })
+    }
+
     pub(crate) fn revalidate_requested_reports(&mut self) {
         for (key, result) in &mut self.requested_reports {
             if result.is_ok()
@@ -117,8 +162,7 @@ impl ScopedSweep {
                     Some(*hash) != crate::lsp::document::file_content_hash(&key.0)
                 })
             {
-                *result =
-                    Err(super::diagnostics_category::CURRENT_CONTENT_UNVERIFIED_REASON.into());
+                *result = Err(no_publish_reason().into());
             }
         }
     }
@@ -126,7 +170,7 @@ impl ScopedSweep {
     /// open retain their synchronized versions, so the next request can resync
     /// changes rather than treating the server's old text as current.
     pub(crate) fn close_opened(&mut self, ctx: &dyn DiagnosticsHost) {
-        drop(self.push_reports.take());
+        self.push_reports = None;
         let opened = std::mem::take(&mut self.opened);
         if opened.is_empty() {
             return;
@@ -171,16 +215,31 @@ pub(crate) mod test_observer {
     }
 }
 
+/// A pulled report: the server's diagnostics for the file and the hash of
+/// the content they describe. The hash is read together with the rows
+/// because restarting the same server later in the sweep (after another
+/// file's checker crash) clears every report it stored.
+type PulledReport = (Vec<StoredDiagnostic>, Option<[u8; 32]>);
+
+fn pulled_report(
+    lsp: &crate::lsp::manager::LspManager,
+    key: &ServerKey,
+    file: &Path,
+) -> Option<PulledReport> {
+    let rows = lsp.server_file_diagnostics(key, file)?;
+    Some((rows, lsp.report_content_hash(key, file)))
+}
+
 /// Pull one server's diagnostics for an open document. The manager lock is
 /// held only to send the request and to store the reply, never while the
 /// server works on it, which can take seconds. Returns the outcome and, when
-/// a report was stored, that server's diagnostics for the file.
+/// a report was stored, that server's report for the file.
 fn pull_unlocked(
     ctx: &dyn DiagnosticsHost,
     key: &ServerKey,
     file: &Path,
     deadline: Instant,
-) -> Result<(PullFileOutcome, Option<Vec<StoredDiagnostic>>), crate::lsp::LspError> {
+) -> Result<(PullFileOutcome, Option<PulledReport>), crate::lsp::LspError> {
     let manager = ctx.lsp_manager();
     let pull = manager.lock().begin_document_pull(key, file, deadline)?;
     let pull = pull.wait();
@@ -191,9 +250,92 @@ fn pull_unlocked(
         outcome,
         PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged
     )
-    .then(|| lsp.server_file_diagnostics(key, file))
+    .then(|| pulled_report(&lsp, key, file))
     .flatten();
     Ok((outcome, diagnostics))
+}
+
+/// The new server's answer for `file`: its diagnostics (`None` when the pull
+/// succeeded but stored no report), or why there is none.
+type Repull = Result<Option<PulledReport>, String>;
+
+/// Restart the server `key` when its checker keeps reporting a crash on `file`
+/// (see `LspManager::restart_after_checker_crash`), then ask the new server.
+/// `None` when no restart was made, so the caller retries as usual.
+fn repull_after_checker_crash(
+    ctx: &dyn DiagnosticsHost,
+    config: &Config,
+    sweep: &mut ScopedSweep,
+    key: &ServerKey,
+    file: &Path,
+    deadline: Instant,
+) -> Option<Repull> {
+    if !ctx
+        .lsp_manager()
+        .lock()
+        .restart_after_checker_crash(key, file, config)
+    {
+        return None;
+    }
+    Some(repull_on_new_server(
+        ctx, config, sweep, key, file, deadline,
+    ))
+}
+
+/// Wait for the server that replaced `key` after a checker crash (starting
+/// it once a language-server slot is free), open `file` in it (the new
+/// process has no open documents), and pull once.
+fn repull_on_new_server(
+    ctx: &dyn DiagnosticsHost,
+    config: &Config,
+    sweep: &mut ScopedSweep,
+    key: &ServerKey,
+    file: &Path,
+    deadline: Instant,
+) -> Repull {
+    let manager = ctx.lsp_manager();
+    if !start_replacement_unlocked(|| manager.lock(), key, file, config, deadline) {
+        return Err(if manager.lock().server_is_starting(key) {
+            START_IN_PROGRESS_REASON.into()
+        } else {
+            no_publish_reason().into()
+        });
+    }
+    match manager
+        .lock()
+        .open_document_for_servers(file, std::slice::from_ref(key))
+    {
+        Ok(opened) if !opened.is_empty() => sweep.opened.push((file.to_path_buf(), opened)),
+        Ok(_) => {}
+        Err(err) => return Err(format!("could not open the file for analysis: {err}")),
+    }
+    // Pyright registers its document-diagnostics provider only after its
+    // startup has finished, so the new server can decline a pull at first.
+    // Wait for the registration within the budget, as the rest of the sweep
+    // does for a late registration, instead of taking the refusal as final.
+    loop {
+        let registered = {
+            let mut lsp = manager.lock();
+            lsp.drain_events();
+            lsp.server_supports_pull_for_file(key, file)
+        };
+        if registered {
+            match pull_unlocked(ctx, key, file, deadline) {
+                Ok((PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged, diagnostics)) => {
+                    return Ok(diagnostics)
+                }
+                Ok((PullFileOutcome::PullNotSupported, _)) => {}
+                Ok((PullFileOutcome::RequestFailed { reason }, _)) => return Err(reason),
+                Ok((other, _)) => return Err(format!("{other:?}")),
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline || cancellation_requested() {
+            return Err(no_publish_reason().into());
+        }
+        std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
+    }
 }
 
 /// Ask the running `producers` to analyze the scoped `candidates` and wait,
@@ -207,6 +349,30 @@ pub(crate) fn sweep_scoped_files(
     producers: &[ServerKey],
     covered_by_saved_check: impl Fn(&ServerKey, &Path) -> bool,
     deadline: Instant,
+) -> ScopedSweep {
+    sweep_scoped_files_in_pass(
+        ctx,
+        config,
+        project_root,
+        &[],
+        candidates,
+        producers,
+        covered_by_saved_check,
+        deadline,
+        None,
+    )
+}
+
+pub(crate) fn sweep_scoped_files_in_pass(
+    ctx: &dyn DiagnosticsHost,
+    config: &Config,
+    project_root: &Path,
+    approved_folders: &[PathBuf],
+    candidates: &[PathBuf],
+    producers: &[ServerKey],
+    covered_by_saved_check: impl Fn(&ServerKey, &Path) -> bool,
+    deadline: Instant,
+    mut pass_files: Option<&mut HashSet<PathBuf>>,
 ) -> ScopedSweep {
     let manager = ctx.lsp_manager();
     let mut sweep = ScopedSweep {
@@ -232,19 +398,29 @@ pub(crate) fn sweep_scoped_files(
             .collect::<HashSet<_>>()
     };
     let mut eligible = candidates.iter().filter_map(|file| {
-        let keys = producer_keys_for_file(file, config, project_root)
+        let keys = producer_keys_for_file(file, config, project_root, approved_folders)
             .into_iter()
             .filter(|key| {
                 producers.contains(key)
                     && (!covered_by_saved_check(key, file) || rust_ready.contains(key))
-                    && (!matches!(key.kind, ServerKind::TypeScript(_))
-                        || !tsconfig_membership.should_skip_diagnostics(file))
+                    && !tsconfig_membership.excludes_producer(file, key)
             })
             .collect::<Vec<_>>();
         (!keys.is_empty()).then(|| (file.clone(), keys))
     });
+    let mut over_pass_cap = Vec::new();
     let selected = eligible
         .by_ref()
+        .filter(|(file, keys)| {
+            if let Some(files) = &mut pass_files {
+                if files.len() == SCOPED_SWEEP_FILE_CAP && !files.contains(file) {
+                    over_pass_cap.push((file.clone(), keys[0].clone()));
+                    return false;
+                }
+                files.insert(file.clone());
+            }
+            true
+        })
         .take(SCOPED_SWEEP_FILE_CAP)
         .collect::<Vec<_>>();
     let rust_needing_compiler = selected
@@ -263,11 +439,16 @@ pub(crate) fn sweep_scoped_files(
         involved.extend(keys.iter().cloned());
         sweep.not_examined.insert(file, keys[0].clone());
     }
+    involved.extend(over_pass_cap.iter().map(|(_, key)| key.clone()));
+    sweep.not_examined.extend(over_pass_cap);
     sweep.eligible_files = selected
         .iter()
         .map(|(file, _)| file.clone())
         .chain(sweep.not_examined.keys().cloned())
         .collect();
+    if sweep.eligible_files.is_empty() {
+        return sweep;
+    }
     if selected.iter().flat_map(|(_, keys)| keys).any(|key| {
         matches!(key.kind, ServerKind::Python)
             || matches!(&key.kind, ServerKind::Custom(id) if id.as_ref() == "basedpyright")
@@ -281,8 +462,10 @@ pub(crate) fn sweep_scoped_files(
                     file.clone(),
                     (
                         keys[0].clone(),
-                        "background document diagnostics are still in flight; retry aft_inspect"
-                            .into(),
+                        format!(
+                            "background document diagnostics are still in flight; retry {}",
+                            reply_tool_name("aft_inspect")
+                        ),
                     ),
                 );
             }
@@ -293,6 +476,15 @@ pub(crate) fn sweep_scoped_files(
     // another program, say) have not reached the servers, which would
     // otherwise be read as if they had analyzed the files as they are now.
     ctx.forward_queued_watcher_changes();
+    let pyright_refresh = pyright::Refreshes::prepare(
+        &manager,
+        &selected,
+        project_root,
+        approved_folders,
+        deadline,
+    );
+    // Keep the original deadline in the sweep for Pyright's final input check.
+    let deadline = pyright_refresh.work_deadline(deadline);
     // A check an earlier request expected and that never began is asked for
     // again now, so it can run while the files are opened.
     let mut push_reports = {
@@ -315,7 +507,7 @@ pub(crate) fn sweep_scoped_files(
     // per step and never held while a server works on a pull, so other
     // requests (a concurrent `read`, another tool call) are not held off.
     let mut waiting: Vec<(PathBuf, ServerKey, Option<u64>)> = Vec::new();
-    let mut pulled: Vec<(PathBuf, ServerKey, Vec<StoredDiagnostic>)> = Vec::new();
+    let mut pulled: Vec<(PathBuf, ServerKey, PulledReport)> = Vec::new();
     let mut retry_pulls: Vec<(PathBuf, ServerKey, Option<u64>, String)> = Vec::new();
     let mut recheck: HashMap<ServerKey, PathBuf> = HashMap::new();
     let mut late_registrations = HashSet::new();
@@ -325,7 +517,7 @@ pub(crate) fn sweep_scoped_files(
             for key in keys {
                 sweep
                     .unanswered
-                    .insert(file.clone(), (key.clone(), NO_PUBLISH_REASON.to_string()));
+                    .insert(file.clone(), (key.clone(), no_publish_reason().to_string()));
             }
             continue;
         }
@@ -344,19 +536,21 @@ pub(crate) fn sweep_scoped_files(
         let keys = keys
             .iter()
             .filter(|key| {
+                if pyright_refresh.failed(key) {
+                    return false;
+                }
                 if lsp
                     .resync_drifted_document(file, std::slice::from_ref(*key))
                     .is_ok()
                 {
                     true
                 } else {
-                    sweep.unanswered.insert(
-                        file.clone(),
-                        ((*key).clone(), DRIFT_RESYNC_FAILED_REASON.to_string()),
-                    );
+                    sweep
+                        .unanswered
+                        .insert(file.clone(), ((*key).clone(), drift_resync_failed_reason()));
                     sweep.requested_reports.insert(
                         (file.clone(), (*key).clone()),
-                        Err(DRIFT_RESYNC_FAILED_REASON.into()),
+                        Err(drift_resync_failed_reason()),
                     );
                     false
                 }
@@ -456,7 +650,7 @@ pub(crate) fn sweep_scoped_files(
                     file.clone(),
                     key,
                     epoch_before,
-                    NO_PUBLISH_REASON.to_string(),
+                    no_publish_reason().to_string(),
                 ));
                 continue;
             }
@@ -493,7 +687,7 @@ pub(crate) fn sweep_scoped_files(
             if Instant::now() >= deadline || cancellation_requested() {
                 sweep
                     .unanswered
-                    .insert(file.clone(), (key.clone(), NO_PUBLISH_REASON.to_string()));
+                    .insert(file.clone(), (key.clone(), no_publish_reason().to_string()));
                 continue;
             }
             let mut lsp = manager.lock();
@@ -521,7 +715,10 @@ pub(crate) fn sweep_scoped_files(
             {
                 sweep.requested_reports.insert(
                     (file.clone(), key.clone()),
-                    Err("document diagnostics request has not completed; retry aft_inspect".into()),
+                    Err(format!(
+                        "document diagnostics request has not completed; retry {}",
+                        reply_tool_name("aft_inspect")
+                    )),
                 );
             }
             match lsp.begin_document_pull(key, file, deadline) {
@@ -558,7 +755,7 @@ pub(crate) fn sweep_scoped_files(
                     outcome,
                     PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged
                 )
-                .then(|| lsp.server_file_diagnostics(&key, &file))
+                .then(|| pulled_report(&lsp, &key, &file))
                 .flatten();
                 (outcome, diagnostics)
             };
@@ -607,13 +804,16 @@ pub(crate) fn sweep_scoped_files(
                     return false;
                 }
                 lsp.has_client(key)
-                    && (!lsp.analysis_progress_certifies_file(key, file)
+                    && (!lsp
+                        .diagnostic_epoch(key, file)
+                        .is_some_and(|epoch| before.is_none_or(|before| epoch > before))
+                        || (!lsp.analysis_progress_certifies_file(key, file)
+                            && lsp
+                                .failed_diagnostic_producer(file, |producer| producer == key)
+                                .is_none())
                         || lsp
                             .push_settles_at(key, file)
-                            .is_some_and(|at| at > through)
-                        || !lsp
-                            .diagnostic_epoch(key, file)
-                            .is_some_and(|epoch| before.is_none_or(|before| epoch > before)))
+                            .is_some_and(|at| at > through))
             });
             let mut checking = Vec::new();
             let mut unreported = Vec::new();
@@ -634,7 +834,10 @@ pub(crate) fn sweep_scoped_files(
             let analysis_pending = involved
                 .iter()
                 .filter(|key| {
+                    // A current pull answers its file even when Pyright is
+                    // still analyzing files outside the scope.
                     lsp.analysis_progress_authority(key) == Some("analysis_progress_pending")
+                        && !pyright_refresh.pulls_answered(key, &pulled)
                 })
                 .cloned()
                 .collect::<HashSet<_>>();
@@ -647,7 +850,10 @@ pub(crate) fn sweep_scoped_files(
             for (file, key, before) in newly_registered {
                 sweep.requested_reports.insert(
                     (file.clone(), key.clone()),
-                    Err("document diagnostics request has not completed; retry aft_inspect".into()),
+                    Err(format!(
+                        "document diagnostics request has not completed; retry {}",
+                        reply_tool_name("aft_inspect")
+                    )),
                 );
                 match pull_unlocked(ctx, &key, &file, deadline) {
                     Ok((
@@ -684,21 +890,21 @@ pub(crate) fn sweep_scoped_files(
                     // This request cannot use a report that settles after its budget.
                     sweep
                         .requested_reports
-                        .insert((file.clone(), key.clone()), Err(NO_PUBLISH_REASON.into()));
+                        .insert((file.clone(), key.clone()), Err(no_publish_reason().into()));
                 }
-                let reason = if lsp.diagnostic_epoch(&key, &file).is_none() {
-                    NO_PUBLISH_REASON
-                } else if !lsp.analysis_progress_certifies_file(&key, &file) {
-                    "analysis_progress_pending: the server has not completed analysis after didOpen; retry aft_inspect"
+                let reason = if lsp.diagnostic_epoch(&key, &file).is_some()
+                    && !lsp.analysis_progress_certifies_file(&key, &file)
+                {
+                    format!("analysis_progress_pending: the server has not completed analysis after didOpen; retry {}", reply_tool_name("aft_inspect"))
                 } else {
-                    NO_PUBLISH_REASON
+                    no_publish_reason().to_string()
                 };
-                sweep.unanswered.insert(file, (key, reason.to_string()));
+                sweep.unanswered.insert(file, (key, reason));
             }
             sweep.still_checking = checking.into_iter().chain(unreported).collect();
             for (file, keys) in &selected {
                 if let Some(key) = keys.iter().find(|key| analysis_pending.contains(*key)) {
-                    sweep.unanswered.insert(file.clone(), (key.clone(), "analysis_progress_pending: the server has not completed analysis of its published reports; retry aft_inspect".into()));
+                    sweep.unanswered.insert(file.clone(), (key.clone(), format!("analysis_progress_pending: the server has not completed analysis of its published reports; retry {}", reply_tool_name("aft_inspect"))));
                 }
             }
             break;
@@ -711,6 +917,30 @@ pub(crate) fn sweep_scoped_files(
     // pushes only compiler results. Those cannot settle a cancelled native
     // analysis request: retry it, or leave the file unknown if it fails again.
     for (file, key, epoch_before, first_failure) in retry_pulls {
+        // A pull that ended because a crash restart replaced its server, and a
+        // crash record that restarting the server can clear, are asked of the
+        // new server instead.
+        let in_budget = Instant::now() < deadline && !cancellation_requested();
+        let repulled = if first_failure == RESTARTED_WHILE_PULLING_REASON {
+            Some(if in_budget {
+                repull_on_new_server(ctx, config, &mut sweep, &key, &file, deadline)
+            } else {
+                Err(START_IN_PROGRESS_REASON.into())
+            })
+        } else if in_budget {
+            repull_after_checker_crash(ctx, config, &mut sweep, &key, &file, deadline)
+        } else {
+            None
+        };
+        if let Some(repulled) = repulled {
+            match repulled {
+                Ok(diagnostics) => pulled.extend(diagnostics.map(|rows| (file, key, rows))),
+                Err(reason) => {
+                    sweep.unanswered.insert(file, (key, reason));
+                }
+            }
+            continue;
+        }
         {
             let mut lsp = manager.lock();
             lsp.drain_events();
@@ -747,10 +977,10 @@ pub(crate) fn sweep_scoped_files(
             sweep.failed_rust_pulls.insert(file.clone());
         }
         let reason = if Instant::now() >= deadline {
-            NO_PUBLISH_REASON.to_string()
+            no_publish_reason().to_string()
         } else {
             format!(
-                "the server did not answer the diagnostics request within the inspect budget ({failure}); retry aft_inspect"
+                "the server did not answer the diagnostics request within the inspect budget ({failure}); retry {}", reply_tool_name("aft_inspect")
             )
         };
         sweep.unanswered.insert(file, (key, reason));
@@ -763,7 +993,7 @@ pub(crate) fn sweep_scoped_files(
     if !pulled.is_empty() {
         let mut lsp = manager.lock();
         lsp.drain_events();
-        for (file, key, diagnostics) in pulled {
+        for (file, key, (diagnostics, pulled_hash)) in pulled {
             if key.kind == ServerKind::Rust && lsp.has_client(&key) {
                 // Compiler errors that still cannot be matched to the file's
                 // content would be missing from the union, which would then
@@ -773,7 +1003,7 @@ pub(crate) fn sweep_scoped_files(
                 {
                     sweep
                         .unanswered
-                        .insert(file, (key, NO_PUBLISH_REASON.to_string()));
+                        .insert(file, (key, no_publish_reason().to_string()));
                     continue;
                 }
                 lsp.store_pull_push_union(&key, &file, diagnostics);
@@ -781,7 +1011,7 @@ pub(crate) fn sweep_scoped_files(
                 .requested_reports
                 .contains_key(&(file.clone(), key.clone()))
             {
-                if let Some(hash) = lsp.report_content_hash(&key, &file) {
+                if let Some(hash) = lsp.report_content_hash(&key, &file).or(pulled_hash) {
                     sweep
                         .requested_content
                         .insert((file.clone(), key.clone()), hash);
@@ -790,6 +1020,7 @@ pub(crate) fn sweep_scoped_files(
             }
         }
     }
+    pyright_refresh.finish(&manager, &selected, &mut sweep);
     for ((file, key), result) in &mut sweep.requested_reports {
         if result.is_err() {
             if let Some((_, reason)) = sweep

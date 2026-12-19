@@ -1,0 +1,7 @@
+{
+  "bash": {
+    "compress": {
+      "project_filters": "always"
+    }
+  }
+}

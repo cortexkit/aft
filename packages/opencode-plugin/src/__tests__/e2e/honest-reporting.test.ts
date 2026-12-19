@@ -1,12 +1,11 @@
 /// <reference path="../../bun-test.d.ts" />
 
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { mkdir, realpath, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { type AftTransportPool, BridgePool } from "@cortexkit/aft-bridge";
 import type { ToolContext } from "@opencode-ai/plugin";
 import { astTools } from "../../tools/ast.js";
-import { importTools } from "../../tools/imports.js";
 import { readingTools } from "../../tools/reading.js";
 import type { PluginContext } from "../../types.js";
 import { noopAsk, toolResultText } from "../test-helpers";
@@ -114,7 +113,6 @@ export function runHonestReportingSuite(
         tools: {
           ...readingTools(pluginContext),
           ...astTools(pluginContext),
-          ...importTools(pluginContext),
         },
       };
     }
@@ -127,7 +125,6 @@ export function runHonestReportingSuite(
         "export function good() { return 1; }\n",
         "utf8",
       );
-      await writeFile(h.path("outline-small", "bad.ts"), "export function bad( {\n", "utf8");
 
       const output = toolResultText(
         await tools.aft_outline.execute({ target: "outline-small" }, sdkCtx),
@@ -138,8 +135,27 @@ export function runHonestReportingSuite(
       expect(output).toContain("good.ts");
       expect(output).toContain("good");
       expect(output).not.toContain("⚠ Partial result");
-      expect(output).toContain("Skipped 1 file(s):");
-      expect(output).toMatch(/bad\.ts — parse_error/);
+      expect(output).not.toContain("Skipped");
+    });
+
+    test("aft_outline directory mode reports recovered files as partial", async () => {
+      const { h, tools, sdkCtx } = await toolHarness();
+      await mkdir(h.path("outline-recovered"), { recursive: true });
+      await writeFile(
+        h.path("outline-recovered", "good.ts"),
+        "export function good() { return 1; }\n",
+        "utf8",
+      );
+      await writeFile(h.path("outline-recovered", "bad.ts"), "export function bad( {\n", "utf8");
+
+      const output = toolResultText(
+        await tools.aft_outline.execute({ target: "outline-recovered" }, sdkCtx),
+      );
+
+      expect(output).toContain("good.ts");
+      expect(output).toContain("bad.ts");
+      expect(output.match(/Partial outline:/g)).toHaveLength(1);
+      expect(output).not.toContain("Skipped");
     });
 
     test("aft_outline directory mode returns complete false when Rust walk truncates", async () => {
@@ -227,26 +243,6 @@ export function runHonestReportingSuite(
 
       expect(output).toContain("No matches found (searched 1 files)");
       expect(output).not.toContain("No files matched the scope");
-    });
-
-    test("aft_import remove reports successful no-op when import is absent", async () => {
-      const { h, tools, sdkCtx } = await toolHarness();
-      await writeFile(
-        h.path("imports.ts"),
-        "import { present } from 'pkg';\nconsole.log(present);\n",
-        "utf8",
-      );
-
-      const output = toolResultText(
-        await tools.aft_import.execute(
-          { op: "remove", filePath: "imports.ts", module: "missing-pkg" },
-          sdkCtx,
-        ),
-      );
-      expect(() => JSON.parse(output)).toThrow();
-      expect(output).toContain("not present missing-pkg");
-      expect(output).toContain(`file ${await realpath(h.path("imports.ts"))}`);
-      expect(output).toContain("scope entire import");
     });
   });
 }

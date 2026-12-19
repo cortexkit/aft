@@ -5,7 +5,7 @@
  * which gives the process a stripped PATH that does NOT include a Node version
  * manager's bin directory (nvm, mise, volta, fnm, asdf) or even Homebrew. When
  * that happens, `spawn("npm", ...)` fails with "Executable not found in $PATH",
- * so the auto-updater and LSP auto-install silently break. See issue: a user's
+ * so the auto-updater silently breaks. See issue: a user's
  * auto-update churned every launch (rewrite package.json -> delete package ->
  * npm install fails -> restore) and they stayed pinned to the old version.
  *

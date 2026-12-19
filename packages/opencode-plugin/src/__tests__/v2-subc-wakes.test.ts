@@ -231,8 +231,6 @@ async function start(
     deliverLoadNotices: () => {},
     migrateConfigLocations: () => [],
     ensureOnnxRuntime: async () => null,
-    startLspAutoInstall: () => null,
-    pushLspPaths: async () => {},
     resolveStorageRoot: () => root,
     buildConfigureParams: () => ({}),
     resolveVersion: () => "0.61.0",

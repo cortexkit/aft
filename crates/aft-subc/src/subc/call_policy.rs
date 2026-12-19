@@ -18,7 +18,7 @@ use super::*;
 /// `ask_route` is where a question the policy raises would go
 /// (`access_grants::ask_route_for_call`); `trust` is the bind's trust.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn with_tool_call_policy<T, R>(
+pub fn with_tool_call_policy<T, R>(
     ctx: &AppContext,
     identity: &RouteIdentity,
     request_id: &str,

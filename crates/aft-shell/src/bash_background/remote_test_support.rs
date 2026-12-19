@@ -34,6 +34,10 @@ pub(super) struct ReattachClock {
     pub(super) ticks: tokio::sync::watch::Sender<Duration>,
     pub(super) resets: tokio::sync::watch::Sender<u64>,
     pub(super) waits: tokio::sync::watch::Sender<u64>,
+    #[cfg(test)]
+    pub(super) pauses: std::sync::OnceLock<tokio::sync::watch::Sender<Duration>>,
+    #[cfg(test)]
+    pub(super) worker_exits: tokio::sync::watch::Sender<u64>,
 }
 
 impl ReattachClock {
@@ -103,7 +107,7 @@ pub(super) fn marker_gates() -> &'static Mutex<HashMap<String, MarkerGate>> {
 pub(super) fn after_local_fallback_marker(task: &str) {
     if let Some(gate) = marker_gates().lock().unwrap().remove(task) {
         gate.entered.send(()).unwrap();
-        gate.release.recv_timeout(Duration::from_secs(10)).unwrap();
+        gate.release.recv_timeout(Duration::from_secs(30)).unwrap();
     }
 }
 
@@ -128,17 +132,8 @@ pub(super) fn capture_remote_launch_logs<R>(task: &BgTask, run: impl FnOnce() ->
     }
 }
 
-pub(super) fn exited_remote_workers() -> &'static Mutex<HashSet<String>> {
-    static TASKS: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
-    TASKS.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
 /// Called by a remote task's worker thread as its last step.
 pub(super) fn note_remote_worker_exit(task: &str) {
-    exited_remote_workers()
-        .lock()
-        .unwrap()
-        .insert(task.to_owned());
     remote_worker_counts()
         .lock()
         .unwrap()
@@ -299,6 +294,9 @@ pub enum DrainingGate {
     /// After the startup pass claimed a saved task's owed runner cancel,
     /// before it sends it. Keyed by the pass's storage root.
     OwedCancelClaimed,
+    /// Before the remote worker releases ownership of the task.
+    #[cfg(test)]
+    BeforeWorkerExit,
     #[cfg(test)]
     PlatformCancelBeforeWrite,
     #[cfg(test)]

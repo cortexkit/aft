@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Test-only: the deferred-search fake embedding servers treat a reset/aborted connection and a read timeout with no bytes as a client attempt that went away and wait for the next connection instead of panicking. No production ranking, routing, or embedding code changes; no changed path matches RANKING_FENCE_PREFIXES."
+}

@@ -90,6 +90,9 @@ pub fn parse_resolved_source(
     source: &str,
     lang: LangId,
 ) -> Result<(Tree, LangId), AftError> {
+    if lang == LangId::SystemVerilog {
+        return super::downloaded::parse_hdl(path, source).map(|tree| (tree, lang));
+    }
     if !is_h_header(path) {
         return parse_source_with_parser(path, source, lang).map(|tree| (tree, lang));
     }

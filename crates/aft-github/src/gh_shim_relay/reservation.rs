@@ -79,13 +79,9 @@ impl SubcRelayTransport {
         _project: &str,
         session: &str,
         scope: &ScopeStamp,
-        body: Value,
+        mut body: Value,
         deadline: tokio::time::Instant,
     ) -> Result<ReservedBotRequest, Refusal> {
-        let bytes = serde_json::to_vec(&body)
-            .map_err(|_| Refusal::new(Code::PolicyDenied, "payload_denied"))?;
-        let body = RequestBody::new(bytes)
-            .map_err(|_| Refusal::new(Code::PolicyDenied, "payload_denied"))?;
         let consumer = tokio::time::timeout_at(deadline, self.consumer())
             .await
             .map_err(|_| unavailable("reservation_timeout"))?
@@ -96,6 +92,12 @@ impl SubcRelayTransport {
                     unavailable("relay_unavailable")
                 }
             })?;
+        // Only the wire body changes; BotRequest's receipt data stays intact.
+        self.write_capabilities.prepare_write(&consumer, &mut body);
+        let bytes = serde_json::to_vec(&body)
+            .map_err(|_| Refusal::new(Code::PolicyDenied, "payload_denied"))?;
+        let body = RequestBody::new(bytes)
+            .map_err(|_| Refusal::new(Code::PolicyDenied, "payload_denied"))?;
         let target = subc_protocol::RouteTarget::ToolProvider {
             module_id: PLEXUS_MODULE_ID.into(),
         };

@@ -35,6 +35,7 @@ fn wait_mode_detach_of_finished_task_queues_its_completion() {
         "detach-finished",
         false,
         true,
+        crate::bash_background::BashHintNames::CATALOG,
     );
     assert!(response.success, "detach failed: {:?}", response.data);
     assert_eq!(queued_notices(&ctx, task.session_id()), 1);
@@ -50,9 +51,10 @@ fn wait_window_promotion_of_finished_task_queues_its_completion() {
         None,
         30_000,
         "promote-finished",
-        false,
+        crate::commands::bash_orchestrate::WaitLimitCaller::Primary,
         true,
         false,
+        crate::bash_background::BashHintNames::CATALOG,
     );
     assert!(response.success, "promotion failed: {:?}", response.data);
     assert_eq!(queued_notices(&ctx, task.session_id()), 1);

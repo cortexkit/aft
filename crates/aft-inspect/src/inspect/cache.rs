@@ -209,7 +209,7 @@ pub(crate) const TIER2_CONTRIBUTION_CACHE_VERSION: u32 = 44;
 // Reserved metadata category: its integer is an epoch, never a scan timestamp.
 const CACHE_VERSION_CATEGORY: &str = "__cache_version__";
 
-fn expected_facts_version(category: InspectCategory) -> i64 {
+pub(super) fn expected_facts_version(category: InspectCategory) -> i64 {
     match category {
         InspectCategory::Duplicates => 37,
         InspectCategory::DeadCode => {
@@ -1731,6 +1731,16 @@ impl ReadonlyInspectCache {
         self.inner.sqlite_path()
     }
 
+    pub(super) fn data_version(&self) -> Result<i64, InspectCacheError> {
+        self.inner.refresh_read_marker()?;
+        let conn = self
+            .inner
+            .conn
+            .lock()
+            .map_err(|_| InspectCacheError::LockPoisoned("connection"))?;
+        Ok(conn.pragma_query_value(None, "data_version", |row| row.get(0))?)
+    }
+
     pub fn get_aggregated_for_config(
         &self,
         key: &JobKey,
@@ -3020,6 +3030,26 @@ pub(crate) mod tests {
         drop(conn);
         drop(cache);
         (dir, root, inspect, key, hash)
+    }
+
+    #[test]
+    fn scope_cache_sqlite_sync_pragmas() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let inspect = dir.path().join("inspect");
+        fs::create_dir(&root).unwrap();
+        let cache = InspectCache::open(inspect, root).unwrap();
+        let conn = cache.conn.lock().unwrap();
+        for (pragma, expected) in [
+            ("checkpoint_fullfsync", i64::from(cfg!(target_os = "macos"))),
+            ("fullfsync", 0),
+            ("synchronous", 1), // NORMAL
+        ] {
+            let actual: i64 = conn
+                .pragma_query_value(None, pragma, |row| row.get(0))
+                .unwrap();
+            assert_eq!(actual, expected, "{pragma}");
+        }
     }
 
     #[test]

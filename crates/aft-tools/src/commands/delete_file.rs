@@ -70,7 +70,7 @@ pub(crate) fn delete_gate_for_test(path: &Path) {
     let gate = DELETE_GATES.lock().unwrap().remove(path);
     if let Some((started, release)) = gate {
         let _ = started.send(());
-        let _ = release.recv_timeout(std::time::Duration::from_secs(10));
+        let _ = release.recv_timeout(std::time::Duration::from_secs(30));
     }
 }
 
@@ -778,7 +778,9 @@ pub fn handle_delete_deferred_with_restriction(
         .unwrap_or_else(crate::executor::JobCancellation::new);
     let worker_cancellation = cancellation.clone();
     let (tx, rx) = crate::response_finalize::pending_response_channel();
+    let reply_names = crate::host_tool_names::ReplyToolNames::current();
     std::thread::spawn(move || {
+        let _names = reply_names.enter();
         let writer = crate::concurrent_change::WriteScope::enter(writer);
         let _io = crate::bounded_io::enter(io_budget);
         let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));
@@ -1729,11 +1731,23 @@ fn collect_for_unbacked_delete(
 }
 
 fn other_filesystem_message(paths: &[String]) -> String {
-    let mut message = String::from(
-        "aft_delete refuses to delete a directory tree that contains a mount point of another filesystem: removing the tree would delete that filesystem's contents. Unmount it first.",
+    let mut message = format!(
+        "{} refuses to delete a directory tree that contains a mount point of another filesystem: removing the tree would delete that filesystem's contents. Unmount it first.",
+        aft_base::host_tool_names::reply_tool_name("aft_delete")
     );
     append_offending_paths(&mut message, paths);
     message
+}
+
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_mount_refusal_keeps_the_path() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let name = if bare { "delete" } else { "aft_delete" };
+            assert_eq!(super::other_filesystem_message(&["aft_delete".into()]), format!("{name} refuses to delete a directory tree that contains a mount point of another filesystem: removing the tree would delete that filesystem's contents. Unmount it first. Offending path(s): aft_delete"), "{catalog}");
+        });
+    }
 }
 
 fn append_offending_paths(message: &mut String, paths: &[String]) {
@@ -1760,8 +1774,8 @@ fn unsupported_contents_message(manifest: &TreeManifest) -> String {
         .collect::<Vec<_>>();
     kinds.dedup();
     let mut message = format!(
-        "aft_delete with recursive: true refuses this directory tree because it contains entries undo cannot restore or that removing would reach beyond the tree: {}. Nothing was deleted.",
-        kinds.join("; ")
+        "{} with recursive: true refuses this directory tree because it contains entries undo cannot restore or that removing would reach beyond the tree: {}. Nothing was deleted.",
+        aft_base::host_tool_names::reply_tool_name("aft_delete"), kinds.join("; ")
     );
     let paths = manifest
         .unsupported

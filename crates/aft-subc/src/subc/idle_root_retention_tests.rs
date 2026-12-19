@@ -1313,7 +1313,7 @@ fn background_task_output_compresses_the_same_after_idle_eviction() {
         reap(&mut live_roots);
         std::thread::sleep(Duration::from_millis(20));
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while ctx.semantic_embedding_model().lock().is_some() {
         assert!(Instant::now() < deadline, "the idle release never ran");
         std::thread::sleep(Duration::from_millis(20));

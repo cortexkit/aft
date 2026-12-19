@@ -1,0 +1,14 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "harness-goldens"
+  ],
+  "slices": [
+    "pin/vault-api-keys",
+    "pin/mac-mini-window"
+  ],
+  "note": "The vault key reader changes how a remote embedding or rerank provider gets its API key on the CortexKit stack (ranking-fenced files, credential routing only). The standalone benchmark uses no remote provider, so its ranked results can't change."
+}

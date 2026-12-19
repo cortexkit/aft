@@ -5,11 +5,12 @@ use aft::response_finalize::append_repeat_breaker_reminder;
 use aft::response_finalize::repeat_breaker::{output_hash, RepeatBreaker, RepeatCall};
 use serde_json::{json, Value};
 
-use crate::test_helpers::AftProcess;
+use crate::test_helpers::{hold_bash_until_release_command, AftProcess, ReleaseOnDrop};
 
 const SESSION: &str = "repeat-breaker-session";
 const TOOL: &str = "bash";
 const STABLE_OUTPUT: &str = "still waiting";
+const IDENTICAL_DIAGNOSIS: &str = "This call has returned the same output several times in a row; it is not returning anything new.";
 pub(super) const DESCRIPTIONS: [&str; 3] = ["first poll", "second poll", "third poll"];
 
 pub(super) fn transport_fixture_arguments(root: &Path, description: &str) -> Value {
@@ -18,6 +19,12 @@ pub(super) fn transport_fixture_arguments(root: &Path, description: &str) -> Val
         "path": root,
         "description": description,
     })
+}
+
+fn ndjson_glob_response_timeout(call_index: usize) -> Duration {
+    // The first request after configure waits for the database to open and
+    // session state to replay. Later glob calls reuse that initialization.
+    Duration::from_secs(if call_index == 0 { 30 } else { 5 })
 }
 
 /// File the rewritten-grep fixtures search; one line matches the needle.
@@ -50,34 +57,28 @@ pub(super) fn assert_answered_by_rewrite(text: &str) {
     );
 }
 
-/// Foreground wait window for the fixtures below: long enough for the quick
-/// command to finish inside it, short enough for the slow one to outlive it.
-/// A loaded Windows runner has taken longer than 1.5 s just to start the
-/// shell for the 0.2 s command, so the window leaves room for that; the slow
-/// command sleeps well past it.
-pub(super) const REPEAT_FOREGROUND_WAIT_MS: u64 = 4_000;
+const REPEAT_FOREGROUND_WAIT_MS: u64 = 4_000;
 pub(super) const FINISHED_MARKER: &str = "repeat-native-finished";
 
-/// A native command that finishes inside the foreground wait, so the wait
-/// answers it with the command's result.
+/// A native command whose foreground reply waits for its result.
 pub(super) fn finished_bash_arguments(description: &str) -> Value {
     json!({
-        "command": format!("sleep 0.2; echo {FINISHED_MARKER}"),
+        "command": format!("printf '{FINISHED_MARKER}\\n'"),
+        "block_to_completion": true,
         "description": description,
     })
 }
 
-/// A native command that outlives the foreground wait, so the call is answered
-/// by promoting the command to a background task.
-pub(super) fn promoted_bash_arguments(description: &str) -> Value {
+/// The test releases the command only after receiving its promotion reply.
+pub(super) fn promoted_bash_arguments(description: &str, release: &Path) -> Value {
     json!({
-        "command": "sleep 10; echo repeat-native-promoted",
+        "command": hold_bash_until_release_command(&release.with_extension("started"), release, "repeat-native-promoted"),
         "description": description,
+        "timeout": 120_000,
     })
 }
 
-/// Rounds 1 and 2 carry no reminder and round 3 names the 3rd call. Counting
-/// any call twice would make round 3 the 6th instead.
+/// Rounds 1 and 2 carry no reminder and round 3 warns without escalating.
 pub(super) fn assert_third_call_steers(label: &str, texts: &[String], identical: bool) {
     assert_eq!(texts.len(), 3, "{label}: {texts:?}");
     for (index, text) in texts.iter().take(2).enumerate() {
@@ -87,7 +88,7 @@ pub(super) fn assert_third_call_steers(label: &str, texts: &[String], identical:
         );
     }
     let expected = if identical {
-        "This is the 3rd identical call"
+        IDENTICAL_DIAGNOSIS
     } else {
         "This is the 3rd call with the same arguments"
     };
@@ -96,6 +97,7 @@ pub(super) fn assert_third_call_steers(label: &str, texts: &[String], identical:
         "{label} third call must steer with {expected:?}: {:?}",
         texts[2]
     );
+    assert!(!texts[2].contains("no further"), "{label}: {texts:?}");
 }
 
 pub(super) fn assert_finished_in_foreground(text: &str) {
@@ -125,17 +127,17 @@ pub(super) fn assert_transport_repeat_sequence_with_diagnostics(
     let diagnostics = || format!("all tool replies: {texts:#?}\n{}", extra_diagnostics());
     assert_eq!(texts.len(), 3, "{}", diagnostics());
     assert!(
-        !texts[0].contains("identical call"),
+        !texts[0].contains("<system-reminder>"),
         "first call: {}",
         diagnostics()
     );
     assert!(
-        !texts[1].contains("identical call"),
+        !texts[1].contains("<system-reminder>"),
         "second call: {}",
         diagnostics()
     );
     assert!(
-        texts[2].contains("This is the 3rd identical call"),
+        texts[2].contains(IDENTICAL_DIAGNOSIS),
         "third call: {}",
         diagnostics()
     );
@@ -149,6 +151,11 @@ pub(super) fn assert_transport_repeat_sequence_with_diagnostics(
         "third call end-turn advice: {}",
         diagnostics()
     );
+    assert!(
+        !texts[2].contains("no further"),
+        "third call must not escalate: {}",
+        diagnostics()
+    );
 }
 
 #[test]
@@ -156,8 +163,7 @@ fn repeat_breaker_transport_diagnostics_only_run_on_failure() {
     let mut texts = vec![
         "first reply".to_string(),
         "second reply".to_string(),
-        "This is the 3rd identical call; use a background task with a watch; end the turn"
-            .to_string(),
+        format!("{IDENTICAL_DIAGNOSIS} If you are waiting, use a background task with a watch and end the turn."),
     ];
     assert_transport_repeat_sequence_with_diagnostics(&texts, || {
         panic!("a passing fixture must not collect diagnostics")
@@ -249,7 +255,7 @@ fn repeat_breaker_words_its_reminder_for_a_worker() {
         ));
     }
     let third = texts[2].clone().expect("third identical call must steer");
-    assert!(third.contains("This is the 3rd identical call"));
+    assert!(third.contains(IDENTICAL_DIAGNOSIS));
     assert_worker_wording(&third);
     let sixth = texts[5]
         .clone()
@@ -267,11 +273,7 @@ fn repeat_breaker_ndjson_carries_the_worker_role_on_tool_call_and_raw_bash() {
     let project = tempfile::tempdir().expect("worker repeat project");
     std::fs::write(project.path().join("stable.repeat-fixture"), "stable")
         .expect("write repeat fixture");
-    let wait_ms = REPEAT_FOREGROUND_WAIT_MS.to_string();
-    let mut aft = AftProcess::spawn_with_env(&[(
-        "AFT_TEST_FOREGROUND_WAIT_MS",
-        std::ffi::OsStr::new(&wait_ms),
-    )]);
+    let mut aft = AftProcess::spawn();
     aft.configure(project.path());
     let mut tool_texts = Vec::new();
     let mut bash_texts = Vec::new();
@@ -287,7 +289,7 @@ fn repeat_breaker_ndjson_carries_the_worker_role_on_tool_call_and_raw_bash() {
                 "arguments": transport_fixture_arguments(project.path(), description),
             }))
             .expect("serialize worker tool call"),
-            Duration::from_secs(5),
+            ndjson_glob_response_timeout(index),
         );
         tool_texts.push(response["text"].as_str().unwrap_or_default().to_string());
 
@@ -309,7 +311,12 @@ fn repeat_breaker_ndjson_carries_the_worker_role_on_tool_call_and_raw_bash() {
             .expect("serialize worker raw bash"),
             Duration::from_secs(20),
         );
-        bash_texts.push(response["output"].as_str().unwrap_or_default().to_string());
+        assert_eq!(response["success"], true, "worker raw bash: {response:?}");
+        let output = response["output"]
+            .as_str()
+            .unwrap_or_else(|| panic!("worker raw bash response missing output: {response:?}"));
+        assert_finished_in_foreground(output);
+        bash_texts.push(output.to_string());
         if index < 2 {
             std::thread::sleep(Duration::from_secs(16));
         }
@@ -344,8 +351,7 @@ fn repeat_breaker_fires_on_third_identical_call_after_thirty_seconds() {
     )
     .expect("third identical call spanning at least 30 seconds must steer");
 
-    assert!(third.contains("This is the 3rd identical call"));
-    assert!(third.contains("in 42s"));
+    assert!(third.contains(IDENTICAL_DIAGNOSIS));
     assert!(third.contains("use a background task with a watch"));
     assert!(third.contains("end the turn"));
 }
@@ -370,7 +376,7 @@ fn repeat_breaker_uses_semantic_key_ignoring_description() {
         } else {
             assert!(result
                 .expect("description changes must not reset the semantic run")
-                .contains("3rd identical call"));
+                .contains(IDENTICAL_DIAGNOSIS));
         }
     }
 }
@@ -465,7 +471,7 @@ fn repeat_breaker_steers_third_a_across_three_alternating_keys() {
     }
 
     let seventh = seventh.expect("third A must steer despite B and C calls between repeats");
-    assert!(seventh.contains("This is the 3rd identical call"));
+    assert!(seventh.contains(IDENTICAL_DIAGNOSIS));
 }
 
 #[test]
@@ -535,7 +541,7 @@ fn repeat_breaker_mutation_resets_read_observations() {
             start + Duration::from_secs(60),
         )
         .expect("three reads after the mutation must still steer");
-        assert!(third.contains("This is the 3rd identical call"));
+        assert!(third.contains(IDENTICAL_DIAGNOSIS));
     }
 }
 
@@ -562,18 +568,6 @@ fn mutating_calls() -> Vec<(&'static str, Value)> {
         (
             "aft_move",
             json!({ "path": "src/quota.rs", "destination": "src/quota-old.rs" }),
-        ),
-        (
-            "import",
-            json!({ "op": "add", "path": "src/quota.rs", "module": "std::fmt" }),
-        ),
-        (
-            "aft_import",
-            json!({ "op": "remove", "path": "src/quota.rs", "module": "std::fmt" }),
-        ),
-        (
-            "import",
-            json!({ "op": "organize", "path": "src/quota.rs" }),
         ),
         ("safety", json!({ "op": "restore", "name": "green" })),
         (
@@ -655,7 +649,7 @@ fn repeat_breaker_still_steers_read_only_calls() {
             start + Duration::from_secs(40),
         )
         .unwrap_or_else(|| panic!("{tool} {input}: unchanged read-only calls must steer"));
-        assert!(third.contains("This is the 3rd identical call"));
+        assert!(third.contains(IDENTICAL_DIAGNOSIS));
     }
 }
 
@@ -721,7 +715,7 @@ fn repeat_breaker_varying_sleep_commands_do_not_hide_task_polling() {
     }
     assert!(third
         .expect("interleaved sleep commands must not hide status polling")
-        .contains("This is the 3rd identical call"));
+        .contains(IDENTICAL_DIAGNOSIS));
 }
 
 #[test]
@@ -761,7 +755,7 @@ fn repeat_breaker_groups_execution_knob_changes_under_one_semantic_key() {
 
     assert!(third
         .expect("execution-knob changes must not split the bash command key")
-        .contains("This is the 3rd identical call"));
+        .contains(IDENTICAL_DIAGNOSIS));
 }
 
 #[test]
@@ -786,7 +780,7 @@ fn repeat_breaker_requires_wall_clock_span() {
         start + Duration::from_secs(30),
     )
     .expect("fourth call at 30 seconds must steer");
-    assert!(fourth.contains("4th identical call"));
+    assert!(fourth.contains(IDENTICAL_DIAGNOSIS));
 }
 
 #[test]
@@ -818,7 +812,7 @@ fn repeat_breaker_tracks_a_key_across_unrelated_calls() {
         start + Duration::from_secs(62),
     )
     .expect("an unrelated tool must not reset the bash key");
-    assert!(third.contains("This is the 3rd identical call"));
+    assert!(third.contains(IDENTICAL_DIAGNOSIS));
 }
 
 #[test]
@@ -859,7 +853,7 @@ fn repeat_breaker_expires_a_key_after_ten_minutes_idle() {
         start + Duration::from_secs(15 + 9 * 60),
     )
     .expect("a key idle for less than ten minutes must retain its count")
-    .contains("This is the 3rd identical call"));
+    .contains(IDENTICAL_DIAGNOSIS));
 }
 
 #[test]
@@ -892,7 +886,7 @@ fn repeat_breaker_evicts_the_oldest_of_sixty_five_live_keys() {
         start + Duration::from_secs(79),
     )
     .expect("the oldest of sixty-four keys must retain its count")
-    .contains("This is the 3rd identical call"));
+    .contains(IDENTICAL_DIAGNOSIS));
 
     let evicted = RepeatBreaker::default();
     assert!(observe(&evicted, &oldest, STABLE_OUTPUT, start).is_none());
@@ -951,7 +945,7 @@ fn repeat_breaker_discards_occurrences_beyond_the_record_cap() {
         start + Duration::from_secs(269),
     )
     .expect("all three oldest-key calls fit in a 256-record ring")
-    .contains("This is the 3rd identical call"));
+    .contains(IDENTICAL_DIAGNOSIS));
 
     let evicted = RepeatBreaker::default();
     assert!(observe(&evicted, &oldest, STABLE_OUTPUT, start).is_none());
@@ -998,7 +992,7 @@ fn repeat_breaker_ndjson_real_binary_uses_shared_transport_fixture() {
                 "arguments": transport_fixture_arguments(project.path(), description),
             }))
             .expect("serialize repeat request"),
-            Duration::from_secs(5),
+            ndjson_glob_response_timeout(index),
         );
         let text = response["text"]
             .as_str()
@@ -1094,6 +1088,8 @@ fn repeat_breaker_standalone_raw_bash_steers_on_every_answer_path() {
     // bash call as a top-level `bash` request, arguments nested under `params`,
     // and show the model the response's `output`.
     let project = tempfile::tempdir().expect("raw bash repeat project");
+    let gate = tempfile::tempdir().expect("repeat promotion gate");
+    let release = gate.path().join("release");
     write_rewritten_grep_fixture(project.path());
     let wait_ms = REPEAT_FOREGROUND_WAIT_MS.to_string();
     let mut aft = AftProcess::spawn_with_env(&[(
@@ -1122,7 +1118,7 @@ fn repeat_breaker_standalone_raw_bash_steers_on_every_answer_path() {
         for (kind, arguments) in [
             ("rewritten", rewritten_bash_grep_arguments(description)),
             ("finished", finished_bash_arguments(description)),
-            ("promoted", promoted_bash_arguments(description)),
+            ("promoted", promoted_bash_arguments(description, &release)),
         ] {
             let mut params = arguments;
             let object = params.as_object_mut().expect("bash arguments object");
@@ -1131,8 +1127,8 @@ fn repeat_breaker_standalone_raw_bash_steers_on_every_answer_path() {
             object.insert("notify_on_completion".to_string(), json!(false));
             object.insert("pty".to_string(), json!(false));
             object.insert("foreground_orchestrate".to_string(), json!(true));
-            object.insert("block_to_completion".to_string(), json!(false));
             object.insert("wait".to_string(), json!(false));
+            let release_guard = (kind == "promoted").then(|| ReleaseOnDrop::new(&release));
             let response = aft.send_with_timeout(
                 &serde_json::to_string(&json!({
                     "id": format!("repeat-raw-bash-{kind}-{index}"),
@@ -1141,8 +1137,16 @@ fn repeat_breaker_standalone_raw_bash_steers_on_every_answer_path() {
                     "params": params,
                 }))
                 .expect("serialize raw bash request"),
-                Duration::from_secs(20),
+                Duration::from_secs(60),
             );
+            drop(release_guard);
+            if response["status"] == "running" {
+                let task_id = response["task_id"].as_str().expect("running task id");
+                wait_for_raw_bash_completion(&mut aft, task_id);
+            }
+            if kind == "promoted" {
+                std::fs::remove_file(&release).expect("reset promotion gate for the same command");
+            }
             assert_eq!(response["success"], true, "{kind} raw bash: {response:?}");
             let output = response["output"]
                 .as_str()
@@ -1173,6 +1177,25 @@ fn repeat_breaker_standalone_raw_bash_steers_on_every_answer_path() {
     // Each promotion names a new task, so the output drifts.
     assert_third_call_steers("promoted bash", &promoted, false);
     assert!(aft.shutdown().success());
+}
+
+fn wait_for_raw_bash_completion(aft: &mut AftProcess, task_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let response = aft.send(
+            &json!({"id":"repeat-bash-cleanup", "command":"bash_status", "session_id":SESSION,
+                    "params":{"task_id":task_id}})
+            .to_string(),
+        );
+        assert_eq!(response["success"], true, "{response:?}");
+        match response["status"].as_str() {
+            Some("completed") => return,
+            Some("running" | "starting") if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => panic!("repeat bash did not complete successfully: {response:?}"),
+        }
+    }
 }
 
 #[test]
@@ -1242,6 +1265,6 @@ fn repeat_breaker_escalates_from_sixth_call() {
     }
 
     let sixth = sixth.expect("sixth identical call must escalate");
-    assert!(sixth.contains("This is the 6th identical call"));
+    assert!(sixth.contains(IDENTICAL_DIAGNOSIS));
     assert!(sixth.contains("The turn must end now with no further tool call"));
 }

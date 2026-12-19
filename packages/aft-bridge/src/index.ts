@@ -7,7 +7,6 @@
  * each host plugin.
  */
 
-// --- logger contract ---
 export { setActiveLogger } from "./active-logger.js";
 // --- bash.env deny list (shared by both plugin hosts and the engine) ---
 export {
@@ -59,7 +58,6 @@ export {
   WATCH_UNAVAILABLE_GIVE_UP_MS,
   type WatchCallerRole,
   WORKER_KEEP_WAITING,
-  WORKER_WAIT_LIMIT_PHRASE,
   watchClock,
   watchPollDelayMs,
   watchTimeoutSteer,
@@ -102,10 +100,12 @@ export {
   type BashPermissionAsk,
   BashPermissionLoopError,
   bashPermissionRetryGrants,
-  escalationAskText,
   groupBashPermissionAsks,
+  hostWildcardMatches,
   withBashPermissionLoop,
 } from "./bash-permissions.js";
+export { formatBashRemoteTiming } from "./bash-reminder.js";
+export { BashReminderFreshness } from "./bash-reminder-freshness.js";
 export {
   formatBashOutputPages,
   formatWatchLineBatch,
@@ -318,37 +318,6 @@ export {
   sampleBridgeLifecycleCensus,
 } from "./location-lifecycle.js";
 export type { Logger, LogMeta } from "./logger.js";
-export {
-  createGithubInstaller,
-  type GithubAutoInstallOptions,
-  type GithubAutoInstallResult,
-  type GithubInstallConfig,
-  type GithubInstallerHost,
-} from "./lsp-github-install.js";
-export {
-  assertSafeVersion,
-  type GithubVersionPickResult,
-  isSafeVersion,
-  pickEligibleRelease,
-  probeGithubReleases,
-  stripTagV,
-} from "./lsp-github-probe.js";
-export {
-  type Arch,
-  type ArchiveType,
-  detectHostPlatform,
-  findGithubServerById,
-  GITHUB_LSP_TABLE,
-  type GithubServerSpec,
-  type Platform,
-} from "./lsp-github-table.js";
-export { lspNpmInstallInvocation, lspPublicationCutoff } from "./lsp-npm-policy.js";
-export {
-  LSP_NPM_REFUSAL,
-  lspNpmRefusal,
-  prepareLspNpmInstall,
-  selectLspNpm,
-} from "./lsp-npm-selection.js";
 // --- which incoming messages interrupt a blocking bash wait ---
 export {
   BASH_WAIT_DETACH_MAGIC_KEYWORD,
@@ -453,6 +422,12 @@ export {
   revisionRefArg,
 } from "./revision-reads.js";
 export { RevivableTransportPool } from "./revivable-transport.js";
+// --- logger contract ---
+export {
+  ESCAPE_SANDBOX_DESCRIPTION,
+  ESCAPE_SANDBOX_NO_CARD,
+  ESCAPE_SANDBOX_UNAVAILABLE,
+} from "./sandbox-escape.js";
 // --- semantic-index status vocabulary (shared by both plugin hosts) ---
 export type { SemanticBackendDetail, SemanticIndexStatusKind } from "./semantic-status.js";
 export {

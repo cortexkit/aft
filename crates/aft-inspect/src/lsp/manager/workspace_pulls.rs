@@ -46,24 +46,23 @@ impl LspManager {
             .and_then(|c| c.diagnostic_capabilities())
             .and_then(|caps| caps.identifier.clone());
 
-        // Report the result ids of current reports so the server can answer
-        // "unchanged" for those files instead of resending every report;
-        // an unchanged item leaves the stored report as it is.
-        let previous_result_ids: Vec<_> = self
+        // A server can echo an old result ID without analyzing new text.
+        // Only offer IDs whose reports already cover the current bytes.
+        let (previous_result_ids, sent_result_ids) = self
             .diagnostics
             .result_ids_for_server(server_key)
             .into_iter()
-            .filter_map(|(file, value)| {
-                Some(lsp_types::PreviousResultId {
-                    uri: uri_for_path(&file).ok()?,
-                    value,
-                })
+            .filter(|(file, _, hash)| self.workspace_pull_content_matches(server_key, file, *hash))
+            .filter_map(|(file, value, hash)| {
+                let uri = uri_for_path(&file).ok()?;
+                let file = uri_to_path(&uri)?;
+                let previous = lsp_types::PreviousResultId {
+                    uri,
+                    value: value.clone(),
+                };
+                Some((previous, (file, (value, hash))))
             })
-            .collect();
-        let sent_result_ids = previous_result_ids
-            .iter()
-            .filter_map(|previous| Some((uri_to_path(&previous.uri)?, previous.value.clone())))
-            .collect();
+            .unzip();
         let params = AftWorkspaceDiagnosticParams {
             identifier,
             previous_result_ids,
@@ -164,11 +163,13 @@ impl LspManager {
                 if matches!(
                     &report,
                     lsp_types::DocumentDiagnosticReportKind::Unchanged(_)
-                ) && !previous_result_ids.get(&file).is_some_and(|sent| {
-                    previous.as_ref().and_then(|entry| entry.result_id.as_ref()) == Some(sent)
+                ) && !previous_result_ids.get(&file).is_some_and(|(id, hash)| {
+                    previous.as_ref().is_some_and(|entry| {
+                        entry.result_id.as_ref() == Some(id) && entry.content_hash == Some(*hash)
+                    }) && self.workspace_pull_content_matches(server_key, &file, *hash)
                 }) {
-                    // An unchanged verdict concerns the report sent with the
-                    // request, not a replacement published while it was in flight.
+                    // The cache or the file can change while the request is in flight.
+                    // An unchanged reply does not certify either replacement.
                     complete = false;
                     continue;
                 }
@@ -191,6 +192,14 @@ impl LspManager {
             cancelled: false,
             supports_workspace: true,
         })
+    }
+
+    fn workspace_pull_content_matches(&self, key: &ServerKey, file: &Path, hash: [u8; 32]) -> bool {
+        self.documents
+            .get(key)
+            .and_then(|store| store.entry(file))
+            .is_none_or(|document| document.content_hash == Some(hash))
+            && self.diagnostics.verified_content_hash(file) == Some(hash)
     }
 
     pub(super) fn cache_post_initialize_exit(

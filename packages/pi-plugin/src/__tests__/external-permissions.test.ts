@@ -1,28 +1,23 @@
 /**
  * Pi external-directory isolation on AFT tools.
  *
- * Contract (issue #125): `restrict_to_project_root` is AFT's full-isolation
- * knob, deliberately NOT conflated with any per-call permission prompt. Pi has
- * no host-level permission/allow-list to bubble to, so the knob is binary:
- *   - restrict_to_project_root: true  → ordinary out-of-root paths are
- *     HARD-BLOCKED before the tool runs. Read-only tools first query Rust's
- *     registry to allow exact session-owned bash artifacts, not their directories.
- *   - restrict_to_project_root: false → external paths are allowed; the tool
- *     proceeds to the bridge (Rust accepts them).
- * In-root paths are always allowed and never blocked.
+ * With `outside_project: refuse`, Pi blocks outside paths without a saved
+ * grant before dispatch. Read-only tools also recognize exact session-owned
+ * artifacts. With `ask` or `allow`, Pi leaves the decision to the engine.
  */
 
 /// <reference path="../bun-test.d.ts" />
 
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { BinaryBridge } from "@cortexkit/aft-bridge";
+import { registerPiToolSurface, resolvePiToolSurface } from "../tool-registration.js";
 import { registerAstTools } from "../tools/ast.js";
+import { registerConflictsTool } from "../tools/conflicts.js";
 import { registerFsTools } from "../tools/fs.js";
 import { registerHoistedTools } from "../tools/hoisted.js";
-import { registerImportTools } from "../tools/imports.js";
 import { registerInspectTool } from "../tools/inspect.js";
 import { registerNavigateTool } from "../tools/navigate.js";
 import { registerReadingTools } from "../tools/reading.js";
@@ -47,20 +42,73 @@ afterAll(() => {
 });
 
 function restrictedContext(bridge: BinaryBridge): PluginContext {
-  return makePluginContext(bridge, { config: { restrict_to_project_root: true } });
+  return makePluginContext(bridge, { config: { file_access: { outside_project: "refuse" } } });
 }
 
-// The thrown denial is the agent-facing surface; assert its actionable shape.
-const BLOCK_MESSAGE = /restrict_to_project_root/;
+const BLOCK_MESSAGE = /is outside the project\. This call cannot ask for access\.$/;
 
-describe("AFT external-directory isolation (restrict_to_project_root)", () => {
-  test("restrict=true HARD-BLOCKS external paths on every path tool before any bridge call", async () => {
+describe("AFT external-directory isolation", () => {
+  test("outside_project: refuse honors an engine-confirmed saved write grant", async () => {
+    const { api, tools } = makeMockApi();
+    const target = join(projectRoot, "..", "saved.txt");
+    const { bridge, calls } = makeMockBridge((command, params) => {
+      if (command === "outside_grant_covers") {
+        return {
+          success: true,
+          covered: params.path === target && params.operation === "write" && params.kind === "file",
+        };
+      }
+      return { success: true, text: "ok" };
+    });
+    const ctx = makePluginContext(bridge, {
+      config: { disabled_tools: [], file_access: { outside_project: "refuse" } },
+    });
+    registerPiToolSurface(api, ctx, resolvePiToolSurface(ctx.config), "pi");
+    const confirm = mock(async () => true);
+    const extCtx = Object.assign(makeExtContext(projectRoot), {
+      hasUI: true,
+      mode: "tui",
+      ui: { confirm },
+    });
+
+    await executeTool(tools.get("write")!, { path: target, content: "updated" }, extCtx);
+    expect(calls.map((call) => call.command)).toEqual(["outside_grant_covers", "tool_call"]);
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  for (const outside_project of ["refuse", "ask", "allow"] as const) {
+    test(`outside_project=${outside_project} on an outside file never prompts in preflight`, async () => {
+      const { api, tools } = makeMockApi();
+      const { bridge, calls } = makeMockBridge(() => ({ success: true, text: "ok" }));
+      const ctx = makePluginContext(bridge, {
+        config: { disabled_tools: [], file_access: { outside_project } },
+      });
+      registerPiToolSurface(api, ctx, resolvePiToolSurface(ctx.config), "pi");
+      const confirm = mock(async () => true);
+      const extCtx = Object.assign(makeExtContext(projectRoot), {
+        hasUI: true,
+        mode: "tui",
+        ui: { confirm },
+      });
+      const path = "/outside/notes.txt";
+      const write = executeTool(tools.get("write")!, { path, content: "updated" }, extCtx);
+
+      if (outside_project === "refuse") {
+        await expect(write).rejects.toThrow(
+          `Blocked: '${path}' is outside the project. This call cannot ask for access.`,
+        );
+        expect(calls.map((call) => call.command)).toEqual(["outside_grant_covers"]);
+      } else {
+        await write;
+        expect(calls).toHaveLength(1);
+        expect(calls[0]).toMatchObject({ command: "tool_call", params: { name: "write" } });
+      }
+      expect(confirm).not.toHaveBeenCalled();
+    });
+  }
+
+  test("refuse hard-blocks external paths before dispatching the tool", async () => {
     const cases = [
-      {
-        label: "aft_import",
-        toolName: "aft_import",
-        params: { op: "organize", filePath: "/outside/imports.ts" },
-      },
       {
         label: "aft_safety undo",
         toolName: "aft_safety",
@@ -102,6 +150,11 @@ describe("AFT external-directory isolation (restrict_to_project_root)", () => {
         params: { scope: "/outside/scope" },
       },
       {
+        label: "aft_conflicts",
+        toolName: "aft_conflicts",
+        params: { path: "/outside/repo" },
+      },
+      {
         label: "aft_delete",
         toolName: "aft_delete",
         params: { files: ["/outside/delete.ts"] },
@@ -126,7 +179,6 @@ describe("AFT external-directory isolation (restrict_to_project_root)", () => {
         return { success: true, text: "ok" };
       });
 
-      if (entry.label === "aft_import") registerImportTools(api, restrictedContext(bridge));
       if (entry.label === "aft_safety undo") registerSafetyTool(api, restrictedContext(bridge));
       if (entry.label === "ast_grep_search") {
         registerAstTools(api, restrictedContext(bridge), { astSearch: true, astReplace: false });
@@ -142,6 +194,7 @@ describe("AFT external-directory isolation (restrict_to_project_root)", () => {
       }
       if (entry.label === "aft_callgraph") registerNavigateTool(api, restrictedContext(bridge));
       if (entry.label === "aft_inspect") registerInspectTool(api, restrictedContext(bridge));
+      if (entry.label === "aft_conflicts") registerConflictsTool(api, restrictedContext(bridge));
       if (entry.label === "aft_delete") {
         registerFsTools(api, restrictedContext(bridge), { delete: true, move: false });
       }
@@ -151,28 +204,14 @@ describe("AFT external-directory isolation (restrict_to_project_root)", () => {
 
       await expect(
         executeTool(tools.get(entry.toolName)!, entry.params, makeExtContext(projectRoot)),
-        `${entry.label} must hard-block external path under restrict=true`,
+        `${entry.label} must hard-block external path under refuse`,
       ).rejects.toThrow(BLOCK_MESSAGE);
-      // The mutating bridge command must never run for a blocked external path.
-      // (Safety undo/restore may preview first; assert the terminal op did not fire.)
-      const terminalCommands = new Set([
-        "organize_imports",
-        "extract_function",
-        "undo",
-        "ast_search",
-        "ast_replace",
-        "outline",
-        "zoom",
-        "callers",
-        "inspect",
-        "delete_file",
-        "move_file",
-      ]);
-      expect(calls.some((call) => terminalCommands.has(call.command))).toBe(false);
+      // Undo can preview affected paths, but the tool call must never run.
+      expect(calls.some(({ command }) => command === "tool_call")).toBe(false);
     }
   });
 
-  test("restrict=true blocks unowned hoisted reads and write/edit external paths", async () => {
+  test("refuse blocks unowned hoisted reads and write/edit external paths", async () => {
     const pathForms = [
       "/outside/hoisted.ts",
       "../outside/hoisted.ts",
@@ -206,70 +245,13 @@ describe("AFT external-directory isolation (restrict_to_project_root)", () => {
           makeExtContext(projectRoot),
         );
         await expect(execution).rejects.toThrow(BLOCK_MESSAGE);
-        if (entry.toolName === "read" || entry.toolName === "grep") {
-          expect(calls).toHaveLength(1);
-          expect(calls[0]).toMatchObject({
-            command: "bash_artifact_owned",
-          });
-        } else {
-          expect(calls).toHaveLength(0);
-        }
+        const reads = entry.toolName === "read" || entry.toolName === "grep";
+        expect(calls.map((call) => call.command)).toEqual(
+          reads ? ["bash_artifact_owned", "outside_grant_covers"] : ["outside_grant_covers"],
+        );
+        expect(calls.at(-1)?.params.operation).toBe(reads ? "read" : "write");
       }
     }
-  });
-
-  test("restrict=false allows external paths through to the bridge (no block, no prompt)", async () => {
-    const { api, tools } = makeMockApi();
-    const { bridge, calls } = makeMockBridge(() => ({ success: true, text: "ok" }));
-    registerImportTools(
-      api,
-      makePluginContext(bridge, { config: { restrict_to_project_root: false } }),
-    );
-
-    await executeTool(
-      tools.get("aft_import")!,
-      { op: "organize", filePath: "/outside/open.ts" },
-      makeExtContext(projectRoot),
-    );
-
-    expect(calls).toHaveLength(1);
-    expect(calls[0]).toMatchObject({ command: "tool_call", params: { name: "import" } });
-  });
-
-  test("restrict=true allows IN-ROOT paths untouched", async () => {
-    const { api, tools } = makeMockApi();
-    const { bridge, calls } = makeMockBridge(() => ({ success: true, text: "ok" }));
-    registerImportTools(api, restrictedContext(bridge));
-
-    await executeTool(
-      tools.get("aft_import")!,
-      { op: "organize", filePath: join(projectRoot, "src", "in-root.ts") },
-      makeExtContext(projectRoot),
-    );
-
-    expect(
-      calls.some((call) => call.command === "tool_call" && call.params.name === "import"),
-    ).toBe(true);
-  });
-
-  test("restrict=true blocks tilde paths that resolve outside the project", async () => {
-    const tildeOutside = "~/aft-pi-tilde/imports.ts";
-    const { api, tools } = makeMockApi();
-    const { bridge, calls } = makeMockBridge(() => ({ success: true, text: "ok" }));
-    registerImportTools(api, restrictedContext(bridge));
-
-    await expect(
-      executeTool(
-        tools.get("aft_import")!,
-        { op: "organize", filePath: tildeOutside },
-        makeExtContext(projectRoot),
-      ),
-    ).rejects.toThrow(BLOCK_MESSAGE);
-    // Sanity: the resolved home path really is outside the temporary project.
-    expect(resolve(homedir(), "aft-pi-tilde/imports.ts").startsWith(projectRoot)).toBe(false);
-    expect(
-      calls.some((call) => call.command === "tool_call" && call.params.name === "import"),
-    ).toBe(false);
   });
 });
 
@@ -393,6 +375,7 @@ describe("session-owned bash artifact reads", () => {
         makeExtContext(projectRoot, "artifact-owner"),
       ),
     ).rejects.toThrow(BLOCK_MESSAGE);
-    expect(calls).toEqual([]);
+    expect(calls.map((call) => call.command)).toEqual(["outside_grant_covers"]);
+    expect(calls[0].params.operation).toBe("write");
   });
 });

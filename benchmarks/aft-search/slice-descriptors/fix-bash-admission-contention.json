@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Bash admission waits briefly off the frame loop when the scheduler lock is contended instead of refusing. No search ranking changes."
+}

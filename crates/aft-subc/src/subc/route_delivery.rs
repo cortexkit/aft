@@ -37,7 +37,7 @@ pub(super) fn prepare_bind(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn install_route(
+pub fn install_route(
     executor: &Executor,
     delivery: &Arc<RouteDeliverySessions>,
     routes: &mut HashMap<RouteChannel, RouteIdentity>,

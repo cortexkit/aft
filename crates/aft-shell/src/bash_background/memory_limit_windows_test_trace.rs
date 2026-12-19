@@ -80,17 +80,18 @@ impl Drop for Guard {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct Writer {
     base: PathBuf,
     job_name: String,
 }
 
 impl Writer {
-    pub(crate) fn current(task: &str) -> Option<Self> {
+    pub(crate) fn current(job_name: &str) -> Option<Self> {
         TRACE.with(|slot| slot.borrow().clone()).map(|base| {
             let trace = Self {
                 base,
-                job_name: format!("Local\\AFT-memory-{task}"),
+                job_name: job_name.to_owned(),
             };
             trace.event("job_create_requested");
             trace

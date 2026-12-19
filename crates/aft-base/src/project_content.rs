@@ -336,24 +336,34 @@ pub fn is_excluded_file_by_path(path: &Path) -> bool {
         || crate::live_db_files::is_registered_file_path(path)
 }
 
-/// Source admission also applies while building indexes. Resolve the process's
-/// data roots and their worktree aliases once.
-pub fn is_cortexkit_data_read_denied(path: &Path) -> bool {
-    use crate::cortexkit_data::{self, HOME_DATA_DIR, WORKTREES};
-    use crate::policy_path::{contains_resolved, policy_path};
+thread_local! {
+    static CLOSE_CORTEXKIT_DATA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
-    struct Roots {
-        data: Vec<PathBuf>,
-        worktrees: Vec<PathBuf>,
-    }
-    static ROOTS: std::sync::OnceLock<Roots> = std::sync::OnceLock::new();
-    let roots = ROOTS.get_or_init(|| {
+/// Set the file-tool walk floor for this thread only. The request's read
+/// fence installs and restores it when work moves between threads.
+#[doc(hidden)]
+pub fn set_close_cortexkit_data(close: bool) {
+    CLOSE_CORTEXKIT_DATA.with(|slot| slot.set(close));
+}
+
+struct CortexkitRoots {
+    data: Vec<PathBuf>,
+    worktrees: Vec<PathBuf>,
+}
+
+fn cortexkit_roots() -> &'static CortexkitRoots {
+    use crate::cortexkit_data::{HOME_DATA_DIR, WORKTREES};
+    use crate::policy_path::policy_path;
+
+    static ROOTS: OnceLock<CortexkitRoots> = OnceLock::new();
+    ROOTS.get_or_init(|| {
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)
             .unwrap_or_default();
         let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
-        let mut roots = Roots {
+        let mut roots = CortexkitRoots {
             data: Vec::new(),
             worktrees: Vec::new(),
         };
@@ -365,12 +375,25 @@ pub fn is_cortexkit_data_read_denied(path: &Path) -> bool {
             roots.worktrees.push(policy_path(&data.join(WORKTREES)));
             let lexical = crate::path_identity::normalize_path(&data);
             if lexical.is_absolute() && lexical != resolved {
+                // Path validation can keep the caller's spelling. If a data
+                // root is reached through a link, its worktree pool needs the
+                // same spelling as the matching data root.
+                roots.worktrees.push(lexical.join(WORKTREES));
                 roots.data.push(lexical);
             }
             roots.data.push(resolved);
         }
         roots
-    });
+    })
+}
+
+/// Check the data-folder read rules before opening source files. Index builds
+/// keep the fixed rules; file-tool walks can also close the whole folder.
+pub fn is_cortexkit_data_read_denied(path: &Path) -> bool {
+    use crate::cortexkit_data;
+    use crate::policy_path::contains_resolved;
+
+    let roots = cortexkit_roots();
     roots
         .data
         .iter()
@@ -379,6 +402,91 @@ pub fn is_cortexkit_data_read_denied(path: &Path) -> bool {
             .worktrees
             .iter()
             .any(|root| contains_resolved(path, root))
+        || is_in_closed_cortexkit_data(path)
+}
+
+pub fn is_in_closed_cortexkit_data(path: &Path) -> bool {
+    closes_cortexkit_data() && is_cortexkit_data_outside_carveouts(path)
+}
+
+/// Whether this request's walks keep out of the CortexKit data folder.
+pub fn closes_cortexkit_data() -> bool {
+    CLOSE_CORTEXKIT_DATA.with(std::cell::Cell::get)
+}
+
+/// Test an indexed path without consulting the calling thread. Index readers
+/// may use this check on a helper after capturing the request's setting.
+pub fn is_cortexkit_data_outside_carveouts(path: &Path) -> bool {
+    cortexkit_data_floor_root(path).is_some()
+}
+
+#[doc(hidden)]
+pub fn cortexkit_data_floor_root(path: &Path) -> Option<&'static Path> {
+    use crate::policy_path::contains_resolved;
+
+    let roots = cortexkit_roots();
+    let root = roots
+        .data
+        .iter()
+        .find(|root| crate::cortexkit_data::closed_within(root, path, contains_resolved))?;
+    (!roots
+        .worktrees
+        .iter()
+        .any(|root| contains_resolved(path, root)))
+    .then_some(root.as_path())
+}
+
+/// Whether whole-checkout counts can include closed files. No such files
+/// can belong to a checkout in a carve-out or on an unrelated path.
+pub fn intersects_closed_cortexkit_data(root: &Path) -> bool {
+    closes_cortexkit_data() && root_may_contain_closed_cortexkit_data(root)
+}
+
+/// Whether closing CortexKit data could exclude files from this root. Index
+/// coverage is shared by requests, so this does not depend on the setting.
+pub fn root_may_contain_closed_cortexkit_data(root: &Path) -> bool {
+    is_cortexkit_data_outside_carveouts(root)
+        || cortexkit_roots()
+            .data
+            .iter()
+            .any(|data| crate::policy_path::contains_resolved(data, root))
+}
+
+/// An explicitly named checkout or staging path may be readable even though
+/// a walker must not open control files in its ancestors.
+pub fn has_closed_cortexkit_ancestor(path: &Path) -> bool {
+    closes_cortexkit_data() && path.ancestors().any(is_cortexkit_data_outside_carveouts)
+}
+
+/// Find the highest directory whose ignore rules may apply inside this carve-out.
+pub(crate) fn cortexkit_ignore_boundary(path: &Path) -> Option<PathBuf> {
+    use crate::policy_path::contains_resolved;
+
+    #[cfg(windows)]
+    let path = &crate::windows_path::normalize_windows_path(path);
+    if !has_closed_cortexkit_ancestor(path) || is_in_closed_cortexkit_data(path) {
+        return None;
+    }
+    let roots = cortexkit_roots();
+    if let Some(staging) = roots
+        .data
+        .iter()
+        .map(|root| root.join("staging"))
+        .find(|root| path.starts_with(root))
+    {
+        return Some(staging);
+    }
+    let pool = roots
+        .worktrees
+        .iter()
+        .find(|root| contains_resolved(path, root))?;
+    // Worktrees can have different grouping depths. The repository marker
+    // identifies the checkout without opening ignore files in the pool.
+    let checkout = path
+        .ancestors()
+        .take_while(|dir| *dir != pool && contains_resolved(dir, pool))
+        .find(|dir| dir.join(".git").exists() || dir.join(".jj").exists());
+    Some(checkout.unwrap_or(path).to_path_buf())
 }
 
 fn is_storage_path(path: &Path) -> bool {
@@ -478,7 +586,7 @@ fn admit_bounded(path: &Path, authorized_task_artifact: bool) -> std::io::Result
 /// view work can hold paths admitted before storage was configured.
 pub fn read(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
     let path = path.as_ref();
-    admit(path, None)?;
+    let observed_file = admit(path, None)?;
     #[cfg(any(test, feature = "test-support"))]
     record_open(path);
     use std::io::Read;
@@ -486,7 +594,7 @@ pub fn read(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
         .content_reads
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut bytes = Vec::new();
-    crate::task_temp_reads::open(path)?.read_to_end(&mut bytes)?;
+    crate::task_temp_reads::open_with_observation(path, observed_file)?.read_to_end(&mut bytes)?;
     crate::io_accounting::WORK
         .content_read_bytes
         .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -500,16 +608,17 @@ pub fn read_to_string(path: impl AsRef<Path>) -> std::io::Result<String> {
 
 pub fn open(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
     let path = path.as_ref();
-    admit(path, None)?;
+    let observed_file = admit(path, None)?;
     #[cfg(any(test, feature = "test-support"))]
     record_open(path);
     crate::io_accounting::WORK
         .content_reads
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    crate::task_temp_reads::open(path)
+    crate::task_temp_reads::open_with_observation(path, observed_file)
 }
 
-fn admit(path: &Path, file_type: Option<&std::fs::FileType>) -> std::io::Result<()> {
+// Return whether this check observed a regular file, not just a symlink.
+fn admit(path: &Path, file_type: Option<&std::fs::FileType>) -> std::io::Result<bool> {
     // Walker types are enough for name/storage exclusions and for entries that
     // cannot alias SQLite. Regular files still need inode checks: a harmless
     // source name may be a hard link to a live database or a newly created sidecar.
@@ -527,7 +636,7 @@ fn admit(path: &Path, file_type: Option<&std::fs::FileType>) -> std::io::Result<
         return Err(excluded_error());
     }
     if file_type.is_some_and(|kind| !kind.is_file() && !kind.is_symlink()) {
-        return Ok(());
+        return Ok(false);
     }
     let metadata = crate::live_db_files::candidate_metadata(path).ok();
     if file_type.is_none()
@@ -537,7 +646,7 @@ fn admit(path: &Path, file_type: Option<&std::fs::FileType>) -> std::io::Result<
         return Err(excluded_error());
     }
     if metadata.as_ref().is_some_and(std::fs::Metadata::is_dir) {
-        return Ok(());
+        return Ok(false);
     }
     let excluded_alias = metadata
         .as_ref()
@@ -548,7 +657,7 @@ fn admit(path: &Path, file_type: Option<&std::fs::FileType>) -> std::io::Result<
     {
         Err(excluded_error())
     } else {
-        Ok(())
+        Ok(metadata.as_ref().is_some_and(std::fs::Metadata::is_file))
     }
 }
 

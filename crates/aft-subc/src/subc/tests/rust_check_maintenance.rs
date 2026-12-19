@@ -67,7 +67,11 @@ async fn assert_idle_flycheck_persistence(overflow: bool) {
         .0
     };
     *clock.lock() = end_at + DRAIN_TICK_PERIOD;
-    assert!(probe(&mut live_roots).is_empty());
+    assert_eq!(
+        probe(&mut live_roots),
+        vec![],
+        "no maintenance jobs are due before the publish-settle deadline",
+    );
     assert!(persisted_record().is_none());
 
     if overflow {
@@ -93,9 +97,10 @@ async fn assert_idle_flycheck_persistence(overflow: bool) {
         );
 
         let mut lsp = ctx.lsp();
-        finish_flycheck_for_maintenance_test(&mut lsp, &key, replacement_order);
+        let replacement_settle_at =
+            finish_flycheck_for_maintenance_test(&mut lsp, &key, replacement_order);
         assert_eq!(lsp.pending_event_count_for_test(), 0);
-        *clock.lock() = Instant::now() + FLYCHECK_PUBLISH_SETTLE;
+        *clock.lock() = replacement_settle_at;
     } else {
         *clock.lock() = end_at + DRAIN_TICK_PERIOD * 2;
     }

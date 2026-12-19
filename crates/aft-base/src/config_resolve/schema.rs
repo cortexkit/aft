@@ -48,8 +48,11 @@ pub fn editor_schema() -> Value {
     // Annotate optional values with their runtime defaults without filling in
     // missing fields: absence and an explicit choice can merge differently.
     let bash = fields.get_mut("bash").expect("bash schema");
+    bash["title"] = json!("Shell commands");
+    bash["properties"]["project_filters"]["title"] = json!("Project output filters");
     let defaults = crate::config::BashConfig::default();
     for (key, default) in [
+        ("project_filters", json!(defaults.project_filters)),
         ("linux_scope", json!(defaults.linux_scope)),
         (
             "linux_scope_max_runtime_secs",
@@ -63,10 +66,45 @@ pub fn editor_schema() -> Value {
         json!(true);
     fields.get_mut("secrets").expect("secrets schema")["properties"]["local"]["properties"]
         ["enabled"]["default"] = json!(false);
+    let file_access = fields.get_mut("file_access").expect("file access schema");
+    file_access["title"] = json!("File access");
+    let outside = &mut file_access["properties"]["outside_project"];
+    outside["title"] = json!("Access outside the project");
+    outside["default"] = json!(crate::config::OutsideProject::default());
+    let approvals = fields.get_mut("approvals").expect("approvals schema");
+    approvals["title"] = json!("Approvals");
+    let card_check = &mut approvals["properties"]["card_check"];
+    card_check["title"] = json!("Approval card check");
+    card_check["default"] = json!(crate::config::CardCheck::default());
+    let sandbox = fields.get_mut("sandbox").expect("sandbox schema");
+    sandbox["title"] = json!("Command sandbox");
+    let close_data = &mut sandbox["properties"]["close_cortexkit_data"];
+    close_data["title"] = json!("Keep file tools out of the CortexKit data folder");
+    close_data["default"] = json!(crate::config::SandboxConfig::default().close_cortexkit_data);
+    let escape = &mut sandbox["properties"]["escape"];
+    escape["title"] = json!("Sandbox escape");
+    escape["default"] = json!(crate::config::SandboxEscape::default());
+    let route = &mut sandbox["properties"]["worker_escape_route"];
+    route["title"] = json!("Worker requests to run outside the sandbox");
+    route["default"] = json!(crate::config::SandboxWorkerEscapeRoute::default());
     // Only the active harness is interpreted as settings. Keep the other
-    // blocks opaque while showing the same suggestions as the base settings.
+    // blocks opaque and omit top-level-only keys from harness suggestions.
     let mut harness_fields = fields.clone();
     harness_fields.remove("harnesses");
+    harness_fields.retain(|name, _| name != "approvals");
+    harness_fields["bash"]["properties"]
+        .as_object_mut()
+        .expect("bash override fields")
+        .remove("project_filters");
+    harness_fields["sandbox"]["properties"]
+        .as_object_mut()
+        .expect("sandbox override fields")
+        .retain(|key, _| {
+            !matches!(
+                key.as_str(),
+                "escape" | "close_cortexkit_data" | "worker_escape_route"
+            )
+        });
     fields.get_mut("harnesses").expect("harness schema")["additionalProperties"] = json!({
         "properties": harness_fields,
     });
@@ -157,10 +195,40 @@ mod tests {
         assert!(!parser_fields.is_empty());
         let schema = editor_schema();
         let schema_fields = schema["properties"].as_object().unwrap();
+        // `dev` holds hidden benchmark settings, kept out of the editor schema
+        // on purpose (`#[schemars(skip)]` on `RawAftConfig::dev`).
+        let parser_fields: Vec<&str> = parser_fields
+            .iter()
+            .copied()
+            .filter(|key| *key != "dev")
+            .collect();
         assert_eq!(schema_fields.len(), parser_fields.len());
         for key in parser_fields {
-            assert!(schema_fields.contains_key(*key), "missing {key}");
+            assert!(schema_fields.contains_key(key), "missing {key}");
         }
+    }
+
+    #[test]
+    fn config_schema_suggests_sandbox_escape_only_at_top_level() {
+        let schema = editor_schema();
+        let sandbox = &schema["properties"]["sandbox"];
+        assert_eq!(sandbox["title"], "Command sandbox");
+        let escape = &sandbox["properties"]["escape"];
+        assert_eq!(escape["title"], "Sandbox escape");
+        assert_eq!(escape["enum"], json!(["allow", "ask"]));
+        assert_eq!(escape["default"], "ask");
+
+        let harness = schema
+            .pointer("/properties/harnesses/additionalProperties/properties/sandbox/properties")
+            .and_then(Value::as_object)
+            .expect("harness sandbox properties");
+        assert!(harness.contains_key("profile"));
+        assert!(!harness.contains_key("escape"));
+        assert!(!harness.contains_key("worker_escape_route"));
+        let route = &sandbox["properties"]["worker_escape_route"];
+        assert_eq!(route["title"], "Worker requests to run outside the sandbox");
+        assert_eq!(route["enum"], json!(["person", "head"]));
+        assert_eq!(route["default"], "person");
     }
 
     fn annotations<'a>(
@@ -221,7 +289,37 @@ mod tests {
                 || key.0.ends_with(".lsp.idle_minutes")
                 || key.0.ends_with(".inspect.duplicates.expected_mirrors")
                 || key.0.ends_with(".initialization_options")
+                || key.0.ends_with(".restrict_to_project_root")
+                || key.0.ends_with(".sandbox")
+                || key.0.ends_with(".sandbox.profile")
+                || key.0.ends_with(".sandbox.write_allow")
+                || key.0.ends_with(".api_key_env")
             {
+                continue;
+            }
+            if key.1 == "description" && key.0.ends_with(".api_key") {
+                assert!(actual
+                    .get(&key)
+                    .is_some_and(|description| description.contains("{env:NAME}")));
+                continue;
+            }
+            // The search defaults changed; the shipped schema pins their new descriptions.
+            if key.1 == "description"
+                && [
+                    ".semantic.backend",
+                    ".semantic.model",
+                    ".search.rerank",
+                    ".search.rerank.backend",
+                    ".search.rerank.model",
+                ]
+                .iter()
+                .any(|suffix| key.0.ends_with(suffix))
+            {
+                assert!(
+                    actual.contains_key(&key),
+                    "missing description at {}",
+                    key.0
+                );
                 continue;
             }
             if key.0.ends_with(".storage.cache_dir") || key.0.ends_with(".formatter") {

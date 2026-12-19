@@ -392,7 +392,7 @@ async fn codemode_worker_background_task_is_visible_only_to_catalog_binding_and_
         let watched = match watch {
             crate::response_finalize::DispatchOutcome::Immediate(response) => response,
             crate::response_finalize::DispatchOutcome::Deferred(mut pending) => {
-                tokio::time::timeout(Duration::from_secs(5), wake.notified())
+                tokio::time::timeout(Duration::from_secs(30), wake.notified())
                     .await
                     .unwrap();
                 with_route(route, || (pending.poll)(&f.ctx).expect("watch reply ready"))

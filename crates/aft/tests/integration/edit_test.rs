@@ -1,7 +1,8 @@
 //! Integration tests for the write and edit_symbol commands.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use aft::edit::replace_byte_range;
 
@@ -84,6 +85,41 @@ pub(super) fn inline_lsp_diagnostics_fixture_with_env(
 
     (dir, file, aft)
 }
+
+/// Observe the fake server's first report on a separate file so the edit
+/// targets remain unopened until the mutation under test.
+pub(super) fn wait_for_inline_lsp_warmup(aft: &mut AftProcess, warmup_file: &Path) {
+    let request = serde_json::json!({
+        "id": "inline-diag-warmup",
+        "command": "lsp_diagnostics",
+        "file": warmup_file,
+        "wait_ms": 1_000,
+    })
+    .to_string();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let response = aft.send(&request);
+        assert_eq!(
+            response["success"], true,
+            "warmup query failed: {response:#}"
+        );
+        if response["complete"] == true
+            && response["diagnostics"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["source"] == "fake-lsp" && item["message"] == "test diagnostic error"
+                })
+            })
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "warmup did not observe the fake server's diagnostics: {response:#}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 // ============================================================================
 // write command tests
 // ============================================================================
@@ -833,7 +869,10 @@ fn edit_match_single_occurrence() {
 
 #[test]
 fn edit_match_returns_inline_lsp_diagnostics_when_requested() {
-    let (_dir, file, mut aft) = inline_lsp_diagnostics_fixture("inline-diag", "cfg-inline");
+    let (dir, file, mut aft) = inline_lsp_diagnostics_fixture("inline-diag", "cfg-inline");
+    let warmup = dir.path().join("warmup.rs");
+    fs::write(&warmup, "fn warmup() {}\n").unwrap();
+    wait_for_inline_lsp_warmup(&mut aft, &warmup);
 
     let req = serde_json::json!({
         "id": "em-inline-diag",
@@ -953,14 +992,28 @@ fn edit_match_inline_lsp_diagnostics_respects_wait_ms() {
         warmup_resp["success"], true,
         "warmup edit_match should succeed: {warmup_resp:?}"
     );
-    assert_eq!(
-        warmup_resp["lsp_diagnostics"]
-            .as_array()
-            .expect("warmup lsp_diagnostics array")
-            .len(),
-        2,
-        "warmup must observe the fake LSP diagnostics: {warmup_resp:?}"
-    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut last_resp = warmup_resp;
+    let mut diagnostic_count = last_resp["lsp_diagnostics"].as_array().map(Vec::len);
+    while diagnostic_count != Some(2) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "warmup must observe the fake LSP diagnostics: {last_resp:?}"
+        );
+        let poll = serde_json::json!({
+            "id": "em-inline-diag-warmup-poll",
+            "command": "lsp_diagnostics",
+            "file": file.display().to_string(),
+            "wait_ms": 1_000,
+        });
+        let resp = aft.send(&poll.to_string());
+        assert_eq!(resp["success"], true, "diagnostics poll failed: {resp:?}");
+        diagnostic_count = resp["diagnostics"].as_array().map(Vec::len);
+        last_resp = resp;
+        if diagnostic_count != Some(2) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
 
     let start = std::time::Instant::now();
     let req = serde_json::json!({
@@ -1231,7 +1284,7 @@ fn edit_match_handles_brackets_in_relative_literal_path() {
             "command": "configure",
             "harness": "opencode",
             "project_root": root.to_string_lossy(),
-            "config": user_config(serde_json::json!({ "restrict_to_project_root": true }))
+            "config": user_config(serde_json::json!({ "file_access": {"outside_project": "refuse"} }))
         })
         .to_string(),
     );

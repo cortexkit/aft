@@ -93,7 +93,7 @@ impl super::AppContext {
         original: &Path,
         operation: crate::access_policy::AccessOperation,
     ) -> Option<PathBuf> {
-        if !original.has_root() || !self.current_call_is_worker() {
+        if !original.has_root() || !super::path_access::current_call_is_worker(self) {
             return None;
         }
         let checkout = self.checkout_root_for_message()?;

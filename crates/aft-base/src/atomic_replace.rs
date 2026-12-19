@@ -32,6 +32,10 @@ pub enum ReplaceSync {
 pub trait ReplaceHooks {
     fn sync_file(&mut self, file: &File, path: &Path) -> io::Result<()>;
     fn before_rename(&mut self);
+    /// Reject a staged replacement just before publication. An error removes the temporary file.
+    fn check_before_rename(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     fn after_rename(&mut self);
 }
 
@@ -109,6 +113,7 @@ pub fn atomic_replace_with_hooks(
             // the explicit sync policy separately governs power-loss durability.
             validate_regular_handle(&file)?;
             hooks.before_rename();
+            hooks.check_before_rename()?;
             dir.rename(&temporary, name)?;
             hooks.after_rename();
             if sync == ReplaceSync::FileAndDirectory {

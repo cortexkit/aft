@@ -298,6 +298,15 @@ pub enum StateError {
 }
 
 impl CheckoutState {
+    /// Reads a standalone state payload produced by [`Self::encode`].
+    ///
+    /// # Errors
+    ///
+    /// When the payload is damaged or uses an unsupported format.
+    pub fn decode_payload(payload: &[u8]) -> Result<Self, String> {
+        Self::decode(payload).map_err(|error| error.to_string())
+    }
+
     /// A state holding `paths`, sorted.
     ///
     /// # Errors

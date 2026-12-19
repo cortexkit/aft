@@ -11,6 +11,7 @@ use aft_store::content::{
     Body, CallSite, ContentRecord, FieldFact, Import, MethodFact, OutlineSymbol, PythonBinding,
     RecordBody, RefKind, Reference, ReturnFact, Surface, Symbol, TypeFact,
 };
+use tree_sitter::Tree;
 
 use crate::callgraph::python::CallBinding;
 use crate::callgraph_store::join::dispatch::{
@@ -20,6 +21,7 @@ use crate::callgraph_store::join::{
     self, BlobImport, BlobRef, BlobRefKind, BlobSymbol, CallgraphBlob, ConfigBlob,
     ManifestJoinError, ParseBlob,
 };
+use crate::error::AftError;
 use crate::parser::todo_markers::{self as todos, TodoLanguage};
 use crate::parser::LangId;
 
@@ -64,8 +66,10 @@ use crate::parser::LangId;
 /// exported destructuring binding as a symbol. 26 adds Rust `macro_rules!`
 /// definitions to the outline table. For call resolution, it also records
 /// Rust module scope and types that macro invocations declare without
-/// substituting arguments into the type names.
-pub const EXTRACTOR_VERSION: &str = "ruled-callgraph-v14-resolver-precision+record-26";
+/// substituting arguments into the type names. 27 adds JavaScript and
+/// TypeScript class fields initialized with functions or function-wrapping
+/// calls to the outline table.
+pub const EXTRACTOR_VERSION: &str = "ruled-callgraph-v15-callback-ownership+record-27";
 
 /// The language of a resolver configuration file the call graph reads raw,
 /// or the start of it. A configuration record also holds the TODO markers
@@ -211,6 +215,48 @@ fn parsed_or_embedded_path(path: &[u8]) -> bool {
 /// with neither.
 #[must_use]
 pub fn language_for(path: &str, source: &[u8]) -> Option<String> {
+    language_for_with_hdl(path, source, |path, text| {
+        crate::parser::downloaded::confirm_hdl_source(path, text).unwrap_or(true)
+    })
+}
+
+/// Keep the classification parse (or its error) until immediate extraction.
+/// The ordinary language lookup does not need to own a tree.
+pub(super) struct ClassifiedLanguage {
+    pub name: String,
+    pub hdl_parse: Option<Result<Tree, AftError>>,
+}
+
+pub(super) fn language_for_extraction(path: &str, source: &[u8]) -> Option<ClassifiedLanguage> {
+    use crate::parser::downloaded::{cached_hdl_confirmation, classify_hdl_source};
+
+    let mut hdl_parse = None;
+    let name = language_for_with_hdl(path, source, |path, text| {
+        // A confirmed language is enough to look up an existing content
+        // record. Only extraction needs a tree on a record miss.
+        if let Some(confirmed) = cached_hdl_confirmation(text) {
+            return confirmed;
+        }
+        match classify_hdl_source(path, text) {
+            Ok(None) => false,
+            Ok(Some(tree)) => {
+                hdl_parse = Some(Ok(tree));
+                true
+            }
+            Err(error) => {
+                hdl_parse = Some(Err(error));
+                true
+            }
+        }
+    })?;
+    Some(ClassifiedLanguage { name, hdl_parse })
+}
+
+fn language_for_with_hdl(
+    path: &str,
+    source: &[u8],
+    is_hdl: impl FnOnce(&Path, &str) -> bool,
+) -> Option<String> {
     #[cfg(any(test, feature = "test-support"))]
     if super::grammar::extraction_for_test(source)
         == Some(super::grammar::TestExtraction::MarkersOnly)
@@ -240,6 +286,13 @@ pub fn language_for(path: &str, source: &[u8]) -> Option<String> {
         }
     } else {
         if let Some(language) = super::grammar::downloaded_language(path) {
+            if language == "systemverilog" && crate::parser::downloaded::ambiguous_hdl_path(path) {
+                // Keep inability to load/parse as a candidate so extraction reports
+                // its typed gap; only a completed negative check rejects HDL.
+                if parsed_text(source).is_ok_and(|text| !is_hdl(path, text)) {
+                    return None;
+                }
+            }
             return Some(language.into());
         }
         match crate::callgraph_extractor::source_language(path) {
@@ -330,8 +383,8 @@ pub fn extract(source: &[u8], language: &str) -> Result<ContentRecord, ManifestJ
 /// same file can be parsed incrementally by [`extract_incremental`].
 #[derive(Clone)]
 pub struct SyntaxTree {
-    tree: tree_sitter::Tree,
-    language: LangId,
+    pub(super) tree: tree_sitter::Tree,
+    pub(super) language: LangId,
 }
 
 fn parsed_text(source: &[u8]) -> Result<&str, ManifestJoinError> {
@@ -781,31 +834,38 @@ pub fn blob_from_record(record: &ContentRecord) -> Result<CallgraphBlob, Manifes
             refs: body
                 .references
                 .iter()
-                .map(|reference| {
-                    Ok(BlobRef {
-                        ordinal: reference.ordinal,
-                        kind: blob_ref_kind(reference.kind),
-                        caller_symbol: reference.caller_symbol.clone(),
-                        short_name: reference.short_name.clone(),
-                        full_ref: reference.full_ref.clone(),
-                        module_path: reference.module_path.clone(),
-                        line: reference.line,
-                        byte_start: offset(reference.byte_start)?,
-                        byte_end: offset(reference.byte_end)?,
-                        path_override: reference.path_override.clone(),
-                        local_name: reference.local_name.clone(),
-                        requested_name: reference.requested_name.clone(),
-                        namespace_alias: reference.namespace_alias.clone(),
-                        wildcard: reference.wildcard,
-                        import_kind: reference.import_kind.clone(),
-                    })
-                })
+                .cloned()
+                .map(blob_reference)
                 .collect::<Result<_, ManifestJoinError>>()?,
         }),
     })
 }
 
-fn symbol(symbol: &BlobSymbol) -> Symbol {
+pub(crate) fn blob_reference(reference: Reference) -> Result<BlobRef, ManifestJoinError> {
+    let offset = |value: u64| {
+        usize::try_from(value)
+            .map_err(|_| ManifestJoinError::InvalidBlob(format!("offset {value} exceeds usize")))
+    };
+    Ok(BlobRef {
+        ordinal: reference.ordinal,
+        kind: blob_ref_kind(reference.kind),
+        caller_symbol: reference.caller_symbol,
+        short_name: reference.short_name,
+        full_ref: reference.full_ref,
+        module_path: reference.module_path,
+        line: reference.line,
+        byte_start: offset(reference.byte_start)?,
+        byte_end: offset(reference.byte_end)?,
+        path_override: reference.path_override,
+        local_name: reference.local_name,
+        requested_name: reference.requested_name,
+        namespace_alias: reference.namespace_alias,
+        wildcard: reference.wildcard,
+        import_kind: reference.import_kind,
+    })
+}
+
+pub(crate) fn symbol(symbol: &BlobSymbol) -> Symbol {
     Symbol {
         is_test: symbol.is_test,
         ordinal: symbol.ordinal,
@@ -942,6 +1002,9 @@ fn outline_kind_name(kind: &crate::symbols::SymbolKind) -> &'static str {
         SymbolKind::Heading => "heading",
         SymbolKind::FileSummary => "file_summary",
         SymbolKind::Macro => "macro",
+        SymbolKind::Module => "module",
+        SymbolKind::Package => "package",
+        SymbolKind::Task => "task",
     }
 }
 
@@ -960,6 +1023,9 @@ fn outline_kind(name: &str) -> Option<crate::symbols::SymbolKind> {
         "heading" => SymbolKind::Heading,
         "file_summary" => SymbolKind::FileSummary,
         "macro" => SymbolKind::Macro,
+        "module" => SymbolKind::Module,
+        "package" => SymbolKind::Package,
+        "task" => SymbolKind::Task,
         _ => return None,
     })
 }

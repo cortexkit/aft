@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Warm compression status no longer reads historical rollups for daemon-local appends when neither local retention nor an external commit could have changed them. No search ranking changes."
+}

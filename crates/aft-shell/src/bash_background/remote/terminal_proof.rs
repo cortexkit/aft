@@ -147,6 +147,30 @@ pub(super) fn has_terminal_proof(record: &TerminalRecord) -> bool {
     ) || record.execution_ended()
 }
 
+pub(super) fn windows_exit(task: &BgTask, stream: &exec::RemoteStream, verdict: &Verdict) -> bool {
+    // A resumed stream can replay the exit without replaying acceptance.
+    // The Windows-specific outcome proves the platform for the attached job,
+    // but it must not override an acceptance that failed to acknowledge Windows.
+    // The worker diverts platform mismatches, and the stream checks the terminal job ID.
+    if !stream.is_attach() || !matches!(verdict, Verdict::Exited { .. }) {
+        return false;
+    }
+    let Some(point) = stream.resume_point() else {
+        return false;
+    };
+    task.state.lock().is_ok_and(|state| {
+        state.metadata.remote.as_ref().is_some_and(|remote| {
+            !remote.accepted
+                && remote.accepted_platform.is_none()
+                && remote.terminal.as_ref().is_some_and(|record| {
+                    record.job_id == point.job_id
+                        && matches!(record.outcome, Outcome::WindowsExit { .. })
+                        && record.ran != Some(Ran::None)
+                })
+        })
+    })
+}
+
 pub(super) fn saved_proof(metadata: &PersistedTask) -> Option<&TerminalRecord> {
     let remote = metadata.remote.as_ref()?;
     if remote.accepted && !platform_acknowledged(remote) {
@@ -156,6 +180,59 @@ pub(super) fn saved_proof(metadata: &PersistedTask) -> Option<&TerminalRecord> {
         .terminal
         .as_ref()
         .filter(|record| has_terminal_proof(record))
+}
+
+pub(super) fn confirmed_caller_cancel(metadata: &PersistedTask) -> bool {
+    let Some(remote) = metadata.remote.as_ref() else {
+        return false;
+    };
+    // A cancel request alone is not proof: the terminal must show that the
+    // same job we sent exec.cancel for has ended.
+    let Some(remote_types::CallerCancel::Sent(job_id)) = remote.caller_cancel else {
+        return false;
+    };
+    saved_proof(metadata).is_some_and(|record| {
+        record.job_id == job_id
+            && (platform_acknowledged(remote) || source_cancel::proves_no_start(record))
+    })
+}
+
+impl BgTaskRegistry {
+    pub(super) fn finish_caller_cancel(&self, task: &Arc<BgTask>) -> bool {
+        if !task.state.lock().is_ok_and(|state| {
+            !state.metadata.is_terminal() && confirmed_caller_cancel(&state.metadata)
+        }) {
+            return false;
+        }
+        self.remote_terminal(task, Verdict::Cancelled, None);
+        true
+    }
+}
+
+pub(in crate::bash_background) fn terminal_metadata_from_proof(
+    metadata: &mut PersistedTask,
+) -> Option<()> {
+    let record = metadata.remote.as_ref()?.terminal.as_ref()?;
+    let caller_cancelled = confirmed_caller_cancel(metadata);
+    let verdict = if caller_cancelled {
+        Verdict::Cancelled
+    } else {
+        exec::grade(record)
+    };
+    // A refusal to start can still trigger a draining retry or local fallback;
+    // it is not a completed run that the read-only disk fallback may settle.
+    if matches!(verdict, Verdict::RunLocally { .. }) {
+        return None;
+    }
+    let (status, code, reason) = terminal_outcome(verdict, None);
+    let reason = if caller_cancelled {
+        source_cancel::terminal_note_reason(metadata, &status, reason, false)
+    } else {
+        reason
+    };
+    let reason = source_cancel::terminal_proof_reason(metadata, &status, reason);
+    metadata.mark_terminal(status, code, reason);
+    Some(())
 }
 
 async fn connect(task: &BgTask) -> Option<ExecRemoteClient> {
@@ -200,6 +277,14 @@ pub(super) async fn read_proof(
             connected = connect(task).await?;
             &connected
         };
+        if sink.registry.inner.detached.load(Ordering::Acquire)
+            || task
+                .state
+                .lock()
+                .is_ok_and(|state| state.metadata.is_terminal() && !awaiting_proof(&state.metadata))
+        {
+            return None;
+        }
         *stream = Some(client.attach(point).await.ok()?);
     }
     let stream = stream.as_mut()?;
@@ -269,30 +354,40 @@ pub(super) async fn follow(
         std::future::pending::<()>().await;
     };
     let result = async {
-        loop {
-            if let Some(record) = task
-                .state
-                .lock()
-                .ok()
-                .and_then(|state| saved_proof(&state.metadata).cloned())
-            {
-                break record;
+        let mut failures = 0u32;
+        while !registry.inner.detached.load(Ordering::Acquire) {
+            let saved = {
+                let state = task.state.lock().ok()?;
+                if !awaiting_proof(&state.metadata) {
+                    return None;
+                }
+                saved_proof(&state.metadata).cloned()
+            };
+            if let Some(record) = saved {
+                return Some(record);
             }
             if let Some(record) = read_proof(task, None, &mut active.stream, &mut sink).await {
-                break record;
+                return Some(record);
+            }
+            if registry.inner.detached.load(Ordering::Acquire) {
+                break;
             }
             let _ = sink.checkpoint_progress();
             active.stream = None;
-            tokio::time::sleep(OWED_CANCEL_FIRST_BACKOFF).await;
+            tokio::time::sleep(reattach_backoff(failures)).await;
+            failures = failures.saturating_add(1);
         }
+        None
     };
     tokio::select! {
         proof = tokio::time::timeout(follow_limit, result) => {
-            if let Ok(record) = proof {
+            if let Ok(Some(record)) = proof {
                 registry.remote_terminal(task, exec::grade(&record), None);
             }
         }
         () = retries => unreachable!("cancel retries leave the result watcher running"),
     }
-    let _ = sink.checkpoint_progress();
+    if !registry.inner.detached.load(Ordering::Acquire) {
+        let _ = sink.checkpoint_progress();
+    }
 }

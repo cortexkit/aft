@@ -1,0 +1,23 @@
+{
+  "frame": "response",
+  "reply": {
+    "request_id": "esc_0000000000000001",
+    "state": "pending"
+  },
+  "request": {
+    "method": "worker.escape_request",
+    "params": {
+      "command": "cargo publish -p prefrontal-core",
+      "folder": "/work/prefrontal",
+      "reason": "Publishing needs the registry token outside the sandbox.",
+      "request_key": "pending",
+      "shell": "bash",
+      "tool_call_id": "call-pending"
+    }
+  },
+  "route": {
+    "principal": "reserved:aft",
+    "scope_kind": "worker",
+    "surface": "management"
+  }
+}

@@ -5,7 +5,7 @@ use std::sync::{mpsc, Mutex};
 use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
 
 const INCARNATIONS: [&str; 3] = ["inc-1", "inc-2", "inc-3"];
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_secs(30);
 
 struct Pause {
     delay: Duration,

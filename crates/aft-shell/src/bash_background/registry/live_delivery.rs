@@ -1,4 +1,5 @@
 use super::{BgTaskRegistry, HashSet};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 /// Shared by every registry attached to this daemon connection. Only the
@@ -90,7 +91,28 @@ impl BgTaskRegistry {
             && !self.originating_session_has_live_route(originating_session_id)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    /// An opted-in standalone host will verify session ownership after replay.
+    pub fn set_retain_unrouted_completions(&self, retain: bool) {
+        self.inner
+            .retain_unrouted_completions
+            .store(retain, Ordering::Release);
+    }
+
+    pub(super) fn should_retire_foreign_completion(
+        &self,
+        originating_session_id: &str,
+        binding_session_id: &str,
+    ) -> bool {
+        !self
+            .inner
+            .retain_unrouted_completions
+            .load(Ordering::Acquire)
+            && self.should_retire_foreign_delivery(originating_session_id, binding_session_id)
+    }
+
+    // Only the test-support bridge snapshots route delivery; no test in
+    // this crate calls it directly, so plain test builds leave it unused.
+    #[cfg(feature = "test-support")]
     pub(crate) fn route_delivery_snapshot(&self) -> Arc<HashSet<String>> {
         match &*self.inner.live_delivery_sessions.lock().unwrap() {
             LiveDelivery::Routes(routes) => routes.snapshot(),

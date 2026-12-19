@@ -1,0 +1,18 @@
+{
+  "sandbox": {
+    "escape": "allow",
+    "profile": {
+      "worker": "standard"
+    }
+  },
+  "harnesses": {
+    "pi": {
+      "sandbox": {
+        "escape": "ask",
+        "profile": {
+          "head": "strict"
+        }
+      }
+    }
+  }
+}

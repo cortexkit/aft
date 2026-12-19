@@ -47,7 +47,7 @@ pub fn prune_terminal_rows(
 }
 
 pub fn prune_retention_tick(
-    conn: &mut rusqlite::Connection,
+    conn: &mut TrackedConnection,
     now_ms: i64,
 ) -> rusqlite::Result<RetentionTick> {
     compression_events::prune_retention_tick(conn, now_ms, HOOKS)

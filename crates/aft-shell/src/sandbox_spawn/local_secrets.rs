@@ -41,7 +41,7 @@ impl SpawnPlan {
     pub(crate) fn local_secret_without_sandbox(&self) -> bool {
         matches!(
             self.policy(),
-            Self::Unsandboxed | Self::Host { .. } | Self::RelaxedUnenforced
+            Self::Unsandboxed | Self::Host { .. } | Self::Unenforced { .. }
         ) || matches!(self.policy(), Self::Launcher { profile, .. } if profile.mode == SandboxMode::Off)
     }
 
@@ -72,7 +72,11 @@ impl SpawnPlan {
                 }
                 Ok(())
             }
-            Self::Unsandboxed | Self::RelaxedUnenforced | Self::Host { .. } => Ok(()),
+            Self::Unsandboxed | Self::Unenforced { .. } | Self::Host { .. } => Ok(()),
+            // An approved Windows host escape runs a verified invocation whose
+            // environment cannot take the call's proxy or helper; fail closed.
+            #[cfg(windows)]
+            Self::WindowsHost(_) => Err(()),
             Self::Refused { .. } => Err(()),
         }
     }
@@ -109,8 +113,78 @@ impl SpawnPlan {
                 let _ = (profile, listener);
                 Ok(())
             }
-            Self::Unsandboxed | Self::RelaxedUnenforced | Self::Host { .. } => Ok(()),
+            Self::Unsandboxed | Self::Unenforced { .. } | Self::Host { .. } => Ok(()),
+            // An approved Windows host escape runs a verified invocation whose
+            // environment cannot take the call's proxy or helper; fail closed.
+            #[cfg(windows)]
+            Self::WindowsHost(_) => Err(()),
             Self::Refused { .. } => Err(()),
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub fn prepare_local_secret_payload_for_test(
+    task: &crate::bash_background::persistence::ResolvedTask,
+    command: &[u8],
+    root: &Path,
+    shell: &Path,
+    environment: &ChildEnvironment,
+) -> Result<PreparedTask, String> {
+    prepare_task_payload(
+        task,
+        command,
+        root,
+        root,
+        &AuthenticatedPrincipal::FirstParty,
+        shell,
+        environment,
+    )
+}
+
+/// Names a task's secret runtime clears from the child. A local-delivery
+/// runtime replaces only the askpass hooks; a placeholder proxy clears the
+/// proxy bypass names it cannot scan.
+#[cfg(unix)]
+fn secret_runtime_removals(local: bool) -> &'static [&'static str] {
+    if local {
+        &["GIT_ASKPASS", "SSH_ASKPASS"]
+    } else {
+        &crate::bash_background::secrets::REMOVE_KEYS
+    }
+}
+
+/// Apply the prepared task's secret runtime to a piped command.
+#[cfg(unix)]
+pub(super) fn apply_secret_runtime(
+    plan: &SpawnPlan,
+    command: &mut Command,
+    request_environment: &HashMap<String, String>,
+) {
+    if let Some(runtime) = plan.prepared_task().and_then(PreparedTask::secret_runtime) {
+        let runtime = runtime.lock().unwrap_or_else(|p| p.into_inner());
+        for key in secret_runtime_removals(runtime.is_local()) {
+            command.env_remove(key);
+        }
+        runtime.configure_command(command, request_environment);
+    }
+}
+
+/// Apply the prepared task's secret runtime to a PTY command.
+#[cfg(unix)]
+pub(super) fn apply_secret_runtime_to_pty(
+    plan: &SpawnPlan,
+    command: &mut CommandBuilder,
+    env: &HashMap<String, String>,
+) {
+    if let Some(runtime) = plan.prepared_task().and_then(PreparedTask::secret_runtime) {
+        let runtime = runtime.lock().unwrap_or_else(|p| p.into_inner());
+        for key in secret_runtime_removals(runtime.is_local()) {
+            command.env_remove(key);
+        }
+        for (key, value) in runtime.exec_environment_with(env) {
+            command.env(key, value);
         }
     }
 }

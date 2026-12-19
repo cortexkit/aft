@@ -124,10 +124,14 @@ describe("aft_inspect tool", () => {
     expect(renderInspectTerminal(terminal, "FRESH\nfresh result body")).toBe(
       "FRESH\nfresh result body",
     );
+    expect(renderInspectTerminal(terminal, "FRESH")).toBe("FRESH");
     const partial = parseInspectTerminal({ ...payload, inspect_terminal: "partial" })!;
     const serverText =
       "PARTIAL — diagnostics unknown: rust-analyzer is still checking (1 file); retry aft_inspect.\nscope: 1 root, 1 file";
     expect(renderInspectTerminal(partial, serverText)).toBe(serverText);
+    const newText =
+      "PARTIAL: Rust wasn't checked for errors (the Rust checker was busy).\n\nNot checked:\n- Rust errors: 1 file; the Rust checker was busy. Retry in about a minute.";
+    expect(renderInspectTerminal(partial, newText)).toBe(newText);
     for (const kind of ["interrupted", "phase_failed"]) {
       const interrupted = parseInspectTerminal({
         inspect_terminal: kind,

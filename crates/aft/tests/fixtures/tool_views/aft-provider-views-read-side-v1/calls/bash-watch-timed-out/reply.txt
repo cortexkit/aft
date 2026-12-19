@@ -1,0 +1,3 @@
+Task bash-b1305aad61d4ced4: running
+Still running after 300ms of waiting (limit 300ms). Do other work or end your turn; the completion reminder wakes you.
+AFT kills this task at 2026-12-19 13:33:19.848Z, when it has run 30 minutes (its default background limit) unless you pass a longer `timeout`; about 30 minutes remain.

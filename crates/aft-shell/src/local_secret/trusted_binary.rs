@@ -1,9 +1,9 @@
 //! Translate the shell spawn plan into executable trust requirements.
 
 #[cfg(windows)]
-pub use aft_base::local_secret::trusted_binary::windows_file_identity;
-pub use aft_base::local_secret::trusted_binary::{FileIdentity, TrustedBinary};
-use aft_base::local_secret::{
+pub use aft_net::local_secret::trusted_binary::windows_file_identity;
+pub use aft_net::local_secret::trusted_binary::{FileIdentity, TrustedBinary};
+use aft_net::local_secret::{
     refusal::{Program, Refusal},
     trusted_binary::{resolve_with, unverified, verify_path_with_policy},
 };
@@ -96,7 +96,7 @@ pub(crate) fn readonly_test_plan() -> crate::sandbox_spawn::SpawnPlan {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use aft_base::local_secret::trusted_binary::verify_path;
+    use aft_net::local_secret::trusted_binary::verify_path;
     use std::os::unix::fs::PermissionsExt;
     const PROGRAM: Program = Program::Ssh;
 
@@ -139,7 +139,7 @@ mod tests {
         let SpawnPlan::Launcher { profile, .. } = &mut relaxed else {
             unreachable!()
         };
-        profile.mode = crate::config::SandboxMode::Relaxed;
+        profile.mode = crate::config::SandboxMode::Standard;
         let mut off = relaxed.clone();
         let SpawnPlan::Launcher { profile, .. } = &mut off else {
             unreachable!()
@@ -215,7 +215,7 @@ mod tests {
             let SpawnPlan::Launcher { profile, .. } = &mut plan else {
                 unreachable!()
             };
-            profile.mode = crate::config::SandboxMode::Relaxed;
+            profile.mode = crate::config::SandboxMode::Standard;
             assert!(!homebrew_exception(Path::new(prefix), &plan, enabled));
             let SpawnPlan::Launcher { profile, .. } = &mut plan else {
                 unreachable!()

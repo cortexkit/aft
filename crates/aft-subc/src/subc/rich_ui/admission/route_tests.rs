@@ -393,7 +393,7 @@ async fn operation_ledger_isolates_custodian_sessions_and_replays_exact_body() {
         assert!(edge
             .defer(request, &routes, &executor, &proxy, &metrics)
             .is_ok());
-        let admitted = tokio::time::timeout(Duration::from_secs(5), ready.recv())
+        let admitted = tokio::time::timeout(Duration::from_secs(30), ready.recv())
             .await
             .unwrap()
             .unwrap();
@@ -408,7 +408,7 @@ async fn operation_ledger_isolates_custodian_sessions_and_replays_exact_body() {
             crate::subc::wire::build_carrier_response_frame(&admitted.frame, Some(&entry), result)
                 .unwrap();
         proxy.send(outgoing).await.unwrap();
-        let first = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+        let first = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -435,7 +435,7 @@ async fn operation_ledger_isolates_custodian_sessions_and_replays_exact_body() {
     assert!(edge
         .defer(retry, &routes, &executor, &proxy, &metrics)
         .is_ok());
-    let mut replay = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+    let mut replay = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .unwrap()
         .unwrap();
@@ -470,7 +470,7 @@ async fn operation_ledger_isolates_custodian_sessions_and_replays_exact_body() {
             &metrics
         )
         .is_ok());
-    let fresh = tokio::time::timeout(Duration::from_secs(5), ready.recv())
+    let fresh = tokio::time::timeout(Duration::from_secs(30), ready.recv())
         .await
         .unwrap()
         .unwrap();

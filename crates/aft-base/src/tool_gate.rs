@@ -53,7 +53,6 @@ pub fn canonical_tool_name(call_name: &str) -> Option<&'static str> {
         "callgraph" => "aft_callgraph",
         "conflicts" => "aft_conflicts",
         "delete" => "aft_delete",
-        "import" => "aft_import",
         "inspect" => "aft_inspect",
         "move" => "aft_move",
         "outline" => "aft_outline",
@@ -117,16 +116,9 @@ fn refusal_for_tool(
     } else {
         tool
     };
-    let called_as = if call_name == public_name {
-        String::new()
-    } else {
-        format!(" (called as `{call_name}`)")
-    };
+    let reply_name = crate::host_tool_names::reply_tool_name(public_name);
     let message = format!(
-        "{TOOL_DISABLED_CODE} {public_name}: `{public_name}`{called_as} is disabled by `disabled_tools` in aft.jsonc. \
-         To enable it, remove \"{tool}\" from `disabled_tools` in ~/.config/cortexkit/aft.jsonc \
-         (or the project's .cortexkit/aft.jsonc), or run `npx @cortexkit/aft setup`, then restart \
-         the host so the session reconnects."
+        "`{reply_name}` is disabled for this session. Use an available tool or ask the person to enable it and reconnect the session."
     );
     Some(Response::error_with_data(
         request_id,
@@ -144,6 +136,17 @@ pub fn catalog_keeps(catalog_name: &str, disabled: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reply_catalog_disabled_name_changes_the_message_only() {
+        crate::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let reply =
+                super::refusal("1", "zoom", &serde_json::json!({}), &["aft_zoom".into()]).unwrap();
+            let name = if bare { "zoom" } else { "aft_zoom" };
+            assert_eq!(reply.data["message"], format!("`{name}` is disabled for this session. Use an available tool or ask the person to enable it and reconnect the session."), "{catalog}");
+            assert_eq!(reply.data["tool"], "aft_zoom", "{catalog}");
+        });
+    }
+
     use super::*;
 
     fn disabled(names: &[&str]) -> Vec<String> {
@@ -181,7 +184,6 @@ mod tests {
             ("zoom", "aft_zoom"),
             ("search", "aft_search"),
             ("safety", "aft_safety"),
-            ("import", "aft_import"),
             ("callgraph", "aft_callgraph"),
             ("conflicts", "aft_conflicts"),
             ("bash_status", "bash_status"),
@@ -259,13 +261,7 @@ mod tests {
         assert_eq!(refusal.data["code"], TOOL_DISABLED_CODE);
         assert_eq!(refusal.data["tool"], "aft_delete");
         let message = refusal.data["message"].as_str().unwrap();
-        assert!(
-            message.starts_with("tool_disabled aft_delete:"),
-            "{message}"
-        );
-        assert!(message.contains("aft.jsonc"));
-        assert!(message.contains("remove \"aft_delete\" from `disabled_tools`"));
-        assert!(message.contains("npx @cortexkit/aft setup"));
+        assert_eq!(message, "`aft_delete` is disabled for this session. Use an available tool or ask the person to enable it and reconnect the session.");
     }
 
     #[test]

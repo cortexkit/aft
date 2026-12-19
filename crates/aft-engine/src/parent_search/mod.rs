@@ -408,6 +408,20 @@ pub fn prepare_with_budget(root: &Path, planes: RequestedPlanes, budget: Duratio
     true
 }
 
+/// Prepare a parent fixture without configure's wall-clock budget when the
+/// test is about the activated session, not how quickly discovery runs.
+#[cfg(test)]
+pub(crate) fn prepare_for_test(root: &Path, planes: RequestedPlanes) -> bool {
+    let Some(discovery) = discover(root, 1) else {
+        return false;
+    };
+    if discovery.children.is_empty() {
+        return false;
+    }
+    lock(registry()).prepared.insert(discovery.root, planes);
+    true
+}
+
 /// Who holds a session: one bound context, tracked without a reference that
 /// would keep it alive.
 struct Holder {
@@ -463,6 +477,7 @@ pub fn activate(
         // A rebind with the same planes and storage joins the warm session
         // instead of loading every child again.
         if !existing.stopped() && existing.planes == planes && existing.storage == storage {
+            existing.update_embedding(semantic, false);
             existing.hold(Holder::of(ctx));
             return true;
         }
@@ -738,16 +753,29 @@ pub struct ParentSemantic {
     pub fingerprint: crate::semantic_index::SemanticIndexFingerprint,
 }
 
+/// A query keeps one snapshot so its model, budget and index identity agree
+/// even if a live reload replaces the embedding configuration.
+#[doc(hidden)]
+pub struct ParentEmbedding {
+    pub config: crate::config::SemanticBackendConfig,
+    semantic: RwLock<worker::SemanticLoad>,
+}
+
+impl ParentEmbedding {
+    pub fn semantic(&self) -> Plane<ParentSemantic> {
+        read(&self.semantic).plane.clone()
+    }
+}
+
 /// A parent folder's session state, shared by every context bound to it.
 pub struct ParentSession {
     root: PathBuf,
     pub planes: RequestedPlanes,
     storage: PathBuf,
-    pub semantic_config: crate::config::SemanticBackendConfig,
+    embedding: RwLock<Arc<ParentEmbedding>>,
     /// `None` until the worker's first full discovery walk finishes.
     discovery: RwLock<Option<Arc<Discovery>>>,
     children: RwLock<Vec<Arc<Child>>>,
-    pub semantic: RwLock<Plane<ParentSemantic>>,
     holders: Mutex<Vec<Holder>>,
     stop: AtomicBool,
     /// While set, the worker skips its rounds, so a test can hold the
@@ -771,14 +799,16 @@ impl ParentSession {
             root,
             planes,
             storage,
-            semantic_config,
+            embedding: RwLock::new(Arc::new(ParentEmbedding {
+                config: semantic_config,
+                semantic: RwLock::new(worker::SemanticLoad::new(if planes.semantic {
+                    Plane::Loading
+                } else {
+                    Plane::Gap("semantic search is off".into())
+                })),
+            })),
             discovery: RwLock::new(None),
             children: RwLock::new(Vec::new()),
-            semantic: RwLock::new(if planes.semantic {
-                Plane::Loading
-            } else {
-                Plane::Gap("semantic search is off".into())
-            }),
             holders: Mutex::new(vec![holder]),
             stop: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -803,6 +833,62 @@ impl ParentSession {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    fn embedding(&self) -> Arc<ParentEmbedding> {
+        read(&self.embedding).clone()
+    }
+
+    #[doc(hidden)]
+    pub fn embedding_for_query(
+        &self,
+    ) -> (
+        Arc<ParentEmbedding>,
+        Option<Arc<aft_base::provider_vault::HeldKey>>,
+    ) {
+        let embedding = read(&self.embedding);
+        // Keep the selected credential alive until this query returns, but
+        // don't let an idle parent session keep a replaced key refreshing.
+        let key = embedding
+            .config
+            .api_key
+            .as_ref()
+            .and_then(|key| key.vault()?.held().ok()?.upgrade());
+        (Arc::clone(&embedding), key)
+    }
+
+    pub(crate) fn update_embedding_key(&self, config: &crate::config::SemanticBackendConfig) {
+        self.update_embedding(config, true);
+    }
+
+    fn update_embedding(&self, config: &crate::config::SemanticBackendConfig, live: bool) {
+        let mut current = write(&self.embedding);
+        if !self.planes.semantic || current.config.api_key == config.api_key {
+            return;
+        }
+        let mut next = current.config.clone();
+        if live
+            && (next.backend != crate::config::SemanticBackend::OpenAiCompatible
+                || next.backend != config.backend
+                || next.base_url != config.base_url)
+        {
+            return;
+        }
+        next.api_key = config.api_key.clone();
+        let config = if live { &next } else { config };
+        // The key does not identify the vectors. A warm session can reuse its
+        // fingerprint without making a provider request during config reload.
+        let semantic = match current.semantic().ready().filter(|_| {
+            &next == config && config.backend == crate::config::SemanticBackend::OpenAiCompatible
+        }) {
+            Some(ready) => worker::open_semantic(self.root(), config, Some(&ready.fingerprint)),
+            None => Plane::Loading,
+        };
+        *current = Arc::new(ParentEmbedding {
+            config: config.clone(),
+            semantic: RwLock::new(worker::SemanticLoad::new(semantic)),
+        });
+        self.wake();
     }
 
     /// Records a child view the worker failed to open or read: an I/O,

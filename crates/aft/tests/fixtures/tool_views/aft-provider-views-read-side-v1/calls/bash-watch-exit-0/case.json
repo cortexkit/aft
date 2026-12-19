@@ -1,0 +1,7 @@
+{
+  "tool": "bash_watch",
+  "isError": false,
+  "title": "Finish after a short wait",
+  "second": null,
+  "ended": "Exit 0"
+}

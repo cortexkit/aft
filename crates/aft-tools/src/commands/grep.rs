@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
+
+pub(crate) mod capture;
 use std::path::{Path, PathBuf};
 
+use crate::commands::semantic_search::snippet_bounds::RenderedWindow;
 use crate::context::AppContext;
 use crate::file_kind::{ContentKind, FileKind, FileKindCache};
 use crate::grep_executor::{
@@ -242,6 +245,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         &req.id,
         req.session(),
         &ctx.search_read_policy(crate::context::WorkerSearchTool::Grep),
+        &|path| held_text_source(req, ctx, path),
     ) {
         Ok(scope) => scope,
         Err(response) => return response,
@@ -266,7 +270,8 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         include,
         exclude,
         max_results,
-        path_exclusion: None,
+        path_exclusion: crate::project_content::closes_cortexkit_data()
+            .then_some(closed_cortexkit_data_path),
     };
     let single_file_checkout_status = scope
         .explicit_single_file
@@ -314,6 +319,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     let walk_incomplete = result.walk_truncated
         || result.skipped_foreign_mounts > 0
         || !result.index_read_gaps.is_empty();
+    let scan_incomplete = result.scan_deadline_reached;
     let scope_presence = phases
         .indexed_scope_has_files
         .or_else(|| {
@@ -322,9 +328,13 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             })
         })
         .or_else(|| {
-            // A stopped walk cannot prove absence. Probing again can consume
-            // the reply budget and replace the results it already found.
-            (!walk_incomplete)
+            // A stopped walk or scan cannot prove absence. Probing again can
+            // consume the reply budget and replace the results already found.
+            (scan_incomplete && (!file_roots.is_empty() || result.files_searched > 0))
+                .then_some(true)
+        })
+        .or_else(|| {
+            (!walk_incomplete && !scan_incomplete)
                 .then(|| grep_executor::scope_has_files(&scope, &filters))
                 .flatten()
         });
@@ -339,7 +349,11 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     let ignored_scope_note = ignored_scope.as_ref().and_then(ignored_scope_note);
     let scope_probe = scope_probe_started.elapsed();
     let format_started = std::time::Instant::now();
-    let output = grep_page_output(
+    let slot = crate::capture::current();
+    let mut captured = slot
+        .as_ref()
+        .map(|slot| capture::Page::new(slot.detail_limit()));
+    let output = render_grep_page(
         &result,
         &GrepPageRequest {
             project_root: &project_root,
@@ -350,6 +364,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             explicit_page_rows,
             ignored_scope_note: ignored_scope_note.as_deref(),
         },
+        captured.as_mut(),
     );
     let next_offset = output.next_offset;
     let text = output.text.clone();
@@ -377,7 +392,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             && result.index_read_gaps.is_empty(),
         "no_files_matched_scope": !scope_has_files,
         "skipped_foreign_mounts": result.skipped_foreign_mounts,
-        "matches": output.page.iter().map(|m| match_to_json(m)).collect::<Vec<_>>(),
+        "matches": output.matches_json(),
         "rendered_matches": output.rendered,
         "offset": offset,
         "output_byte_capped": output.rendered < output.page.len(),
@@ -573,7 +588,53 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             .collect::<Vec<_>>();
         crate::data_layer::surfaces::disclose_index_gaps(ctx, &roots, &mut response);
     }
+    if let (Some(slot), Some(page)) = (slot, captured) {
+        let folder = (!scope.multi_root && file_roots.is_empty())
+            .then(|| scope.roots.first())
+            .flatten()
+            .filter(|root| !root.is_external)
+            .map(|root| root.search_root.clone());
+        slot.store_with("grep", || {
+            Some(crate::capture::Facts::Grep(page.finish(
+                folder,
+                offset,
+                &result,
+                &output,
+                response.data["complete"].as_bool() == Some(true),
+            )))
+        });
+    }
     response
+}
+
+fn closed_cortexkit_data_path(path: &Path, _: &Path) -> bool {
+    crate::project_content::is_cortexkit_data_outside_carveouts(path)
+}
+
+fn held_text_source(
+    req: &RawRequest,
+    ctx: &AppContext,
+    path: &Path,
+) -> Option<(PathBuf, crate::data_layer::host::TextSource)> {
+    let (root, reader) = ctx.held_project_folder(req.session(), path)?;
+    ctx.validate_index_member(
+        &req.id,
+        req.session(),
+        &root,
+        crate::context::WorkerSearchTool::Grep,
+    )
+    .ok()?;
+    let checkout = reader.project_folder_checkout()?;
+    let (status, view) = checkout.checkout().status_view();
+    let view = view.filter(|_| status.text == crate::data_layer::checkout::PlaneStatus::Ready)?;
+    super::data_callgraph::folder_readable(
+        req,
+        ctx,
+        &reader,
+        view.clone(),
+        crate::context::WorkerSearchTool::Grep,
+    )
+    .then_some((root, crate::data_layer::host::TextSource { view, checkout }))
 }
 
 fn checkout_status_for_named_file(
@@ -718,7 +779,11 @@ pub(crate) fn grep_footer_tags(result: &GrepResult) -> String {
 /// "no match anywhere" or "the walk never got there".
 fn grep_tool_footer(result: &GrepResult, display_status: IndexStatus) -> String {
     let found = found_matches_phrase(result.total_matches, result.files_with_matches);
-    let cap_note = if result.truncated { " (capped)" } else { "" };
+    let cap_note = if result.truncated || result.scan_deadline_reached {
+        " (capped)"
+    } else {
+        ""
+    };
     if display_status == IndexStatus::Ready {
         return format!("{found}{cap_note}");
     }
@@ -885,6 +950,7 @@ pub(crate) struct GrepPageOutput<'a> {
     pub text: String,
     /// The page's rows in display order, before the byte budget applied.
     pub page: Vec<&'a GrepMatch>,
+    row_texts: RowTexts,
     /// Rows of `page` that fit the byte budget and were printed.
     pub rendered: usize,
     pub lines_truncated: usize,
@@ -898,13 +964,42 @@ pub(crate) struct GrepPageOutput<'a> {
     pub counted_files: Vec<(String, usize, ContentKind)>,
 }
 
+impl GrepPageOutput<'_> {
+    fn matches_json(&self) -> Vec<serde_json::Value> {
+        self.page
+            .iter()
+            .map(|m| {
+                let mut row = match_to_json(m);
+                if line_text_was_cut(&m.line_text) {
+                    row["line_truncated"] = serde_json::Value::Bool(true);
+                    let text = self.row_texts.text(m);
+                    // The renderer uses the original prefix when no window is available.
+                    if text != m.line_text {
+                        row["line_window"] = serde_json::Value::from(text);
+                    }
+                }
+                row
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn grep_page_output<'a>(
+    result: &'a GrepResult,
+    request: &GrepPageRequest<'_>,
+) -> GrepPageOutput<'a> {
+    render_grep_page(result, request, None)
+}
+
 /// Lay out one page of a grep result: decide which files print their lines
 /// and which are only counted, deal rows round-robin by file, cut the page,
 /// and write the text with its summary, counted-only block, footer and
 /// continuation.
-pub(crate) fn grep_page_output<'a>(
+fn render_grep_page<'a>(
     result: &'a GrepResult,
     request: &GrepPageRequest<'_>,
+    mut capture: Option<&mut capture::Page>,
 ) -> GrepPageOutput<'a> {
     let mut files = group_by_file(&result.matches, request.project_root);
     let mut kinds = FileKindCache::new();
@@ -999,6 +1094,7 @@ pub(crate) fn grep_page_output<'a>(
         .iter()
         .map(|&index| files[index].matches.len())
         .sum();
+    let mut counted_layout = Vec::new();
     let counted_text = if counted.is_empty() {
         None
     } else if first {
@@ -1006,9 +1102,12 @@ pub(crate) fn grep_page_output<'a>(
             "Counted only, not shown: {} in {}. To show them, pass a file below as path, or a pattern below as include.",
             plural(counted_matches, "line"), plural(counted.len(), "file"),
         );
-        for row in counted_entries(&counted, &files, request.project_root) {
+        for row in counted_entries(&counted, &files, request.project_root, capture.is_some()) {
             block.push('\n');
-            block.push_str(&row);
+            block.push_str(&row.text);
+            if let Some(entry) = row.capture {
+                counted_layout.push(entry);
+            }
         }
         Some(block)
     } else {
@@ -1035,21 +1134,47 @@ pub(crate) fn grep_page_output<'a>(
         }
         + 1024;
     let byte_cap = byte_cap.min(GREP_MAX_OUTPUT_BYTES.saturating_sub(metadata_bytes));
+    // The same summaries, joined by blank lines, inside the page's line budget.
+    let metadata_lines = [
+        counted_text.as_deref(),
+        only_counted_note.as_deref(),
+        Some(footer.as_str()),
+        request.ignored_scope_note,
+    ]
+    .into_iter()
+    .flatten()
+    .map(|section| section.lines().count() + 1)
+    .sum::<usize>()
+        + if first {
+            files_first_summary(&shown, &files, DEFAULT_MAX_RESULTS)
+                .lines()
+                .count()
+                + 1
+        } else {
+            0
+        }
+        + 4;
+    let line_cap = crate::tool_output::LIST_BODY_LINES.saturating_sub(metadata_lines);
 
-    // Cut the page at the byte budget, counting each file's header once.
+    // Cut the page at the byte and line budgets, counting each file's header
+    // (a blank line and the path) once.
     let mut rendered = 0usize;
     let mut bytes = 0usize;
+    let mut lines = 0usize;
     let mut headed = HashSet::new();
     for (slot, row) in page_slots.iter().zip(&page) {
         let mut cost = format!("{}: {}\n", row.line, texts.text(row)).len();
+        let mut cost_lines = 1;
         if !headed.contains(&slot.0) {
             cost += files[slot.0].display.len() + 2;
+            cost_lines += 2;
         }
-        if bytes + cost > byte_cap {
+        if bytes + cost > byte_cap || lines + cost_lines > line_cap {
             break;
         }
         headed.insert(slot.0);
         bytes += cost;
+        lines += cost_lines;
         rendered += 1;
     }
     let next = offset.saturating_add(rendered);
@@ -1065,12 +1190,38 @@ pub(crate) fn grep_page_output<'a>(
     }
     let mut lines_truncated = 0usize;
     if rendered > 0 {
-        let (rows_text, cut) = page_rows_text(&page_slots[..rendered], &shown, &files, &texts);
+        let (rows_text, cut) = page_rows_text(
+            &page_slots[..rendered],
+            &shown,
+            &files,
+            &texts,
+            capture.as_deref_mut(),
+            request.project_root,
+        );
         lines_truncated = cut;
         sections.push(rows_text);
     }
     if let Some(block) = counted_text {
         sections.push(block);
+    }
+    if let Some(page) = capture {
+        page.shown_files = headed.len();
+        if first {
+            for entry in counted_layout {
+                match entry {
+                    CountedCapture::Named(members) => {
+                        for member in members {
+                            page.counted_file(&files[member], request.project_root);
+                        }
+                    }
+                    CountedCapture::Aggregate { files, hits } => {
+                        page.counted_aggregate(files, hits)
+                    }
+                }
+            }
+        } else {
+            page.counted_aggregate(counted.len(), counted_matches);
+        }
     }
     sections.push(footer);
     if let Some(note) = request.ignored_scope_note {
@@ -1087,6 +1238,7 @@ pub(crate) fn grep_page_output<'a>(
     GrepPageOutput {
         text: sections.join("\n\n"),
         page,
+        row_texts: texts,
         rendered,
         lines_truncated,
         next_offset,
@@ -1193,6 +1345,8 @@ fn page_rows_text(
     shown: &[usize],
     files: &[MatchingFile<'_>],
     texts: &RowTexts,
+    mut capture: Option<&mut capture::Page>,
+    root: &Path,
 ) -> (String, usize) {
     let mut by_file: Vec<(usize, Vec<usize>)> = Vec::new();
     for &(file, round) in slots {
@@ -1207,6 +1361,9 @@ fn page_rows_text(
         .into_iter()
         .map(|(file, mut rounds)| {
             rounds.sort_unstable();
+            if let Some(page) = capture.as_deref_mut() {
+                page.shown_file(&files[file], &rounds, texts, root);
+            }
             let mut block = files[file].display.clone();
             for round in rounds {
                 let row = files[file].matches[round];
@@ -1313,6 +1470,16 @@ struct CountedEntry {
     marker: Option<&'static str>,
 }
 
+struct CountedRow {
+    text: String,
+    capture: Option<CountedCapture>,
+}
+
+enum CountedCapture {
+    Named(Vec<usize>),
+    Aggregate { files: usize, hits: usize },
+}
+
 fn counted_kind_rank(content: ContentKind) -> u8 {
     // Lockfiles first: a version question is the likeliest reason to want
     // a counted line.
@@ -1331,7 +1498,8 @@ fn counted_entries(
     counted: &[usize],
     files: &[MatchingFile<'_>],
     project_root: &Path,
-) -> Vec<String> {
+    capture: bool,
+) -> Vec<CountedRow> {
     let mut entries = Vec::new();
     let mut singles: Vec<usize> = Vec::new();
 
@@ -1405,10 +1573,16 @@ fn counted_entries(
             .then(a.label.cmp(&b.label))
     });
     if entries.len() <= COUNTED_ENTRIES_LISTED {
-        return entries.iter().map(entry_row).collect();
+        return entries
+            .into_iter()
+            .map(|entry| entry_row(entry, capture))
+            .collect();
     }
-    let (listed, rest) = entries.split_at(COUNTED_ENTRIES_LISTED - 1);
-    let mut rows: Vec<String> = listed.iter().map(entry_row).collect();
+    let rest = entries.split_off(COUNTED_ENTRIES_LISTED - 1);
+    let mut rows: Vec<_> = entries
+        .into_iter()
+        .map(|entry| entry_row(entry, capture))
+        .collect();
     // The rest fold into one row per kind and marker. A row offers an include
     // pattern only when the pattern is checked to select every folded file;
     // otherwise it names the files themselves, so every counted line keeps a
@@ -1419,9 +1593,9 @@ fn counted_entries(
         match folded.iter_mut().find(|(existing, _, _)| *existing == key) {
             Some((_, lines, members)) => {
                 *lines += entry.lines;
-                members.extend(&entry.members);
+                members.extend(entry.members);
             }
-            None => folded.push((key, entry.lines, entry.members.clone())),
+            None => folded.push((key, entry.lines, entry.members)),
         }
     }
     for ((content, marker), lines, members) in folded {
@@ -1436,6 +1610,7 @@ fn counted_entries(
         let include = folded_include_candidates(content, marker)
             .into_iter()
             .find(|pattern| pattern_names_all(pattern, &members, files, project_root));
+        let names_files = include.is_none();
         let hint = match include {
             Some(pattern) => format!("include {pattern}"),
             None => format!(
@@ -1447,10 +1622,19 @@ fn counted_entries(
                     .join(", ")
             ),
         };
-        rows.push(format!(
-            "+{count} more {what}: {}; {hint}",
-            plural(lines, "line")
-        ));
+        rows.push(CountedRow {
+            text: format!("+{count} more {what}: {}; {hint}", plural(lines, "line")),
+            capture: capture.then(|| {
+                if names_files {
+                    CountedCapture::Named(members)
+                } else {
+                    CountedCapture::Aggregate {
+                        files: count,
+                        hits: lines,
+                    }
+                }
+            }),
+        });
     }
     rows
 }
@@ -1507,18 +1691,30 @@ fn entry_for(
     }
 }
 
-fn entry_row(entry: &CountedEntry) -> String {
+fn entry_row(entry: CountedEntry, capture: bool) -> CountedRow {
     let in_files = if entry.members.len() > 1 {
         format!(" in {} files", entry.members.len())
     } else {
         String::new()
     };
-    format!(
-        "{}: {}{in_files} ({})",
-        entry.label,
-        plural(entry.lines, "line"),
-        entry.content.label()
-    )
+    CountedRow {
+        text: format!(
+            "{}: {}{in_files} ({})",
+            entry.label,
+            plural(entry.lines, "line"),
+            entry.content.label()
+        ),
+        capture: capture.then(|| {
+            if entry.members.len() == 1 {
+                CountedCapture::Named(entry.members)
+            } else {
+                CountedCapture::Aggregate {
+                    files: entry.members.len(),
+                    hits: entry.lines,
+                }
+            }
+        }),
+    }
 }
 
 /// Whether passing `pattern` as `include` prints every member's lines: the
@@ -1654,7 +1850,12 @@ fn line_text_was_cut(line_text: &str) -> bool {
 /// the file cannot be read again, the kept start of the line is printed.
 #[derive(Default)]
 struct RowTexts {
-    texts: HashMap<(PathBuf, u32), String>,
+    texts: HashMap<(PathBuf, u32), RowText>,
+}
+
+enum RowText {
+    Prefix(String),
+    Window(RenderedWindow),
 }
 
 impl RowTexts {
@@ -1668,7 +1869,8 @@ impl RowTexts {
             if line_text_was_cut(&row.line_text) && row.column > 1 {
                 reread.entry(row.file.as_path()).or_default().push(row);
             } else {
-                self.texts.insert(key, row.line_text.clone());
+                self.texts
+                    .insert(key, RowText::Prefix(row.line_text.clone()));
             }
         }
         for (file, rows) in reread {
@@ -1676,24 +1878,35 @@ impl RowTexts {
             #[cfg(test)]
             work_probe::record(file, |work| work.reads += 1);
             for row in rows {
-                let text = windows
-                    .get(&row.line)
-                    .cloned()
-                    .unwrap_or_else(|| row.line_text.clone());
+                let text = windows.get(&row.line).map_or_else(
+                    || RowText::Prefix(row.line_text.clone()),
+                    |window| RowText::Window(window.clone()),
+                );
                 self.texts.insert((row.file.clone(), row.line), text);
             }
         }
     }
 
     fn text<'r>(&'r self, row: &'r GrepMatch) -> &'r str {
-        self.texts
-            .get(&(row.file.clone(), row.line))
-            .map(String::as_str)
-            .unwrap_or(&row.line_text)
+        match self.texts.get(&(row.file.clone(), row.line)) {
+            Some(RowText::Prefix(text)) => text,
+            Some(RowText::Window(window)) => &window.text,
+            None => &row.line_text,
+        }
+    }
+
+    fn window(&self, row: &GrepMatch) -> Option<&RenderedWindow> {
+        match self.texts.get(&(row.file.clone(), row.line)) {
+            Some(RowText::Window(window)) => Some(window),
+            _ => None,
+        }
     }
 }
 
-fn read_line_windows(file: &Path, rows: &[&GrepMatch]) -> std::io::Result<HashMap<u32, String>> {
+fn read_line_windows(
+    file: &Path,
+    rows: &[&GrepMatch],
+) -> std::io::Result<HashMap<u32, RenderedWindow>> {
     let mut wanted = std::collections::BTreeMap::new();
     for row in rows {
         wanted.insert(row.line, row.column);
@@ -1714,7 +1927,7 @@ fn line_windows_from(
     reader: &mut crate::bounded_io::Reader,
     read: &mut u64,
     mut wanted: std::iter::Peekable<std::collections::btree_map::IntoIter<u32, u32>>,
-) -> std::io::Result<HashMap<u32, String>> {
+) -> std::io::Result<HashMap<u32, RenderedWindow>> {
     use crate::commands::semantic_search::snippet_bounds::LineWindow;
     let mut windows = HashMap::new();
     let mut line = 1u32;
@@ -1788,9 +2001,11 @@ mod opened_size_window_tests {
                 !windows.contains_key(&2),
                 "an appended line must not become a snippet"
             );
-            assert!(!windows.values().any(|window| window.contains("appended")));
+            assert!(!windows
+                .values()
+                .any(|window| window.text.contains("appended")));
             if opened.as_slice() == b"before" {
-                assert_eq!(windows[&1], "before");
+                assert_eq!(windows[&1].text, "before");
             }
         }
     }
@@ -1938,6 +2153,118 @@ mod tests {
 
     use super::*;
 
+    fn grep_facts(slot: &crate::capture::Slot) -> capture::GrepFacts {
+        let Some(crate::capture::Facts::Grep(facts)) = slot.take() else {
+            panic!("grep did not capture its page");
+        };
+        facts
+    }
+
+    #[test]
+    fn external_grep_fallback_only_reads_admitted_members() {
+        check_external_grep(0);
+    }
+
+    #[test]
+    #[ignore = "manual external grep timing comparison"]
+    fn external_grep_fenced_vs_unfenced_timing() {
+        check_external_grep(5);
+    }
+
+    fn check_external_grep(timing_runs: usize) {
+        use std::time::Instant;
+
+        let project = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let root = external.path().canonicalize().unwrap();
+        // A consent grant carries the path the ask showed, which has no Windows
+        // `\\?\` prefix; canonicalize adds one there.
+        #[cfg(windows)]
+        let root = crate::windows_path::normalize_windows_path(&root);
+        let blocked = root.join("blocked.rs");
+        std::fs::write(root.join("allowed.rs"), "grep_witness_token\n").unwrap();
+        std::fs::write(&blocked, "grep_witness_token\n").unwrap();
+        let mut config = crate::config::Config {
+            project_root: Some(project.path().canonicalize().unwrap()),
+            ..Default::default()
+        };
+        config.sandbox.read_deny.push(blocked);
+        let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
+        let _approval =
+            crate::access_policy::ask_route_guard(Some(crate::access_policy::AskRoute::Consent {
+                once: vec![crate::access_policy::AccessGrant {
+                    path: root.clone(),
+                    kind: crate::access_policy::GrantKind::Subtree,
+                    operation: crate::access_policy::AccessOperation::Read,
+                }],
+                launch: None,
+            }));
+        let req = serde_json::from_value(serde_json::json!({
+            "id": "external-grep-member-check", "command": "grep",
+            "path": root, "pattern": "grep_witness_token",
+        }))
+        .unwrap();
+
+        let response = if timing_runs == 0 {
+            handle_grep(&req, &ctx)
+        } else {
+            for index in 0..2048 {
+                std::fs::write(root.join(format!("source-{index}.rs")), "fn filler() {}\n")
+                    .unwrap();
+            }
+            let CompileResult::Ok(pattern) =
+                pattern_compile::compile("grep_witness_token", CompileOpts::default())
+            else {
+                panic!("the witness pattern must compile");
+            };
+            let mut unfenced = Vec::new();
+            let mut fenced = Vec::new();
+            let mut last = None;
+            for _ in 0..timing_runs {
+                let started = Instant::now();
+                let result = grep_executor::fallback_grep_with_limits(
+                    project.path(),
+                    &root,
+                    &root,
+                    &pattern,
+                    &Default::default(),
+                    100,
+                    IndexStatus::Fallback,
+                    None,
+                    grep_executor::fallback_walk_limit(),
+                    grep_executor::FALLBACK_WALK_BUDGET,
+                );
+                unfenced.push(started.elapsed());
+                assert_eq!(result.files_searched, 2050);
+                assert_eq!(result.matches.len(), 2);
+
+                let started = Instant::now();
+                let response = handle_grep(&req, &ctx);
+                fenced.push(started.elapsed());
+                assert!(response.success, "{response:?}");
+                assert_eq!(response.data["total_matches"], 1, "{response:?}");
+                last = Some(response);
+            }
+            unfenced.sort_unstable();
+            fenced.sort_unstable();
+            let (unfenced, fenced) = (unfenced[timing_runs / 2], fenced[timing_runs / 2]);
+            let ratio = fenced.as_secs_f64() / unfenced.as_secs_f64();
+            eprintln!("external grep median of {timing_runs}: {unfenced:?} unfenced, {fenced:?} fenced ({ratio:.2}x)");
+            assert!(ratio <= 1.5, "fenced grep exceeded 1.5x unfenced grep");
+            last.unwrap()
+        };
+        assert!(response.success, "{response:?}");
+        assert_eq!(response.data["total_matches"], 1, "{response:?}");
+        assert!(
+            response.data.to_string().contains("allowed.rs"),
+            "{response:?}"
+        );
+        assert!(
+            !response.data.to_string().contains("blocked.rs"),
+            "{response:?}"
+        );
+    }
+
     #[test]
     fn grep_ignore_disclosure_wording_is_centralized() {
         let mut entries = grep_executor::IgnoredScopeEntries {
@@ -1979,6 +2306,8 @@ mod tests {
                 std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
             }))
         });
+        let slot = crate::capture::Slot::new(1 << 20);
+        let _capture = crate::capture::enter(Some(slot.clone()));
         let response = crate::bounded_io::with_budget(Some(budget), || {
             aft_engine::test_bridge::search_misc::grep_executor::with_walk_limit(1, || {
                 handle_grep(&req, &ctx)
@@ -1992,6 +2321,9 @@ mod tests {
         assert_eq!(response.data["complete"], false);
         assert_eq!(response.data["matches"].as_array().unwrap().len(), 1);
         assert_eq!(response.data["walk_stopped_by"], "file_limit");
+        let facts = grep_facts(&slot);
+        assert!(!facts.complete);
+        assert_eq!(facts.total_hits, 1);
     }
 
     /// While the index is still building, grep answers from a walk. The reply
@@ -2143,6 +2475,20 @@ mod tests {
     }
 
     #[test]
+    fn grep_deadline_marks_a_zero_match_footer_as_capped() {
+        let mut result = grep_result(Vec::new(), 0, 1, 0, IndexStatus::Fallback, false);
+        result.scan_deadline_reached = true;
+        assert_eq!(
+            grep_tool_footer(&result, IndexStatus::Fallback),
+            "Found 0 matches in 0 files (capped) [index: fallback; incomplete: stopped at the 10-second time budget]"
+        );
+        assert_eq!(
+            grep_tool_footer(&result, IndexStatus::Ready),
+            "Found 0 matches in 0 files (capped)"
+        );
+    }
+
+    #[test]
     fn list_body_budget_grep_counts_rows_before_the_transport_cap() {
         let rows = (1..=1000)
             .map(|line| grep_match("/project/a.rs", line, &"needle ".repeat(70)))
@@ -2174,6 +2520,42 @@ mod tests {
             output.rendered
         );
         assert_eq!(output.next_offset, Some(output.rendered));
+    }
+
+    #[test]
+    fn list_body_budget_grep_stops_short_rows_at_the_line_budget() {
+        let rows = (1..=3000)
+            .map(|line| grep_match("/project/a.rs", line, "x"))
+            .collect();
+        let result = grep_result(rows, 3000, 1, 1, IndexStatus::Ready, false);
+        let root = root();
+        let output = grep_page_output(
+            &result,
+            &GrepPageRequest {
+                project_root: &root,
+                include: &[],
+                file_roots: &[],
+                single_file_checkout_status: None,
+                offset: 0,
+                explicit_page_rows: Some(3000),
+                ignored_scope_note: None,
+            },
+        );
+        // 3,000 short rows fit the byte budget but not the line budget.
+        assert!(output.text.len() <= GREP_MAX_OUTPUT_BYTES);
+        assert!(
+            output.rendered > 1000 && output.rendered < 1600,
+            "{}",
+            output.rendered
+        );
+        assert!(
+            crate::tool_output::line_count(&output.text) <= crate::tool_output::LIST_BODY_LINES
+        );
+        assert_eq!(output.next_offset, Some(output.rendered));
+        assert!(output.text.ends_with(&format!(
+            "(More lines; continue with offset={}.)",
+            output.rendered
+        )));
     }
 
     #[test]
@@ -2573,6 +2955,22 @@ mod tests {
         let response = handle_grep(&req, &ctx);
         assert!(response.success, "{:?}", response.data);
         assert_eq!(response.data["matches"].as_array().unwrap().len(), 100);
+        let row = &response.data["matches"][0];
+        assert_eq!(row["column"], 601);
+        assert_eq!(row["match_text"], "needle");
+        assert_eq!(
+            row["line_text"],
+            format!("{}… [line truncated]", "x".repeat(500))
+        );
+        assert_eq!(row["line_truncated"], true);
+        let window = row["line_window"].as_str().unwrap();
+        assert!(window.contains("needle"));
+        assert!(window.chars().count() <= 519);
+        assert!(response.data["text"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .any(|line| line.strip_prefix("1: ") == Some(window)));
         let searched = PathBuf::from(response.data["matches"][0]["file"].as_str().unwrap());
         assert_eq!(
             work_probe::file_work(&searched),
@@ -2581,6 +2979,201 @@ mod tests {
                 line_scans: 1
             }
         );
+    }
+
+    #[test]
+    fn grep_keeps_the_truncated_prefix_when_the_window_reread_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().canonicalize().unwrap().join("vanishes.txt");
+        std::fs::write(&file, format!("{}needle\n", "x".repeat(700))).unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(file.parent().unwrap().to_path_buf()),
+                ..Default::default()
+            },
+        );
+        let req = serde_json::from_value(serde_json::json!({
+            "id": "no-window", "command": "grep", "pattern": "needle", "path": file,
+        }))
+        .unwrap();
+        AFTER_SEARCH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || std::fs::remove_file(file).unwrap()));
+        });
+        let slot = crate::capture::Slot::new(1 << 20);
+        let _capture = crate::capture::enter(Some(slot.clone()));
+        let response = handle_grep(&req, &ctx);
+        assert!(response.success, "{:?}", response.data);
+        let row = &response.data["matches"][0];
+        assert_eq!(row["column"], 701);
+        assert_eq!(
+            row["line_text"],
+            format!("{}… [line truncated]", "x".repeat(500))
+        );
+        assert_eq!(response.data["lines_truncated"], 1);
+        assert_eq!(row["line_truncated"], true);
+        assert!(row.get("line_window").is_none());
+        let facts = grep_facts(&slot);
+        let hit = &facts.files[0].body["hits"][0];
+        assert_eq!(hit["text"], row["line_text"]);
+        assert!(hit.get("spans").is_none());
+        assert_eq!(hit["spansIncomplete"], true);
+    }
+
+    #[test]
+    fn grep_capture_rebases_multibyte_windows_without_more_file_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("wide.txt");
+        std::fs::write(
+            &file,
+            format!("{}needle{}\n", "é".repeat(800), "中".repeat(700)),
+        )
+        .unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root),
+                ..Default::default()
+            },
+        );
+        let req = serde_json::from_value(serde_json::json!({
+            "id":"grep-window-capture", "command":"grep", "path":file, "pattern":"needle",
+        }))
+        .unwrap();
+        let mut baseline = handle_grep(&req, &ctx);
+        assert!(baseline.success);
+        let actual_file = Path::new(baseline.data["matches"][0]["file"].as_str().unwrap());
+        let before = work_probe::file_work(actual_file);
+        assert_eq!(
+            before,
+            work_probe::FileWork {
+                reads: 1,
+                line_scans: 1
+            }
+        );
+        let slot = crate::capture::Slot::new(1 << 20);
+        let _capture = crate::capture::enter(Some(slot.clone()));
+        let mut captured = handle_grep(&req, &ctx);
+        assert_eq!(
+            work_probe::file_work(actual_file),
+            work_probe::FileWork {
+                reads: 2 * before.reads,
+                line_scans: 2 * before.line_scans,
+            }
+        );
+        for reply in [&mut baseline, &mut captured] {
+            reply.data["search_ms"] = serde_json::json!(1.25);
+        }
+        assert_eq!(
+            serde_json::to_vec(&baseline).unwrap(),
+            serde_json::to_vec(&captured).unwrap()
+        );
+        let facts = grep_facts(&slot);
+        let hit = &facts.files[0].body["hits"][0];
+        let text = hit["text"].as_str().unwrap();
+        assert_eq!(
+            text,
+            captured.data["matches"][0]["line_window"].as_str().unwrap()
+        );
+        assert!(text.starts_with('…'));
+        assert_eq!(hit["spans"], serde_json::json!([[163, 169]]));
+        assert_eq!(&text[163..169], "needle");
+        assert!(hit.get("spansIncomplete").is_none());
+    }
+
+    #[test]
+    fn grep_capture_orders_byte_store_and_line_cuts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("wide.txt");
+        std::fs::write(&file, format!("needle{}\n", "é".repeat(700)).repeat(401)).unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        work_probe::set_store_cap(&root, 400);
+        let req = serde_json::from_value(serde_json::json!({
+            "id":"grep-cuts-capture", "command":"grep", "path":file, "pattern":"needle", "max_results":400,
+        })).unwrap();
+        let slot = crate::capture::Slot::new(1 << 20);
+        let _capture = crate::capture::enter(Some(slot.clone()));
+        let reply = handle_grep(&req, &ctx);
+        assert!(reply.success, "{reply:?}");
+        let facts = grep_facts(&slot);
+        assert_eq!(facts.cut_reasons, ["bytes", "store_cap", "line_clipped"]);
+        assert!(!facts.complete);
+        assert_eq!(facts.total_hits, 401);
+        assert!(facts.shown_hits > 0 && facts.shown_hits < 400);
+        assert_eq!(
+            facts.files[0].body["hits"].as_array().unwrap().len(),
+            facts.shown_hits
+        );
+    }
+
+    #[test]
+    fn grep_window_capture_does_not_change_the_aft_search_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let line = format!("{}needle{}", "é".repeat(800), "中".repeat(700));
+        std::fs::write(root.join("wide.txt"), format!("{line}\n")).unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root),
+                ..Default::default()
+            },
+        );
+        ctx.update_config(|config| config.indexes.trigram = false);
+        let req = serde_json::from_value(serde_json::json!({
+            "id":"aft-search-window", "command":"aft_search", "pattern":"needle",
+        }))
+        .unwrap();
+        let baseline = crate::commands::semantic_search::handle_semantic_search(&req, &ctx);
+        assert!(baseline.success, "{baseline:?}");
+        assert_eq!(baseline.data["result_count"], 1);
+        assert_eq!(baseline.data["results"][0]["match_text"], "needle");
+        assert!(baseline.data["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("wide.txt\n1: é"));
+        let slot = crate::capture::Slot::new(1 << 20);
+        let _capture = crate::capture::enter(Some(slot));
+        let reply = crate::commands::semantic_search::handle_semantic_search(&req, &ctx);
+        assert_eq!(
+            serde_json::to_vec(&baseline).unwrap(),
+            serde_json::to_vec(&reply).unwrap()
+        );
+    }
+
+    #[test]
+    fn grep_does_not_flag_a_short_line_that_ends_in_the_truncation_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("literal.txt");
+        let line = "a literal needle… [line truncated]";
+        std::fs::write(&file, format!("{line}\n")).unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root),
+                ..Default::default()
+            },
+        );
+        let req = serde_json::from_value(serde_json::json!({
+            "id": "literal-marker", "command": "grep", "pattern": "needle", "path": file,
+        }))
+        .unwrap();
+        let response = handle_grep(&req, &ctx);
+        assert!(response.success, "{:?}", response.data);
+        let row = &response.data["matches"][0];
+        assert_eq!(row["line_text"], line);
+        assert_eq!(response.data["lines_truncated"], 0);
+        assert!(row.get("line_truncated").is_none());
+        assert!(row.get("line_window").is_none());
     }
 
     #[test]
@@ -2612,7 +3205,7 @@ mod tests {
             for row in &rows {
                 let (start, end) = spans[&row.line];
                 assert_eq!(
-                    windows[&row.line],
+                    windows[&row.line].text,
                     windowed_line(&bytes[start..end], column),
                     "line {} column {column}",
                     row.line
@@ -2670,7 +3263,10 @@ mod tests {
         files[8].kind.content = ContentKind::Capture;
         files[8].kind.marker = Some(".log");
         let indexes: Vec<usize> = (0..files.len()).collect();
-        let rows = counted_entries(&indexes, &files, &root());
+        let rows: Vec<_> = counted_entries(&indexes, &files, &root(), false)
+            .into_iter()
+            .map(|row| row.text)
+            .collect();
         assert_eq!(rows.len(), COUNTED_ENTRIES_LISTED + 1, "{rows:?}");
         assert!(rows[0].ends_with(": 1 line (JSON data)"), "{rows:?}");
         assert_eq!(

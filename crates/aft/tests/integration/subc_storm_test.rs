@@ -29,6 +29,7 @@ use subc_transport::{read_frame, write_frame};
 use tokio::sync::mpsc;
 
 use super::subc_bridge_test::{self, FakeDaemonInput};
+use crate::test_helpers::{hold_bash_until_release_command, ReleaseOnDrop};
 
 // Latency bounds are production-headroom assertions calibrated for RELEASE
 // builds (the daemon ships release; the release-profile storm suite passes
@@ -535,9 +536,8 @@ fn configure_sleep_delay(req: &RawRequest) -> Option<Duration> {
 fn max_paths_single_event() {
     subc_bridge_test::run_subc_bridge_test_with_dispatch(
         "max_paths_single_event",
-        // Windows CI runs the integration binary up to 5x slower under
-        // contention (memory 6987); the watchdog is a hang backstop, not a
-        // performance bound, so keep it generous.
+        // The driver watchdog covers the whole scenario. Separate assertions
+        // bound the watcher event and the interactive read.
         Duration::from_secs(120),
         drive_max_paths_single_event,
         |_, _, _| {},
@@ -643,17 +643,34 @@ async fn drive_max_paths_single_event_with_report(input: FakeDaemonInput) {
     drive_max_paths_single_event_inner(input, true).await;
 }
 
-async fn drive_max_paths_single_event_inner(input: FakeDaemonInput, report: bool) {
+async fn drive_max_paths_single_event_inner(input: FakeDaemonInput, benchmark: bool) {
+    let setup_started = Instant::now();
+    let phase = |label| {
+        eprintln!(
+            "max_paths_single_event: {label} at {:?}",
+            setup_started.elapsed()
+        );
+    };
     let session = subc_bridge_test::open_fake_daemon_session(input).await;
+    phase("session open");
     let root = session.root1.clone();
     prepare_storm_root(&root);
     let paths = (0..WATCHER_DISPATCH_PATH_CAP)
         .map(|index| format!("src/max_path_{index:04}.rs"))
         .collect::<Vec<_>>();
+    let updated_samples = [0, paths.len() / 2, paths.len() - 1];
+    // Seed only the files whose updates the test checks. All paths will exist
+    // when the event is sent. Committing and building the initial search index
+    // for the whole batch adds filesystem work before the watcher is exercised.
+    // The opt-in benchmark still updates an existing file for every path.
     for (index, path) in paths.iter().enumerate() {
-        write_storm_file(&root.join(path), &format!("max_old_{index:04}"));
+        if benchmark || updated_samples.contains(&index) {
+            write_storm_file(&root.join(path), &format!("max_old_{index:04}"));
+        }
     }
+    phase("seed files written");
     init_git(&root);
+    phase("git fixture committed");
 
     let (tx, mut rx) = start_io(session.stream);
     let mut corr = 30_000_u64;
@@ -666,9 +683,11 @@ async fn drive_max_paths_single_event_inner(input: FakeDaemonInput, report: bool
         "max-paths",
     )
     .await;
+    phase("search root ready");
     for (index, path) in paths.iter().enumerate() {
         write_storm_file(&root.join(path), &format!("max_new_{index:04}"));
     }
+    phase("batch files written; injecting event");
 
     corr += 1;
     let started = Instant::now();
@@ -680,6 +699,7 @@ async fn drive_max_paths_single_event_inner(input: FakeDaemonInput, report: bool
         json!({ "events": [{ "paths": paths }] }),
     );
     let injected = expect_tool_response(&mut rx, corr, TOOL_BOUND).await;
+    phase("event acknowledged");
     assert_eq!(injected.get("events").and_then(Value::as_u64), Some(1));
     assert_eq!(
         injected.get("paths").and_then(Value::as_u64),
@@ -697,12 +717,14 @@ async fn drive_max_paths_single_event_inner(input: FakeDaemonInput, report: bool
     );
     expect_tool_response(&mut rx, corr, WATCHER_SLICE_READ_BOUND).await;
     let read_elapsed = read_started.elapsed();
+    phase("interactive read completed");
     assert!(
         read_elapsed <= WATCHER_SLICE_READ_BOUND,
         "read queued during watcher drain took {read_elapsed:?}"
     );
 
     wait_for_watcher_empty(&tx, &mut rx, &mut corr).await;
+    phase("watcher drained");
     let slices_after = watcher_progress(&tx, &mut rx, &mut corr)
         .await
         .get("slices")
@@ -713,15 +735,17 @@ async fn drive_max_paths_single_event_inner(input: FakeDaemonInput, report: bool
         slice_count, 1,
         "1,024 paths must fit one 2,048-path watcher slice"
     );
-    for marker in ["max_new_0000", "max_new_0512", "max_new_1023"] {
-        wait_for_grep_total(&tx, &mut rx, &mut corr, marker, 1).await;
+    for index in updated_samples {
+        let marker = format!("max_new_{index:04}");
+        wait_for_grep_total(&tx, &mut rx, &mut corr, &marker, 1).await;
     }
     let elapsed = started.elapsed();
+    phase("sampled edits searchable");
     assert!(
         elapsed <= WATCHER_SINGLE_EVENT_BOUND,
         "1,024-path watcher event took {elapsed:?}; mid-drain read took {read_elapsed:?}"
     );
-    if report {
+    if benchmark {
         eprintln!(
             "max_paths_single_event: slices={slice_count} total={elapsed:?} mid_drain_read={read_elapsed:?}"
         );
@@ -1162,7 +1186,7 @@ fn subc_storm_slow_config_read_does_not_delay_bind_ack() {
 fn subc_storm_detach_rebind_replays_completion_and_preserves_bash_task() {
     subc_bridge_test::run_subc_bridge_test_with_dispatch_and_lifecycle_probe(
         "subc_storm_detach_rebind_replays_completion_and_preserves_bash_task",
-        Duration::from_secs(45),
+        Duration::from_secs(120),
         drive_detach_rebind_daemon,
         |_, _, _| {},
         storm_dispatch,
@@ -1251,7 +1275,7 @@ async fn drive_egress_measurement_daemon(input: FakeDaemonInput, config: EgressM
     let mut push_frames = 0usize;
     let deadline = Instant::now() + Duration::from_secs(150);
     while !pending.is_empty() && Instant::now() < deadline {
-        let Some(frame) = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut stream))
+        let Some(frame) = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut stream))
             .await
             .expect("egress measurement read timeout")
             .expect("egress measurement frame read")
@@ -1728,6 +1752,13 @@ async fn drive_detach_rebind_daemon(input: FakeDaemonInput) {
     let _detach_delay = EnvGuard::set("AFT_TEST_SUBC_ROUTE_DETACH_DELAY_MS", "200");
     let session = subc_bridge_test::open_fake_daemon_session(input).await;
     let root = session.root1.clone();
+    let gate = tempfile::tempdir().expect("detach/rebind bash gate");
+    let release = ReleaseOnDrop::new(gate.path().join("release"));
+    let command = hold_bash_until_release_command(
+        &gate.path().join("started"),
+        &release.0,
+        "storm-task-done",
+    );
     let state = Arc::clone(&session.state);
     let executor = Arc::clone(&session.executor);
     let mut lifecycle_events = session
@@ -1754,7 +1785,7 @@ async fn drive_detach_rebind_daemon(input: FakeDaemonInput) {
         1,
         corr,
         "bash",
-        json!({ "command": "sleep 1; printf storm-task-done", "background": true, "timeout": 10_000 }),
+        json!({ "command": command, "background": true }),
     );
     let launch = expect_tool_response_or_watchdog(&mut rx, corr).await;
     let task_id = launch["task_id"].as_str().expect("task_id").to_string();
@@ -1810,6 +1841,8 @@ async fn drive_detach_rebind_daemon(input: FakeDaemonInput) {
     )
     .await;
 
+    // Keep the command alive through detach and rebind, then let it finish.
+    drop(release);
     wait_for_registered_bash_task(&executor, &root, &task_id, SESSION).await;
     send_goodbye_and_wait(&tx).await;
 }
@@ -2070,29 +2103,23 @@ async fn watcher_progress(
     expect_tool_response(rx, *corr, TOOL_BOUND).await
 }
 
-async fn watcher_pending(
-    tx: &mpsc::UnboundedSender<Frame>,
-    rx: &mut mpsc::UnboundedReceiver<Frame>,
-    corr: &mut u64,
-) -> usize {
-    watcher_progress(tx, rx, corr)
-        .await
-        .get("pending")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize
-}
-
 async fn wait_for_watcher_empty(
     tx: &mpsc::UnboundedSender<Frame>,
     rx: &mut mpsc::UnboundedReceiver<Frame>,
     corr: &mut u64,
 ) {
     let deadline = Instant::now() + CONCURRENCY_SCENARIO_BOUND;
+    let mut initial_progress = None;
     loop {
-        if watcher_pending(tx, rx, corr).await == 0 {
+        let progress = watcher_progress(tx, rx, corr).await;
+        if progress.get("pending").and_then(Value::as_u64).unwrap_or(0) == 0 {
             return;
         }
-        assert!(Instant::now() < deadline, "watcher backlog did not drain");
+        let initial = initial_progress.get_or_insert_with(|| progress.clone());
+        assert!(
+            Instant::now() < deadline,
+            "watcher backlog did not drain: first poll {initial}, last poll {progress}"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -3059,6 +3086,10 @@ async fn wait_for_registered_bash_task(
                 snapshot.exit_code,
                 Some(0),
                 "detached background task should preserve its successful exit: {snapshot:?}"
+            );
+            assert!(
+                snapshot.output_preview.contains("storm-task-done"),
+                "{snapshot:?}"
             );
             return;
         }

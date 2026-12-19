@@ -7,13 +7,15 @@
   "experimental_bash_background": true,
   "experimental_bash_compress": true,
   "experimental_bash_rewrite": true,
+  "file_access": {
+    "outside_project": "refuse"
+  },
   "hashline_enabled": true,
   "indexes": {
     "callgraph": true,
     "semantic": true,
     "trigram": true
   },
-  "restrict_to_project_root": true,
   "sandbox": {
     "profile": {
       "head": "strict",
@@ -24,7 +26,7 @@
     ]
   },
   "semantic": {
-    "api_key_env": "USER_KEY",
+    "api_key": "{env:AFT_CONFIG_PARITY_PROVIDER_KEY}",
     "backend": "ollama",
     "base_url": "http://localhost:11434"
   }

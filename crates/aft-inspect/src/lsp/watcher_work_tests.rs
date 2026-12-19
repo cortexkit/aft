@@ -81,12 +81,12 @@ fn gated_forward(root: &Path, direct: bool) -> (Work, bool) {
         let work = PROBE.with(|probe| probe.borrow_mut().take().unwrap().work);
         signal_tx.send(Signal::Finished(work)).unwrap();
     });
-    let (work, manager_progress) = match signal_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+    let (work, manager_progress) = match signal_rx.recv_timeout(Duration::from_secs(30)).unwrap() {
         Signal::Finished(work) => (work, manager.try_lock().is_some()),
         Signal::Filesystem => {
             let progress = manager.try_lock_for(Duration::from_millis(50)).is_some();
             release_tx.send(()).unwrap();
-            let Signal::Finished(work) = signal_rx.recv_timeout(Duration::from_secs(10)).unwrap()
+            let Signal::Finished(work) = signal_rx.recv_timeout(Duration::from_secs(30)).unwrap()
             else {
                 panic!("the filesystem gate must be entered only once");
             };

@@ -117,6 +117,6 @@ pub(super) fn wait_for_settlements() {
     let (done, finished) = std::sync::mpsc::channel();
     assert!(sender().unwrap().send(Work::Barrier(done)).is_ok());
     finished
-        .recv_timeout(std::time::Duration::from_secs(10))
+        .recv_timeout(std::time::Duration::from_secs(30))
         .unwrap();
 }

@@ -1,0 +1,75 @@
+name: Configure Windows CI pagefile
+description: Increase the live commit limit on GitHub-hosted Windows runners before running Cargo
+runs:
+  using: composite
+  steps:
+    - name: Raise Windows commit limit
+      if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+          throw 'Page-file setup is restricted to disposable GitHub-hosted Windows runners'
+        }
+
+        # Use the local volume with the most free space and leave room for build outputs.
+        $size = 32GB
+        $disk = Get-CimInstance Win32_LogicalDisk -Filter 'DriveType = 3' |
+          Sort-Object FreeSpace -Descending | Select-Object -First 1
+        if ($null -eq $disk -or $disk.FreeSpace -lt ($size + 14GB)) {
+          throw 'No fixed drive has 32 GiB for paging plus 14 GiB for build outputs'
+        }
+        $path = "$($disk.DeviceID)\aft-ci-pagefile.sys"
+        $before = (Get-CimInstance Win32_PerfRawData_PerfOS_Memory).CommitLimit
+        if (-not $before) { throw 'Cannot read the Windows commit limit' }
+
+        # Windows applies pagefile settings made through its management interface at reboot.
+        # Create a live pagefile so Cargo can use the extra commit space in this job.
+        Add-Type -TypeDefinition @'
+        using System;
+        using System.Runtime.InteropServices;
+
+        public static class AftCiPagingFile {
+            [StructLayout(LayoutKind.Sequential)]
+            private struct UnicodeString {
+                public ushort Length, MaximumLength;
+                public IntPtr Buffer;
+            }
+
+            [DllImport("ntdll.dll")]
+            private static extern int RtlAdjustPrivilege(uint privilege, byte enable, byte thread, out byte previous);
+            [DllImport("ntdll.dll")]
+            private static extern void RtlInitUnicodeString(out UnicodeString name, IntPtr path);
+            [DllImport("ntdll.dll")]
+            private static extern int NtCreatePagingFile(ref UnicodeString name, ref long minimum, ref long maximum, uint flags);
+
+            public static void Create(string path, long size) {
+                const uint SeCreatePagefilePrivilege = 15;
+                int status = RtlAdjustPrivilege(SeCreatePagefilePrivilege, 1, 0, out byte previous);
+                if (status < 0) throw new InvalidOperationException($"Enable page-file privilege: NTSTATUS 0x{status:X8}");
+                IntPtr buffer = IntPtr.Zero;
+                try {
+                    buffer = Marshal.StringToHGlobalUni(@"\??\" + path);
+                    RtlInitUnicodeString(out UnicodeString name, buffer);
+                    long maximum = size;
+                    status = NtCreatePagingFile(ref name, ref size, ref maximum, 0);
+                    if (status < 0) throw new InvalidOperationException($"Create page file {path}: NTSTATUS 0x{status:X8}");
+                } finally {
+                    Marshal.FreeHGlobal(buffer);
+                    RtlAdjustPrivilege(SeCreatePagefilePrivilege, previous, 0, out _);
+                }
+            }
+        }
+        '@
+        [AftCiPagingFile]::Create($path, $size)
+
+        # Verify the running OS actually gained commit space before starting Cargo.
+        for ($attempt = 0; $attempt -lt 5; $attempt++) {
+          $after = (Get-CimInstance Win32_PerfRawData_PerfOS_Memory).CommitLimit
+          if ($after -ge ($before + 31GB)) { break }
+          Start-Sleep -Seconds 1
+        }
+        if ($after -lt ($before + 31GB)) {
+          throw "Paging file did not raise the live commit limit: $before -> $after bytes"
+        }
+        Write-Host ('32 GiB paging file at {0}; commit limit {1:N1} -> {2:N1} GiB' -f $path, ($before / 1GB), ($after / 1GB))

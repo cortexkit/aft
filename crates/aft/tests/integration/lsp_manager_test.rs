@@ -710,9 +710,13 @@ fn inspect_initialize_timeout_releases_reservation_and_allows_retry() {
         .lock()
         .override_binary(ServerKind::Rust, fake_server_path());
     let initialize_log = temp.path().join("initialize-requests");
+    // The fake server never answers its first initialize, so this handshake
+    // always expires. Give the server long enough to start and read the
+    // request first: a slow Windows runner can take longer than a few hundred
+    // milliseconds just to start the process.
     manager
         .lock()
-        .set_extra_env("AFT_TEST_LSP_INITIALIZE_TIMEOUT_MS", "350");
+        .set_extra_env("AFT_TEST_LSP_INITIALIZE_TIMEOUT_MS", "5000");
     manager.lock().set_extra_env(
         "AFT_FAKE_LSP_INITIALIZATION_LOG",
         &initialize_log.display().to_string(),
@@ -728,7 +732,7 @@ fn inspect_initialize_timeout_releases_reservation_and_allows_retry() {
     let deadline = Instant::now() + Duration::from_millis(80);
     let outcome = start_applicable_server_unlocked(&manager, &snapshot, &key, &config, deadline);
     assert_eq!(outcome.deadline_exceeded, Some(key.clone()));
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(30);
     while Instant::now() < until
         && (!registry.pids().is_empty() || !temp.path().join("init-attempted").exists())
     {
@@ -1131,11 +1135,11 @@ fn shutdown_taken_clients_shares_deadline_across_roots_and_reaps_every_server() 
     assert_eq!(outcome.forced, 6);
     for pid in pids {
         let deadline = Instant::now() + Duration::from_secs(30);
-        while aft::bash_background::process::is_process_alive(pid) && Instant::now() < deadline {
+        while aft_inspect::process::is_process_alive(pid) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            !aft::bash_background::process::is_process_alive(pid),
+            !aft_inspect::process::is_process_alive(pid),
             "orphaned pid {pid}"
         );
     }
@@ -1171,11 +1175,11 @@ fn shutdown_all_bounds_unresponsive_servers_and_reaps_them() {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     for pid in pids {
-        while aft::bash_background::process::is_process_alive(pid) && Instant::now() < deadline {
+        while aft_inspect::process::is_process_alive(pid) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            !aft::bash_background::process::is_process_alive(pid),
+            !aft_inspect::process::is_process_alive(pid),
             "timed-out LSP pid {pid} must be terminated"
         );
     }
@@ -1211,13 +1215,16 @@ fn shutdown_all_force_kills_servers_ignoring_sigterm_within_the_budget_with_dela
     let pids = registry.pids();
     assert_eq!(pids.len(), 6, "each fixture must have its own LSP child");
 
-    let started = Instant::now();
     let outcome = manager.shutdown_all();
-    let elapsed = started.elapsed();
-    eprintln!("delayed-exit shutdown: {outcome:?} wall={elapsed:?}");
+    eprintln!("delayed-exit shutdown: {outcome:?}");
+    // shutdown_deadline_does_not_wait_for_registry_cleanup in child_registry.rs
+    // checks the exact 1.2 s dispatch and 1.5 s reap deadlines. The elapsed
+    // time here also includes scheduling delays for the caller and real reap workers.
+    let scheduling_allowance = Duration::from_millis(500);
     assert!(
-        elapsed <= LSP_SHUTDOWN_ALL_BUDGET + Duration::from_millis(150),
-        "LSP shutdown ran past its {LSP_SHUTDOWN_ALL_BUDGET:?} ceiling: {outcome:?} wall={elapsed:?}"
+        outcome.elapsed <= LSP_SHUTDOWN_ALL_BUDGET + scheduling_allowance,
+        "LSP shutdown exceeded the {LSP_SHUTDOWN_ALL_BUDGET:?} budget plus \
+         {scheduling_allowance:?} scheduling allowance: {outcome:?}"
     );
     assert_eq!(outcome.graceful, 0, "{outcome:?}");
     assert_eq!(outcome.forced, 6, "{outcome:?}");
@@ -1227,11 +1234,11 @@ fn shutdown_all_force_kills_servers_ignoring_sigterm_within_the_budget_with_dela
     // every server is gone shortly after, long before its 30 s linger ends.
     let deadline = Instant::now() + Duration::from_secs(2);
     for pid in pids {
-        while aft::bash_background::process::is_process_alive(pid) && Instant::now() < deadline {
+        while aft_inspect::process::is_process_alive(pid) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            !aft::bash_background::process::is_process_alive(pid),
+            !aft_inspect::process::is_process_alive(pid),
             "LSP pid {pid} ignored SIGTERM and survived the shutdown ({outcome:?})"
         );
     }
@@ -1360,6 +1367,181 @@ fn test_custom_server_env_and_initialization_options_reach_spawned_server() {
         initialized["initializationOptions"]["nested"]["enabled"],
         true
     );
+}
+
+#[test]
+fn sourcekit_scratch_path_is_per_checkout_and_outside_workspace() {
+    let temp_dir = tempdir().unwrap();
+    let first_root = temp_dir.path().join("first-workspace");
+    let second_root = temp_dir.path().join("second-workspace");
+    let first_source = swift_fixture(&first_root);
+    let second_source = swift_fixture(&second_root);
+    let log = temp_dir.path().join("sourcekit-initialization.jsonl");
+    let cache_parent = temp_dir.path().join("cache");
+    fs::create_dir(&cache_parent).unwrap();
+    let mut config = Config {
+        storage_dir: Some(temp_dir.path().join("storage")),
+        cache_dir: Some(cache_parent),
+        ..Config::default()
+    };
+    let warning = aft::root_cache::prepare_cache_root_for_test(&mut config);
+    assert!(warning.is_none(), "cache root not enrolled: {warning:?}");
+    let cache_parent = config.cache_dir.clone().unwrap();
+    let mut manager = LspManager::new();
+    manager.override_binary(ServerKind::SourceKit, fake_server_path());
+    manager.set_extra_env(
+        "AFT_FAKE_LSP_INITIALIZATION_LOG",
+        &log.display().to_string(),
+    );
+
+    for source in [&first_source, &second_source] {
+        let outcomes = crate::test_helpers::settled_lsp(&mut manager, |startup_manager| {
+            startup_manager.ensure_server_for_file_detailed(source, &config)
+        });
+        assert_eq!(outcomes.successful.len(), 1, "outcomes: {outcomes:?}");
+    }
+
+    let requests = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(requests.len(), 2);
+    let scratch_paths = requests
+        .iter()
+        .map(|request| {
+            PathBuf::from(
+                request["swiftPM"]["scratchPath"]
+                    .as_str()
+                    .expect("SourceKit scratch path must be a string"),
+            )
+        })
+        .collect::<Vec<_>>();
+    for (root, scratch) in [
+        (&first_root, &scratch_paths[0]),
+        (&second_root, &scratch_paths[1]),
+    ] {
+        assert!(
+            !scratch.starts_with(root),
+            "scratch path is inside the checkout: {scratch:?}"
+        );
+        let expected = cache_parent
+            .join("aft")
+            .join("inspect")
+            .join(aft::path_identity::project_scope_key(root))
+            .join("sourcekit-lsp");
+        assert_eq!(scratch.parent(), Some(expected.as_path()));
+        assert!(scratch
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("toolchain-")));
+    }
+    assert_ne!(scratch_paths[0], scratch_paths[1]);
+}
+
+#[test]
+fn sourcekit_refuses_a_replaced_cache_root_before_spawn() {
+    let temp_dir = tempdir().unwrap();
+    let root = temp_dir.path().join("workspace");
+    let source = swift_fixture(&root);
+    let log = temp_dir.path().join("sourcekit-initialization.jsonl");
+    let cache_parent = temp_dir.path().join("cache-volume");
+    fs::create_dir(&cache_parent).unwrap();
+    let mut config = Config {
+        storage_dir: Some(temp_dir.path().join("storage")),
+        cache_dir: Some(cache_parent.clone()),
+        ..Config::default()
+    };
+    let warning = aft::root_cache::prepare_cache_root_for_test(&mut config);
+    assert!(warning.is_none(), "cache root not enrolled: {warning:?}");
+    // Release the lease before replacing the volume so this also runs on Windows.
+    config.cache_lease = None;
+    fs::remove_dir_all(&cache_parent).unwrap();
+    fs::create_dir(&cache_parent).unwrap();
+
+    let mut manager = LspManager::new();
+    manager.override_binary(ServerKind::SourceKit, fake_server_path());
+    manager.set_extra_env(
+        "AFT_FAKE_LSP_INITIALIZATION_LOG",
+        &log.display().to_string(),
+    );
+    let outcomes = crate::test_helpers::settled_lsp(&mut manager, |startup_manager| {
+        startup_manager.ensure_server_for_file_detailed(&source, &config)
+    });
+
+    assert!(outcomes.successful.is_empty(), "outcomes: {outcomes:?}");
+    let Some(ServerAttemptResult::SpawnFailed { reason, .. }) =
+        outcomes.attempts.first().map(|attempt| &attempt.result)
+    else {
+        panic!("SourceKit was not refused before spawning: {outcomes:?}");
+    };
+    assert!(
+        reason.contains(aft::root_cache::CACHE_DIR_UNAVAILABLE),
+        "unexpected refusal: {reason}"
+    );
+    assert!(!log.exists(), "SourceKit received an initialize request");
+    assert_eq!(
+        fs::read_dir(&cache_parent).unwrap().count(),
+        0,
+        "the replacement cache volume was populated"
+    );
+}
+
+#[test]
+fn sourcekit_user_initialization_options_win() {
+    let temp_dir = tempdir().unwrap();
+    let root = temp_dir.path().join("workspace");
+    let source = swift_fixture(&root);
+    let override_scratch = temp_dir.path().join("user-sourcekit-scratch");
+    let log = temp_dir.path().join("sourcekit-initialization.jsonl");
+    let config = Config {
+        storage_dir: Some(temp_dir.path().join("storage")),
+        cache_dir: Some(temp_dir.path().join("cache")),
+        lsp_servers: vec![UserServerDef {
+            id: "sourcekit-lsp".to_string(),
+            extensions: Vec::new(),
+            binary: String::new(),
+            args: Vec::new(),
+            root_markers: Vec::new(),
+            env: HashMap::new(),
+            initialization_options: Some(json!({
+                "swiftPM": {
+                    "scratchPath": override_scratch.to_string_lossy(),
+                    "userSwiftPMSetting": true
+                },
+                "userTopLevelSetting": "kept"
+            })),
+            disabled: false,
+        }],
+        ..Config::default()
+    };
+    let mut manager = LspManager::new();
+    manager.override_binary(ServerKind::SourceKit, fake_server_path());
+    manager.set_extra_env(
+        "AFT_FAKE_LSP_INITIALIZATION_LOG",
+        &log.display().to_string(),
+    );
+
+    let outcomes = crate::test_helpers::settled_lsp(&mut manager, |startup_manager| {
+        startup_manager.ensure_server_for_file_detailed(&source, &config)
+    });
+    assert_eq!(outcomes.successful.len(), 1, "outcomes: {outcomes:?}");
+    let request =
+        serde_json::from_str::<Value>(fs::read_to_string(&log).unwrap().trim_end()).unwrap();
+    assert_eq!(
+        request["swiftPM"]["scratchPath"],
+        override_scratch.to_string_lossy().as_ref()
+    );
+    assert_eq!(request["swiftPM"]["userSwiftPMSetting"], true);
+    assert_eq!(request["userTopLevelSetting"], "kept");
+}
+
+fn swift_fixture(root: &std::path::Path) -> PathBuf {
+    let source = root.join("Sources/Example/Example.swift");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(root.join("Package.swift"), "// swift-tools-version: 5.9\n").unwrap();
+    fs::write(&source, "struct Example {}\n").unwrap();
+    source
 }
 
 #[test]
@@ -2028,7 +2210,7 @@ fn transient_handshake_timeout_is_retried_after_backoff_window() {
     assert_eq!(first.deadline_exceeded, None, "first start: {first:?}");
     let first_reason = first.failures[0].reason();
     assert!(
-        first_reason.starts_with("transient failure, will retry after 30s: "),
+        first_reason.starts_with("transient failure, will retry after 2s: "),
         "first reason: {first_reason}"
     );
     assert!(
@@ -2048,7 +2230,7 @@ fn transient_handshake_timeout_is_retried_after_backoff_window() {
     }
 
     // Inside the backoff window the cached failure is replayed: no spawn.
-    offset.fetch_add(29_000, Ordering::SeqCst);
+    offset.fetch_add(1_000, Ordering::SeqCst);
     let (_, inside_window) = start();
     assert!(inside_window.successful.is_empty(), "{inside_window:?}");
     assert_eq!(inside_window.failures.len(), 1, "{inside_window:?}");
@@ -2091,31 +2273,75 @@ fn transient_handshake_timeout_on_file_events_is_retried_after_backoff_window() 
     fs::create_dir_all(&pid_dir).unwrap();
     let (clock, offset) = movable_retry_clock();
     let mut manager = LspManager::new();
+    let registry = LspChildRegistry::new();
+    manager.set_child_registry(registry.clone());
     manager.override_binary(ServerKind::Rust, fake_server_path());
     manager.set_retry_clock(clock);
     manager.set_extra_env("AFT_TEST_LSP_INITIALIZE_TIMEOUT_MS", "300");
-    manager.set_extra_env(
-        "AFT_FAKE_LSP_INIT_NO_REPLY_ONCE",
-        &temp.path().join("init-stalled").display().to_string(),
-    );
-    manager.set_extra_env("AFT_FAKE_LSP_PID_DIR", &pid_dir.display().to_string());
+    // Every child started with this setting ignores `initialize`, so the first
+    // attempt always times out. A one-shot "stall only the first initialize"
+    // marker is not enough: on a loaded runner the first child can be killed
+    // at the 300 ms budget before it reads `initialize` and writes the marker,
+    // and then the retry is the child that stalls.
+    manager.set_extra_env("AFT_FAKE_LSP_INIT_NO_REPLY", "1");
 
     let first = crate::test_helpers::settled_lsp(&mut manager, |startup_manager| {
         startup_manager.ensure_server_for_file_detailed(&main_rs, &Config::default())
     });
     assert!(first.successful.is_empty(), "{first:?}");
-    assert_eq!(fake_server_spawns(&pid_dir), 1);
     let ServerAttemptResult::SpawnFailed { reason, .. } = &first.attempts[0].result else {
         panic!("expected a spawn failure: {first:?}");
     };
     assert!(
-        reason.starts_with("transient failure, will retry after 30s: "),
+        reason.starts_with("transient failure, will retry after 2s: "),
         "{reason}"
     );
+    assert!(
+        reason.contains("timed out waiting for 'initialize' response"),
+        "{reason}"
+    );
+    let tracked_pids = registry.pids();
+    assert!(
+        tracked_pids.is_empty(),
+        "timeout left PIDs tracked: {tracked_pids:?}"
+    );
+    // The parent-side reader knows the PID even if the child timed out before
+    // it could write a marker file.
+    let until = Instant::now() + Duration::from_secs(10);
+    let pid = loop {
+        if let Some(pid) = manager
+            .drain_events()
+            .events
+            .into_iter()
+            .find_map(|event| match event {
+                LspEvent::ServerExited { pid, .. } => Some(pid),
+                _ => None,
+            })
+        {
+            break pid;
+        }
+        assert!(
+            Instant::now() < until,
+            "no exit event for the timed-out server"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        !aft::bash_background::process::is_process_alive(pid),
+        "timeout left the first server alive at pid {pid}"
+    );
+    // The short timeout and the silent server only provoke the first failure.
+    // Later children answer `initialize` under the normal handshake budget, so
+    // a slow runner can't fail the retry a second time.
+    manager.set_extra_env("AFT_FAKE_LSP_INIT_NO_REPLY", "0");
+    manager.set_extra_env("AFT_TEST_LSP_INITIALIZE_TIMEOUT_MS", "0");
+    // Only count later spawns: the first child may be killed before it gets
+    // a chance to write its PID file.
+    manager.set_extra_env("AFT_FAKE_LSP_PID_DIR", &pid_dir.display().to_string());
 
     // Every file event inside the window replays the failure.
     for _ in 0..5 {
-        offset.fetch_add(5_000, Ordering::SeqCst);
+        offset.fetch_add(300, Ordering::SeqCst);
         let replay = crate::test_helpers::settled_lsp(&mut manager, |startup_manager| {
             startup_manager.ensure_server_for_file_detailed(&lib_rs, &Config::default())
         });
@@ -2123,15 +2349,15 @@ fn transient_handshake_timeout_on_file_events_is_retried_after_backoff_window() 
     }
     assert_eq!(
         fake_server_spawns(&pid_dir),
-        1,
+        0,
         "no spawn inside the window"
     );
 
-    offset.fetch_add(5_000, Ordering::SeqCst);
+    offset.fetch_add(500, Ordering::SeqCst);
     let retried = crate::test_helpers::settled_lsp(&mut manager, |startup_manager| {
         startup_manager.ensure_server_for_file_detailed(&main_rs, &Config::default())
     });
-    assert_eq!(fake_server_spawns(&pid_dir), 2, "{retried:?}");
+    assert_eq!(fake_server_spawns(&pid_dir), 1, "{retried:?}");
     assert_eq!(retried.successful.len(), 1, "{retried:?}");
     assert_eq!(manager.active_client_count(), 1);
     manager.shutdown_all();

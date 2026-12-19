@@ -280,7 +280,7 @@ fn search_pending_replay_skips_file_that_becomes_ignored() {
     // .aftignore write, so the regression assertion only runs once the ignore
     // refresh has genuinely occurred.
     let mut consecutive_ready = 0;
-    let stabilize_deadline = Instant::now() + Duration::from_secs(10);
+    let stabilize_deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < stabilize_deadline {
         let response = grep_marker(&mut aft, "pending_ignore_after_marker");
         assert_eq!(

@@ -70,11 +70,9 @@ fn assert_disabled(response: &Value, tool: &str, label: &str) {
     assert_eq!(response["success"], false, "{label}: {response:#}");
     assert_eq!(response["code"], "tool_disabled", "{label}: {response:#}");
     let message = response["message"].as_str().unwrap_or_default();
-    assert!(
-        message.starts_with(&format!("tool_disabled {tool}:"))
-            && message.contains(&format!("remove \"{tool}\" from `disabled_tools`"))
-            && message.contains("~/.config/cortexkit/aft.jsonc")
-            && message.contains("npx @cortexkit/aft setup"),
+    assert_eq!(
+        message,
+        format!("`{tool}` is disabled for this session. Use an available tool or ask the person to enable it and reconnect the session."),
         "{label}: refusal must name the tool and the fix: {response:#}"
     );
 }
@@ -102,6 +100,38 @@ fn write_file(root: &Path, name: &str) -> std::path::PathBuf {
     let path = root.join(name);
     std::fs::write(&path, "content\n").expect("write fixture file");
     path
+}
+
+#[test]
+fn standalone_retired_import_in_disabled_tools_keeps_configure_working() {
+    let mut f = fixture(Some(r#"{ "disabled_tools": ["aft_import"] }"#));
+    std::fs::create_dir_all(f.project.join(".cortexkit")).expect("create project config directory");
+    std::fs::write(
+        f.project.join(".cortexkit/aft.jsonc"),
+        r#"{ "disabled_tools": ["aft_delete", "aft_import"] }"#,
+    )
+    .expect("write project config");
+    reconfigure(&mut f, "project-config-with-retired-import");
+
+    write_file(&f.project, "kept.txt");
+    let read = tool_call(
+        &mut f.aft,
+        "read-kept-file",
+        "read",
+        json!({"path":"kept.txt"}),
+    );
+    assert_eq!(
+        read["success"], true,
+        "retired name must not affect read: {read:#}"
+    );
+    let delete = tool_call(
+        &mut f.aft,
+        "delete-kept-file",
+        "aft_delete",
+        json!({"files":["kept.txt"]}),
+    );
+    assert_disabled(&delete, "aft_delete", "active name in project config");
+    assert!(f.aft.shutdown().success());
 }
 
 #[test]

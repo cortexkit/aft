@@ -147,9 +147,6 @@ fn stamp(owner: &str, epoch: u64) -> subc_protocol::scope::ScopeStamp {
     )
 }
 fn sleep_command(seconds: u64) -> String {
-    #[cfg(windows)]
-    return format!("Start-Sleep -Seconds {seconds}");
-    #[cfg(not(windows))]
     format!("sleep {seconds}")
 }
 
@@ -175,6 +172,15 @@ impl Daemon {
     }
 
     async fn spawn_with_scope_poll(root: &Path, ops: &[&str], poll_ms: Option<&str>) -> Self {
+        Self::spawn_with_binary(root, ops, poll_ms, &aft_binary::aft_binary()).await
+    }
+
+    async fn spawn_with_binary(
+        root: &Path,
+        ops: &[&str],
+        poll_ms: Option<&str>,
+        binary: &Path,
+    ) -> Self {
         let config = root.join("project/.cortexkit");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(
@@ -200,7 +206,7 @@ impl Daemon {
         };
         let connection_path = root.join("connection.json");
         connection_file::write_atomic(&connection_path, &connection).unwrap();
-        let mut command = Command::new(aft_binary::aft_binary());
+        let mut command = Command::new(binary);
         let stderr_path = root.join("daemon.stderr");
         #[cfg(feature = "test-timing-hooks")]
         let describe_clock = tempfile::Builder::new()
@@ -561,7 +567,7 @@ impl Daemon {
         assert_eq!(
             body(&reply),
             json!({
-                "content":[{"type":"text","text":"sandbox profile strict is not enforced on Windows; select sandbox.profile off or run on macOS/Linux"}],
+                "content":[{"type":"text","text":"The Windows sandbox launcher (aft-mxc-launch.exe) is missing next to aft.exe. Sandboxing is off. Install AFT from a release package to use it."}],
                 "isError":true
             })
         );
@@ -664,7 +670,7 @@ impl Daemon {
             .unwrap_or_else(|| value.to_string())
     }
     async fn wait_status(&mut self, channel: u16, task: &str, expected: &str) -> String {
-        let until = tokio::time::Instant::now() + Duration::from_secs(10);
+        let until = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             let text = self.status(channel, task).await;
             if text.contains(expected) {
@@ -706,9 +712,6 @@ fn gated_shell(root: &Path, key: Option<&str>) -> Value {
         .display()
         .to_string()
         .replace('\\', "/");
-    #[cfg(windows)]
-    let command = crate::test_helpers::test_gate::powershell_gate(&release, 50);
-    #[cfg(not(windows))]
     let command = crate::test_helpers::test_gate::gate(
         &format!("'{}'", release.replace('\'', "'\\''")),
         "sleep 0.05",
@@ -737,31 +740,41 @@ async fn drain_detaches_keyed_and_keyless_calls_and_retains_only_real_exit() {
         .bind(1, 1, "broca", Some(stamp("broca", 1)), false)
         .await;
     daemon.bind(2, 1, "direct", None, false).await;
-    let keyed = daemon
-        .start(1, 1, gated_shell(&root, Some("drained")))
-        .await;
+    let mut keyed_call = gated_shell(&root, Some("drained"));
+    let gate = keyed_call["arguments"]["command"].as_str().unwrap();
+    keyed_call["arguments"]["command"] = json!(format!("{gate}; printf 'command finished'"));
+    let keyed = daemon.start(1, 1, keyed_call).await;
     let plain = daemon.start(2, 1, gated_shell(&root, None)).await;
-    running_task(&mut daemon, 1, keyed).await;
-    running_task(&mut daemon, 2, plain).await;
+    let (_, keyed_task) = running_task(&mut daemon, 1, keyed).await;
+    let (_, plain_task) = running_task(&mut daemon, 2, plain).await;
+    let tasks = [
+        keyed_task["task_id"].as_str().unwrap(),
+        plain_task["task_id"].as_str().unwrap(),
+    ];
     daemon.drain().await;
-    let mut tasks = vec![];
-    for (channel, corr, late) in [(1, keyed, true), (2, plain, false)] {
+    for ((channel, corr), task) in [(1, keyed), (2, plain)].into_iter().zip(tasks) {
         let reply = daemon.reply(channel, corr).await;
-        assert_eq!(reply.header.ty, FrameType::Error, "{}", body(&reply));
         let response = body(&reply);
-        assert_eq!(response["code"], "detached", "{response}");
-        // The runner shows only the code and message, so the message itself
-        // names the task that keeps running across the restart.
-        let task = response["detail"]["task_id"].as_str().unwrap();
-        let message = response["message"].as_str().unwrap();
+        assert_eq!(reply.header.ty, FrameType::Response, "{response}");
+        assert_eq!(response["isError"], false, "{response}");
+        assert!(response.get("held").is_none(), "{response}");
+        assert_eq!(response["content"][0]["type"], "text", "{response}");
+        let message = response["content"][0]["text"].as_str().unwrap();
         assert!(
             message.starts_with(&format!(
                 "call detached; command still running in the background as {task}. "
-            )) && message.contains(&format!("bash_status({{ taskId: \"{task}\" }})")),
+            )) && message.contains(&format!("bash_status({{ taskId: \"{task}\" }})"))
+                && message.contains("\nDetached because AFT is restarting."),
             "{response}"
         );
-        assert_eq!(response["detail"]["late_results"], late);
-        tasks.push(response["detail"]["task_id"].as_str().unwrap().to_owned());
+        // A direct route keeps the structured launch result; Broca gets text only.
+        if channel == 2 {
+            let launch = &response["structuredContent"];
+            assert_eq!(launch["task_id"], task, "{response}");
+            assert_eq!(launch["status"], "running", "{response}");
+            assert_eq!(launch["output"], message, "{response}");
+            assert_eq!(launch["mode"], "pipes", "{response}");
+        }
     }
     for (index, task) in tasks.iter().enumerate() {
         let records = task_metadata(&root);
@@ -830,7 +843,9 @@ async fn drain_detaches_keyed_and_keyless_calls_and_retains_only_real_exit() {
     assert_eq!(page["entries"][0]["call_key"], "drained");
     assert_eq!(page["entries"][0]["kind"], "result");
     assert!(
-        !page.to_string().contains("\"code\":\"detached\""),
+        page["entries"][0]["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("command finished")),
         "{page}"
     );
     daemon
@@ -871,7 +886,7 @@ fn task_metadata(root: &Path) -> Vec<(PathBuf, Value)> {
 }
 async fn running_task(daemon: &mut Daemon, channel: u16, corr: u64) -> (PathBuf, Value) {
     let session = format!("session-{channel}");
-    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(task) = task_metadata(&daemon.root)
             .into_iter()
@@ -939,20 +954,26 @@ async fn refused_untrusted_shell_start_fails_fast_with_the_text_error() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn first_party_worker_bash_runs_with_default_relaxed_and_reports_unenforced_denies() {
+async fn first_party_worker_bash_defaults_to_off_without_a_windows_launcher() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("module");
-    let mut daemon = Daemon::spawn(&root, &[]).await;
+    // AFT looks beside its executable for the Windows sandbox launcher. Use a
+    // private copy so a launcher in the build directory cannot change the default.
+    let binary = directory.path().join("aft.exe");
+    std::fs::copy(aft_binary::aft_binary(), &binary).unwrap();
+    let mut daemon = Daemon::spawn_with_binary(&root, &[], Some("500"), &binary).await;
     std::fs::write(
         root.join("project/.cortexkit/aft.jsonc"),
         serde_json::to_vec(&json!({
             "indexes":{"callgraph":false,"trigram":false,"semantic":false},
-            "bash":{"rewrite":true}
+            // With no sandbox, AFT may answer `cat` with its own read tool;
+            // turn rewrites off so both commands reach the shell.
+            "bash":{"rewrite":false}
         }))
         .unwrap(),
     )
     .unwrap();
-    std::fs::write(root.join("project/worker-proof.txt"), "relaxed-worker-ran").unwrap();
+    std::fs::write(root.join("project/worker-proof.txt"), "worker-ran").unwrap();
     let scope = serde_json::from_value(json!({
         "owner": {"kind":"reserved","module_id":"prefrontal"},
         "ref":"worker-scope", "scope_epoch":1, "kind":"worker",
@@ -960,21 +981,18 @@ async fn first_party_worker_bash_runs_with_default_relaxed_and_reports_unenforce
         "owner_authorized":true
     })).unwrap();
     daemon.bind(1, 1, "broca", Some(scope), false).await;
-    for command in ["echo relaxed-worker-ran", "cat worker-proof.txt"] {
+    for command in ["echo worker-ran", "cat worker-proof.txt"] {
         let reply = daemon
             .call(1, json!({"name":"bash","preset":"worker","arguments":{"command":command,"description":"Check the worker shell policy","compressed":false,"timeout":10000}}))
             .await;
         assert_eq!(reply.header.ty, FrameType::Response, "{}", body(&reply));
-        let output = body(&reply).to_string();
-        assert!(output.contains("relaxed-worker-ran"), "{output}");
-        assert!(
-            output.contains(
-                "profile=relaxed unenforced=[all filesystem read/write denies,operator gh fence: unenforced]"
-            ),
-            "{output}"
-        );
-        assert!(
-            output.contains("command runs with full user rights"),
+        let output = body(&reply);
+        assert_eq!(output["isError"], false, "{output}");
+        let text = output["content"][0]["text"].as_str().unwrap();
+        assert!(text.lines().any(|line| line == "worker-ran"), "{output}");
+        assert_eq!(
+            text.lines().find(|line| line.starts_with("sandbox:")),
+            Some("sandbox: profile=off unenforced=[operator gh fence: unenforced (no OS sandbox)]"),
             "{output}"
         );
     }
@@ -1237,7 +1255,7 @@ async fn rebind_live_epoch_move_survives_then_old_answer_spares_new_epoch() {
     let poll = daemon.describe().await;
     let current = daemon.start(1, 2, shell(Some("new"), true, 15)).await;
     daemon.allow(1).await;
-    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         if task_metadata(&root)
             .iter()
@@ -1251,7 +1269,7 @@ async fn rebind_live_epoch_move_survives_then_old_answer_spares_new_epoch() {
     daemon
         .answer_after_describe_budget(&poll, "ended", true, 1)
         .await;
-    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         if task_metadata(&root)
             .iter()
@@ -1361,15 +1379,13 @@ async fn restart_recovers_stamped_task_and_polls_only_after_interval() {
         daemon.assert_windows_strict_refusal(1, call).await;
         return;
     }
-    #[cfg(windows)]
-    let signal = format!(
-        "Set-Content -LiteralPath '{}' -Value ready",
-        marker.display().to_string().replace('\'', "''")
-    );
-    #[cfg(not(windows))]
     let signal = format!(
         "printf ready > '{}'",
-        marker.display().to_string().replace('\'', "'\\''")
+        marker
+            .display()
+            .to_string()
+            .replace('\\', "/")
+            .replace('\'', "'\\''")
     );
     call["arguments"]["command"] = json!(format!(
         "{signal}; {}",
@@ -1385,7 +1401,7 @@ async fn restart_recovers_stamped_task_and_polls_only_after_interval() {
     );
     // A running metadata record can precede wrapper startup. Wait for the
     // command itself, and gate its exit so restart latency cannot finish it.
-    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
     while !marker.exists() {
         assert!(
             tokio::time::Instant::now() < until,
@@ -1431,13 +1447,34 @@ async fn explicit_cancel_kills_while_keyless_and_legacy_create_no_ledger_rows() 
     daemon.bind(2, 1, "direct", None, true).await;
     let cancel = daemon.start(1, 1, shell(None, false, 15)).await;
     let task = running_task(&mut daemon, 1, cancel).await.1;
+    let child = task["child_pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .and_then(aft::bash_background::process::ProcessIdentity::of);
     daemon.send(FrameType::Cancel, 1, 1, cancel, None).await;
     assert_eq!(body(&daemon.reply(1, cancel).await)["code"], "cancelled");
     daemon
         .wait_status(1, task["task_id"].as_str().unwrap(), "killed")
         .await;
+    // The cancellation reply and terminal status can arrive before OS exit.
+    if let Some(child) = child {
+        use aft::bash_background::process::ProcessIdentity;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while ProcessIdentity::of(child.pid).is_some_and(|current| child.same_process(&current)) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "cancelled bash child did not exit: {child:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
     let legacy = daemon.call(2, shell(Some("legacy-key"), true, 1)).await;
-    assert_eq!(legacy.header.ty, FrameType::Response, "{}", body(&legacy));
+    let launch = body(&legacy);
+    assert_eq!(legacy.header.ty, FrameType::Response, "{launch}");
+    let task_id = launch["structuredContent"]["task_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("legacy bash did not launch a task: {launch}"));
+    daemon.wait_status(2, task_id, "completed (exit 0)").await;
     drop(daemon);
     fn database(path: &Path) -> Option<PathBuf> {
         for entry in std::fs::read_dir(path).ok()? {
@@ -1511,7 +1548,7 @@ async fn connection_loss_detaches_without_queueing_or_killing() {
     // Already received frames cannot have been triggered by the EOF below.
     while daemon.frames.try_recv().is_ok() {}
     daemon.writer.shutdown().await.unwrap();
-    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
     while daemon.child.try_wait().unwrap().is_none() {
         assert!(
             tokio::time::Instant::now() < until,

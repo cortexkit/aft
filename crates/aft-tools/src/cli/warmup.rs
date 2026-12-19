@@ -1,6 +1,5 @@
 use aft::config::Config;
-use aft::context::{AppContext, SemanticIndexEvent, SemanticIndexStatus};
-use aft::parser::TreeSitterProvider;
+use aft::context::{App, AppContext, SemanticIndexEvent, SemanticIndexStatus};
 use aft::protocol::{RawRequest, Response};
 use serde_json::json;
 use std::ffi::OsString;
@@ -62,7 +61,7 @@ fn run_with_storage(
         );
     }
 
-    let ctx = AppContext::new(Box::new(TreeSitterProvider::new()), Config::default());
+    let ctx = AppContext::from_app(App::for_index_warmup(), Config::default());
     configure(&ctx, &root, &storage_dir, args.areas, args.force)?;
     // Normal daemon binds run this tail after acknowledging the client. Warmup
     // has no request loop, so it must release the artifact start gates itself.
@@ -245,15 +244,7 @@ fn next_value(
 }
 
 fn print_usage() {
-    println!(
-        "aft warmup --root <absolute-path> [--only <areas>] [--timeout <ms>] [--quiet] [--force]"
-    );
-    println!(
-        "  --only   comma-separated subset to warm: search, semantic, callgraph (default: all)"
-    );
-    println!(
-        "  --force  bypass file-count caps (callgraph + semantic) to fully index a large repo"
-    );
+    super::help::print_usage("warmup");
 }
 
 fn fastembed_cache_configured_with(lookup: impl FnOnce(&str) -> Option<OsString>) -> bool {
@@ -704,32 +695,10 @@ fn format_response_error(command: &str, response: Response) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aft::parser::TreeSitterProvider;
 
     fn args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
-    }
-
-    struct EnvGuard {
-        key: &'static str,
-        previous: Option<OsString>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: &std::ffi::OsStr) -> Self {
-            let previous = std::env::var_os(key);
-            std::env::set_var(key, value);
-            Self { key, previous }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            if let Some(previous) = self.previous.take() {
-                std::env::set_var(self.key, previous);
-            } else {
-                std::env::remove_var(self.key);
-            }
-        }
     }
 
     #[test]
@@ -745,16 +714,25 @@ mod tests {
 
     #[test]
     fn search_only_warmup_releases_post_configure_start_gate() {
-        let _env_lock = crate::test_env::process_env_lock();
-        let root = tempfile::tempdir().unwrap();
+        // Warmup can export its model cache directory and managed ONNX runtime.
+        let Some(root) = crate::upper_test_context::isolated_test_fixture(
+            concat!(
+                module_path!(),
+                "::search_only_warmup_releases_post_configure_start_gate"
+            ),
+            |_, command| {
+                command.env("AFT_TEST_DISABLE_FILE_WATCHER", "1");
+            },
+        ) else {
+            return;
+        };
         let storage = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("lib.rs"), "pub fn marker() {}\n").unwrap();
-        let _watcher = EnvGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", std::ffi::OsStr::new("1"));
+        std::fs::write(root.join("lib.rs"), "pub fn marker() {}\n").unwrap();
 
         let result = run_with_storage(
             vec![
                 OsString::from("--root"),
-                root.path().as_os_str().to_os_string(),
+                root.into_os_string(),
                 OsString::from("--only"),
                 OsString::from("search"),
                 OsString::from("--timeout"),
@@ -769,15 +747,23 @@ mod tests {
 
     #[test]
     fn home_root_callgraph_warmup_is_terminally_disabled() {
-        let _env_lock = crate::test_env::process_env_lock();
-        let root = tempfile::tempdir().unwrap();
+        let Some(root) = crate::upper_test_context::isolated_test_fixture(
+            concat!(
+                module_path!(),
+                "::home_root_callgraph_warmup_is_terminally_disabled"
+            ),
+            |root, command| {
+                command.env("HOME", root).env("USERPROFILE", root);
+            },
+        ) else {
+            return;
+        };
         let storage = tempfile::tempdir().unwrap();
-        let _home = EnvGuard::set("HOME", root.path().as_os_str());
 
         let result = run_with_storage(
             vec![
                 OsString::from("--root"),
-                root.path().as_os_str().to_os_string(),
+                root.into_os_string(),
                 OsString::from("--only"),
                 OsString::from("callgraph"),
                 OsString::from("--timeout"),

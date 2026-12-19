@@ -254,3 +254,33 @@ pub fn hash_value(value: &impl Hash) -> u64 {
 pub fn escalation_starts_at(count: u64) -> bool {
     count >= ESCALATE_COUNT
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearing_one_session_preserves_other_sessions_repeat_keys() {
+        let breaker = RepeatBreaker::default();
+        let call = RepeatObservation {
+            tool: "bash_status".into(),
+            semantic_key: "task-1".into(),
+            mutating: false,
+        };
+        let now = Instant::now();
+        for session in ["owner", "other"] {
+            assert!(breaker
+                .observe_output_at(session, &call, RepeatOutput::default(), now)
+                .is_none());
+        }
+        assert_eq!(
+            breaker.session_call_counts(),
+            HashMap::from([("owner".into(), 1), ("other".into(), 1)])
+        );
+        breaker.clear_session("owner");
+        assert_eq!(
+            breaker.session_call_counts(),
+            HashMap::from([("other".into(), 1)])
+        );
+    }
+}

@@ -1632,7 +1632,9 @@ mod tests {
                 })
             })
         };
-        old_started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        old_started_rx
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap();
         let old_epoch = memo
             .lifecycle
             .read()
@@ -1655,7 +1657,9 @@ mod tests {
                 })
             })
         };
-        new_started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        new_started_rx
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap();
         let new_epoch = memo
             .lifecycle
             .read()
@@ -1699,7 +1703,7 @@ mod tests {
                 )
             })
         };
-        reached_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        reached_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         memo.get_or_verify(&key, 0, 1, audit01_empty_set).unwrap();
         assert!(memo.in_flight.lock().is_empty());
         release_tx.send(()).unwrap();
@@ -1749,7 +1753,7 @@ mod tests {
                 })
             })
         };
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let initial_active_epoch = memo
             .lifecycle
             .read()

@@ -21,7 +21,7 @@ const baseResponse = Object.freeze({
   features: {
     format_on_edit: false,
     validate_on_edit: "off",
-    restrict_to_project_root: false,
+    file_access: { outside_project: "ask" },
     search_index: true,
     semantic_search: true,
   },
@@ -42,11 +42,20 @@ const baseResponse = Object.freeze({
   semantic: {
     backend: "openai_compatible",
     model: "text-embedding-3-small",
-    api_key_env: "AFT_SEMANTIC_KEY",
+    api_key: "{env:AFT_SEMANTIC_KEY}",
   },
 });
 
 describe("coerceAftStatus", () => {
+  test("reports file_access.outside_project and ignores the retired flag", () => {
+    for (const outside_project of ["allow", "ask", "refuse"] as const) {
+      const { features } = coerceAftStatus({ features: { file_access: { outside_project } } });
+      expect(features.file_access.outside_project).toBe(outside_project);
+    }
+    const { features } = coerceAftStatus({ features: { restrict_to_project_root: true } });
+    expect(features.file_access.outside_project).toBe("ask");
+    expect(features).not.toHaveProperty("restrict_to_project_root");
+  });
   test("preserves known checkpoint counts and keeps null or missing counts unknown", () => {
     for (const [input, expected] of [
       [7, 7],
@@ -124,7 +133,7 @@ describe("coerceAftStatus", () => {
 
     expect(status.semantic_index.backend).toBe("openai_compatible");
     expect(status.semantic_index.model).toBe("text-embedding-3-small");
-    expect(status.semantic_index).not.toHaveProperty("api_key_env");
+    expect(status.semantic_index).not.toHaveProperty("api_key");
   });
 
   test("opencode_status_snapshot_includes_compression_passthrough", () => {

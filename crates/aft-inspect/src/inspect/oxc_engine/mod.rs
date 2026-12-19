@@ -222,6 +222,13 @@ fn rebind_facts(cached: &FileFacts, file_id: FileId, path: &Path, content_hash: 
     facts
 }
 
+pub(super) fn path_parse_mode(path: &Path) -> (String, bool) {
+    (
+        source_type_cache_key(SourceType::from_path(path).unwrap_or_default()),
+        facts::permits_script_return(path),
+    )
+}
+
 fn source_type_cache_key(source_type: SourceType) -> String {
     let language = if source_type.is_typescript_definition() {
         "dts"
@@ -355,7 +362,7 @@ pub(crate) fn analyze_file_facts(
     ANALYZE_FILE_FACTS_CALLS.with(|calls| calls.set(calls.get() + 1));
     // Same de-verbatim rule as analyze_files_with_cache: FileFacts paths are
     // normalize_path-built, so the root they are relativized against must be too.
-    let project_root = fs::canonicalize(project_root)
+    let project_root = super::rollup_reads::canonicalize(project_root)
         .map(|canonical| normalize_path(&canonical))
         .unwrap_or_else(|_| normalize_path(project_root));
     analyze_preparsed_facts(
@@ -490,7 +497,7 @@ pub(crate) fn normalize_input_path(project_root: &Path, path: &Path) -> PathBuf 
     // executable_root_exports) is built via normalize_path, which strips the
     // verbatim prefix. Returning the raw canonical form makes those membership
     // checks silently miss on Windows only.
-    fs::canonicalize(path)
+    super::rollup_reads::canonicalize(path)
         .map(|canonical| normalize_path(&canonical))
         .unwrap_or_else(|_| {
             if path.is_absolute() {
@@ -510,7 +517,7 @@ fn normalize_executable_root_exports(
             .entry(normalize_path(path))
             .or_default()
             .extend(exports.iter().cloned());
-        if let Ok(canonical) = fs::canonicalize(path) {
+        if let Ok(canonical) = super::rollup_reads::canonicalize(path) {
             normalized
                 .entry(normalize_path(&canonical))
                 .or_default()
@@ -527,7 +534,7 @@ fn normalize_option_paths(paths: &[PathBuf]) -> BTreeSet<PathBuf> {
     let mut normalized = BTreeSet::new();
     for path in paths {
         normalized.insert(normalize_path(path));
-        if let Ok(canonical) = fs::canonicalize(path) {
+        if let Ok(canonical) = super::rollup_reads::canonicalize(path) {
             normalized.insert(normalize_path(&canonical));
         }
     }

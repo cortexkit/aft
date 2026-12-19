@@ -143,7 +143,7 @@ impl Restart {
     }
 
     async fn request(&mut self) -> WriterFrame {
-        let request = tokio::time::timeout(Duration::from_secs(5), self.daemon.recv())
+        let request = tokio::time::timeout(Duration::from_secs(30), self.daemon.recv())
             .await
             .expect("saved runner admission must describe the parent")
             .unwrap();

@@ -30,7 +30,9 @@ fn restricted_context(root: &Path) -> AppContext {
         Box::new(StubProvider),
         crate::context_storage::isolate(Config {
             project_root: Some(root.to_path_buf()),
-            restrict_to_project_root: true,
+            file_access: aft_base::config::FileAccessConfig {
+                outside_project: aft_base::config::OutsideProject::Refuse,
+            },
             ..Config::default()
         }),
     )
@@ -44,7 +46,7 @@ fn configure_restricted(aft: &mut AftProcess, root: &Path) {
             "command": "configure",
             "harness": "opencode",
             "project_root": root.display().to_string(),
-            "config": user_config(serde_json::json!({ "restrict_to_project_root": true })),
+            "config": user_config(serde_json::json!({ "file_access": {"outside_project": "refuse"} })),
         }))
         .unwrap(),
     );
@@ -415,7 +417,9 @@ fn validate_path_returns_canonical_path_that_write_uses() {
         Box::new(StubProvider),
         crate::context_storage::isolate(Config {
             project_root: Some(root.clone()),
-            restrict_to_project_root: true,
+            file_access: aft_base::config::FileAccessConfig {
+                outside_project: aft_base::config::OutsideProject::Refuse,
+            },
             ..Config::default()
         }),
     )

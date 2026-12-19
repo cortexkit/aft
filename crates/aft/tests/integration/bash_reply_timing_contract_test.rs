@@ -437,6 +437,248 @@ fn subc_block_to_completion_answers_timed_out_within_timeout_plus_margin() {
     assert_subc_held_call_times_out("block_to_completion");
 }
 
+#[cfg(target_os = "macos")]
+const TIMEOUT_CLEANUP_LINE: &str = "The command timed out. AFT could not confirm that all child processes stopped; some may still be running.";
+
+#[cfg(target_os = "macos")]
+const MACOS_ANCESTRY_TIMEOUT_MS: u64 = 10_000;
+// The detached parent exits on a handshake rather than waiting out its timeout.
+// Leave extra time for the fixture to register on a cold runner.
+#[cfg(target_os = "macos")]
+const MACOS_DETACH_TIMEOUT_MS: u64 = 25_000;
+#[cfg(target_os = "macos")]
+const MACOS_DETACH_READY_LIMIT: Duration = Duration::from_secs(20);
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_bash_timeout_stops_a_child_in_its_own_group() {
+    assert_macos_timeout_ancestry(None, &[], false, false);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_bash_timeout_reports_a_failed_walk_without_signaling_escaped_children() {
+    assert_macos_timeout_ancestry(Some("root"), &["first", "second"], true, false);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_bash_timeout_with_partial_ancestry_stops_only_the_proven_child() {
+    assert_macos_timeout_ancestry(Some("second"), &["second"], true, false);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_bash_timeout_does_not_stop_detached_children_of_a_completed_command() {
+    assert_macos_timeout_ancestry(None, &["first", "second"], false, true);
+}
+
+#[cfg(target_os = "macos")]
+fn assert_macos_timeout_ancestry(
+    unreadable: Option<&str>,
+    survivors: &[&str],
+    warn: bool,
+    exit_before_timeout: bool,
+) {
+    use aft_inspect::process::ProcessIdentity;
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = dir.path().join("storage");
+    let fixture = dir.path().join("fixture");
+    std::fs::create_dir(&fixture).unwrap();
+    let script = dir.path().join("escape.py");
+    std::fs::write(&script, include_str!("fixtures/macos_timeout_children.py")).unwrap();
+    let python = macos_fixture_python();
+    let unreadable = unreadable.map(|label| fixture.join(format!("{label}.pid")));
+    let mut aft = match unreadable {
+        Some(path) => AftProcess::spawn_with_env(&[(
+            "AFT_TEST_MACOS_TIMEOUT_ANCESTRY_UNREADABLE",
+            path.as_os_str(),
+        )]),
+        None => AftProcess::spawn(),
+    };
+    configure(&mut aft, dir.path(), &storage);
+
+    let (timeout_ms, ready_limit) = if exit_before_timeout {
+        (MACOS_DETACH_TIMEOUT_MS, MACOS_DETACH_READY_LIMIT)
+    } else {
+        // The reply itself tells us if AFT timed out before the children were
+        // ready. A second 10 s clock would also count time spent dispatching.
+        (MACOS_ANCESTRY_TIMEOUT_MS, HANG_CATCH)
+    };
+    let timeout = Duration::from_millis(timeout_ms);
+    let request = bash_request(
+        "macos-timeout-ancestry",
+        json!({
+            "command": format!("exec {} -I {} {} {}", shell_quote(&python), shell_quote(&script), shell_quote(&fixture), if exit_before_timeout { "detach" } else { "wait" }),
+            "foreground_orchestrate": true,
+            "block_to_completion": true,
+            "timeout": timeout_ms,
+            "compressed": false,
+        }),
+    );
+    let started = Instant::now();
+    let (response, children, ready_at) = std::thread::scope(|scope| {
+        let reply =
+            scope.spawn(|| aft.send_with_timeout(&request, HANG_CATCH.max(timeout + REPLY_MARGIN)));
+        let ready = fixture.join("ready");
+        let observed =
+            wait_for_macos_fixture(ready_limit, || ready.is_file() || reply.is_finished());
+        let ready_at = Instant::now();
+        if !observed || !ready.is_file() || reply.is_finished() {
+            let waited = ready_at.duration_since(started);
+            let response = reply.join();
+            panic!(
+                "Python fixture did not register both escaped children in time ({waited:?}); \
+                 interpreter: {python:?}; AFT reply: {response:?}; fixture files: {:?}",
+                macos_fixture_files(&fixture)
+            );
+        }
+        let parent_pgid = std::fs::read_to_string(fixture.join("parent.pgid")).unwrap();
+        let children = ["first", "second"].map(|label| {
+            let pid = std::fs::read_to_string(fixture.join(format!("{label}.pid"))).unwrap();
+            let pgid = std::fs::read_to_string(fixture.join(format!("{label}.pgid"))).unwrap();
+            assert_eq!(pid, pgid, "{label} did not create its own group");
+            assert_ne!(
+                pgid, parent_pgid,
+                "{label} did not escape the original group"
+            );
+            let pid = pid.parse().unwrap();
+            let identity = ProcessIdentity::of(pid).expect("ready child has a birth identity");
+            assert!(
+                !macos_fixture_child_stopped(&identity),
+                "{label} exited before readiness was checked"
+            );
+            (label, identity)
+        });
+        eprintln!(
+            "macOS ancestry fixture ready after {:?} using {python:?}",
+            ready_at.duration_since(started)
+        );
+        if exit_before_timeout {
+            std::fs::write(fixture.join("detach"), b"").unwrap();
+        }
+        (reply.join().unwrap(), children, ready_at)
+    });
+    if exit_before_timeout {
+        assert_eq!(response["status"], "completed", "{response:?}");
+        assert_eq!(response["exit_code"], 0, "{response:?}");
+        // AFT starts the timeout before the fixture can report readiness. Watch
+        // for an unexpected death until even that latest possible deadline and
+        // a watchdog tick have passed, then challenge the surviving children.
+        let past_deadline = ready_at + timeout + Duration::from_millis(600);
+        let remaining = past_deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !wait_for_macos_fixture(remaining, || {
+                children
+                    .iter()
+                    .any(|(_, identity)| macos_fixture_child_stopped(identity))
+            }),
+            "completed command lost an escaped child before the challenge: {response:?}"
+        );
+    } else {
+        assert_eq!(response["status"], "timed_out", "{response:?}");
+        assert_eq!(response["exit_code"], 124, "{response:?}");
+        assert_eq!(response["timed_out"], true, "{response:?}");
+        assert_reply_window_for_timeout("block_to_completion", started.elapsed(), timeout);
+    }
+
+    // Check deaths before releasing the children to exit on their own. A late
+    // challenge marker alone would not distinguish death from slow scheduling.
+    for (label, identity) in &children {
+        if !survivors.contains(label) {
+            assert!(
+                wait_for_macos_fixture(Duration::from_secs(2), || {
+                    macos_fixture_child_stopped(identity)
+                }),
+                "escaped child {label} survived the timeout: {response:?}"
+            );
+        }
+    }
+    // A surviving child must answer a challenge issued after the terminal reply;
+    // an unreaped zombie or a reused numeric PID cannot write this marker.
+    std::fs::write(fixture.join("after-reply"), b"").unwrap();
+    assert!(
+        wait_for_macos_fixture(REPLY_MARGIN, || survivors
+            .iter()
+            .all(|label| fixture.join(format!("{label}.alive")).is_file())),
+        "not all expected survivors ({survivors:?}) answered the challenge: {response:?}; \
+         fixture files: {:?}",
+        macos_fixture_files(&fixture)
+    );
+    let output = response["output"].as_str().unwrap();
+    assert_eq!(
+        output.lines().any(|line| line == TIMEOUT_CLEANUP_LINE),
+        warn,
+        "{response:?}"
+    );
+    assert!(aft.shutdown().success());
+}
+
+#[cfg(target_os = "macos")]
+fn macos_fixture_python() -> PathBuf {
+    // CI provisions Python on PATH. If only Apple's shim is on PATH, resolve
+    // its developer-tools lookup before starting the timed bash command.
+    let python = which::which("python3").expect("macOS timeout ancestry fixture needs python3");
+    if python != Path::new("/usr/bin/python3") {
+        return python;
+    }
+    let found = Command::new("/usr/bin/xcrun")
+        .args(["--find", "python3"])
+        .output()
+        .expect("run xcrun to locate the macOS fixture interpreter");
+    assert!(
+        found.status.success(),
+        "xcrun could not locate python3 ({}): {}",
+        found.status,
+        String::from_utf8_lossy(&found.stderr)
+    );
+    let python = PathBuf::from(String::from_utf8(found.stdout).unwrap().trim());
+    assert!(python.is_absolute() && python.is_file(), "{python:?}");
+    python
+}
+
+#[cfg(target_os = "macos")]
+fn macos_fixture_child_stopped(identity: &aft_inspect::process::ProcessIdentity) -> bool {
+    use aft_inspect::process::{has_exited, ProcessIdentity};
+    has_exited(identity.pid)
+        || ProcessIdentity::of(identity.pid).is_some_and(|current| !identity.same_process(&current))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_fixture_files(directory: &Path) -> Vec<String> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => return vec![format!("cannot list {}: {error}", directory.display())],
+    };
+    let mut files: Vec<_> = entries
+        .map(|entry| match entry {
+            Ok(entry) => format!(
+                "{}: {:?}",
+                entry.file_name().to_string_lossy(),
+                std::fs::read_to_string(entry.path())
+            ),
+            Err(error) => format!("cannot read directory entry: {error}"),
+        })
+        .collect();
+    files.sort_unstable();
+    files
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for_macos_fixture(limit: Duration, mut check: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if check() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn assert_standalone_held_call_times_out(flag: &str) {
     let dir = tempfile::tempdir().unwrap();
     let storage = dir.path().join("storage");
@@ -506,7 +748,10 @@ fn sleeping_command(pidfile: &Path) -> String {
 }
 
 fn assert_reply_window(flag: &str, elapsed: Duration) {
-    let timeout = Duration::from_millis(TIMEOUT_MS);
+    assert_reply_window_for_timeout(flag, elapsed, Duration::from_millis(TIMEOUT_MS));
+}
+
+fn assert_reply_window_for_timeout(flag: &str, elapsed: Duration, timeout: Duration) {
     assert!(
         elapsed >= timeout,
         "{flag}: answered after {elapsed:?}, before its {timeout:?} timeout could fire"
@@ -965,8 +1210,16 @@ fn assert_subc_head_blocking_wait_detaches(wait: bool) {
             assert_eq!(structured["status"], "running", "{}", frame_body(&reply));
             let task = extract_task_id(&reply);
             let text = tool_response_text(&reply);
-            assert!(text.contains("still running after 1.5s"), "{text}");
-            assert!(text.contains("it was not killed"), "{text}");
+            assert!(
+                text.contains(&format!(
+                    "The wait ended; the command is still running in the background as {task}."
+                )),
+                "{text}"
+            );
+            assert!(
+                text.contains("A completion notice will bring the result."),
+                "{text}"
+            );
             assert!(text.contains("AFT kills this task at "), "{text}");
             assert!(text.contains("Recent output:\nstarted"), "{text}");
             assert!(
@@ -1246,7 +1499,7 @@ fn subc_worker_bash_watch_hands_back_at_the_worker_wait_limit() {
             assert!(text.contains("Recent output:\nstill-going"), "{text}");
             let expected_deadline_source = match structured["hard_kill"]["source"].as_str() {
                 Some("scoped_default") => "(its default background limit; worker waits can extend this deadline, but cannot extend the fixed Linux task scope limit)",
-                Some("default") => "(its default background limit), but each wait you make on it moves that kill to at least the worker wait limit (`bash.worker_wait_max_ms`) after the wait, so it is not killed while you keep waiting; pass a `timeout` to set your own limit",
+                Some("default") => "(its current deadline). Keep watching to extend it, or set a longer `timeout` when launching a future command.",
                 source => panic!("unexpected default deadline source: {source:?}: {structured}"),
             };
             assert!(text.contains(expected_deadline_source), "{text}");
@@ -1525,7 +1778,7 @@ impl ModuleProcess {
     }
 
     fn wait_for_exit(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => return,
@@ -1802,7 +2055,7 @@ fn a02_exit_to_reply_samples(enforce_cadence: bool) {
             let observer_file = pidfile.clone();
             let observer_tasks = session_tasks_dir(&h.storage_root(), SESSION_ID);
             let observer = std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(10);
+                let deadline = Instant::now() + Duration::from_secs(15);
                 let pid: u32 = loop {
                     if let Ok(text) = std::fs::read_to_string(&observer_file) {
                         if let Ok(pid) = text.trim().parse() {

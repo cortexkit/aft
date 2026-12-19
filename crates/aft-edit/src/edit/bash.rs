@@ -117,7 +117,7 @@ pub fn reported_line(stderr: &str) -> Option<usize> {
 }
 
 fn check(tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher, source: &str) -> CheckOutcome {
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     if let Some(outcome) =
         RUNNER.with(|runner| runner.borrow_mut().as_mut().map(|runner| runner(source)))
     {
@@ -187,15 +187,15 @@ fn check_outcome(result: Result<SubprocessOutcome, FormatError>) -> CheckOutcome
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub type Runner = Box<dyn FnMut(&str) -> CheckOutcome>;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 thread_local! {
     static RUNNER: std::cell::RefCell<Option<Runner>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub fn with_runner<T>(runner: Runner, f: impl FnOnce() -> T) -> T {
     struct Restore(Option<Runner>);
     impl Drop for Restore {

@@ -920,6 +920,33 @@ impl<'f> WriteSession<'f> {
         Ok(PendingSegment { id, writer })
     }
 
+    /// Copies a validated immutable segment from this family into a new
+    /// segment for publication. The source must remain unchanged until the
+    /// copy is complete. It is not retired or moved by the writer.
+    ///
+    /// # Errors
+    ///
+    /// When the source header is invalid or the file cannot be copied.
+    pub fn copy_segment(&mut self, source: &Path) -> Result<SegmentId, FamilyError> {
+        let id = SegmentId::new(self.next_segment);
+        self.next_segment += 1;
+        let path = self.family.layout.tmp_segment(id);
+        self.open_segments.insert(id);
+        let len = crate::segment::copy_with_meta(
+            source,
+            &path,
+            SegmentMeta {
+                family: self.family.id,
+                segment: id,
+                incarnation: self.incarnation,
+                created_unix_ms: now_unix_ms(),
+            },
+        )?;
+        self.open_segments.remove(&id);
+        self.staged_segments.insert(id, len);
+        Ok(id)
+    }
+
     /// Allocates `builds/<checkout>/<build-id>/` and takes the checkout's
     /// `builds/<checkout>/checkout.lock`, first deleting every workspace an
     /// earlier build of the checkout left that no later build may adopt
@@ -1329,6 +1356,8 @@ impl<'f> WriteSession<'f> {
             );
         }
         keep_states.extend(self.staged_states.keys().copied());
+
+        super::inspect_facts::reclaim(self.family, &layout, &keep_states);
 
         for path in read_dir(&layout.segments_dir())? {
             let keep =

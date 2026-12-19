@@ -1,0 +1,8 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens", "crates/aft/tests/integration/tool_call_parity_test.rs"],
+  "slices": ["head-catalog-bare-names"],
+  "note": "CortexKit catalog names and related rendering, compatibility, and descriptions only. Semantic search formats reply references using the caller's catalog names; search plans, ranked paths, scores, and result order do not change."
+}

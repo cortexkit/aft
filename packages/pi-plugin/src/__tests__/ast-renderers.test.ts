@@ -93,7 +93,10 @@ describe("AST renderers", () => {
     expect(search).toContain("src/a.ts");
     expect(search).toContain("$MSG = alpha");
     expect(replace).toContain("[dry run]");
-    expect(replace).toContain("logger.info(alpha)");
+    expect(replace).toContain("-1 console.log(alpha)");
+    expect(replace).toContain("+1 logger.info(alpha)");
+    expect(replace).not.toContain("a/src/a.ts");
+    expect(replace).not.toContain("b/src/a.ts");
   });
 
   test("renderAstResult shows a variadic capture as its source text", () => {
@@ -125,6 +128,25 @@ describe("AST renderers", () => {
 
     // An older engine without the source text still renders the node list.
     expect(render(match)).toContain("$A = 1, ,, 2");
+  });
+
+  test("renderAstResult distinguishes a zero-hit HDL search from incomplete coverage", () => {
+    const rendered = renderToString(
+      renderAstResult(
+        "ast_grep_search",
+        makeResult("", {
+          matches: [],
+          total_matches: 0,
+          files_searched: 1,
+          complete: false,
+          skipped_files: [{ file: "large.sv", code: "file_too_large", reason: "file_too_large" }],
+        }),
+        mockTheme,
+        makeContext({ pattern: "assign $LHS = $RHS;", lang: "systemverilog" }),
+      ),
+    );
+    expect(rendered).toContain("Incomplete: skipped 1 file(s)");
+    expect(rendered).toContain("large.sv: file_too_large");
   });
 
   test("renderAstResult honors collapsed and expanded result views", () => {

@@ -296,7 +296,10 @@ fn wait_for_index_ready<F>(aft: &mut AftProcess, mut request: F) -> Value
 where
     F: FnMut() -> Value,
 {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // On slow runners, opening the project database can take over 10 seconds
+    // after configure replies, before the index can be published.
+    let timeout = Duration::from_secs(30);
+    let deadline = Instant::now() + timeout;
     let mut last_response = None;
 
     while Instant::now() < deadline {
@@ -310,7 +313,7 @@ where
     }
 
     panic!(
-        "search index should become ready within 10s; last response: {:?}",
+        "search index should become ready within {timeout:?}; last response: {:?}",
         last_response
     );
 }
@@ -1910,7 +1913,10 @@ fn inspect_scoped_diagnostics_respects_aftignore() {
     // The fake LSP has no CLI probe; closed stdin makes its protocol loop exit.
     warm_executable(&installed_fake_server, &[]);
 
-    let mut aft = AftProcess::spawn_with_env(&[("AFT_FAKE_LSP_PULL", std::ffi::OsStr::new("1"))]);
+    let mut aft = AftProcess::spawn_with_env(&[
+        ("PATH", fake_bin_dir.as_os_str()),
+        ("AFT_FAKE_LSP_PULL", std::ffi::OsStr::new("1")),
+    ]);
     let configure = send(
         &mut aft,
         json!({
@@ -1918,7 +1924,6 @@ fn inspect_scoped_diagnostics_respects_aftignore() {
             "command": "configure",
             "harness": "opencode",
             "project_root": project.path(),
-            "lsp_paths_extra": [fake_bin_dir],
             "config": user_config(serde_json::json!({
                 "lsp": {
                     "disabled": ["typescript", "oxlint", "biome"],
@@ -1981,7 +1986,7 @@ fn inspect_scoped_diagnostics_respects_aftignore() {
         "scope": ".",
         "topK": 10,
     });
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let response = loop {
         let response = send(&mut aft, request.clone());
         if response["success"] == true {
@@ -2351,7 +2356,7 @@ fn explicit_symlink_escaping_root_is_refused_when_restricted() {
             "harness": "opencode",
             "project_root": root,
             "config": user_config(json!({
-                "restrict_to_project_root": true,
+                "file_access": {"outside_project": "refuse"},
                 "indexes": { "trigram": false }
             })),
         }),
@@ -2574,7 +2579,7 @@ mod explicit_target_regressions {
             &mut aft,
             json!({
                 "id":"restricted", "command":"configure", "harness":"opencode", "project_root":project.path(),
-                "config":user_config(json!({"restrict_to_project_root":true, "indexes":{"trigram":false}}))
+                "config":user_config(json!({"file_access": {"outside_project": "refuse"}, "indexes":{"trigram":false}}))
             }),
         );
         assert_eq!(response["success"], true, "{response}");

@@ -269,6 +269,11 @@ fn rust_module_refs(source: &str, index: &SyntaxIndex<'_>) -> Vec<BlobRef> {
 /// grammar is refused (see [`crate::parser::markdown_too_deep_to_parse`]).
 pub fn parse_source(source: &str, lang: LangId) -> Result<tree_sitter::Tree, ManifestJoinError> {
     refuse_unsafe_markdown(source, lang)?;
+    if lang == LangId::SystemVerilog {
+        if let Some(tree) = crate::parser::downloaded::cached_hdl_tree(source) {
+            return Ok(tree);
+        }
+    }
     if let Some(tree) = crate::parser::cached_header_tree(source, lang) {
         return Ok(tree);
     }

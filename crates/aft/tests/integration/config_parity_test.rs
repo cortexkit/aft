@@ -105,7 +105,7 @@ fn read_harness(dir: &Path) -> Harness {
 
 /// Whether the plugins refuse this user file before the engine sees it: they
 /// refuse the removed OpenCode prompt-server keys in every tier and the removed
-/// data-layer keys in user config. Older retired names still translate.
+/// data-layer and provider environment keys in user config. Older retired names still translate.
 fn plugins_refuse_user_file(user: &ConfigTier) -> bool {
     resolve_config_for_harness(std::slice::from_ref(user), None)
         .errors
@@ -117,6 +117,7 @@ fn plugins_refuse_user_file(user: &ConfigTier) -> bool {
                     .any(|(path, _)| error.contains(path))
                     || aft::feature_config::REMOVED_DATA_LAYER_PATHS
                         .iter()
+                        .chain(&aft::feature_config::REMOVED_PROVIDER_ENV_PATHS)
                         .any(|path| error.contains(path)))
         })
 }
@@ -230,6 +231,14 @@ fn assert_case(dir: &Path) -> Option<String> {
 
     // Expected = Config::default() with the captured TS configure params overlaid.
     let mut golden = golden;
+    // The plugin omits the retired value; the binary rewrites the user file
+    // before resolving it. Compare that handoff to the expected binary value.
+    if let Some(binary_value) = golden
+        .as_object_mut()
+        .and_then(|object| object.remove("binary_outside_project"))
+    {
+        golden["file_access"]["outside_project"] = binary_value;
+    }
     // A project's `bash.env` is carried as `project_env` on the TypeScript side;
     // the Rust resolver reads the same values from the project tier itself.
     golden
@@ -311,7 +320,16 @@ fn config_resolver_matches_typescript_golden_fixtures() {
         cases.len()
     );
 
+    let _env = crate::test_helpers::process_env_lock();
+    const KEY: &str = "AFT_CONFIG_PARITY_PROVIDER_KEY";
+    let previous = std::env::var_os(KEY);
+    std::env::set_var(KEY, "fixture-provider-key");
     let failures: Vec<String> = cases.iter().filter_map(|dir| assert_case(dir)).collect();
+    if let Some(previous) = previous {
+        std::env::set_var(KEY, previous);
+    } else {
+        std::env::remove_var(KEY);
+    }
     assert!(
         failures.is_empty(),
         "{} parity mismatch(es):\n\n{}",

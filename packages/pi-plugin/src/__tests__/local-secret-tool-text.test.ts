@@ -37,8 +37,8 @@ for (const enabled of [false, true]) {
     const bytes = JSON.stringify({ schema: bash.parameters, description: bash.description });
     expect(createHash("sha256").update(bytes).digest("hex")).toBe(
       enabled
-        ? "9df0a75751982ab9ed3db993f68366b75257b3261c8428d3425dba730f709066"
-        : "77a1e414d4365e14619f3245b9786d57c07af5517163cfbb10b5ec4dd46f80b0",
+        ? "d2b96e919631666d0f00af736dc113383391c5d3c3ab3e234ad20c8a2f33e9cf"
+        : "01fb2b9e3f7ecd483e4d97a0d515a004b145b86bbae1c9188dcfaa2d593c8f70",
     );
     expect(Object.hasOwn(bash.parameters.properties, "sudo")).toBe(enabled);
     expect(bash.description.includes(APPROVED)).toBe(enabled);

@@ -1,11 +1,119 @@
-use super::super::step_order::LedgerCall;
+use super::super::persistence::{timing, DatabaseWaits};
+use super::super::step_order::{KeyCheckResult, LedgerCall, Resume};
+use super::super::{
+    await_executor_response, route_key, DecodedFrame, DispatchPathMetrics, Executor, Lane,
+    RouteIdentity,
+};
 use super::admission_close::Undispatched;
+use super::LedgerEdge;
 use crate::context::AppContext;
 use crate::db::call_ledger::{self as ledger, Admission, State};
 use crate::protocol::Response;
-use serde_json::json;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// An abandoned step-key probe that took at least this long is logged.
+const SLOW_ABANDONED_PROBE: Duration = Duration::from_secs(1);
 
 pub(super) type Admitted = (Admission, Option<Undispatched>);
+
+#[derive(Default)]
+pub(in crate::subc) struct LedgerPrerequisites<'a> {
+    pub(in crate::subc) step_resume: Option<Resume>,
+    pub(in crate::subc) database_waits: Option<&'a mut DatabaseWaits>,
+}
+
+impl LedgerPrerequisites<'_> {
+    pub(super) fn defer_open(
+        &mut self,
+        decoded: DecodedFrame,
+        ctx: &Arc<AppContext>,
+        name: &str,
+        refusal: &Response,
+    ) -> Result<(), DecodedFrame> {
+        // A resumed step can carry the result of a ledger check for an
+        // existing call. Keep that result with the step instead of parking
+        // a bare request frame.
+        let Some(waits) = self.database_waits.as_deref_mut().filter(|_| {
+            refusal.data["code"] == "database_initializing" && self.step_resume.is_none()
+        }) else {
+            return Err(decoded);
+        };
+        let route = route_key(decoded.frame.header.channel, decoded.frame.header.epoch);
+        let deadline_ms = decoded
+            .body()
+            .ok()
+            .and_then(|body| body.get("deadline_ms"))
+            .and_then(Value::as_u64);
+        waits.defer_keyed_call(decoded, route, ctx, name, deadline_ms)
+    }
+}
+
+impl LedgerEdge {
+    pub(super) fn check_step_key(
+        &self,
+        decoded: DecodedFrame,
+        identity: &RouteIdentity,
+        candidate: LedgerCall,
+        executor: &Executor,
+        metrics: &Arc<DispatchPathMetrics>,
+        include_tool_result_body: bool,
+    ) -> Result<(), DecodedFrame> {
+        let id = format!(
+            "step-key-{}-{}",
+            decoded.frame.header.channel, decoded.frame.header.corr
+        );
+        let check = metrics
+            .step_order
+            .begin_key_check(decoded, identity, candidate.clone())?;
+        let sweep_due = self.sweep_due(&identity.root, Instant::now());
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let request_id = id.clone();
+        let root = identity.root.clone();
+        let submitted = Instant::now();
+        let rx = executor.submit_async(
+            identity.root.clone(),
+            Lane::CallLedger,
+            id.clone(),
+            Box::new(move |ctx| {
+                let result = timing::measure_queued(submitted, || {
+                    run(
+                        ctx,
+                        &id,
+                        candidate,
+                        None,
+                        include_tool_result_body,
+                        sweep_due,
+                    )
+                    .map(|result| result.map(|(admission, _)| admission))
+                });
+                let _ = result_tx.send(result);
+                Response::success(id, json!({}))
+            }),
+        );
+        let metrics = metrics.clone();
+        tokio::spawn(async move {
+            let response = await_executor_response(rx, "ledger-admission".into()).await;
+            let checked = result_rx
+                .await
+                .unwrap_or((Err(response), Default::default()));
+            // Past its deadline the gate admits the call without this probe
+            // and drops its timings. The admission then queues behind the
+            // probe in the same per-root lane, so a slow probe's split is
+            // the only record of what that admission waited for.
+            if KeyCheckResult::abandoned(&check) && checked.1.total() >= SLOW_ABANDONED_PROBE {
+                log::warn!(
+                    "slow step-key probe finished after the gate stopped waiting: request={request_id} root={} {}",
+                    root.as_path().display(),
+                    checked.1.summary()
+                );
+            }
+            metrics.step_order.key_checked_with_timing(&check, checked);
+        });
+        Ok(())
+    }
+}
 
 pub(super) fn run(
     ctx: &AppContext,
@@ -27,10 +135,10 @@ pub(super) fn run(
             json!({"retryable":false}),
         )
     };
-    let db = ctx.db().ok_or_else(|| {
+    let db = timing::slot(|| ctx.db()).ok_or_else(|| {
         unavailable("Call ledger is unavailable; no tool operation was performed.".to_owned())
     })?;
-    let conn = db.lock().map_err(|_| {
+    let conn = timing::connection(|| db.lock()).map_err(|_| {
         Response::error(
             request_id,
             "database_unavailable",

@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Test-only changes wait for call-graph publication before checking trace results and use a controlled clock for disk-sample reuse. No search ranking or routing changes."
+}

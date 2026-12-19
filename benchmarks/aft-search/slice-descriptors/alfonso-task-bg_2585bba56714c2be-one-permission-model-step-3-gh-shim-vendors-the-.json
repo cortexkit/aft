@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["one-permission-model-step-3"],
+  "note": "GitHub shim vocabulary, relay negotiation, and machine-local governance health; no changed path matches RANKING_FENCE_PREFIXES."
+}

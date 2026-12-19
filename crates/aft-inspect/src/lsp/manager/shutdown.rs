@@ -3,8 +3,32 @@ use super::*;
 impl LspManager {
     /// Shut down every server concurrently within one shared grace period.
     pub fn shutdown_all(&mut self) -> LspShutdownAllOutcome {
-        let clients = self.take_all_clients();
+        let clients = self.take_all_clients_before(Some(initialize_cutoff(
+            Instant::now(),
+            LSP_SHUTDOWN_ALL_BUDGET,
+        )));
         Self::shutdown_taken_clients(clients, self.child_registry.clone())
+    }
+
+    /// Reclaim only manager-computed SourceKit indexes below a deleted checkout.
+    #[doc(hidden)]
+    pub fn remove_sourcekit_scratch_for_deleted_root(
+        &self,
+        cache_root: &Path,
+        deleted_root: &Path,
+    ) -> std::io::Result<()> {
+        let deleted_root = crate::path_identity::canonicalize_normalized(deleted_root);
+        let tracked = self
+            .sourcekit_scratch_paths
+            .iter()
+            .filter(|(workspace_root, _)| workspace_root.starts_with(&deleted_root))
+            .map(|(workspace_root, scratch)| (workspace_root.clone(), scratch.clone()))
+            .collect::<Vec<_>>();
+        crate::lsp::sourcekit::remove_sourcekit_scratch_for_deleted_root(
+            cache_root,
+            &deleted_root,
+            &tracked,
+        )
     }
 
     /// Shut down clients collected from every root under one process-wide deadline.
@@ -22,7 +46,28 @@ impl LspManager {
         clients: Vec<(ServerKey, LspClient)>,
         registry: LspChildRegistry,
     ) -> LspShutdownAllOutcome {
-        Self::shutdown_all_clients(clients, registry, LSP_SHUTDOWN_ALL_BUDGET, true)
+        Self::shutdown_at_process_exit_with_wait(clients, registry, Instant::now(), |rx, until| {
+            rx.recv_deadline(until)
+        })
+    }
+
+    pub(super) fn shutdown_at_process_exit_with_wait(
+        clients: Vec<(ServerKey, LspClient)>,
+        registry: LspChildRegistry,
+        started: Instant,
+        receive: impl FnMut(
+            &Receiver<ShutdownResult>,
+            Instant,
+        ) -> Result<ShutdownResult, RecvTimeoutError>,
+    ) -> LspShutdownAllOutcome {
+        Self::shutdown_all_clients_with_wait(
+            clients,
+            registry,
+            LSP_SHUTDOWN_ALL_BUDGET,
+            true,
+            started,
+            receive,
+        )
     }
 
     pub(super) fn shutdown_all_clients(
@@ -64,7 +109,9 @@ impl LspManager {
             .collect::<HashMap<_, _>>();
         let mut registered_only = Vec::new();
         if include_registered {
-            for process in child_registry.tracked_processes() {
+            for process in
+                child_registry.tracked_processes_for_exit(initialize_cutoff(started, budget))
+            {
                 let pid = process.pid();
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     pending_processes.entry(pid)
@@ -83,16 +130,15 @@ impl LspManager {
             let result_tx = result_tx.clone();
             std::thread::spawn(move || {
                 let result = client.shutdown();
-                // Do the drop before reporting completion so the registry cannot
-                // briefly report a reaped client as still live after this method
-                // has returned its shutdown summary. The drop also waits for the
-                // child, so a report means the process has been reaped.
+                // Finish client cleanup before publishing the shutdown result,
+                // which can also report that the proxy could not be reaped.
                 drop(client);
                 let _ = result_tx.send((Some(key), pid, result));
             });
         }
         for pid in registered_only {
             let result_tx = result_tx.clone();
+            let launcher_error = pending_processes[&pid].proxy_launcher_reap_error();
             std::thread::spawn(move || {
                 // Detached clients already have a reaping worker. Registry
                 // removal can precede its wait, so only process disappearance
@@ -100,7 +146,7 @@ impl LspManager {
                 while crate::process_identity::is_process_alive(pid) {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                let _ = result_tx.send((None, pid, Ok(())));
+                let _ = result_tx.send((None, pid, launcher_error.map_or(Ok(()), Err)));
             });
         }
         drop(result_tx);
@@ -124,8 +170,12 @@ impl LspManager {
                         Ok(()) => outcome.graceful += 1,
                         Err(err) => {
                             outcome.forced += 1;
+                            outcome.unreaped +=
+                                usize::from(matches!(err, LspError::ProxyNotReaped(_)));
                             if let Some(key) = key {
                                 Self::log_shutdown_error(&key, &err);
+                            } else if matches!(err, LspError::ProxyNotReaped(_)) {
+                                slog_warn!("{err}");
                             }
                         }
                     }
@@ -139,7 +189,7 @@ impl LspManager {
             outcome.forced += pids.len();
             for pid in &pids {
                 if let Some(key) = keys_by_pid.get(pid) {
-                    if aft_base::process::is_process_alive(*pid) {
+                    if crate::process::is_process_alive(*pid) {
                         slog_error!(
                             "error shutting down language server {:?} at {}: timed out waiting for shutdown",
                             key.kind,
@@ -166,8 +216,13 @@ impl LspManager {
                 // An expired deadline still takes a report that is already queued,
                 // so a late wake-up counts every server reaped in the meantime.
                 match receive(&result_rx, deadline) {
-                    Ok((_, pid, _)) => {
-                        unreaped.remove(&pid);
+                    Ok((_, pid, result)) => {
+                        if unreaped.remove(&pid) {
+                            if let Err(LspError::ProxyNotReaped(message)) = result {
+                                outcome.unreaped += 1;
+                                slog_warn!("{message}");
+                            }
+                        }
                     }
                     Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
                 }
@@ -175,7 +230,7 @@ impl LspManager {
             // Waiting longer would break the ceiling. The dispatcher continues
             // sending kills, and the client workers continue reaping, without
             // holding up the caller. A pending kill is not a completed reap.
-            outcome.unreaped = unreaped.len();
+            outcome.unreaped += unreaped.len();
         }
 
         outcome.elapsed = started.elapsed();
@@ -235,4 +290,10 @@ impl LspManager {
             _ => slog_error!("error shutting down {:?}: {}", key, error),
         }
     }
+}
+
+fn initialize_cutoff(started: Instant, budget: Duration) -> Instant {
+    // Let the startup owner begin SIGTERM-first disconnect before the sweep's
+    // forced-termination deadline, even when initialize never replies.
+    started + budget - LSP_FORCED_TERMINATION_RESERVE.min(budget / 3) * 2
 }

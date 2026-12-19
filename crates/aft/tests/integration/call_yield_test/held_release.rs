@@ -325,7 +325,12 @@ where
     run_subc_bridge_test_inner(
         name,
         Duration::from_secs(90),
-        fleet_consumer_env,
+        || {
+            vec![
+                set_test_env("SUBC_MODULE_ID", "aft"),
+                set_test_env("SUBC_LAUNCH_NONCE", "test-launch-nonce"),
+            ]
+        },
         driver,
         |_, _, _| {},
         true,

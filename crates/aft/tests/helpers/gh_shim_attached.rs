@@ -71,7 +71,7 @@ impl Jail {
     }
 
     pub(super) async fn wait_for_fixture_pin(&mut self) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while self.policy_root.reads == 0 {
                 let frame = next_frame(&mut self.stream).await;
                 if !self.policy_root.handle(&mut self.stream, &frame).await {

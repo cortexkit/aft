@@ -1,11 +1,19 @@
 use super::*;
 use crate::log_redact::aft_redactor;
+use aft_base::text_boundary::{ceil_char_boundary, floor_char_boundary};
 use std::borrow::Cow;
 
 #[cfg(unix)]
 pub(super) const RAN_REMOTELY_NOTE: &str = "ran remotely on ck-motor";
 #[cfg(unix)]
 pub(super) const NEVER_STARTED_NOTE: &str = "command never started on ck-motor";
+
+pub(super) fn remote_refusal_heading(job_id: Option<crate::exec_remote::types::Uuid>) -> String {
+    job_id.map_or_else(
+        || "remote executor refused before start".into(),
+        |job_id| format!("remote executor refused before start (job {job_id})"),
+    )
+}
 
 #[cfg(unix)]
 pub(super) fn windows_pause_never_started(metadata: &PersistedTask) -> bool {
@@ -52,6 +60,15 @@ pub(super) fn rendered_execution_note(metadata: &PersistedTask) -> Option<String
             None => withheld.to_owned(),
         });
     }
+    for path in &metadata.omitted_windows_siblings {
+        let note = note.get_or_insert_with(String::new);
+        if !note.is_empty() {
+            note.push('\n');
+        }
+        note.push_str(&format!(
+            "the remote job does not receive the sibling checkout {path}: Windows build servers can't carry sibling checkouts."
+        ));
+    }
     // Disk recovery can render the task's terminal result before the finalizer has
     // saved its execution note. Keep the same memory advice on that path.
     if let Some(oom) = remote::remote_oom_kill(metadata) {
@@ -76,10 +93,140 @@ pub(super) fn rendered_execution_note(metadata: &PersistedTask) -> Option<String
     };
     #[cfg(unix)]
     let note = runon_capture::render_warning(metadata, note);
+    if metadata.status == BgTaskStatus::Completed && metadata.exit_code == Some(0) {
+        return note;
+    }
     match (metadata.memory_policy.as_ref(), note) {
         (Some(policy), Some(note)) => Some(format!("{}\n{note}", policy.note())),
         (Some(policy), None) => Some(policy.note()),
         (None, note) => note,
+    }
+}
+
+pub(super) fn completion_note(metadata: &PersistedTask) -> Option<String> {
+    let note = rendered_execution_note(metadata);
+    if metadata.status == BgTaskStatus::FateUnknown {
+        if let Some(label) = person_stop_label(metadata.status_reason.as_deref()) {
+            return Some(match note {
+                Some(note) => format!("[{label}]\n{note}"),
+                None => format!("[{label}]"),
+            });
+        }
+    }
+    note
+}
+
+impl BgCompletion {
+    pub(super) fn with_timeout_cleanup_warning(mut self, metadata: &PersistedTask) -> Self {
+        if let Some(warning) = timeout_cleanup_warning(&metadata.status, metadata.timeout_cleanup) {
+            // Add the warning after redacting command output so its wording stays intact.
+            self.output_preview = if self.output_preview.is_empty() {
+                warning.to_owned()
+            } else {
+                format!("{warning}\n{}", self.output_preview)
+            };
+        }
+        self
+    }
+
+    pub(super) fn with_single_remote_refusal(
+        mut self,
+        registry: &BgTaskRegistry,
+        metadata: &PersistedTask,
+    ) -> Self {
+        if self.status == BgTaskStatus::Failed {
+            registry.deduplicate_remote_refusal(
+                metadata,
+                &mut self.output_preview,
+                &mut self.status_reason,
+                false,
+            );
+        }
+        self
+    }
+}
+
+impl BgTaskRegistry {
+    pub(super) fn deduplicate_remote_refusal(
+        &self,
+        metadata: &PersistedTask,
+        output_preview: &mut String,
+        status_reason: &mut Option<String>,
+        preview_only: bool,
+    ) {
+        let Some(remote) = metadata.remote.as_ref() else {
+            return;
+        };
+        let refused_terminal = remote.terminal.as_ref().filter(|record| {
+            matches!(
+                crate::exec_remote::grade(record),
+                crate::exec_remote::Verdict::RunLocally { .. }
+            )
+        });
+        let pre_dispatch =
+            remote.explicit_runon && remote.job_id.is_none() && remote.terminal.is_none();
+        if !(pre_dispatch || refused_terminal.is_some()) {
+            return;
+        }
+        let Some(reason) = status_reason.as_deref().filter(|reason| !reason.is_empty()) else {
+            return;
+        };
+
+        // Match the masked text. Watches display only the preview, while a
+        // notice can display a runner-proven refusal separately as its reason.
+        let keep_in_preview = preview_only || pre_dispatch;
+        let mut masked_reason = reason.to_owned();
+        self.mask_completion_text(&metadata.task_id, &mut masked_reason);
+        let text = &*output_preview;
+        let mut copies =
+            text.match_indices(masked_reason.as_str())
+                .filter_map(|(start, matched)| {
+                    let end = start + matched.len();
+                    let newline = text.as_bytes().get(end) == Some(&b'\n');
+                    ((start == 0 || text.as_bytes()[start - 1] == b'\n')
+                        && (end == text.len() || newline))
+                        .then_some((start, end + usize::from(newline)))
+                });
+        let Some(first) = copies.next() else {
+            // After restart the live secret values may not be available. The
+            // comparison is safe, but publishing the reason must fail closed.
+            if !preview_only {
+                *status_reason = Some(self.mask_notice_text(metadata, reason));
+            }
+            return;
+        };
+        let mut preview = String::new();
+        let mut offset = 0;
+        for (start, end) in (!keep_in_preview)
+            .then_some(first)
+            .into_iter()
+            .chain(copies)
+        {
+            preview.push_str(&text[offset..start]);
+            offset = end;
+        }
+        if offset != 0 {
+            preview.push_str(&text[offset..]);
+            *output_preview = preview;
+        }
+        if let Some(record) = refused_terminal {
+            let job_id = remote.job_id.unwrap_or(record.job_id);
+            // The generic heading adds nothing when the detailed refusal
+            // already names this job. Older saved previews can have both.
+            if reason.contains(&job_id.to_string()) {
+                let mut heading = remote_refusal_heading(Some(job_id));
+                self.mask_completion_text(&metadata.task_id, &mut heading);
+                if heading != masked_reason {
+                    *output_preview = output_preview
+                        .split_inclusive('\n')
+                        .filter(|line| line.strip_suffix('\n').unwrap_or(line) != heading)
+                        .collect();
+                }
+            }
+        }
+        if !preview_only {
+            *status_reason = (!keep_in_preview).then_some(masked_reason);
+        }
     }
 }
 
@@ -297,6 +444,55 @@ pub(super) const WATCH_PREVIEW_SOURCE_BYTES: usize =
     2 * (WATCH_PREVIEW_LINE_CAP_BYTES + WATCH_CROSS_LINE_HALO_BYTES);
 
 impl BgTaskRegistry {
+    /// Project the cached terminal render for a completion notice or watch reply.
+    pub(super) fn completion_output(
+        &self,
+        metadata: &PersistedTask,
+        render: Option<&TerminalOutputCache>,
+        paths: Option<&TaskPaths>,
+    ) -> crate::bash_background::persistence::PersistedCompletionPreview {
+        let (mut output_preview, output_truncated, blob_lines) = render
+            .map(|cache| self.completion_preview_for_notice(metadata, cache, paths))
+            .unwrap_or_else(|| (String::new(), false, None));
+        if let Some(note) = completion_note(metadata) {
+            output_preview = format!("{note}\n{output_preview}");
+        }
+        append_remote_report(&mut output_preview, metadata);
+        let note = render.and_then(|cache| cache.read_only_note.as_deref());
+        push_read_only_note(&mut output_preview, note);
+        if matches!(
+            metadata.status,
+            BgTaskStatus::Failed | BgTaskStatus::FateUnknown
+        ) {
+            if let Some(reason) = metadata
+                .status_reason
+                .as_deref()
+                .filter(|reason| *reason != STOPPED_BY_PERSON_REASON)
+            {
+                output_preview = if output_preview.is_empty() {
+                    reason.to_string()
+                } else {
+                    format!("{reason}\n{output_preview}")
+                };
+            }
+        }
+        self.append_db_hint(&metadata.task_id, &mut output_preview);
+        let bash_output_list_envelope = render
+            .and_then(|cache| append_bash_output_envelope(cache, &mut output_preview, blob_lines));
+        self.mask_completion_text(&metadata.task_id, &mut output_preview);
+        if let Some(refusal) = &metadata.sudo_refusal {
+            let trailer = bash_output_list_envelope
+                .as_ref()
+                .map(crate::list_surfaces::bash::envelope_trailer);
+            refusal.append_notice(&mut output_preview, trailer.as_deref());
+        }
+        crate::bash_background::persistence::PersistedCompletionPreview {
+            output_preview,
+            output_truncated,
+            bash_output_list_envelope,
+        }
+    }
+
     pub(super) fn saved_completion_preview(
         &self,
         metadata: &PersistedTask,
@@ -416,28 +612,92 @@ impl BgTaskRegistry {
         starts_capture: bool,
         ends_capture: bool,
     ) -> Result<(String, String), UnavailablePreview> {
-        let task = self.task(task_id);
-        let ticket_digest = task.as_ref().and_then(|task| {
-            task.lock_state()
-                .ok()
-                .and_then(|state| state.metadata.completion_ticket_digest.clone())
-        });
-        let guard = task.as_ref().map(|task| {
-            task.completion_secrets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
-        let Some(secrets) = guard.as_deref().and_then(Option::as_ref) else {
-            return Err(UnavailablePreview::restart());
-        };
+        self.render_watch_preview_window_with_source(
+            task_id,
+            bytes,
+            range,
+            starts_capture,
+            ends_capture,
+        )
+        .map(|(text, _)| text)
+    }
+
+    /// Mask a match from the watch's existing scan window without reopening the
+    /// artifact. If redaction cannot be established, there is no display text.
+    #[doc(hidden)]
+    pub fn masked_watch_match(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        bytes: &[u8],
+        range: std::ops::Range<usize>,
+        capture_boundaries: (bool, bool),
+    ) -> Option<String> {
+        if range.len() > WATCH_PREVIEW_LINE_CAP_BYTES {
+            return None;
+        }
+        // A byte regex can match inside a character. The preview masker would
+        // expand that span for display, but only the match itself is eligible.
+        std::str::from_utf8(bytes.get(range.clone())?).ok()?;
+        if range.is_empty()
+            && bytes
+                .get(range.start)
+                .is_some_and(|byte| byte & 0xC0 == 0x80)
+        {
+            return None;
+        }
+        let task = self.task_for_session(task_id, session_id)?;
+        let ticket_digest = task
+            .lock_state()
+            .ok()?
+            .metadata
+            .completion_ticket_digest
+            .clone();
+        let (starts_capture, ends_capture) = capture_boundaries;
+        let guard = task.completion_secrets.lock().ok()?;
         Self::mask_window_with_values(
             bytes,
             range,
             starts_capture,
             ends_capture,
-            secrets,
+            guard.as_ref()?,
             ticket_digest.as_deref(),
         )
+        .ok()
+        .map(|(matched, _)| matched)
+    }
+
+    pub(super) fn render_watch_preview_window_with_source(
+        &self,
+        task_id: &str,
+        bytes: &[u8],
+        range: std::ops::Range<usize>,
+        starts_capture: bool,
+        ends_capture: bool,
+    ) -> Result<((String, String), Arc<BgTask>), UnavailablePreview> {
+        let task = self.task(task_id).ok_or_else(UnavailablePreview::restart)?;
+        let ticket_digest = task
+            .lock_state()
+            .ok()
+            .and_then(|state| state.metadata.completion_ticket_digest.clone());
+        let rendered = {
+            task.completion_secrets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .ok_or_else(UnavailablePreview::restart)
+                .and_then(|secrets| {
+                    Self::mask_window_with_values(
+                        bytes,
+                        range,
+                        starts_capture,
+                        ends_capture,
+                        secrets,
+                        ticket_digest.as_deref(),
+                    )
+                })?
+        };
+        Ok((rendered, task))
     }
 
     pub(super) fn mask_window_with_values(
@@ -483,13 +743,13 @@ impl BgTaskRegistry {
         // Hash the displayed context plus 31 bytes on either side, enough to
         // include any 32-hex ticket crossing a display boundary.
         let context = super::super::watches::context_range(&text, range.start, range.end);
-        let start = crate::compress::generic::floor_char_boundary(
+        let start = floor_char_boundary(
             &text,
             context
                 .start
                 .saturating_sub(crate::log_redact::TICKET_HALO_BYTES),
         );
-        let end = crate::compress::generic::ceil_char_boundary(
+        let end = ceil_char_boundary(
             &text,
             context
                 .end
@@ -1139,9 +1399,8 @@ struct RawSlices<'a> {
 impl<'a> RawSlices<'a> {
     /// The first and last `width` bytes of `raw`, widened to char boundaries.
     fn of(raw: &'a str, width: usize) -> Self {
-        let head_end = crate::compress::generic::ceil_char_boundary(raw, width.min(raw.len()));
-        let tail_start =
-            crate::compress::generic::floor_char_boundary(raw, raw.len().saturating_sub(width));
+        let head_end = ceil_char_boundary(raw, width.min(raw.len()));
+        let tail_start = floor_char_boundary(raw, raw.len().saturating_sub(width));
         Self {
             head: &raw[..head_end],
             more_after_head: head_end < raw.len(),
@@ -1266,11 +1525,8 @@ fn mask_rendered_ticket_preview(
                     None if intact_cache || !edge_hex => (cache, line_start),
                     None => return Err(RenderedTicketPreviewError::UnmappedEdge(remaining)),
                 };
-                let from = crate::compress::generic::floor_char_boundary(
-                    source,
-                    start.saturating_sub(TICKET_HALO_BYTES),
-                );
-                let to = crate::compress::generic::ceil_char_boundary(
+                let from = floor_char_boundary(source, start.saturating_sub(TICKET_HALO_BYTES));
+                let to = ceil_char_boundary(
                     source,
                     (start + line.len() + TICKET_HALO_BYTES).min(source.len()),
                 );

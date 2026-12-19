@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) struct ExportPaths<'a> {
     registry: &'a dyn super::ProjectRegistry,
     resolved: HashMap<PathBuf, ResolveReply>,
+    project_id: Option<&'a str>,
 }
 
 impl<'a> ExportPaths<'a> {
@@ -16,14 +17,34 @@ impl<'a> ExportPaths<'a> {
         Self {
             registry,
             resolved: HashMap::new(),
+            project_id: None,
         }
     }
 
-    pub(crate) fn resolve(&mut self, path: &Path) -> Result<&ResolveReply, String> {
+    pub(crate) fn for_project(
+        registry: &'a dyn super::ProjectRegistry,
+        project_id: &'a str,
+    ) -> Self {
+        Self {
+            project_id: Some(project_id),
+            ..Self::new(registry)
+        }
+    }
+
+    fn resolve(&mut self, path: &Path) -> Result<&ResolveReply, String> {
         Ok(match self.resolved.entry(path.to_path_buf()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(self.registry.resolve(path)?),
         })
+    }
+
+    pub(crate) fn export(&mut self, path: &Path) -> Result<Result<PortablePath, PathDrop>, String> {
+        let project_id = self.project_id;
+        let reply = self.resolve(path)?;
+        if project_id.is_some_and(|id| id != reply.project_id) {
+            return Ok(Err(PathDrop::MachineLocalPath));
+        }
+        Ok(export_path(path, reply))
     }
 }
 

@@ -34,7 +34,7 @@ fn configured_restricted_aft(project: &Path) -> AftProcess {
             "command": "configure",
             "harness": "opencode",
             "project_root": project,
-            "config": user_config(json!({ "restrict_to_project_root": true })),
+            "config": user_config(json!({ "file_access": {"outside_project": "refuse"} })),
         })
         .to_string(),
     );
@@ -159,10 +159,20 @@ fn apply_patch_returns_fresh_diagnostics_for_each_final_written_file() {
         &[("AFT_FAKE_LSP_DID_CHANGE_LOG", change_log.as_os_str())],
     );
     let second = write_file(dir.path(), "second.rs", "fn main() {}\n");
+
+    let warmup_file = write_file(dir.path(), "warmup.rs", "fn warmup() {}\n");
+    super::edit_test::wait_for_inline_lsp_warmup(&mut aft, &warmup_file);
+
     let patch = "*** Begin Patch\n*** Update File: main.rs\n@@\n-fn main() { let value = 1; println!(\"{}\", value); }\n+fn main() { let answer = 1; println!(\"{}\", answer); }\n*** Update File: second.rs\n@@\n-fn main() {}\n+fn main() { let _answer = 2; }\n*** End Patch";
     let response = aft.send(
-        &json!({"id": "patch-diag", "command": "apply_patch", "patch_text": patch, "diagnostics": true})
-            .to_string(),
+        &json!({
+            "id": "patch-diag",
+            "command": "apply_patch",
+            "patch_text": patch,
+            "diagnostics": true,
+            "wait_ms": 10_000,
+        })
+        .to_string(),
     );
     assert_eq!(response["success"], true, "{response:#}");
     assert_eq!(response["lsp_complete"], true, "{response:#}");
@@ -390,6 +400,9 @@ fn apply_patch_preserves_dominant_line_endings_and_preview_parity() {
         ("lf-replacement.txt", b"alpha\nold\nomega\n".as_slice()),
         ("lf-insertion.txt", b"alpha\nomega\n".as_slice()),
         ("lf-unterminated.txt", b"alpha\nold".as_slice()),
+        ("single.json", br#"{"value":"old"}"#.as_slice()),
+        ("append.txt", b"alpha\nomega".as_slice()),
+        ("move-source.txt", b"alpha\r\nold".as_slice()),
     ];
     for (path, contents) in fixtures {
         fs::write(root.join(path), contents).unwrap();
@@ -418,11 +431,37 @@ fn apply_patch_preserves_dominant_line_endings_and_preview_parity() {
 @@
 -old
 +new
+*** Update File: single.json
+@@
+-{"value":"old"}
++{"value":"new"}
+*** Update File: append.txt
+@@
++inserted
+*** Update File: move-source.txt
+*** Move to: moved.txt
+@@
+-old
++new
 *** End Patch"#;
+    let preview_resp = preview(&mut aft, "preview-line-endings", remaining_patch);
+    assert_eq!(
+        preview_resp["success"], true,
+        "line-ending preview failed: {preview_resp:?}"
+    );
+    for (path, contents) in fixtures {
+        assert_eq!(fs::read(root.join(path)).unwrap(), contents, "{path}");
+    }
+
     let remaining_resp = apply(&mut aft, "apply-line-endings", remaining_patch);
     assert_eq!(
         remaining_resp["success"], true,
         "line-ending updates failed: {remaining_resp:?}"
+    );
+
+    assert_eq!(
+        preview_resp["preview_diff"], remaining_resp["metadata"]["diff"],
+        "preview and apply must render the same final-newline bytes"
     );
 
     let expected = [
@@ -431,14 +470,46 @@ fn apply_patch_preserves_dominant_line_endings_and_preview_parity() {
             b"alpha\r\nomega\r\ninserted\r\n".as_slice(),
         ),
         ("mixed.txt", b"alpha\r\nnew\r\nomega\r\n".as_slice()),
-        ("unterminated.txt", b"alpha\r\nnew\r\n".as_slice()),
+        ("unterminated.txt", b"alpha\r\nnew".as_slice()),
         ("lf-replacement.txt", b"alpha\nnew\nomega\n".as_slice()),
         ("lf-insertion.txt", b"alpha\nomega\ninserted\n".as_slice()),
-        ("lf-unterminated.txt", b"alpha\nnew\n".as_slice()),
+        ("lf-unterminated.txt", b"alpha\nnew".as_slice()),
+        ("single.json", br#"{"value":"new"}"#.as_slice()),
+        ("append.txt", b"alpha\nomega\ninserted".as_slice()),
+        ("moved.txt", b"alpha\r\nnew".as_slice()),
     ];
     for (path, contents) in expected {
         assert_eq!(fs::read(root.join(path)).unwrap(), contents, "{path}");
     }
+    assert!(!root.join("move-source.txt").exists());
+
+    let json_file = remaining_resp["metadata"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["relativePath"] == "single.json")
+        .expect("single.json metadata");
+    let json_after = fs::read_to_string(root.join("single.json")).unwrap();
+    let json_path = json_file["filePath"].as_str().unwrap().replace('\\', "/");
+    let expected_json_patch = aft::edit::DiffBudget::new(1)
+        .render(&json_path, r#"{"value":"old"}"#, &json_after)
+        .expect("single.json diff");
+    assert_eq!(
+        json_file["patch"].as_str(),
+        Some(expected_json_patch.as_str()),
+        "agent-facing diff must be rendered from the bytes written"
+    );
+
+    let undo = aft.send(&json!({ "id": "undo-line-endings", "command": "undo" }).to_string());
+    assert_eq!(undo["success"], true, "undo failed: {undo:?}");
+    for (path, contents) in fixtures {
+        assert_eq!(
+            fs::read(root.join(path)).unwrap(),
+            contents,
+            "backup restored different bytes for {path}"
+        );
+    }
+    assert!(!root.join("moved.txt").exists());
 
     assert!(aft.shutdown().success());
 }
@@ -482,6 +553,137 @@ fn apply_patch_move_happy_path_and_undo_restores_source() {
     );
     assert!(!root.join("nested/dest.txt").exists());
 
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn apply_patch_move_occupied_destination_refuses_entire_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let files = [
+        ("source.txt", "before\n"),
+        ("dest.txt", "keep\n"),
+        ("other.txt", "original\n"),
+    ];
+    for (name, contents) in files {
+        write_file(root, name, contents);
+    }
+    let mut aft = configured_aft(root);
+    let patch = r#"*** Begin Patch
+*** Update File: other.txt
+@@
+-original
++changed
+*** Update File: source.txt
+*** Move to: dest.txt
+@@
+-before
++after
+*** Delete File: dest.txt
+*** End Patch"#;
+
+    for response in [
+        preview(&mut aft, "preview-occupied", patch),
+        apply(&mut aft, "apply-occupied", patch),
+    ] {
+        assert_eq!(response["success"], false, "{response:?}");
+        assert_eq!(response["message"], "Failed to move source.txt to dest.txt: file already exists. Nothing was changed; use *** Delete File: first if you mean to replace it.");
+    }
+    for (name, contents) in files {
+        assert_eq!(fs::read_to_string(root.join(name)).unwrap(), contents);
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn apply_patch_move_after_delete_replaces_destination_and_is_undoable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_file(root, "source.txt", "before\n");
+    write_file(root, "dest.txt", "deleted\n");
+    let mut aft = configured_aft(root);
+    let move_path = if root.join("DEST.txt").exists() {
+        "DEST.txt"
+    } else {
+        "dest.txt"
+    };
+    let patch = format!(
+        r#"*** Begin Patch
+*** Delete File: dest.txt
+*** Update File: source.txt
+*** Move to: {move_path}
+@@
+-before
++after
+*** End Patch"#
+    );
+
+    let response = apply(&mut aft, "apply-replace", &patch);
+    assert_eq!(response["success"], true, "{response:?}");
+    assert_eq!(fs::read_to_string(root.join(move_path)).unwrap(), "after\n");
+    assert!(fs::read_dir(root)
+        .unwrap()
+        .any(|entry| entry.unwrap().file_name() == move_path));
+    assert!(!root.join("source.txt").exists());
+
+    let undo = aft.send(&json!({ "id": "undo-replace", "command": "undo" }).to_string());
+    assert_eq!(undo["success"], true, "{undo:?}");
+    assert_eq!(
+        fs::read_to_string(root.join("source.txt")).unwrap(),
+        "before\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("dest.txt")).unwrap(),
+        "deleted\n"
+    );
+    assert!(fs::read_dir(root)
+        .unwrap()
+        .any(|entry| entry.unwrap().file_name() == "dest.txt"));
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn apply_patch_move_case_only_rename_is_undoable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_file(root, "source.txt", "before\n");
+    if std::env::var_os("AFT_REQUIRE_CASE_INSENSITIVE_TEST_VOLUME").is_some() {
+        assert!(
+            root.join("SOURCE.txt").exists(),
+            "test volume must be case insensitive"
+        );
+    }
+    let mut aft = configured_aft(root);
+    let patch = r#"*** Begin Patch
+*** Update File: source.txt
+*** Move to: SOURCE.txt
+@@
+-before
++after
+*** End Patch"#;
+    let has_entry = |name| {
+        fs::read_dir(root)
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name() == name)
+    };
+
+    let response = apply(&mut aft, "apply-rename-case", patch);
+    assert_eq!(response["success"], true, "{response:?}");
+    assert!(has_entry("SOURCE.txt"));
+    assert!(!has_entry("source.txt"));
+    assert_eq!(
+        fs::read_to_string(root.join("SOURCE.txt")).unwrap(),
+        "after\n"
+    );
+
+    let undo = aft.send(&json!({ "id": "undo-rename-case", "command": "undo" }).to_string());
+    assert_eq!(undo["success"], true, "{undo:?}");
+    assert!(has_entry("source.txt"));
+    assert!(!has_entry("SOURCE.txt"));
+    assert_eq!(
+        fs::read_to_string(root.join("source.txt")).unwrap(),
+        "before\n"
+    );
     assert!(aft.shutdown().success());
 }
 
@@ -618,7 +820,7 @@ fn restricted_apply_patch_move_onto_symlink_to_outside_file_is_refused() {
 
 /// A move back onto the same symlink is otherwise turned into an in-place
 /// update of the link's location, which writes through to the target while
-/// the undo snapshot records only the link. (Under `restrict_to_project_root`
+/// the undo snapshot records only the link. (Under `file_access.outside_project`
 /// an outside target is refused earlier, as a move source read through a link.)
 #[cfg(unix)]
 #[test]

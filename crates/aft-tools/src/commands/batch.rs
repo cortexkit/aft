@@ -219,6 +219,9 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
     if let Some(valid) = write_result.syntax_valid {
         result["syntax_valid"] = serde_json::json!(valid);
     }
+    if let Some(reason) = write_result.syntax_skipped_reason {
+        result["syntax_skipped_reason"] = serde_json::json!(reason);
+    }
 
     if let Some(ref reason) = write_result.format_skipped_reason {
         result["format_skipped_reason"] = serde_json::json!(reason);

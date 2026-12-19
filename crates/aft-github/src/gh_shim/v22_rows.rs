@@ -8,6 +8,7 @@
 //! it: a governed route never runs upstream `gh`, so a silently ignored flag
 //! would change what the caller asked for.
 
+use super::api_rules::{api_output_filter_flag, is_separate_api_output_filter};
 use super::*;
 
 /// Stable tuple of the review-comment reply API rule (see `api_tuple`).
@@ -469,18 +470,8 @@ fn api_payload_items<R: Read>(
             index += consumed;
             continue;
         }
-        let flag = match value.split_once('=') {
-            Some((flag, _)) if matches!(flag, "--jq" | "-q" | "--template" | "-t") => flag,
-            _ => value,
-        };
-        if matches!(flag, "--jq" | "--template") || flag.starts_with("-q") || flag.starts_with("-t")
-        {
-            return Err(CanonicalizeError::typed(
-                RefusalCode::UnsupportedFlag,
-                format!(
-                    "{flag}: a post as the bot prints only the link to what it posted, so there is nothing for --jq/-q or --template/-t to filter; read the item back with a gh api GET, which accepts them"
-                ),
-            ));
+        if let Some(flag) = api_output_filter_flag(value) {
+            return Err(unsupported_bot_output_filter(flag));
         }
         if value.starts_with('-') {
             return Err(CanonicalizeError::unclassified(format!(
@@ -495,6 +486,15 @@ fn api_payload_items<R: Read>(
         index += 1;
     }
     Ok(items)
+}
+
+fn unsupported_bot_output_filter(flag: &str) -> CanonicalizeError {
+    CanonicalizeError::typed(
+        RefusalCode::UnsupportedFlag,
+        format!(
+            "{flag}: a post as the bot prints only the link to what it posted, so there is nothing for --jq/-q or --template/-t to filter; read the item back with a gh api GET, which accepts them"
+        ),
+    )
 }
 
 /// The string fields of a governed API write. Each name must be one of
@@ -681,11 +681,13 @@ fn stack_write_target(path: &str) -> Option<(String, Option<String>, &'static st
     Some((repository, stack_number, action))
 }
 
-/// A review-thread mutation as the shim read it.
+/// A review-thread mutation as the shim read it, including any flag that
+/// prevents the shim from executing it.
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct ReviewThreadMutation {
     pub(super) tuple: &'static str,
     pub(super) thread_id: String,
+    output_filter: Option<String>,
 }
 
 /// Classify `gh api graphql` carrying exactly one `resolveReviewThread` or
@@ -740,6 +742,9 @@ pub(super) fn canonicalize_review_thread(
             mutation.tuple
         )));
     }
+    if let Some(flag) = mutation.output_filter.as_deref() {
+        return Err(unsupported_bot_output_filter(flag));
+    }
     let repository = resolve_request_repository(TargetRepository {
         explicit: explicit_repo(args),
         url: None,
@@ -763,10 +768,9 @@ pub(super) fn canonicalize_review_thread(
 ///
 /// Admitted: the `graphql` endpoint, an optional `POST` method, one inline
 /// `query` field, the one variable the document uses for the thread id, and at
-/// most one `--repo`/`-R` naming the repository. Anything else (`--input`,
-/// headers, output flags, other variables, a typed field gh would expand or
-/// read from a file) is refused, because the bytes gh would send must be the
-/// bytes inspected here.
+/// most one `--repo`/`-R` naming the repository. Output filters are recorded
+/// so a declared mutation gets the same refusal as a bot REST post. Other
+/// flags and fields that could change the request are not admitted.
 ///
 /// The repository is not part of the GraphQL request. It selects the bot
 /// binding, and the route holder refuses the request unless the thread
@@ -791,6 +795,7 @@ pub(super) fn review_thread_mutation(args: &[OsString]) -> Result<ReviewThreadMu
     let mut variables = BTreeMap::<String, String>::new();
     let mut endpoint_seen = false;
     let mut repository_seen = false;
+    let mut output_filter = None;
     let mut index = 1;
     while index < args.len() {
         let value = args[index]
@@ -799,6 +804,13 @@ pub(super) fn review_thread_mutation(args: &[OsString]) -> Result<ReviewThreadMu
         index += 1;
         if matches!(value, "graphql" | "/graphql") && !endpoint_seen {
             endpoint_seen = true;
+            continue;
+        }
+        if let Some(flag) = api_output_filter_flag(value) {
+            output_filter.get_or_insert_with(|| flag.to_string());
+            if is_separate_api_output_filter(value) && index < args.len() {
+                index += 1;
+            }
             continue;
         }
         let repository = if matches!(value, "--repo" | "-R") {
@@ -907,7 +919,12 @@ pub(super) fn review_thread_mutation(args: &[OsString]) -> Result<ReviewThreadMu
         return Err("not a graphql request".into());
     }
     let query = query.ok_or("a review-thread mutation needs an inline query field")?;
-    review_thread_document(&query, &variables)
+    let (tuple, thread_id) = review_thread_document(&query, &variables)?;
+    Ok(ReviewThreadMutation {
+        tuple,
+        thread_id,
+        output_filter,
+    })
 }
 
 fn is_graphql_name(value: &str) -> bool {
@@ -924,7 +941,7 @@ fn is_graphql_name(value: &str) -> bool {
 fn review_thread_document(
     document: &str,
     variables: &BTreeMap<String, String>,
-) -> Result<ReviewThreadMutation, String> {
+) -> Result<(&'static str, String), String> {
     use apollo_parser::cst::{self, CstNode};
     use apollo_parser::Parser;
 
@@ -1057,5 +1074,5 @@ fn review_thread_document(
     {
         return Err("threadId is not a GitHub node id".into());
     }
-    Ok(ReviewThreadMutation { tuple, thread_id })
+    Ok((tuple, thread_id))
 }

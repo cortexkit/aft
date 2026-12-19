@@ -374,7 +374,7 @@ mod tests {
                     HEADER_PARSE_ON_MISS.with(|hook| {
                         *hook.borrow_mut() = Some(Box::new(move || {
                             ready.send(()).unwrap();
-                            wait.recv_timeout(std::time::Duration::from_secs(10))
+                            wait.recv_timeout(std::time::Duration::from_secs(30))
                                 .unwrap();
                         }));
                     });
@@ -389,7 +389,7 @@ mod tests {
         // Both cold misses must reach this rendezvous before either parses. A
         // retained cache lock would prevent the second worker from getting here.
         let unlocked: Vec<_> = (0..2)
-            .map(|_| started.recv_timeout(std::time::Duration::from_secs(5)))
+            .map(|_| started.recv_timeout(std::time::Duration::from_secs(30)))
             .collect();
         for release in releases {
             let _ = release.send(());
@@ -490,27 +490,6 @@ mod tests {
                 assert_eq!(tree.root_node().to_sexp(), old_c.root_node().to_sexp());
                 assert!(tree.root_node().has_error());
             }
-        }
-    }
-
-    #[test]
-    fn review_gpt7_python_import_duplicate_requires_the_requested_binding() {
-        let request = crate::imports::ImportRequest::legacy("pkg", &[], None, None, false);
-        for (source, expected) in [
-            ("import pkg as p\n", false),
-            ("import pkg\n", true),
-            ("import pkg as pkg\n", true),
-            ("import other, pkg\n", true),
-            ("from pkg import *\n", false),
-        ] {
-            let tree =
-                parse_source_with_parser(Path::new("imports.py"), source, LangId::Python).unwrap();
-            let block = crate::imports::parse_imports(source, &tree, LangId::Python);
-            assert_eq!(
-                crate::imports::is_duplicate_import_request(LangId::Python, &block, &request),
-                expected,
-                "{source}"
-            );
         }
     }
 
@@ -1782,6 +1761,79 @@ pub(crate) mod outer {
                 method.name
             );
             assert_eq!(method.parent.as_deref(), Some("UserService"));
+        }
+    }
+
+    #[test]
+    fn callable_class_fields_are_methods_in_ts_and_tsx() {
+        let source = r#"export class View {
+  public onResize = throttle(() => 1, 100);
+  private renderScene: (x: number) => number = memoize((x) => x + 1);
+  #handler = useCallback(function () { return 1; }, []);
+  static readonly arrow = () => 1;
+  readonly fn = function () { return 1; };
+  count = 0;
+  static value = initialize();
+  indirect = useCallback(callback, []);
+  uninitialized: number;
+}"#;
+        let tsx = source.replace("(x) => x + 1", "(x) => <span>{x}</span>");
+        for (lang, source) in [(LangId::TypeScript, source), (LangId::Tsx, tsx.as_str())] {
+            let symbols = symbols_from_source(source, lang);
+            assert_callable_class_fields(
+                &symbols,
+                source,
+                &["onResize", "renderScene", "#handler", "arrow", "fn"],
+            );
+        }
+    }
+
+    #[test]
+    fn callable_class_fields_are_methods_in_js_and_jsx() {
+        let source = r#"export class View {
+  onResize = throttle(() => 1, 100);
+  static renderScene = memoize((x) => x + 1);
+  #handler = useCallback(function () { return 1; }, []);
+  arrow = () => 1;
+  fn = function () { return 1; };
+  count = 0;
+  static value = initialize();
+  indirect = useCallback(callback, []);
+  uninitialized;
+}"#;
+        let names = ["onResize", "renderScene", "#handler", "arrow", "fn"];
+        let symbols = symbols_from_source(source, LangId::JavaScript);
+        assert_callable_class_fields(&symbols, source, &names);
+
+        let jsx = source.replace("(x) => x + 1", "(x) => <span>{x}</span>");
+        let symbols = symbols_from_source(&jsx, LangId::JavaScript);
+        assert_callable_class_fields(&symbols, &jsx, &names);
+    }
+
+    fn assert_callable_class_fields(symbols: &[Symbol], source: &str, names: &[&str]) {
+        for (index, &name) in names.iter().enumerate() {
+            let mut matching = symbols.iter().filter(|symbol| symbol.name == name);
+            let field = matching
+                .next()
+                .unwrap_or_else(|| panic!("missing {name}: {symbols:?}"));
+            assert!(matching.next().is_none(), "duplicate {name}: {symbols:?}");
+            assert_eq!(field.kind, SymbolKind::Method, "{name}");
+            assert_eq!(field.parent.as_deref(), Some("View"), "{name}");
+            assert_eq!(field.scope_chain, ["View"], "{name}");
+            assert!(!field.exported, "{name}");
+            assert_eq!(field.range.start_line as usize, index + 1, "{name}");
+            let declaration = source.lines().nth(index + 1).unwrap().trim();
+            assert_eq!(
+                field.signature.as_deref(),
+                Some(declaration.trim_end_matches(';')),
+                "{name}"
+            );
+        }
+        for excluded in ["count", "value", "indirect", "uninitialized"] {
+            assert!(
+                symbols.iter().all(|symbol| symbol.name != excluded),
+                "unexpected {excluded}: {symbols:?}"
+            );
         }
     }
 

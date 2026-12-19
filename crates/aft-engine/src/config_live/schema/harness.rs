@@ -29,6 +29,7 @@ pub(super) fn fields(base: &Map<String, Value>) -> Map<String, Value> {
         result.insert(name.into(), base[name].clone());
     }
     for (name, leaves) in [
+        ("file_access", &["outside_project"][..]),
         ("github", &["read", "write"][..]),
         ("sandbox", &["read_deny", "write_allow"][..]),
         ("lsp", &["diagnostics_on_edit"][..]),
@@ -50,6 +51,7 @@ pub(super) fn fields(base: &Map<String, Value>) -> Map<String, Value> {
                 "long_running_reminder_enabled"
                     | "long_running_reminder_interval_ms"
                     | "powershell_tool"
+                    | "project_filters"
             )
         });
     result

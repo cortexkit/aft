@@ -4,6 +4,7 @@
 
 use super::{readiness, *};
 use crate::{
+    config::Config,
     config_resolve::{ConfigTier, RawAftConfig},
     subc_config::ApprovedUser,
 };
@@ -34,14 +35,16 @@ pub(super) fn select_for_bind<'a>(
         .map_err(|reason| ("config_divergence", reason))?;
     Ok((Some(session.user()), selected))
 }
+pub use startup::PROJECT_SETTINGS_CAPABILITY;
 pub(super) use startup::{
     initialize_storage, initialize_task_cleanup, legacy_catalog, negotiate, wait_for_first_view,
-    LegacySettings, PROJECT_SETTINGS_CAPABILITY,
+    LegacySettings,
 };
 
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(5);
 const WAITING_HEALTH: &str =
     "AFT is not ready because its settings are unavailable from Subconscious.";
+const REFUSED_HEALTH: &str = "AFT is not ready because Subconscious refused its settings request";
 const PENDING_HEALTH: &str = "AFT is using its last approved settings while a settings update awaits approval in Subconscious.";
 
 fn declaration(path: Option<&Path>) -> Option<(ConfigDeclareRequest, Schema)> {
@@ -65,19 +68,25 @@ async fn request<T: serde::Serialize, R: serde::de::DeserializeOwned>(
     control: &readiness::DaemonControl,
     body: &T,
 ) -> Result<R, &'static str> {
-    match request_reply(control, body).await {
-        Ok(reply) => Ok(reply),
-        Err(readiness::ControlError::Refused { code, .. }) if code == "config_gated" => {
-            Err("no_approved_config")
+    request_reply(control, body).await.map_err(request_failure)
+}
+
+fn request_failure(error: readiness::ControlError) -> &'static str {
+    match error {
+        readiness::ControlError::Refused { code, .. } if code == "config_gated" => {
+            "no_approved_config"
         }
-        Err(readiness::ControlError::Refused { code, .. }) if code == "unknown_project" => {
-            Err("unknown_project")
+        readiness::ControlError::Refused { code, .. } if code == "unknown_project" => {
+            "unknown_project"
         }
-        Err(readiness::ControlError::Refused { code, .. }) => {
-            log::warn!("daemon refused settings control request ({code})");
-            Err("settings_request_failed")
+        readiness::ControlError::Refused { code, detail, .. } => {
+            crate::slog_warn!(
+                "daemon refused settings control request ({code}); detail={}",
+                detail.unwrap_or(Value::Null)
+            );
+            "settings_request_failed"
         }
-        _ => Err("settings_request_failed"),
+        _ => "settings_request_failed",
     }
 }
 
@@ -154,24 +163,65 @@ fn validate_user(value: &Value) -> Result<ConfigTier, String> {
             return Err("/shell/env_provider".into());
         }
     }
-    if value.pointer("/semantic/backend").and_then(Value::as_str) == Some("synapse")
-        && value
-            .pointer("/semantic/model")
-            .and_then(Value::as_str)
-            .is_none_or(|model| model.trim().is_empty())
-    {
-        return Err("/semantic/model".into());
-    }
     Ok(tier)
 }
 
+fn resolve_daemon_user_tier(tier: &ConfigTier) -> crate::config_resolve::ResolveResult {
+    crate::config_resolve::resolve_config_for_mode(
+        std::slice::from_ref(tier),
+        None,
+        crate::config_resolve::ConfigMode::Subc(None),
+    )
+}
+
+fn validate_effective(
+    value: &Value,
+    sources: &std::collections::BTreeMap<String, subc_config::Layer>,
+) -> Result<ConfigTier, String> {
+    fn translate(block: &mut Value, canonical_is_default: bool) {
+        let Some(block) = block.as_object_mut() else {
+            return;
+        };
+        if let Some(value) =
+            aft_base::config_fix::outside_project_replacement(block, canonical_is_default)
+        {
+            let value = Value::from(value);
+            block.remove("restrict_to_project_root");
+            block.entry("file_access").or_insert_with(|| json!({}))["outside_project"] = value;
+        }
+    }
+
+    let mut value = value.clone();
+    let is_default = |path: &str| sources.get(path) == Some(&subc_config::Layer::Default);
+    translate(&mut value, is_default("/file_access/outside_project"));
+    if let Some(harnesses) = value.get_mut("harnesses").and_then(Value::as_object_mut) {
+        for (name, block) in harnesses {
+            let name = name.replace('~', "~0").replace('/', "~1");
+            let path = format!("/harnesses/{name}/file_access/outside_project");
+            translate(block, is_default(path.as_str()));
+        }
+    }
+    validate_user(&value)
+}
+
 fn resolve_user(view: &ConfigView) -> Result<(ConfigTier, crate::config::Config), &'static str> {
-    let tier = validate_user(&view.effective).map_err(|_| "invalid_settings_view")?;
-    let resolved = crate::config_resolve::resolve_config(std::slice::from_ref(&tier));
+    let tier =
+        validate_effective(&view.effective, &view.sources).map_err(|_| "invalid_settings_view")?;
+    let resolved = resolve_daemon_user_tier(&tier);
     if !resolved.errors.is_empty() || resolved.config.cache_config_unknown.is_some() {
         return Err("invalid_settings_view");
     }
     Ok((tier, resolved.config))
+}
+
+fn publish_process_roots(ctx: &AppContext, user: &Config) {
+    // Keep the process context's storage and cache leases. Publishing an
+    // AppContext config also publishes its process-wide durability and memory.
+    ctx.update_config(|current| {
+        current.index.roots.clone_from(&user.index.roots);
+        current.durability.macos_full_sync = user.durability.macos_full_sync;
+        current.memory = user.memory;
+    });
 }
 
 async fn report(
@@ -196,6 +246,7 @@ async fn report(
 
 pub(super) struct Session {
     schema: Arc<Schema>,
+    process_context: Arc<AppContext>,
     user: ApprovedUser,
     view: tokio::sync::Mutex<ConfigView>,
     hint: Notify,
@@ -208,9 +259,16 @@ pub(super) struct Session {
 }
 
 impl Session {
-    fn new(schema: Arc<Schema>, user: ConfigTier, view: ConfigView, project_views: bool) -> Self {
+    fn new(
+        schema: Arc<Schema>,
+        process_context: Arc<AppContext>,
+        user: ConfigTier,
+        view: ConfigView,
+        project_views: bool,
+    ) -> Self {
         Self {
             schema,
+            process_context,
             user: ApprovedUser::new(user),
             pending: AtomicBool::new(view.declaration_pending.is_some()),
             view: tokio::sync::Mutex::new(view),
@@ -274,10 +332,12 @@ impl Session {
             return Ok(());
         }
         let user = self.user.clone();
+        let process_context = self.process_context.clone();
         let candidate = next.clone();
+        let overrides = control.metrics.text_overrides.clone();
         let result = tokio::task::spawn_blocking(move || {
             let (tier, config) = resolve_user(&candidate)?;
-            let old = crate::config_resolve::resolve_config(&[user.snapshot()]).config;
+            let old = resolve_daemon_user_tier(&user.snapshot()).config;
             if crate::config_live::apply_live_config(&old, &config, &old)
                 .deferred
                 .into_iter()
@@ -285,8 +345,8 @@ impl Session {
             {
                 return Err("settings_require_restart");
             }
-            aft_store::sync::set_macos_full_sync(config.durability.macos_full_sync);
-            crate::memory::profile::publish(config.memory);
+            publish_process_roots(&process_context, &config);
+            overrides.configure(&config);
             user.replace(tier);
             Ok(())
         })
@@ -325,7 +385,7 @@ impl Session {
         }
         if !self.ready() && frame.header.ty == FrameType::Request {
             if let Some(reply) =
-                startup::pre_ready_reply(frame, None, "settings_catalog_starting").await?
+                startup::pre_ready_reply(frame, None, &"settings_catalog_starting".into()).await?
             {
                 send_frame(writer, metrics, reply).await?;
                 return Ok(true);

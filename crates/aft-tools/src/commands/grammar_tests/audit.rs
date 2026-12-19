@@ -40,7 +40,8 @@ fn run(name: &str, test: fn()) {
         .unwrap();
     assert!(
         result.status.success(),
-        "{name}\n{}\n{}",
+        "{name} subprocess failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        result.status,
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
@@ -128,6 +129,87 @@ fn until<T>(mut get: impl FnMut() -> Option<T>, why: &str) -> T {
 }
 
 const SOURCE: &str = "local function source(input)\n return input + 1\nend\n";
+
+fn staged_with_slow_prepare(elapsed: Duration) -> Fixture {
+    let f = fixture(false);
+    crate::grammar::test_seams::publish_verified_artifact(
+        &crate::root_cache::cache_root(&f.ctx.config()),
+        crate::grammar::manifest("luau").unwrap(),
+        &f.wasm,
+    )
+    .unwrap();
+    *f.registry.load_hook.lock() = Some(Box::new(move || {
+        crate::bounded_io::advance_grammar_preparation_for_test(elapsed);
+    }));
+    f
+}
+
+isolated!(grammar_cold_outline_keeps_file_read_time, || {
+    let f = staged_with_slow_prepare(crate::bounded_io::IO_BUDGET + Duration::from_secs(1));
+    let path = write(&f.root, "source.luau", SOURCE);
+    let response = ask(&f.ctx, "outline", json!({"file":path}));
+    assert!(response.success, "{response:?}");
+    assert!(response.data["text"].as_str().unwrap().contains("source"));
+    assert!(f.registry.load_hook.lock().is_none());
+});
+
+isolated!(grammar_cold_zoom_keeps_file_read_time, || {
+    let budget = Duration::from_secs(25);
+    let f = staged_with_slow_prepare(budget + Duration::from_secs(1));
+    let path = write(&f.root, "source.luau", SOURCE);
+    let _scope = crate::bounded_io::enter_if_absent(budget);
+    let response = ask(&f.ctx, "zoom", json!({"file":path, "symbol":"source"}));
+    assert!(response.success, "{response:?}");
+    assert!(response.data["content"]
+        .as_str()
+        .unwrap()
+        .contains("return input + 1"));
+    assert!(f.registry.load_hook.lock().is_none());
+    assert_eq!(
+        crate::bounded_io::read(&path, None).unwrap(),
+        SOURCE.as_bytes()
+    );
+});
+
+isolated!(grammar_cold_outline_keeps_caller_io_deadline, || {
+    let budget = crate::bounded_io::IO_BUDGET;
+    let f = staged_with_slow_prepare(budget + Duration::from_secs(1));
+    let path = write(&f.root, "source.luau", SOURCE);
+    let _scope = crate::bounded_io::enter(Some(crate::bounded_io::Budget::after(budget)));
+    let response = ask(&f.ctx, "outline", json!({"file":path}));
+    assert!(!response.success, "{response:?}");
+    assert_eq!(response.data["code"], "read_deadline_exceeded");
+    assert!(f.registry.load_hook.lock().is_none());
+});
+
+isolated!(grammar_cold_outline_keeps_capped_io_deadline, || {
+    let budget = crate::bounded_io::IO_BUDGET;
+    let f = staged_with_slow_prepare(budget + Duration::from_secs(1));
+    let path = write(&f.root, "source.luau", SOURCE);
+    let _scope = crate::bounded_io::enter_if_absent(budget * 2);
+    let capped = crate::bounded_io::current()
+        .unwrap()
+        .capped(Instant::now() + budget);
+    let response = crate::bounded_io::with_budget(Some(capped), || {
+        ask(&f.ctx, "outline", json!({"file":path}))
+    });
+    assert!(!response.success, "{response:?}");
+    assert_eq!(response.data["code"], "read_deadline_exceeded");
+    assert!(f.registry.load_hook.lock().is_none());
+});
+
+isolated!(grammar_cold_outline_keeps_caller_work_deadline, || {
+    let budget = Duration::from_secs(10);
+    let f = staged_with_slow_prepare(budget + Duration::from_secs(1));
+    let path = write(&f.root, "source.luau", SOURCE);
+    let response = aft_base::work_deadline::run(Instant::now() + budget, || {
+        ask(&f.ctx, "outline", json!({"file":path}))
+    })
+    .unwrap();
+    assert!(!response.success, "{response:?}");
+    assert_eq!(response.data["code"], "read_deadline_exceeded");
+    assert!(f.registry.load_hook.lock().is_none());
+});
 
 isolated!(
     side_copies_retry_a_ready_grammar_without_an_edit,
@@ -712,25 +794,24 @@ fn outline_guards() {
     let files = ask(&f.ctx, "outline", json!({"file":f.root,"files":true}));
     assert!(files.success, "{:?}", files.data);
     assert_eq!(files.data["complete"], false, "{:?}", files.data);
-    assert!(files.data.get("gaps").is_none());
+    assert_eq!(files.data["gaps"][0]["code"], "partial_outline");
+    assert_eq!(files.data["gaps"][0]["path"], json!(bad));
     let skipped = files.data["skipped_files"].as_array().unwrap();
     assert!(skipped
         .iter()
         .any(|row| row["file"] == "large.luau" && row["reason"] == "too_large"));
-    assert!(
-        skipped
-            .iter()
-            .any(|row| row["file"] == "nested/bad.luau" && row["reason"] == "parse_error"),
-        "{:?}",
-        files.data
-    );
+    assert!(!skipped.iter().any(|row| row["file"] == "nested/bad.luau"));
+    assert!(files.data["content_files"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(crate::path_identity::normalize_path(&bad))));
     let batch = ask(&f.ctx, "outline", json!({"files":[large,bad]}));
     assert!(batch.success, "{:?}", batch.data);
     assert_eq!(batch.data["complete"], false);
-    assert!(batch.data.get("gaps").is_none());
+    assert_eq!(batch.data["gaps"][0]["code"], "partial_outline");
     let skipped = batch.data["skipped_files"].as_array().unwrap();
     assert!(skipped.iter().any(|row| row["reason"] == "too_large"));
-    assert!(skipped.iter().any(|row| row["reason"] == "parse_error"));
+    assert!(!skipped.iter().any(|row| row["reason"] == "parse_error"));
     let directory = ask(&f.ctx, "outline", json!({"directory":f.root}));
     assert!(directory.success, "{:?}", directory.data);
     assert_eq!(directory.data["complete"], false, "{:?}", directory.data);
@@ -924,6 +1005,13 @@ fn todo_gaps(terminal: bool) {
         f.registry
             .force_unavailable_for_test(GrammarState::AttemptsExhausted)
     });
+    // A query that waits for a record that will never exist would sit out the
+    // whole store wait. Make that wait far longer than any slow runner needs
+    // for a real answer, so the elapsed-time check below separates the two.
+    let store_wait = Duration::from_secs(600);
+    aft_engine::test_bridge::search_misc::inspect::data_sources::set_todo_store_wait_for_test(
+        &f.root, store_wait,
+    );
     configure_inspect(&f);
     let runtime = f.ctx.data_checkout().unwrap();
     runtime.wait_for_memory_profile_idle_for_test();
@@ -942,7 +1030,7 @@ fn todo_gaps(terminal: bool) {
         let started = Instant::now();
         let response = inspect_category(&f.ctx, &f.root, "todos");
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < store_wait / 5,
             "TODO query waited for a nonexistent record"
         );
         assert!(response.success, "{:?}", response.data);
@@ -1044,7 +1132,12 @@ fn dead_code_gaps() {
             .any(|gap| gap["kind"] == "language_unsupported"
                 && gap["language"] == "luau"
                 && gap["files"] == 1));
-        assert!(response.data["text"].as_str().unwrap().contains("luau"));
+        let text = response.data["text"].as_str().unwrap();
+        assert!(
+            text.lines()
+                .any(|line| line == "- Dead code: no analysis for Luau (1 file)."),
+            "{text}"
+        );
         assert!(!response.data["details"]["dead_code"]
             .as_array()
             .is_some_and(|items| items.iter().any(|item| item["file"] == "source.luau")));
@@ -1189,21 +1282,34 @@ fn todos_during_publication(deferred: bool) {
         let low = aft_base::disk_full::fail_write_for_test(&f.storage, "publish");
         drop(publication);
         runtime.wait_for_memory_profile_idle_for_test();
+        let failure = runtime.last_failure();
+        assert!(
+            failure
+                .as_ref()
+                .is_some_and(|failure| aft_base::view_disk_full::is_message(&failure.error)),
+            "expected delta publication to hit disk-full backoff, got {failure:?}"
+        );
         (None, Some(low))
     } else {
         (Some(publication), None)
     };
     let view = runtime.view().unwrap();
-    assert!(view.current_state().skipped_parses().is_empty());
-    assert!(runtime.checkout().has_unpublished_grammar_changes());
+    assert!(
+        view.current_state().skipped_parses().is_empty(),
+        "grammar refresh did not resolve the Luau parse gap"
+    );
+    assert!(
+        runtime.checkout().has_unpublished_grammar_changes(),
+        "grammar changes should still be unpublished before TODO inspection"
+    );
+    // The delta gate is after refresh. Inspect must find the marker in the
+    // live changes on its first lookup, while the delta is held or fails.
+    aft_engine::test_bridge::search_misc::inspect::data_sources::set_todo_store_wait_for_test(
+        &f.root,
+        Duration::ZERO,
+    );
     for _ in 0..2 {
-        let start = Instant::now();
         let response = inspect_category(&f.ctx, &f.root, "todos");
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "TODO query waited for delta publication: {:?}",
-            response.data
-        );
         assert!(response.success, "{:?}", response.data);
         assert_eq!(
             response.data["summary"]["todos"]["count"], 1,
@@ -1216,6 +1322,10 @@ fn todos_during_publication(deferred: bool) {
             .unwrap()
             .contains("ready marker"));
     }
+    assert!(
+        runtime.checkout().has_unpublished_grammar_changes(),
+        "TODO inspection must succeed without publishing the grammar changes"
+    );
     drop(publication);
 }
 
@@ -1375,7 +1485,7 @@ isolated!(
     luau_s4_round4_outline_syntax_only_in_batch_and_fallback_directories,
     || {
         let f = fixture(true);
-        write(&f.root, "bad.luau", "function broken()\n return @@@\nend\n");
+        let bad = write(&f.root, "bad.luau", "function broken()\n return @@@\nend\n");
         let fallback = crate::test_context(Box::new(NoBatch(None)), (*f.ctx.config()).clone());
         fallback.set_canonical_cache_root(f.root.clone());
         for ctx in [&fallback, &f.ctx] {
@@ -1388,10 +1498,23 @@ isolated!(
                 assert_eq!(response.data["complete"], false, "{:?}", response.data);
                 assert!(response.data["skipped_files"]
                     .as_array()
+                    .is_none_or(|gaps| !gaps.iter().any(|gap| gap["file"] == "bad.luau")));
+                assert_eq!(response.data["gaps"][0]["code"], "partial_outline");
+                assert_eq!(response.data["gaps"][0]["path"], json!(bad));
+                assert_eq!(
+                    response.data["text"]
+                        .as_str()
+                        .unwrap()
+                        .matches("Partial outline:")
+                        .count(),
+                    1,
+                    "{:?}",
+                    response.data
+                );
+                assert!(response.data["content_files"]
+                    .as_array()
                     .unwrap()
-                    .iter()
-                    .any(|gap| gap["file"] == "bad.luau" && gap["reason"] == "parse_error"));
-                assert!(response.data.get("gaps").is_none());
+                    .contains(&json!(crate::path_identity::normalize_path(&bad))));
             }
         }
     }
@@ -1543,13 +1666,15 @@ isolated!(
         let cold = ask(&f.ctx, "outline", json!({"file":f.root,"files":true}));
         assert!(cold.success, "{:?}", cold.data);
         assert_eq!(cold.data["complete"], false);
-        assert_eq!(
-            cold.data["skipped_files"],
-            json!([{"file":"bad.luau","reason":"parse_error"}])
-        );
+        assert!(cold.data.get("skipped_files").is_none());
+        assert_eq!(cold.data["gaps"][0]["code"], "partial_outline");
+        assert_eq!(cold.data["gaps"][0]["path"], json!(bad));
         assert_eq!(
             cold.data["content_files"],
-            json!([crate::path_identity::normalize_path(&valid)])
+            json!([
+                crate::path_identity::normalize_path(&bad),
+                crate::path_identity::normalize_path(&valid)
+            ])
         );
 
         let checkout = f.ctx.data_checkout().unwrap();
@@ -1585,7 +1710,7 @@ isolated!(
 
         let warm = ask(&f.ctx, "outline", json!({"file":f.root,"files":true}));
         assert!(warm.success, "{:?}", warm.data);
-        for field in ["skipped_files", "complete", "content_files"] {
+        for field in ["skipped_files", "complete", "content_files", "gaps", "text"] {
             assert_eq!(
                 warm.data.get(field),
                 cold.data.get(field),
@@ -1594,6 +1719,7 @@ isolated!(
                 warm.data
             );
         }
+        assert_eq!(parser.cached_has_error(&bad), Some(true));
         assert_eq!(parser.cached_has_error(&valid), Some(false));
     }
 );

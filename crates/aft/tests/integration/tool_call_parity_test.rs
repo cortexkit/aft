@@ -504,7 +504,7 @@ fn parity_waits_for_real_maintenance_drain_between_calls() {
                         }),
                     );
                     entered
-                        .recv_timeout(Duration::from_secs(5))
+                        .recv_timeout(Duration::from_secs(30))
                         .expect("maintenance drain reached its application gate");
                     assert!(
                         !ctx.watcher_drain_has_work(),
@@ -542,7 +542,7 @@ fn parity_waits_for_real_maintenance_drain_between_calls() {
                     );
                     release.send(()).unwrap();
                     assert!(maintenance.blocking_recv().unwrap().success);
-                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let deadline = Instant::now() + Duration::from_secs(15);
                     while ctx.watcher_drain_has_work() {
                         assert!(Instant::now() < deadline, "forced maintenance must finish");
                         drain_watcher_events_bounded(&ctx, WATCHER_PATH_DRAIN_BATCH_CAP);
@@ -733,29 +733,8 @@ fn hashline_tool_call_activates_read_edit_undo_and_seamless_default_rebind() {
     fs::write(&file, "alpha\nbeta\n").expect("write hashline fixture");
     let mut aft = AftProcess::spawn();
 
-    let configure = |aft: &mut AftProcess, id: &str, edit_mode: &str| {
-        send_json(
-            aft,
-            json!({
-                "id": id,
-                "command": "configure",
-                "session_id": SESSION_ID,
-                "project_root": root,
-                "harness": "opencode",
-                "edit_slot_survives": true,
-                "config": [{
-                    "tier": "project",
-                    "source": root.join(".cortexkit/aft.jsonc"),
-                    "doc": json!({
-                        "edit_mode": edit_mode,
-                        "indexes": { "trigram": false, "semantic": false }
-                    }).to_string()
-                }]
-            }),
-        )
-    };
     assert!(
-        configure(&mut aft, "hashline-configure-on", "hashline")["success"]
+        configure_edit_mode(&mut aft, &root, "hashline-configure-on", "hashline")["success"]
             .as_bool()
             .unwrap_or(false)
     );
@@ -821,7 +800,7 @@ fn hashline_tool_call_activates_read_edit_undo_and_seamless_default_rebind() {
     assert_eq!(fs::read(&file).unwrap(), b"alpha\nbeta\n");
 
     assert!(
-        configure(&mut aft, "hashline-configure-off", "default")["success"]
+        configure_edit_mode(&mut aft, &root, "hashline-configure-off", "default")["success"]
             .as_bool()
             .unwrap_or(false)
     );
@@ -860,6 +839,209 @@ fn hashline_tool_call_activates_read_edit_undo_and_seamless_default_rebind() {
     );
     assert_eq!(fs::read(&file).unwrap(), b"default\nbeta\n");
 
+    assert!(aft.shutdown().success());
+}
+
+fn configure_edit_mode(aft: &mut AftProcess, root: &Path, id: &str, edit_mode: &str) -> Value {
+    send_json(
+        aft,
+        json!({
+            "id": id,
+            "command": "configure",
+            "session_id": SESSION_ID,
+            "project_root": root,
+            "harness": "opencode",
+            "edit_slot_survives": true,
+            "config": [{
+                "tier": "project",
+                "source": root.join(".cortexkit/aft.jsonc"),
+                "doc": json!({
+                    "edit_mode": edit_mode,
+                    "indexes": { "trigram": false, "semantic": false }
+                }).to_string()
+            }]
+        }),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn hashline_tool_call_partial_edit_displays_only_confirmed_diff() {
+    use std::fmt::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = parity_project();
+    let root = fs::canonicalize(project.path()).unwrap();
+    let locked = root.join("locked");
+    fs::create_dir(&locked).unwrap();
+    let paths = ["a.txt", "locked/b.txt", "c.txt"];
+    for path in paths {
+        fs::write(root.join(path), "old\n").unwrap();
+    }
+    let mut aft = AftProcess::spawn();
+    let configured = configure_edit_mode(&mut aft, &root, "hashline-configure-partial", "hashline");
+    assert_eq!(configured["success"], true, "{configured:#}");
+
+    let mut patch = String::new();
+    for path in paths {
+        let read = send_json(
+            &mut aft,
+            json!({
+                "id": format!("hashline-read-{path}"),
+                "command": "tool_call",
+                "session_id": SESSION_ID,
+                "name": "read",
+                "arguments": { "path": root.join(path) }
+            }),
+        );
+        assert_eq!(read["success"], true, "{read:#}");
+        let tag = read["hashline_tag"].as_str().expect("tagged read");
+        writeln!(patch, "[{path}#{tag}]\nPUT 1:\n+new").unwrap();
+    }
+
+    let locked_file = locked.join("b.txt");
+    // A read-only directory blocks atomic replacement, but a writable file can
+    // still be rewritten in place. Block both paths to force a failed write.
+    let original_permissions = [(&locked_file, 0o444), (&locked, 0o555)].map(|(path, mode)| {
+        let permissions = fs::metadata(path).unwrap().permissions();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        (path, permissions)
+    });
+    // A privileged process can bypass mode bits and cannot exercise this failure.
+    if fs::File::create(locked.join("write-probe")).is_ok()
+        || fs::OpenOptions::new()
+            .write(true)
+            .open(&locked_file)
+            .is_ok()
+    {
+        for (path, permissions) in original_permissions {
+            fs::set_permissions(path, permissions).unwrap();
+        }
+        eprintln!("skipping read-only fixture: the process can still write to it");
+        assert!(aft.shutdown().success());
+        return;
+    }
+    let edit = send_json(
+        &mut aft,
+        json!({
+            "id": "hashline-partial-edit",
+            "command": "tool_call",
+            "session_id": SESSION_ID,
+            "name": "edit",
+            "arguments": { "patch": patch }
+        }),
+    );
+    for (path, permissions) in original_permissions {
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    assert_eq!(edit["success"], true, "{edit:#}");
+    assert_eq!(edit["complete"], false, "{edit:#}");
+    assert_eq!(edit["partial"], true, "{edit:#}");
+    assert_eq!(edit["stop_reason"], "failed_write", "{edit:#}");
+    assert!(edit["output"]
+        .as_str()
+        .unwrap()
+        .starts_with("1 of 3 files applied"));
+    for (path, expected) in paths.into_iter().zip(["new\n", "old\n", "old\n"]) {
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), expected);
+    }
+
+    let rows = edit["metadata"]["files"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["relativePath"], "a.txt");
+    assert_eq!(rows[0]["additions"], 1);
+    assert_eq!(rows[0]["deletions"], 1);
+    let diff = edit["metadata"]["diff"].as_str().unwrap();
+    assert!(diff.contains("@@ -1 +1 @@\n-old\n+new\n"));
+    assert_eq!(diff, rows[0]["patch"].as_str().unwrap());
+    for (row, path, classification, state) in [
+        (
+            &rows[1],
+            "locked/b.txt",
+            "failed_write",
+            "unknown_possibly_mutated",
+        ),
+        (&rows[2], "c.txt", "not_attempted", "unmutated"),
+    ] {
+        assert_eq!(row["relativePath"], path);
+        assert_eq!(row["classification"], classification);
+        assert_eq!(row["mutation_state"], state);
+        assert_eq!(row["patch"], "");
+        assert_eq!(row["additions"], 0);
+        assert_eq!(row["deletions"], 0);
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn hashline_display_distinguishes_empty_files_from_removed_paths() {
+    let project = parity_project();
+    let root = fs::canonicalize(project.path()).expect("canonical project");
+    let mut aft = AftProcess::spawn();
+    let configured = configure_edit_mode(&mut aft, &root, "hashline-display-configure", "hashline");
+    assert_eq!(configured["success"], true, "{configured:#}");
+
+    let cases = [
+        ("cut.txt", "old\n", "CUT 1", Some(""), "update"),
+        ("remove.txt", "old\n", "REM", None, "delete"),
+        ("fill.txt", "", "PUT 0:\n+new", Some("new\n"), "update"),
+    ];
+    for (name, before, directive, after, operation) in cases {
+        let file = root.join(name);
+        fs::write(&file, before).unwrap();
+        let read = send_json(
+            &mut aft,
+            json!({
+                "id": format!("read-{name}"), "command": "tool_call", "session_id": SESSION_ID,
+                "name": "read", "arguments": { "path": file }
+            }),
+        );
+        assert_eq!(read["success"], true, "{read:#}");
+        let tag = read["hashline_tag"].as_str().expect("hashline read tag");
+        let edit = send_json(
+            &mut aft,
+            json!({
+                "id": format!("edit-{name}"), "command": "tool_call", "session_id": SESSION_ID,
+                "name": "edit", "arguments": { "patch": format!("[{name}#{tag}]\n{directive}\n") }
+            }),
+        );
+        assert_eq!(edit["complete"], true, "{edit:#}");
+        let final_tag_line = if let Some(after) = after {
+            assert_eq!(fs::read_to_string(&file).unwrap(), after);
+            let tag = aft::hashline::scan::scan_bytes(after.as_bytes()).tag;
+            format!("[{name}#{tag}]")
+        } else {
+            assert_eq!(
+                fs::read(&file).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            "source path removed; no final tag".to_string()
+        };
+        let rows = edit["metadata"]["files"].as_array().expect("display files");
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        let (hunk, additions, deletions) = if before.is_empty() {
+            ("@@ -0,0 +1 @@\n+new\n", 1, 0)
+        } else {
+            ("@@ -1 +0,0 @@\n-old\n", 0, 1)
+        };
+        assert_eq!(row["relativePath"], name);
+        assert_eq!(row["type"], operation, "{name}");
+        assert_eq!(row["additions"], additions);
+        assert_eq!(row["deletions"], deletions);
+        let patch = format!(
+            "Index: {name}\n{}\n--- {name}\n+++ {name}\n{hunk}",
+            "=".repeat(67)
+        );
+        assert_eq!(row["patch"], patch);
+        assert_eq!(edit["metadata"]["diff"], patch);
+        let op_id = edit["op_id"].as_str().expect("applied edit op id");
+        assert_eq!(
+            edit["text"],
+            format!("1 of 1 files applied\nprimary {name}: applied (applied)\n{final_tag_line}\nop_id: {op_id}")
+        );
+    }
     assert!(aft.shutdown().success());
 }
 

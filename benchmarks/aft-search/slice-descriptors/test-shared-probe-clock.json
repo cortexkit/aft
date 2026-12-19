@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "The bounded I/O shared-probe test drives an isolated limiter's test clock instead of racing a 200 ms admission window. No search ranking changes."
+}

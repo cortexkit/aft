@@ -1,0 +1,6 @@
+PARTIAL: Duplicates: not checked for this scope; run aft_inspect without scope.
+
+scope: 1 root, 1 file
+
+Not checked:
+- Duplicates: not checked for this scope; run aft_inspect without scope.

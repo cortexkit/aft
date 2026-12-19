@@ -4,7 +4,8 @@ use std::sync::OnceLock;
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
 use crate::run_tool_call::{
-    run_tool_call, strip_agent_preview_arg_owned, DispatchFn, ToolCallContext, ToolCallOutcome,
+    run_tool_call_with_reply_visibility, strip_agent_preview_arg_owned, DispatchFn,
+    ToolCallContext, ToolCallOutcome,
 };
 
 type StandaloneDispatch = fn(RawRequest, &AppContext) -> Response;
@@ -91,9 +92,7 @@ fn handle_on_route(req: &RawRequest, ctx: &AppContext, dispatch: &DispatchFn<'_>
         }
         None => None,
     };
-    if ctx.claim_database_runtime_retry(name) {
-        ctx.retry_database_runtime();
-    }
+    ctx.retry_database_runtime_inline(name);
     let report_registration_downgrade = edit_slot_survives.is_some();
     let config = ctx.config();
     let project_root = config
@@ -121,14 +120,14 @@ fn handle_on_route(req: &RawRequest, ctx: &AppContext, dispatch: &DispatchFn<'_>
     };
 
     let sanitized_arguments = strip_agent_preview_arg_owned(arguments);
-    let agent_visible =
-        !preview && !crate::host_tool_names::is_native_plumbing_call(name, &sanitized_arguments);
-    let format_context = crate::subc_format::FormatContext::from_tool_call(
+    let mut format_context = crate::subc_format::FormatContext::from_tool_call(
         name,
         &sanitized_arguments,
         tool_ctx.project_root.as_path(),
     );
-    let finalizer = |response: &mut Response, text: &mut String| {
+    format_context.bash_hint_names =
+        crate::bash_background::BashHintNames::for_call(|| ctx.harness_opt());
+    let finalizer = |response: &mut Response, text: &mut String, agent_visible| {
         if agent_visible {
             crate::response_finalize::append_cancelled_call_notices(
                 response,
@@ -139,7 +138,7 @@ fn handle_on_route(req: &RawRequest, ctx: &AppContext, dispatch: &DispatchFn<'_>
         }
     };
 
-    match run_tool_call(
+    match run_tool_call_with_reply_visibility(
         name,
         sanitized_arguments,
         &format_context,
@@ -148,6 +147,7 @@ fn handle_on_route(req: &RawRequest, ctx: &AppContext, dispatch: &DispatchFn<'_>
         dispatch,
         Some(&finalizer),
         None,
+        false,
     ) {
         ToolCallOutcome::Unary(result) => response_with_text(result.response, result.text),
     }

@@ -106,12 +106,7 @@ pub fn resolve_demand(runon: &str, default_demand: Option<&str>) -> Result<Resol
         default_demand
             .map(str::trim)
             .filter(|d| !d.is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "runon needs a runner demand and this session sets no default; use runon: {:?}",
-                    KNOWN_DEMANDS[0]
-                )
-            })?
+            .ok_or_else(|| "Choose a build runner explicitly with `runon`.".to_string())?
     } else {
         requested
     };
@@ -519,7 +514,7 @@ mod tests {
         assert!(resolve_demand("", Some("linux")).is_ok());
         assert!(resolve_demand("", None)
             .unwrap_err()
-            .contains("runon needs a runner demand"));
+            .contains("Choose a build runner explicitly with `runon`."));
         assert_eq!(
             resolve_demand("windows", Some("linux")).unwrap().platform,
             Some(super::super::types::Platform::Windows)

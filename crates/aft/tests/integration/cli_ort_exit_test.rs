@@ -239,6 +239,44 @@ fn warmup_timeout_exits_before_a_fill_held_outside_model_creation() {
     assert!(!fixture.hold.join("entered").exists());
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn semantic_only_warmup_does_not_start_lsp_cache_validation() {
+    let fixture = Fixture::new();
+    std::fs::remove_file(fixture.root.join("src/lib.rs")).unwrap();
+    std::fs::write(fixture.root.join("app.ts"), "export const value = 1;\n").unwrap();
+    let expire = fixture.hold.join("expire");
+    let validating = fixture.hold.join("validating-lsp-cache");
+    let release = fixture.hold.join("release-lsp-validation");
+    std::fs::write(fixture.hold.join("block-entry"), b"").unwrap();
+    let mut run = fixture.spawn_warmup(
+        &["--only", "semantic", "--timeout", "2000"],
+        &[
+            ("AFT_TEST_HOLD_FILL_MODEL_CREATION", &fixture.hold),
+            ("AFT_TEST_WARMUP_TIMEOUT_FILE", &expire),
+            ("AFT_TEST_LSP_CACHE_VALIDATION_DELAY_MS", Path::new("30000")),
+            ("AFT_TEST_LSP_CACHE_VALIDATION_SIGNAL", &validating),
+            ("AFT_TEST_LSP_CACHE_VALIDATION_RELEASE", &release),
+        ],
+    );
+    wait_for_file(
+        &fixture.hold.join("before-entry"),
+        &mut run,
+        "the semantic fill reached model creation",
+    );
+
+    // Keep warmup live long enough for an incorrectly started coordinator to
+    // reach validation. The validation hook signals before any npm or network work.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        assert!(!validating.exists(), "warmup started LSP cache validation");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::write(&expire, b"").unwrap();
+    assert_eq!(wait_for_exit(&mut run).code(), Some(1));
+    assert!(!validating.exists(), "warmup started LSP cache validation");
+}
+
 #[test]
 fn successful_warmup_returns_only_after_an_open_section_ends() {
     let fixture = Fixture::new();

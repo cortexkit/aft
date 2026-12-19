@@ -1,6 +1,7 @@
 import { spawnSync } from "@cortexkit/aft-bridge";
 import { findAftBinary } from "./binary-probe.js";
 import { CLI } from "./cli.js";
+import { nativeJsonError } from "./json-output.js";
 
 /**
  * Types and invocation helpers for the feature plan owned by the native
@@ -138,7 +139,8 @@ export function withCliCommands(text: string): string {
 export function loadFeaturePlan(harness: string | null, run: NativeRunner = runNative): PlanLoad {
   const result = run(["setup", "--plan", ...harnessArgs(harness)]);
   if (!result.ok) {
-    const error = result.stderr.trim() || "aft setup --plan failed";
+    const error =
+      nativeJsonError(result.stdout) || result.stderr.trim() || "aft setup --plan failed";
     return {
       ok: false,
       error: withCliCommands(error),

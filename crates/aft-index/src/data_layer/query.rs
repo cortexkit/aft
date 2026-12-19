@@ -228,6 +228,26 @@ mod ref_site_tests {
         reader.source().reads.swap(0, Ordering::Relaxed)
     }
 
+    #[test]
+    fn bounded_node_lookup_checks_file_count_and_deadline_before_reading_slices() {
+        use std::time::{Duration, Instant};
+
+        let (_dir, reader) = mentions();
+        let later = Instant::now() + Duration::from_secs(10);
+        assert!(reader
+            .nodes_matching_bounded("f", FILES - 1, later)
+            .is_none());
+        assert_eq!(reads(&reader), 0);
+        assert!(reader
+            .nodes_matching_bounded("f", FILES, Instant::now())
+            .is_none());
+        assert_eq!(reads(&reader), 0);
+
+        let nodes = reader.nodes_matching_bounded("f", FILES, later).unwrap();
+        assert_eq!(nodes.len(), FILES);
+        assert_eq!(reads(&reader), FILES);
+    }
+
     /// A limited lookup stops reading slices once it holds its limit, rather
     /// than reading every file of the name and trimming afterwards.
     #[test]
@@ -634,19 +654,61 @@ impl<S: SliceSource> SliceReader<S> {
     }
 
     fn all_nodes_matching(&self, symbol: &str) -> Vec<StoreNode> {
+        self.collect_matching_nodes(symbol, self.source.files_with_symbol_name(symbol), || false)
+            .expect("an unbounded lookup does not stop")
+    }
+
+    /// Resolve a name only when its index posting names at most `max_files` files.
+    /// A broad or late lookup returns no result, never a partial set of definitions.
+    pub fn nodes_matching_bounded(
+        &self,
+        symbol: &str,
+        max_files: usize,
+        deadline: std::time::Instant,
+    ) -> Option<Vec<StoreNode>> {
+        let expired = || std::time::Instant::now() >= deadline;
+        if expired() {
+            return None;
+        }
+        let files = self.source.files_with_symbol_name(symbol);
+        if files.len() > max_files {
+            return None;
+        }
+        self.collect_matching_nodes(symbol, files, expired)
+    }
+
+    fn collect_matching_nodes(
+        &self,
+        symbol: &str,
+        files: BTreeSet<String>,
+        expired: impl Fn() -> bool,
+    ) -> Option<Vec<StoreNode>> {
         let mut nodes = Vec::new();
-        for file in self.source.files_with_symbol_name(symbol) {
+        for file in files {
+            if expired() {
+                return None;
+            }
             let Some(slice) = self.source.slice(&file) else {
                 continue;
             };
-            let mut found = slice
-                .nodes()
-                .filter(|node| matches_symbol(&slice, *node, symbol))
-                .collect::<Vec<_>>();
+            let mut found = Vec::new();
+            for node in slice.nodes() {
+                if expired() {
+                    return None;
+                }
+                if matches_symbol(&slice, node, symbol) {
+                    found.push(node);
+                }
+            }
             found.sort_by(node_order);
-            nodes.extend(found.into_iter().map(|node| store_node(&slice, node)));
+            for node in found {
+                if expired() {
+                    return None;
+                }
+                nodes.push(store_node(&slice, node));
+            }
         }
-        nodes
+        (!expired()).then_some(nodes)
     }
 
     /// Nodes of `file` whose scoped name is exactly `symbol`, ordered as

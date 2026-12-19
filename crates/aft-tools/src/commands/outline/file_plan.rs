@@ -59,7 +59,9 @@ pub(super) fn plan(
                     replacement: 0..0,
                 });
             }
-            if table.byte_len() <= max_bytes {
+            // Each row is one line; the line budget leaves room for the
+            // table's header and trailer as the byte budget does.
+            if table.byte_len() <= max_bytes && table.rows <= crate::tool_output::LIST_BODY_LINES {
                 arena[position].replacement = start..arena.len();
                 for index in start..arena.len() {
                     queue_rollup(arena[index].row, index, nodes, &mut pending);
@@ -147,12 +149,24 @@ impl RowMetrics {
         let (path_width, extra, line_width, middle) = match row {
             OutlineTableRow::File(file) => {
                 let file = &files[file];
+                // Reserve space for the displayed language if an ambiguous
+                // hardware description language (HDL) candidate is confirmed
+                // after row selection.
+                let language_width = if file.language == "unknown"
+                    && super::downloaded_language(&file.absolute_path) == Some("systemverilog")
+                {
+                    "systemverilog".len()
+                } else {
+                    file.language.len()
+                };
                 (
                     file.path.len(),
-                    utf8_extra(&file.path) + utf8_extra(&file.language),
+                    utf8_extra(&file.path)
+                        + utf8_extra(&file.language)
+                        + file.recovery.map_or(0, super::OutlineRecovery::table_bytes),
                     file.lines.map_or(7, digits).max(7),
                     Middle::File {
-                        language_width: file.language.len(),
+                        language_width,
                         symbol_extra: digits(file.symbols.unwrap_or(0)).saturating_sub(5),
                     },
                 )

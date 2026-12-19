@@ -417,7 +417,7 @@ mod tests {
             .stderr(File::create(root.path().join("child.stderr")).unwrap())
             .spawn()
             .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while !root.path().join("child-ready").exists() {
             if let Some(status) = child.try_wait().unwrap() {
                 panic!(

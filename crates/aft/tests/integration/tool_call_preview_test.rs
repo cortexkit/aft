@@ -530,11 +530,19 @@ fn mutation_modes_supply_host_diff_without_include_diff() {
 #[test]
 fn delete_accepts_model_shaped_recursive_and_files_at_both_boundaries() {
     let dir = tempfile::tempdir().unwrap();
-    // `aft_delete` is off by default; this test is about argument shapes, so
-    // enable it through a user config outside the project.
+    // Exercise argument coercion, not backup durability or index maintenance.
+    // Recursive delete with backups can exhaust the filesystem deadline on CI.
     let config_dir = tempfile::tempdir().unwrap();
     let user_config = config_dir.path().join("user-aft.jsonc");
-    fs::write(&user_config, r#"{ "disabled_tools": [] }"#).unwrap();
+    fs::write(
+        &user_config,
+        r#"{
+        "disabled_tools": [],
+        "backup": { "enabled": false },
+        "indexes": { "trigram": false, "semantic": false, "callgraph": false }
+    }"#,
+    )
+    .unwrap();
     let mut aft = AftProcess::spawn();
     let configured = aft.send(
         &json!({
@@ -554,7 +562,7 @@ fn delete_accepts_model_shaped_recursive_and_files_at_both_boundaries() {
         for native in [false, true] {
             let path = dir.path().join(format!("delete-{index}-{native}"));
             fs::create_dir(&path).unwrap();
-            fs::write(path.join("file.txt"), "keep an undo copy\n").unwrap();
+            fs::write(path.join("file.txt"), "non-empty directory\n").unwrap();
             let files = json!([path]).to_string();
             let response = if native {
                 aft.send(&json!({"id": "native-delete", "command": "delete_file", "files": files, "recursive": raw}).to_string())

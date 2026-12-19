@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "The offline SystemVerilog integration test waits for call-graph publication before checking unsupported call extraction. No search ranking or routing changes."
+}

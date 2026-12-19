@@ -21,6 +21,10 @@ impl PausedReattachClock {
             ticks,
             resets,
             waits,
+            #[cfg(test)]
+            pauses: Default::default(),
+            #[cfg(test)]
+            worker_exits: tokio::sync::watch::channel(0).0,
         });
         assert!(reattach_clocks()
             .lock()
@@ -28,6 +32,19 @@ impl PausedReattachClock {
             .insert(root.clone(), clock.clone())
             .is_none());
         Self { root, clock }
+    }
+
+    #[cfg(test)]
+    pub(super) fn control_pauses(&self) -> tokio::sync::watch::Receiver<Duration> {
+        self.clock
+            .pauses
+            .get_or_init(|| tokio::sync::watch::channel(Duration::ZERO).0)
+            .subscribe()
+    }
+
+    #[cfg(test)]
+    pub(super) fn worker_exits(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.clock.worker_exits.subscribe()
     }
 
     #[cfg(test)]
@@ -83,13 +100,16 @@ pub fn remote_workers(task: &str) -> (usize, usize) {
 /// Wait until the task's remote worker reaches its last step, so a test can
 /// assert what the worker did not do afterwards without sleeping.
 pub async fn remote_worker_exited(task: &str) {
-    wait_for("the remote worker must stop", || {
-        exited_remote_workers()
-            .lock()
-            .unwrap()
-            .contains(task)
-            .then_some(())
-    })
+    remote_workers_exited(task, 1).await;
+}
+
+/// A replay keeps the task id, so an earlier worker's exit cannot stand in for
+/// the exit of the worker that just acknowledged a stop.
+pub async fn remote_workers_exited(task: &str, count: usize) {
+    wait_for(
+        &format!("remote worker exit {count} must be recorded for {task}"),
+        || (remote_workers(task).1 >= count).then_some(()),
+    )
     .await
 }
 
@@ -105,6 +125,7 @@ pub fn launch(connection: PathBuf) -> crate::bash_background::RemoteLaunch {
         requested_network: false,
         configured_env_names: Vec::new(),
         return_paths: Vec::new(),
+        approved_workdir_folders: Vec::new(),
         params: exec::FrozenParams {
             remote_exec: Some(exec::policy::RemoteExecPolicy {
                 enabled: true,
@@ -1274,6 +1295,7 @@ pub(super) fn persist_accepted_with_snapshot_scope(
         granted_network: false,
         accepted: true,
         started: None,
+        execution_observed_at_ms: None,
         job_id: None,
         last_seq: None,
         gap_recovery: None,
@@ -1285,6 +1307,7 @@ pub(super) fn persist_accepted_with_snapshot_scope(
         cancel_requested: false,
         admission_deadline_ms: None,
         kill_deadline_ms: None,
+        caller_cancel: None,
         host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,

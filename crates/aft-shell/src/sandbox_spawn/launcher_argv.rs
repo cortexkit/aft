@@ -1,0 +1,92 @@
+use super::{File, OsStr, OsString, Path, PreparedTask, RawFd, SandboxMode, SandboxProfile};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LauncherWireMode {
+    Current,
+    LegacyRelaxed,
+}
+
+impl LauncherWireMode {
+    fn profile_json(self, profile: &SandboxProfile) -> Result<String, String> {
+        match self {
+            Self::Current => serde_json::to_string(profile),
+            Self::LegacyRelaxed => {
+                if profile.mode != SandboxMode::Standard {
+                    return Err("saved relaxed launcher profile changed sandbox mode".into());
+                }
+                serde_json::to_value(profile).and_then(|mut wire| {
+                    wire["mode"] = "relaxed".into();
+                    serde_json::to_string(&wire)
+                })
+            }
+        }
+        .map_err(|error| format!("failed to serialize sandbox profile: {error}"))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn launcher_argv(
+    profile: &SandboxProfile,
+    launcher_path: &Path,
+    program: &OsStr,
+    args: &[OsString],
+    _task_marker: &Path,
+    marker_fds: Option<(RawFd, RawFd)>,
+    prepared: Option<&PreparedTask>,
+) -> Result<(OsString, Vec<OsString>, Option<File>), String> {
+    let wire_mode = prepared.map_or(LauncherWireMode::Current, |task| task.1);
+    let profile_json = wire_mode.profile_json(profile)?;
+    // With marker descriptors, a `/bin/sh` supervisor records an exit status
+    // when the launcher fails before the target runs. Exit status 78 alone
+    // cannot say who failed, because the target may legitimately exit 78
+    // after the launcher has exec'd it. The launcher therefore writes the
+    // `sandbox_unavailable` failure marker itself, through `--failure-fd`,
+    // only when confinement could not be applied; the supervisor reads that
+    // marker instead of guessing from the status.
+    let Some((exit_fd, failure_fd)) = marker_fds else {
+        let mut wrapped = vec![
+            OsString::from("sandbox-launch"),
+            OsString::from("--profile-json"),
+            OsString::from(profile_json),
+            OsString::from("--"),
+            program.to_os_string(),
+        ];
+        #[cfg(feature = "test-timing-hooks")]
+        if let Some(gate) = std::env::var_os("AFT_TEST_SANDBOX_START_GATE") {
+            wrapped.splice(1..1, [OsString::from("--test-start-gate"), gate]);
+        }
+        wrapped.extend_from_slice(args);
+        return Ok((launcher_path.as_os_str().to_os_string(), wrapped, None));
+    };
+
+    let mut wrapped = vec![
+        OsString::from("-c"),
+        OsString::from(
+            r#"launcher=$1
+profile_json=$2
+exit_fd=$3
+failure_fd=$4
+shift 4
+"$launcher" sandbox-launch --profile-json "$profile_json" --failure-fd "$failure_fd" "$@"
+code=$?
+if [ "$code" -eq 78 ] && [ -s "/dev/fd/$failure_fd" ]; then
+  if [ ! -s "/dev/fd/$exit_fd" ]; then
+    printf "%s" "$code" >&"$exit_fd"
+  fi
+fi
+exit "$code""#,
+        ),
+        OsString::from("aft-sandbox-supervisor"),
+        launcher_path.as_os_str().to_os_string(),
+        OsString::from(profile_json),
+        OsString::from(exit_fd.to_string()),
+        OsString::from(failure_fd.to_string()),
+    ];
+    #[cfg(feature = "test-timing-hooks")]
+    if let Some(gate) = std::env::var_os("AFT_TEST_SANDBOX_START_GATE") {
+        wrapped.extend([OsString::from("--test-start-gate"), gate]);
+    }
+    wrapped.extend([OsString::from("--"), program.to_os_string()]);
+    wrapped.extend_from_slice(args);
+    Ok((OsString::from("/bin/sh"), wrapped, None))
+}

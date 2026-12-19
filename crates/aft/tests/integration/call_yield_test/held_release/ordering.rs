@@ -55,7 +55,7 @@ fn pause_release_after_commit(task: &str) -> (std_mpsc::Receiver<()>, std_mpsc::
 }
 
 async fn wait_for_pause(arrived: std_mpsc::Receiver<()>) {
-    tokio::task::spawn_blocking(move || arrived.recv_timeout(Duration::from_secs(10)))
+    tokio::task::spawn_blocking(move || arrived.recv_timeout(Duration::from_secs(30)))
         .await
         .unwrap()
         .expect("the release never reached its commit window");

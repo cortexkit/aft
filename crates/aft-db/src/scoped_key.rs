@@ -246,7 +246,23 @@ pub fn resolve_standing_root_in_storage(
     storage: &Path,
     persist: bool,
 ) -> Result<ResolvedStandingRoot, ScopedKeyError> {
-    resolve_standing_root_with_recheck(literal_path, storage, persist, true)
+    resolve_standing_root_with_recheck(literal_path, storage, persist, true, None)
+}
+
+/// A read-only identity resolver for one health refresh. Reuses the SQLite
+/// reader for legacy path pins, but checks each root and never saves bindings.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct StandingHealthReader(crate::root_identity::LegacyPinReader);
+
+impl StandingHealthReader {
+    pub fn resolve(
+        &mut self,
+        literal_path: &str,
+        storage: &Path,
+    ) -> Result<ResolvedStandingRoot, ScopedKeyError> {
+        resolve_standing_root_with_recheck(literal_path, storage, false, true, Some(&mut self.0))
+    }
 }
 
 pub(crate) fn resolve_standing_root_with_recheck(
@@ -254,6 +270,7 @@ pub(crate) fn resolve_standing_root_with_recheck(
     storage: &Path,
     persist: bool,
     force: bool,
+    reader: Option<&mut crate::root_identity::LegacyPinReader>,
 ) -> Result<ResolvedStandingRoot, ScopedKeyError> {
     let home = crate::environment::non_empty_os_var("HOME")
         .or_else(|| crate::environment::non_empty_os_var("USERPROFILE"))
@@ -277,6 +294,7 @@ pub(crate) fn resolve_standing_root_with_recheck(
         &mut timings,
         persist,
         force,
+        reader,
     )
     .map_err(|error| ScopedKeyError::GitProbe {
         path: target.clone(),

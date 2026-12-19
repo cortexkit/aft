@@ -19,23 +19,22 @@ use crate::config_resolve::ConfiguredBashEnv;
 /// What the notice says before the applied names. Each name follows as
 /// `NAME (tier)`, joined with `, `.
 pub(crate) const APPLIED_NOTICE_PREFIX: &str =
-    "Configured bash.env keys applied (values not shown):";
+    "Applied these environment variables; values are hidden:";
 
 /// What the notice says before the names a user value shadows, joined with
 /// `, `.
 pub(crate) const SHADOWED_PROJECT_NOTICE_PREFIX: &str = "Project value for";
 
-/// The note that says a project's `bash.env` did not apply because the project
-/// is not on the trust list, with the documented command for trusting it.
+/// Explain why an untrusted project's environment was not applied.
 pub(crate) const PROJECT_UNTRUSTED_NOTICE: &str =
-    "Project bash.env ignored: project not trusted (run npx @cortexkit/aft@latest doctor filters trust).";
+    "This project's environment was not applied because the project is not trusted. If those variables are needed, ask the person to review and trust the project.";
 
 /// What the notice says after the shadowed names.
 pub(crate) const SHADOWED_PROJECT_NOTICE_SUFFIX: &str = "ignored: user value wins.";
 
 /// What the notice says about a `runon` build-server job. `{}` takes the
 /// comma-joined names the job does not receive.
-pub(crate) const RUNON_WITHHELD_NOTICE: &str = "The runon build-server job does not receive these bash.env values: {} (list a user-tier name in bash.runon_env to send it; project values are never sent).";
+pub(crate) const RUNON_WITHHELD_NOTICE: &str = "The build server did not receive these environment variables: {}. If needed, ask the person to approve forwarding their own values; project values cannot be forwarded.";
 
 /// The user-tier names a runon job may receive, and the configuration this
 /// decision was made from. The same modules used to be read directly from
@@ -216,12 +215,12 @@ mod tests {
         assert_eq!(
             disclosure.lines,
             vec![
-                "Configured bash.env keys applied (values not shown): IBToolNeverDeque (project), TZ (user)."
+                "Applied these environment variables; values are hidden: IBToolNeverDeque (project), TZ (user)."
                     .to_string(),
-                "Project bash.env ignored: project not trusted (run npx @cortexkit/aft@latest doctor filters trust)."
+                "This project's environment was not applied because the project is not trusted. If those variables are needed, ask the person to review and trust the project."
                     .to_string(),
                 "Project value for TZ ignored: user value wins.".to_string(),
-                "The runon build-server job does not receive these bash.env values: BUILD_ONLY (list a user-tier name in bash.runon_env to send it; project values are never sent)."
+                "The build server did not receive these environment variables: BUILD_ONLY. If needed, ask the person to approve forwarding their own values; project values cannot be forwarded."
                     .to_string(),
             ]
         );
@@ -233,7 +232,10 @@ mod tests {
         let plan = plan(&config);
         let disclosure = Disclosure::build(&[], &[], false, &plan);
         let text = disclosure.lines.join("\n");
-        assert!(text.contains("does not receive"), "{text}");
+        assert!(
+            text.contains("The build server did not receive these environment variables:"),
+            "{text}"
+        );
         assert!(text.contains("TZ"), "{text}");
         assert!(text.contains("IBToolNeverDeque"), "{text}");
         assert!(!text.contains("UTC"), "{text}");

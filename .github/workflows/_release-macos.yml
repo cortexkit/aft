@@ -1,0 +1,128 @@
+name: macOS release builds
+
+on:
+  workflow_call:
+    outputs:
+      rust_version:
+        description: Rust version used to build the shipped ARM64 binary
+        value: ${{ jobs.build-darwin-arm64.outputs.rust_version }}
+      darwin_arm64_hold_granted:
+        description: Whether MOTOR granted the ARM64 build a Mac mini hold
+        value: ${{ jobs.build-darwin-arm64.outputs.hold_granted }}
+      darwin_x64_hold_granted:
+        description: Whether MOTOR granted the x64 build a Mac mini hold
+        value: ${{ jobs.build-darwin-x64.outputs.hold_granted }}
+
+permissions:
+  contents: write
+  id-token: write
+
+# The caller's workflow-level env is not inherited by a reusable workflow.
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  AFT_BUILD_GIT_SHA: ${{ github.sha }}
+  CROSS_BUILD_ENV_PASSTHROUGH: AFT_BUILD_GIT_SHA CARGO_INCREMENTAL
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  SCCACHE_IDLE_TIMEOUT: "0"
+  # Tags restore the main baseline without creating tag-private compiler caches.
+  SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
+
+jobs:
+  build-darwin-arm64:
+    name: Build macOS ARM64
+    if: >-
+      github.repository == 'cortexkit/aft' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+       github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    # The macOS release jobs run on CortexKit's own Mac mini (Apple M6, 12
+    # cores, 16 GB, one job at a time, checkouts kept warm between jobs).
+    # GitHub's free 7 GB runner swaps on the shipped-profile library compile,
+    # which peaks near 12 GB, and needed close to its 360-minute maximum. The
+    # rented Mac used before downloads GitHub artifacts and caches at about
+    # 80 KB/s, too slow for these jobs. The Mac mini has no Rust or Bun on its
+    # PATH, so every job installs its toolchains.
+    runs-on: [self-hosted, mac-mini]
+    # Allow 50 minutes for the fleet VM scheduler to grant exclusive use.
+    timeout-minutes: 200
+    outputs:
+      rust_version: ${{ steps.bundle.outputs.rust_version }}
+      hold_granted: ${{ steps.hold.outputs.granted }}
+    permissions:
+      contents: read
+      actions: read
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+    steps:
+      # Default checkout uses the caller's repository and triggering commit.
+      - uses: actions/checkout@v5
+        id: checkout
+
+      - uses: ./.github/actions/native-ci-state
+        id: python-preflight
+        with:
+          phase: python
+
+      - name: Acquire MOTOR macOS hold
+        id: hold
+        uses: ./.github/actions/macos-hold
+        with:
+          phase: acquire
+          release-window: "true"
+
+      # The job timeout includes the drain wait. Cap the work separately so an
+      # early grant cannot leave the build running past its renewed lease.
+      - name: Build and package macOS ARM64
+        id: bundle
+        if: steps.hold.outputs.granted == 'true'
+        uses: ./.github/actions/release-darwin-arm64
+        timeout-minutes: 150
+
+      - name: Release MOTOR macOS hold
+        if: always() && steps.python-preflight.outcome == 'success'
+        uses: ./.github/actions/macos-hold
+        with:
+          phase: release
+
+  build-darwin-x64:
+    name: Build macOS x64
+    if: >-
+      github.repository == 'cortexkit/aft' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+       github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    # Same runner and limit as the ARM64 build; see the note there.
+    runs-on: [self-hosted, mac-mini]
+    # Allow 50 minutes for the fleet VM scheduler to grant exclusive use.
+    timeout-minutes: 200
+    outputs:
+      hold_granted: ${{ steps.hold.outputs.granted }}
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@v5
+        id: checkout
+
+      - uses: ./.github/actions/native-ci-state
+        id: python-preflight
+        with:
+          phase: python
+
+      - name: Acquire MOTOR macOS hold
+        id: hold
+        uses: ./.github/actions/macos-hold
+        with:
+          phase: acquire
+          release-window: "true"
+
+      - name: Build and package macOS x64
+        if: steps.hold.outputs.granted == 'true'
+        uses: ./.github/actions/release-darwin-x64
+        timeout-minutes: 150
+
+      - name: Release MOTOR macOS hold
+        if: always() && steps.python-preflight.outcome == 'success'
+        uses: ./.github/actions/macos-hold
+        with:
+          phase: release

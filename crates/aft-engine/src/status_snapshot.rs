@@ -60,7 +60,7 @@ impl AppContext {
         )
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn try_build_status_snapshot(&self) -> Option<StatusPayload> {
         let counts = self.try_status_bar_count_values()?;
         Some(self.build_status_snapshot_with_counts(
@@ -129,7 +129,7 @@ impl AppContext {
                 "next_retry_ms": embedding_backend.next_retry_ms,
                 "paused_until_ms": embedding_backend.paused_until_ms,
                 "backend": config.semantic_backend_label(),
-                "backend_url": config.semantic.base_url.as_deref(),
+                "backend_url": config.semantic.display_base_url(),
                 "model": config.semantic.model.as_str(),
             })
         } else {
@@ -271,8 +271,7 @@ impl AppContext {
         // `<cache_dir>/index/<key>/` and `<cache_dir>/semantic/<key>/`; from
         // 0.64 every index lives in the index store, whose size the data layer
         // adds as `data_store_bytes` (see `data_layer::surfaces::apply_to_status`).
-        // The old folders are never read and `aft cache prune-legacy` deletes
-        // them, so status no longer sizes them. The two byte fields stay, at 0,
+        // The old folders are never read, so status no longer sizes them. The two byte fields stay, at 0,
         // because plugins and the status push contract read them.
         let storage_dir = config.storage_dir.as_ref().map(|d| d.display().to_string());
         let cache_dir = config.cache_storage_dir();
@@ -522,7 +521,7 @@ impl AppContext {
             "features": {
                 "format_on_edit": config.format_on_edit,
                 "validate_on_edit": config.validate_on_edit.as_deref().unwrap_or("off"),
-                "restrict_to_project_root": config.restrict_to_project_root,
+                "file_access": config.file_access,
                 "search_index": config.indexes.trigram,
                 "semantic_search": config.indexes.semantic,
                 "callgraph_store": config.indexes.callgraph,
@@ -630,28 +629,43 @@ impl AppContext {
         let Some(project_root) = self.config().project_root.clone() else {
             return compression;
         };
-        let Some(db) = self.db() else {
+        // A bind can publish its root before selecting a harness, while a
+        // different root has already opened the process-wide database.
+        let Some(harness) = self.harness_opt() else {
             return compression;
         };
-        let harness = self.harness().storage_segment();
+        let db = self.try_database_handle();
+        if matches!(db, Some(None)) {
+            return compression;
+        }
+        let harness = harness.storage_segment();
         let project_key = crate::path_identity::project_scope_key(&project_root);
         let cache = self.compression_aggregate_cache();
         // Status is polled with a short client timeout and must answer from
-        // memory. The connection mutex can be held for as long as another
-        // thread's statement waits on a different process's lock, so never
-        // block on it: fall back to the last totals this process computed.
+        // memory when a reopen holds the App slot or a statement holds the
+        // connection mutex. In either case use the last totals we computed.
+        let stale_snapshot = || {
+            let mut stats = CompressionStats {
+                stale: true,
+                ..CompressionStats::default()
+            };
+            if let Some((project, session)) =
+                cache.cached_for_session(&harness, &project_key, session_id)
+            {
+                stats.project = project.into();
+                stats.session = session.into();
+            } else if kind == StatusSnapshotKind::Push {
+                stats.unknown = true;
+            }
+            stats
+        };
+        let Some(db) = db.flatten() else {
+            return stale_snapshot();
+        };
         let conn = match db.try_lock() {
             Ok(conn) => conn,
             Err(std::sync::TryLockError::WouldBlock) => {
-                compression.stale = true;
-                if let Some((project, session)) =
-                    cache.cached_for_session(&harness, &project_key, session_id)
-                {
-                    compression.project = project.into();
-                    compression.session = session.into();
-                } else if kind == StatusSnapshotKind::Push {
-                    compression.unknown = true;
-                }
+                let compression = stale_snapshot();
                 if kind == StatusSnapshotKind::Push {
                     self.refresh_compression_for_status(
                         harness,
@@ -678,15 +692,7 @@ impl AppContext {
             compression.project = project.into();
             compression.session = session.into();
         } else if kind == StatusSnapshotKind::Push {
-            compression.stale = true;
-            if let Some((project, session)) =
-                cache.cached_for_session(&harness, &project_key, session_id)
-            {
-                compression.project = project.into();
-                compression.session = session.into();
-            } else {
-                compression.unknown = true;
-            }
+            compression = stale_snapshot();
             drop(conn);
             self.refresh_compression_for_status(harness, project_key, session_id.to_string());
         }

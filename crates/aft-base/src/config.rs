@@ -3,6 +3,30 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+#[doc(hidden)]
+pub mod persisted_sandbox;
+
+#[path = "config_vault.rs"]
+mod vault;
+pub(crate) use vault::valid_env_name;
+pub use vault::{ApiKeyReference, VaultApiKey};
+
+impl Config {
+    #[doc(hidden)]
+    pub fn attach_provider_vault(&mut self, vault: Option<&crate::provider_vault::ProviderVault>) {
+        if let Some(key) = self.semantic.api_key.as_mut() {
+            key.attach(
+                vault.filter(|_| self.semantic.backend == SemanticBackend::OpenAiCompatible),
+            );
+        }
+        if let Some(rerank) = self.search.rerank.as_mut() {
+            if let Some(key) = rerank.api_key.as_mut() {
+                key.attach(vault.filter(|_| rerank.backend == Some(RerankBackendKind::Remote)));
+            }
+        }
+    }
+}
+
 pub const DEFAULT_SEMANTIC_QUERY_TIMEOUT_MS: u64 = 3_000;
 /// `auto`: on the production lane (Bionic / Qwen3-Embedding-0.6B) the model-card
 /// instruction on queries only left concept MRR and exact recall flat within noise,
@@ -50,6 +74,7 @@ pub const MIN_IDLE_CHECKOUT_HOURS: u32 = 1;
 pub const MAX_IDLE_CHECKOUT_HOURS: u32 = 24 * 365;
 /// Language-server idle window, in minutes. Independent of artifact eviction.
 pub const DEFAULT_LSP_IDLE_MINUTES: u32 = 60;
+pub(crate) const DEFAULT_LSP_GRACE_DAYS: u64 = 7;
 pub const MIN_LSP_IDLE_MINUTES: u32 = 5;
 pub const MAX_LSP_IDLE_MINUTES: u32 = 1440;
 pub const DEFAULT_WORKER_RUST_ANALYZERS: usize = 2;
@@ -263,7 +288,11 @@ pub struct SemanticBackendConfig {
     pub backend: SemanticBackend,
     pub model: String,
     pub base_url: Option<String>,
-    pub api_key_env: Option<String>,
+    /// Original template used in diagnostics instead of its expanded URL.
+    #[serde(skip)]
+    pub base_url_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<ApiKeyReference>,
     /// Per-request floor for background index builds. HTTP batches scale this
     /// deadline from a successful per-item latency EMA; interactive queries use
     /// `query_timeout_ms` instead.
@@ -313,6 +342,12 @@ fn default_semantic_query_instruction() -> String {
 }
 
 impl SemanticBackendConfig {
+    pub fn display_base_url(&self) -> Option<&str> {
+        self.base_url_template
+            .as_deref()
+            .or(self.base_url.as_deref())
+    }
+
     pub fn resolved_query_instruction(&self) -> Option<&str> {
         if self.backend == SemanticBackend::Fastembed {
             return None;
@@ -335,7 +370,8 @@ impl Default for SemanticBackendConfig {
             backend: SemanticBackend::Fastembed,
             model: DEFAULT_SEMANTIC_MODEL.to_string(),
             base_url: None,
-            api_key_env: None,
+            base_url_template: None,
+            api_key: None,
             // Background HTTP batches treat this as a per-request floor and
             // scale it with measured per-item latency. Query requests have their
             // own short deadline below.
@@ -598,7 +634,7 @@ pub struct RerankConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_key_env: Option<String>,
+    pub api_key: Option<ApiKeyReference>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_n: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -631,7 +667,8 @@ impl Config {
 #[serde(rename_all = "lowercase")]
 pub enum SandboxMode {
     Off,
-    Relaxed,
+    Credentials,
+    Standard,
     Strict,
 }
 
@@ -643,11 +680,18 @@ impl Default for SandboxMode {
 
 impl std::fmt::Display for SandboxMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+        f.write_str(self.as_str())
+    }
+}
+
+impl SandboxMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
             Self::Off => "off",
-            Self::Relaxed => "relaxed",
+            Self::Credentials => "credentials",
+            Self::Standard => "standard",
             Self::Strict => "strict",
-        })
+        }
     }
 }
 
@@ -661,10 +705,35 @@ pub struct SandboxRoles {
 impl Default for SandboxRoles {
     fn default() -> Self {
         Self {
-            worker: SandboxMode::Relaxed,
+            worker: SandboxMode::Standard,
             head: SandboxMode::Off,
         }
     }
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxEscape {
+    Allow,
+    #[default]
+    Ask,
+}
+
+// Who first sees a worker's request to run one command outside its sandbox.
+// `Person` files the approval card at once. `Head` asks the worker's head
+// first; the head can run the command itself, decline, or pass the request on
+// to the person, but it can never approve the escape. A plain comment, not a
+// doc comment, so the editor schema keeps the field's own description.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxWorkerEscapeRoute {
+    #[default]
+    Person,
+    Head,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -673,10 +742,40 @@ pub struct SandboxConfig {
     /// An authenticated Alfonso worker stamp selects worker; heads, standalone
     /// commands and unstamped first-party routes select head.
     pub profile: SandboxRoles,
+    /// Resolution metadata, not a configurable or serialized field.
+    #[serde(skip)]
+    pub profile_explicit: SandboxProfileExplicit,
     /// User-approved writable roots in addition to projects, task artifacts, and caches.
     pub write_allow: Vec<PathBuf>,
     /// Extra paths that native backends should deny reading.
     pub read_deny: Vec<PathBuf>,
+    /// Restore the whole CortexKit data-folder floor for file tools.
+    pub close_cortexkit_data: bool,
+    pub escape: SandboxEscape,
+    /// User tier only: a project may choose `person` but never `head`.
+    pub worker_escape_route: SandboxWorkerEscapeRoute,
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CardCheck {
+    #[default]
+    Tap,
+    TapAndCheck,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApprovalsConfig {
+    pub card_check: CardCheck,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SandboxProfileExplicit {
+    pub worker: bool,
+    pub head: bool,
 }
 
 impl SandboxConfig {
@@ -713,11 +812,23 @@ pub enum BashChangedFiles {
     Diff,
 }
 
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectFilters {
+    Always,
+    #[default]
+    TrustedOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BashConfig {
     /// Optional watcher-based reporting after shell commands. Disabled by default.
     pub changed_files: BashChangedFiles,
+    /// Which projects may supply output filters when compression is enabled.
+    pub project_filters: ProjectFilters,
     /// Runtime gate for every bash-execution operation, including the
     /// background companions. When false those operations report
     /// `bash_disabled`; registration is decided by `disabled_tools` alone.
@@ -855,6 +966,7 @@ impl Default for BashConfig {
     fn default() -> Self {
         Self {
             changed_files: BashChangedFiles::Off,
+            project_filters: ProjectFilters::default(),
             enabled: true,
             host_fallback: false,
             detach_on_user_message: default_bash_detach_on_user_message(),
@@ -941,13 +1053,17 @@ impl UserFormatting {
     pub fn resolve(
         user: Option<&crate::config_resolve::ConfigTier>,
         harness: Option<&crate::harness::Harness>,
+        mode: crate::config_resolve::ConfigMode<'_>,
     ) -> Self {
         let Some(user) = user else {
             return Self::default();
         };
-        let config =
-            crate::config_resolve::resolve_config_for_harness(std::slice::from_ref(user), harness)
-                .config;
+        let config = crate::config_resolve::resolve_config_for_mode(
+            std::slice::from_ref(user),
+            harness,
+            mode,
+        )
+        .config;
         Self {
             format_on_edit: config.format_on_edit,
             formatter: config.formatter,
@@ -961,10 +1077,53 @@ pub struct SecretsConfig {
     pub(crate) local: LocalSecretsConfig,
 }
 
+impl SecretsConfig {
+    /// Whether the user base enabled local secret delivery. Runtime code reads
+    /// it through `aft_net::local_secret::setting::enabled`.
+    #[doc(hidden)]
+    pub fn local_enabled(&self) -> bool {
+        self.local.enabled
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn enable_local_for_test(&mut self) {
+        self.local.enabled = true;
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LocalSecretsConfig {
     pub(crate) enabled: bool,
+}
+
+/// Ordered from least to most restrictive for live configuration reloads.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum OutsideProject {
+    Allow,
+    #[default]
+    Ask,
+    Refuse,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileAccessConfig {
+    pub outside_project: OutsideProject,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -974,6 +1133,9 @@ pub struct Config {
     pub memory: Option<crate::memory_profile::MemoryMode>,
     /// User-selected file flush policy; only macOS has a full drive-flush option.
     pub durability: DurabilityConfig,
+    /// User-selected benchmark inputs for the SUBC tool catalog.
+    #[serde(skip)]
+    pub text_overrides: BTreeMap<String, PathBuf>,
     /// Existing cache parent; AFT owns only its `aft` namespace. None preserves the storage-root layout.
     #[serde(skip_deserializing)]
     pub cache_dir: Option<PathBuf>,
@@ -1038,9 +1200,7 @@ pub struct Config {
     /// Per-language type checker overrides. Keys: "typescript", "python", "rust", "go".
     /// Values: "tsc", "tsgo", "biome", "pyright", "ruff", "cargo", "go", "staticcheck", "none".
     pub checker: HashMap<String, String>,
-    /// Whether to restrict file operations to within `project_root` (default: false).
-    /// When true, write-capable commands reject paths outside the project root.
-    pub restrict_to_project_root: bool,
+    pub file_access: FileAccessConfig,
     /// Background index switches (all default on).
     pub indexes: IndexesConfig,
     /// User-tier standing roots. Empty by default, so normal session indexing is unchanged.
@@ -1079,6 +1239,7 @@ pub struct Config {
     pub bash_permissions: bool,
     /// Native sandbox policy for first-party bash and PTY processes.
     pub sandbox: SandboxConfig,
+    pub approvals: ApprovalsConfig,
     /// Remote runs requested per bash call with `runon`. Off by default.
     pub remote_exec: RemoteExecConfig,
     /// Local-secret opt-in from the top level of the user config file.
@@ -1106,6 +1267,20 @@ pub struct Config {
     pub invalid_lsp_initialization_options: Vec<String>,
     /// Lowercase LSP server IDs disabled by user config.
     pub disabled_lsp: HashSet<String>,
+    // Installer settings come only from the Rust user-tier resolver, not the
+    // serialized configure parameters shared with the host plugins.
+    /// Automatically install language servers needed by bound projects.
+    #[serde(skip)]
+    pub lsp_auto_install: bool,
+    /// Minimum release age in days for unpinned language server installs.
+    #[serde(skip)]
+    pub lsp_grace_days: u64,
+    /// Exact language server version pins, keyed by npm package or GitHub repository.
+    #[serde(skip)]
+    pub lsp_versions: HashMap<String, String>,
+    /// User-disabled LSP IDs for installation, before Python server selection.
+    #[serde(skip)]
+    pub lsp_install_disabled: HashSet<String>,
     /// Whether the system should request inline diagnostics after a tool call edits or writes a file.
     #[serde(skip)]
     pub diagnostics_on_edit: bool,
@@ -1121,26 +1296,6 @@ pub struct Config {
     /// Process-wide ceiling before project config tightens the worker limit.
     #[serde(skip)]
     pub lsp_user_worker_rust_analyzers: Option<usize>,
-    /// Extra directories to search when resolving LSP binaries.
-    /// The plugin populates these from its own auto-install cache (e.g.
-    /// `~/.cache/aft/lsp-packages/<pkg>/node_modules/.bin/`) so an LSP binary
-    /// installed by AFT is discoverable without needing it on PATH.
-    /// Resolution order: `<project_root>/node_modules/.bin/<bin>` →
-    /// `lsp_paths_extra/<bin>` (in order) → PATH via `which`. Python-family
-    /// servers additionally probe the selected workspace's `.venv`/`venv` first.
-    pub lsp_paths_extra: Vec<PathBuf>,
-    /// Binary names the hosting plugin knows how to auto-install.
-    ///
-    /// Built-in LSPs discovered from files only emit missing-binary warnings
-    /// when their binary is in this set. User-configured `lsp_servers` keep
-    /// warning unconditionally.
-    pub lsp_auto_install_binaries: HashSet<String>,
-    /// Binary names with plugin-managed auto-installs currently in flight.
-    ///
-    /// Missing-binary warnings are suppressed while the install is actively
-    /// running; install failure reporting is handled by the plugin after the
-    /// background work settles.
-    pub lsp_inflight_installs: HashSet<String>,
     /// Persistent storage directory for indexes (trigram, semantic).
     /// Set by the plugin to the XDG-compliant path (e.g. ~/.local/share/opencode/storage/plugin/aft/).
     /// Falls back to ~/.cache/aft/ if not set.
@@ -1169,6 +1324,7 @@ impl Default for Config {
         Config {
             memory: None,
             durability: DurabilityConfig::default(),
+            text_overrides: BTreeMap::new(),
             cache_dir: None,
             cache_dir_configured: None,
             cache_unavailable: None,
@@ -1194,9 +1350,7 @@ impl Default for Config {
             validate_on_edit: None,
             formatter: HashMap::new(),
             checker: HashMap::new(),
-            // Default to false to match OpenCode's existing permission-based model.
-            // The plugin opts into root restriction explicitly when desired.
-            restrict_to_project_root: false,
+            file_access: FileAccessConfig::default(),
             indexes: IndexesConfig::default(),
             index: IndexConfig::default(),
             aft_search_registered: true,
@@ -1211,6 +1365,7 @@ impl Default for Config {
             shell: ShellConfig::default(),
             bash_permissions: false,
             sandbox: SandboxConfig::default(),
+            approvals: ApprovalsConfig::default(),
             remote_exec: RemoteExecConfig::default(),
             secrets: SecretsConfig::default(),
             search_index_max_file_size: 1_048_576,
@@ -1226,6 +1381,10 @@ impl Default for Config {
             lsp_servers: Vec::new(),
             invalid_lsp_initialization_options: Vec::new(),
             disabled_lsp: HashSet::new(),
+            lsp_auto_install: true,
+            lsp_grace_days: DEFAULT_LSP_GRACE_DAYS,
+            lsp_versions: HashMap::new(),
+            lsp_install_disabled: HashSet::new(),
             diagnostics_on_edit: false,
             lsp_idle_minutes: DEFAULT_LSP_IDLE_MINUTES,
             lsp_idle_shutdown: true,
@@ -1233,9 +1392,6 @@ impl Default for Config {
             lsp_user_max_servers: None,
             lsp_worker_rust_analyzers: DEFAULT_WORKER_RUST_ANALYZERS,
             lsp_user_worker_rust_analyzers: None,
-            lsp_paths_extra: Vec::new(),
-            lsp_auto_install_binaries: HashSet::new(),
-            lsp_inflight_installs: HashSet::new(),
             storage_dir: None,
             url_fetch_allow_private: false,
             disabled_tools: crate::feature_config::DEFAULT_DISABLED_TOOLS

@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Preserve the runner phase when a blocking remote bash call reaches its wait cap; no changes to search behavior."
+}

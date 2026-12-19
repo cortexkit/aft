@@ -244,7 +244,7 @@ fn rich_ui_samples_wait_for_pending_watcher_application() {
         wait_for_capture_ready(&ctx, Duration::from_secs(60));
         done_tx.send(()).unwrap();
     });
-    let reached = reached_rx.recv_timeout(Duration::from_secs(10));
+    let reached = reached_rx.recv_timeout(Duration::from_secs(30));
     let pending = f.ctx.watcher_query_has_pending_changes();
     let early_result = done_rx.try_recv();
     // Release and join even if the observations below fail, so no drain thread

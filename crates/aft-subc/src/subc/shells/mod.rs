@@ -1,4 +1,5 @@
-//! Read-only operator views of AFT's shell registry.
+//! Operator views of AFT's shell registry and Stop from trusted local Desktop
+//! or a Callosum-attested phone or paired Desktop route.
 mod admission;
 mod capture;
 mod output;
@@ -6,7 +7,7 @@ mod runtime;
 mod state;
 mod wire;
 pub(super) use admission::{federated_operator, is_request, operator_refusal, operator_required};
-pub(super) use runtime::{project_status, Service};
+pub(super) use runtime::Service;
 pub(super) use wire::CAPABILITY;
 
 #[cfg(test)]

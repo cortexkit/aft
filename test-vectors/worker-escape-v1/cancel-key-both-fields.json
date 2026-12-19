@@ -1,0 +1,19 @@
+{
+  "frame": "error",
+  "reply": {
+    "code": "invalid_params",
+    "message": "params: expected exactly one of request_id and request_key"
+  },
+  "request": {
+    "method": "worker.escape_cancel",
+    "params": {
+      "request_id": "esc_0000000000000001",
+      "request_key": "pending"
+    }
+  },
+  "route": {
+    "principal": "reserved:aft",
+    "scope_kind": "worker",
+    "surface": "management"
+  }
+}

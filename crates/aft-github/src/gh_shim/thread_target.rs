@@ -6,7 +6,7 @@ pub(super) fn governed_thread_target<'a>(
     target: &'a str,
     segment: &str,
 ) -> Option<(Option<String>, &'a str)> {
-    if let Some(path) = target.strip_prefix("https://github.com/") {
+    if let Some(path) = strip_url_prefix(target, "https://github.com/") {
         let (owner, name, kind, digits) = thread_url_parts(path)?;
         if kind != segment
             || !valid_repository_component(owner)
@@ -56,7 +56,30 @@ fn thread_url_parts(path: &str) -> Option<(&str, &str, &str, &str)> {
 pub(super) fn thread_url_repository(value: &str) -> Option<String> {
     let path = ["https://github.com/", "http://github.com/"]
         .iter()
-        .find_map(|prefix| value.strip_prefix(prefix))?;
+        .find_map(|prefix| strip_url_prefix(value, prefix))?;
     let (owner, name, _, _) = thread_url_parts(path)?;
     canonical_repository_key(&format!("{owner}/{name}"))
+}
+
+fn strip_url_prefix<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    value
+        .get(..prefix.len())?
+        .eq_ignore_ascii_case(prefix)
+        .then(|| &value[prefix.len()..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_urls_compare_scheme_and_host_case_insensitively() {
+        let target = "HTTPS://GitHub.COM/o/r/issues/42";
+        assert_eq!(thread_url_repository(target).as_deref(), Some("o/r"));
+        assert_eq!(
+            governed_thread_target(target, "issues"),
+            Some((Some("o/r".into()), "42"))
+        );
+        assert!(thread_url_repository("HTTPS://GITHUB.COM.example/o/r/issues/42").is_none());
+    }
 }

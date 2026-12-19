@@ -78,7 +78,8 @@ fn spawn_module_with_pipe_nonce(
 }
 
 async fn accept_module_hello(listener: &TcpListener) -> (TcpStream, ModuleHelloBody) {
-    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+    // A loaded CI runner can take well over 10 s to start a debug `aft --subc`.
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
         .await
         .expect("timed out accepting module connection")
         .expect("accept module connection");
@@ -89,7 +90,7 @@ async fn accept_module_hello(listener: &TcpListener) -> (TcpStream, ModuleHelloB
         &[0x42; subc_transport::KEY_LEN],
         &[0x24; subc_transport::DAEMON_ID_LEN],
         "subc-detach-test",
-        Duration::from_secs(5),
+        Duration::from_secs(30),
     )
     .await
     .expect("authenticate module");

@@ -16,5 +16,9 @@
   "invalid_params": {
     "code": "invalid_params",
     "message": "shells.output needs a task_id"
+  },
+  "shells_read_only": {
+    "code": "shells_read_only",
+    "message": "this operator route can view but not stop shells"
   }
 }

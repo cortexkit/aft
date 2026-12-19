@@ -58,7 +58,10 @@ fn pinned_executable_refuses_legacy_local_fallback_to_task_launcher() {
     hash.update(&bytes);
     let error = restore_local_launch(&task, hash.finalize().to_hex().as_str())
         .expect_err("a verified legacy snapshot must not yield a plan to execute its task alias");
-    assert_eq!(error, SNAPSHOT_DIGEST_MISMATCH);
+    assert_eq!(
+        error,
+        "local fallback launcher validation failed: snapshot has no launcher identity"
+    );
 }
 
 #[test]

@@ -1,0 +1,13 @@
+{
+  "bash": {
+    "project_filters": "always"
+  },
+  "harnesses": {
+    "pi": {
+      "bash": {
+        "project_filters": "always",
+        "background": false
+      }
+    }
+  }
+}

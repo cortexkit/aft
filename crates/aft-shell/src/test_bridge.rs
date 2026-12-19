@@ -29,7 +29,7 @@ pub fn scoped_listing_failure(pgid: i32) -> impl Drop {
 }
 
 #[cfg(unix)]
-pub use registry::runon_capture::set_test_cap;
+pub use registry::runon_capture::{control_test_capture_wait, CaptureWaitGate};
 
 pub fn canonical_root_path(path: &Path) -> std::io::Result<PathBuf> {
     persistence::canonical_root_path(path)
@@ -201,6 +201,13 @@ pub use crate::bash_background::registry::task_types::{BgTask, BgTaskState, Task
 pub use crate::bash_parse::LITERAL_APPEND_CASES;
 pub use crate::windows_shell::testable_types::{CandidateFailure, PipedAttemptError, WindowsShell};
 
+pub fn scan_as_powershell(
+    command: &str,
+    project_root: &Path,
+) -> Vec<crate::bash_permissions::PermissionAsk> {
+    crate::bash_permissions::scan::scan_as_powershell_for_test(command, project_root)
+}
+
 pub fn spawn_piped_candidates<C>(
     candidates: &[WindowsShell],
     spawn: impl FnMut(&WindowsShell, bool) -> Result<C, PipedAttemptError>,
@@ -313,6 +320,7 @@ pub mod git_policy_bench_support {
 #[cfg(unix)]
 pub mod git_policy_cache_support {
     pub use crate::sandbox_spawn::git_policy_cache_fixture::{commit, git_ok, Fixture};
+    pub use crate::sandbox_spawn::git_policy_process::with_next_git_spawn_checkpoint;
 }
 
 pub mod secrets_support {

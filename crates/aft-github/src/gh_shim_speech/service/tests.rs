@@ -1,4 +1,5 @@
 use super::*;
+use crate::gh_shim_relay::daemon_fixture::ManualSocketClock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStatus};
 
@@ -308,33 +309,31 @@ fn binding_reply_diagnostics_name_both_agents_without_accepting_mismatches() {
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn binding_read_accepts_a_reply_after_one_and_a_half_seconds() {
-    // Keep the paused clock from jumping ahead while the fake daemon does socket I/O.
-    let (_release, held) = std::sync::mpsc::channel::<()>();
-    let _hold_clock = tokio::task::spawn_blocking(move || {
-        let _ = held.recv_timeout(Duration::from_secs(5));
-    });
     let (_dir, service, _calls) = fixture();
     let reply = serde_json::json!({"repo_binding_generation": 1, "bindings": []});
     let delay = Duration::from_millis(1_500);
-    let (daemon, received) =
-        crate::gh_shim_relay::tests::fake_daemon_with_delayed_read_reply(reply.clone(), delay)
-            .await;
+    let (daemon, pause) =
+        crate::gh_shim_relay::tests::fake_daemon_with_gated_read_reply(reply.clone()).await;
+    let mut clock = ManualSocketClock::new();
     let relay = Arc::new(GhRelay {
-        transport: daemon.transport().await,
+        transport: clock.wait(daemon.transport()).await,
     });
     service.runtime.lock().unwrap().as_mut().unwrap().relay = Arc::downgrade(&relay);
 
     let read = service.read_bindings("/project", "session", "agent-a");
     tokio::pin!(read);
-    tokio::select! {
-        _ = received.notified() => {},
-        early = &mut read => panic!("binding read finished before the fake daemon received it: {early:?}"),
-    }
+    clock.wait(async {
+        tokio::select! {
+            _ = pause.received.notified() => {},
+            early = &mut read => panic!("binding read finished before the fake daemon received it: {early:?}"),
+        }
+    }).await;
     tokio::time::advance(delay).await;
+    pause.release.notify_one();
 
-    assert_eq!(read.await.unwrap(), reply);
+    assert_eq!(clock.wait(read).await.unwrap(), reply);
     assert_eq!(daemon.requests().len(), 1);
 }
 
@@ -362,15 +361,25 @@ async fn binding_read_diagnostics_distinguish_missing_relay_transport_failure_an
         "{refusal:?}"
     );
 
-    let daemon = crate::gh_shim_relay::tests::fake_daemon_holding_first_request().await;
+    let (daemon, pause) = crate::gh_shim_relay::tests::fake_daemon_with_gated_read_reply(
+        serde_json::json!({"repo_binding_generation": 1, "bindings": []}),
+    )
+    .await;
+    let mut clock = ManualSocketClock::new();
     let relay = Arc::new(GhRelay {
-        transport: daemon.transport().await,
+        transport: clock.wait(daemon.transport()).await,
     });
     service.runtime.lock().unwrap().as_mut().unwrap().relay = Arc::downgrade(&relay);
-    let refusal = service
-        .read_bindings("/project", "session", "agent-a")
-        .await
-        .unwrap_err();
+    let read = service.read_bindings("/project", "session", "agent-a");
+    tokio::pin!(read);
+    clock.wait(async {
+        tokio::select! {
+            _ = pause.received.notified() => {},
+            early = &mut read => panic!("binding read finished before the fake daemon received it: {early:?}"),
+        }
+    }).await;
+    tokio::time::advance(BINDING_READ_TIMEOUT + Duration::from_millis(1)).await;
+    let refusal = clock.wait(read).await.unwrap_err();
     assert_eq!(refusal.detail.as_deref(), Some("binding_read_timeout"));
 }
 

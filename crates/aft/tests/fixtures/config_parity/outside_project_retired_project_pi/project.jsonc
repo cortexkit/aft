@@ -1,0 +1,10 @@
+{
+  "restrict_to_project_root": true,
+  "revision_reads": true,
+  "harnesses": {
+    "pi": {
+      "restrict_to_project_root": true,
+      "format_on_edit": true
+    }
+  }
+}

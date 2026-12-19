@@ -5,16 +5,194 @@
 //! match permission rules.
 
 pub mod arity;
+pub mod host_lane_analyzer;
 pub mod scan;
 #[doc(hidden)]
 pub mod synthetic_load;
 #[cfg(unix)]
 pub(crate) mod writes;
 
+#[cfg(test)]
+mod arithmetic_review_tests;
+mod bracket_command;
+#[cfg(test)]
+mod bracket_command_tests;
+mod comparison_word;
+#[cfg(test)]
+mod comparison_word_tests;
+mod copied_links;
+mod copy_options;
+mod created_links;
+mod descriptor_aliases;
+mod executable_case;
+mod folder_options;
+mod function_scope;
+mod git_repository;
+mod glob_matches;
 mod heredoc;
+mod heredoc_args;
+#[cfg(test)]
+mod heredoc_opener_tests;
 mod host;
+mod indirect;
+#[cfg(test)]
+mod indirect_tests;
+mod indirect_word;
+mod inline_code;
+#[cfg(test)]
+mod line_join_fuzz_tests;
+mod line_order;
+mod link_regions;
+pub(crate) mod locale;
+mod msys_path;
+mod option_paths;
+#[cfg(all(test, unix))]
+mod outside_access_tests;
+mod parse_coverage;
+mod path_lookup;
+mod path_resolution;
+#[cfg(any(windows, test, feature = "test-support"))]
+mod powershell;
+mod readability;
+#[cfg(test)]
+mod readability_tests;
+mod redirect_args;
+#[cfg(test)]
+mod redirect_args_tests;
+#[cfg(test)]
+mod review_eight_tests;
+#[cfg(test)]
+mod review_eleven_tests;
+#[cfg(test)]
+mod review_fifteen_tests;
+#[cfg(test)]
+mod review_five_tests;
+#[cfg(test)]
+mod review_nine_tests;
+#[cfg(test)]
+mod review_seven_tests;
+#[cfg(test)]
+mod review_seventeen_tests;
+#[cfg(all(test, unix))]
+mod review_six_tests;
+#[cfg(test)]
+mod review_sixteen_tests;
+#[cfg(test)]
+mod review_ten_tests;
+#[cfg(test)]
+mod review_thirty_tests;
+#[cfg(test)]
+mod review_twenty_eight_tests;
+#[cfg(test)]
+mod review_twenty_five_tests;
+#[cfg(test)]
+mod review_twenty_four_precision_tests;
+#[cfg(test)]
+mod review_twenty_four_tests;
+#[cfg(test)]
+mod review_twenty_nine_tests;
+#[cfg(test)]
+mod review_twenty_one_tests;
+#[cfg(test)]
+mod review_twenty_seven_tests;
+#[cfg(test)]
+mod review_twenty_six_tests;
+#[cfg(test)]
+mod review_twenty_tests;
+#[cfg(test)]
+mod review_twenty_three_tests;
+#[cfg(test)]
+mod review_twenty_two_tests;
+#[cfg(all(test, unix))]
+mod scanner_review_four_tests;
+#[cfg(all(test, unix))]
+mod scanner_review_one_tests;
+#[cfg(all(test, unix))]
+mod scanner_review_three_tests;
+#[cfg(all(test, unix))]
+mod scanner_review_two_tests;
+#[cfg(test)]
+mod token_boundaries_tests;
+#[cfg(test)]
+mod tool_review_tests;
+mod tracked_cwd;
+#[cfg(all(test, unix))]
+mod unreadable_paths_tests;
+mod working_directory;
 pub use host::PermissionScanHost;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
+
+thread_local! {
+    static NO_SHELL_PERMISSION_RESPONDER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Only the server sets this flag from the authenticated route, never from
+/// tool arguments. A model without a host cannot answer shell questions.
+pub fn with_no_shell_permission_responder<T>(value: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NO_SHELL_PERMISSION_RESPONDER.set(self.0);
+        }
+    }
+    let _restore = Restore(NO_SHELL_PERMISSION_RESPONDER.replace(value));
+    run()
+}
+
+pub fn no_shell_permission_responder() -> bool {
+    NO_SHELL_PERMISSION_RESPONDER.get()
+}
+
+pub fn permission_required(
+    request_id: &str,
+    command: &str,
+    asks: Vec<PermissionAsk>,
+) -> crate::protocol::Response {
+    use crate::access_policy::AccessOperation;
+    let message = if no_shell_permission_responder() {
+        let target = asks
+            .iter()
+            .filter(|ask| !ask.has_refusal_only_targets())
+            .flat_map(|ask| &ask.targets)
+            .next();
+        let summary = match target {
+            Some(target) => {
+                let operation = match target.operation {
+                    AccessOperation::Read => "read",
+                    AccessOperation::Write => "write",
+                };
+                format!(
+                    "{operation} {}",
+                    permission_label(&target.path.to_string_lossy())
+                )
+            }
+            None => format!("run {}", permission_label(command)),
+        };
+        format!("Permission required to {summary}. This session cannot approve shell permissions. The command was not run.")
+    } else {
+        "bash command requires permission".into()
+    };
+    crate::protocol::Response::error_with_data(
+        request_id,
+        crate::protocol::ERROR_PERMISSION_REQUIRED,
+        message,
+        serde_json::json!({"asks": asks}),
+    )
+}
+
+fn permission_label(value: &str) -> String {
+    const DISPLAY_CHARS: usize = 160;
+    let mut label = String::new();
+    for (index, ch) in value.chars().enumerate() {
+        if index == DISPLAY_CHARS {
+            label.push('…');
+            break;
+        }
+        label.push(if ch.is_control() { ' ' } else { ch });
+    }
+    label
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PermissionAsk {
@@ -23,16 +201,27 @@ pub struct PermissionAsk {
     pub always: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Set only on the scanner's fail-closed ask for a command it could not
-    /// parse. The ask's single `*` pattern then stands for commands nobody
-    /// has read, so a host must not let an allow rule settle it; the OpenCode
-    /// 2 plugin uses this to keep asking. Omitted from JSON when false.
+    /// Marks a line the scanner cannot fully model. Its `*` stands for
+    /// unknown commands, not a match against each shell permission rule.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unreadable: bool,
+    /// The only reason for this unreadable ask is the copy-tree scan budget.
+    /// Local shells allowed to leave the project can omit budget-only asks.
+    #[serde(skip)]
+    pub copy_budget_only: bool,
     /// Actual command targets, before an optional parent-folder scope is
     /// offered. Retry coverage must not depend on whether that probe succeeded.
+    /// On an unreadable Bash ask these are literal absolute paths checked only
+    /// for outside-project refusal, not additional paths to approve.
     #[serde(skip)]
     pub targets: Vec<crate::access_policy::AccessGrant>,
+}
+
+impl PermissionAsk {
+    /// These recovered paths are only used by the outside-project refusal check.
+    pub fn has_refusal_only_targets(&self) -> bool {
+        self.kind == PermissionKind::Bash && self.unreadable && !self.targets.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

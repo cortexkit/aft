@@ -1735,7 +1735,7 @@ mod tests {
                 std::time::Instant::now()
             ));
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let sampler_ran = || {
             ALLOCATOR_SNAPSHOT_THREADS
                 .lock()

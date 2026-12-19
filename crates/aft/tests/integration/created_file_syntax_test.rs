@@ -13,6 +13,7 @@ use super::helpers::AftProcess;
 const BROKEN_TS: &str =
     "export const first = 1;\nexport const second = 2;\nexport function broken( {{\n";
 const VALID_TS: &str = "export const value = 1;\n";
+const SPLIT_EXTERN: &str = include_str!("../../../aft-edit/tests/fixtures/split-extern.h");
 
 fn syntax_notice(line: usize) -> String {
     format!(
@@ -90,6 +91,165 @@ fn write_new_valid_file_has_no_syntax_line() {
     assert_eq!(resp["syntax_valid"], true, "{resp:?}");
     assert!(resp.get("syntax_error_line").is_none(), "{resp:?}");
     assert!(!text(&resp).contains("Syntax check"), "{}", text(&resp));
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn conditional_syntax_write_checks_new_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut aft = configured(dir.path());
+    for extension in ["h", "hpp"] {
+        let path = format!("sample.{extension}");
+        let resp = tool_call(
+            &mut aft,
+            "write-header",
+            "write",
+            json!({ "path": path, "content": SPLIT_EXTERN }),
+        );
+        assert_eq!(resp["created"], true, "{resp:?}");
+        assert!(resp.get("syntax_valid").is_none(), "{resp:?}");
+        assert!(resp.get("syntax_error_line").is_none(), "{resp:?}");
+        assert!(resp["syntax_skipped_reason"].is_string(), "{resp:?}");
+        assert!(text(&resp).contains("Syntax check: unknown"), "{resp:?}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join(path)).unwrap(),
+            SPLIT_EXTERN
+        );
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn conditional_syntax_write_still_warns_about_unconditional_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut aft = configured(dir.path());
+    let content = format!("{SPLIT_EXTERN}int broken = ;\n");
+    let resp = tool_call(
+        &mut aft,
+        "write-broken-header",
+        "write",
+        json!({ "path": "broken.h", "content": content }),
+    );
+    assert_eq!(resp["syntax_valid"], false, "{resp:?}");
+    assert!(resp.get("syntax_skipped_reason").is_none(), "{resp:?}");
+    assert_eq!(resp["syntax_error_line"], 10, "{resp:?}");
+    assert!(text(&resp).ends_with(&syntax_notice(10)), "{resp:?}");
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn conditional_syntax_write_leaves_real_branch_error_unchecked() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut aft = configured(dir.path());
+    let content = "#ifdef FLAG\nint broken = ;\n#endif\nint answer(void);\n";
+    let resp = tool_call(
+        &mut aft,
+        "write-branch-error",
+        "write",
+        json!({ "path": "branch-error.h", "content": content }),
+    );
+    assert_eq!(resp["created"], true, "{resp:?}");
+    assert!(resp.get("syntax_valid").is_none(), "{resp:?}");
+    assert!(resp.get("syntax_error_line").is_none(), "{resp:?}");
+    assert_eq!(resp["syntax_skipped_reason"], "preprocessor_conditional");
+    assert!(text(&resp).contains("Syntax check: unknown"), "{resp:?}");
+    assert!(!text(&resp).contains("does not parse"), "{resp:?}");
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn conditional_syntax_write_reports_stray_token_immediately_after_endif() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut aft = configured(dir.path());
+    let content = "#ifdef FLAG\nint answer(void);\n#endif\n)\n";
+    let resp = tool_call(
+        &mut aft,
+        "write-stray-token",
+        "write",
+        json!({ "path": "stray-token.h", "content": content }),
+    );
+    assert_eq!(resp["created"], true, "{resp:?}");
+    assert_eq!(resp["syntax_valid"], false, "{resp:?}");
+    assert!(resp.get("syntax_skipped_reason").is_none(), "{resp:?}");
+    assert_eq!(resp["syntax_error_line"], 4, "{resp:?}");
+    assert!(text(&resp).ends_with(&syntax_notice(4)), "{resp:?}");
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn conditional_syntax_edit_and_apply_patch_check_new_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut aft = configured(dir.path());
+    let edit = tool_call(
+        &mut aft,
+        "append-header",
+        "edit",
+        json!({ "path": "append.h", "appendContent": SPLIT_EXTERN }),
+    );
+    let patch = tool_call(
+        &mut aft,
+        "patch-header",
+        "apply_patch",
+        json!({ "patchText": add_then("patch.hpp", SPLIT_EXTERN, "") }),
+    );
+    for (response, fields, path) in [
+        (&edit, &edit, "append.h"),
+        (&patch, &patch["metadata"]["files"][0], "patch.hpp"),
+    ] {
+        assert!(fields["syntax_valid"].is_null(), "{response:?}");
+        assert!(fields.get("syntax_error_line").is_none(), "{response:?}");
+        assert!(fields["syntax_skipped_reason"].is_string(), "{response:?}");
+        assert!(
+            text(response).contains("Syntax check: unknown"),
+            "{response:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(path)).unwrap(),
+            SPLIT_EXTERN
+        );
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn conditional_syntax_edit_and_apply_patch_keep_changes_to_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = "int answer(void);\n";
+    for path in ["edit.h", "patch.hpp"] {
+        fs::write(dir.path().join(path), original).unwrap();
+    }
+    let mut aft = configured(dir.path());
+    let edit = tool_call(
+        &mut aft,
+        "edit-header",
+        "edit",
+        json!({
+            "path": "edit.h", "edits": [{ "oldString": original, "newString": SPLIT_EXTERN }],
+        }),
+    );
+    assert_eq!(edit["rolled_back"], false, "{edit:?}");
+    assert!(edit["syntax_valid"].is_null(), "{edit:?}");
+    assert!(edit["syntax_skipped_reason"].is_string(), "{edit:?}");
+
+    let mut patch =
+        String::from("*** Begin Patch\n*** Update File: patch.hpp\n@@\n-int answer(void);\n");
+    for line in SPLIT_EXTERN.lines() {
+        patch.push_str(&format!("+{line}\n"));
+    }
+    patch.push_str("*** End Patch");
+    let patch = tool_call(
+        &mut aft,
+        "patch-existing-header",
+        "apply_patch",
+        json!({ "patchText": patch }),
+    );
+    assert_eq!(text(&patch), "Updated patch.hpp", "{patch:?}");
+    for path in ["edit.h", "patch.hpp"] {
+        assert_eq!(
+            fs::read_to_string(dir.path().join(path)).unwrap(),
+            SPLIT_EXTERN
+        );
+    }
     assert!(aft.shutdown().success());
 }
 

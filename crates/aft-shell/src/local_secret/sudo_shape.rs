@@ -1,6 +1,6 @@
 //! Literal-only sudo commands and the ordered, side-effect-free sudo routing gate.
 
-use aft_base::local_secret::refusal::{
+use aft_net::local_secret::refusal::{
     Refusal, SecretRequestInvalidReason, SudoShapeReason, SudoUnavailableReason,
 };
 use tree_sitter::{Node, Parser, Tree};
