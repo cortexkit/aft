@@ -6056,7 +6056,7 @@ pub(crate) mod environment_tests {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -6078,7 +6078,7 @@ mod tests {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(super) fn isolated_descriptor_test(name: &str) -> bool {
+    pub(crate) fn isolated_descriptor_test(name: &str) -> bool {
         const KEY: &str = "AFT_TEST_DESCRIPTOR_ISOLATION";
         if std::env::var(KEY).as_deref() == Ok(name) {
             return true;
