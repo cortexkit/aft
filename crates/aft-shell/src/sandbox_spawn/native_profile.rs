@@ -160,7 +160,7 @@ pub fn native_profile(
                 translated.denied_when_mounts_apply = canaries;
                 #[cfg(target_os = "linux")]
                 if mode == SandboxMode::Standard && worker {
-                    let marker = aft_base::worker_jail_canary::linux_standard_marker_path();
+                    let marker = aft_github::worker_jail_canary::linux_standard_marker_path();
                     if !translated.denied_when_mounts_apply.contains(&marker) {
                         translated.denied_when_mounts_apply.push(marker.clone());
                     }

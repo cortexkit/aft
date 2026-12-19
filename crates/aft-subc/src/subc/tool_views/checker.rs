@@ -9,6 +9,7 @@ use occipital_registry::{view as registry, Template};
 use serde_json::json;
 
 mod outcomes;
+pub(in crate::subc) mod read_side;
 
 const FINISHED_NOTICE: &str = "nv1:aft:bash_finished:1";
 
@@ -32,11 +33,7 @@ fn export_occipital_check_inputs() {
 fn export_includes_every_served_tool_and_notice_view() {
     let directory = tempfile::tempdir().unwrap();
     export_occipital_check_inputs_to(directory.path());
-    for pin in SHIPPED
-        .keys()
-        .chain(VERSIONED_VIEW_PINS.iter())
-        .chain(notice_view_pins())
-    {
+    for pin in tool_view_pins().chain(notice_view_pins()) {
         let file = directory
             .path()
             .join(format!("{}.json", pin.replace(':', "_")));
@@ -46,11 +43,7 @@ fn export_includes_every_served_tool_and_notice_view() {
 
 fn export_occipital_check_inputs_to(dir: &std::path::Path) {
     std::fs::create_dir_all(dir).unwrap();
-    for pin in SHIPPED
-        .keys()
-        .chain(VERSIONED_VIEW_PINS.iter())
-        .chain(notice_view_pins())
-    {
+    for pin in tool_view_pins().chain(notice_view_pins()) {
         let (input_schema, view, samples) = if let Some(view) = view(pin) {
             let tool = view.tool.as_ref().unwrap();
             let samples = tool_samples(&tool.name, &tool.input_schema, &view.record_schema);
@@ -108,7 +101,7 @@ fn notice_manifest(view: &cortexkit_role_tool_provider::views::NoticeView) -> Va
 
 #[test]
 fn tool_pages_evaluate_before_call_data_arrives() {
-    for pin in SHIPPED.keys().chain(VERSIONED_VIEW_PINS.iter()) {
+    for pin in tool_view_pins() {
         let manifest = view(pin).unwrap();
         let tool = manifest.tool.as_ref().unwrap();
         let schema = &manifest.record_schema;
@@ -131,7 +124,7 @@ fn tool_pages_evaluate_before_call_data_arrives() {
 
 #[test]
 fn tool_templates_separate_declarations_and_evaluate() {
-    for pin in SHIPPED.keys().chain(VERSIONED_VIEW_PINS.iter()) {
+    for pin in tool_view_pins() {
         let manifest = view(pin).unwrap();
         let tool = manifest.tool.as_ref().unwrap();
         let schema = &manifest.record_schema;
@@ -215,7 +208,7 @@ fn tool_samples(name: &str, schema: &Value, record_schema: &RecordSchema) -> Vec
             let samples = if name == "patch" { "apply_patch" } else { name };
             files[samples].clone()
         }
-        _ => unreachable!(),
+        name => read_side::samples(name),
     }
 }
 

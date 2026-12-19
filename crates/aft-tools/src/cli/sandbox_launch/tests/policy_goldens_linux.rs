@@ -108,7 +108,7 @@ fn translated(case: Case, root: &Path, fallback: bool) -> native::SandboxProfile
     let mut profile = native_profile(&aft_profile, NativeBackend::Linux).unwrap();
     // The fixture does not prepare the real per-user Standard marker; it is
     // added by the launcher only once bubblewrap is known to run.
-    let marker = aft_base::worker_jail_canary::linux_standard_marker_path();
+    let marker = crate::worker_jail_canary::linux_standard_marker_path();
     profile
         .denied_when_mounts_apply
         .retain(|path| *path != marker);

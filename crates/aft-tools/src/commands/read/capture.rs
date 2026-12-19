@@ -45,6 +45,9 @@ enum Page {
     },
     Github {
         discussion: Option<Value>,
+        // The row names the discussion and its repository and counts its
+        // comments, so these stay in the record even when the detail is cut.
+        facts: Map<String, Value>,
         omitted: bool,
         bytes: bool,
         incomplete: bool,
@@ -82,7 +85,7 @@ pub(super) fn read(
     let (response, draft) = scoped(slot.detail_limit(), || {
         crate::bounded_io_command::command(req, ctx, handler)
     });
-    slot.store(Facts::Read(draft.finish(req, &response)));
+    slot.store_with("read", || Some(Facts::Read(draft.finish(req, &response))));
     response
 }
 
@@ -186,8 +189,23 @@ pub(super) fn github(completion: &GithubReadCompletion) {
             (doc.title.len() <= state.limit)
                 .then(|| json!({"number":doc.number, "title":doc.title}))
         });
+        let mut facts = Map::new();
+        if let Some(doc) = completion.document.as_ref() {
+            copy_number(&mut facts, "number", &json!(doc.number));
+            let comments = doc.comments_total_count.unwrap_or(doc.comments.len());
+            copy_number(&mut facts, "commentCount", &json!(comments));
+            let repository = doc.repository.trim();
+            // Record labels are plain text of at most 200 bytes.
+            if !repository.is_empty()
+                && repository.len() <= 200
+                && !repository.contains(char::is_control)
+            {
+                facts.insert("repository".into(), json!(repository));
+            }
+        }
         state.page = Page::Github {
             omitted: discussion.is_none() && completion.document.is_some(),
+            facts,
             discussion,
             bytes: completion.page_cut_by_size,
             incomplete: completion.document_gap,
@@ -230,11 +248,13 @@ impl Draft {
             facts.path = None;
             if let Page::Github {
                 discussion,
+                facts: discussion_facts,
                 omitted,
                 bytes,
                 incomplete,
             } = page
             {
+                facts.fields.extend(discussion_facts);
                 cuts.bytes = bytes;
                 cuts.store = incomplete;
                 if omitted {
@@ -569,6 +589,9 @@ mod tests {
             panic!("expected a read capture");
         };
         assert_eq!(facts.fields["readKind"], "github_issue");
+        assert_eq!(facts.fields["number"], 42);
+        assert_eq!(facts.fields["repository"], "fixture/project");
+        assert_eq!(facts.fields["commentCount"], 0);
         assert_eq!(facts.path, None);
         assert_eq!(
             facts.detail,

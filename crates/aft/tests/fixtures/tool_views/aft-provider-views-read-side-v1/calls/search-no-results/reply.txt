@@ -1,0 +1,4 @@
+`never_present_needle` not found in the requested folder, and no similar names were found.
+trigram: ready
+semantic: unavailable: disabled
+Search status: partial/incomplete.

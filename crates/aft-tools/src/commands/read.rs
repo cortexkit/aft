@@ -309,7 +309,7 @@ fn image_attachment_response(id: &str, image: ProcessedImage) -> Response {
     image_attachment_response_with_budget(
         id,
         image,
-        crate::context::call_context::active().then_some(image_base64_budget()),
+        aft_net::secret::call_context::active().then_some(image_base64_budget()),
     )
 }
 
@@ -517,7 +517,7 @@ fn process_image_with_timeout(
     process_image_with_budget_timeout(
         raw_bytes,
         kind,
-        crate::context::call_context::active().then_some(image_base64_budget()),
+        aft_net::secret::call_context::active().then_some(image_base64_budget()),
         None,
     )
 }
@@ -1224,6 +1224,38 @@ pub(crate) fn github_read_engine(ctx: &AppContext) -> Arc<GithubReadEngine> {
     engine
 }
 
+/// Serves `document` for every GitHub read made through `ctx`'s storage, in
+/// place of the `gh` CLI. For daemon tests that record GitHub reads.
+#[cfg(feature = "test-support")]
+pub fn serve_github_document_for_test(
+    ctx: &AppContext,
+    document: crate::github_read::GithubDocument,
+) {
+    struct Fixed(crate::github_read::GithubDocument);
+    impl crate::github_read::GithubFetcher for Fixed {
+        fn fetch(
+            &self,
+            _: &crate::github_read::GithubFetchRequest,
+        ) -> Result<crate::github_read::GithubDocument, crate::github_read::GithubReadError>
+        {
+            Ok(self.0.clone())
+        }
+    }
+    let database_path = ctx.storage_dir().join("aft.db");
+    GITHUB_READ_ENGINES
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(
+            database_path.clone(),
+            Arc::new(GithubReadEngine::new(
+                sqlite_cache_store(database_path),
+                Arc::new(Fixed(document)),
+                Arc::new(ReqwestGithubImageDownloader),
+                Arc::new(SystemGithubReadClock),
+            )),
+        );
+}
+
 fn github_read_selector(req: &RawRequest) -> (GithubReadSelector, usize) {
     let start_line = req
         .params
@@ -1484,7 +1516,7 @@ fn github_read_response(
                 || lines_read > 0 && (start_line > 1 || actual_end < completion.total_lines),
         )
     };
-    let attachments = if crate::context::call_context::active() {
+    let attachments = if aft_net::secret::call_context::active() {
         match fit_github_images(req, &mut completion) {
             Ok(attachments) => attachments,
             Err(response) => return response,
@@ -1860,7 +1892,7 @@ pub fn build_read_outcome(req: RawRequest, ctx: &AppContext) -> DispatchOutcome 
 ///   `{ binary: true, byte_size }`
 pub fn handle_read(req: &RawRequest, ctx: &AppContext) -> Response {
     let mut response = capture::read(req, ctx, handle_read_inner);
-    if crate::context::call_context::active() {
+    if aft_net::secret::call_context::active() {
         if let Some(attachments) = response
             .data
             .get_mut("attachments")
@@ -3530,7 +3562,7 @@ mod tests {
         assert!(legacy.success);
         assert_eq!(legacy.data["attachments"].as_array().unwrap().len(), 8);
         assert_eq!(legacy.data["content"], "canonical text\n");
-        let _budget = crate::context::call_context::enter(true);
+        let _budget = aft_net::secret::call_context::enter(true);
         let bounded = github_read_response(&request, completion(), 1, None);
         assert!(bounded.success, "{:?}", bounded.data);
         let attached = bounded.data["attachments"].as_array().unwrap();
@@ -3585,7 +3617,7 @@ mod tests {
             document_gap: false,
         };
         assert!(github_read_response(&request, completion(), 1, None).success);
-        let _budget = crate::context::call_context::enter(true);
+        let _budget = aft_net::secret::call_context::enter(true);
         let response = github_read_response(&request, completion(), 1, None);
         assert!(!response.success);
         assert_eq!(response.data["code"], "response_too_large");
@@ -3618,7 +3650,7 @@ mod tests {
             page_cut_by_size: false,
             document_gap: false,
         };
-        let _budget = crate::context::call_context::enter(true);
+        let _budget = aft_net::secret::call_context::enter(true);
         let _io = crate::bounded_io::enter(Some(crate::bounded_io::Budget::after(
             Duration::from_millis(1),
         )));
@@ -3804,7 +3836,7 @@ mod tests {
                 let (entered, hold, done) = (entered.clone(), hold.clone(), done.clone());
                 scope.spawn(move || {
                     HOLD_IMAGE_DECODER.set(Some((entered, hold)));
-                    let _body = crate::context::call_context::enter(true);
+                    let _body = aft_net::secret::call_context::enter(true);
                     let _ = done.send(read_response(root, path, json!({})));
                 });
             }
@@ -3814,7 +3846,7 @@ mod tests {
             for path in &paths[MAX_IMAGE_DECODERS..] {
                 let done = done.clone();
                 scope.spawn(move || {
-                    let _body = crate::context::call_context::enter(true);
+                    let _body = aft_net::secret::call_context::enter(true);
                     let _ = done.send(read_response(root, path, json!({})));
                 });
             }
@@ -3978,7 +4010,7 @@ mod tests {
         assert_eq!(legacy.bytes, bytes);
         assert_eq!(legacy.width, 1024);
         assert!(!legacy.resized);
-        let _budget = crate::context::call_context::enter(true);
+        let _budget = aft_net::secret::call_context::enter(true);
         let image = process_image_with_timeout(bytes, ImageKind::Png).unwrap();
         assert!(image.width < 1024 && image.width >= MIN_FITTED_IMAGE_DIMENSION);
         assert_eq!(image.height, image.width);

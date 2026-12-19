@@ -359,7 +359,7 @@ fn capture_file_failure(
     std::fs::write(root.join("ambiguous.txt"), "  target\nother\n\ttarget\n").unwrap();
     {
         let mut capture = f.capture.lock().unwrap();
-        assert!(!capture.uses_test_record());
+        assert!(!capture.uses_read_side());
         capture.patch_miss_bytes = prior_miss_bytes;
     }
     let request: RawRequest = serde_json::from_value(if tool == "edit" {

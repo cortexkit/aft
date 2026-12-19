@@ -73,7 +73,7 @@ pub(super) struct Snapshot {
 /// it prepares the marker, and these fixtures do not.
 pub(super) fn translated(profile: &SandboxProfile) -> native::SandboxProfile {
     let mut translated = native_profile(profile, NativeBackend::Linux).unwrap();
-    let marker = aft_base::worker_jail_canary::linux_standard_marker_path();
+    let marker = crate::worker_jail_canary::linux_standard_marker_path();
     translated
         .denied_when_mounts_apply
         .retain(|path| *path != marker);

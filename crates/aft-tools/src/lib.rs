@@ -98,11 +98,11 @@ pub mod capture;
 #[doc(hidden)]
 pub mod command_lane_policy;
 pub mod commands;
-pub(crate) use aft_base::compress;
 pub(crate) use aft_base::config;
 pub(crate) use aft_base::config_fix;
 pub(crate) use aft_base::config_resolve;
 pub(crate) use aft_base::cross_volume;
+pub(crate) use aft_compress::compress;
 pub(crate) use aft_engine::config_live;
 pub(crate) use aft_engine::context;
 pub(crate) use aft_engine::db;
@@ -130,7 +130,6 @@ pub(crate) use aft_base::large_read_counts;
 #[cfg(target_os = "linux")]
 pub(crate) use aft_base::launch_fds;
 pub(crate) use aft_base::list_envelope;
-pub(crate) use aft_base::list_surfaces;
 pub(crate) use aft_base::log_ctx;
 pub(crate) use aft_base::ndjson_text;
 pub(crate) use aft_engine::database_open;
@@ -166,6 +165,7 @@ pub(crate) use aft_engine::memory;
 #[cfg(test)]
 pub(crate) use aft_engine::memory_census;
 pub(crate) use aft_engine::native_route;
+pub(crate) use aft_index::list_surfaces;
 pub(crate) use aft_parse::fuzzy_match;
 #[cfg(test)]
 mod nested_worktree_tests;
@@ -182,7 +182,6 @@ pub(crate) use aft_base::process_io;
 pub(crate) use aft_base::project_walk;
 pub(crate) use aft_base::protocol;
 pub(crate) use aft_base::pty_render;
-pub(crate) use aft_base::query_shape;
 #[cfg(test)]
 pub(crate) use aft_base::walk_profile;
 pub(crate) use aft_engine::os_metadata;
@@ -198,6 +197,7 @@ pub(crate) use aft_engine::project_content;
 pub(crate) use aft_engine::provisional_identity_retry;
 pub(crate) use aft_engine::reader_floor;
 pub(crate) use aft_engine::repeat_state;
+pub(crate) use aft_index::query_shape;
 pub mod response_finalize;
 pub(crate) use aft_engine::revision_read;
 pub(crate) use aft_engine::root_cache;
@@ -215,13 +215,13 @@ pub(crate) use aft_engine::scoped_key;
 pub(crate) use aft_engine::search_b2;
 pub(crate) use aft_engine::search_index;
 pub(crate) use aft_engine::search_state;
-pub(crate) use aft_engine::secret;
 pub(crate) use aft_engine::semantic_admission;
 pub(crate) use aft_engine::semantic_index;
 pub(crate) use aft_engine::setup_plan;
 pub(crate) use aft_engine::shell_env_provider;
 pub(crate) use aft_engine::standing_roots;
 pub(crate) use aft_engine::status_snapshot;
+pub(crate) use aft_net::secret;
 pub mod subc_format;
 pub mod subc_translate;
 pub(crate) mod trace_measure_run;
@@ -239,11 +239,11 @@ pub(crate) use aft_base::tool_progress;
 #[allow(unused_imports)]
 pub(crate) use aft_base::volume;
 pub(crate) use aft_base::walk_boundary;
-pub(crate) use aft_engine::url_fetch;
 pub(crate) use aft_engine::watcher_backend;
 pub(crate) use aft_engine::watcher_filter;
 pub(crate) use aft_engine::write_intent;
 pub(crate) use aft_engine::write_ledger;
+pub(crate) use aft_net::url_fetch;
 // Compiled on all platforms so cross-platform unit tests in
 // `commands::bash::try_spawn_with_fallback` can exercise the retry
 // decision logic without a real Windows runtime. The module itself only
@@ -253,7 +253,7 @@ pub(crate) use aft_base::windows_command;
 #[cfg(any(test, windows))]
 pub(crate) use aft_base::windows_path;
 #[cfg(unix)]
-pub(crate) use aft_base::worker_jail_canary;
+pub(crate) use aft_github::worker_jail_canary;
 
 #[cfg(all(test, target_os = "linux"))]
 mod daemon_heap_probe;

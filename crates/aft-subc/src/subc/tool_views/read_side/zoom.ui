@@ -1,0 +1,29 @@
+export const names = (view.completion.symbols ?? view.record.symbols)
+
+export const listedName = First(names)
+
+export const recordName = IsError(listedName) ? names : listedName
+
+export const asked = First(input.batch)
+
+export const askedSymbols = asked.symbols
+
+export const askedListed = First(askedSymbols)
+
+export const askedName = IsError(askedListed) ? askedSymbols : askedListed
+
+export const count = (view.completion.symbolCount ?? view.record.symbolCount)
+
+export const others = count != null && count > 1 ? count - 1 : 0
+
+export const path = (view.completion.path ?? view.record.path) ?? asked.target
+
+export const firstName = recordName ?? askedName
+
+export const title = firstName != null ? firstName + (others > 0 ? " " + $W{and} + " " + Text(others) + " " + $W{more} : "") : path != null ? FileName(path) : ""
+
+export const second = path != null ? FileName(path) : null
+
+export const ended = count != null ? FormatNumber(count, 0, true) + " " + (count == 1 ? $W{symbol} : $W{symbols}) : null
+
+export const warn = false

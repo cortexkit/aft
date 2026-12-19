@@ -50,7 +50,6 @@ pub(crate) use aft_base::alloc_trace;
 pub(crate) use aft_base::bounded_io;
 pub(crate) use aft_base::clock;
 pub(crate) use aft_base::cold_build_limiter;
-pub(crate) use aft_base::compress;
 pub(crate) use aft_base::config;
 #[cfg(test)]
 pub(crate) use aft_base::config_fix;
@@ -104,9 +103,8 @@ pub(crate) use aft_base::view_disk_full;
 pub(crate) use aft_base::walk_boundary;
 #[cfg(all(test, windows))]
 pub(crate) use aft_base::windows_path;
-#[cfg(all(test, unix))]
-pub(crate) use aft_base::worker_jail_canary;
 pub(crate) use aft_base::{slog_error, slog_info, slog_warn};
+pub(crate) use aft_compress::compress;
 #[cfg(unix)]
 pub(crate) use aft_db::sandbox_profile;
 pub(crate) use aft_engine::access_policy;
@@ -169,9 +167,6 @@ pub(crate) use aft_engine::sandbox_spawn;
 pub(crate) use aft_engine::scoped_key;
 #[cfg(test)]
 pub(crate) use aft_engine::search_index;
-pub(crate) use aft_engine::secret;
-#[cfg(all(test, unix))]
-pub(crate) use aft_engine::secret_proxy;
 pub(crate) use aft_engine::semantic_admission;
 pub(crate) use aft_engine::semantic_index;
 pub(crate) use aft_engine::standing_roots;
@@ -182,10 +177,15 @@ pub(crate) use aft_engine::test_bridge::test_env;
 #[cfg(test)]
 pub(crate) use aft_engine::test_bridge::test_storage;
 #[cfg(test)]
-pub(crate) use aft_engine::url_fetch;
-#[cfg(test)]
 pub(crate) use aft_engine::watcher_filter;
 pub(crate) use aft_engine::write_ledger;
+#[cfg(all(test, unix))]
+pub(crate) use aft_github::worker_jail_canary;
+pub(crate) use aft_net::secret;
+#[cfg(all(test, unix))]
+pub(crate) use aft_net::secret_proxy;
+#[cfg(test)]
+pub(crate) use aft_net::url_fetch;
 pub(crate) use aft_tools::{
     commands, data_layer, response_finalize, run_tool_call, subc_format, subc_translate,
     tool_output,

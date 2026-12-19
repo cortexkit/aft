@@ -15,6 +15,12 @@ use std::{
 pub struct OutlineFacts {
     pub project_path: Option<String>,
     pub target_count: usize,
+    /// Symbols and files the reply listed, counted whether or not the bounded
+    /// detail kept them: the row shows these totals.
+    pub symbol_count: usize,
+    pub file_count: usize,
+    /// The call outlined one folder rather than files or a web page.
+    pub folder: bool,
     pub complete: bool,
     pub cut_reasons: Vec<&'static str>,
     pub detail: Option<Value>,
@@ -43,7 +49,7 @@ impl Scope {
 
     pub(super) fn finish(&self, response: &Response) {
         if let (Some(slot), Some(page)) = (&self.slot, ACTIVE.take()) {
-            slot.store(Facts::Outline(page.finish(response)));
+            slot.store_with("outline", || Some(Facts::Outline(page.finish(response))));
         }
     }
 }
@@ -133,6 +139,8 @@ struct Page {
     accepted: Vec<Accepted>,
     omitted_results: bool,
     url_rendered_bytes: usize,
+    symbol_count: usize,
+    file_count: usize,
 }
 
 // Reserve cut metadata and one separator per entry before visiting results.
@@ -186,6 +194,8 @@ impl Page {
             accepted: Vec::new(),
             omitted_results: false,
             url_rendered_bytes: 0,
+            symbol_count: 0,
+            file_count: 0,
         }
     }
 
@@ -291,7 +301,11 @@ impl Page {
 
     fn symbol(&mut self, entry: &OutlineEntry, end: usize) {
         let Some(file) = &mut self.draft else { return };
-        if file.omitted || file.label.is_none() || entry.kind == "test_summary" {
+        if entry.kind == "test_summary" {
+            return;
+        }
+        self.symbol_count += 1;
+        if file.omitted || file.label.is_none() {
             return;
         }
         if entry.name.len().saturating_add(entry.kind.len())
@@ -316,6 +330,7 @@ impl Page {
             return;
         };
         let index = file.index;
+        self.file_count += usize::from(shown);
         let kept = file.label.is_some() && self.charge(file.bytes);
         let detail_index = if let Some(target) = self.targets.get_mut(index) {
             target.shown += usize::from(shown);
@@ -404,6 +419,9 @@ impl Page {
                 self.project_path
             },
             target_count: self.count,
+            symbol_count: self.symbol_count,
+            file_count: self.file_count,
+            folder: self.single_dir,
             complete,
             cut_reasons,
             detail,
@@ -680,15 +698,7 @@ pub(super) fn files_rows(
         for row in rows {
             match *row {
                 OutlineTableRow::File(id) => {
-                    let group = page.groups.partition_point(|(_, files, _)| files.end <= id);
-                    let Some((index, files, _)) = page.groups.get(group) else {
-                        continue;
-                    };
-                    if !files.contains(&id) {
-                        continue;
-                    }
                     let entry = &entries[id];
-                    let label = project_label(page.root.as_deref(), &entry.absolute_path);
                     let status = if entry.parse_failed {
                         "error"
                     } else if entry.recovery.is_some()
@@ -703,7 +713,26 @@ pub(super) fn files_rows(
                     } else {
                         "shown"
                     };
-                    page.start_file(*index, label, status);
+                    let group = page.groups.partition_point(|(_, files, _)| files.end <= id);
+                    let index = page
+                        .groups
+                        .get(group)
+                        .filter(|(_, files, _)| files.contains(&id))
+                        .map(|(index, _, _)| *index);
+                    let Some(index) = index else {
+                        // The detail budget had no room for this file's target,
+                        // so the detail leaves the file out. The row still
+                        // counts it, and a file with a gap still makes the
+                        // outline incomplete, so the row reads the same at
+                        // every detail budget.
+                        page.file_count += 1;
+                        if status != "shown" {
+                            page.incomplete = true;
+                        }
+                        continue;
+                    };
+                    let label = project_label(page.root.as_deref(), &entry.absolute_path);
+                    page.start_file(index, label, status);
                     page.accept_file(true);
                 }
                 OutlineTableRow::Rollup(id) => {
@@ -769,5 +798,43 @@ mod tests {
                 ]}
             ]})
         );
+    }
+
+    #[test]
+    fn outline_files_mode_counts_listed_files_without_detail_room() {
+        // A call under a served view pin publishes no detail, so its detail
+        // limit is zero. The row's file count must still be every file the
+        // reply listed, the same as when the detail has room.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/alpha.rs"), "fn alpha() {}\n").unwrap();
+        std::fs::write(root.join("src/beta.rs"), "fn beta() {}\n").unwrap();
+        std::fs::write(root.join("src/notes.txt"), "notes\n").unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        let request = serde_json::from_value(json!({
+            "id":"outline-files-no-detail", "command":"outline",
+            "directory":root.join("src"), "files":true,
+        }))
+        .unwrap();
+        let mut counts = Vec::new();
+        for limit in [0, 4096] {
+            let slot = crate::capture::Slot::new(limit);
+            let _active = crate::capture::enter(Some(slot.clone()));
+            let response = super::super::handle_outline(&request, &ctx);
+            assert!(response.success, "{response:?}");
+            let Some(Facts::Outline(facts)) = slot.take() else {
+                panic!("missing outline facts")
+            };
+            counts.push((facts.file_count, facts.complete));
+        }
+        assert_eq!(counts[0].0, 3, "{counts:?}");
+        assert_eq!(counts[0], counts[1], "{counts:?}");
     }
 }

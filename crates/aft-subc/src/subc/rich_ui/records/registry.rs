@@ -1,4 +1,5 @@
-//! Record producers available to daemon tests without publishing new views.
+//! Record producers for the read-side tools, looked up by tool name. Calls get
+//! one when `tool.views` serves the call's pin; tests also use a fixed pin.
 
 use super::{
     aft_outline, aft_search, aft_zoom, bash_kill, bash_status, bash_watch, glob, grep, read,
@@ -8,7 +9,7 @@ use cortexkit_role_tool_display::RecordSchema;
 use serde_json::{json, Value};
 use std::path::Path;
 
-// The individual producers use these inputs as their stubs are replaced.
+// Not every producer reads every input.
 #[allow(dead_code)]
 pub(in crate::subc::rich_ui) struct Build<'a> {
     pub body: &'a mut Value,
@@ -63,6 +64,12 @@ pub(in crate::subc::rich_ui) fn lookup(tool: &str) -> Option<Entry> {
     })
 }
 
+/// The record schema a read-side tool's view declares.
+pub(in crate::subc) fn schema(tool: &str) -> Option<RecordSchema> {
+    lookup(tool).map(|entry| (entry.schema)())
+}
+
+/// The pin tests register read-side calls under. No served view uses it.
 pub fn pin(tool: &str) -> String {
     format!("aft-test-record:{tool}:1")
 }

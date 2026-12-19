@@ -1542,6 +1542,15 @@ pub(crate) struct DbWriteOrder {
     /// Durability already completed for the current metadata bytes. Shared by
     /// all registries holding this task, including direct acknowledgement writes.
     pub(super) metadata_sync: Mutex<Option<super::persistence::MetadataSync>>,
+    /// Kills of this task in flight in any registry of this process. After a
+    /// restart two registries can hold the same saved command at once: a
+    /// session stop recovers it into a private registry while startup
+    /// recovery adopts it for its project. The command dies at the kill's
+    /// signal, some time before that kill writes its exit marker, and the
+    /// other holder must not take that gap for a command that vanished with
+    /// an unknown outcome.
+    kills_in_flight: Mutex<usize>,
+    kills_settled: std::sync::Condvar,
     #[cfg(test)]
     before_fenced_change: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -1589,6 +1598,48 @@ impl DbWriteOrder {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&(session_id.to_string(), task_id.to_string()))
             .and_then(std::sync::Weak::upgrade)
+    }
+
+    /// Records a kill of this task as in flight until [`Self::end_kill`].
+    pub(super) fn begin_kill(&self) {
+        *self
+            .kills_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+    }
+
+    /// Ends a kill recorded by [`Self::begin_kill`], once it has written its
+    /// outcome, and wakes readers waiting for it.
+    pub(super) fn end_kill(&self) {
+        let mut kills = self
+            .kills_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *kills = kills.saturating_sub(1);
+        if *kills == 0 {
+            self.kills_settled.notify_all();
+        }
+    }
+
+    /// Whether some registry in this process is killing this task.
+    pub(super) fn kill_in_flight(&self) -> bool {
+        *self
+            .kills_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            > 0
+    }
+
+    /// Waits, at most `bound`, until no registry in this process is killing
+    /// this task.
+    pub(super) fn wait_for_kills(&self, bound: Duration) {
+        let kills = self
+            .kills_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = self
+            .kills_settled
+            .wait_timeout_while(kills, bound, |kills| *kills > 0);
     }
 
     /// Takes the JSON write lock; the guard holds the count of writes so far.
@@ -2307,6 +2358,9 @@ mod cleanup_phase_timing;
 #[cfg(test)]
 #[path = "registry_terminal_cache_tests.rs"]
 mod a02_tests;
+
+#[cfg(all(test, unix))]
+mod adopted_kill_race_tests;
 
 #[cfg(test)]
 mod tests {

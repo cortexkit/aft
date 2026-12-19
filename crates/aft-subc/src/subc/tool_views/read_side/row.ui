@@ -1,0 +1,9 @@
+<Slot width="fill">
+<ToolHeader icon="$ICON" title={title}$SUBTITLE truncate="middle" failed={failed}>
+<Slot width="medium">
+{failure != null ? <ToolText text={failure} size="small" tone="danger" />
+ : ended != null ? <ToolText text={ended} size="small" tone={warn ? "danger" : "neutral"} />
+ : null}
+</Slot>
+</ToolHeader>
+</Slot>

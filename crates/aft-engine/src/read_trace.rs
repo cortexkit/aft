@@ -77,7 +77,7 @@ fn batch_kinds(params: &Value) -> Option<String> {
                 .or_else(|| value.get("file").and_then(Value::as_str))
         })
         .map(|target| {
-            if crate::url_fetch::is_http_url(target) {
+            if aft_net::url_fetch::is_http_url(target) {
                 "url"
             } else if target.starts_with("issue://") {
                 "issue"

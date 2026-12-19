@@ -368,7 +368,7 @@ fn prepare_bubblewrap(profile: &SandboxProfile) -> Result<(), String> {
     if profile.mode == SandboxMode::Standard && profile.worker_jail {
         // Prepare the per-user marker now that bubblewrap will run; the
         // translated profile already declared it and its no-search mount.
-        aft_base::worker_jail_canary::prepare_linux_standard()?;
+        crate::worker_jail_canary::prepare_linux_standard()?;
     }
     reports::check_worker_read_broker_socket(profile)
 }
