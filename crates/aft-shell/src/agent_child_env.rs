@@ -24,6 +24,8 @@ pub(crate) use launch_names::launch_locale_is_safe;
 #[doc(hidden)]
 pub use launch_names::{bash_launch_environment_names, bash_launch_locale_is_safe};
 
+#[cfg(all(test, unix))]
+mod hook_resolver_tests;
 #[cfg(unix)]
 mod host_path;
 #[cfg(unix)]
@@ -352,6 +354,14 @@ probe_value() {
   fi
   return 0
 }
+
+# Like probe_value, but returns the resolver's own exit status when it neither
+# timed out nor lost its output, so a caller can tell an absent config key (1)
+# from an option this Git does not know (129).
+probe_value_status() {
+  probe_value "$@" || return
+  return "$probe_status"
+}
 if [ -z "$reentered" ]; then
   : # Most hooks have no attribution pre-dispatch step.
 @PRE_DISPATCH@
@@ -369,27 +379,144 @@ dispatch_candidate() {
   fi
 }
 
-repo_root=$(probe_value git rev-parse --show-toplevel) || exit 1
-if [ -z "$repo_root" ]; then
-  repo_root=$(probe_value git rev-parse --absolute-git-dir) || exit 1
+nl='
+'
+tab=$(printf '\t')
+
+is_absolute_dir() {
+  case "$1" in
+    /*|[A-Za-z]:[\\/]*) [ -d "$1" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+# Every resolver call starts a Git process, and reference-transaction runs for
+# each phase of every ref update, so one call reads the repository layout. Git
+# prints one line per option, in order. In a bare repository, or inside a Git
+# directory, --show-toplevel fails with 128 before printing anything; the
+# absolute Git directory then stands in for the work tree.
+#
+# Git prints paths verbatim, so a newline inside a path adds a line and the
+# lines no longer map to the options. Only the expected number of lines, with
+# the absolute paths naming existing directories, is accepted; anything else
+# (a newline in a path, or older Git that printed nothing for --show-toplevel
+# in a bare repository) falls back to one query per value, each captured whole.
+repo_root=
+git_dir=
+layout_known=
+repo_info=$(probe_value git rev-parse --show-toplevel --absolute-git-dir --git-common-dir) || exit 1
+if [ -n "$repo_info" ]; then
+  case "$repo_info" in
+    *"$nl"*"$nl"*"$nl"*) ;;
+    *"$nl"*"$nl"*)
+      repo_root=${repo_info%%"$nl"*}
+      rest=${repo_info#*"$nl"}
+      absolute_git_dir=${rest%%"$nl"*}
+      git_dir=${rest#*"$nl"}
+      if is_absolute_dir "$repo_root" && is_absolute_dir "$absolute_git_dir" && [ -n "$git_dir" ]; then
+        layout_known=1
+      fi
+      ;;
+  esac
+else
+  repo_info=$(probe_value git rev-parse --absolute-git-dir --git-common-dir) || exit 1
+  if [ -z "$repo_info" ]; then
+    # Not inside a repository at all.
+    exit 0
+  fi
+  case "$repo_info" in
+    *"$nl"*"$nl"*) ;;
+    *"$nl"*)
+      repo_root=${repo_info%%"$nl"*}
+      git_dir=${repo_info#*"$nl"}
+      if is_absolute_dir "$repo_root" && [ -n "$git_dir" ]; then
+        layout_known=1
+      fi
+      ;;
+  esac
+fi
+if [ -z "$layout_known" ]; then
+  git_dir=
+  repo_root=$(probe_value git rev-parse --show-toplevel) || exit 1
+  if [ -z "$repo_root" ]; then
+    repo_root=$(probe_value git rev-parse --absolute-git-dir) || exit 1
+  fi
 fi
 if [ -z "$repo_root" ]; then
   exit 0
 fi
 
 # Resolve core.hooksPath from configuration scopes in descending precedence:
-# worktree > local > global > system. We query each scope explicitly because
-# the ambient environment injects a command-scope core.hooksPath pointing to this
-# dispatcher; scoped queries exclude command-scope overrides and reflect the
-# hook path Git would have resolved natively.
+# worktree > local > global > system. The ambient environment injects a
+# command-scope core.hooksPath pointing to this dispatcher, so command-scope
+# values are ignored; the remaining scopes reflect the hook path Git would have
+# resolved natively. Within a scope the last value wins, and an empty value
+# counts as unset, as with `git config <scope> --get`. Include directives stay
+# unread, as they are for a query naming one scope.
 configured_hooks=
 if [ -z "$reentered" ]; then
-for scope in --worktree --local --global --system; do
-  configured_hooks=$(probe_value git config "$scope" --get core.hooksPath) || exit 1
-  if [ -n "$configured_hooks" ]; then
-    break
-  fi
-done
+config_values=$(probe_value_status git config --no-includes --show-scope --get-all core.hooksPath)
+config_status=$?
+case "$config_status" in
+  124|125) exit 1 ;;
+  0|1) scoped_config=1 ;;
+  # Git before 2.26 has no --show-scope.
+  *) scoped_config= ;;
+esac
+if [ -n "$scoped_config" ]; then
+  # Status 1 means no scope sets the key. Each line is "<scope><TAB><value>",
+  # and Git reads the scopes in the order system, global, local, worktree,
+  # command. Values are printed verbatim, so a newline inside a value splits it
+  # across lines: any line that is not a known scope and a tab, or a scope that
+  # comes before the previous line's scope, means the records cannot be
+  # trusted, and the per-scope queries below read each value whole instead.
+  worktree_hooks=
+  local_hooks=
+  global_hooks=
+  system_hooks=
+  previous_rank=0
+  rest=$config_values
+  while [ -n "$rest" ]; do
+    line=${rest%%"$nl"*}
+    case "$rest" in
+      *"$nl"*) rest=${rest#*"$nl"} ;;
+      *) rest= ;;
+    esac
+    case "$line" in
+      *"$tab"*) ;;
+      *) scoped_config=; break ;;
+    esac
+    scope=${line%%"$tab"*}
+    value=${line#*"$tab"}
+    case "$scope" in
+      system) rank=1; system_hooks=$value ;;
+      global) rank=2; global_hooks=$value ;;
+      local) rank=3; local_hooks=$value ;;
+      worktree) rank=4; worktree_hooks=$value ;;
+      command) rank=5 ;;
+      *) scoped_config=; break ;;
+    esac
+    if [ "$rank" -lt "$previous_rank" ]; then
+      scoped_config=
+      break
+    fi
+    previous_rank=$rank
+  done
+fi
+if [ -n "$scoped_config" ]; then
+  for configured_hooks in "$worktree_hooks" "$local_hooks" "$global_hooks" "$system_hooks"; do
+    if [ -n "$configured_hooks" ]; then
+      break
+    fi
+  done
+else
+  for scope in --worktree --local --global --system; do
+    configured_hooks=$(probe_value git config "$scope" --get core.hooksPath) || exit 1
+    if [ -n "$configured_hooks" ]; then
+      break
+    fi
+  done
+fi
 
 if [ -n "$configured_hooks" ]; then
   case "$configured_hooks" in
@@ -415,7 +542,12 @@ if [ "${AFT_GIT_HOOK_NATIVE_OWNER:-}" = "$$:$hook_name" ]; then
 fi
 AFT_GIT_HOOK_NATIVE_OWNER="$$:$hook_name"
 export AFT_GIT_HOOK_NATIVE_OWNER
-git_dir=$(probe_value git rev-parse --git-common-dir) || exit 1
+# The layout query above supplied the common Git directory. When that query
+# could not be trusted, ask for it separately, then for the Git directory if
+# the common one is empty.
+if [ -z "$layout_known" ]; then
+  git_dir=$(probe_value git rev-parse --git-common-dir) || exit 1
+fi
 if [ -z "$git_dir" ]; then
   git_dir=$(probe_value git rev-parse --git-dir) || exit 1
 fi
