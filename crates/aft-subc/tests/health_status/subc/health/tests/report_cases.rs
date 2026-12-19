@@ -2914,7 +2914,7 @@ fn cached_reply_median(
 #[test]
 fn health_retention_count_reuses_sql_for_30s_with_honest_age() {
     let storage = tempfile::tempdir().unwrap();
-    let db = Arc::new(crate::db::DbMutex::new(
+    let db = Arc::new(aft_engine::db::DbMutex::new(
         crate::db::open(&storage.path().join("aft.db")).unwrap(),
     ));
     db.lock().unwrap().execute_batch(
@@ -2969,7 +2969,7 @@ fn health_retention_count_reuses_sql_for_30s_with_honest_age() {
 #[test]
 fn health_retention_count_invalidates_on_database_change_and_retries_unknown() {
     let storage = tempfile::tempdir().unwrap();
-    let db = Arc::new(crate::db::DbMutex::new(
+    let db = Arc::new(aft_engine::db::DbMutex::new(
         crate::db::open(&storage.path().join("aft.db")).unwrap(),
     ));
     let cache = HealthRollupCache::new();
@@ -2978,7 +2978,7 @@ fn health_retention_count_invalidates_on_database_change_and_retries_unknown() {
         cache.retention_count(Some(&db), i64::MAX),
         (Some(0), Some(0))
     );
-    let other = Arc::new(crate::db::DbMutex::new(
+    let other = Arc::new(aft_engine::db::DbMutex::new(
         crate::db::open(&storage.path().join("other.db")).unwrap(),
     ));
     assert_eq!(
@@ -3037,7 +3037,7 @@ fn health_check_reports_eligible_but_unpruned_bash_task_rows() {
         .expect("insert eligible bash task");
     }
     let app = crate::test_app();
-    app.set_db(Arc::new(crate::db::DbMutex::new(conn)));
+    app.set_db(Arc::new(aft_engine::db::DbMutex::new(conn)));
 
     let report = test_health_report(
         &Executor::new(),
@@ -3067,7 +3067,7 @@ fn health_check_reports_eligible_but_unpruned_bash_task_rows() {
 fn health_check_reports_retention_sweep_lock_budget_skip() {
     let storage = tempfile::tempdir().expect("storage tempdir");
     let conn = crate::db::open(&storage.path().join("aft.db")).expect("open database");
-    let db = Arc::new(crate::db::DbMutex::new(conn));
+    let db = Arc::new(aft_engine::db::DbMutex::new(conn));
     let held = db.lock().expect("hold database mutex");
     let outcome = crate::bash_background::persistence::retention::prune_retention_sweep(
         &db,

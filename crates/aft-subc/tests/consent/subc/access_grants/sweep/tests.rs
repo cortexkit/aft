@@ -19,7 +19,7 @@ use subc_protocol::{scope::ScopeStamp, session::ModuleControlResponseToModule};
 
 fn fixture() -> (tempfile::TempDir, Db) {
     let dir = tempfile::tempdir().unwrap();
-    let db = Arc::new(crate::db::DbMutex::new(
+    let db = Arc::new(aft_engine::db::DbMutex::new(
         aft_engine::db::open(&dir.path().join("aft.db")).unwrap(),
     ));
     (dir, db)
