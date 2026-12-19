@@ -1029,24 +1029,31 @@ mod tests {
             "the download recreated folders on the replacement volume"
         );
         assert!(!storage.join("semantic").exists());
+    }
 
-        // Cached files are used only from the pinned commit and only when
-        // their hashes match, so arbitrary bytes never stand in for the model.
-        // Each refusal below falls through to the download, which this cache
-        // root rejects as checked above.
-        let repo_dir = models.join("models--Qdrant--all-MiniLM-L6-v2-onnx/snapshots");
+    /// Cached files are used only from the pinned commit and only when their
+    /// hashes match, so arbitrary bytes never stand in for the model. Each
+    /// refusal falls through to the download, which goes to an address that
+    /// refuses connections, so the test never reaches the network.
+    #[test]
+    fn cached_files_are_used_only_from_the_pinned_commit_with_matching_hashes() {
+        let cache = tempfile::tempdir().unwrap();
+        let repo_dir = cache
+            .path()
+            .join("models--Qdrant--all-MiniLM-L6-v2-onnx/snapshots");
         for revision in ["old-revision", super::MINILM.commit] {
             let snapshot = repo_dir.join(revision);
             std::fs::create_dir_all(&snapshot).unwrap();
             std::fs::write(snapshot.join("model.onnx"), b"cached model").unwrap();
             std::fs::write(snapshot.join("tokenizer.json"), b"cached tokenizer").unwrap();
 
-            let error = super::resolve_model_files(Some(&models)).unwrap_err();
-
-            assert!(
-                error.starts_with(aft_db::root_cache::CACHE_DIR_UNAVAILABLE),
-                "{revision}: {error}"
+            let result = super::provision_pinned_files(
+                &super::MINILM,
+                cache.path(),
+                Some("http://127.0.0.1:1".into()),
             );
+
+            assert!(result.is_err(), "{revision}: {result:?}");
         }
         let pinned = repo_dir.join(super::MINILM.commit);
         assert!(
