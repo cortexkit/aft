@@ -98,7 +98,7 @@ fn reads_only_urls(arguments: &Value) -> bool {
         && locations.iter().all(|location| {
             location
                 .as_str()
-                .is_some_and(aft_base::url_fetch::is_http_url)
+                .is_some_and(aft_net::url_fetch::is_http_url)
         })
 }
 

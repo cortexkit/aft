@@ -843,7 +843,7 @@ pub fn use_label_for_fetch(
         }
     };
     #[cfg(unix)]
-    if vault.can_release_material() && aft_engine::secret_proxy::protect_secret_process().is_err() {
+    if vault.can_release_material() && aft_net::secret_proxy::protect_secret_process().is_err() {
         return LaunchDecision::Refuse(LabelOutcome::Refuse {
             code: crate::secret::SECRETS_UNAVAILABLE,
             message: aft_engine::test_bridge::bash_remote::PROXY_UNAVAILABLE.to_owned(),
@@ -885,8 +885,8 @@ pub fn use_label_for_fetch(
 }
 
 #[cfg(test)]
-use crate::context::call_context::current_call_scopes;
-pub(crate) use crate::context::call_context::SecretScopeGuard;
+use aft_net::secret::call_context::current_call_scopes;
+pub(crate) use aft_net::secret::call_context::SecretScopeGuard;
 
 thread_local! {
     static CURRENT_IDENTITY: std::cell::RefCell<Option<RouteIdentity>> = const { std::cell::RefCell::new(None) };
@@ -930,7 +930,7 @@ impl Drop for SecretContextRestoreCheck {
 
 pub struct SecretIdentityGuard {
     previous: Option<RouteIdentity>,
-    _context: crate::context::call_context::IdentityGuard,
+    _context: aft_net::secret::call_context::IdentityGuard,
 }
 
 impl SecretIdentityGuard {
@@ -947,7 +947,7 @@ impl SecretIdentityGuard {
             .map(|identity| (identity.project_root.clone(), identity.session.clone()));
         Self {
             previous: CURRENT_IDENTITY.with(|slot| slot.replace(identity)),
-            _context: crate::context::call_context::install_identity(consent_context, audit_scope),
+            _context: aft_net::secret::call_context::install_identity(consent_context, audit_scope),
         }
     }
 }

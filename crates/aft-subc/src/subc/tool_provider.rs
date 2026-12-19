@@ -12552,7 +12552,7 @@ mod ledger_terminal_tests {
         let (_dir, ctx, kill) = unregistered_withdraw_fixture(Some(std::process::id()), None);
         let refused = kill_withdrawn_call(&ctx, &kill).unwrap_err();
         assert_withdraw_pending(&refused);
-        assert!(crate::bash_background::process::is_process_alive(
+        assert!(aft_base::process_identity::is_process_alive(
             std::process::id()
         ));
         let db = ctx.db().unwrap();

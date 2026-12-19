@@ -1,5 +1,5 @@
 use aft::list_envelope::{render_trailer, ListEnvelope, Reason, Total, Unit};
-use aft::list_surfaces::LIST_SURFACES;
+use aft_index::list_surfaces::LIST_SURFACES;
 
 #[test]
 fn r23_clamp_at_999999999_exact_bare() {

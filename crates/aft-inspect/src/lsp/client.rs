@@ -3853,7 +3853,7 @@ fn stop_tracked_child(
     #[cfg(unix)]
     {
         registry.signal_client(process, false);
-        let grace = Instant::now() + aft_base::process::TERMINATE_GRACE;
+        let grace = Instant::now() + crate::process::TERMINATE_GRACE;
         for (deadline, force) in [(grace, false), (grace + SHUTDOWN_TIMEOUT, true)] {
             if force {
                 registry.signal_client(process, true);
@@ -3885,7 +3885,7 @@ fn stop_tracked_child(
             }
             return;
         }
-        aft_base::process::terminate_process(child);
+        crate::process::terminate_process(child);
         let _ = child.wait();
     }
 }

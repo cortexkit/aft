@@ -4,10 +4,10 @@ use aft::commands::trace_to::trace::{
     TRACE_TO_WIRE_KEY,
 };
 use aft::list_envelope::{derive_wire_key, render_trailer, ListEnvelope, Reason, Total, Unit};
-use aft::list_surfaces::find_surface;
 use aft::ndjson_text::build_ndjson_text;
 use aft::protocol::Response;
 use aft::subc_format::{format_response_with_context, FormatContext};
+use aft_index::list_surfaces::find_surface;
 use serde_json::Value;
 
 fn load_fixture(name: &str) -> Value {

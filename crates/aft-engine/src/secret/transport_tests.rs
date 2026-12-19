@@ -1,8 +1,8 @@
-use super::fake::golden;
 use super::*;
+use aft_net::secret::transport::fake::golden;
 
 #[allow(unused_imports)]
-pub(crate) use aft_base::secret::transport::tests::*;
+pub(crate) use aft_net::secret::transport::tests::*;
 
 #[test]
 fn secret_use_standalone_cannot_construct_a_module_transport_and_keeps_unavailable_vault() {
@@ -17,15 +17,15 @@ fn secret_use_standalone_cannot_construct_a_module_transport_and_keeps_unavailab
     let vault = crate::bash_background::secrets::vault();
     assert!(matches!(
         vault.use_secret(
-            &crate::secret::SecretScope::from_stamp(&stamp),
+            &aft_net::secret::SecretScope::from_stamp(&stamp),
             "key",
-            &crate::secret::ApiKeyTarget {
+            &aft_net::secret::ApiKeyTarget {
                 scheme: "https".into(),
                 host: "x.test".into(),
                 port: Some(443),
                 path: "/repos/a".into()
             }
         ),
-        crate::secret::UseAnswer::Unavailable
+        aft_net::secret::UseAnswer::Unavailable
     ));
 }

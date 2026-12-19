@@ -166,7 +166,7 @@ fn worker_scope_grants_reach_both_shell_profiles_without_widening() {
         let policy = ctx.access_policy("").unwrap();
         let strict = policy.compile_shell(temp.clone(), vec![], vec![]).unwrap();
         let relaxed_profile = |jailed: bool| {
-            crate::worker_jail_canary::with_test_preparation_home(
+            aft_github::worker_jail_canary::with_test_preparation_home(
                 &home,
                 usize::from(!jailed || cfg!(target_os = "macos")),
                 || {
