@@ -400,6 +400,9 @@ fn apply_patch_preserves_dominant_line_endings_and_preview_parity() {
         ("lf-replacement.txt", b"alpha\nold\nomega\n".as_slice()),
         ("lf-insertion.txt", b"alpha\nomega\n".as_slice()),
         ("lf-unterminated.txt", b"alpha\nold".as_slice()),
+        ("single.json", br#"{"value":"old"}"#.as_slice()),
+        ("append.txt", b"alpha\nomega".as_slice()),
+        ("move-source.txt", b"alpha\r\nold".as_slice()),
     ];
     for (path, contents) in fixtures {
         fs::write(root.join(path), contents).unwrap();
@@ -428,11 +431,37 @@ fn apply_patch_preserves_dominant_line_endings_and_preview_parity() {
 @@
 -old
 +new
+*** Update File: single.json
+@@
+-{"value":"old"}
++{"value":"new"}
+*** Update File: append.txt
+@@
++inserted
+*** Update File: move-source.txt
+*** Move to: moved.txt
+@@
+-old
++new
 *** End Patch"#;
+    let preview_resp = preview(&mut aft, "preview-line-endings", remaining_patch);
+    assert_eq!(
+        preview_resp["success"], true,
+        "line-ending preview failed: {preview_resp:?}"
+    );
+    for (path, contents) in fixtures {
+        assert_eq!(fs::read(root.join(path)).unwrap(), contents, "{path}");
+    }
+
     let remaining_resp = apply(&mut aft, "apply-line-endings", remaining_patch);
     assert_eq!(
         remaining_resp["success"], true,
         "line-ending updates failed: {remaining_resp:?}"
+    );
+
+    assert_eq!(
+        preview_resp["preview_diff"], remaining_resp["metadata"]["diff"],
+        "preview and apply must render the same final-newline bytes"
     );
 
     let expected = [
@@ -441,14 +470,46 @@ fn apply_patch_preserves_dominant_line_endings_and_preview_parity() {
             b"alpha\r\nomega\r\ninserted\r\n".as_slice(),
         ),
         ("mixed.txt", b"alpha\r\nnew\r\nomega\r\n".as_slice()),
-        ("unterminated.txt", b"alpha\r\nnew\r\n".as_slice()),
+        ("unterminated.txt", b"alpha\r\nnew".as_slice()),
         ("lf-replacement.txt", b"alpha\nnew\nomega\n".as_slice()),
         ("lf-insertion.txt", b"alpha\nomega\ninserted\n".as_slice()),
-        ("lf-unterminated.txt", b"alpha\nnew\n".as_slice()),
+        ("lf-unterminated.txt", b"alpha\nnew".as_slice()),
+        ("single.json", br#"{"value":"new"}"#.as_slice()),
+        ("append.txt", b"alpha\nomega\ninserted".as_slice()),
+        ("moved.txt", b"alpha\r\nnew".as_slice()),
     ];
     for (path, contents) in expected {
         assert_eq!(fs::read(root.join(path)).unwrap(), contents, "{path}");
     }
+    assert!(!root.join("move-source.txt").exists());
+
+    let json_file = remaining_resp["metadata"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["relativePath"] == "single.json")
+        .expect("single.json metadata");
+    let json_after = fs::read_to_string(root.join("single.json")).unwrap();
+    let json_path = json_file["filePath"].as_str().unwrap().replace('\\', "/");
+    let expected_json_patch = aft::edit::DiffBudget::new(1)
+        .render(&json_path, r#"{"value":"old"}"#, &json_after)
+        .expect("single.json diff");
+    assert_eq!(
+        json_file["patch"].as_str(),
+        Some(expected_json_patch.as_str()),
+        "agent-facing diff must be rendered from the bytes written"
+    );
+
+    let undo = aft.send(&json!({ "id": "undo-line-endings", "command": "undo" }).to_string());
+    assert_eq!(undo["success"], true, "undo failed: {undo:?}");
+    for (path, contents) in fixtures {
+        assert_eq!(
+            fs::read(root.join(path)).unwrap(),
+            contents,
+            "backup restored different bytes for {path}"
+        );
+    }
+    assert!(!root.join("moved.txt").exists());
 
     assert!(aft.shutdown().success());
 }
