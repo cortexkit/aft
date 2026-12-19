@@ -140,6 +140,15 @@ struct KeyCheck {
 #[derive(Default)]
 pub(super) struct KeyCheckResult(Mutex<Option<CheckedKey>>);
 
+impl KeyCheckResult {
+    /// True once the gate has dropped its reference to this probe's outcome:
+    /// it stopped waiting at the deadline (or the request left the gate), so a
+    /// result stored now is never read, and neither are its timings.
+    pub(super) fn abandoned(outcome: &Arc<Self>) -> bool {
+        Arc::strong_count(outcome) == 1
+    }
+}
+
 type CheckedKey = (
     Result<Option<LedgerAdmission>, Response>,
     super::persistence::timing::DbTiming,
@@ -666,6 +675,10 @@ impl StepOrder {
                         .expect("checked step request");
                     let result = check.outcome.0.lock().unwrap().take();
                     let result = result.map(|(result, timing)| {
+                        check
+                            .frame
+                            .phase_trace
+                            .note_pre_dispatch_stage("step_key_queue", timing.queue());
                         timing.record(
                             &mut check.frame.phase_trace,
                             "step_key_worker",

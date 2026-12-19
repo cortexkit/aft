@@ -1,5 +1,5 @@
 use super::super::persistence::{timing, DatabaseWaits};
-use super::super::step_order::{LedgerCall, Resume};
+use super::super::step_order::{KeyCheckResult, LedgerCall, Resume};
 use super::super::{
     await_executor_response, route_key, DecodedFrame, DispatchPathMetrics, Executor, Lane,
     RouteIdentity,
@@ -11,7 +11,10 @@ use crate::db::call_ledger::{self as ledger, Admission, State};
 use crate::protocol::Response;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// An abandoned step-key probe that took at least this long is logged.
+const SLOW_ABANDONED_PROBE: Duration = Duration::from_secs(1);
 
 pub(super) type Admitted = (Admission, Option<Undispatched>);
 
@@ -66,12 +69,15 @@ impl LedgerEdge {
             .begin_key_check(decoded, identity, candidate.clone())?;
         let sweep_due = self.sweep_due(&identity.root, Instant::now());
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let request_id = id.clone();
+        let root = identity.root.clone();
+        let submitted = Instant::now();
         let rx = executor.submit_async(
             identity.root.clone(),
             Lane::CallLedger,
             id.clone(),
             Box::new(move |ctx| {
-                let result = timing::measure(|| {
+                let result = timing::measure_queued(submitted, || {
                     run(
                         ctx,
                         &id,
@@ -89,12 +95,21 @@ impl LedgerEdge {
         let metrics = metrics.clone();
         tokio::spawn(async move {
             let response = await_executor_response(rx, "ledger-admission".into()).await;
-            metrics.step_order.key_checked_with_timing(
-                &check,
-                result_rx
-                    .await
-                    .unwrap_or((Err(response), Default::default())),
-            );
+            let checked = result_rx
+                .await
+                .unwrap_or((Err(response), Default::default()));
+            // Past its deadline the gate admits the call without this probe
+            // and drops its timings. The admission then queues behind the
+            // probe in the same per-root lane, so a slow probe's split is
+            // the only record of what that admission waited for.
+            if KeyCheckResult::abandoned(&check) && checked.1.total() >= SLOW_ABANDONED_PROBE {
+                log::warn!(
+                    "slow step-key probe finished after the gate stopped waiting: request={request_id} root={} {}",
+                    root.as_path().display(),
+                    checked.1.summary()
+                );
+            }
+            metrics.step_order.key_checked_with_timing(&check, checked);
         });
         Ok(())
     }
