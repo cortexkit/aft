@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Test-only: the launch-nonce identity guard tests also scan aft-net, where the secret transport moved in the aft-base thinning."
+}
