@@ -364,7 +364,9 @@ impl Escape<'_> {
         )
     }
 
-    fn can_analyze(&self) -> bool {
+    /// Whether this launch may take the saved-program list route. Only bash
+    /// commands are analyzed there; every other shell gets the Run once card.
+    pub(super) fn can_analyze(&self) -> bool {
         self.shell == BashShell::Bash
             && self
                 .ctx
