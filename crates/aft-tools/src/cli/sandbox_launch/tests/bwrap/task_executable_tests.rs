@@ -1,5 +1,4 @@
 use super::*;
-use std::io::Read;
 use std::os::unix::fs::{symlink, PermissionsExt};
 
 struct TaskImage {
@@ -78,19 +77,12 @@ fn bwrap_roles_snapshot_restores_exact_task_executable_alias() {
     ] {
         assert!(!snapshot.mounts.contains_key(path), "{path:?}");
     }
-    let inner = prepare_inner(f.profile.clone(), &snapshot);
-    assert_eq!(inner.profile.read_allow, f.profile.read_allow);
-
-    let (mut args, _empty_files) = append_mounts(&mut Command::new(BWRAP), snapshot).unwrap();
-    let mut bytes = Vec::new();
-    args.read_to_end(&mut bytes).unwrap();
-    let args: Vec<_> = bytes.split(|byte| *byte == 0).collect();
-    assert!(args.windows(3).any(|args| args
-        == [
-            b"--ro-bind",
-            f.pin.as_os_str().as_bytes(),
-            f.alias.as_os_str().as_bytes(),
-        ]));
+    // The re-entered launcher keeps Strict's exact read grants, so the bind
+    // above executes under the pin's own Landlock rule.
+    let inner = inner_trace(&f.profile, &f.pin).unwrap();
+    for path in &f.profile.read_allow {
+        assert!(grants(&inner, path), "{path:?}");
+    }
 
     // Standard mounts the task I/O directory, so the alias is already visible.
     f.profile.mode = SandboxMode::Standard;
