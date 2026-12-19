@@ -571,7 +571,15 @@ fn files_mode_breadth_first_rollups_keep_code_visible_past_large_json_tree() {
     }
     write_file(dir.path(), "docs/guide.md", "# Guide\n");
 
-    let mut aft = AftProcess::spawn();
+    // This test checks which rows the table shows, not the time limit. Reading
+    // these 561 files took a debug build on a slow hosted Windows runner past
+    // the default 5 s request deadline, which failed the whole call as
+    // read_blocked. Lift the request deadline; each file access keeps its own
+    // time limit.
+    let mut aft = AftProcess::spawn_with_env(&[(
+        "AFT_TEST_OUTLINE_IGNORE_REQUEST_DEADLINE",
+        std::ffi::OsStr::new("1"),
+    )]);
     assert_eq!(aft.configure(dir.path())["success"], true);
 
     let resp = outline_files(&mut aft, dir.path());
