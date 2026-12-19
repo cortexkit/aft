@@ -189,9 +189,13 @@ fn annotate_string_choices(schema: &mut Value) {
             .expect("string choice setting");
         top.insert("oneOf".into(), branches.clone());
         top.remove("enum");
-        let harness = &mut schema["properties"]["harnesses"]["patternProperties"][MAP_KEY]
-            ["properties"][name];
-        if let Some(harness) = harness.as_object_mut() {
+        // Indexing would insert a null for a setting the harness map leaves out.
+        let harness = schema
+            .pointer_mut(&format!(
+                "/properties/harnesses/patternProperties/{MAP_KEY}/properties/{name}"
+            ))
+            .and_then(Value::as_object_mut);
+        if let Some(harness) = harness {
             harness.insert("oneOf".into(), branches);
             harness.remove("enum");
         }
