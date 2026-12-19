@@ -2698,9 +2698,15 @@ fn walk_files_unbounded(
     let mut walker = builder.build();
 
     loop {
+        // A test can end the walk here after a number of matches, standing in
+        // for a deadline that passes at this point on any runner.
+        #[cfg(any(test, feature = "test-support"))]
+        let test_deadline = deadline_after_matches.is_some_and(|limit| files.len() >= limit);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let test_deadline = false;
         // Stop between entries; if `next` blocks, the caller can still take
         // the published prefix without waiting for the iterator to return.
-        if Instant::now() >= deadline || progress.stopped() {
+        if test_deadline || Instant::now() >= deadline || progress.stopped() {
             walk_truncated = true;
             walk_time_limit_reached = true;
             break;
@@ -2743,12 +2749,6 @@ fn walk_files_unbounded(
             if !entry_delay.is_zero() {
                 std::thread::sleep(entry_delay);
             }
-            // End the walk the way an elapsed deadline does, so the caller
-            // keeps the paths already published and reports the time limit.
-            #[cfg(any(test, feature = "test-support"))]
-            if deadline_after_matches.is_some_and(|limit| files.len() >= limit) {
-                return Err(crate::bounded_io::walk_deadline_error_for_test());
-            }
         }
     }
 
@@ -2763,6 +2763,14 @@ fn walk_files_unbounded(
             }
         }
         sort_walked_paths_by_mtime_desc(&mut files, filter_root);
+    }
+    // When the test hook stopped the walk, its real deadline has not passed,
+    // so `run_walk` would treat the walk as complete. Report the stop as the
+    // elapsed deadline a real stop at this point implies: the caller then keeps
+    // the published paths and adds the time-limit gap, as it does for real.
+    #[cfg(any(test, feature = "test-support"))]
+    if walk_time_limit_reached && deadline_after_matches.is_some_and(|limit| files.len() >= limit) {
+        return Err(crate::bounded_io::walk_deadline_error_for_test());
     }
     Ok(FallbackWalkOutcome {
         error: coverage.error(),
