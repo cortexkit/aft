@@ -433,7 +433,7 @@ fn fleet_health_publish_failure_does_not_disconnect() {
 #[test]
 fn late_result_bus_busy_ledger_counts_only_a_scan_deferral() {
     let (_dir, conn) = database();
-    let db = std::sync::Mutex::new(conn);
+    let db = crate::db::DbMutex::new(conn);
     let guard = db.lock().unwrap();
     let code = try_ledger(&db).err().expect("another read holds the mutex");
     let mut health = BusHealth {

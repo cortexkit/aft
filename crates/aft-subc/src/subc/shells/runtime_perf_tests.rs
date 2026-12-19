@@ -21,7 +21,7 @@ fn fixture() -> (tempfile::TempDir, Arc<Executor>, Arc<App>, Vec<TaskPaths>) {
     let dir = tempfile::tempdir().unwrap();
     let app = crate::test_app();
     let executor = Arc::new(Executor::new());
-    let db = Arc::new(std::sync::Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     ));
     let mut active = Vec::new();

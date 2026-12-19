@@ -300,7 +300,7 @@ impl CompressionAggregateCache {
 
     pub fn refresh_for_status(
         self: &std::sync::Arc<Self>,
-        db: std::sync::Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
+        db: std::sync::Arc<crate::db::DbMutex>,
         harness: String,
         project_key: String,
         session_id: String,
@@ -976,7 +976,7 @@ pub struct RetentionGuard {
 }
 
 pub(crate) fn prune_retention_once(
-    db: &std::sync::Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
+    db: &std::sync::Arc<crate::db::DbMutex>,
     now_ms: i64,
     guard: &RetentionGuard,
 ) -> Result<Option<RetentionPass>, String> {
@@ -984,7 +984,7 @@ pub(crate) fn prune_retention_once(
 }
 
 pub fn prune_retention_once_observed(
-    db: &std::sync::Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
+    db: &std::sync::Arc<crate::db::DbMutex>,
     now_ms: i64,
     guard: &RetentionGuard,
     observe_stat_phase: impl FnOnce(),
@@ -1098,7 +1098,7 @@ enum EligibleTerminalRows {
 }
 
 enum RetentionCountLock<'a> {
-    Acquired(std::sync::MutexGuard<'a, crate::db::TrackedConnection>),
+    Acquired(crate::db::DbGuard<'a>),
     BudgetExhausted {
         attempts: usize,
         waited_micros: u128,
@@ -1106,7 +1106,7 @@ enum RetentionCountLock<'a> {
 }
 
 fn try_retention_count_lock_observed<'a>(
-    db: &'a std::sync::Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
+    db: &'a std::sync::Arc<crate::db::DbMutex>,
     phase: RetentionCountPhase,
     observe_attempt: &mut impl FnMut(RetentionCountPhase, usize),
 ) -> Result<RetentionCountLock<'a>, String> {
@@ -1156,14 +1156,14 @@ fn retention_count_lock_retry_budget() -> std::time::Duration {
 }
 
 fn eligible_terminal_rows(
-    db: &std::sync::Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
+    db: &std::sync::Arc<crate::db::DbMutex>,
     now_ms: i64,
 ) -> Result<EligibleTerminalRows, String> {
     eligible_terminal_rows_observed(db, now_ms, RetentionCountPhase::Opening, &mut |_, _| {})
 }
 
 fn eligible_terminal_rows_observed(
-    db: &std::sync::Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
+    db: &std::sync::Arc<crate::db::DbMutex>,
     now_ms: i64,
     phase: RetentionCountPhase,
     observe_attempt: &mut impl FnMut(RetentionCountPhase, usize),
@@ -1205,7 +1205,7 @@ fn eligible_terminal_rows_observed(
     Ok(EligibleTerminalRows::Count { rows, lock_micros })
 }
 
-type SharedDb = std::sync::Arc<std::sync::Mutex<crate::db::TrackedConnection>>;
+type SharedDb = std::sync::Arc<crate::db::DbMutex>;
 
 fn retention_db_key(db: &SharedDb) -> usize {
     std::sync::Arc::as_ptr(db) as usize
@@ -1218,7 +1218,7 @@ fn retention_db_key(db: &SharedDb) -> usize {
 /// connection's skip reason. Entries whose connection was dropped are pruned
 /// on every write so the map stays bounded by the live connections.
 struct RetentionSkip {
-    owner: std::sync::Weak<std::sync::Mutex<crate::db::TrackedConnection>>,
+    owner: std::sync::Weak<crate::db::DbMutex>,
     reason: RetentionSweepSkipReason,
 }
 
@@ -1264,7 +1264,7 @@ pub fn last_retention_sweep_skip_reason(db: &SharedDb) -> Option<RetentionSweepS
 /// retry only up to the configured time budget for counting retention-eligible rows, and hold the
 /// shared mutex only long enough to copy that path.
 pub fn terminal_rows_eligible_count_nonblocking(
-    db: &std::sync::Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
+    db: &std::sync::Arc<crate::db::DbMutex>,
     now_ms: i64,
 ) -> Result<Option<usize>, String> {
     eligible_terminal_rows(db, now_ms).map(|count| match count {
@@ -1284,7 +1284,7 @@ fn retention_row_ceiling(eligible_rows: usize) -> usize {
 /// Drain a retention backlog through independently committed, bounded transactions.
 /// Contention between batches stops the sweep so interactive work always wins the mutex.
 pub fn prune_retention_sweep(
-    db: &std::sync::Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
+    db: &std::sync::Arc<crate::db::DbMutex>,
     now_ms: i64,
     guard: &RetentionGuard,
 ) -> Result<RetentionSweepOutcome, String> {
@@ -1292,7 +1292,7 @@ pub fn prune_retention_sweep(
 }
 
 pub fn prune_retention_sweep_observed(
-    db: &std::sync::Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
+    db: &std::sync::Arc<crate::db::DbMutex>,
     now_ms: i64,
     guard: &RetentionGuard,
     mut observe_count_attempt: impl FnMut(RetentionCountPhase, usize),
@@ -1405,7 +1405,7 @@ pub fn prune_retention_sweep_observed(
 /// A process can have only one sweep in flight and attempts at most once a
 /// minute unless the last sweep was skipped or filled a compression batch.
 pub fn maybe_spawn_retention(
-    db: Option<std::sync::Arc<std::sync::Mutex<crate::db::TrackedConnection>>>,
+    db: Option<std::sync::Arc<crate::db::DbMutex>>,
     guard: impl FnOnce() -> RetentionGuard,
 ) {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1476,7 +1476,7 @@ pub fn maybe_spawn_retention(
 }
 
 /// One bounded pass of the retention sweeps that delete expired or excess rows.
-pub(crate) fn run_write_chores(db: &std::sync::Mutex<crate::db::TrackedConnection>, now_ms: i64) {
+pub(crate) fn run_write_chores(db: &crate::db::DbMutex, now_ms: i64) {
     let budget = crate::db::maintenance_busy_budget(RETENTION_MUTATION_BUSY_WAIT);
     let report = |what: &str, outcome: Result<(), crate::db::MaintenanceWriteError>| match outcome {
         Ok(()) | Err(crate::db::MaintenanceWriteError::MutexHeld) => {}
@@ -1711,7 +1711,7 @@ pub mod tests {
     #[test]
     fn retention_skip_reason_belongs_to_the_connection_that_recorded_it() {
         let dir = tempdir().unwrap();
-        let first = std::sync::Arc::new(std::sync::Mutex::new(
+        let first = std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("first.db")).unwrap(),
         ));
         record_retention_sweep_skip(
@@ -1731,7 +1731,7 @@ pub mod tests {
         // must read no reason.
         let replacements: Vec<SharedDb> = (0..64)
             .map(|index| {
-                std::sync::Arc::new(std::sync::Mutex::new(
+                std::sync::Arc::new(crate::db::DbMutex::new(
                     crate::db::open(&dir.path().join(format!("next-{index}.db"))).unwrap(),
                 ))
             })
@@ -1988,7 +1988,7 @@ pub mod tests {
     #[test]
     fn status_compression_refresh_coalesces_and_matches_full_totals_after_insert_and_retention() {
         let dir = tempdir().unwrap();
-        let db = std::sync::Arc::new(std::sync::Mutex::new(
+        let db = std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         let cache = std::sync::Arc::new(CompressionAggregateCache::default());
@@ -2074,7 +2074,7 @@ pub mod tests {
     fn status_compression_refresh_reuses_warm_totals_across_worker_writes() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("aft.db");
-        let db = std::sync::Arc::new(std::sync::Mutex::new(crate::db::open(&path).unwrap()));
+        let db = std::sync::Arc::new(crate::db::DbMutex::new(crate::db::open(&path).unwrap()));
         let cache = std::sync::Arc::new(CompressionAggregateCache::default());
         let workers: Vec<_> = (0..10)
             .map(|index| (format!("worker-{index}"), crate::db::open(&path).unwrap()))
@@ -2343,7 +2343,7 @@ pub mod tests {
             insert_compression_event(&conn, &event).unwrap();
         }
         insert_compression_event(&conn, &row("project-a", "watermark", 100, 40, now)).unwrap();
-        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let db = std::sync::Arc::new(crate::db::DbMutex::new(conn));
         let guard = RetentionGuard {
             hooks: crate::db::bash_tasks::RetentionHooks {
                 write_order_is_live: |_, _| false,
@@ -2439,7 +2439,7 @@ pub mod tests {
         assert_eq!(prune_compression_events(&mut conn, now).unwrap(), 0);
         assert_eq!(conn.total_changes(), before);
 
-        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let db = std::sync::Arc::new(crate::db::DbMutex::new(conn));
         assert!(!heavy_retention_due(&db, now));
         insert_compression_event(&db.lock().unwrap(), &row("project-b", "new", 10, 5, now))
             .unwrap();

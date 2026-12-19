@@ -1670,7 +1670,9 @@ async fn tool_result_ledger_records_before_projection_and_replays_by_route() {
     let (dir, root) = test_support::test_root("result-projection-ledger");
     let ctx = test_support::test_ctx();
     let path = dir.path().join("aft.db");
-    ctx.set_db(Arc::new(StdMutex::new(crate::db::open(&path).unwrap())));
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
+        crate::db::open(&path).unwrap(),
+    )));
     let executor = Arc::new(Executor::new());
     let _actors = FixtureActors(executor.clone());
     executor.register_actor(root.clone(), ctx);
@@ -1822,7 +1824,9 @@ async fn assert_keyed_projection_replay_is_exact(
     let (dir, root) = test_support::test_root("exact-projection-replay");
     let ctx = test_support::test_ctx();
     let path = dir.path().join("aft.db");
-    ctx.set_db(Arc::new(StdMutex::new(crate::db::open(&path).unwrap())));
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
+        crate::db::open(&path).unwrap(),
+    )));
     let executor = Arc::new(Executor::new());
     let _actors = FixtureActors(executor.clone());
     executor.register_actor(root.clone(), ctx.clone());
@@ -1992,7 +1996,9 @@ async fn assert_keyed_projection_replay_is_exact(
     drop(conn);
     // A new ledger edge and database connection rule out an in-memory replay cache.
     let (restarted, _ready) = tool_provider::LedgerEdge::new();
-    ctx.set_db(Arc::new(StdMutex::new(crate::db::open(&path).unwrap())));
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
+        crate::db::open(&path).unwrap(),
+    )));
     for (enabled, corr) in [(true, 11), (false, 12)] {
         assert!(restarted
             .defer(

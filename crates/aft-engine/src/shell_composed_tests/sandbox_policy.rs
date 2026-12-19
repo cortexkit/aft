@@ -69,7 +69,7 @@ fn assert_scoped_tool_grant_fixture(root: &Path, persist_aliases: bool) {
         assert!(stored.iter().any(|grant| grant.path == write));
         assert!(stored.iter().any(|grant| grant.path == read));
     }
-    ctx.set_db(Arc::new(std::sync::Mutex::new(conn)));
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(conn)));
     let policy =
         crate::access_policy::with_scope(Some(scope.clone()), || ToolLaunchPolicy::resolve(&ctx));
     let SpawnPlan::Launcher { profile, .. } = policy.plan_for_test() else {

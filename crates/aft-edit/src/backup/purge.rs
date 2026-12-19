@@ -29,12 +29,12 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use super::{canonicalize_key, hash_session, is_loadable_backup_path, BackupStore};
-use crate::db::TrackedConnection;
+use crate::db::DbMutex;
 
 /// Management operation name for the purge request.
 pub const BACKUPS_PURGE_OPERATION: &str = "backups.purge";
@@ -341,7 +341,7 @@ type LiveStore<'a> = &'a parking_lot::Mutex<BackupStore>;
 /// second connection to the same file.
 pub fn purge_backups(
     request: &PurgeRequest,
-    db: Option<Arc<Mutex<TrackedConnection>>>,
+    db: Option<Arc<DbMutex>>,
     live_stores: &[LiveStore<'_>],
 ) -> PurgeReport {
     let storage_dir = request.storage_dir.as_path();
@@ -511,7 +511,7 @@ pub struct OwnerRefusal {
 pub fn purge_as_owner(
     params: &serde_json::Value,
     live_stores: &[LiveStore<'_>],
-    resident_db: impl FnOnce(&Path) -> Option<Arc<Mutex<TrackedConnection>>>,
+    resident_db: impl FnOnce(&Path) -> Option<Arc<DbMutex>>,
 ) -> Result<PurgeReport, OwnerRefusal> {
     let request = PurgeRequest::from_params(params).map_err(|message| OwnerRefusal {
         code: "invalid_request",
@@ -561,7 +561,7 @@ pub fn purge_session_path(
     store: &parking_lot::Mutex<BackupStore>,
     session: &str,
     path: &Path,
-    resident_db: impl FnOnce(&Path) -> Option<Arc<Mutex<TrackedConnection>>>,
+    resident_db: impl FnOnce(&Path) -> Option<Arc<DbMutex>>,
 ) -> Result<PurgeReport, String> {
     let (storage_dir, own_db) = {
         let guard = store.lock();
@@ -629,7 +629,7 @@ pub fn session_path_keys(
     store: &parking_lot::Mutex<BackupStore>,
     session: &str,
     path: &Path,
-    resident_db: impl FnOnce(&Path) -> Option<Arc<Mutex<TrackedConnection>>>,
+    resident_db: impl FnOnce(&Path) -> Option<Arc<DbMutex>>,
 ) -> Vec<PathBuf> {
     let (storage_dir, own_db) = {
         let guard = store.lock();
@@ -677,7 +677,7 @@ pub fn session_path_keys(
 fn namespace_working_store(
     storage_dir: &Path,
     namespace: Option<&String>,
-    db: Option<&Arc<Mutex<TrackedConnection>>>,
+    db: Option<&Arc<DbMutex>>,
 ) -> BackupStore {
     let mut working = BackupStore::new();
     // The working store addresses this namespace explicitly; a route
@@ -691,10 +691,7 @@ fn namespace_working_store(
     working
 }
 
-fn open_purge_db(
-    storage_dir: &Path,
-    dry_run: bool,
-) -> Result<Option<Arc<Mutex<TrackedConnection>>>, String> {
+fn open_purge_db(storage_dir: &Path, dry_run: bool) -> Result<Option<Arc<DbMutex>>, String> {
     let db_path = storage_dir.join("aft.db");
     if !db_path.is_file() {
         return Ok(None);
@@ -706,7 +703,7 @@ fn open_purge_db(
         crate::db::open(&db_path)
     }
     .map_err(|error| format!("could not open {}: {error}", db_path.display()))?;
-    let conn = Arc::new(Mutex::new(conn));
+    let conn = Arc::new(crate::db::DbMutex::new(conn));
     crate::db::deferred_checkpoint::register(&conn);
     Ok(Some(conn))
 }
@@ -739,7 +736,7 @@ fn note_skipped(examined: &mut PurgeExamined, what: String) {
 /// `harness` when given.
 fn namespaces(
     storage_dir: &Path,
-    db: Option<&Arc<Mutex<TrackedConnection>>>,
+    db: Option<&Arc<DbMutex>>,
     harness: Option<&str>,
 ) -> Vec<Option<String>> {
     let mut found = BTreeSet::new();

@@ -9730,7 +9730,7 @@ pub(in crate::subc) mod route_tests {
         for memoized in [false, true] {
             let (dir, root) = test_support::test_root("carried-policy-ledger-wait");
             let ctx = test_support::test_ctx();
-            ctx.set_db(Arc::new(std::sync::Mutex::new(
+            ctx.set_db(Arc::new(crate::db::DbMutex::new(
                 crate::db::open(&dir.path().join("aft.db")).unwrap(),
             )));
             let mut older = test_support::route_identity(&root, "worker");
@@ -9914,7 +9914,7 @@ pub(in crate::subc) mod route_tests {
         ctx.bash_background()
             .set_harness(crate::harness::Harness::Runner);
         ctx.bash_background()
-            .set_db_pool(Arc::new(std::sync::Mutex::new(
+            .set_db_pool(Arc::new(crate::db::DbMutex::new(
                 crate::db::open(&root.join("storage/aft.db")).unwrap(),
             )));
         ctx
@@ -10687,7 +10687,7 @@ pub(in crate::subc) mod route_tests {
             Box::new(crate::parser::TreeSitterProvider::new()),
             config,
         ));
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.join("aft.db")).unwrap(),
         )));
         ctx
@@ -11052,7 +11052,7 @@ pub(in crate::subc) mod route_tests {
     ) -> Option<WriterFrame> {
         let (dir, root) = test_support::test_root("custody-ops");
         let ctx = test_support::test_ctx();
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         )));
         let mut identity = test_support::route_identity(&root, "session");
@@ -11161,7 +11161,7 @@ pub(in crate::subc) mod route_tests {
         for principal in ["reserved:broca", "reserved:thalamus-harness"] {
             for tool_result_body in [false, true] {
                 let (dir, root) = test_support::test_root("runner-late-results");
-                let db = Arc::new(std::sync::Mutex::new(
+                let db = Arc::new(crate::db::DbMutex::new(
                     crate::db::open(&dir.path().join("aft.db")).unwrap(),
                 ));
                 let result = ToolCallResult {
@@ -11402,7 +11402,7 @@ pub(in crate::subc) mod route_tests {
                 ..Default::default()
             },
         ));
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.path().join("aft.db")).unwrap(),
         )));
         let identity = RouteIdentity::new(Arc::new(RouteIdentityData {
@@ -12326,7 +12326,7 @@ mod ledger_terminal_tests {
         use crate::db::call_ledger::{self as ledger, State};
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::subc::test_support::test_ctx();
-        let db = std::sync::Arc::new(std::sync::Mutex::new(
+        let db = std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         ctx.set_db(db.clone());
@@ -12585,7 +12585,7 @@ mod ledger_terminal_tests {
         use crate::db::call_ledger::{self as ledger, State};
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::subc::test_support::test_ctx();
-        let db = std::sync::Arc::new(std::sync::Mutex::new(
+        let db = std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         ctx.set_db(db.clone());
@@ -12644,7 +12644,7 @@ mod ledger_terminal_tests {
         use crate::subc::*;
         let (_dir, root) = test_support::test_root("held-copy-work");
         let ctx = test_support::test_ctx();
-        ctx.set_db(std::sync::Arc::new(std::sync::Mutex::new(
+        ctx.set_db(std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&_dir.path().join("aft.db")).unwrap(),
         )));
         let executor = std::sync::Arc::new(crate::context::Executor::new());
@@ -12712,7 +12712,7 @@ mod ledger_terminal_tests {
         let (_dir, root) = test_support::test_root("keyed-copy-work");
         let ctx = test_support::test_ctx();
         let path = _dir.path().join("aft.db");
-        ctx.set_db(std::sync::Arc::new(std::sync::Mutex::new(
+        ctx.set_db(std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&path).unwrap(),
         )));
         let executor = std::sync::Arc::new(crate::context::Executor::new());
@@ -12920,7 +12920,7 @@ mod ledger_terminal_tests {
         use crate::subc::*;
         let (dir, root) = test_support::test_root("yield-during-admission");
         let ctx = test_support::test_ctx();
-        ctx.set_db(std::sync::Arc::new(std::sync::Mutex::new(
+        ctx.set_db(std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         )));
         let executor = std::sync::Arc::new(crate::context::Executor::new());
@@ -13142,7 +13142,7 @@ mod ledger_terminal_tests {
         use crate::subc::*;
         let (_dir, root) = test_support::test_root("drained-ledger-admission");
         let ctx = test_support::test_ctx();
-        ctx.set_db(std::sync::Arc::new(std::sync::Mutex::new(
+        ctx.set_db(std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&_dir.path().join("aft.db")).unwrap(),
         )));
         assert!(ctx.db().is_some());
@@ -13352,7 +13352,7 @@ mod settlement_failure_tests {
         if case != "missing-actor" {
             let ctx = test_support::test_ctx();
             if case != "missing-db" {
-                let db = Arc::new(std::sync::Mutex::new(
+                let db = Arc::new(crate::db::DbMutex::new(
                     crate::db::open(&_dir.path().join("aft.db")).unwrap(),
                 ));
                 {
@@ -13638,7 +13638,7 @@ mod authorization_failure_tests {
             call_key: "authorization".into(),
         };
         if case != "missing-db" {
-            let db = Arc::new(std::sync::Mutex::new(
+            let db = Arc::new(crate::db::DbMutex::new(
                 crate::db::open(&_dir.path().join("aft.db")).unwrap(),
             ));
             {

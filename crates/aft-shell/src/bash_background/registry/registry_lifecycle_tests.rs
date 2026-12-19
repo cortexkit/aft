@@ -2155,7 +2155,7 @@ fn cancel_commits_before_process_is_signalled() {
     let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("aft.db");
-    let pool = Arc::new(Mutex::new(crate::db::open(&path).unwrap()));
+    let pool = Arc::new(crate::db::DbMutex::new(crate::db::open(&path).unwrap()));
     registry.set_db_pool(pool);
     let task_id = spawn_unsandboxed_for_kill_test(&registry, dir.path(), LONG_RUNNING_COMMAND);
     let scope = subc_protocol::scope::ScopeStamp::new(

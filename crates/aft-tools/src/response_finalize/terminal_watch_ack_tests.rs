@@ -1,14 +1,11 @@
 use crate::context::AppContext;
-use crate::db::{bash_watches, lifecycle::TrackedConnection};
+use crate::db::{bash_watches, DbMutex};
 use crate::harness::Harness;
 use crate::protocol::Response;
 use aft_engine::bash_background::{persistence::read_task, BgTaskRegistry};
 use aft_engine::test_bridge::bash_remote::{registry_support, BgTaskRegistryTestExt as _};
 use std::cell::Cell;
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use std::{path::PathBuf, sync::Arc};
 
 const SESSION: &str = "session";
 const HARNESS: &str = "opencode";
@@ -16,7 +13,7 @@ const HARNESS: &str = "opencode";
 struct Fixture {
     dir: tempfile::TempDir,
     ctx: AppContext,
-    pool: Arc<Mutex<TrackedConnection>>,
+    pool: Arc<DbMutex>,
     task_id: String,
     task_json: PathBuf,
 }
@@ -30,7 +27,7 @@ impl Fixture {
         );
         let registry = ctx.bash_background();
         registry.set_harness(Harness::Opencode);
-        let pool = Arc::new(Mutex::new(
+        let pool = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         registry.set_db_pool(Arc::clone(&pool));

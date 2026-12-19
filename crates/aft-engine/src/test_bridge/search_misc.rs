@@ -261,10 +261,7 @@ pub trait BackupStoreTest {
     fn discard_paths_for_tests(&self) -> &Vec<PathBuf>;
     fn disk_io_count_for_tests(&self) -> u64;
     fn resident_entry_count(&self) -> usize;
-    fn uses_db_pool(
-        &self,
-        conn: &std::sync::Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
-    ) -> bool;
+    fn uses_db_pool(&self, conn: &std::sync::Arc<crate::db::DbMutex>) -> bool;
 }
 
 impl BackupStoreTest for crate::backup::BackupStore {
@@ -316,10 +313,7 @@ impl BackupStoreTest for crate::backup::BackupStore {
         self.resident_entry_count()
     }
 
-    fn uses_db_pool(
-        &self,
-        conn: &std::sync::Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
-    ) -> bool {
+    fn uses_db_pool(&self, conn: &std::sync::Arc<crate::db::DbMutex>) -> bool {
         self.uses_db_pool(conn)
     }
 }

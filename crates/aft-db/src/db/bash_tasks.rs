@@ -703,17 +703,65 @@ fn map_bash_task_row(row: &Row<'_>) -> rusqlite::Result<BashTaskRow> {
 
 /// Operator inventory includes acknowledged terminal tasks until its shorter
 /// display retention expires, as well as every task whose outcome is pending.
+///
+/// Reads [`operator_shell_row_ids`] and then the rows in batches of
+/// [`OPERATOR_SHELL_ROW_BATCH`]; callers on the shared connection should do
+/// the same with the connection released between batches.
 pub fn operator_shell_rows(
     conn: &Connection,
     cutoff_ms: u64,
 ) -> rusqlite::Result<Vec<BashTaskRow>> {
-    conn.prepare(
+    let ids = operator_shell_row_ids(conn, cutoff_ms)?;
+    let mut rows = Vec::with_capacity(ids.len());
+    for batch in ids.chunks(OPERATOR_SHELL_ROW_BATCH) {
+        rows.extend(bash_task_rows_by_rowid(conn, batch)?);
+    }
+    Ok(rows)
+}
+
+/// Most rows [`bash_task_rows_by_rowid`] is asked for at once by the
+/// operator inventory. A row carries the task's metadata JSON, a few
+/// kilobytes each, so a batch stays well under a millisecond of SQL.
+pub const OPERATOR_SHELL_ROW_BATCH: usize = 64;
+
+/// Row ids of the operator inventory's tasks (see [`operator_shell_rows`]),
+/// ascending.
+///
+/// `bash_tasks` keeps every task until retention deletes it, and its rows
+/// carry metadata JSON, so the table can reach hundreds of thousands of rows
+/// and a gigabyte of text. Both halves of this query are answered from
+/// `idx_bash_tasks_completed_at` alone, so the cost follows the rows the
+/// inventory shows, not the table. Ascending ids keep the order of the
+/// whole-table scan this replaced.
+pub fn operator_shell_row_ids(conn: &Connection, cutoff_ms: u64) -> rusqlite::Result<Vec<i64>> {
+    let mut ids = conn
+        .prepare_cached(
+            "SELECT rowid FROM bash_tasks WHERE completed_at IS NULL
+             UNION ALL
+             SELECT rowid FROM bash_tasks WHERE completed_at > ?1",
+        )?
+        .query_map(params![cutoff_ms as i64], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+/// The rows with the given row ids that still exist, in row-id order.
+pub fn bash_task_rows_by_rowid(
+    conn: &Connection,
+    rowids: &[i64],
+) -> rusqlite::Result<Vec<BashTaskRow>> {
+    if rowids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = vec!["?"; rowids.len()].join(",");
+    conn.prepare(&format!(
         "SELECT harness, session_id, task_id, project_key, command, cwd, status,
         exit_code, pid, pgid, started_at, completed_at, stdout_path, stderr_path,
         compressed, timeout_ms, completion_delivered, output_bytes, metadata
-        FROM bash_tasks WHERE completed_at IS NULL OR completed_at > ?1",
-    )?
-    .query_map(params![cutoff_ms as i64], map_bash_task_row)?
+        FROM bash_tasks WHERE rowid IN ({placeholders}) ORDER BY rowid"
+    ))?
+    .query_map(rusqlite::params_from_iter(rowids), map_bash_task_row)?
     .collect()
 }
 
@@ -1135,3 +1183,7 @@ pub fn changed() {
 pub fn subscribe() -> tokio::sync::watch::Receiver<u64> {
     changes().subscribe()
 }
+
+#[cfg(test)]
+#[path = "bash_tasks_operator_tests.rs"]
+mod operator_inventory_tests;

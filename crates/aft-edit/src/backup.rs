@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::db::DbGuard;
+use crate::db::DbMutex;
 use crate::db::TrackedConnection;
 use rusqlite::Connection;
 
@@ -994,7 +996,7 @@ pub struct BackupStore {
     /// so it also evicts in-memory stacks loaded under a route's namespace.
     request_namespaces: RwLock<HashSet<String>>,
     maintenance_ttl_hours: u32,
-    db_pool: RwLock<Option<Arc<Mutex<TrackedConnection>>>>,
+    db_pool: RwLock<Option<Arc<DbMutex>>>,
     db_harness: RwLock<Option<String>>,
     db_project_key: RwLock<Option<String>>,
     /// Stacks whose SQLite mirror has a known-good baseline in this process.
@@ -1241,13 +1243,13 @@ impl BackupStore {
     }
 
     #[doc(hidden)]
-    pub fn uses_db_pool(&self, conn: &Arc<Mutex<TrackedConnection>>) -> bool {
+    pub fn uses_db_pool(&self, conn: &Arc<DbMutex>) -> bool {
         self.db_pool
             .read()
             .is_ok_and(|slot| slot.as_ref().is_some_and(|pool| Arc::ptr_eq(pool, conn)))
     }
 
-    pub fn set_db_pool(&self, conn: Arc<Mutex<TrackedConnection>>) {
+    pub fn set_db_pool(&self, conn: Arc<DbMutex>) {
         crate::db::deferred_checkpoint::register_shared(&conn);
         if let Ok(mut slot) = self.db_pool.write() {
             *slot = Some(conn);
@@ -2661,7 +2663,7 @@ impl BackupStore {
         (format!("backup-{}", n), order)
     }
 
-    fn db_pool_and_harness(&self) -> Option<(Arc<Mutex<TrackedConnection>>, String)> {
+    fn db_pool_and_harness(&self) -> Option<(Arc<DbMutex>, String)> {
         let pool = self.db_pool.read().ok().and_then(|slot| slot.clone())?;
         let harness = self.effective_db_harness()?;
         Some((pool, harness))
@@ -5540,10 +5542,7 @@ const MIRROR_WAIT: Duration = Duration::from_millis(50);
 /// Lock `pool` if it comes free before `deadline`: `Ok(None)` when it does
 /// not, `Err(())` when it is poisoned. `std::sync::Mutex` has no timed lock,
 /// so this polls, sleeping at most 250 µs between tries.
-fn lock_before(
-    pool: &Mutex<TrackedConnection>,
-    deadline: Instant,
-) -> Result<Option<std::sync::MutexGuard<'_, TrackedConnection>>, ()> {
+fn lock_before(pool: &DbMutex, deadline: Instant) -> Result<Option<DbGuard<'_>>, ()> {
     let mut pause = Duration::from_micros(20);
     loop {
         match pool.try_lock() {
@@ -8166,7 +8165,7 @@ mod tests {
         store.set_db_harness(Harness::Opencode);
         store.set_db_project_key("project".to_string());
         let conn = crate::db::open(&storage.join("aft.db")).unwrap();
-        store.set_db_pool(Arc::new(Mutex::new(conn)));
+        store.set_db_pool(Arc::new(crate::db::DbMutex::new(conn)));
         store
     }
 
@@ -8360,7 +8359,7 @@ mod tests {
             max_depth: 4,
             max_file_size: None,
         });
-        let shared = Arc::new(Mutex::new(
+        let shared = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.path().join("aft.db")).unwrap(),
         ));
         store.set_db_pool(shared.clone());
@@ -8483,7 +8482,7 @@ mod tests {
         mirrored.set_storage_dir(storage.path().to_path_buf(), 72);
         mirrored.set_db_harness(Harness::Opencode);
         mirrored.set_db_project_key(DB_MIRROR_PROJECT.to_string());
-        let conn = Arc::new(Mutex::new(
+        let conn = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.path().join("aft.db")).unwrap(),
         ));
         mirrored.set_db_pool(conn.clone());
@@ -9290,7 +9289,7 @@ mod tests {
                 if empty_sqlite {
                     store.set_db_harness(crate::harness::Harness::Opencode);
                     store.set_db_project_key("preview-project".to_string());
-                    store.set_db_pool(Arc::new(Mutex::new(
+                    store.set_db_pool(Arc::new(crate::db::DbMutex::new(
                         crate::db::open(&storage.path().join("empty.db")).unwrap(),
                     )));
                 } else {
@@ -11784,7 +11783,7 @@ mod tests {
             },
         )
         .unwrap();
-        let shared = Arc::new(Mutex::new(conn));
+        let shared = Arc::new(crate::db::DbMutex::new(conn));
 
         let mut single = BackupStore::new();
         single.set_storage_dir(storage.path().to_path_buf(), 72);
@@ -12375,7 +12374,7 @@ mod edit_latency_tests {
         let project = tempfile::tempdir().unwrap();
         let path = project.path().join("edited.txt");
         fs::write(&path, "original").unwrap();
-        let pool = Arc::new(Mutex::new(
+        let pool = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.path().join("aft.db")).unwrap(),
         ));
         let mut store = BackupStore::new();
@@ -12439,7 +12438,7 @@ mod edit_latency_tests {
         let project = tempfile::tempdir().unwrap();
         let path = project.path().join("edited.txt");
         fs::write(&path, "original").unwrap();
-        let pool = Arc::new(Mutex::new(
+        let pool = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.path().join("aft.db")).unwrap(),
         ));
         let configured = || {
@@ -12514,14 +12513,14 @@ mod edit_latency_tests {
         let path = project.path().join("edited.txt");
         fs::write(&path, "original").unwrap();
         let db_path = storage.path().join("aft.db");
-        let pool = Arc::new(Mutex::new(crate::db::open(&db_path).unwrap()));
+        let pool = Arc::new(crate::db::DbMutex::new(crate::db::open(&db_path).unwrap()));
         let mut store = BackupStore::new();
         store.set_storage_dir(storage.path().to_path_buf(), 72);
         store.set_db_pool(Arc::clone(&pool));
         store.set_db_harness(Harness::Opencode);
         store.set_db_project_key("project".to_string());
         let path_hash = BackupStore::path_hash(&canonicalize_key(&path));
-        let rows = |pool: &Arc<Mutex<TrackedConnection>>| {
+        let rows = |pool: &Arc<DbMutex>| {
             crate::db::backups::list_backups(&pool.lock().unwrap(), "opencode", "busy", &path_hash)
                 .unwrap()
                 .len()

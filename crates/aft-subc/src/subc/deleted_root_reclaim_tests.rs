@@ -95,7 +95,7 @@ fn deleted_root_delivered_completions_settle_once_after_descendants_exit() {
     let mut fixture = ReclaimFixture::new();
     let registry = fixture.ctx.bash_background().clone();
     registry.set_harness(crate::harness::Harness::Opencode);
-    let db = Arc::new(std::sync::Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&fixture.storage.path().join("aft.db")).unwrap(),
     ));
     registry.set_db_pool(Arc::clone(&db));

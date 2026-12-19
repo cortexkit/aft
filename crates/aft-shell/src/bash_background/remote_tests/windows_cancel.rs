@@ -598,7 +598,7 @@ async fn runon_windows_record_cancel_stop_proof_clears_debt_after_reply() {
     let dir = tempfile::tempdir().unwrap();
     let held = HeldRecordCancel::start(dir.path(), daemon.connection.clone()).await;
     let (registry, paths) = held.stop_worker(dir.path()).await;
-    let db = Arc::new(Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     ));
     registry.set_harness(crate::harness::Harness::Runner);

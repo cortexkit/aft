@@ -56,7 +56,7 @@ fn fixture() -> Fixture {
         config.sandbox.profile.head = crate::config::SandboxMode::Off;
         config.sandbox.profile.worker = crate::config::SandboxMode::Off;
     });
-    ctx.set_db(Arc::new(std::sync::Mutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&storage.path().join("aft.db")).unwrap(),
     )));
     ctx.finish_database_runtime(Ok(()));

@@ -5383,7 +5383,7 @@ mod grant_path_tests {
             config.project_root = Some(dir.path().into());
             config.storage_dir = Some(dir.path().join("storage"));
         });
-        let db = std::sync::Arc::new(std::sync::Mutex::new(
+        let db = std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         ctx.set_db(std::sync::Arc::clone(&db));

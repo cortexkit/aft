@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use super::{database_path_key, lock_database_slot, App, AppContext};
 use crate::database_open::DatabaseOpenSlot;
-use crate::db::{OpenError, OpenMode, TrackedConnection};
+use crate::db::{DbMutex, OpenError, OpenMode};
 
-type SharedConnection = Arc<Mutex<TrackedConnection>>;
+type SharedConnection = Arc<DbMutex>;
 pub(super) type AppDbSlot = Option<(PathBuf, SharedConnection)>;
 
 impl App {
@@ -43,7 +43,9 @@ impl App {
         }
 
         let created = !path.exists();
-        let conn = Arc::new(Mutex::new(crate::db::open_with_mode(path, mode)?));
+        let conn = Arc::new(crate::db::DbMutex::new(crate::db::open_with_mode(
+            path, mode,
+        )?));
         crate::db::deferred_checkpoint::register_shared(&conn);
         // Take the App slot before the configure-epoch mutex. The epoch mutex
         // orders the swap against a newer configure, but never covers SQLite
@@ -91,18 +93,14 @@ impl AppContext {
     }
 
     /// Outer `None` means a busy slot; `Some(None)` means no handle is installed.
-    pub(crate) fn try_database_handle(
-        &self,
-    ) -> Option<Option<Arc<Mutex<crate::db::TrackedConnection>>>> {
+    pub(crate) fn try_database_handle(&self) -> Option<Option<Arc<crate::db::DbMutex>>> {
         let slot = self.app.db.try_lock()?;
         Some(slot.as_ref().map(|(_, db)| Arc::clone(db)))
     }
 
     /// Skip optional maintenance rather than queue on an in-progress stdin
     /// reopen. Daemon and library callers keep the blocking handle lookup.
-    pub fn database_for_background_observation(
-        &self,
-    ) -> Option<Arc<Mutex<crate::db::TrackedConnection>>> {
+    pub fn database_for_background_observation(&self) -> Option<Arc<crate::db::DbMutex>> {
         if self.transport_defers_database_retry.load(Ordering::Acquire) {
             self.try_database_handle().flatten()
         } else {

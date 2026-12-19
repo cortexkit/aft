@@ -2492,7 +2492,7 @@ fn watchdog_cost_live_shaped_cleanup_measurement() {
         TASKS
     );
     registry.set_harness(Harness::Opencode);
-    registry.set_db_pool(Arc::new(Mutex::new(db)));
+    registry.set_db_pool(Arc::new(crate::db::DbMutex::new(db)));
     registry
         .inner
         .persisted_gc_storage

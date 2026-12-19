@@ -3,7 +3,7 @@ use super::*;
 pub async fn an_awaited_finish_without_a_pointer_does_not_wait_for_sqlite<D>(
     setup: impl FnOnce(&std::path::Path) -> (BgTaskRegistry, D),
 ) where
-    D: FnOnce() -> std::sync::Arc<std::sync::Mutex<aft_db::db::TrackedConnection>>,
+    D: FnOnce() -> std::sync::Arc<aft_db::db::DbMutex>,
 {
     let dir = tempfile::tempdir().unwrap();
     let (registry, open_db) = setup(dir.path());

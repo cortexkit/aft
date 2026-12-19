@@ -23,7 +23,7 @@ struct Restart {
 
 fn context(storage: &Path) -> Arc<AppContext> {
     let ctx = test_support::test_ctx();
-    ctx.set_db(Arc::new(StdMutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&storage.join("aft.db")).unwrap(),
     )));
     ctx.finish_database_runtime(Ok(()));

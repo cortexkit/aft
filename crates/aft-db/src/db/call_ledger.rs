@@ -1802,13 +1802,11 @@ pub fn recover(conn: &Connection) -> rusqlite::Result<()> {
 /// Does nothing outside the provider process: a standalone session opening
 /// the shared aft.db has no ledger rows of its own, and every unsettled row
 /// there may belong to a module that is still running the call.
-pub fn recover_pool_once(
-    pool: &std::sync::Arc<std::sync::Mutex<super::TrackedConnection>>,
-) -> rusqlite::Result<()> {
+pub fn recover_pool_once(pool: &std::sync::Arc<super::DbMutex>) -> rusqlite::Result<()> {
     if !is_provider_process() {
         return Ok(());
     }
-    type Pool = std::sync::Mutex<super::TrackedConnection>;
+    type Pool = super::DbMutex;
     static RECOVERED: std::sync::LazyLock<std::sync::Mutex<Vec<std::sync::Weak<Pool>>>> =
         std::sync::LazyLock::new(Default::default);
     let mut recovered = RECOVERED

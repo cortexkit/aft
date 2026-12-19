@@ -5,10 +5,7 @@ use crate::protocol::RawRequest;
 use aft_engine::test_bridge::bash_remote::registry_support::{
     insert_terminal_piped_task, register_unpersisted_watch,
 };
-use std::{
-    fs,
-    sync::{Arc, Mutex},
-};
+use std::{fs, sync::Arc};
 
 fn request(task: &str, session: &str) -> RawRequest {
     serde_json::from_value(serde_json::json!({
@@ -61,7 +58,7 @@ fn carrier_status_hides_erased_watch_tombstones_while_agent_keeps_task_erased() 
             ..Default::default()
         },
     );
-    let db = Arc::new(Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     ));
     ctx.set_db(db.clone());
@@ -98,7 +95,9 @@ fn carrier_status_skips_head_worker_and_unscoped_project_fallbacks() {
             ..Default::default()
         },
     );
-    let db = Arc::new(Mutex::new(crate::db::open(&root.join("aft.db")).unwrap()));
+    let db = Arc::new(crate::db::DbMutex::new(
+        crate::db::open(&root.join("aft.db")).unwrap(),
+    ));
     ctx.set_db(db.clone());
     ctx.bash_background().set_db_pool(db.clone());
     ctx.bash_background()

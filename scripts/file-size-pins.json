@@ -1,6 +1,6 @@
 {
   "crates/aft-shell/src/bash_background/remote_tests.rs": {
-    "lines": 8931,
+    "lines": 8930,
     "reason": "Split remote execution tests by scenario pending; AFT crate split lane."
   },
   "crates/aft/tests/integration/subc_bridge_test.rs": {
@@ -44,7 +44,7 @@
     "reason": "Split dead-code analysis by language pending; AFT crate split lane."
   },
   "crates/aft-edit/src/backup.rs": {
-    "lines": 7013,
+    "lines": 7012,
     "reason": "Split backup storage and recovery pending; AFT crate split lane."
   },
   "crates/aft-index/src/data_layer/checkout.rs": {

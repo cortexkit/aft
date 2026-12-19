@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock, TryLockError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::db::TrackedConnection;
+use crate::db::DbMutex;
 use crate::lsp_install::InstallCoordinator;
 use aft_compress::compress;
 use lsp_types::FileChangeType;
@@ -1799,7 +1799,7 @@ struct PolicyConfinementMemo {
     confined: std::collections::HashSet<crate::db::remote_exec::PolicyKey>,
     unconfined: std::collections::HashSet<crate::db::remote_exec::PolicyKey>,
     /// The database the `unconfined` answers were read from.
-    unconfined_db: Option<std::sync::Weak<Mutex<TrackedConnection>>>,
+    unconfined_db: Option<std::sync::Weak<DbMutex>>,
     /// Bumped by every confining save, so an unconfined answer read before
     /// one is not remembered after it.
     generation: u64,
@@ -1990,7 +1990,7 @@ impl App {
         Ok((crate::db::peek_schema_version(path), false))
     }
 
-    pub fn set_db(&self, conn: Arc<Mutex<TrackedConnection>>) {
+    pub fn set_db(&self, conn: Arc<DbMutex>) {
         crate::db::deferred_checkpoint::register_shared(&conn);
         *self.db.lock() = Some((PathBuf::new(), conn));
         aft_base::scope_watch_events::context_changed();
@@ -2015,14 +2015,14 @@ impl App {
         }
     }
 
-    pub fn db(&self) -> Option<Arc<Mutex<TrackedConnection>>> {
+    pub fn db(&self) -> Option<Arc<DbMutex>> {
         self.db.lock().as_ref().map(|(_, conn)| Arc::clone(conn))
     }
 
     /// [`Self::db`] without waiting for the handle slot: the outer `None`
     /// means another thread holds it right now. The subc frame loop's
     /// maintenance sweep uses this and skips its database chores for the tick.
-    pub fn try_db(&self) -> Option<Option<Arc<Mutex<TrackedConnection>>>> {
+    pub fn try_db(&self) -> Option<Option<Arc<DbMutex>>> {
         self.db
             .try_lock()
             .map(|slot| slot.as_ref().map(|(_, conn)| Arc::clone(conn)))
@@ -2037,7 +2037,7 @@ impl App {
     /// The resident handle only when it was opened for `path`. Callers that must
     /// not open a second connection to a file this process already holds use
     /// this to tell "holding it" from "holding some other database".
-    pub fn db_for_path(&self, path: &Path) -> Option<Arc<Mutex<TrackedConnection>>> {
+    pub fn db_for_path(&self, path: &Path) -> Option<Arc<DbMutex>> {
         let key = database_path_key(path);
         self.db
             .lock()
@@ -4686,7 +4686,7 @@ impl AppContext {
         self
     }
 
-    pub fn set_db(&self, conn: Arc<Mutex<TrackedConnection>>) {
+    pub fn set_db(&self, conn: Arc<DbMutex>) {
         self.app.set_db(conn);
         self.compression_aggregates.clear();
         self.launch_grants_materialized.lock().clear();
@@ -4700,7 +4700,7 @@ impl AppContext {
         self.launch_grant_state.clear();
     }
 
-    pub fn db(&self) -> Option<Arc<Mutex<TrackedConnection>>> {
+    pub fn db(&self) -> Option<Arc<DbMutex>> {
         self.app.db()
     }
 
@@ -5027,7 +5027,7 @@ impl AppContext {
         &self,
         key: crate::db::remote_exec::PolicyKey,
         generation: u64,
-        db: &Arc<Mutex<TrackedConnection>>,
+        db: &Arc<DbMutex>,
     ) {
         let mut memo = self.policy_confinement.lock();
         if memo.generation != generation || memo.confined.contains(&key) {

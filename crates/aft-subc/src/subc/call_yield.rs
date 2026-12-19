@@ -815,7 +815,7 @@ mod tests {
             },
         ));
         ctx.update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
-        let db = Arc::new(Mutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.join("aft.db")).unwrap(),
         ));
         ctx.set_db(db.clone());
