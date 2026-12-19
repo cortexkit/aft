@@ -1,6 +1,9 @@
-use super::{seatbelt, SandboxProfile};
+//! Frozen policy goldens. Each AFT level and role is translated by AFT's
+//! spawn policy and rendered by `cortexkit-sandbox`'s real launch renderers.
+
 use aft::config::SandboxMode;
-use aft::sandbox_profile::{WorkerGhFence, SANDBOX_PROFILE_VERSION};
+use aft::sandbox_profile::{SandboxProfile, WorkerGhFence, SANDBOX_PROFILE_VERSION};
+use aft::sandbox_spawn::native_profile::{native_profile, NativeBackend};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -113,8 +116,12 @@ fn seatbelt_policy_golden() {
         if case.mode == SandboxMode::Off {
             output.push_str(NO_LAUNCHER);
         } else {
-            let rendered =
-                seatbelt::render_for_golden(&case.profile(Path::new("/fixture"))).unwrap();
+            let profile = native_profile(
+                &case.profile(Path::new("/fixture")),
+                NativeBackend::Seatbelt,
+            )
+            .unwrap();
+            let rendered = cortexkit_sandbox::test_support::render_seatbelt(&profile).unwrap();
             // This hard-coded root differs between Linux and macOS. Preserve
             // the rest of the rule, including the regex and the socket exception.
             let broker_root = aft::sandbox_spawn::managed_task_temp_root();

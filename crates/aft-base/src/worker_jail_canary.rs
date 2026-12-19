@@ -34,6 +34,14 @@ pub fn prepare_linux_standard() -> Result<PathBuf, String> {
     linux_standard::prepare()
 }
 
+/// Where [`prepare_linux_standard`] puts the marker. A launcher declares this
+/// path in its mount policy before the marker exists, then prepares it once
+/// bubblewrap is known to run.
+#[cfg(target_os = "linux")]
+pub fn linux_standard_marker_path() -> PathBuf {
+    linux_standard::marker_path()
+}
+
 /// Directory, relative to an account home, that holds only the canary. It sits
 /// in AFT's default storage root, `~/.local/share/cortexkit/aft`, even when the
 /// installation is configured to use a different storage root.

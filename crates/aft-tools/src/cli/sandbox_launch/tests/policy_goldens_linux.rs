@@ -1,12 +1,14 @@
 use super::{Case, CASES, NO_LAUNCHER};
-use crate::cli::sandbox_launch::{bubblewrap, landlock_backend};
 use aft::config::SandboxMode;
 use aft::sandbox_profile::{LinuxMountPolicy, SandboxProfile, WorkerGhFence};
+use aft::sandbox_spawn::native_profile::{native_profile, NativeBackend};
+use cortexkit_sandbox as native;
+use native::test_support::{DescriptorRole, LandlockPath, ListedReadChild, ReadDirectoryLister};
+use std::ffi::OsString;
 use std::fmt::Write;
 use std::fs;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn seed(path: &Path) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -101,91 +103,178 @@ fn seeded_root() -> (tempfile::TempDir, PathBuf, UnixListener) {
     (dir, root, socket)
 }
 
+fn translated(case: Case, root: &Path, fallback: bool) -> native::SandboxProfile {
+    let aft_profile = fixture(case, root, fallback);
+    let mut profile = native_profile(&aft_profile, NativeBackend::Linux).unwrap();
+    // The fixture does not prepare the real per-user Standard marker; it is
+    // added by the launcher only once bubblewrap is known to run.
+    let marker = aft_base::worker_jail_canary::linux_standard_marker_path();
+    profile
+        .denied_when_mounts_apply
+        .retain(|path| *path != marker);
+    if let Some(mounts) = profile.linux_mounts.as_mut() {
+        mounts
+            .no_search_dirs
+            .retain(|path| Some(path.as_path()) != marker.parent());
+    }
+    let pending = std::mem::take(&mut profile.denied_when_mounts_apply);
+    let mut profile = profile.canonicalize_for_launch().unwrap();
+    profile.denied_when_mounts_apply = pending;
+    profile
+}
+
+fn mount_argv(profile: &native::SandboxProfile, executable: &Path, root: &Path) -> String {
+    let prefix = [OsString::from("sandbox-launch")];
+    let target = ["/bin/sh", "-c", "exit 0"].map(OsString::from);
+    let plan = native::test_support::plan_bubblewrap(
+        profile,
+        &native::test_support::Reentry {
+            executable,
+            prefix: &prefix,
+            target: &target,
+            profile_fd: 1001,
+            setup_fd: 1002,
+            mount_args_fd: 1003,
+            keep_fds: &[],
+            reasons: native::ReasonDelivery::Caller,
+        },
+    )
+    .unwrap();
+    let role = |index: usize, in_mount_args: bool| {
+        plan.descriptors
+            .iter()
+            .find(|arg| arg.index == index && arg.in_mount_args == in_mount_args)
+            .map(|arg| arg.role)
+    };
+    let normalize = |arg: &str| arg.replace(root.to_str().unwrap(), "/fixture");
+    let mut output = String::new();
+    writeln!(output, "argv {:?}", plan.program.to_str().unwrap()).unwrap();
+    for (index, arg) in plan.argv.iter().enumerate() {
+        let arg = arg.to_str().unwrap();
+        match role(index, false) {
+            Some(DescriptorRole::MountArgs) => {
+                writeln!(output, "argv \"<mount-args-fd>\"").unwrap();
+                // The test directory lives under a machine-specific scratch
+                // path. Drop only guards above the fixture, as the frozen
+                // golden did; keep the fixture root guard itself.
+                let host_guard = |index: usize| {
+                    let arg = |at: usize| plan.mount_args.get(at).map(|arg| Path::new(arg));
+                    arg(index) == Some(Path::new("--dev-bind"))
+                        && arg(index + 1).is_some_and(|path| {
+                            path != root && root.starts_with(path) && arg(index + 2) == Some(path)
+                        })
+                };
+                let mut skip = 0;
+                for (mount_index, mount_arg) in plan.mount_args.iter().enumerate() {
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
+                    if host_guard(mount_index) {
+                        skip = 2;
+                        continue;
+                    }
+                    if role(mount_index, true) == Some(DescriptorRole::EmptyFile) {
+                        writeln!(output, "  \"<mask-fd>\"").unwrap();
+                    } else {
+                        writeln!(output, "  {:?}", normalize(mount_arg.to_str().unwrap())).unwrap();
+                    }
+                }
+            }
+            Some(DescriptorRole::InnerProfile) => {
+                writeln!(output, "argv \"<profile-fd>\"").unwrap()
+            }
+            Some(DescriptorRole::InnerSetup) => writeln!(output, "argv \"<setup-fd>\"").unwrap(),
+            Some(other) => writeln!(output, "argv \"<{other:?}>\"").unwrap(),
+            None => writeln!(output, "argv {:?}", normalize(arg)).unwrap(),
+        }
+    }
+    output
+}
+
 #[test]
 fn bubblewrap_policy_golden() {
     let (_cleanup, root, _socket) = seeded_root();
+    let executable = root.join("pinned/aft");
     let mut output = String::new();
     for case in CASES {
         writeln!(output, "=== {} ===", case.name).unwrap();
         if case.mode == SandboxMode::Off {
             output.push_str(NO_LAUNCHER);
         } else {
-            let profile = fixture(case, &root, false);
-            output.push_str(&bubblewrap::golden_support::mount_argv(
-                &profile,
-                &executable(&root),
-                &root,
-            ));
+            let profile = translated(case, &root, false);
+            output.push_str(&mount_argv(&profile, &executable, &root));
         }
     }
     assert_eq!(output, include_str!("golden/bubblewrap.golden"));
 }
 
+/// Lists real fixture entries but omits unrelated inventory from the fixture
+/// root's host ancestors, keeping one independent root branch as a grant.
+struct FixtureLister(PathBuf);
+
+impl ReadDirectoryLister for FixtureLister {
+    fn children(&mut self, parent: &Path) -> std::io::Result<Vec<ListedReadChild>> {
+        use aft_db::sandbox_profile::read_split::ReadDirectoryLister as _;
+        let children = aft_db::sandbox_profile::read_split::SecureReadDirectoryLister
+            .children(parent)?
+            .into_iter()
+            .filter(|child| {
+                !(self.0 != parent && self.0.starts_with(parent))
+                    || self.0.starts_with(&child.path)
+                    || child.path == Path::new("/dev")
+            })
+            .map(|child| ListedReadChild {
+                path: child.path,
+                is_dir: child.is_dir,
+            })
+            .collect();
+        Ok(children)
+    }
+}
+
 #[test]
 fn landlock_policy_golden() {
     let (_cleanup, root, _socket) = seeded_root();
+    let executable = root.join("pinned/aft");
     let mut output = String::new();
-    let runner = std::env::current_exe().unwrap();
-    let child = LANDLOCK_CHILD.split_once("::").unwrap().1;
     for case in CASES {
         writeln!(output, "=== {} ===", case.name).unwrap();
         if case.mode == SandboxMode::Off {
             output.push_str(NO_LAUNCHER);
             continue;
         }
-        for backend in ["bubblewrap inner", "direct fallback"] {
+        for (backend, fallback) in [("bubblewrap inner", false), ("direct fallback", true)] {
             writeln!(output, "--- {backend} ---").unwrap();
-            let captured = Command::new(&runner)
-                .args(["--exact", child, "--ignored", "--nocapture"])
-                .env(landlock_backend::golden_support::ROOT_ENV, &root)
-                .env("AFT_SANDBOX_GOLDEN_CASE", case.name)
-                .env("AFT_SANDBOX_GOLDEN_BACKEND", backend)
-                .output()
-                .unwrap();
-            assert!(
-                captured.status.success(),
-                "{} {backend}: {captured:?}",
-                case.name
-            );
-            let trace = String::from_utf8(captured.stdout).unwrap();
-            let mut rules = trace
-                .lines()
-                .filter_map(|line| line.strip_prefix("landlock-rule "))
-                .peekable();
-            assert!(
-                rules.peek().is_some(),
-                "{} {backend}: no Landlock trace: {trace}",
-                case.name
-            );
-            for rule in rules {
-                writeln!(
-                    output,
-                    "{}",
-                    rule.replace(root.to_str().unwrap(), "/fixture")
-                )
-                .unwrap();
+            let profile = translated(case, &root, fallback);
+            let path = if fallback {
+                LandlockPath::DirectFallback {
+                    cause: native::FailureReason::BubblewrapMissing,
+                }
+            } else {
+                LandlockPath::BubblewrapInner {
+                    executable: &executable,
+                }
+            };
+            let trace = native::test_support::trace_landlock(
+                &profile,
+                path,
+                &mut FixtureLister(root.clone()),
+            )
+            .unwrap();
+            let normalize = |path: &Path| {
+                path.display()
+                    .to_string()
+                    .replace(root.to_str().unwrap(), "/fixture")
+            };
+            writeln!(output, "handle {:?}", trace.handled_access).unwrap();
+            for (path, access) in &trace.rules {
+                writeln!(output, "grant {access:?} {}", normalize(path)).unwrap();
+            }
+            if trace.signal_scope.is_some() {
+                writeln!(output, "scope Signal").unwrap();
             }
         }
     }
     assert_eq!(output, include_str!("golden/landlock.golden"));
-}
-
-const LANDLOCK_CHILD: &str = concat!(module_path!(), "::landlock_capture_child");
-
-#[test]
-#[ignore = "invoked in a disposable process by landlock_policy_golden"]
-fn landlock_capture_child() {
-    let Some(root) = std::env::var_os(landlock_backend::golden_support::ROOT_ENV) else {
-        return;
-    };
-    let root = PathBuf::from(root);
-    let name = std::env::var("AFT_SANDBOX_GOLDEN_CASE").unwrap();
-    let case = CASES.into_iter().find(|case| case.name == name).unwrap();
-    let fallback = std::env::var("AFT_SANDBOX_GOLDEN_BACKEND").unwrap() == "direct fallback";
-    bubblewrap::golden_support::apply_landlock(
-        fixture(case, &root, fallback),
-        &executable(&root),
-        fallback,
-    )
-    .unwrap();
 }

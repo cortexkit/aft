@@ -244,6 +244,10 @@ pub const COMMANDS: &[Command] = &[
         OptionSpec::flag(&["--remote-strict"], "Require the sandbox backend's strict remote mode."),
         #[cfg(target_os = "linux")]
         OptionSpec::flag(&["--bwrap-inner"], "Internal: run inside bubblewrap's namespace (used by AFT itself)."),
+        #[cfg(target_os = "linux")]
+        value!("--setup-fd", "fd", "Internal: report setup to the outer launcher (with --bwrap-inner)."),
+        #[cfg(target_os = "linux")]
+        value!("--keep-fd", "fd", "Internal: pass a descriptor to the command (with --bwrap-inner)."),
         #[cfg(feature = "test-timing-hooks")]
         value!("--test-start-gate", "path", "Wait for the test start gate."),
     ], operands: Operand::SandboxTarget),
