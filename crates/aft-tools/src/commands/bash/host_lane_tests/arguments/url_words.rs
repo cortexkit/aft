@@ -43,9 +43,10 @@ fn saved_arguments_check_a_network_url_word_as_a_relative_filename() {
 }
 
 /// An unquoted pattern that matches a denied file today never lets a saved
-/// program run: the scan expands it and refuses the denied match.
+/// program run from the list: the list scan cannot know what the pattern
+/// will match when the program starts, so the command gets the Run once card.
 #[test]
-fn saved_arguments_with_a_pattern_matching_a_denied_file_do_not_run() {
+fn saved_arguments_with_a_pattern_matching_a_denied_file_get_the_card() {
     let (_dir, base, project, ctx, _reader) = drained_project();
     let programs = fixture_programs(&base, &project, &ctx, &["head", "mytool"]);
     fs::create_dir(project.join("fixtures")).unwrap();
@@ -59,18 +60,9 @@ fn saved_arguments_with_a_pattern_matching_a_denied_file_do_not_run() {
         format!("'{tool}' -- fixtures/blocked.tx?"),
         format!("'{tool}' --file=fix*/blocked.txt"),
     ];
-    let mut codes = Vec::new();
     for model_only in [true, false] {
-        for command in &cases {
-            let response =
-                crate::bash_permissions::with_no_shell_permission_responder(model_only, || {
-                    launch_and_settle(&ctx, &request(command))
-                });
-            assert!(!response.success, "{command}: ran without a card");
-            codes.push((command.clone(), model_only, response.data["code"].clone()));
-        }
+        expect_codes(&ctx, &cases, "sandbox_escape_required", model_only);
     }
-    eprintln!("pattern codes: {codes:?}");
 }
 
 /// The list route analyzes bash only: a PowerShell command, even naming the
