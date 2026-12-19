@@ -45,6 +45,7 @@ thread_local! {
     static WALK_BUDGET: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::from_secs(10)) };
     static WALK_ENTRY_DELAY: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     static WALK_SORT_METADATA_DELAY: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    static WALK_DEADLINE_AFTER_MATCHES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     #[cfg(test)]
     static WALK_DEADLINE_AT_SORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Fallback filesystem walks started on this thread, by grep's bounded
@@ -177,6 +178,28 @@ pub fn with_fallback_walk_entry_delay_for_test<R>(delay: Duration, run: impl FnO
         }
     }
     let _restore = Restore(WALK_ENTRY_DELAY.with(|current| current.replace(delay)));
+    run()
+}
+
+/// Make the bounded fallback walk behave as if its time budget ran out right
+/// after it published `matches` matching paths. The walk budget's clock starts
+/// before the walk thread is scheduled and its walker is built, so a short
+/// budget can expire before the first entry on a slow runner; counting matches
+/// instead makes a time-limit test independent of runner speed.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn with_fallback_walk_deadline_after_matches_for_test<R>(
+    matches: usize,
+    run: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WALK_DEADLINE_AFTER_MATCHES.with(|current| current.set(self.0));
+        }
+    }
+    let _restore =
+        Restore(WALK_DEADLINE_AFTER_MATCHES.with(|current| current.replace(Some(matches))));
     run()
 }
 
@@ -2560,6 +2583,8 @@ fn bounded_fallback_walk_files_with_limits_target(
     let sort_metadata_delay = fallback_walk_sort_metadata_delay();
     #[cfg(test)]
     let deadline_at_sort = WALK_DEADLINE_AT_SORT.replace(false);
+    #[cfg(any(test, feature = "test-support"))]
+    let deadline_after_matches = WALK_DEADLINE_AFTER_MATCHES.with(std::cell::Cell::get);
     let deadline = Instant::now() + budget;
     let deadline = crate::bounded_io::current().map_or(deadline, |b| {
         b.deadline
@@ -2592,6 +2617,8 @@ fn bounded_fallback_walk_files_with_limits_target(
                 sort_metadata_delay,
                 #[cfg(test)]
                 deadline_at_sort,
+                #[cfg(any(test, feature = "test-support"))]
+                deadline_after_matches,
                 &progress,
             )
         },
@@ -2635,6 +2662,7 @@ fn walk_files_unbounded(
     entry_delay: Duration,
     sort_metadata_delay: Duration,
     #[cfg(test)] deadline_at_sort: bool,
+    #[cfg(any(test, feature = "test-support"))] deadline_after_matches: Option<usize>,
     progress: &crate::bounded_io::WalkProgress<FallbackWalkOutcome>,
 ) -> std::io::Result<FallbackWalkOutcome> {
     let coverage = WalkCoverage::default();
@@ -2714,6 +2742,12 @@ fn walk_files_unbounded(
             progress.update(|snapshot| snapshot.files.push(files.last().unwrap().clone()));
             if !entry_delay.is_zero() {
                 std::thread::sleep(entry_delay);
+            }
+            // End the walk the way an elapsed deadline does, so the caller
+            // keeps the paths already published and reports the time limit.
+            #[cfg(any(test, feature = "test-support"))]
+            if deadline_after_matches.is_some_and(|limit| files.len() >= limit) {
+                return Err(crate::bounded_io::walk_deadline_error_for_test());
             }
         }
     }

@@ -2110,11 +2110,13 @@ mod tests {
                 ..Default::default()
             },
         );
-        let line =
-            aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_budget_for_test(
-                Duration::from_millis(100),
-                || {
-                    aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_entry_delay_for_test(
+        // The match takes 250 ms to examine, and the walk's time budget runs
+        // out right after it. A short wall-clock budget would also start before
+        // the walk itself, so a slow runner could spend it before the match.
+        let line = aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_deadline_after_matches_for_test(
+            1,
+            || {
+                aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_entry_delay_for_test(
                     Duration::from_millis(250),
                     || {
                         slow_tool_line(
@@ -2122,14 +2124,12 @@ mod tests {
                             &root,
                             "glob",
                             json!({"pattern": "SECRET_GLOB_PATTERN.rs"}),
-                            &|request, ctx| {
-                                crate::commands::glob::handle_glob(&request, ctx)
-                            },
+                            &|request, ctx| crate::commands::glob::handle_glob(&request, ctx),
                         )
                     },
                 )
-                },
-            );
+            },
+        );
         let field = |name: &str| {
             line.split_whitespace()
                 .find_map(|field| field.strip_prefix(name))
