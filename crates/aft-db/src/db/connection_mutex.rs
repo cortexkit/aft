@@ -376,6 +376,7 @@ mod tests {
             warnings[0].contains(&format!("site={}:{site_line} ", file!())),
             "{lines:?}"
         );
+        assert_warning_fields(warnings[0]);
         assert_eq!(holds.len(), 1, "{holds:?}");
         let hold = &holds[0];
         assert_eq!(hold.site.file(), file!());
@@ -401,6 +402,69 @@ mod tests {
         assert!(waiter_holds[0].held < LONG_HOLD, "{waiter_holds:?}");
         assert_eq!(waiter_holds[0].sql.statements, 0);
         assert!(warning(&waiter_holds[0]).ends_with("sql=none"));
+    }
+
+    /// The store, the hold time and the SQL fields of a logged warning for a
+    /// hold that ran one `SELECT count(*) FROM bash_tasks`.
+    fn assert_warning_fields(line: &str) {
+        assert!(line.contains(" store=aft.db "), "{line}");
+        assert!(line.contains(" sql_statements=1 "), "{line}");
+        assert!(line.contains(" sql_ms="), "{line}");
+        assert!(line.contains(" slowest_sql_ms="), "{line}");
+        assert!(
+            line.ends_with(" slowest_sql=\"SELECT count(*) FROM bash_tasks\""),
+            "{line}"
+        );
+        let held_ms: f64 = line
+            .split(" held_ms=")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("no held_ms in {line}"));
+        assert!(held_ms > LONG_HOLD.as_secs_f64() * 1000.0, "{line}");
+    }
+
+    /// A guard taken with `try_lock` is named by its own call site too, and
+    /// a hold under the threshold logs nothing.
+    #[test]
+    fn try_lock_holds_warn_with_their_site_and_short_holds_log_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = shared(dir.path(), "aft.db");
+        let ((), short) = crate::logging::capture_log_lines(|| {
+            let conn = db.try_lock().unwrap();
+            conn.query_row("SELECT count(*) FROM bash_tasks", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        });
+        assert!(
+            !short
+                .iter()
+                .any(|line| line.contains("long database connection hold")),
+            "{short:?}"
+        );
+        let (site_line, lines) = crate::logging::capture_log_lines(|| {
+            let site_line = line!() + 1;
+            let conn = db.try_lock().unwrap();
+            conn.query_row("SELECT count(*) FROM bash_tasks", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+            std::thread::sleep(LONG_HOLD + Duration::from_millis(100));
+            drop(conn);
+            site_line
+        });
+        let warnings: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("long database connection hold"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{lines:?}");
+        assert!(warnings[0].starts_with("WARN "), "{lines:?}");
+        assert!(
+            warnings[0].contains(&format!("site={}:{site_line} ", file!())),
+            "{lines:?}"
+        );
+        assert_warning_fields(warnings[0]);
     }
 
     /// Statements run under a second guard count toward the first one too,
