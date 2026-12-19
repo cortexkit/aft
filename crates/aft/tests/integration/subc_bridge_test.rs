@@ -8480,7 +8480,7 @@ async fn drive_dropped_pattern_nudge_daemon(input: FakeDaemonInput) {
         .expect("bound root actor context");
     ctx.update_config(|config| config.storage_dir = Some(root1.join("task-storage")));
     ctx.bash_background().set_harness(Harness::Opencode);
-    let watch_db = Arc::new(Mutex::new(
+    let watch_db = Arc::new(aft::db::DbMutex::new(
         aft::db::open(&root1.join("dropped-pattern-watch.db")).expect("open watch DB"),
     ));
     ctx.bash_background().set_db_pool(watch_db);

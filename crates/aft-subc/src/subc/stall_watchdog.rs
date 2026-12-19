@@ -1522,7 +1522,7 @@ mod tests {
             },
         ));
         ctx.set_harness(crate::harness::Harness::Opencode);
-        let db = Arc::new(Mutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.path().join("aft.db")).unwrap(),
         ));
         ctx.bash_background().set_db_pool(Arc::clone(&db));

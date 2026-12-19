@@ -397,7 +397,7 @@ fn authentication_identity_hash(identity: &str) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use super::*;
 
@@ -489,7 +489,7 @@ mod tests {
     #[test]
     fn storage_maintenance_evicts_expired_and_excess_github_read_rows() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(Mutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         {

@@ -906,7 +906,7 @@ async fn runon_restart_first_watch_reattaches(
     assert!(!saved.remote.unwrap().submission.unwrap().reattached());
     if let Some(database) = relaxed_lookup {
         if database {
-            let db = Arc::new(Mutex::new(
+            let db = Arc::new(crate::db::DbMutex::new(
                 crate::db::open(&root.path().join("aft.db")).unwrap(),
             ));
             ctx.bash_background().set_db_pool(db);

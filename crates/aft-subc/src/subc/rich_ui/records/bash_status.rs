@@ -628,7 +628,7 @@ mod tests {
         use crate::bash_background::watches::WatchPattern;
         use aft_engine::test_bridge::bash_remote::registry_support::register_unpersisted_watch;
         let fixture = Fixture::new();
-        let db = std::sync::Arc::new(std::sync::Mutex::new(
+        let db = std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&fixture.root.join("aft.db")).unwrap(),
         ));
         fixture.ctx.set_db(db.clone());

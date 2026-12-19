@@ -6,7 +6,6 @@ use super::*;
 use crate::access_policy::{AccessDecision, AccessGrant};
 use crate::config::Config;
 use crate::db::access_grants::{self as store, ScopeKey};
-use std::sync::Mutex;
 use std::time::Duration;
 use subc_client_rs::test_support::OperatorRefusal;
 use subc_protocol::peer::OperatorApp;
@@ -33,13 +32,13 @@ fn worker() -> ScopeKey {
 
 /// aft.db with a head scope (agent `agent-alf`) and a worker scope it owns,
 /// registered the way a daemon-stamped bind registers them.
-fn database(dir: &Path) -> Mutex<crate::db::TrackedConnection> {
+fn database(dir: &Path) -> crate::db::DbMutex {
     let conn = crate::db::open(&dir.join("aft.db")).unwrap();
     store::register_scope(&conn, &head(), None, &Config::default()).unwrap();
     store::register_agent(&conn, &head(), "agent-alf", true).unwrap();
     store::register_scope(&conn, &worker(), Some(&head()), &Config::default()).unwrap();
     store::register_worker(&conn, &worker()).unwrap();
-    Mutex::new(conn)
+    crate::db::DbMutex::new(conn)
 }
 
 fn grant(path: &Path, kind: GrantKind, operation: AccessOperation) -> AccessGrant {
@@ -63,12 +62,12 @@ fn request(method: &str, params: Value) -> Request {
     admit(&cingulate(), &json!({"method": method, "params": params})).unwrap()
 }
 
-fn list_all(db: &Mutex<crate::db::TrackedConnection>) -> Vec<Value> {
+fn list_all(db: &crate::db::DbMutex) -> Vec<Value> {
     let reply = answer(Some(db), &request(LIST_OPERATION, json!({})), |_| 0).unwrap();
     reply["grants"].as_array().unwrap().clone()
 }
 
-fn revoke(db: &Mutex<crate::db::TrackedConnection>, id: &str, stopped: usize) -> Value {
+fn revoke(db: &crate::db::DbMutex, id: &str, stopped: usize) -> Value {
     answer(
         Some(db),
         &request(REVOKE_OPERATION, json!({"id": id})),

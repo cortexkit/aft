@@ -139,7 +139,7 @@ impl Fixture {
             Some(trace_sql),
         )
         .unwrap();
-        ctx.set_db(Arc::new(std::sync::Mutex::new(db)));
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(db)));
         let checkout = DataCheckout::open_planes(
             &root,
             &storage,

@@ -2,7 +2,7 @@ use super::*;
 
 impl BgTaskRegistry {
     #[doc(hidden)]
-    pub fn shares_db_pool(&self, conn: &Arc<Mutex<TrackedConnection>>) -> bool {
+    pub fn shares_db_pool(&self, conn: &Arc<crate::db::DbMutex>) -> bool {
         self.uses_db_pool(conn)
     }
 

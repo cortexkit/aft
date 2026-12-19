@@ -275,7 +275,7 @@ pub fn registry_with_db_and_frames(
     storage: &Path,
 ) -> (
     BgTaskRegistry,
-    Arc<Mutex<TrackedConnection>>,
+    Arc<crate::db::DbMutex>,
     Arc<Mutex<Vec<PushFrame>>>,
 ) {
     let frames = Arc::new(Mutex::new(Vec::new()));
@@ -287,7 +287,7 @@ pub fn registry_with_db_and_frames(
     let registry = BgTaskRegistry::new(Arc::new(Mutex::new(Some(sender))));
     registry.set_harness(Harness::Opencode);
     let conn = crate::db::open(&storage.join("aft.db")).expect("open test DB");
-    let shared = Arc::new(Mutex::new(conn));
+    let shared = Arc::new(crate::db::DbMutex::new(conn));
     registry.set_db_pool(shared.clone());
     (registry, shared, frames)
 }

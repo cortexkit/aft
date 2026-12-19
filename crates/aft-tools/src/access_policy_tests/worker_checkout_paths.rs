@@ -7,7 +7,7 @@ use crate::db::access_grants::{self, ScopeKey};
 use crate::protocol::{RawRequest, Response};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 struct Fixture {
     ctx: AppContext,
@@ -43,7 +43,7 @@ impl Fixture {
             ..Config::default()
         };
         let ctx = crate::test_context(Box::new(crate::language::StubProvider), config);
-        ctx.set_db(Arc::new(Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&base.join("grants.db")).unwrap(),
         )));
         Some(Self {

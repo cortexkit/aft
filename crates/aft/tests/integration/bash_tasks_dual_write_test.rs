@@ -11,7 +11,6 @@ use aft::bash_background::persistence::{
 };
 use aft::bash_background::{BgTaskRegistry, BgTaskStatus};
 use aft::db::bash_tasks::{upsert_bash_task, BashTaskRow};
-use aft::db::TrackedConnection as Connection;
 use aft::harness::Harness;
 use filetime::{set_file_mtime, FileTime};
 
@@ -42,11 +41,11 @@ struct DbTaskRow {
     metadata: String,
 }
 
-fn registry_with_db(storage: &Path, harness: Harness) -> (BgTaskRegistry, Arc<Mutex<Connection>>) {
+fn registry_with_db(storage: &Path, harness: Harness) -> (BgTaskRegistry, Arc<aft::db::DbMutex>) {
     let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
     registry.set_harness(harness);
     let conn = aft::db::open(&storage.join("aft.db")).expect("open test DB");
-    let shared = Arc::new(Mutex::new(conn));
+    let shared = Arc::new(aft::db::DbMutex::new(conn));
     registry.set_db_pool(shared.clone());
     (registry, shared)
 }
@@ -77,7 +76,7 @@ fn spawn_task(registry: &BgTaskRegistry, storage: &Path, project: &Path, command
 }
 
 fn write_gc_task(
-    conn: &Arc<Mutex<Connection>>,
+    conn: &Arc<aft::db::DbMutex>,
     storage: &Path,
     project: &Path,
     task_id: &str,
@@ -140,7 +139,7 @@ fn hold_until_release_command(marker: &Path, release: &Path) -> String {
 }
 
 fn wait_for_status(
-    conn: &Arc<Mutex<Connection>>,
+    conn: &Arc<aft::db::DbMutex>,
     harness: &str,
     session_id: &str,
     task_id: &str,
@@ -180,7 +179,7 @@ fn wait_for_json_status(storage: &Path, session_id: &str, task_id: &str, expecte
 }
 
 fn fetch_row(
-    conn: &Arc<Mutex<Connection>>,
+    conn: &Arc<aft::db::DbMutex>,
     harness: &str,
     session_id: &str,
     task_id: &str,

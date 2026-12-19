@@ -1221,7 +1221,7 @@ mod tests {
         let (dir, root) = test_support::test_root("head-catalog-database-wait");
         // Open the fixture database before starting the request's admission
         // clock. Install the handle only after the request is waiting.
-        let opened_db = Arc::new(std::sync::Mutex::new(
+        let opened_db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         let ctx = test_support::test_ctx();
@@ -1280,7 +1280,7 @@ mod tests {
             // Open the fixture database before the request's admission clock
             // starts (the frame below records when it was received). Install
             // the handle only after the request is waiting.
-            let opened_db = Arc::new(std::sync::Mutex::new(
+            let opened_db = Arc::new(crate::db::DbMutex::new(
                 crate::db::open(&dir.path().join("aft.db")).unwrap(),
             ));
             let executor = Arc::new(Executor::new());
@@ -1466,7 +1466,7 @@ mod tests {
                 .is_err(),
             "a scoped call resumed before the database opened"
         );
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         )));
         ctx.finish_database_runtime(Ok(()));
@@ -1489,7 +1489,7 @@ mod tests {
     async fn codemode_saved_policies_wait_off_the_frame_loop() {
         let (dir, root) = test_support::test_root("codemode-policy-held-lock");
         let ctx = test_support::test_ctx();
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         )));
         let executor = Executor::new();
@@ -1543,7 +1543,7 @@ mod tests {
 
         let (dir, root) = test_support::test_root("confine-read-held-lock");
         let ctx = test_support::test_ctx();
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         )));
         let executor = Executor::new();
@@ -1705,7 +1705,7 @@ mod tests {
     async fn unconfined_worker_is_read_from_aft_db_once_then_answered_from_memory() {
         let (dir, root) = test_support::test_root("unconfined-memo");
         let ctx = test_support::test_ctx();
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         )));
         let executor = Executor::new();
@@ -1814,7 +1814,7 @@ mod tests {
     async fn check_confinement_read_limit(after_timeout: bool) {
         let (dir, root) = test_support::test_root("confinement-read-limit");
         let ctx = test_support::test_ctx();
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         )));
         let executor = Executor::new();
@@ -1921,7 +1921,7 @@ mod tests {
     async fn expired_confinement_read_deadline_does_not_spawn() {
         let (dir, root) = test_support::test_root("expired-confinement-read");
         let ctx = test_support::test_ctx();
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         )));
         let executor = Executor::new();

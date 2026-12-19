@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::{params, Connection};
@@ -11,8 +11,10 @@ const HOUR_MS: i64 = 60 * 60 * 1000;
 const NOW_MS: i64 = 400 * 24 * HOUR_MS;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
-fn shared(dir: &Path) -> Arc<Mutex<TrackedConnection>> {
-    Arc::new(Mutex::new(crate::db::open(&dir.join("aft.db")).unwrap()))
+fn shared(dir: &Path) -> Arc<crate::db::DbMutex> {
+    Arc::new(crate::db::DbMutex::new(
+        crate::db::open(&dir.join("aft.db")).unwrap(),
+    ))
 }
 
 /// Insert an authority row directly. The sweep never decodes `record_json`, so
@@ -149,7 +151,7 @@ fn batch_deletes_at_most_its_limit_and_resumes_after_its_cursor() {
         );
     }
     let cutoff = NOW_MS - DAY_MS;
-    let batch = |conn: &mut TrackedConnection, after: &str| {
+    let batch = |conn: &mut crate::db::TrackedConnection, after: &str| {
         delete_revoked_batch(conn, after, cutoff, 2).unwrap()
     };
     let first = batch(&mut conn, "");

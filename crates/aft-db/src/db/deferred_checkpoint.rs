@@ -18,6 +18,7 @@ use super::file_identity::{self, FileIdentity};
 use super::lifecycle::{
     CheckpointStats, SqliteStore, TrackedConnection, WalCheckpointMode, WalCheckpointResult,
 };
+use super::DbMutex;
 use crate::write_ledger::Domain as WriteDomain;
 
 pub(crate) struct Request {
@@ -87,7 +88,7 @@ impl Request {
 /// Attach once, after putting the connection behind its resident owning lock.
 /// The callback retains only a weak reference, so queued work cannot keep an
 /// evicted store (or its connection) alive.
-pub fn register(pool: &Arc<Mutex<TrackedConnection>>) {
+pub fn register(pool: &Arc<DbMutex>) {
     let weak = Arc::downgrade(pool);
     let conn = pool
         .lock()
@@ -115,7 +116,7 @@ pub fn register(pool: &Arc<Mutex<TrackedConnection>>) {
 
 /// Shared aft.db must remain available while its pages are copied and synced.
 /// Keep its lifetime, but never take its mutex on the checkpoint worker.
-pub fn register_shared(pool: &Arc<Mutex<TrackedConnection>>) {
+pub fn register_shared(pool: &Arc<DbMutex>) {
     let weak = Arc::downgrade(pool);
     let conn = pool
         .lock()

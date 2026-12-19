@@ -1153,10 +1153,40 @@ thread_local! {
 static COLLECT_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn with_db_read<T>(
-    db: &std::sync::Mutex<crate::db::TrackedConnection>,
+    db: &crate::db::DbMutex,
     read: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
 ) -> Option<T> {
     let conn = db.try_lock().ok()?;
+    run_db_read(conn, read)
+}
+
+/// How long a later batch of one collection waits for the connection before
+/// the collection gives up, as a first read that finds it held does at once.
+const BATCH_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// [`with_db_read`] for a batch after a collection's first read: the batches
+/// before it are already read, so a caller briefly holding the connection is
+/// waited out for up to [`BATCH_LOCK_WAIT`] instead of discarding them.
+fn with_db_read_batch<T>(
+    db: &crate::db::DbMutex,
+    read: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+) -> Option<T> {
+    let deadline = std::time::Instant::now() + BATCH_LOCK_WAIT;
+    loop {
+        match db.try_lock() {
+            Ok(conn) => return run_db_read(conn, read),
+            Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn run_db_read<T>(
+    conn: crate::db::DbGuard<'_>,
+    read: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+) -> Option<T> {
     #[cfg(test)]
     let started = std::time::Instant::now();
     let result = match read(&conn) {
@@ -1219,7 +1249,7 @@ fn read_root_agents(
 }
 
 fn read_db_facts(
-    db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
+    db: Option<&crate::db::DbMutex>,
     scopes: &std::collections::HashSet<ScopeKey>,
     roots: &std::collections::BTreeSet<String>,
     mut previous: DbFacts,
@@ -1251,7 +1281,7 @@ fn read_db_facts(
 
 fn collect(
     executor: &Executor,
-    db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
+    db: Option<&crate::db::DbMutex>,
     sampling: SampleRows,
     previous: DbFacts,
 ) -> Collected {
@@ -1268,7 +1298,7 @@ fn collect(
 #[cfg(test)]
 fn collect_at_revision(
     executor: &Executor,
-    db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
+    db: Option<&crate::db::DbMutex>,
     include_rows: bool,
     previous: DbFacts,
     revision: u64,
@@ -1286,7 +1316,7 @@ fn collect_at_revision(
 #[cfg(test)]
 fn collect_at_store_revision(
     executor: &Executor,
-    db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
+    db: Option<&crate::db::DbMutex>,
     include_rows: bool,
     previous: DbFacts,
     revision: u64,
@@ -1302,9 +1332,54 @@ fn collect_at_store_revision(
     )
 }
 
+/// The saved task rows the pane can show, keyed by the database state they
+/// were read at; `None` for the rows when that state matches `previous_key`.
+///
+/// `bash_tasks` keeps every task until retention deletes it, so the table can
+/// be large while the pane shows few rows. The row ids come from one indexed
+/// read; the rows themselves, each carrying its metadata JSON, are read in
+/// batches with the shared connection released in between, so other callers
+/// never queue behind the whole read. A write landing between batches shows
+/// on the next collection: it changes the key read with the ids.
+fn read_saved_rows(
+    db: &crate::db::DbMutex,
+    previous_key: Option<(usize, u64, i64)>,
+    generation: u64,
+) -> Option<(
+    (usize, u64, i64),
+    Option<Vec<crate::db::bash_tasks::BashTaskRow>>,
+)> {
+    let (saved_key, ids) = with_db_read(db, |conn| {
+        // data_version catches committed writes from other connections
+        // and processes; the process generation covers this connection's
+        // own writes, which SQLite excludes from data_version.
+        let version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        let saved_key = (std::ptr::from_ref(db) as usize, generation, version);
+        let ids = if previous_key == Some(saved_key) {
+            None
+        } else {
+            Some(crate::db::bash_tasks::operator_shell_row_ids(
+                conn,
+                now().saturating_sub(RETENTION_MS),
+            )?)
+        };
+        Ok((saved_key, ids))
+    })?;
+    let Some(ids) = ids else {
+        return Some((saved_key, None));
+    };
+    let mut saved = Vec::with_capacity(ids.len());
+    for batch in ids.chunks(crate::db::bash_tasks::OPERATOR_SHELL_ROW_BATCH) {
+        saved.extend(with_db_read_batch(db, |conn| {
+            crate::db::bash_tasks::bash_task_rows_by_rowid(conn, batch)
+        })?);
+    }
+    Some((saved_key, Some(saved)))
+}
+
 fn collect_with_revisions(
     executor: &Executor,
-    db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
+    db: Option<&crate::db::DbMutex>,
     sampling: SampleRows,
     previous: DbFacts,
     revision: u64,
@@ -1331,22 +1406,7 @@ fn collect_with_revisions(
     let mut facts = previous;
     let mut db_available = true;
     if let Some(db) = db {
-        if let Some((saved_key, saved)) = with_db_read(db, |conn| {
-            // data_version catches committed writes from other connections
-            // and processes; the process generation covers this connection's
-            // own writes, which SQLite excludes from data_version.
-            let version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
-            let saved_key = (std::ptr::from_ref(db) as usize, generation, version);
-            let saved = if facts.saved_key == Some(saved_key) {
-                None
-            } else {
-                Some(crate::db::bash_tasks::operator_shell_rows(
-                    conn,
-                    now().saturating_sub(RETENTION_MS),
-                )?)
-            };
-            Ok((saved_key, saved))
-        }) {
+        if let Some((saved_key, saved)) = read_saved_rows(db, facts.saved_key, generation) {
             if let Some(saved) = saved {
                 facts.saved = saved;
                 dirty = true;
