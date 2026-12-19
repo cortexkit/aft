@@ -12,8 +12,8 @@ use crate::access_policy::AccessOperation;
 use crate::bash_permissions::{
     arity,
     scan::{
-        parse_failed_ask, push_ask, push_external_path, resolve_on_disk, ReadExemption,
-        READ_ONLY_FILE_COMMANDS,
+        escape_arguments, parse_failed_ask, push_ask, push_external_path, resolve_on_disk,
+        ReadExemption, READ_ONLY_FILE_COMMANDS,
     },
     PermissionAsk, PermissionKind,
 };
@@ -28,6 +28,9 @@ pub(in crate::bash_permissions) fn permission_asks(
     let Ok((commands, has_unreadable_effects)) = scan_with_effects(source) else {
         return vec![parse_failed_ask(true)];
     };
+    if escape_arguments::active() {
+        super::escape_arguments::collect(&commands, cwd, legacy, has_unreadable_effects);
+    }
     if has_unreadable_effects {
         return vec![parse_failed_ask(true)];
     }
@@ -204,6 +207,27 @@ fn unknown_head(command: &Command) -> bool {
             && !paths::location_function(head))
 }
 
+/// A lexed argv is not enough when PowerShell may reinterpret it or start
+/// commands that the reader did not see.
+pub(super) fn has_unreadable_invocation(command: &Command, legacy: bool) -> bool {
+    if command.invocation && is_block(&command.raw_words[0]) {
+        return command.words.len() != 1;
+    }
+    if command.method || unknown_head(command) {
+        return true;
+    }
+    let head = &command.words[0];
+    let canonical = heads::canonical(head, legacy);
+    match heads::classify(head, canonical, legacy) {
+        Head::PowerShell => true,
+        Head::Native => {
+            runs_unreadable_code(command, canonical, legacy) || native::unreadable(command)
+        }
+        Head::Cmdlet(cmdlet) => !cmdlets::file_pipeline_arguments_readable(cmdlet, command),
+        Head::Location => false,
+    }
+}
+
 /// File operands and their access class, or `None` if the command is unreadable.
 fn file_operands(
     command: &Command,
@@ -213,6 +237,11 @@ fn file_operands(
 ) -> Option<(Vec<PathBuf>, AccessOperation)> {
     match heads::classify(&command.words[0], canonical, legacy) {
         Head::Cmdlet(cmdlet) => {
+            if escape_arguments::active()
+                && !cmdlets::file_pipeline_arguments_readable(cmdlet, command)
+            {
+                escape_arguments::mark_unreadable();
+            }
             let bindings = cmdlets::bind(cmdlet, command)?;
             Some((paths::read_targets(&bindings, cwd), AccessOperation::Read))
         }

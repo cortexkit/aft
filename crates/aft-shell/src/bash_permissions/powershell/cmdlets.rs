@@ -440,6 +440,28 @@ struct Candidate<'a> {
 /// choose. Returns `None` when an argument or a pipeline input could reach
 /// a parameter the reader does not model, or when no set fits.
 pub(super) fn bind<'a>(cmdlet: &Cmdlet, command: &'a Command) -> Option<Vec<Binding<'a>>> {
+    bind_with_pipeline(cmdlet, command, false)
+}
+
+/// A file operand supplied by the pipeline is not among the checked argv.
+/// Reuse binding to distinguish an unbound path from an explicit operand.
+pub(super) fn file_pipeline_arguments_readable(cmdlet: &Cmdlet, command: &Command) -> bool {
+    command.pipeline == PipelineInput::None
+        || !cmdlet.params.iter().any(|param| {
+            matches!(param.kind, Kind::Path | Kind::ReadPath | Kind::Operand)
+                && param
+                    .slots
+                    .iter()
+                    .any(|(_, _, flags)| flags & (BY_VALUE | BY_PROPERTY) != 0)
+        })
+        || bind_with_pipeline(cmdlet, command, true).is_some()
+}
+
+fn bind_with_pipeline<'a>(
+    cmdlet: &Cmdlet,
+    command: &'a Command,
+    check_piped_reads: bool,
+) -> Option<Vec<Binding<'a>>> {
     let tokens = tokens(cmdlet, command)?;
     let mut valid = cmdlet.set_mask();
     let mut named: Vec<(&'static Param, Option<Arg<'a>>)> = Vec::new();
@@ -464,7 +486,9 @@ pub(super) fn bind<'a>(cmdlet: &Cmdlet, command: &'a Command) -> Option<Vec<Bind
     let piped = command.pipeline;
     let mut candidates = Vec::new();
     for set in (0..cmdlet.sets.len().min(64)).filter(|set| valid & (1 << set) != 0) {
-        if let Some(candidate) = bind_set(cmdlet, set, &named, &positional, piped) {
+        if let Some(candidate) =
+            bind_set(cmdlet, set, &named, &positional, piped, check_piped_reads)
+        {
             candidates.push(candidate);
         }
     }
@@ -491,6 +515,7 @@ fn bind_set<'a>(
     named: &[(&'static Param, Option<Arg<'a>>)],
     positional: &[Arg<'a>],
     piped: PipelineInput,
+    check_piped_reads: bool,
 ) -> Option<Candidate<'a>> {
     let bound = |param: &Param| named.iter().any(|(seen, _)| std::ptr::eq(*seen, param));
     let mut by_position: Vec<(i8, &'static Param)> = cmdlet
@@ -557,7 +582,8 @@ fn bind_set<'a>(
             // PowerShell reject this set (the bash tool is non-interactive).
             return None;
         }
-        unreadable |= receives(flags) && !pipeline_safe(param.kind);
+        unreadable |= receives(flags)
+            && (!pipeline_safe(param.kind) || (check_piped_reads && param.kind == Kind::ReadPath));
     }
     Some(Candidate {
         binding,

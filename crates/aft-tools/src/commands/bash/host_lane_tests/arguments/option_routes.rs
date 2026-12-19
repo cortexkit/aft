@@ -76,9 +76,9 @@ fn saved_argument_routes_for_literal_options_under_both_outside_policies() {
         cmd("clang", "-Wl,-T,names -o build/app src/main.c"),
         cmd("ld", "-T names -o build/app"),
     ];
-    // The ordinary scan runs before the saved-program argument check.
-    // The argument-only tests also exercise the tar bundles and cargo --path.
-    let ordinary_asks = [
+    // Unknown recursive operands stop before approval: different tar versions
+    // may read these flags differently or take member names from a file.
+    let unreadable = [
         cmd("bsdtar", "-cLf archive.tar fixtures"),
         cmd("tar", "-cLf archive.tar fixtures"),
         cmd("tar", "-cHLf archive.tar fixtures"),
@@ -86,8 +86,8 @@ fn saved_argument_routes_for_literal_options_under_both_outside_policies() {
         cmd("bsdtar", "-cH -L -f archive.tar fixtures"),
         cmd("bsdtar", "-cHT names -f archive.tar"),
         cmd("tar", "-cHhf archive.tar fixtures"),
-        cmd("cargo", "install --path ."),
     ];
+    let ordinary_asks = [cmd("cargo", "install --path .")];
     let refusals = [cmd("clang", "-Wl,-L../.. -o build/app src/main.c")];
     let on_list = [
         cmd(
@@ -110,7 +110,7 @@ fn saved_argument_routes_for_literal_options_under_both_outside_policies() {
         cmd("cargo", "build --features x"),
     ];
     assert_eq!(
-        card.len() + ordinary_asks.len() + refusals.len() + on_list.len(),
+        card.len() + unreadable.len() + ordinary_asks.len() + refusals.len() + on_list.len(),
         53
     );
 
@@ -120,6 +120,7 @@ fn saved_argument_routes_for_literal_options_under_both_outside_policies() {
     ] {
         ctx.update_config(|cfg| cfg.file_access.outside_project = policy);
         expect_codes(&ctx, &card, "sandbox_escape_required", true);
+        expect_codes(&ctx, &unreadable, "sandbox_escape_unavailable", true);
         expect_codes(&ctx, &ordinary_asks, ERROR_PERMISSION_REQUIRED, true);
         expect_codes(&ctx, &refusals, "path_access_denied", true);
         for command in &on_list {
