@@ -203,6 +203,20 @@ pub fn with_fallback_walk_deadline_after_matches_for_test<R>(
     run()
 }
 
+/// Post-walk sorts run by walks that had already reached their time limit.
+/// The sort reads each path's metadata, which a timed-out walk has no time
+/// for, so this stays zero unless the guard that skips it is broken. It is
+/// process-wide because the walk runs on a helper thread.
+#[cfg(any(test, feature = "test-support"))]
+static TIMED_OUT_WALK_SORTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn timed_out_walk_sorts_for_test() -> usize {
+    TIMED_OUT_WALK_SORTS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn with_fallback_walk_sort_metadata_delay_for_test<R>(
@@ -2753,6 +2767,12 @@ fn walk_files_unbounded(
     }
 
     if !walk_time_limit_reached {
+        // Unreachable for a timed-out walk while the guard above holds; the
+        // count lets a test notice if a timed-out walk ever gets here.
+        #[cfg(any(test, feature = "test-support"))]
+        if walk_time_limit_reached {
+            TIMED_OUT_WALK_SORTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         #[cfg(test)]
         if deadline_at_sort {
             return Err(crate::bounded_io::walk_deadline_error_for_test());

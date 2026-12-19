@@ -47,6 +47,10 @@ pub mod grep_executor {
         crate::grep_executor::with_fallback_walk_deadline_after_matches_for_test(matches, run)
     }
 
+    pub fn timed_out_walk_sorts_for_test() -> usize {
+        crate::grep_executor::timed_out_walk_sorts_for_test()
+    }
+
     pub fn with_fallback_walk_sort_metadata_delay_for_test<R>(
         delay: Duration,
         run: impl FnOnce() -> R,

@@ -1671,26 +1671,21 @@ mod tests {
 
         // The walk's time budget runs out right after its first match, so the
         // result does not depend on how fast this runner reaches that match.
-        // A walk stopped by its time limit must skip the post-walk sort. If it
-        // sorted, each matched path's metadata would take this long and the
-        // reply would wait for it.
-        let sort_metadata_delay = Duration::from_secs(6);
-        let started = std::time::Instant::now();
+        // A walk stopped by its time limit must skip the post-walk sort, whose
+        // per-path metadata reads it has no time for. The reply alone cannot
+        // show a skipped sort (the caller returns the published paths at the
+        // request deadline either way), so count timed-out walks that sorted.
+        let sorts_before =
+            aft_engine::test_bridge::search_misc::grep_executor::timed_out_walk_sorts_for_test();
         let response = aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_deadline_after_matches_for_test(
             1,
-            || {
-                aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_sort_metadata_delay_for_test(
-                    sort_metadata_delay,
-                    || handle_glob(&request, &ctx),
-                )
-            },
+            || handle_glob(&request, &ctx),
         );
-        let elapsed = started.elapsed();
+        let sorts =
+            aft_engine::test_bridge::search_misc::grep_executor::timed_out_walk_sorts_for_test()
+                - sorts_before;
         let body = serde_json::to_value(&response).unwrap();
-        assert!(
-            elapsed < sort_metadata_delay,
-            "a timed-out walk ran the post-walk sort ({elapsed:?}): {body}"
-        );
+        assert_eq!(sorts, 0, "a timed-out walk ran the post-walk sort: {body}");
         assert_eq!(body["success"], true, "{body}");
         assert_eq!(body["complete"], false, "{body}");
         assert_eq!(body["files"].as_array().unwrap().len(), 1, "{body}");
