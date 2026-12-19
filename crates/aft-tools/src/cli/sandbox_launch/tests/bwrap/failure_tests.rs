@@ -1,14 +1,47 @@
+//! Launcher failure, fallback and supervision tests. The fallback tests run
+//! AFT's real launcher on whichever bubblewrap failure the host produces
+//! (missing, or user namespaces refused); the direct Landlock launch that
+//! follows is the same for both causes, and AFT's report lines for each cause
+//! are pinned against synthetic events in `native_hooks_tests.rs`.
+
+use super::super::{run as run_launcher, SANDBOX_UNAVAILABLE_EXIT_CODE};
 use super::*;
-use crate::cli::sandbox_launch::{self, report_failure, SANDBOX_UNAVAILABLE_EXIT_CODE};
 use std::ffi::OsString;
 use std::os::fd::{IntoRawFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 
 const UNAVAILABLE: &str = "sandbox_unavailable";
 const CHILD: &str = "AFT_BWRAP_FAILURE_TEST_CHILD";
-const STATUS_PROBE: &str = "AFT_BWRAP_FAILURE_TEST_PROBE";
 const NO_USERNS: &str = "bwrap: No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces.";
+
+/// The fallback cause this host produces, or `None` when bubblewrap works
+/// here and launches never take the direct Landlock fallback.
+fn host_fallback_cause() -> Option<&'static str> {
+    let bwrap = Path::new("/usr/bin/bwrap");
+    if !bwrap.exists() {
+        return Some("bwrap_missing");
+    }
+    let output = Command::new(bwrap)
+        .args([
+            "--unshare-user",
+            "--disable-userns",
+            "--dev-bind",
+            "/",
+            "/",
+            "--",
+            "/usr/bin/true",
+        ])
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    if output.status.code() == Some(1)
+        && String::from_utf8_lossy(&output.stderr).starts_with(NO_USERNS)
+    {
+        return Some("bwrap_user_namespace_unavailable");
+    }
+    eprintln!("skipped direct Landlock fallback test: bubblewrap works on this host");
+    None
+}
 
 #[test]
 #[ignore = "subprocess for tests that install confinement or exec a payload"]
@@ -22,33 +55,46 @@ fn bwrap_failures_child() {
         .collect::<Vec<_>>();
     let marker = PathBuf::from(std::env::var_os("MARKER").unwrap());
     let result = match stage.as_str() {
+        // AFT's real launcher, in this process.
         "fallback" => {
-            let args = LaunchArgs {
-                failure_fd: Some(4),
-                failure_marker: Some(marker),
-                command: payload,
-                ..Default::default()
-            };
-            let probe_path = PathBuf::from(std::env::var_os(STATUS_PROBE).unwrap());
-            report_failure(
-                &args,
-                launch_with_probe(&args, profile, || probe_at(&probe_path)),
-            )
+            let mut args: Vec<OsString> = vec![
+                "--profile-json".into(),
+                serde_json::to_string(&profile).unwrap().into(),
+                "--failure-marker".into(),
+                marker.into(),
+                "--failure-fd".into(),
+                "4".into(),
+                "--".into(),
+            ];
+            args.extend(payload);
+            run_launcher(args)
         }
+        // The launcher as bubblewrap re-enters it, given the shared launch
+        // envelope the outer launcher writes. Descriptor 4 is its setup channel.
         "inner" => {
-            let input = write_inner_launch(
-                test_inner_profile(profile),
-                handoff::PayloadSignals {
-                    ignore_int: false,
-                    ignore_quit: false,
-                },
-            )
-            .unwrap();
-            sandbox_launch::run(inner_argv(input.into_raw_fd(), &marker, payload))
-        }
-        "handoff-inner" => {
-            let fd = std::env::var("PROFILE_FD").unwrap().parse().unwrap();
-            sandbox_launch::run(inner_argv(fd, &marker, payload))
+            let mut shared = native_profile(&profile, NativeBackend::Linux).unwrap();
+            // A mount-only canary as the outer launcher would declare it.
+            if let Some(path) = std::env::var_os("DENIED_WHEN_MOUNTS_APPLY") {
+                shared.denied_when_mounts_apply.push(PathBuf::from(path));
+            }
+            let envelope = serde_json::json!({
+                "profile": shared,
+                "unenforced": [],
+                "signals": {"ignore_int": false, "ignore_quit": false},
+            });
+            let path = marker.with_extension("envelope");
+            fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+            let fd = File::open(&path).unwrap().into_raw_fd();
+            let mut args: Vec<OsString> = vec![
+                "--bwrap-inner".into(),
+                "--profile-fd".into(),
+                fd.to_string().into(),
+                "--setup-fd".into(),
+                "4".into(),
+                "--".into(),
+            ];
+            args.extend(payload);
+            run_launcher(args)
         }
         "remote" => {
             let mut args = vec![
@@ -60,44 +106,7 @@ fn bwrap_failures_child() {
                 "--".into(),
             ];
             args.extend(payload);
-            sandbox_launch::run(args)
-        }
-        "pre-inner" | "real-mount-error" => {
-            let mut command = if stage == "pre-inner" {
-                let mut command = Command::new("/bin/sh");
-                command.args(["-c", "exit 27"]);
-                command
-            } else {
-                let mut command = bwrap_command(Path::new(BWRAP));
-                command
-                    .arg("--ro-bind")
-                    .arg(&marker)
-                    .arg(&marker)
-                    .arg("--")
-                    .args(payload);
-                command
-            };
-            let args = LaunchArgs {
-                failure_fd: Some(4),
-                failure_marker: Some(marker),
-                ..Default::default()
-            };
-            let handoff = handoff::Handoff::new().unwrap();
-            report_failure(&args, handoff.supervise(&mut command))
-        }
-        "supervisor" => {
-            let handoff = handoff::Handoff::new().unwrap();
-            let input =
-                write_inner_launch(test_inner_profile(profile), handoff.payload_signals()).unwrap();
-            let inner = child_test();
-            let mut command = Command::new("/usr/bin/python3");
-            command
-                .args(["-I", "-c", MONITOR])
-                .arg(inner.get_program())
-                .args(inner.get_args())
-                .env(CHILD, "handoff-inner")
-                .env("PROFILE_FD", input.as_raw_fd().to_string());
-            handoff.supervise(&mut command)
+            run_launcher(args)
         }
         _ => panic!("unknown subprocess stage {stage}"),
     };
@@ -108,29 +117,6 @@ fn bwrap_failures_child() {
             std::process::exit(error.exit_code());
         }
     }
-}
-
-fn test_inner_profile(profile: SandboxProfile) -> InnerProfile {
-    InnerProfile {
-        profile,
-        unenforced: vec![],
-        listing_dirs: vec![],
-    }
-}
-
-fn inner_argv(fd: RawFd, marker: &Path, payload: Vec<OsString>) -> Vec<OsString> {
-    let mut args = vec![
-        "--bwrap-inner".into(),
-        "--profile-fd".into(),
-        fd.to_string().into(),
-        "--failure-marker".into(),
-        marker.as_os_str().into(),
-        "--failure-fd".into(),
-        "4".into(),
-        "--".into(),
-    ];
-    args.extend(payload);
-    args
 }
 
 fn child_test() -> Command {
@@ -165,15 +151,6 @@ fn install_marker(command: &mut Command, marker: &Path, fd: RawFd) {
             Ok(())
         });
     }
-}
-
-fn probe_fixture(path: &Path, stderr: &str, code: i32) {
-    fs::write(
-        path,
-        format!("#!/bin/sh\nprintf '%s\\n' '{stderr}' >&2\nexit {code}\n"),
-    )
-    .unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 fn expect_refusal(output: Output, marker: &Path, fd_contents: &Path, detail: &str) {
@@ -221,63 +198,46 @@ fn fd_payload<'a>(fd: &'a str, sentinel: &'a Path, code: &'a str) -> [&'a str; 8
 
 #[test]
 fn bwrap_failures_only_trusted_path_absence_and_explicit_userns_refusal_fall_back() {
+    // The shared launcher classifies the bubblewrap probe; AFT reports the
+    // cause it selected. Here the real launcher falls back on the host's own
+    // cause, and any other probe failure is a refusal (pinned in
+    // native_hooks_tests.rs).
+    let Some(token) = host_fallback_cause() else {
+        return;
+    };
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let missing = root.join("missing-bwrap");
-    let denied = root.join("denied-bwrap");
-    probe_fixture(&denied, NO_USERNS, 1);
-    let profile = fixture(root, SandboxMode::Credentials);
-    for (path, reason) in [
-        (&missing, Fallback::Missing),
-        (&denied, Fallback::UserNamespaceUnavailable),
-    ] {
-        assert_eq!(probe_at(path).unwrap(), Some(reason));
-    }
-    for (path, diagnostic, status) in [
-        (
-            root.join("fake-mount-error"),
-            "bwrap: failed to bind mount: Permission denied",
-            1,
-        ),
-        (root.join("different-status"), NO_USERNS, 2),
-    ] {
-        probe_fixture(&path, diagnostic, status);
-        let mut profile = profile.clone();
-        profile.linux_mounts = Some(LinuxMountPolicy::default());
-        let marker = path.with_extension("marker");
-        let fd_contents = path.with_extension("fd");
-        let sentinel = path.with_extension("started");
-        let mut cmd = child(
-            "fallback",
-            &profile,
-            &marker,
-            &fd_payload("4", &sentinel, "78"),
-        );
-        install_marker(&mut cmd, &fd_contents, 4);
-        let output = cmd.env(STATUS_PROBE, path).output().unwrap();
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("using direct Landlock"));
-        expect_refusal(
-            output,
-            &marker,
-            &fd_contents,
-            "bubblewrap namespace probe failed",
-        );
-        assert!(!sentinel.exists());
-    }
-    let invalid_image = root.join("invalid-image");
-    fs::write(&invalid_image, "not an executable").unwrap();
-    assert!(probe_at(&invalid_image)
-        .unwrap_err()
-        .contains("cannot execute"));
+    let mut profile = fixture(root, SandboxMode::Credentials);
+    profile.linux_mounts = Some(LinuxMountPolicy::default());
+    let marker = root.join("marker");
+    let fd_contents = root.join("fd");
+    let sentinel = root.join("started");
+    let mut cmd = child(
+        "fallback",
+        &profile,
+        &marker,
+        &fd_payload("4", &sentinel, "0"),
+    );
+    install_marker(&mut cmd, &fd_contents, 4);
+    let stderr = passed(cmd.output().unwrap());
+    assert!(
+        stderr.contains(&format!(
+            "sandbox-launch: profile=credentials unenforced=[{token}] (bubblewrap unavailable; using direct Landlock)"
+        )),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "started\n");
+    assert!(!marker.exists());
+    assert_eq!(fs::read(&fd_contents).unwrap(), b"");
 }
 
 #[test]
 fn bwrap_failures_permissive_fallback_enforces_read_denies_but_keeps_broad_writes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let denied = root.join("denied-bwrap");
-    probe_fixture(&denied, NO_USERNS, 1);
-    let missing = root.join("missing-bwrap");
+    let Some(token) = host_fallback_cause() else {
+        return;
+    };
     let credential = root.join("home/cred");
     let read_mask = root.join("other/read");
     let read_only = root.join("other/write");
@@ -291,10 +251,7 @@ fn bwrap_failures_permissive_fallback_enforces_read_denies_but_keeps_broad_write
     }
     fs::create_dir(&cargo).unwrap();
     for mode in [SandboxMode::Credentials, SandboxMode::Standard] {
-        for (probe, reason) in [
-            (&missing, Fallback::Missing),
-            (&denied, Fallback::UserNamespaceUnavailable),
-        ] {
+        {
             let mut profile = fixture(root, mode);
             profile.worker_jail = true;
             let mut mounts = LinuxMountPolicy {
@@ -303,7 +260,7 @@ fn bwrap_failures_permissive_fallback_enforces_read_denies_but_keeps_broad_write
                 ..Default::default()
             };
             let mut expected = vec![
-                reason.code().into(),
+                token.into(),
                 format!("mask:{}*", cargo.join("credentials").display()),
                 format!("operator gh fence: unenforced ({mode} profile)"),
                 "session_dbus_keyring".into(),
@@ -334,7 +291,7 @@ fn bwrap_failures_permissive_fallback_enforces_read_denies_but_keeps_broad_write
                 profile.worker_gh_fence = Some(WorkerGhFence::Unenforced);
             }
             profile.linux_mounts = Some(mounts);
-            let sentinel = root.join(format!("started-{mode}-{}", reason.code()));
+            let sentinel = root.join(format!("started-{mode}-{}", token));
             let marker = sentinel.with_extension("marker");
             let fd_contents = sentinel.with_extension("fd");
             let script = format!(
@@ -377,7 +334,7 @@ del sys.argv[-3:]
             ];
             let mut cmd = child("fallback", &profile, &marker, &payload);
             install_marker(&mut cmd, &fd_contents, 4);
-            let output = cmd.env(STATUS_PROBE, probe).output().unwrap();
+            let output = cmd.output().unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert_eq!(output.status.code(), Some(78), "{stderr}");
             assert_eq!(fs::read_to_string(&sentinel).unwrap(), "started\n");
@@ -417,7 +374,9 @@ del sys.argv[-3:]
 fn bwrap_failures_missing_bwrap_landlock_enforces_credential_and_configured_reads() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let missing = root.join("missing-bwrap");
+    let Some(token) = host_fallback_cause() else {
+        return;
+    };
     let home = root.join("home");
     let ssh = home.join(".ssh");
     let key = ssh.join("id_probe");
@@ -473,10 +432,10 @@ for path in (denied, key, new):
         ];
         let mut cmd = child("fallback", &profile, &marker, &payload);
         install_marker(&mut cmd, &fd_contents, 4);
-        let output = cmd.env(STATUS_PROBE, &missing).output().unwrap();
+        let output = cmd.output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{mode}: {stderr}");
-        assert!(stderr.contains(Fallback::Missing.code()), "{stderr}");
+        assert!(stderr.contains(token), "{stderr}");
         assert!(
             stderr.lines().any(|line| line
                 == format!("sandbox-launch: profile={mode} backend=landlock unenforced=[]")),
@@ -493,9 +452,9 @@ for path in (denied, key, new):
 fn bwrap_failures_strict_fallback_enforces_allowlist_and_refuses_mandatory_overlap() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let denied = root.join("denied-bwrap");
-    probe_fixture(&denied, NO_USERNS, 1);
-    let missing = root.join("missing-bwrap");
+    let Some(token) = host_fallback_cause() else {
+        return;
+    };
     let outside = root.join("outside");
     seed(&outside);
     let checkout = root.join("checkout");
@@ -509,19 +468,16 @@ fn bwrap_failures_strict_fallback_enforces_allowlist_and_refuses_mandatory_overl
         .filter(|p| p.exists())
         .chain([checkout])
         .collect();
-    for (probe, reason) in [
-        (&missing, Fallback::Missing),
-        (&denied, Fallback::UserNamespaceUnavailable),
-    ] {
+    {
         profile.linux_mounts = Some(LinuxMountPolicy {
             credential_masks: vec![outside.clone()],
             read_only: startup_controls.to_vec(),
             fallback_write_deny: vec![outside.clone()],
             ..Default::default()
         });
-        let sentinel = profile.temp_dir.join(reason.code());
-        let marker = root.join(format!("{reason:?}.marker"));
-        let fd_contents = root.join(format!("{reason:?}.fd"));
+        let sentinel = profile.temp_dir.join(token);
+        let marker = root.join(format!("{token}.marker"));
+        let fd_contents = root.join(format!("{token}.fd"));
         let script = format!(
             "{}\n{}",
             r#"
@@ -552,12 +508,11 @@ for try_access in [lambda: outside.read_bytes(), lambda: outside.write_bytes(b'n
         let run = |profile: &SandboxProfile| {
             let mut cmd = child("fallback", profile, &marker, &payload);
             install_marker(&mut cmd, &fd_contents, 4);
-            cmd.env(STATUS_PROBE, probe).output().unwrap()
+            cmd.output().unwrap()
         };
         let stderr = passed(run(&profile));
         assert!(
-            stderr.contains(reason.code())
-                && stderr.contains(&format!("mask:{}", outside.display())),
+            stderr.contains(token) && stderr.contains(&format!("mask:{}", outside.display())),
             "{stderr}"
         );
         for path in &startup_controls {
@@ -589,6 +544,9 @@ for try_access in [lambda: outside.read_bytes(), lambda: outside.write_bytes(b'n
 fn bwrap_failures_strict_fallback_protects_exact_project_control_files() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
+    let Some(token) = host_fallback_cause() else {
+        return;
+    };
     let mut profile = fixture(&root, SandboxMode::Strict);
     profile.worker_jail = true;
     let target = root.join("outside/config.json");
@@ -630,14 +588,10 @@ else:
     ];
     let mut cmd = child("fallback", &profile, &root.join("marker"), &payload);
     install_marker(&mut cmd, &root.join("fd"), 4);
-    let stderr = passed(
-        cmd.env(STATUS_PROBE, root.join("missing-bwrap"))
-            .output()
-            .unwrap(),
-    );
+    let stderr = passed(cmd.output().unwrap());
     assert_eq!(fs::read_to_string(&target).unwrap(), SEED);
     assert_eq!(fs::read_to_string(&plain).unwrap(), "allowed");
-    assert!(stderr.contains(Fallback::Missing.code()), "{stderr}");
+    assert!(stderr.contains(token), "{stderr}");
     assert!(
         stderr.contains(&format!("read_only_bind:{}", link.display())),
         "{stderr}"
@@ -649,22 +603,6 @@ else:
     assert!(
         !stderr.contains(&format!("read_only_bind:{}", target.display())),
         "{stderr}"
-    );
-}
-
-#[test]
-fn bwrap_failures_missing_ack_is_refusal_even_when_launcher_exits_with_a_different_status() {
-    let dir = tempfile::tempdir().unwrap();
-    let profile = fixture(dir.path(), SandboxMode::Strict);
-    let marker = dir.path().join("marker");
-    let fd_contents = dir.path().join("fd");
-    let mut cmd = child("pre-inner", &profile, &marker, &["/bin/false"]);
-    install_marker(&mut cmd, &fd_contents, 4);
-    expect_refusal(
-        cmd.output().unwrap(),
-        &marker,
-        &fd_contents,
-        "bubblewrap exited before sandbox setup completed (exit status: 27)",
     );
 }
 
@@ -688,17 +626,115 @@ fn bwrap_failures_inner_failure_and_payload_exit_78_have_distinct_markers() {
     let output = run(&profile);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(78), "{stderr}");
-    assert!(stderr.contains("overlaps mandatory deny"), "{stderr}");
-    assert_eq!(fs::read_to_string(&marker).unwrap(), UNAVAILABLE);
-    assert_eq!(fs::read(&fd_contents).unwrap(), handoff::FAILED);
+    assert!(
+        stderr.contains("sandbox_unavailable: failed to apply Landlock ruleset: ")
+            && stderr.contains("overlaps mandatory deny"),
+        "{stderr}"
+    );
+    // The outer launcher writes AFT's marker once it sees this refusal on
+    // the setup channel; the re-entered launcher only signals it.
+    assert!(!marker.exists());
+    assert_eq!(fs::read(&fd_contents).unwrap(), b"F");
     assert!(!sentinel.exists());
-    fs::remove_file(&marker).unwrap();
     profile.mode = SandboxMode::Credentials;
     let output = run(&profile);
     assert_eq!(output.status.code(), Some(78), "{output:?}");
     assert!(!marker.exists());
-    assert_eq!(fs::read(&fd_contents).unwrap(), handoff::COMPLETE);
+    // The payload checked that the setup descriptor (4) closed on exec.
+    assert_eq!(fs::read(&fd_contents).unwrap(), b"C");
     assert_eq!(fs::read_to_string(&sentinel).unwrap(), "started\n");
+}
+
+/// Inside bubblewrap the mount-only canary must be denied once the mounts
+/// apply; a readable one is refused by AFT's own check, before the payload.
+#[test]
+fn bwrap_failures_inner_refuses_a_readable_mount_only_canary() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let profile = fixture(root, SandboxMode::Credentials);
+    let canary = root.join("jail/canary");
+    seed(&canary);
+    let marker = root.join("marker");
+    let fd_contents = root.join("fd");
+    let sentinel = root.join("started");
+    let mut cmd = child("inner", &profile, &marker, &fd_payload("4", &sentinel, "0"));
+    cmd.env("DENIED_WHEN_MOUNTS_APPLY", &canary);
+    install_marker(&mut cmd, &fd_contents, 4);
+    let output = cmd.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(SANDBOX_UNAVAILABLE_EXIT_CODE),
+        "{stderr}"
+    );
+    assert!(
+        stderr.lines().any(|line| line
+            == format!(
+                "sandbox_unavailable: the worker jail does not deny its gh-shim canary {} (Readable); refusing to start an unfenced worker shell",
+                canary.display()
+            )),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&fd_contents).unwrap(), b"F");
+    assert!(!sentinel.exists());
+}
+
+/// AFT's own preparation runs once bubblewrap is chosen and before the mount
+/// snapshot; its refusals reach the caller with AFT's wording and marker.
+#[test]
+fn bwrap_failures_live_before_bubblewrap_refuses_with_aft_wording() {
+    let Some(launcher) = enforcing_launcher() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sentinel = root.join("started");
+
+    // A Credentials worker always carries an unenforced gh fence; without it
+    // the re-entered launcher would print a wrong mount line.
+    let mut uncarried = fixture(root, SandboxMode::Credentials);
+    uncarried.worker_jail = true;
+    uncarried.linux_mounts = Some(LinuxMountPolicy::default());
+
+    // A worker may restore only its own GitHub read broker endpoint.
+    let mut wrong_socket = fixture(root, SandboxMode::Strict);
+    wrong_socket.worker_jail = true;
+    let socket = root.join("fedcba543210.gh-read.sock");
+    wrong_socket.linux_mounts = Some(LinuxMountPolicy {
+        worker_read_broker_socket: Some(socket.clone()),
+        ..Default::default()
+    });
+
+    for (name, profile, line) in [
+        (
+            "fence",
+            uncarried,
+            "sandbox_unavailable: the credentials profile's worker gh fence state cannot be reported inside bubblewrap".to_string(),
+        ),
+        (
+            "socket",
+            wrong_socket,
+            format!(
+                "sandbox_unavailable: invalid worker GitHub read broker socket: {}",
+                socket.display()
+            ),
+        ),
+    ] {
+        let marker = root.join(format!("{name}.marker"));
+        let fd_contents = root.join(format!("{name}.fd"));
+        let mut cmd = launch(&launcher, &profile);
+        cmd.arg("--failure-marker").arg(&marker).args(["--failure-fd", "4"]);
+        install_marker(&mut cmd, &fd_contents, 4);
+        let output = cmd
+            .arg("--")
+            .args(fd_payload("4", &sentinel, "0"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.lines().any(|candidate| candidate == line), "{name}: {stderr}");
+        expect_refusal(output, &marker, &fd_contents, &line);
+        assert!(!sentinel.exists(), "{name}");
+    }
 }
 
 #[test]
@@ -725,33 +761,6 @@ fn bwrap_failures_remote_strict_closes_the_caller_fd_in_the_payload() {
     assert_eq!(output.status.code(), Some(78), "{output:?}");
     assert_eq!(fs::read(&fd_contents).unwrap(), b"");
     assert_eq!(fs::read_to_string(sentinel).unwrap(), "started\n");
-}
-
-#[test]
-fn bwrap_failures_live_mount_error_is_reported_without_acknowledgement() {
-    let Some(_launcher) = enforcing_launcher() else {
-        return;
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let profile = fixture(root, SandboxMode::Strict);
-    let marker = root.join("absent-bind-source");
-    let fd_contents = root.join("fd");
-    let sentinel = root.join("started");
-    let mut cmd = child(
-        "real-mount-error",
-        &profile,
-        &marker,
-        &fd_payload("4", &sentinel, "78"),
-    );
-    install_marker(&mut cmd, &fd_contents, 4);
-    expect_refusal(
-        cmd.output().unwrap(),
-        &marker,
-        &fd_contents,
-        "bubblewrap exited before sandbox setup completed",
-    );
-    assert!(!sentinel.exists());
 }
 
 #[test]
@@ -816,18 +825,6 @@ fn bwrap_failures_live_inner_refusal_and_payload_status_reach_outer_callers() {
     );
 }
 
-// Stand in for bwrap without creating namespaces. The monitor inherits the
-// ignores across exec and waits while the inner launcher runs in the same group.
-const MONITOR: &str = r#"
-import os, signal, sys
-assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
-assert signal.getsignal(signal.SIGQUIT) == signal.SIG_IGN
-pid = os.fork()
-if pid == 0:
-    os.execv(sys.argv[1], sys.argv[1:])
-sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
-"#;
-
 const CHECK_DISPOSITIONS: &str = r#"
 import signal, sys
 for signum, default, expected in zip(
@@ -838,9 +835,13 @@ for signum, default, expected in zip(
 "#;
 
 #[test]
-fn bwrap_failures_supervisor_transfers_inherited_signal_dispositions() {
+fn bwrap_failures_live_transfers_inherited_signal_dispositions() {
+    let Some(launcher) = enforcing_launcher() else {
+        return;
+    };
     let dir = tempfile::tempdir().unwrap();
-    let profile = fixture(dir.path(), SandboxMode::Credentials);
+    let mut profile = fixture(dir.path(), SandboxMode::Credentials);
+    profile.linux_mounts = Some(LinuxMountPolicy::default());
     // Exercise both original dispositions for each signal, including a caller
     // that explicitly ignored SIGINT.
     for (int, quit) in [("default", "ignore"), ("ignore", "default")] {
@@ -852,7 +853,8 @@ fn bwrap_failures_supervisor_transfers_inherited_signal_dispositions() {
             int,
             quit,
         ];
-        let mut command = child("supervisor", &profile, &dir.path().join("marker"), &payload);
+        let mut command = launch(&launcher, &profile);
+        command.arg("--").args(payload);
         unsafe {
             command.pre_exec(move || {
                 for (signal, action) in [(libc::SIGINT, int), (libc::SIGQUIT, quit)] {
@@ -977,16 +979,6 @@ fn check_pty(build_command: impl Fn(&[&str]) -> Command, root: &Path) {
         }
         passed(oracle.output().unwrap());
     }
-}
-
-#[test]
-fn bwrap_failures_supervisor_preserves_process_group_signals_and_pty_job_control() {
-    let dir = tempfile::tempdir().unwrap();
-    let profile = fixture(dir.path(), SandboxMode::Credentials);
-    check_pty(
-        |payload| child("supervisor", &profile, &dir.path().join("marker"), payload),
-        dir.path(),
-    );
 }
 
 #[test]
