@@ -243,7 +243,7 @@ pub mod fixtures {
     use super::*;
 
     pub(super) const APPROVE: &str =
-        include_str!("../../../aft/tests/fixtures/sealed-text-v1.1/approve-request.json");
+        include_str!("../../tests/fixtures/sealed-text-v1.1/approve-request.json");
 
     pub fn fixture_key(max_bytes: usize) -> SealedText {
         let mut key = SealedText::new("password", "Password", max_bytes).unwrap();
@@ -281,7 +281,7 @@ mod tests {
     use super::fixtures::*;
     use super::*;
     use sha2::{Digest, Sha256};
-    const README: &str = include_str!("../../../aft/tests/fixtures/sealed-text-v1.1/README.md");
+    const README: &str = include_str!("../../tests/fixtures/sealed-text-v1.1/README.md");
 
     #[test]
     fn tagged_vector_bytes_and_key_pair_are_pinned() {
