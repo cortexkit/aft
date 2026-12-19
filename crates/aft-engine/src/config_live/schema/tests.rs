@@ -647,6 +647,14 @@ fn config_settings_preserves_existing_descriptions_word_for_word() {
                 continue;
             }
         }
+        // The Settings page words these settings in its own text, checked by
+        // `config_settings_page_descriptions_and_choice_names`.
+        if page::DESCRIPTIONS
+            .iter()
+            .any(|(setting, _)| path == format!("/{}/description", setting.replace('.', "/")))
+        {
+            continue;
+        }
         assert!(
             actual.contains(&(path.clone(), text)),
             "description drift at {path}"
@@ -850,7 +858,7 @@ fn project_filters_declaration_is_advanced_live_and_user_only() {
     let fields = &schema.normalized()["properties"]["bash"]["properties"];
     let setting = &fields["project_filters"];
     assert_eq!(setting["title"], "Project output filters");
-    assert_eq!(setting["description"], "Choose whether Bash uses output filters from projects you have not trusted. This setting has no effect when Bash output compression is off. Default: `trusted_only`.");
+    assert_eq!(setting["description"], "Choose whether Bash uses output filters from projects you have not trusted. This setting has no effect when Bash output compression is off.");
     assert_eq!(setting["default"], "trusted_only");
     assert_eq!(setting["x-ck-level"], "advanced");
     assert_eq!(setting["x-ck-apply"], "live");
@@ -912,8 +920,11 @@ fn sandbox_escape_declaration_is_advanced_live_and_user_only() {
     let fields = &schema.normalized()["properties"];
     let setting = &fields["sandbox"]["properties"]["escape"];
     assert_eq!(setting["title"], "Sandbox escape");
-    assert_eq!(setting["description"], "Choose whether a sandboxed main agent needs your approval to run a command outside its sandbox. This setting does not apply to workers. Default: `ask`.");
-    assert_eq!(setting["enum"], json!(["allow", "ask"]));
+    assert_eq!(setting["description"], "Choose whether a Fonso needs your approval to run a command outside its sandbox. Workers always need approval.");
+    assert_eq!(
+        setting["oneOf"],
+        json!([{"const": "allow", "title": "Allow"}, {"const": "ask", "title": "Ask me"}])
+    );
     assert_eq!(setting["default"], "ask");
     assert_eq!(setting["x-ck-level"], "advanced");
     assert_eq!(setting["x-ck-apply"], "live");
@@ -984,7 +995,7 @@ fn card_check_declaration_is_advanced_live_and_user_only() {
     assert_eq!(section["title"], "Approvals");
     assert_eq!(section["description"], "Settings for AFT approval cards.");
     assert_eq!(check["title"], "Verify it's you for approvals");
-    assert_eq!(check["description"], "Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`.");
+    assert_eq!(check["description"], "Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets.");
     assert_eq!(check["default"], "tap");
     assert_eq!(check["x-ck-level"], "advanced");
     assert_eq!(check["x-ck-apply"], "live");
@@ -1409,5 +1420,126 @@ fn config_settings_titled_string_choices_keep_titles_and_refuse_unknown() {
             .unwrap_err();
         assert_eq!(refused.path, format!("/{name}"));
         assert_eq!(refused.code, RefusalCode::ValueInvalid);
+    }
+}
+
+#[test]
+fn config_settings_page_descriptions_and_choice_names() {
+    let schema = validated();
+    let editor = editor_schema();
+    let served = schema.normalized();
+    for (path, text) in page::DESCRIPTIONS {
+        let node = served
+            .pointer(&format!("/properties{}", page::pointer(path)))
+            .unwrap_or_else(|| panic!("{path}"));
+        let description = node["description"].as_str().unwrap();
+        let expected = if layers::next_session(path) {
+            format!("{text} {}", layers::NEXT_SESSION)
+        } else {
+            (*text).to_owned()
+        };
+        assert_eq!(description, expected, "{path}");
+    }
+    let context = ValidationContext::default();
+    for (path, choices) in [
+        (
+            "validate_on_edit",
+            &[("syntax", "Syntax only"), ("full", "Syntax and types")][..],
+        ),
+        (
+            "file_access.outside_project",
+            &[("allow", "Allow"), ("ask", "Ask me"), ("refuse", "Refuse")][..],
+        ),
+        (
+            "sandbox.profile.worker",
+            &[
+                ("off", "Off"),
+                ("credentials", "Credentials only"),
+                ("standard", "Standard"),
+                ("strict", "Strict"),
+            ][..],
+        ),
+        (
+            "sandbox.profile.head",
+            &[
+                ("off", "Off"),
+                ("credentials", "Credentials only"),
+                ("standard", "Standard"),
+                ("strict", "Strict"),
+            ][..],
+        ),
+        (
+            "sandbox.escape",
+            &[("allow", "Allow"), ("ask", "Ask me")][..],
+        ),
+        (
+            "approvals.card_check",
+            &[
+                ("tap", "Tap to approve"),
+                ("tap_and_check", "Verify it's you to approve"),
+            ][..],
+        ),
+        (
+            "bash.changed_files",
+            &[
+                ("off", "Off"),
+                ("list", "List of files"),
+                ("diff", "Changes"),
+            ][..],
+        ),
+        (
+            "bash.project_filters",
+            &[
+                ("always", "Always"),
+                ("trusted_only", "Trusted projects only"),
+            ][..],
+        ),
+        (
+            "shell.env_provider.kind",
+            &[
+                ("mise", "mise"),
+                ("direnv", "direnv"),
+                ("custom", "Your own command"),
+            ][..],
+        ),
+        (
+            "lsp.python",
+            &[("pyright", "Pyright"), ("ty", "ty"), ("auto", "Automatic")][..],
+        ),
+        ("memory", &[("lean", "Lean"), ("balanced", "Balanced")][..]),
+    ] {
+        let pointer = format!("/properties{}", page::pointer(path));
+        let node = served.pointer(&pointer).unwrap();
+        let expected: Vec<Value> = choices
+            .iter()
+            .map(|(value, title)| json!({"const": value, "title": title}))
+            .collect();
+        assert_eq!(node["oneOf"], Value::Array(expected), "{path}");
+        assert!(node.get("enum").is_none(), "{path}");
+        // Naming the choices keeps the accepted values and the default.
+        let editor_node = editor.pointer(&pointer).unwrap();
+        let values: Vec<_> = choices.iter().map(|(value, _)| json!(value)).collect();
+        assert_eq!(editor_node["enum"], Value::Array(values), "{path}");
+        if let Some(default) = editor_node.get("default") {
+            assert_eq!(node.get("default"), Some(default), "{path}");
+        }
+        let layer = |value: Value| {
+            path.rsplit('.')
+                .fold(value, |inner, key| json!({ (key): inner }))
+        };
+        for (value, _) in choices {
+            schema
+                .validate_layer(Layer::User, &layer(json!(value)), &context)
+                .unwrap_or_else(|error| panic!("{path} accepts {value}: {error:?}"));
+        }
+        let refused = schema
+            .validate_layer(Layer::User, &layer(json!("not a choice")), &context)
+            .unwrap_err();
+        assert_eq!(
+            refused.path,
+            format!("/{}", path.replace('.', "/")),
+            "{path}"
+        );
+        assert_eq!(refused.code, RefusalCode::ValueInvalid, "{path}");
     }
 }

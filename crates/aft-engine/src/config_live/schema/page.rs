@@ -1,0 +1,113 @@
+//! Text and layout that only the CortexKit Settings page uses. The editor
+//! schema the plugins ship keeps its own descriptions.
+
+/// Settings page descriptions that replace the editor schema's text. The page
+/// shows each default and the choice names itself, so this text leaves them out.
+pub(super) const DESCRIPTIONS: &[(&str, &str)] = &[
+    (
+        "format_on_edit",
+        "Format each file with its language's formatter after an agent edits it.",
+    ),
+    (
+        "type_checker_timeout_secs",
+        "Stop a type checker that runs longer than this many seconds.",
+    ),
+    (
+        "validate_on_edit",
+        "Check each file after an agent edits it. When this isn't set, AFT runs no extra check.",
+    ),
+    (
+        "indexes.callgraph",
+        "Build an index of which functions call which, for the call graph tool and search.",
+    ),
+    (
+        "github.shim",
+        "Give agent shell commands AFT's managed gh command, so GitHub commands follow your GitHub rules.",
+    ),
+    (
+        "github.read",
+        "Let agents read issues and pull requests through AFT. Turning on comment posting also turns this on.",
+    ),
+    (
+        "inspect.duplicates",
+        "Settings for the duplicate code check.",
+    ),
+    (
+        "lsp.servers",
+        "Add language servers of your own, each under a name you choose.",
+    ),
+    (
+        "lsp.python",
+        "Choose the Python language server. Automatic uses Pyright while ty is experimental.",
+    ),
+    (
+        "bash.rewrite",
+        "Run common commands such as cat, grep, find and ls through AFT's own tools, for faster and shorter output.",
+    ),
+    (
+        "bash.long_running_reminder_interval_ms",
+        "Remind the agent this often, in milliseconds, that a background command is still running.",
+    ),
+    (
+        "sandbox.profile.worker",
+        "Choose how strictly AFT limits shell commands in worker sessions.",
+    ),
+    (
+        "sandbox.profile.head",
+        "Choose how strictly AFT limits shell commands that a Fonso runs itself.",
+    ),
+    (
+        "file_access.outside_project",
+        "Choose whether AFT tools may use files outside the project, ask you first, or refuse. A saved approval can still allow access, and other safety checks still apply.",
+    ),
+    (
+        "sandbox.escape",
+        "Choose whether a Fonso needs your approval to run a command outside its sandbox. Workers always need approval.",
+    ),
+    (
+        "approvals.card_check",
+        "Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets.",
+    ),
+    (
+        "bash.project_filters",
+        "Choose whether Bash uses output filters from projects you have not trusted. This setting has no effect when Bash output compression is off.",
+    ),
+    (
+        "shell.env_provider.kind",
+        "Choose the program that loads the environment: mise, direnv (not on Windows) or your own command.",
+    ),
+    (
+        "bash.memory_limit_mib",
+        "Limit the total memory, in MiB, that local shell commands can use.",
+    ),
+    (
+        "lsp.diagnostics_on_edit",
+        "After each edit, wait for language servers to report errors in the file.",
+    ),
+    (
+        "shell.env_provider",
+        "Load each project's environment variables before shell commands run.",
+    ),
+    (
+        "semantic.backend",
+        "Choose the embedding provider for meaning search.",
+    ),
+    ("search.rerank.backend", "Choose the reranking provider."),
+    (
+        "search.rerank",
+        "Reorder the top search results with a ranking model.",
+    ),
+    (
+        "semantic.api_key",
+        "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference.",
+    ),
+    (
+        "search.rerank.api_key",
+        "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference.",
+    ),
+];
+
+/// The JSON pointer of a setting path such as `bash.rewrite`.
+pub(super) fn pointer(path: &str) -> String {
+    format!("/{}", path.replace('.', "/properties/"))
+}
