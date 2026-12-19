@@ -687,7 +687,13 @@ async fn grants_stalled_restore_keeps_other_routes_and_cancel_live() {
     }
     let mut wire = WireRestore::new().await;
     let stall = aft_base::bounded_io::stall_running_helper(&wire.target);
-    wire.call(100).await;
+    // Request 100 must still be running when the cancel arrives, so its
+    // deadline outlasts both reply waits below. With the fixture's 700 ms
+    // default, a loaded runner could time it out first and leave nothing to
+    // cancel.
+    let target = wire.target.join("probe.txt");
+    wire.call_tool_with_deadline(100, "read", json!({"path":target}), 60_000)
+        .await;
     stall.reached.recv_timeout(Duration::from_secs(30)).unwrap();
     wire.send(
         FrameType::Request,
