@@ -45,6 +45,8 @@ mod legacy_text;
 #[cfg(all(unix, feature = "test-hooks"))]
 #[path = "tool_provider_conformance/reply_custody.rs"]
 mod reply_custody;
+#[path = "tool_provider_conformance/runner_added_legacy.rs"]
+mod runner_added_legacy;
 #[path = "tool_provider_conformance/stop_session.rs"]
 mod stop_session;
 #[path = "tool_provider_conformance/text_override.rs"]
@@ -65,18 +67,26 @@ fn legacy_fixtures() -> Value {
 
 /// PowerShell is optional and `status` is no longer an agent tool. Each
 /// remaining row is the archived starting point for the exact reply comparison.
+/// Rows for [`RUNNER_ADDED_TOOLS`] come from the fixture's separate
+/// `runner_added` section.
 fn legacy_rows_for_catalog<'a>(
     fixtures: &'a Value,
     preset: &str,
     tools: &BTreeSet<String>,
 ) -> Vec<&'a Value> {
-    let rows = fixtures["presets"][preset].as_array().unwrap();
+    let added = fixtures["runner_added"]["presets"][preset].as_array();
+    let rows: Vec<&Value> = fixtures["presets"][preset]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(added.into_iter().flatten())
+        .collect();
     let powershell = tools.contains("powershell");
     assert!(
         !powershell || rows.iter().any(|row| row["tool"] == "powershell"),
         "live {preset} catalog advertises powershell, but no pre-flip powershell baseline is available"
     );
-    rows.iter()
+    rows.into_iter()
         .filter(|row| row["tool"] != "status" && (row["tool"] != "powershell" || powershell))
         .map(|row| {
             // Windows reports a directory write as ERROR_ACCESS_DENIED rather
@@ -384,11 +394,12 @@ fn legacy_mismatch_diagnostic_names_pointer_and_bounds_both_values() {
     assert!(legacy_mismatch_diagnostic(&expected, &expected).is_none());
 }
 
-/// Tools the runner now serves that have no frozen pre-flip baseline: the old
-/// runner never served them, because `disabled_tools` removed `outline` (in this
-/// harness's project config) and `delete` and `move` (by default). Their
-/// probes are not compared with the legacy oracle.
-const NO_PRE_FLIP_BASELINE: &[&str] = &["delete", "move", "outline"];
+/// Tools runners serve since runner sessions stopped applying `disabled_tools`.
+/// The pre-flip oracle never recorded them: the old runner had `outline`
+/// disabled by this harness's project config and `delete` and `move` by
+/// default. Their legacy replies live in the fixture's `runner_added`
+/// section, captured by `runner_added_legacy::capture_runner_added_legacy_replies`.
+const RUNNER_ADDED_TOOLS: &[&str] = &["delete", "move", "outline"];
 
 /// Schema-valid calls that either read state or fail before mutating it.
 fn result_probes() -> Vec<CallSpec> {
@@ -3838,9 +3849,7 @@ impl ToolProviderSubject for Subject {
             .expect("the subject's live catalog was fetched");
         result_probes()
             .into_iter()
-            .filter(|(name, _)| {
-                tools.contains(name) && !NO_PRE_FLIP_BASELINE.contains(&name.as_str())
-            })
+            .filter(|(name, _)| tools.contains(name))
             .collect()
     }
     fn legacy_reply(&self, tool: &str, arguments: &Value) -> Option<Value> {
