@@ -444,6 +444,7 @@ fn aft_rust_sources(root: &Path) -> Vec<PathBuf> {
         "aft-base",
         "aft-db",
         "aft-engine",
+        "aft-net",
         "aft-parse",
         "aft-subc",
         "aft-tools",
