@@ -147,6 +147,7 @@ pub(crate) struct Batch {
 /// Delete at most `limit` revoked authorities whose revocation was recorded at
 /// or before `cutoff_ms`, starting after `after` in incarnation order, in one
 /// immediate transaction.
+#[cfg(test)]
 pub(crate) fn delete_revoked_batch(
     conn: &mut Connection,
     after: &str,
