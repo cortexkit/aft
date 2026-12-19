@@ -1599,8 +1599,8 @@ fn config_settings_page_order_and_sections() {
             ]
         );
     }
-    // Only top-level settings are placed; nothing below them, and nothing in
-    // the harness map, carries either mark.
+    // Only top-level settings are placed; nothing below them, including the
+    // per-app overrides under the `harnesses` setting, carries either mark.
     fn marks(node: &Value, path: &str, found: &mut Vec<String>) {
         match node {
             Value::Object(map) => {
