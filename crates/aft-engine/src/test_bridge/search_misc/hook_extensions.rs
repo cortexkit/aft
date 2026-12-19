@@ -51,13 +51,6 @@ pub mod grep_executor {
         crate::grep_executor::timed_out_walk_sorts_for_test()
     }
 
-    pub fn with_fallback_walk_sort_metadata_delay_for_test<R>(
-        delay: Duration,
-        run: impl FnOnce() -> R,
-    ) -> R {
-        crate::grep_executor::with_fallback_walk_sort_metadata_delay_for_test(delay, run)
-    }
-
     pub fn note_fallback_walk_for_test() {
         crate::grep_executor::note_fallback_walk_for_test();
     }

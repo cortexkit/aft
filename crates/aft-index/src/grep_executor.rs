@@ -44,7 +44,6 @@ thread_local! {
     static WALK_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_FALLBACK_WALK_FILES) };
     static WALK_BUDGET: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::from_secs(10)) };
     static WALK_ENTRY_DELAY: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
-    static WALK_SORT_METADATA_DELAY: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     static WALK_DEADLINE_AFTER_MATCHES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     #[cfg(test)]
     static WALK_DEADLINE_AT_SORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -144,17 +143,6 @@ fn fallback_walk_entry_delay() -> Duration {
     }
 }
 
-fn fallback_walk_sort_metadata_delay() -> Duration {
-    #[cfg(any(test, feature = "test-support"))]
-    {
-        return WALK_SORT_METADATA_DELAY.with(std::cell::Cell::get);
-    }
-    #[cfg(not(any(test, feature = "test-support")))]
-    {
-        Duration::ZERO
-    }
-}
-
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn with_fallback_walk_budget_for_test<R>(budget: Duration, run: impl FnOnce() -> R) -> R {
@@ -215,22 +203,6 @@ static TIMED_OUT_WALK_SORTS: std::sync::atomic::AtomicUsize =
 #[doc(hidden)]
 pub fn timed_out_walk_sorts_for_test() -> usize {
     TIMED_OUT_WALK_SORTS.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn with_fallback_walk_sort_metadata_delay_for_test<R>(
-    delay: Duration,
-    run: impl FnOnce() -> R,
-) -> R {
-    struct Restore(Duration);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            WALK_SORT_METADATA_DELAY.with(|current| current.set(self.0));
-        }
-    }
-    let _restore = Restore(WALK_SORT_METADATA_DELAY.with(|current| current.replace(delay)));
-    run()
 }
 
 #[derive(Clone, Debug)]
@@ -2594,7 +2566,6 @@ fn bounded_fallback_walk_files_with_limits_target(
     let filter_root = filter_root.to_path_buf();
     let filters = filters.clone();
     let entry_delay = fallback_walk_entry_delay();
-    let sort_metadata_delay = fallback_walk_sort_metadata_delay();
     #[cfg(test)]
     let deadline_at_sort = WALK_DEADLINE_AT_SORT.replace(false);
     #[cfg(any(test, feature = "test-support"))]
@@ -2628,7 +2599,6 @@ fn bounded_fallback_walk_files_with_limits_target(
                 ignored_target,
                 ignore_ancestors,
                 entry_delay,
-                sort_metadata_delay,
                 #[cfg(test)]
                 deadline_at_sort,
                 #[cfg(any(test, feature = "test-support"))]
@@ -2674,7 +2644,6 @@ fn walk_files_unbounded(
     ignored_target: bool,
     ignore_ancestors: bool,
     entry_delay: Duration,
-    sort_metadata_delay: Duration,
     #[cfg(test)] deadline_at_sort: bool,
     #[cfg(any(test, feature = "test-support"))] deadline_after_matches: Option<usize>,
     progress: &crate::bounded_io::WalkProgress<FallbackWalkOutcome>,
@@ -2776,11 +2745,6 @@ fn walk_files_unbounded(
         #[cfg(test)]
         if deadline_at_sort {
             return Err(crate::bounded_io::walk_deadline_error_for_test());
-        }
-        if !sort_metadata_delay.is_zero() {
-            for _ in &files {
-                std::thread::sleep(sort_metadata_delay);
-            }
         }
         sort_walked_paths_by_mtime_desc(&mut files, filter_root);
     }
