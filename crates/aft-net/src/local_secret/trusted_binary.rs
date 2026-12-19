@@ -770,6 +770,19 @@ mod windows_confinement {
         // so an early path rejection cannot hide a broken AccessCheck.
         assert!(windows_refuse_writable(&std::fs::File::open(&file).unwrap(), false).is_err());
         let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32\\cmd.exe");
+        if token_is_elevated() {
+            // An elevated administrator token (hosted CI runners) can replace
+            // entries in the drive root, so every system binary is refused.
+            // That is the intended fail-closed result for elevated callers.
+            let refused = windows_verify_path(&cmd)
+                .err()
+                .expect("elevated token trusted cmd.exe");
+            assert_eq!(
+                refused.to_string(),
+                "binary is writable by the invoking token"
+            );
+            return;
+        }
         let trusted = windows_verify_path(&cmd).unwrap();
         assert_eq!(
             trusted.identity(),
@@ -784,5 +797,24 @@ mod windows_confinement {
             Program::Ssh
         )
         .is_ok());
+    }
+
+    fn token_is_elevated() -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION};
+        let token = super::super::windows_job::user_token().unwrap();
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut written = 0u32;
+        let ok = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut written,
+            )
+        };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+        elevation.TokenIsElevated != 0
     }
 }

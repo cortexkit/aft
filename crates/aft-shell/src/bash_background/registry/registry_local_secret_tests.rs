@@ -364,9 +364,10 @@ fn local_proxy_windows_all_tiers_receive_git_config_and_task_owned_runtime() {
         let release = dir.path().join("release");
         let quote = |path: &Path| path.display().to_string().replace('\'', "''");
         let command = format!("$facts = [pscustomobject]@{{ count=$env:GIT_CONFIG_COUNT; key0=$env:GIT_CONFIG_KEY_0; proxy=$env:GIT_CONFIG_VALUE_0; key1=$env:GIT_CONFIG_KEY_1; ca=$env:GIT_CONFIG_VALUE_1; key2=$env:GIT_CONFIG_KEY_2; helper=$env:GIT_CONFIG_VALUE_2; askpass=$env:GIT_ASKPASS; agent=$env:SSH_AUTH_SOCK; pid=$PID }}; [IO.File]::WriteAllText('{}', ($facts | ConvertTo-Json -Compress)); while (!(Test-Path -LiteralPath '{}')) {{ Start-Sleep -Milliseconds 20 }}", quote(&marker), quote(&release));
+        let host = matches!(plan, SpawnPlan::Host { .. });
         let registry = BgTaskRegistry::default();
         let _call = super::super::secrets::local_call_scope(Some(call.clone()));
-        let id = registry
+        let spawned = registry
             .spawn_with_shell_in_slot_typed(
                 plan,
                 &command,
@@ -383,8 +384,15 @@ fn local_proxy_windows_all_tiers_receive_git_config_and_task_owned_runtime() {
                 false,
                 Some(dir.path().into()),
                 false,
-            )
-            .unwrap();
+            );
+        if host {
+            // Windows runs approved host commands only through the verified
+            // supervisor plan, so a bare host plan is refused before anything
+            // starts, and the local secret proxy prepared for it is released.
+            assert_host_plan_refused(spawned, &registry);
+            continue;
+        }
+        let id = spawned.unwrap();
         let facts: serde_json::Value = serde_json::from_str(
             &wait_for_windows_confinement_file(&marker, &registry, &id, "git environment"),
         )
@@ -444,6 +452,17 @@ fn local_proxy_windows_all_tiers_receive_git_config_and_task_owned_runtime() {
         assert!(!bundle.exists());
         wait_for_windows_confinement_job_release(&task, "git exit");
     }
+}
+
+#[cfg(windows)]
+fn assert_host_plan_refused(spawned: Result<String, RegistryError>, registry: &BgTaskRegistry) {
+    match spawned {
+        Err(RegistryError::Operation(message)) => {
+            assert_eq!(message, crate::sandbox_spawn::sandbox_escape::UNAVAILABLE)
+        }
+        other => panic!("host plan was not refused: {other:?}"),
+    }
+    assert!(registry.inner.secret_proxies.lock().unwrap().is_empty());
 }
 
 #[cfg(windows)]
@@ -556,9 +575,10 @@ fn windows_confinement_first_child_inherits_call_job_for_all_supported_tiers() {
         let release = dir.path().join("release");
         let quote = |path: &Path| path.display().to_string().replace('\'', "''");
         let command = format!("$child = Start-Process powershell.exe -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden; [IO.File]::WriteAllText('{}', [string]$child.Id); while (!(Test-Path -LiteralPath '{}')) {{ Start-Sleep -Milliseconds 20 }}; Stop-Process -Id $child.Id -Force", quote(&pid_file), quote(&release));
+        let host = matches!(plan, SpawnPlan::Host { .. });
         let registry = BgTaskRegistry::default();
         let _call = super::super::secrets::local_call_scope(Some(local_proxy_test_call()));
-        let task_id = registry
+        let spawned = registry
             .spawn_with_shell_in_slot_typed(
                 plan,
                 &command,
@@ -577,8 +597,15 @@ fn windows_confinement_first_child_inherits_call_job_for_all_supported_tiers() {
                 false,
                 Some(dir.path().into()),
                 false,
-            )
-            .unwrap();
+            );
+        if host {
+            // Windows runs approved host commands only through the verified
+            // supervisor plan, so a bare host plan is refused before anything
+            // starts, and the local secret proxy prepared for it is released.
+            assert_host_plan_refused(spawned, &registry);
+            continue;
+        }
+        let task_id = spawned.unwrap();
         let child_pid: u32 =
             wait_for_windows_confinement_file(&pid_file, &registry, &task_id, &case)
                 .trim()
