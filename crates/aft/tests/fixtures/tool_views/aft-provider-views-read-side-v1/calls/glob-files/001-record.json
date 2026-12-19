@@ -1,0 +1,1 @@
+{"arguments":{"body":{"coverage":"complete","durationMs":2,"folder":".","outcome":"success","pattern":"**/*.rs","shownNames":1,"totalNames":1},"call_key":"glob-files","kind":"record","runner":{"kind":"reserved","module_id":"broca"},"schema_pin":"tp2:glob:f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659:1"},"name":"display.write"}

@@ -1,0 +1,1 @@
+{"arguments":{"body":{"durationMs":0,"outcome":"error","reason":"invalid_range"},"call_key":"read-failed","kind":"record","runner":{"kind":"reserved","module_id":"broca"},"schema_pin":"tp2:read:0da9a959f3b60fb7c692d98564ebf8b4733370abdf713150f07b46afecca2cfe:1"},"name":"display.write"}

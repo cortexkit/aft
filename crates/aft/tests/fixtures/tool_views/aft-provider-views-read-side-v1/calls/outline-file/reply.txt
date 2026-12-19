@@ -1,0 +1,4 @@
+display.rs
+  fn publish() {} 1:1
+  fn emit() {} 2:2
+  fn retire() {} 3:3

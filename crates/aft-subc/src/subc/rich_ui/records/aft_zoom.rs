@@ -12,6 +12,7 @@ pub(super) fn schema() -> RecordSchema {
             ("path", FieldKind::ProjectPath),
             ("targetCount", FieldKind::Integer),
             ("symbols", FieldKind::Label),
+            ("symbolCount", FieldKind::Integer),
             ("coverage", FieldKind::Code),
             ("cutReasons", FieldKind::Code),
         ]
@@ -30,6 +31,9 @@ pub(super) fn build(input: Build<'_>) -> Option<Value> {
         body.insert("reason".into(), json!("consent"));
     }
     body.insert("targetCount".into(), json!(facts.target_count));
+    if facts.symbol_count != 0 {
+        body.insert("symbolCount".into(), json!(facts.symbol_count));
+    }
     if let Some(path) = facts.project_path.as_deref().and_then(|path| {
         fields::project_relative(fields::Target::Local(Path::new(path)), input.root)
     }) {
@@ -496,6 +500,7 @@ mod tests {
             assert_eq!(record["targetCount"], 3);
             assert_eq!(record["coverage"], "incomplete");
             assert_eq!(record["symbols"], json!(["alpha", "beta", "missing"]));
+            assert_eq!(record["symbolCount"], 3);
             assert!(record.get("path").is_none());
             let entries = detail["targets"].as_array().unwrap();
             assert_eq!(entries.len(), 3);

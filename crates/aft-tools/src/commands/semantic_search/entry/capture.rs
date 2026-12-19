@@ -84,12 +84,18 @@ pub struct SearchFacts {
 
 pub(super) fn finished(response: &Response, root: Option<&Path>, slot: &capture::Slot) {
     let root = root.unwrap_or_else(|| Path::new(""));
-    let facts = SNIPPETS.with_borrow(|snippets| {
-        SearchFacts::from_rendered_response(response, root, slot.detail_limit(), snippets.as_ref())
+    slot.store_with("search", || {
+        SNIPPETS
+            .with_borrow(|snippets| {
+                SearchFacts::from_rendered_response(
+                    response,
+                    root,
+                    slot.detail_limit(),
+                    snippets.as_ref(),
+                )
+            })
+            .map(capture::Facts::Search)
     });
-    if let Some(facts) = facts {
-        slot.store(capture::Facts::Search(facts));
-    }
 }
 
 impl SearchFacts {

@@ -1,0 +1,7 @@
+{
+  "tool": "bash_kill",
+  "isError": false,
+  "title": "Wait for a task whose outcome is unknown",
+  "second": null,
+  "ended": "Not stopped"
+}

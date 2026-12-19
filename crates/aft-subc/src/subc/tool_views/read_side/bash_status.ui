@@ -1,0 +1,9 @@
+export const title = (view.completion.description ?? view.record.description) ?? (view.completion.taskId ?? view.record.taskId) ?? input.taskId ?? ""
+
+export const state = (view.completion.state ?? view.record.state)
+
+export const code = (view.completion.exitCode ?? view.record.exitCode)
+
+export const ended = state == "running" || state == "starting" || state == "killing" ? $W{running} : state == "killed" ? $W{stopped} : code != null ? $W{exit} + " " + Text(code) : state == "timed_out" ? $W{stopped} : state == "failed" || state == "fate_unknown" ? $W{failed} : null
+
+export const warn = code != null && code != 0 && state != "killed"

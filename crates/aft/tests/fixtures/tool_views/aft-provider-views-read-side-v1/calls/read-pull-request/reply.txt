@@ -1,0 +1,17 @@
+# Pull request #1966: Synthetic discussion for the read-side samples
+
+Repository: cortexkit/aft
+State: open
+Review thread state couldn't be read; unresolved threads may still block the merge.
+
+## Body
+
+Synthetic body text.
+
+
+## Comments
+
+1 earlier comments omitted
+
+Discussion drill-down: pr://cortexkit/aft/1966/comments/<sel> (for example 3, 3-5, 3,7, or -1).
+

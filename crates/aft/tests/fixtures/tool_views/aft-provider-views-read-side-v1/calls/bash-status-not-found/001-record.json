@@ -1,0 +1,1 @@
+{"arguments":{"body":{"durationMs":1,"outcome":"error","reason":"task_not_found"},"call_key":"bash-status-not-found","kind":"record","runner":{"kind":"reserved","module_id":"broca"},"schema_pin":"tp2:bash_status:d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c:1"},"name":"display.write"}

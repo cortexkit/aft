@@ -18,7 +18,6 @@ use serde_json::{json, Value};
 use subc_protocol::Principal;
 
 pub(crate) mod bash_tail;
-#[cfg(any(test, all(unix, feature = "test-hooks")))]
 mod capture;
 pub(super) mod counters;
 mod diagnostics;
@@ -88,8 +87,7 @@ pub(crate) struct Capture {
     held_at: Option<Instant>,
     held_ms: Option<u64>,
     consent_denied: bool,
-    #[cfg(any(test, all(unix, feature = "test-hooks")))]
-    test_record: Option<capture::TestRecord>,
+    read_side: Option<capture::ReadSideRecord>,
     record_sent: bool,
     launch_admitted: bool,
     deferred_persisted: bool,
@@ -235,14 +233,16 @@ fn register_in(
         }
         return;
     }
-    #[cfg(any(test, all(unix, feature = "test-hooks")))]
-    let test_entry = capture::resolve_on_registration(&call.name);
-    let shipped_tool = matches!(
-        call.name.as_str(),
-        "bash" | "edit" | "write" | "patch" | "apply_patch"
-    );
-    #[cfg(any(test, all(unix, feature = "test-hooks")))]
-    let shipped_tool = shipped_tool || test_entry.is_some();
+    let candidate_pin = match &call.origin {
+        Some(origin) => origin.schema_pin.as_deref(),
+        None => call.schema_pin.as_deref(),
+    };
+    let read_side = capture::resolve_on_registration(&call.name, candidate_pin);
+    let shipped_tool = read_side.is_some()
+        || matches!(
+            call.name.as_str(),
+            "bash" | "edit" | "write" | "patch" | "apply_patch"
+        );
     if !shipped_tool {
         count(RegisterUnsupportedTool);
         return;
@@ -294,14 +294,8 @@ fn register_in(
         count(RegisterInvalidPin);
         return;
     }
-    #[cfg(not(any(test, all(unix, feature = "test-hooks"))))]
-    let known_view = crate::subc::tool_views::view(&schema_pin).is_some();
-    #[cfg(any(test, all(unix, feature = "test-hooks")))]
-    let known_view = if test_entry.is_some() {
-        schema_pin == test_record_pin(&call.name)
-    } else {
-        crate::subc::tool_views::view(&schema_pin).is_some()
-    };
+    // A read-side producer was admitted for this exact pin above.
+    let known_view = read_side.is_some() || crate::subc::tool_views::view(&schema_pin).is_some();
     if !known_view {
         count(RegisterUnknownView);
         return;
@@ -311,6 +305,8 @@ fn register_in(
         call_key,
         schema_pin,
     };
+    // Only test-pin calls publish a detail next to the read-side record.
+    let keeps_detail = capture::is_test_pin(&call.name, &identity.schema_pin);
     if let Ok(mut calls) = registry.lock() {
         calls.retain(|_, capture| capture.try_lock().map_or(true, |capture| !capture.finished));
         if calls.len() >= 64 {
@@ -338,9 +334,9 @@ fn register_in(
                 held_at: None,
                 held_ms: None,
                 consent_denied: false,
-                #[cfg(any(test, all(unix, feature = "test-hooks")))]
-                test_record: test_entry
-                    .map(|entry| capture::TestRecord::new(entry, &call.arguments)),
+                read_side: read_side.map(|entry| {
+                    capture::ReadSideRecord::new(entry, &call.arguments, keeps_detail)
+                }),
                 record_sent: false,
                 launch_admitted: false,
                 deferred_persisted: false,
@@ -374,28 +370,24 @@ impl Drop for Guard {
 
 pub(crate) struct ActiveCall {
     _display: Guard,
-    #[cfg(any(test, all(unix, feature = "test-hooks")))]
     _tool_facts: aft_tools::capture::Guard,
 }
 
 pub(crate) fn enter(key_value: Option<&crate::db::call_ledger::Key>) -> ActiveCall {
     crate::subc::lower_hooks::register();
     let capture = key_value.and_then(|key_value| CALLS.lock().ok()?.get(&key(key_value)).cloned());
-    #[cfg(any(test, all(unix, feature = "test-hooks")))]
     let mut facts = None;
     if let Some(capture) = &capture {
         if let Ok(mut capture) = capture.lock() {
             capture.began.get_or_insert_with(Instant::now);
             end_person_wait(&mut capture);
-            #[cfg(any(test, all(unix, feature = "test-hooks")))]
-            if let Some(test_record) = &capture.test_record {
-                facts = Some(test_record.facts.clone());
+            if let Some(read_side) = &capture.read_side {
+                facts = Some(read_side.facts.clone());
             }
         }
     }
     ActiveCall {
         _display: Guard(ACTIVE.with(|slot| slot.replace(capture))),
-        #[cfg(any(test, all(unix, feature = "test-hooks")))]
         _tool_facts: aft_tools::capture::enter(facts),
     }
 }
@@ -706,17 +698,12 @@ fn emit(capture: &Capture, kind: DisplayKind, body: Value) -> bool {
 }
 
 fn emit_batch(capture: &Capture, mut snapshots: Vec<(DisplayKind, Value)>) -> bool {
-    #[cfg(any(test, all(unix, feature = "test-hooks")))]
-    let test_schema = capture
-        .test_record
+    let read_side_schema = capture
+        .read_side
         .as_ref()
-        .map(capture::TestRecord::schema);
-    #[cfg(any(test, all(unix, feature = "test-hooks")))]
-    let test_schema = test_schema.as_ref();
-    #[cfg(not(any(test, all(unix, feature = "test-hooks"))))]
-    let test_schema = None;
+        .map(capture::ReadSideRecord::schema);
     let shipped_view;
-    let schema = if let Some(schema) = test_schema {
+    let schema = if let Some(schema) = read_side_schema.as_ref() {
         schema
     } else {
         let Some(view) = crate::subc::tool_views::view(&capture.identity.schema_pin) else {
@@ -776,7 +763,8 @@ fn emit_batch(capture: &Capture, mut snapshots: Vec<(DisplayKind, Value)>) -> bo
         }
         return true;
     }
-    if capture.uses_test_record() {
+    if capture.uses_read_side() && capture::is_test_pin(&capture.tool, &capture.identity.schema_pin)
+    {
         count(EmitNoSender);
         return false;
     }
@@ -966,7 +954,7 @@ fn publish_reply(capture: &mut Capture, held: bool, error: bool, reason: Option<
                     None,
                 )
             })
-    } else if capture.uses_test_record() {
+    } else if capture.uses_read_side() {
         (
             json!({"outcome": if error { "error" } else { "success" }}),
             None,
@@ -1022,14 +1010,27 @@ fn publish_reply(capture: &mut Capture, held: bool, error: bool, reason: Option<
             "failed"
         });
     }
-    #[cfg(any(test, all(unix, feature = "test-hooks")))]
-    let detail = if let Some(test_record) = &capture.test_record {
-        test_record.build(
+    let detail = if let Some(read_side) = &capture.read_side {
+        match read_side.build(
             &mut body,
             &capture.root,
             error,
             completion && capture.consent_denied,
-        )
+        ) {
+            Ok(detail) => detail,
+            Err(()) => {
+                // The tool reply is already settled. Drop this call's record
+                // rather than publish one a failed producer may have left half
+                // written.
+                count(ReadSideBuildFailed);
+                log::warn!(
+                    "tool display dropped a record stage=read_side_build tool={}",
+                    capture.tool
+                );
+                capture.finished = true;
+                return;
+            }
+        }
     } else {
         detail
     };
@@ -1402,11 +1403,8 @@ fn bash_reply_persisted_in(registry: &Captures, display: &TaskDisplay) {
 }
 
 impl Capture {
-    fn uses_test_record(&self) -> bool {
-        #[cfg(any(test, all(unix, feature = "test-hooks")))]
-        return self.test_record.is_some();
-        #[cfg(not(any(test, all(unix, feature = "test-hooks"))))]
-        false
+    fn uses_read_side(&self) -> bool {
+        self.read_side.is_some()
     }
 
     fn can_retire(&self) -> bool {
@@ -1516,8 +1514,7 @@ pub(crate) fn bash_terminal(
             held_at: None,
             held_ms: display.held_ms,
             consent_denied: false,
-            #[cfg(any(test, all(unix, feature = "test-hooks")))]
-            test_record: None,
+            read_side: None,
             record_sent: true,
             launch_admitted: true,
             deferred_persisted: true,
@@ -1725,7 +1722,7 @@ pub(crate) fn handler_ready(
                     .processing_ms
                     .saturating_add(began.elapsed().as_millis() as u64);
             }
-            if !capture.uses_test_record()
+            if !capture.uses_read_side()
                 && capture.tool != "bash"
                 && capture.file_snapshot.is_none()
             {

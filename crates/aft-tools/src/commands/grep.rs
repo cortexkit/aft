@@ -594,13 +594,15 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             .flatten()
             .filter(|root| !root.is_external)
             .map(|root| root.search_root.clone());
-        slot.store(crate::capture::Facts::Grep(page.finish(
-            folder,
-            offset,
-            &result,
-            &output,
-            response.data["complete"].as_bool() == Some(true),
-        )));
+        slot.store_with("grep", || {
+            Some(crate::capture::Facts::Grep(page.finish(
+                folder,
+                offset,
+                &result,
+                &output,
+                response.data["complete"].as_bool() == Some(true),
+            )))
+        });
     }
     response
 }

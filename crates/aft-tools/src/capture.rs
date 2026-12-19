@@ -43,6 +43,17 @@ impl Slot {
         *self.facts.lock() = Some(facts);
     }
 
+    /// Stores the facts `build` returns. Display facts are optional: a builder
+    /// that panics leaves the slot empty, so the call publishes no record and
+    /// its reply is unchanged.
+    pub fn store_with(&self, tool: &'static str, build: impl FnOnce() -> Option<Facts>) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)) {
+            Ok(Some(facts)) => self.store(facts),
+            Ok(None) => {}
+            Err(_) => log::warn!("tool display facts dropped tool={tool}"),
+        }
+    }
+
     pub fn take(&self) -> Option<Facts> {
         self.facts.lock().take()
     }
@@ -89,6 +100,13 @@ mod tests {
             assert!(Arc::ptr_eq(&current().unwrap().facts, &slot.facts));
         }
         assert!(current().is_none());
+        assert!(slot.take().is_none());
+    }
+
+    #[test]
+    fn capture_panicking_builder_leaves_the_slot_empty_without_unwinding() {
+        let slot = Slot::new(64);
+        slot.store_with("read", || panic!("display facts builder failed"));
         assert!(slot.take().is_none());
     }
 }

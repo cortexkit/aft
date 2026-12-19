@@ -1,0 +1,7 @@
+{
+  "tool": "glob",
+  "isError": false,
+  "title": "**/*.rs",
+  "second": null,
+  "ended": "1 file"
+}

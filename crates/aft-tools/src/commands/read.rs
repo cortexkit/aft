@@ -1224,6 +1224,38 @@ pub(crate) fn github_read_engine(ctx: &AppContext) -> Arc<GithubReadEngine> {
     engine
 }
 
+/// Serves `document` for every GitHub read made through `ctx`'s storage, in
+/// place of the `gh` CLI. For daemon tests that record GitHub reads.
+#[cfg(feature = "test-support")]
+pub fn serve_github_document_for_test(
+    ctx: &AppContext,
+    document: crate::github_read::GithubDocument,
+) {
+    struct Fixed(crate::github_read::GithubDocument);
+    impl crate::github_read::GithubFetcher for Fixed {
+        fn fetch(
+            &self,
+            _: &crate::github_read::GithubFetchRequest,
+        ) -> Result<crate::github_read::GithubDocument, crate::github_read::GithubReadError>
+        {
+            Ok(self.0.clone())
+        }
+    }
+    let database_path = ctx.storage_dir().join("aft.db");
+    GITHUB_READ_ENGINES
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(
+            database_path.clone(),
+            Arc::new(GithubReadEngine::new(
+                sqlite_cache_store(database_path),
+                Arc::new(Fixed(document)),
+                Arc::new(ReqwestGithubImageDownloader),
+                Arc::new(SystemGithubReadClock),
+            )),
+        );
+}
+
 fn github_read_selector(req: &RawRequest) -> (GithubReadSelector, usize) {
     let start_line = req
         .params
