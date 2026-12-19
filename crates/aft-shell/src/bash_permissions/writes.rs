@@ -839,6 +839,7 @@ fn command_writes(
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn literal_write_targets(
     command: &str,
     cwd: &Path,
@@ -847,7 +848,7 @@ pub(crate) fn literal_write_targets(
     runon_targets(command, cwd, cwd, known_directory)
 }
 
-/// [`literal_write_targets`] of a command that starts in `cwd` within the
+/// The literal write targets of a command that starts in `cwd` within the
 /// checkout `root`. This also checks commands whose folder the scan can't
 /// settle, such as those after `cd "$X"`, or after a `cd` that a command
 /// before it may have made fail. Their relative paths resolve against each
