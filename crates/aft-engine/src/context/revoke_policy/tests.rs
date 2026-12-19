@@ -33,7 +33,7 @@ impl Fixture {
         };
         let conn = crate::db::open(&storage.join("aft.db")).unwrap();
         store::register_scope(&conn, &scope, None, &ctx.config()).unwrap();
-        ctx.set_db(Arc::new(std::sync::Mutex::new(conn)));
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(conn)));
         Self {
             _temp: tmp,
             ctx,

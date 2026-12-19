@@ -997,7 +997,7 @@ fn saved_policy_fixture() -> (Fixture, tempfile::TempDir, Arc<AppContext>) {
             ..Default::default()
         },
     );
-    ctx.set_db(Arc::new(std::sync::Mutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&storage.path().join("aft.db")).unwrap(),
     )));
     (f, storage, Arc::new(ctx))

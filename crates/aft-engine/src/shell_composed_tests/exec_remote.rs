@@ -64,7 +64,7 @@ fn refused_sibling_message(error: SiblingValidationError) -> String {
 #[test]
 fn siblings_busy_grant_store_preserves_read_error_instead_of_missing_grant_refusal() {
     use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::sync::{mpsc, Arc};
     use std::time::{Duration, Instant};
 
     let root = tempfile::tempdir().unwrap();
@@ -80,7 +80,7 @@ fn siblings_busy_grant_store_preserves_read_error_instead_of_missing_grant_refus
             ..Default::default()
         },
     );
-    let db = Arc::new(Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&storage.path().join("aft.db")).unwrap(),
     ));
     ctx.set_db(db.clone());

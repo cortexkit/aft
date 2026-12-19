@@ -3,7 +3,7 @@
 use super::*;
 use crate::db::{call_ledger as ledger, remote_audit_rows as audit};
 
-pub(super) type Db = Arc<StdMutex<crate::db::TrackedConnection>>;
+pub(super) type Db = Arc<crate::db::DbMutex>;
 
 #[derive(Clone)]
 pub(super) struct Record {

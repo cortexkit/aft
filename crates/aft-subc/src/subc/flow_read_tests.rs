@@ -349,7 +349,7 @@ async fn flow_read_daemon_parent_confirmation() {
         Box::new(crate::parser::TreeSitterProvider::new()),
         config,
     ));
-    ctx.set_db(Arc::new(StdMutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&ctx.storage_dir().join("aft.db")).unwrap(),
     )));
     access_grants::register(&parent, &ctx).unwrap();
@@ -708,7 +708,7 @@ fn flow_read_head_stamp_bind_preserves_scope_state() {
             seed: &|carrier, ctx| {
                 let scope = access_grants::scope_key(&head);
                 assert_eq!(scope, access_grants::scope_key(carrier));
-                ctx.set_db(Arc::new(StdMutex::new(
+                ctx.set_db(Arc::new(crate::db::DbMutex::new(
                     crate::db::open(&ctx.storage_dir().join("aft.db")).unwrap(),
                 )));
                 access_grants::register(&head, ctx).unwrap();
@@ -770,7 +770,7 @@ fn flow_read_parent_root_and_grants() {
     config.project_root = Some(root.clone());
     config.storage_dir = Some(dir.path().join("store"));
     let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
-    ctx.set_db(Arc::new(StdMutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&ctx.storage_dir().join("aft.db")).unwrap(),
     )));
     access_grants::register(&head, &ctx).unwrap();
@@ -833,7 +833,7 @@ fn flow_read_parent_floor_from_stored_policy() {
         Box::new(crate::parser::TreeSitterProvider::new()),
         config.clone(),
     );
-    let db = Arc::new(StdMutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&head_ctx.storage_dir().join("aft.db")).unwrap(),
     ));
     head_ctx.set_db(db.clone());
@@ -910,7 +910,7 @@ fn read_fixture() -> (
         Box::new(crate::parser::TreeSitterProvider::new()),
         config,
     ));
-    ctx.set_db(Arc::new(StdMutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&ctx.storage_dir().join("aft.db")).unwrap(),
     )));
     access_grants::register(&parent, &ctx).unwrap();
@@ -1470,7 +1470,7 @@ async fn flow_read_waits_for_parent_database_and_scope_registration() {
     let mut output = start_live_read(&executor, &parent, child, Duration::from_secs(10)).await;
     assert_still_waiting(&mut output, Duration::from_millis(300)).await;
 
-    ctx.set_db(Arc::new(StdMutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&ctx.storage_dir().join("aft.db")).unwrap(),
     )));
     ctx.finish_database_runtime(Ok(()));
@@ -1496,7 +1496,7 @@ async fn flow_read_waits_for_parent_database_and_scope_registration() {
 async fn flow_read_refuses_after_bound_when_parent_never_registers() {
     let bound = Duration::from_millis(400);
     let (_dir, ctx, executor, parent, child) = unregistered_parent();
-    ctx.set_db(Arc::new(StdMutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&ctx.storage_dir().join("aft.db")).unwrap(),
     )));
     ctx.finish_database_runtime(Ok(()));

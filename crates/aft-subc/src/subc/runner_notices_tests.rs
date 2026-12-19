@@ -2714,7 +2714,7 @@ fn runner_notices_consumed_terminal_result_suppresses_stale_completion_frame() {
 
 struct HeldCompletion {
     task: Completion,
-    db: Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
+    db: Arc<crate::db::DbMutex>,
     key: crate::db::call_ledger::Key,
 }
 
@@ -2723,7 +2723,7 @@ impl HeldCompletion {
         crate::subc::lower_hooks::register();
         use crate::db::call_ledger as ledger;
         let task = Completion::new_runner(id, 0, "reserved:thalamus-harness", "opencode2");
-        let db = Arc::new(std::sync::Mutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&task.storage.path().join("aft.db")).unwrap(),
         ));
         task.registry.set_harness(crate::harness::Harness::Runner);

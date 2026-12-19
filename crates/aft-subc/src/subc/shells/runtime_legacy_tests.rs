@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) fn collect_legacy(
     executor: &Executor,
-    db: Option<&std::sync::Mutex<crate::db::TrackedConnection>>,
+    db: Option<&crate::db::DbMutex>,
     include_rows: bool,
     previous: DbFacts,
     revision: u64,

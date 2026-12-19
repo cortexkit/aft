@@ -35,11 +35,11 @@ use crate::executor::Executor;
 use crate::late_result_bus::grant_revokes::{self, Outcome};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use subc_protocol::{error_codes, ErrorBody, Frame, FrameType, Principal};
 use tokio_util::sync::CancellationToken;
 
-type GrantDb = Mutex<crate::db::TrackedConnection>;
+type GrantDb = crate::db::DbMutex;
 
 struct DesktopConfirmation {
     control: Arc<DaemonControl>,
@@ -641,7 +641,7 @@ pub fn answer(
 }
 
 pub fn apply_revoke(
-    db: &std::sync::Mutex<crate::db::TrackedConnection>,
+    db: &crate::db::DbMutex,
     id: &str,
     requested_at_ms: Option<i64>,
     stop: impl FnOnce(RevokedGrant<'_>) -> usize,

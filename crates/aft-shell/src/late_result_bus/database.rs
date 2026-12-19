@@ -1,10 +1,10 @@
+use aft_db::db::DbGuard;
+use aft_db::db::DbMutex;
 use aft_db::db::TrackedConnection;
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::TryLockError;
 
 #[doc(hidden)]
-pub fn try_ledger(
-    db: &Mutex<TrackedConnection>,
-) -> Result<MutexGuard<'_, TrackedConnection>, &'static str> {
+pub fn try_ledger(db: &DbMutex) -> Result<DbGuard<'_>, &'static str> {
     db.try_lock().map_err(|error| match error {
         TryLockError::WouldBlock => "bus_ledger_busy",
         TryLockError::Poisoned(_) => "bus_ledger_read",

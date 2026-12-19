@@ -67,7 +67,7 @@ pub trait GithubReadCacheStore: Send + Sync {
 }
 
 /// The context's long-lived `aft.db` connection.
-pub type SharedConnection = Arc<std::sync::Mutex<crate::db::TrackedConnection>>;
+pub type SharedConnection = Arc<crate::db::DbMutex>;
 
 /// `aft.db` implementation of the GitHub read cache seam.
 ///
@@ -80,7 +80,7 @@ pub struct SqliteGithubReadCacheStore {
     database_path: PathBuf,
     /// Weak, so the store never keeps a connection open after the context
     /// has let it go.
-    resident: Mutex<std::sync::Weak<std::sync::Mutex<crate::db::TrackedConnection>>>,
+    resident: Mutex<std::sync::Weak<crate::db::DbMutex>>,
     /// Resident connection address and whether its cache has gap metadata.
     /// Cleared if a cache statement fails so the next operation checks again.
     schema_ready_on: Mutex<Option<(usize, bool)>>,

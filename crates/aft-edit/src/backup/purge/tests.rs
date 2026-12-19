@@ -9,14 +9,14 @@ const S2: &str = "purge-session-two";
 struct Fixture {
     project: tempfile::TempDir,
     storage: tempfile::TempDir,
-    db: Arc<Mutex<TrackedConnection>>,
+    db: Arc<crate::db::DbMutex>,
 }
 
 impl Fixture {
     fn new() -> Self {
         let project = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
-        let db = Arc::new(Mutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.path().join("aft.db")).unwrap(),
         ));
         Self {

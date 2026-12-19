@@ -2,7 +2,7 @@
 //! away from tool calls.
 use super::super::scope_watch::{Coverage, Key};
 use super::super::{readiness, scope_describe, DispatchPathMetrics, Executor};
-use crate::db::{access_grants as store, TrackedConnection};
+use crate::db::{access_grants as store, DbMutex};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,7 +10,7 @@ use subc_protocol::{scope::ScopeStamp, session::ModuleControlResponseToModule};
 
 pub const PER_TICK: usize = 4;
 const INTERVAL: Duration = Duration::from_secs(5);
-pub type Db = Arc<Mutex<TrackedConnection>>;
+pub type Db = Arc<DbMutex>;
 
 #[derive(Default)]
 pub struct Stats {

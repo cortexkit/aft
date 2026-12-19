@@ -209,7 +209,7 @@ mod tests {
         let mut sink = RoutedTestSink::observe(&key);
         let ctx = test_support::inspect_context(root.as_path());
         let storage = tempfile::tempdir().unwrap();
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.path().join("aft.db")).unwrap(),
         )));
         let executor = Arc::new(Executor::new());

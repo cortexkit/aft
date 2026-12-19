@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use super::copy_session::plan::Plan;
 use super::participant::{ResolvedSession, SessionStores};
@@ -17,7 +17,7 @@ pub struct NativeStores {
     pub storage_root: PathBuf,
     pub registry: Arc<dyn ProjectRegistry>,
     /// Supplied by the process that owns aft.db; this adapter never opens it.
-    pub database: Option<Arc<Mutex<crate::db::TrackedConnection>>>,
+    pub database: Option<Arc<crate::db::DbMutex>>,
 }
 
 impl NativeStores {

@@ -804,7 +804,7 @@ pub(super) fn consent_head_snapshot(
 /// such a concurrent change, so the loop ends once the stored policy stops
 /// changing.
 pub(super) fn resolve_unlocked<S: PartialEq, R, T, E>(
-    db: &std::sync::Mutex<crate::db::TrackedConnection>,
+    db: &crate::db::DbMutex,
     read: impl Fn(&rusqlite::Connection) -> Result<S, E>,
     resolve: impl Fn(&S) -> R,
     commit: impl FnOnce(&rusqlite::Connection, R) -> Result<T, E>,

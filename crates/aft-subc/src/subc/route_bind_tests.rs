@@ -39,7 +39,7 @@ fn channel_zero_health_response_does_not_wait_for_bash_background_db() {
     let executor = Arc::new(Executor::new());
     let ctx = test_ctx();
     ctx.set_harness(crate::harness::Harness::Opencode);
-    let db = Arc::new(StdMutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("health.db")).expect("open health test DB"),
     ));
     ctx.bash_background().set_db_pool(Arc::clone(&db));

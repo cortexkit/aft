@@ -131,7 +131,7 @@ pub fn grant_sibling_read(
         },
     )
     .unwrap();
-    ctx.set_db(std::sync::Arc::new(std::sync::Mutex::new(conn)));
+    ctx.set_db(std::sync::Arc::new(crate::db::DbMutex::new(conn)));
     (storage, crate::access_policy::scope_guard(Some(scope)))
 }
 

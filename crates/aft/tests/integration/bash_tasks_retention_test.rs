@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use aft::bash_background::persistence::retention::{
@@ -202,7 +202,7 @@ fn retention_sweep_drains_backlog_in_bounded_transactions() {
             true,
         );
     }
-    let db = Arc::new(Mutex::new(conn));
+    let db = Arc::new(aft::db::DbMutex::new(conn));
 
     let RetentionSweepOutcome::Completed(sweep) =
         prune_retention_sweep(&db, NOW_MS, Some(&[])).expect("retention sweep")
@@ -231,7 +231,7 @@ fn retention_steady_state_keeps_single_batch_ceiling_without_backlog() {
             true,
         );
     }
-    let db = Arc::new(Mutex::new(conn));
+    let db = Arc::new(aft::db::DbMutex::new(conn));
 
     let RetentionSweepOutcome::Completed(sweep) =
         prune_retention_sweep(&db, NOW_MS, Some(&[])).expect("retention sweep")
@@ -265,7 +265,7 @@ fn retention_catch_up_never_deletes_a_row_for_a_live_pid() {
             true,
         );
     }
-    let db = Arc::new(Mutex::new(conn));
+    let db = Arc::new(aft::db::DbMutex::new(conn));
 
     let RetentionSweepOutcome::Completed(sweep) =
         prune_retention_sweep(&db, NOW_MS, Some(&[])).expect("retention sweep")
@@ -342,7 +342,7 @@ fn measure_terminal_pruner_on_database_copy() {
         Some("aft.db")
     );
     let conn = aft::db::open(&path).expect("open copied database");
-    let db = Arc::new(Mutex::new(conn));
+    let db = Arc::new(aft::db::DbMutex::new(conn));
     let now_ms = current_unix_millis();
     let before_rows = task_count(&db.lock().expect("database lock"));
     let before_eligible = terminal_rows_eligible_count(&db.lock().expect("database lock"), now_ms)

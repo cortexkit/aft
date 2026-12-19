@@ -222,7 +222,7 @@ async fn scope_watch_pending_push_with_already_ended_answer_kills_once() {
         config.project_root = Some(root.as_path().into());
         config.storage_dir = Some(dir.path().join("store"));
     });
-    ctx.set_db(Arc::new(StdMutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     )));
     let executor = Arc::new(Executor::new());
@@ -599,7 +599,7 @@ fn database_fixture(
 ) -> (
     tempfile::TempDir,
     Arc<AppContext>,
-    Arc<StdMutex<crate::db::TrackedConnection>>,
+    Arc<crate::db::DbMutex>,
     Arc<Executor>,
 ) {
     let (dir, root) = test_support::test_root(name);
@@ -608,7 +608,7 @@ fn database_fixture(
         config.project_root = Some(root.as_path().into());
         config.storage_dir = Some(dir.path().join("store"));
     });
-    let db = Arc::new(StdMutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     ));
     ctx.set_db(db.clone());

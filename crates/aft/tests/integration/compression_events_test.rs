@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aft::bash_background::{BgCompletion, BgTaskRegistry, BgTaskStatus};
-use aft::db::TrackedConnection as Connection;
 use aft::harness::Harness;
 use rusqlite::params;
 
@@ -25,16 +24,16 @@ struct CompressionEvent {
     created_at: i64,
 }
 
-fn registry_with_db(storage: &Path, harness: Harness) -> (BgTaskRegistry, Arc<Mutex<Connection>>) {
+fn registry_with_db(storage: &Path, harness: Harness) -> (BgTaskRegistry, Arc<aft::db::DbMutex>) {
     let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
     registry.set_harness(harness);
     let conn = aft::db::open(&storage.join("aft.db")).expect("open test DB");
-    let shared = Arc::new(Mutex::new(conn));
+    let shared = Arc::new(aft::db::DbMutex::new(conn));
     registry.set_db_pool(shared.clone());
     (registry, shared)
 }
 
-fn fresh_registry(conn: Arc<Mutex<Connection>>, harness: Harness) -> BgTaskRegistry {
+fn fresh_registry(conn: Arc<aft::db::DbMutex>, harness: Harness) -> BgTaskRegistry {
     let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
     registry.set_harness(harness);
     registry.set_db_pool(conn);
@@ -78,7 +77,7 @@ fn wait_for_completion(registry: &BgTaskRegistry, task_id: &str) -> BgCompletion
     }
 }
 
-fn wait_for_event_count(conn: &Arc<Mutex<Connection>>, task_id: &str, expected: i64) {
+fn wait_for_event_count(conn: &Arc<aft::db::DbMutex>, task_id: &str, expected: i64) {
     let started = Instant::now();
     loop {
         let count = event_count(conn, task_id);
@@ -93,7 +92,7 @@ fn wait_for_event_count(conn: &Arc<Mutex<Connection>>, task_id: &str, expected: 
     }
 }
 
-fn event_count(conn: &Arc<Mutex<Connection>>, task_id: &str) -> i64 {
+fn event_count(conn: &Arc<aft::db::DbMutex>, task_id: &str) -> i64 {
     conn.lock()
         .expect("DB lock")
         .query_row(
@@ -104,7 +103,7 @@ fn event_count(conn: &Arc<Mutex<Connection>>, task_id: &str) -> i64 {
         .expect("count compression events")
 }
 
-fn fetch_event(conn: &Arc<Mutex<Connection>>, task_id: &str) -> CompressionEvent {
+fn fetch_event(conn: &Arc<aft::db::DbMutex>, task_id: &str) -> CompressionEvent {
     conn.lock()
         .expect("DB lock")
         .query_row(

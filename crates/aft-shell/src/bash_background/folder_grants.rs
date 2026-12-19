@@ -15,11 +15,11 @@
 //! an AFT restart (its grant may have been revoked while AFT was down).
 use super::{BgTaskRegistry, BgTaskStatus};
 use crate::db::access_grants::ScopeKey;
-use crate::db::TrackedConnection;
+use crate::db::DbMutex;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Status reason of a command stopped because the person revoked a saved
 /// folder grant its sandbox was built with.
@@ -198,7 +198,7 @@ impl BgTaskRegistry {
 
     /// The aft.db handle this registry keeps its task rows in, which also
     /// holds the saved grants.
-    pub(crate) fn grant_db(&self) -> Option<Arc<Mutex<TrackedConnection>>> {
+    pub(crate) fn grant_db(&self) -> Option<Arc<DbMutex>> {
         self.inner
             .db_pool
             .read()
@@ -217,7 +217,7 @@ impl BgTaskRegistry {
         &self,
         task_id: &str,
         session_id: &str,
-        db: Option<Arc<Mutex<TrackedConnection>>>,
+        db: Option<Arc<DbMutex>>,
     ) -> bool {
         let Some(task) = self.task_for_session(task_id, session_id) else {
             return false;

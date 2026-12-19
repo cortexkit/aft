@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subc_protocol::scope::{ParentState, ScopeKind, ScopeStamp};
 
 use crate::context::App;
-use crate::db::{state, TrackedConnection};
+use crate::db::{state, DbMutex};
 
 const TTL: Duration = Duration::from_secs(10 * 60);
 const FIRST_SHELL_WAIT: Duration = Duration::from_secs(1);
@@ -38,7 +38,7 @@ impl Store {
         }
     }
 
-    fn db(&self) -> Option<Arc<Mutex<TrackedConnection>>> {
+    fn db(&self) -> Option<Arc<DbMutex>> {
         self.app.upgrade()?.open_db(&self.path).ok()
     }
 

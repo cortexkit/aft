@@ -711,7 +711,7 @@ mod tests {
             call_key: "held-detach".into(),
         };
         let db = settling.then(|| {
-            Arc::new(StdMutex::new(
+            Arc::new(crate::db::DbMutex::new(
                 crate::db::open(&_dir.path().join("aft.db")).unwrap(),
             ))
         });

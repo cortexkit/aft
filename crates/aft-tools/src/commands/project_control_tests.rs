@@ -1,8 +1,4 @@
-use std::{
-    fs,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use std::{fs, path::PathBuf, sync::Arc};
 
 fn fixture() -> (tempfile::TempDir, PathBuf, AppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -18,7 +14,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, AppContext) {
             ..Default::default()
         },
     );
-    ctx.set_db(Arc::new(Mutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&storage.join("aft.db")).unwrap(),
     )));
     (dir, root, ctx)
