@@ -48,6 +48,7 @@
 //! copy keeps the probe's symlinks). Runs from
 //! `examples/checkout_gate.rs`.
 
+use crate::process_spawn::CommandExt as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -835,7 +836,10 @@ fn git_repository(root: &Path) -> Result<(), String> {
             .args(args)
             .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00+0000")
             .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00+0000")
-            .output()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output_locked()
             .map_err(|error| format!("git {args:?}: {error}"))?;
         if output.status.success() {
             Ok(())

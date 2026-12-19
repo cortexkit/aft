@@ -36,6 +36,7 @@ impl App {
         #[cfg(not(any(test, feature = "test-support")))]
         let test_cache = None;
         Self {
+            local_secret_masks: Arc::default(),
             db: parking_lot::Mutex::new(None),
             grant_revokes: Arc::default(),
             subc_connection_file: parking_lot::RwLock::new(None),
@@ -103,6 +104,7 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.installer.shutdown();
+        self.local_secret_masks.clear();
     }
 }
 

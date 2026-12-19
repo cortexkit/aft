@@ -3,6 +3,11 @@ use super::*;
 
 impl BgTaskRegistry {
     pub(crate) fn poll_task(&self, task: &Arc<BgTask>) -> Result<(), String> {
+        if self.inner.local_secret_masks.output_withheld(&task.task_id) {
+            if let Ok(mut state) = task.lock_state() {
+                state.metadata.output_withheld = true;
+            }
+        }
         // Terminal tasks can stay in the watchdog index until their surviving
         // process group has exited and their scratch directory (the command's
         // own temporary directory) is cleaned up. Only cleanup needs retrying;

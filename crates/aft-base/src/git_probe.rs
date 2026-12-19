@@ -4,6 +4,7 @@
 //! Callers keep their own path decoding, canonicalization and error text; this
 //! module only decides which failures may be treated as certain absence.
 
+use crate::process_spawn::CommandExt as _;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -51,7 +52,7 @@ pub fn supervised_output(command: &mut Command) -> io::Result<Output> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn_locked()?;
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let (closed, events) = std::sync::mpsc::channel();

@@ -31,6 +31,7 @@
     clippy::unnecessary_map_or
 )]
 
+mod local_secret;
 pub mod subc;
 
 #[cfg(feature = "test-hooks")]
@@ -183,7 +184,17 @@ pub(crate) use aft_engine::write_ledger;
 pub(crate) use aft_github::worker_jail_canary;
 pub(crate) use aft_net::secret;
 #[cfg(all(test, unix))]
-pub(crate) use aft_net::secret_proxy;
+mod secret_proxy {
+    pub(crate) use aft_net::secret_proxy::*;
+
+    mod tests {
+        // The proxy client starts the current harness with this exact test name.
+        #[test]
+        fn client_child() {
+            aft_net::secret_proxy::tests::client_child();
+        }
+    }
+}
 #[cfg(test)]
 pub(crate) use aft_net::url_fetch;
 pub(crate) use aft_tools::{

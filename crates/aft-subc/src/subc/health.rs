@@ -52,6 +52,7 @@ use rollup_timing::RollupStepTimer;
 use root_evidence::{
     health_failure_evidence, health_failure_field, health_nondefault, RootEvidenceGaps,
 };
+mod runtime_metrics;
 use standing_roots::{standing_health_entries, StandingHealthEntry};
 
 /// Why the idle reaper kept an existing, unbound root that is past its idle
@@ -4758,23 +4759,7 @@ pub fn assemble_health_report(
     metrics.insert("generated_at_ms".to_string(), json!(rollup.generated_at_ms));
     metrics.insert("stale".to_string(), json!(stale_reason.is_some()));
     metrics.insert("stale_reason".to_string(), json!(stale_reason));
-    metrics.insert(
-        "durable_log".to_string(),
-        crate::logging::durable_log_health(),
-    );
-    metrics.insert(
-        "gh_speech".to_string(),
-        json!({"unconfigured_binding_refusals_total": crate::gh_shim_speech::service::unconfigured_binding_refusals_total()}),
-    );
-    metrics.insert(
-        "full_sync_fallbacks".to_string(),
-        json!(aft_store::sync::full_sync_fallbacks()),
-    );
-    metrics.insert("sync_mode".to_string(), json!(aft_store::sync::mode()));
-    metrics.insert(
-        "memory_profile".to_string(),
-        json!(crate::memory::profile::current_effective()),
-    );
+    runtime_metrics::record(&mut metrics, executor);
     metrics.insert(
         "runtime".to_string(),
         json!({

@@ -1,6 +1,11 @@
 use super::*;
 
 pub struct BgTask {
+    pub(super) local_secret_listeners: Mutex<Option<Vec<crate::local_secret::helper::Listener>>>,
+    #[cfg(windows)]
+    pub(super) local_secret_job: Mutex<Option<Arc<crate::local_secret::windows_job::WindowsJob>>>,
+    #[cfg(windows)]
+    pub(super) local_secret_job_released: std::sync::Condvar,
     // Keep the job's name and accounting alive even if its root exits first.
     #[cfg(windows)]
     pub(super) windows_job: Option<Arc<super::super::memory_limit::windows::Job>>,
@@ -159,6 +164,16 @@ impl BgTask {
     }
 
     pub(super) fn mark_terminal_now(&self) {
+        self.revoke_local_secret_listeners();
+        #[cfg(windows)]
+        if let Some(job) = self
+            .local_secret_job
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            job.revoke();
+        }
         self.poll_artifacts.clear_preview();
         #[cfg(unix)]
         self.finish_local_capture_command();

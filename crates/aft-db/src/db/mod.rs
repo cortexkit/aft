@@ -46,6 +46,8 @@ pub mod sandbox_escape_records;
 pub mod standing_roots;
 pub mod state;
 
+#[cfg(test)]
+mod local_secret_tables_tests;
 /// Offline reconciliation of the write ledger against the bytes SQLite pushes
 /// into a real callgraph store. Test-only: the probe wraps the platform VFS to
 /// count writes per file, which production has no reason to do.
@@ -726,6 +728,7 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
         display_records::install(&conn)?;
         sandbox_escape_records::install(&conn)?;
         program_grants::install(&conn)?;
+        crate::local_secret::install(&conn)?;
         codemode_owners::install(&conn)?;
         access_scope_ends::install(&conn)?;
         clear_stored_compression_commands(&mut conn)?;
@@ -765,6 +768,7 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
             display_records::install(&conn)?;
             sandbox_escape_records::install(&conn)?;
             program_grants::install(&conn)?;
+            crate::local_secret::install(&conn)?;
             codemode_owners::install(&conn)?;
             access_scope_ends::install(&conn)?;
             clear_stored_compression_commands(&mut conn)?;
@@ -1375,6 +1379,8 @@ pub mod tests {
         "display_records",
         "sandbox_escape_records",
         "codemode_owners",
+        "local_secret_pending_cards",
+        "local_secret_source_a_rules",
     ];
 
     const EXPECTED_INDEXES: &[&str] = &[

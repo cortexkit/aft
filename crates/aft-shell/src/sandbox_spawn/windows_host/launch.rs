@@ -1,5 +1,6 @@
 use super::*;
 use crate::bash_background::persistence::{TaskArtifact, TaskIoHandles};
+use crate::process_spawn::CommandExt as _;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
 use std::os::windows::process::CommandExt;
@@ -117,7 +118,7 @@ pub(crate) fn spawn_supervisor(handles: &TaskIoHandles) -> io::Result<Child> {
             .stdin(Stdio::piped())
             .stdout(Stdio::from(handles.clone_file(TaskArtifact::Stdout)?))
             .stderr(Stdio::from(handles.clone_file(TaskArtifact::Stderr)?))
-            .spawn()
+            .spawn_locked()
     };
     let flags = NO_WINDOW | NEW_PROCESS_GROUP;
     start(flags | BREAKAWAY_FROM_JOB).or_else(|error| {
@@ -175,7 +176,7 @@ pub fn run_from_stdin() -> io::Result<i32> {
                 .arg(encoded);
         }
     }
-    let mut child = command.spawn()?;
+    let mut child = command.spawn_locked()?;
     let code = match child.wait() {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => {

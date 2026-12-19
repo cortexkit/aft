@@ -163,10 +163,15 @@ mod saved_delivery;
 mod session_stop;
 use session_stop::scope_remote_cancel;
 pub use session_stop::{SessionStopEntry, SessionStopKind, SessionStopOutcome, SessionStopTask};
+#[path = "../secret_custody.rs"]
+mod secret_custody;
 mod terminal_preview;
 #[path = "../terminal_transition.rs"]
 mod terminal_transition;
 use saved_delivery::list_delivery_gaps;
+use secret_custody::SecretLaunchGuard;
+#[cfg(test)]
+use secret_custody::AFTER_PROXY_REGISTRATION;
 use terminal_preview::append_bash_output_envelope;
 mod live_delivery;
 mod live_process_count;
@@ -643,6 +648,10 @@ pub struct RunonLaunchState {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BgTaskSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sudo_refusal: Option<crate::local_secret::refusal::SudoRefusal>,
     #[serde(
         rename = "_bash_changed_files",
         skip_serializing_if = "Option::is_none"
@@ -1196,9 +1205,9 @@ struct ProjectReplayDiskBatch {
 }
 
 pub(crate) struct RegistryInner {
-    #[cfg(unix)]
+    local_secret_masks: Arc<crate::local_secret::scrub::Sessions>,
+    local_secret_scrubbing: AtomicBool,
     secret_proxies: Mutex<HashMap<String, super::secrets::SharedRuntime>>,
-    #[cfg(unix)]
     revoked_secret_authorizations: Mutex<HashSet<(String, String, u64)>>,
     memory_monitors: Mutex<HashMap<String, super::memory_limit::Monitor>>,
     task_scopes: super::task_scope::TaskScopes,
@@ -2135,16 +2144,23 @@ impl BgTaskRegistry {
     }
 
     pub fn new(progress_sender: SharedProgressSender) -> Self {
+        Self::with_local_secret_masks(progress_sender, Arc::default())
+    }
+
+    pub fn with_local_secret_masks(
+        progress_sender: SharedProgressSender,
+        masks: Arc<crate::local_secret::scrub::Sessions>,
+    ) -> Self {
         #[cfg(unix)]
         crate::posix_spawn::initialize();
         let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
         Self {
             inner: Arc::new(RegistryInner {
+                local_secret_masks: masks,
+                local_secret_scrubbing: AtomicBool::new(false),
                 memory_monitors: Mutex::new(HashMap::new()),
                 task_scopes: super::task_scope::TaskScopes::default(),
-                #[cfg(unix)]
                 secret_proxies: Mutex::new(HashMap::new()),
-                #[cfg(unix)]
                 revoked_secret_authorizations: Mutex::new(HashSet::new()),
                 #[cfg(unix)]
                 db_hint_jobs: Mutex::new(HashMap::new()),
@@ -2278,7 +2294,6 @@ impl BgTaskRegistry {
     pub fn detach(&self) {
         self.inner.detached.store(true, Ordering::SeqCst);
         self.inner.shutdown.store(true, Ordering::SeqCst);
-        #[cfg(unix)]
         {
             let proxies = std::mem::take(
                 &mut *self
@@ -2390,4 +2405,5 @@ mod tests {
     include!("registry_lifecycle_tests.rs");
     include!("registry_recovery_tests.rs");
     include!("registry_watch_tests.rs");
+    include!("registry_local_secret_tests.rs");
 }

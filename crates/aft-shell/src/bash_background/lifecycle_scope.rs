@@ -21,8 +21,6 @@ impl BgTaskRegistry {
                 candidates.push(task);
             }
         }
-        // Only unix extends the task scopes with secret proxy authorizations.
-        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut scopes: Vec<_> = candidates
             .into_iter()
             .filter_map(|task| {
@@ -37,8 +35,8 @@ impl BgTaskRegistry {
                 .then_some(scope)
             })
             .collect();
-        #[cfg(unix)]
         scopes.extend(self.secret_authorization_scope_stamps());
+        scopes.extend(self.inner.local_secret_masks.scope_stamps());
         scopes
     }
 }

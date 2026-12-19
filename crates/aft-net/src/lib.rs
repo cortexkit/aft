@@ -5,6 +5,7 @@
 static TEST_ALLOCATOR: aft_base::test_allocations::CountingAllocator =
     aft_base::test_allocations::CountingAllocator;
 
+pub mod local_secret;
 pub mod secret;
 pub mod secret_proxy;
 pub mod url_fetch;

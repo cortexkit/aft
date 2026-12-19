@@ -462,7 +462,7 @@ impl BgTaskRegistry {
         let task = self
             .task_for_session(task_id, session_id)
             .ok_or_else(|| RegistryError::TaskNotFound(task_id.into()))?;
-        #[cfg(unix)]
+        task.revoke_local_secret_listeners();
         self.stop_secret_proxy(task_id);
         let pending_resource_reason = task
             .lock_state()
@@ -901,6 +901,14 @@ impl BgTaskRegistry {
                     );
                 }
                 let child_exit_observed = verified_kill::reap_within(&mut child);
+                #[cfg(unix)]
+                let sudo_refusal = child_pid.and_then(crate::local_secret::sudo::finish_capture);
+                self.inner
+                    .local_secret_masks
+                    .drain_pipes(&task.task_id, super::super::process::TERMINATE_GRACE);
+                while !self.inner.local_secret_masks.pipes_done(&task.task_id) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 #[cfg(feature = "test-timing-hooks")]
                 if scope_diagnostic {
                     crate::slog_info!("scope diagnostic phase=child_reaped task={task_id} observed={child_exit_observed} natural_marker={natural_exit_before_signal:?} elapsed_ms={}", diagnostic_start.elapsed().as_millis());
@@ -920,6 +928,17 @@ impl BgTaskRegistry {
                 }
                 state.kill_in_flight = false;
                 state.child_exit_observed |= child_exit_observed;
+                #[cfg(unix)]
+                if let Some(refusal) = sudo_refusal {
+                    state.metadata.sudo_refusal = Some(refusal);
+                }
+                if state.metadata.execution_mode.as_deref() == Some("host_sudo") {
+                    if let Some(note) =
+                        child_pid.and_then(crate::local_secret::sudo::root_left_running)
+                    {
+                        state.metadata.sudo_refusal = Some(note);
+                    }
+                }
                 task.kill_settled.notify_all();
                 // A terminal state published while the signal was in flight
                 // (the task's own exit marker, read by the watchdog) stands.

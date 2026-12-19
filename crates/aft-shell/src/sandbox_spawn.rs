@@ -17,6 +17,8 @@
 //! Formatters, their version probes, and checkers do execute project code, so
 //! [`ToolLaunchPolicy`] carries the session shell's launch policy to those tools.
 
+#[cfg(unix)]
+use crate::process_spawn::CommandExt as _;
 #[cfg(all(test, unix))]
 mod escape_grant_tests;
 pub mod sandbox_escape;
@@ -133,6 +135,7 @@ pub mod remote;
 #[doc(hidden)]
 pub mod remote_shell_guard;
 
+mod local_secrets;
 mod requirement;
 use requirement::worker_jail_refusal;
 
@@ -806,6 +809,9 @@ impl SpawnPlan {
     }
 }
 
+#[cfg(all(test, unix))]
+mod local_secret_profile_tests;
+
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn secret_ptrace_scope_safe(value: Option<&str>) -> bool {
     value
@@ -997,6 +1003,8 @@ pub(crate) fn prepare_task_payload(
         &environment,
     )
 }
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub use local_secrets::prepare_local_secret_payload_for_test;
 
 #[cfg(unix)]
 fn task_payload_environment(
@@ -4927,7 +4935,7 @@ fn native_launcher_path(ctx: &dyn SandboxHost) -> std::io::Result<PathBuf> {
 #[cfg(all(unix, any(test, feature = "test-hooks", feature = "test-support")))]
 pub(crate) mod launcher_fixture;
 
-#[cfg(all(unix, any(test, feature = "test-hooks")))]
+#[cfg(all(unix, any(test, feature = "test-hooks", feature = "test-support")))]
 pub use launcher_fixture::install_sandbox_launcher_for_test;
 
 #[cfg(any(feature = "test-support", all(test, unix)))]
@@ -5007,7 +5015,7 @@ pub(crate) fn spawn_detached_for_plan(
         .stdout(io.stdout.try_clone()?)
         .stderr(io.stderr.try_clone()?);
     disclaim_command_for_plan(plan, command, environment).map_err(std::io::Error::other)?;
-    command.spawn().map(Into::into)
+    command.spawn_locked().map(Into::into)
 }
 
 fn isolated_environment_for_plan(
@@ -5308,13 +5316,7 @@ pub(crate) fn apply_sandbox_environment(
         }
     }
     #[cfg(unix)]
-    if let Some(runtime) = plan.prepared_task().and_then(PreparedTask::secret_runtime) {
-        let runtime = runtime.lock().unwrap_or_else(|p| p.into_inner());
-        for key in crate::bash_background::secrets::REMOVE_KEYS {
-            command.env_remove(key);
-        }
-        command.envs(runtime.exec_environment());
-    }
+    local_secrets::apply_secret_runtime(plan, command, request_environment);
 }
 
 /// Install after all environment/session/fd adapters and before spawning.
@@ -5412,15 +5414,7 @@ pub(crate) fn pty_command_for_plan(
         }
     }
     #[cfg(unix)]
-    if let Some(runtime) = plan.prepared_task().and_then(PreparedTask::secret_runtime) {
-        let runtime = runtime.lock().unwrap_or_else(|p| p.into_inner());
-        for key in crate::bash_background::secrets::REMOVE_KEYS {
-            command.env_remove(key);
-        }
-        for (key, value) in runtime.exec_environment() {
-            command.env(key, value);
-        }
-    }
+    local_secrets::apply_secret_runtime_to_pty(plan, &mut command, env);
     Ok((command, profile_handle))
 }
 
@@ -8864,6 +8858,7 @@ mod read_allow_tests {
         let connection = PathBuf::from("/home/alice/daemon/connection.json");
         let profile = SandboxProfile {
             secret_proxy: false,
+            local_secret: None,
             linux_mounts: None,
             v: crate::sandbox_profile::SANDBOX_PROFILE_VERSION,
             mode: crate::config::SandboxMode::Strict,
@@ -9514,6 +9509,7 @@ mod worker_gh_fence_tests {
     fn fenced_profile(canary_dir: &Path) -> SandboxProfile {
         SandboxProfile {
             secret_proxy: false,
+            local_secret: None,
             linux_mounts: None,
             v: crate::sandbox_profile::SANDBOX_PROFILE_VERSION,
             mode: crate::config::SandboxMode::Strict,

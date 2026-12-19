@@ -260,6 +260,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
     let (_worker_read_service, mut worker_read_scopes) =
         crate::gh_shim_worker_broker::install(Arc::clone(&gh_relay));
     consent::install_subc_transport(connection_file_path, &shared_app);
+    let _local_secret_runtime = secret_consent::start_local_runtime(&shared_app, storage_dir);
     let _expiry = consent::expiry::start(shared_app.clone(), storage_dir.join("aft.db"));
     let a0 = gh_shim_session::with_refresh_worker(
         a0,
@@ -658,6 +659,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
         tokio::select! {
             biased;
             Some(ended) = scopes_ended_rx.recv() => {
+                crate::local_secret::authorization::revoke(&ended.stamp);
                 dispatch_path_metrics.mark_frame_loop_step("run_scopes::revoke", "", 0);
                 run_scopes.revoke(&ended.stamp);
                 session_identity.end_scope(&ended.stamp, &mut push_buffer, &dispatch_path_metrics);
@@ -746,6 +748,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         log::warn!(
                             "subc attach: daemon connection ended without Goodbye; exiting for restart"
                         );
+                        crate::local_secret::authorization::runtime_ended();
                         break Ok(ModuleLoopExit::ConnectionLost);
                     }
                     Some(Err(error)) => break Err(error),
@@ -832,6 +835,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                     }
                     FrameType::Goodbye if frame.header.channel == 0 => {
                         log::info!("subc attach: received channel-0 Goodbye");
+                        crate::local_secret::authorization::runtime_ended();
                         break Ok(ModuleLoopExit::Graceful);
                     }
                     FrameType::Goodbye => {
@@ -1996,6 +2000,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
             lifecycle_probe.as_ref(),
         );
     }
+    crate::local_secret::authorization::runtime_ended();
     health_rollup_worker.shutdown();
     if let Some(worker) = bus_worker {
         worker.shutdown();

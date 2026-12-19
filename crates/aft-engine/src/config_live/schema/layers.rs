@@ -18,6 +18,7 @@ pub(crate) fn user_only(path: &str) -> bool {
         "bash.project_filters",
         "bash.runon_env",
         "storage",
+        "secrets",
         "durability",
         "memory",
         "sandbox.escape",

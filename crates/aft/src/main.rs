@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 #[cfg(feature = "test-hooks")]
 mod conformance_custody_gate;
 #[cfg(feature = "test-hooks")]
@@ -291,6 +293,62 @@ mod db_unit_test_fence {
     }
 }
 
+fn is_local_secret_helper_invocation(
+    program: &std::ffi::OsStr,
+    first_arg: Option<&std::ffi::OsStr>,
+) -> bool {
+    std::path::Path::new(program)
+        .file_name()
+        .is_some_and(|name| name == std::ffi::OsStr::new("aft-local-secret-helper"))
+        || first_arg == Some(std::ffi::OsStr::new("local-secret-helper"))
+}
+
+#[cfg(test)]
+mod local_secret_helper_dispatch_tests {
+    use super::is_local_secret_helper_invocation;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    #[test]
+    fn explicit_helper_entry_requires_the_first_argument() {
+        let program = OsStr::new("aft");
+        assert!(is_local_secret_helper_invocation(
+            program,
+            Some(OsStr::new("local-secret-helper"))
+        ));
+        assert!(!is_local_secret_helper_invocation(program, None));
+        for arg in ["--version", "sandbox-launch", "--local-secret-helper"] {
+            assert!(!is_local_secret_helper_invocation(
+                program,
+                Some(OsStr::new(arg))
+            ));
+        }
+    }
+
+    #[test]
+    fn askpass_entry_uses_the_program_basename_not_the_prompt() {
+        for program in [
+            Path::new("aft-local-secret-helper").to_path_buf(),
+            Path::new("helpers").join("aft-local-secret-helper"),
+        ] {
+            for first_arg in [
+                None,
+                Some(OsStr::new("Password:")),
+                Some(OsStr::new("--version")),
+            ] {
+                assert!(is_local_secret_helper_invocation(
+                    program.as_os_str(),
+                    first_arg
+                ));
+            }
+        }
+        assert!(!is_local_secret_helper_invocation(
+            Path::new("aft-local-secret-helper").join("aft").as_os_str(),
+            Some(OsStr::new("Password:"))
+        ));
+    }
+}
+
 /// Stack for the thread that runs AFT's entry point and the standalone request
 /// loop. The loop handles every tool call itself, including compiling and
 /// running downloaded WebAssembly grammars, which needs several MiB of stack
@@ -353,6 +411,12 @@ fn run_entry() -> std::process::ExitCode {
     let mut argv = std::env::args_os();
     let executable = argv.next().unwrap_or_default();
     let args: Vec<_> = argv.collect();
+    // sudo askpass receives only the prompt as an argument, so it selects the
+    // helper by executable name instead of the explicit helper-mode token.
+    // Check before argument parsing, which would reject the prompt as a command.
+    if is_local_secret_helper_invocation(&executable, args.first().map(|arg| arg.as_os_str())) {
+        std::process::exit(1);
+    }
     // Both GitHub CLI entry points give the shim the entire argument list,
     // including help and flags that look like AFT options.
     let invocation = if aft::gh_shim::is_shim_invocation(&executable, &args) {

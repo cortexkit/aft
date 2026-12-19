@@ -102,6 +102,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+cortexkit-test-support = "=0.1.14"
 aft-engine = { path = "../aft-engine", version = "=0.74.0", features = ["test-support"] }
 aft-github = { path = "../aft-github", version = "0.74.0", features = ["test-support"] }
 aft-inspect = { path = "../aft-inspect", version = "0.74.0" }

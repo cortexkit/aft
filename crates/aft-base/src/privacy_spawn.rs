@@ -5,6 +5,8 @@
 //! retaining their PID and terminal setup. Neither path runs agent-controlled
 //! code before the privacy boundary.
 
+#[cfg(target_os = "macos")]
+use crate::process_spawn::CommandExt as _;
 use std::collections::HashMap;
 use std::process::Command;
 
@@ -149,7 +151,7 @@ pub fn spawn_pty(
         .unwrap_or_else(|| std::path::Path::new("."))
         .to_path_buf();
     command
-        .spawn()
+        .spawn_locked()
         .map(|child| Box::new(child) as Box<dyn portable_pty::Child + Send + Sync>)
         .map_err(|error| {
             crate::process_spawn::format_spawn_failure(
@@ -265,6 +267,7 @@ mod macos {
     }
 
     struct Image {
+        parent_pid: libc::pid_t,
         attrs: Attributes,
         actions: Option<Actions>,
         path: CString,
@@ -282,7 +285,8 @@ mod macos {
     impl Image {
         unsafe fn execute(&self) -> std::io::Result<()> {
             let mut pid = 0;
-            let rc = libc::posix_spawn(
+            let rc = crate::process_spawn::exec_image_after_fork(
+                self.parent_pid,
                 &mut pid,
                 self.path.as_ptr(),
                 self.actions
@@ -360,6 +364,7 @@ mod macos {
                 .collect()
         };
         let image = Image {
+            parent_pid: unsafe { libc::getpid() },
             attrs,
             actions,
             path: cstring(path.as_os_str())?,

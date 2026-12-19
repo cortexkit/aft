@@ -53,6 +53,13 @@ pub(super) fn rendered_execution_note(metadata: &PersistedTask) -> Option<String
         (None, Some(note)) => Some(note.to_owned()),
         (None, None) => None,
     };
+    if metadata.output_withheld {
+        let withheld = crate::local_secret::refusal::OUTPUT_WITHHELD_NOTICE;
+        note = Some(match note {
+            Some(note) => format!("{withheld}\n{note}"),
+            None => withheld.to_owned(),
+        });
+    }
     for path in &metadata.omitted_windows_siblings {
         let note = note.get_or_insert_with(String::new);
         if !note.is_empty() {
@@ -473,6 +480,12 @@ impl BgTaskRegistry {
         let bash_output_list_envelope = render
             .and_then(|cache| append_bash_output_envelope(cache, &mut output_preview, blob_lines));
         self.mask_completion_text(&metadata.task_id, &mut output_preview);
+        if let Some(refusal) = &metadata.sudo_refusal {
+            let trailer = bash_output_list_envelope
+                .as_ref()
+                .map(crate::list_surfaces::bash::envelope_trailer);
+            refusal.append_notice(&mut output_preview, trailer.as_deref());
+        }
         crate::bash_background::persistence::PersistedCompletionPreview {
             output_preview,
             output_truncated,

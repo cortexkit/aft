@@ -2213,7 +2213,10 @@ pub mod tests {
         let tables = ["call_ledger", "call_ledger_updates", "call_ledger_ack"];
         let before: Vec<_> = tables.iter().map(|table| snapshot(&conn, table)).collect();
         crate::db::run_migrations(&mut conn).unwrap();
-        assert_eq!(crate::db::current_schema_version(&conn).unwrap(), 29);
+        assert_eq!(
+            crate::db::current_schema_version(&conn).unwrap(),
+            crate::db::CURRENT_SCHEMA_VERSION
+        );
         for (table, before) in tables.iter().zip(before) {
             assert_eq!(
                 snapshot(&conn, table),

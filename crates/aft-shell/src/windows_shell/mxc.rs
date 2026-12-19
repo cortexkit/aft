@@ -31,6 +31,7 @@ pub(crate) fn shell_for_launch(requested: BashShell) -> Result<WindowsShell, Una
 
 #[cfg(windows)]
 fn detect() -> Result<WindowsShell, Unavailable> {
+    use crate::process_spawn::CommandExt as _;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -44,7 +45,9 @@ fn detect() -> Result<WindowsShell, Unavailable> {
             .arg("--version")
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output_locked()
             .ok()?;
         let version = version.status.success().then_some(version.stdout)?;
         supported_git(std::str::from_utf8(&version).ok()?).then_some(bash)

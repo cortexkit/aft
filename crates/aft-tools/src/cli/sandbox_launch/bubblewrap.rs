@@ -3,6 +3,7 @@ use super::{
     signal_scope_label, verify_worker_gh_fence, LaunchArgs, SandboxLaunchError,
     SESSION_DBUS_KEYRING, SESSION_DBUS_KEYRING_REASON,
 };
+use crate::process_spawn::CommandExt as _;
 use aft::config::SandboxMode;
 use aft::sandbox_profile::{LinuxMountPolicy, SandboxProfile, WorkerGhFence};
 use serde::{Deserialize, Serialize};
@@ -91,7 +92,10 @@ fn probe_at(path: &Path) -> Result<Option<Fallback>, String> {
         .current_dir("/")
         .env("LC_ALL", "C")
         .args(["--", "/usr/bin/true"])
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output_locked()
         .map_err(|error| format!("cannot execute {BWRAP}: {error}"))?;
     if output.status.success() {
         return Ok(None);

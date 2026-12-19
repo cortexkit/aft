@@ -1,4 +1,5 @@
 use super::{SandboxLaunchError, BWRAP};
+use crate::process_spawn::CommandExt as _;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Read};
@@ -80,7 +81,7 @@ impl Handoff {
         }
         // Inherit stdio, the process group and the controlling terminal. The
         // terminal and AFT's process-group signals still reach the payload.
-        let mut child = command.spawn().map_err(|error| {
+        let mut child = command.spawn_locked().map_err(|error| {
             SandboxLaunchError::unavailable(format!("cannot execute {BWRAP}: {error}"))
         })?;
         drop(writer);

@@ -64,6 +64,8 @@ pub fn editor_schema() -> Value {
     }
     fields.get_mut("lsp").expect("lsp schema")["properties"]["idle_shutdown"]["default"] =
         json!(true);
+    fields.get_mut("secrets").expect("secrets schema")["properties"]["local"]["properties"]
+        ["enabled"]["default"] = json!(false);
     let file_access = fields.get_mut("file_access").expect("file access schema");
     file_access["title"] = json!("File access");
     let outside = &mut file_access["properties"]["outside_project"];

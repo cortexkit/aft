@@ -868,6 +868,14 @@ pub(super) async fn handle_tool_call_with_capabilities(
         if let Err(error) = rich_ui::admission::reject_non_carrier(&call.arguments) {
             return send_provider_error(tx, metrics, frame, error).await;
         }
+        let local_secrets = executor
+            .actor_context(&identity.root)
+            .is_some_and(|ctx| crate::local_secret::setting::enabled(&ctx.config()));
+        if let Some(error) =
+            tool_provider::local_secret_argument_refusal(&call.name, &call.arguments, local_secrets)
+        {
+            return send_provider_error(tx, metrics, frame, error).await;
+        }
         // Plugin approvals are host metadata, not model arguments. Scoped
         // runner calls and untrusted calls cannot carry plugin approval IDs.
         let plugin_grants = if matches!(

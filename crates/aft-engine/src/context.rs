@@ -1843,6 +1843,7 @@ impl DatabaseRuntimeFailure {
 /// `App` owns only true process services. Per-root caches and the live
 /// language provider instance stay in [`AppContext`].
 pub struct App {
+    local_secret_masks: Arc<crate::local_secret::scrub::Sessions>,
     /// One process-wide handle for the current AFT database. Every project
     /// actor points at this handle so roots do not open duplicate SQLite/WAL
     /// descriptors for the same database.
@@ -2741,8 +2742,8 @@ impl AppContext {
         // Apply the configured diagnostic LRU cap (default 5000, 0 = unbounded)
         // so the documented `lsp.diagnostic_cache_size` knob takes effect.
         lsp_manager.set_diagnostic_capacity(config.diagnostic_cache_size);
-        let bash_background = BgTaskRegistry::new(Arc::clone(&progress_sender));
-        runtime_handles::configure_background_scope(&bash_background, &app, &config);
+        let bash_background =
+            runtime_handles::new_background_registry(Arc::clone(&progress_sender), &app, &config);
         let compression_aggregates = bash_background.compression_aggregate_cache();
         let checkpoint_namespace_request = checkpoint_store.namespace_request();
         let cache_leases = config.cache_lease.clone().into_iter().collect();
@@ -4608,10 +4609,6 @@ impl AppContext {
             warnings.push(warning);
         }
         warnings
-    }
-
-    pub fn bash_background(&self) -> &BgTaskRegistry {
-        &self.bash_background
     }
 
     #[cfg(any(unix, windows))]

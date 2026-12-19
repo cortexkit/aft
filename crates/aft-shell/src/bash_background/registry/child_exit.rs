@@ -31,6 +31,13 @@ pub(super) fn release_terminal_io_handles(task: &BgTask) -> bool {
         _ => (None, false),
     };
     drop(handles);
+    #[cfg(windows)]
+    if runtime_released {
+        if let Ok(mut job) = task.local_secret_job.lock() {
+            job.take();
+            task.local_secret_job_released.notify_all();
+        }
+    }
     // An adopted process's pidfd or kqueue is useful only until it becomes
     // terminal. History must not keep the exit observer's descriptor alive.
     #[cfg(unix)]
@@ -124,7 +131,23 @@ impl BgTaskRegistry {
                         #[cfg(any(test, feature = "test-support"))]
                         self.inner.child_polls.fetch_add(1, Ordering::Relaxed);
                         if let Ok(Some(status)) = child.try_wait() {
+                            #[cfg(unix)]
+                            let sudo_refusal =
+                                crate::local_secret::sudo::finish_capture(child.id());
                             *child_slot = None;
+                            #[cfg(unix)]
+                            if let Some(refusal) = sudo_refusal {
+                                state.metadata.sudo_refusal = Some(refusal);
+                                if let Err(error) =
+                                    self.persist_task_locked(task, &state.metadata, &mut db)
+                                {
+                                    task.terminal_persist_dirty.store(true, Ordering::SeqCst);
+                                    crate::slog_warn!(
+                                        "sudo refusal checkpoint failed task_id={}: {error}",
+                                        task.task_id
+                                    );
+                                }
+                            }
                             state.detached = true;
                             state.child_exit_observed = true;
                             if let Some(handles) = state.io_handles.as_mut() {
@@ -332,6 +355,11 @@ impl BgTaskRegistry {
         marker: ExitMarker,
         reason: Option<String>,
     ) -> Result<(), String> {
+        // A marker only proves the leader exited. Its pipes may still carry
+        // teardown output, and the final scrubber tail belongs in the reply.
+        if !self.inner.local_secret_masks.pipes_done(&task.task_id) {
+            return Ok(());
+        }
         #[cfg(any(windows, test, feature = "test-support"))]
         let output_incomplete = match self.poll_windows_pty_output_drain(task)? {
             PtyOutputDrainPoll::Pending => return Ok(()),
@@ -396,7 +424,13 @@ impl BgTaskRegistry {
                 (None, Some(incomplete)) => Some(incomplete.to_owned()),
                 (reason, None) => reason,
             };
+            let sudo_refusal = state.metadata.sudo_refusal.clone();
             let transition = |metadata: &mut PersistedTask| {
+                // This update reloads the durable record. Preserve the stderr
+                // reader's sudo outcome even if its earlier checkpoint failed.
+                if sudo_refusal.is_some() {
+                    metadata.sudo_refusal = sudo_refusal.clone();
+                }
                 let mut new_metadata = if memory_reason.is_some() {
                     let mut metadata = metadata.clone();
                     metadata.mark_terminal(BgTaskStatus::Failed, Some(137), reason.clone());
