@@ -1816,7 +1816,6 @@ fn walk_shell_commands_with_effects(
                         paths.push(state);
                     }
                 }
-                _ => {}
             }
         }
         fn union(mut self, other: Self) -> Self {
