@@ -485,7 +485,8 @@ impl BgTaskRegistry {
             .watchdog_tasks
             .lock()
             .map_err(|_| "background watchdog lock poisoned")?
-            .insert(task_id.clone(), task);
+            .insert(task_id.clone(), Arc::clone(&task));
+        super::super::hard_kill_timer::arm(self, &task);
 
         Ok(task_id)
     }

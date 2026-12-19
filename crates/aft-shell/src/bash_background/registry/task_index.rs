@@ -508,7 +508,8 @@ impl BgTaskRegistry {
 
     pub(crate) fn retire_watchdog_task(&self, task_id: &str) {
         if let Ok(mut tasks) = self.inner.watchdog_tasks.lock() {
-            if tasks.remove(task_id).is_some() {
+            if let Some(task) = tasks.remove(task_id) {
+                super::super::hard_kill_timer::cancel(self, &task);
                 aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
             }
         }
@@ -719,6 +720,7 @@ impl BgTaskRegistry {
                 .lock()
                 .map_err(|_| "background watchdog lock poisoned")?
                 .insert(task_id.clone(), Arc::clone(&task));
+            super::super::hard_kill_timer::arm(self, &task);
         }
         // Re-arm durable pattern watches after the task is addressable again so
         // gap matches (bytes written while the bridge was down) are scanned and

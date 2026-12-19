@@ -15,6 +15,9 @@ mod gc_cursor;
 mod gc_memo;
 #[doc(hidden)]
 pub mod gh_ticket;
+mod hard_kill_timer;
+#[cfg(all(test, unix))]
+mod hard_kill_timer_tests;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod held_release_hooks;
