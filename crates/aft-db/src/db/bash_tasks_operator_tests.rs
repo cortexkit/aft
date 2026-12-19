@@ -218,3 +218,61 @@ fn measure_inventory_holds(total: usize, open: usize, recent: usize, metadata_by
 fn measure_operator_inventory_holds_over_200k_tasks() {
     measure_inventory_holds(200_000, 444, 500, 4_400);
 }
+
+/// Drops the operating system's cached pages of `path` (Linux only; elsewhere
+/// the measurement runs warm), so the next read comes from the disk.
+fn evict_page_cache(path: &std::path::Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let Ok(file) = std::fs::File::open(path) else {
+            return false;
+        };
+        let _ = file.sync_all();
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) == 0 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// How long building `idx_bash_tasks_completed_at` takes on a 200,000-task
+/// table with 4.4 kB of metadata per task, from a cold and a warm page cache.
+#[test]
+#[ignore = "seeds about 900 MB; run on its own with --ignored --nocapture"]
+fn measure_completion_index_build_over_200k_tasks() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("aft.db");
+    {
+        let conn = crate::db::open(&path).unwrap();
+        let metadata = format!("{{\"padding\":\"{}\"}}", "x".repeat(4_400));
+        let tx = conn.unchecked_transaction().unwrap();
+        for index in 0..200_000 {
+            let completed = if index % 450 == 0 { None } else { Some(1) };
+            upsert_bash_task(&tx, &row(index, completed, metadata.clone())).unwrap();
+        }
+        tx.commit().unwrap();
+        conn.execute_batch("DROP INDEX IF EXISTS idx_bash_tasks_completed_at")
+            .unwrap();
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+    }
+    let bytes = std::fs::metadata(&path).unwrap().len();
+    for (label, cold) in [("cold", true), ("warm", false)] {
+        let evicted = cold && evict_page_cache(&path);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let started = std::time::Instant::now();
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_bash_tasks_completed_at ON bash_tasks(completed_at)",
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        println!(
+            "CREATE INDEX idx_bash_tasks_completed_at over 200000 tasks ({bytes} B file), {label} cache (evicted={evicted}): {elapsed:?}"
+        );
+        conn.execute_batch("DROP INDEX idx_bash_tasks_completed_at")
+            .unwrap();
+    }
+}
