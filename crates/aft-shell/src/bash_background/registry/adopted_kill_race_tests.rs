@@ -174,6 +174,10 @@ fn replay_waits_for_another_registrys_kill_of_the_same_saved_command() {
     crossbeam_channel::select! {
         recv(awaiting) -> _ => {
             let _ = release_awaiting.send(());
+            // Keep the stop's kill paused. Only replay's own wait for that
+            // kill keeps it from observing the command now, before the kill
+            // has written its marker; without the wait it finishes here.
+            let _ = replayed.recv_timeout(Duration::from_secs(2));
         }
         recv(replayed) -> _ => {}
     }
