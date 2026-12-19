@@ -214,8 +214,10 @@ impl BgTaskRegistry {
         }
         // A kill in flight owns the terminal transition: the process it is
         // signaling dies without an exit marker by design, and the kill
-        // publishes the outcome once its reap finishes.
-        if state.kill_in_flight {
+        // publishes the outcome once its reap finishes. That holds for a kill
+        // another registry in this process runs on the same saved command;
+        // this task reads the kill's marker on a later poll.
+        if state.kill_in_flight || task.db_write_order.kill_in_flight() {
             return false;
         }
         if matches!(read_exit_marker(&task.paths), Ok(Some(_))) {
