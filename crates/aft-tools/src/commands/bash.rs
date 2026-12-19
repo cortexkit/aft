@@ -643,10 +643,12 @@ fn handle_with_preflight(
                     Ok(scan())
                 }
             };
-            let powershell = params
-                .shell
-                .is_powershell()
-                .then_some((analysis_command, analysis_workdir));
+            let project_root = ctx.config().project_root.clone();
+            let powershell = params.shell.is_powershell().then_some((
+                analysis_command,
+                analysis_workdir,
+                project_root.as_deref(),
+            ));
             let (asks, argument_targets, written) = if check_arguments {
                 run_once_check::capture(powershell, scan_for_escape)
             } else {
@@ -994,10 +996,12 @@ fn handle_with_preflight(
     // for the person. A match refuses and runs nothing.
     #[cfg(any(unix, windows))]
     if host_grant_id.is_some() && !req.worker_session() {
-        let powershell = params
-            .shell
-            .is_powershell()
-            .then_some((analysis_command, analysis_workdir));
+        let project_root = ctx.config().project_root.clone();
+        let powershell = params.shell.is_powershell().then_some((
+            analysis_command,
+            analysis_workdir,
+            project_root.as_deref(),
+        ));
         if let Err(response) = run_once_check::recheck_at_launch(
             ctx,
             &req.id,

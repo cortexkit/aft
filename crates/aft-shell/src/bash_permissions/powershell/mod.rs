@@ -7,6 +7,7 @@ mod cmdlet_table;
 mod cmdlets;
 mod effects;
 mod escape_arguments;
+mod escape_folders;
 mod heads;
 mod lex;
 mod native;
@@ -72,14 +73,18 @@ pub(super) struct Command<W = String> {
 
 type ScannedCommand = Command<Vec<u16>>;
 
-pub(super) fn collect_escape_arguments(command: &str, cwd: &std::path::Path) {
+pub(super) fn collect_escape_arguments(
+    command: &str,
+    cwd: &std::path::Path,
+    project_root: Option<&std::path::Path>,
+) {
     if !active() {
         return;
     }
     let Ok((commands, has_unreadable_effects)) = scan_with_effects(command) else {
         return;
     };
-    escape_arguments::collect(&commands, cwd, false, has_unreadable_effects);
+    escape_arguments::collect(&commands, cwd, project_root, false, has_unreadable_effects);
 }
 
 impl ScannedCommand {

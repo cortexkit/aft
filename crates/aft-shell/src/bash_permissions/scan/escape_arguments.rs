@@ -91,6 +91,29 @@ pub(in crate::bash_permissions) fn collect_resolved_escape_path(path: PathBuf) {
     });
 }
 
+/// Collect the paths written inside `text` (see `written_paths`), resolved
+/// against `cwd`. With `only_existing`, a path that does not exist adds
+/// nothing: the caller only guesses that the command runs in `cwd`.
+pub(in crate::bash_permissions) fn collect_written(
+    text: &str,
+    cwd: Option<&Path>,
+    only_existing: bool,
+) {
+    if !active() {
+        return;
+    }
+    let found = super::written_paths::written_path_targets(text, cwd);
+    CAPTURE.with_borrow_mut(|state| {
+        if let Some(state) = state {
+            state.written.extend(
+                found
+                    .into_iter()
+                    .filter(|target| !only_existing || target.path.exists()),
+            );
+        }
+    });
+}
+
 pub(in crate::bash_permissions) fn collect_redirect(path: &Path, operation: AccessOperation) {
     CAPTURE.with_borrow_mut(|state| {
         if let Some(state) = state {
@@ -717,3 +740,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "escape_folder_changes_tests.rs"]
+mod folder_changes;

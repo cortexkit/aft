@@ -83,6 +83,12 @@ async fn sandbox_escape_refuses_protected_paths_written_inside_words() {
         json!({ "command": "printenv MY_SETTINGS", "env": { "MY_SETTINGS": key.to_string() } }),
         // The relative spelling, resolved in the working folder.
         command(r#"python3 -c 'open("private/key")'"#.into()),
+        // A relative argument after a folder change.
+        command("cd private; cat key".into()),
+        command("cd private && head key".into()),
+        command("(cd private; cat key)".into()),
+        command("pushd private; cat key".into()),
+        command(r#"cd private; python3 -c 'open("key")'"#.into()),
     ];
     let mut mismatches = Vec::new();
     expect_code(&f, &cases, "path_access_denied", &mut mismatches);
@@ -214,6 +220,33 @@ async fn sandbox_escape_sends_unreadable_powershell_to_the_card() {
         if reply.data["code"] != aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE
             || reply.data["sandbox_escape"]["command"] != command
         {
+            mismatches.push(format!("{command}: {reply:?}"));
+        }
+    }
+    // A relative argument after a location change names the file in the
+    // folder the line moved to.
+    let root = f.ctx.config().project_root.clone().unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/key"), "fixture").unwrap();
+    let nested = root.join("sub/key");
+    f.ctx
+        .update_config(|cfg| cfg.sandbox.read_deny.push(nested.clone()));
+    for command in [
+        "Set-Location sub; Get-Content key",
+        "Push-Location sub; Get-Content key",
+        "Set-Location sub; Set-Location $next; Get-Content key",
+    ] {
+        let reply = escape_preflight_reply(
+            &f,
+            false,
+            json!({
+                "command": command,
+                "shell": "powershell",
+                "permissions_granted": [command],
+                "escape_sandbox": REASON,
+            }),
+        );
+        if reply.data["code"] != "path_access_denied" {
             mismatches.push(format!("{command}: {reply:?}"));
         }
     }
