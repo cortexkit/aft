@@ -871,6 +871,14 @@ impl<C: ExecutorContext> Executor<C> {
                             "call ledger work requires interactive admission",
                         ));
                     }
+                    // Only the interactive pass admits URL fetches.
+                    if lane == Lane::UrlFetch && job_class != JobClass::Interactive {
+                        admission_error = Some(Response::error(
+                            request_id.clone(),
+                            "invalid_lane",
+                            "URL fetch work requires interactive admission",
+                        ));
+                    }
                     if lane == Lane::ProviderMetadata {
                         if job_class != JobClass::Interactive {
                             admission_error = Some(Response::error(

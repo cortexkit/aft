@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Speech authority retention walks only new revocations after one full pass, and outline/zoom calls whose every target is an http(s) URL run on a new executor lane without the root epoch gate. Neither changes search routing, candidates, scoring, or rendering."
+}
