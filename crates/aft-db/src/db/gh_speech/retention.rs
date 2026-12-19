@@ -157,8 +157,8 @@ pub(crate) fn delete_revoked_batch(
     delete_revoked_batch_counted(conn, after, cutoff_ms, limit, &mut 0)
 }
 
-/// [`delete_revoked_batch`], adding the SQLite virtual-machine steps its
-/// statements ran to `vm_steps`.
+/// Delete one full-pass batch (see `delete_revoked_batch`), adding the SQLite
+/// virtual-machine steps its statements ran to `vm_steps`.
 fn delete_revoked_batch_counted(
     conn: &mut Connection,
     after: &str,
