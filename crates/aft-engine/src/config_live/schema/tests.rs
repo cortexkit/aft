@@ -271,6 +271,67 @@ fn config_settings_editor_keeps_plugin_preferences() {
 }
 
 #[test]
+fn config_settings_hides_plugin_only_settings_but_accepts_their_values() {
+    let schema = validated();
+    let declaration = settings_declaration();
+    for path in PLUGIN_ONLY_KEYS.iter().chain([&"subc", &"harnesses"]) {
+        let pointer = format!("/properties/{}", path.replace('.', "/properties/"));
+        for (name, served) in [
+            ("declaration", &declaration),
+            ("normalized declaration", schema.normalized()),
+        ] {
+            let node = served
+                .pointer(&pointer)
+                .unwrap_or_else(|| panic!("{path} is declared in the {name}"));
+            assert_eq!(node["x-ck-hidden"], true, "{path} in the {name}");
+            assert!(node.get("x-ck-level").is_none(), "{path} in the {name}");
+        }
+    }
+    // The mark sits on the map itself; the daemon refuses marks inside it.
+    let overrides = &declaration["properties"]["harnesses"]["patternProperties"][MAP_KEY];
+    assert!(overrides.get("x-ck-hidden").is_none());
+
+    // A settings file shared with the plugins still validates unchanged.
+    let user = json!({
+        "$schema": "https://example.invalid/aft.schema.json",
+        "auto_update": false,
+        "configure_warnings_delivery": "chat",
+        "bridge": {"request_timeout_ms": 1000},
+        "pi": {"tool_presentation": "top_level", "external_access_ask": true},
+        "bash": {
+            "powershell_tool": true, "host_fallback": false,
+            "subagent_background": true, "detach_on_user_message": false
+        },
+        "subc": {"connection_file": "/mock/subc-connection.json", "client_reaper": false},
+        "harnesses": {"opencode": {
+            "edit_mode": "hashline",
+            "bash": {"subagent_background": false, "env": {"EXAMPLE": "example"}},
+            "pi": {"external_access_ask": false}
+        }}
+    });
+    let context = ValidationContext::new("aft", None);
+    schema
+        .validate_layer(Layer::User, &user, &context)
+        .expect("the daemon accepts plugin-only settings");
+    let effective = schema
+        .review_tuple(&[LayerValue::new(Layer::User, user.clone())], &context)
+        .unwrap()
+        .effective;
+    for pointer in [
+        "/subc/connection_file",
+        "/harnesses/opencode",
+        "/pi",
+        "/bridge",
+    ] {
+        assert_eq!(
+            effective.pointer(pointer),
+            user.pointer(pointer),
+            "{pointer}"
+        );
+    }
+}
+
+#[test]
 fn config_settings_visible_stack_settings_have_levels() {
     fn walk(node: &Value, parent: &str, counts: &mut [usize; 3]) {
         if node["type"] != "object" || node.get("oneOf").is_some() || node["x-ck-kind"] == "json" {
@@ -301,7 +362,7 @@ fn config_settings_visible_stack_settings_have_levels() {
     let schema = validated();
     let mut counts = [0; 3];
     walk(schema.normalized(), "", &mut counts);
-    assert_eq!(counts, [15, 79, 33]);
+    assert_eq!(counts, [15, 78, 31]);
 
     for (path, expected) in [
         ("indexes", "simple"),

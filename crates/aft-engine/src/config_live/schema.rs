@@ -33,6 +33,22 @@ const PLUGIN_ONLY_KEYS: &[&str] = &[
     "subc.client_reaper",
 ];
 
+// The Settings page serves the stack, so it also hides these whole groups:
+// `subc` holds the connection file that only plugins read, and every stack
+// session runs as one harness, so per-app overrides never apply there.
+const STACK_HIDDEN_GROUPS: &[&str] = &["subc", "harnesses"];
+
+/// Hide settings the stack never reads. The daemon still validates their values,
+/// so a settings file shared with the plugins keeps loading.
+fn hide_plugin_settings(fields: &mut Value) {
+    for path in PLUGIN_ONLY_KEYS.iter().chain(STACK_HIDDEN_GROUPS) {
+        let pointer = format!("/{}", path.replace('.', "/properties/"));
+        if let Some(node) = fields.pointer_mut(&pointer) {
+            node["x-ck-hidden"] = json!(true);
+        }
+    }
+}
+
 /// Generate the declaration without registering it or reading a settings file.
 pub fn settings_declaration() -> Value {
     let mut schema = editor_schema();
@@ -73,6 +89,8 @@ pub fn settings_declaration() -> Value {
     declare(&mut schema, "", Some(&defaults::values()), "", false);
     annotate_string_choices(&mut schema);
     annotate_backend_choices(&mut schema["properties"]);
+    // Levels skip hidden settings, so hide them first.
+    hide_plugin_settings(&mut schema["properties"]);
     levels::annotate(&mut schema);
     // The editor schema's public URL means nothing to Subconscious, which
     // refuses `$id` in a declaration.

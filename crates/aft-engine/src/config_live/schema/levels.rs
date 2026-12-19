@@ -1,4 +1,3 @@
-use super::PLUGIN_ONLY_KEYS;
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -36,7 +35,8 @@ fn annotate_children(node: &mut Value, path: &str) -> Option<Level> {
             } else {
                 format!("{path}.{name}")
             };
-            if PLUGIN_ONLY_KEYS.contains(&path.as_str()) || child["x-ck-hidden"] == true {
+            // Hidden settings never show, so they and their children carry no level.
+            if child["x-ck-hidden"] == true {
                 return None;
             }
             let approved = approved_level(&path);
@@ -87,7 +87,6 @@ fn approved_level(path: &str) -> Level {
         | "github"
         | "github.shim"
         | "github.write"
-        | "harnesses"
         | "index"
         | "index.roots"
         | "indexes"
@@ -175,8 +174,6 @@ fn approved_level(path: &str) -> Level {
         | "semantic.timeout_ms"
         | "shell.env_provider"
         | "storage.cache_dir"
-        | "subc"
-        | "subc.connection_file"
         | "url_fetch_allow_private" => Level::Expert,
         _ => panic!("missing approved Settings level: {path}"),
     }
