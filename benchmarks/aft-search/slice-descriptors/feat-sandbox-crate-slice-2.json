@@ -1,7 +1,7 @@
 {
-  "slice_class": "non_ranking",
+  "slice_class": "engine_unwired",
   "targeted_mechanism": "none",
   "kind": "harness",
-  "fixtures": ["harness-goldens"],
-  "note": "Switches AFT's macOS and Linux shell sandbox launcher to the shared cortexkit-sandbox crate; no search code changes."
+  "fixtures": ["crates/aft/tests/integration/tool_call_parity_test.rs"],
+  "note": "Switches AFT's macOS and Linux shell sandbox launcher to the shared cortexkit-sandbox crate. The only fenced change is three cfg gates on re-exports in aft-tools/src/lib.rs; search ranking and result order are unchanged."
 }
