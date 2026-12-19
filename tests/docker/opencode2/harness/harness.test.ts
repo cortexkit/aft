@@ -104,6 +104,7 @@ import {
 } from "./scenario-loader.js";
 import { assertTurnLog } from "./turn-log.js";
 import {
+  deadTransportRequestCommands,
   deadTransportStubSource,
   makeTransportDeadStub,
   pointTransportDeadStub,
@@ -1271,7 +1272,12 @@ describe("the transport-dead stand-in", () => {
     );
   }
 
-  test("accepts one request through the swapped path, then dies without answering", async () => {
+  // The bash request as the bridge writes it: id first, then the command, with
+  // the tool's own `command` argument nested under params.
+  const BASH_REQUEST =
+    '{"id":"9","command":"bash","session_id":"ses_1","params":{"command":"printf x > f"}}\n';
+
+  test("accepts the bash request through the swapped path, then dies without answering", async () => {
     const base = await root();
     const stub = await makeStub(base);
     await pointTransportDeadStub(stub, true);
@@ -1281,11 +1287,83 @@ describe("the transport-dead stand-in", () => {
       stdout: "pipe",
       stderr: "pipe",
     });
-    child.stdin.write('{"id":"1","command":"configure"}\n');
-    await child.stdin.end();
+    child.stdin.write(BASH_REQUEST);
+    await child.stdin.flush();
+    // Dies on the request itself, with the pipe still open.
     expect(await child.exited).toBe(7);
     expect(await new Response(child.stdout).text()).toBe("");
     expect(await new Response(child.stderr).text()).toBe("");
+    expect(deadTransportRequestCommands(await readFile(stub.requestLog, "utf8"))).toEqual([
+      "bash",
+    ]);
+    // The real binary is started only for a request it has to answer.
+    expect(await readdir(base)).not.toContain("interpreted-live-binary");
+  });
+
+  test("passes every other request to the real binary, and dies only on the bash one", async () => {
+    const base = await root();
+    const live = await cacheSharedExecutable(
+      "#!/bin/sh\nwhile IFS= read -r line; do printf 'answered %s\\n' \"$line\"; done\n",
+    );
+    const stub = await makeTransportDeadStub(base, live, ({ content, executable }) =>
+      cachedFile(content, executable),
+    );
+    await pointTransportDeadStub(stub, true);
+    const child = Bun.spawn([stub.executable], {
+      cwd: base,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const reader = child.stdout.getReader();
+    const decoder = new TextDecoder();
+    let output = "";
+    const readLine = async () => {
+      while (!output.includes("\n")) {
+        const chunk = await reader.read();
+        if (chunk.done) throw new Error(`stand-in output ended early: ${output}`);
+        output += decoder.decode(chunk.value, { stream: true });
+      }
+      const [line] = output.split("\n", 1);
+      output = output.slice(line!.length + 1);
+      return line;
+    };
+
+    // A configure and a bash-family request that is not bash itself both come
+    // back answered, so the bridge's own traffic cannot end the window early.
+    const configure = '{"id":"1","command":"configure","project_root":"/p"}';
+    child.stdin.write(`${configure}\n`);
+    await child.stdin.flush();
+    expect(await readLine()).toBe(`answered ${configure}`);
+    const drain = '{"id":"2","command":"bash_drain_completions","session_id":"ses_1"}';
+    child.stdin.write(`${drain}\n`);
+    await child.stdin.flush();
+    expect(await readLine()).toBe(`answered ${drain}`);
+    expect(child.exitCode).toBeNull();
+
+    child.stdin.write(BASH_REQUEST);
+    await child.stdin.flush();
+    expect(await child.exited).toBe(7);
+    // Nothing answered the bash request.
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      output += decoder.decode(chunk.value, { stream: true });
+    }
+    expect(output).toBe("");
+    expect(deadTransportRequestCommands(await readFile(stub.requestLog, "utf8"))).toEqual([
+      "configure",
+      "bash_drain_completions",
+      "bash",
+    ]);
+  });
+
+  test("reads the command of each recorded request, keeping unreadable lines", () => {
+    expect(
+      deadTransportRequestCommands(
+        '{"id":"1","command":"configure"}\nnot json\n{"id":"2"}\n{"id":"3","command":"bash"}\n',
+      ),
+    ).toEqual(["configure", "<unreadable>", "<unreadable>", "bash"]);
   });
 
   test("never reads the real binary as a script when the window closes mid-spawn", async () => {
@@ -1314,7 +1392,7 @@ describe("the transport-dead stand-in", () => {
       [interpreter, ...(argument ? [argument] : []), stub.executable],
       { cwd: project, stdin: "pipe", stdout: "pipe", stderr: "pipe" },
     );
-    child.stdin.write('{"id":"1","command":"configure"}\n');
+    child.stdin.write(BASH_REQUEST);
     await child.stdin.end();
     const exitCode = await child.exited;
 

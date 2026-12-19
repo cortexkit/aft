@@ -452,6 +452,29 @@ export function assertBashDeadTransportRefusal(
 }
 
 /**
+ * Assert that a refusing row's transport died on the bash request itself.
+ *
+ * The refusal is only the right outcome because the bash request was handed
+ * to the transport before it died. `requestCommands` lists, in order, the
+ * commands the transport-dead stand-in read; without a `bash` among them the
+ * refusal came from some other failure, and the row has not shown what it
+ * claims.
+ */
+export function assertBashDeadTransportReadRequest(
+  scenario: ScenarioDefinition,
+  requestCommands: readonly string[],
+): void {
+  if (bashPermissionFamily(scenario) !== "fallback") return;
+  if (bashDeadTransportDeclaration(scenario).outcome !== "refusal") return;
+  if (requestCommands.includes("bash")) return;
+  fail(
+    "no_effect_observed",
+    `${scenario.id}: the transport-dead stand-in never read a bash request, so the refusal did not follow a request that was sent`,
+    { requests_read: [...requestCommands] },
+  );
+}
+
+/**
  * Assert whether AFT executed the row's command, from the task rows it keeps.
  *
  * The other half of the path identity above, and the half that has to wait
