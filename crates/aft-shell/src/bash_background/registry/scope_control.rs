@@ -552,8 +552,16 @@ impl BgTaskRegistry {
                 .lock()
                 .map_err(|_| "background watchdog lock poisoned")?
                 .insert(task.task_id.clone(), Arc::clone(task));
+            super::super::hard_kill_timer::arm(self, task);
         }
         Ok(self.claim_task_notices(task))
+    }
+
+    /// Register a task another registry restored, as a project's replay
+    /// adopts a saved remote task (see `restore_claimed_remote_task`).
+    #[cfg(all(unix, test))]
+    pub(crate) fn adopt_claimed_task_for_test(&self, task: &Arc<BgTask>) -> Result<bool, String> {
+        self.register_claimed_task(task)
     }
 
     #[cfg(unix)]

@@ -34,6 +34,7 @@ import {
 } from "./mock-server.js";
 import {
   assertBashAftExecutionIdentity,
+  assertBashDeadTransportReadRequest,
   assertBashDeadTransportRefusal,
   assertBashExecutionPathIdentity,
   assertConfigDenyHidesTool,
@@ -64,6 +65,7 @@ import {
 } from "./schema-observation.js";
 import { assertTurnLog, readTurnLog } from "./turn-log.js";
 import {
+  deadTransportRequestCommands,
   makeTransportDeadStub,
   pointTransportDeadStub,
   type TransportDeadStub,
@@ -982,6 +984,15 @@ async function runOneScenario(options: {
     };
     assertBashExecutionPathIdentity(scenario, bashExecutionPath);
     assertBashDeadTransportRefusal(scenario, bashExecutionPath);
+    if (transportDeadStub) {
+      const requestLog = await readFile(transportDeadStub.requestLog, "utf8").catch(
+        (error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return "";
+          throw error;
+        },
+      );
+      assertBashDeadTransportReadRequest(scenario, deadTransportRequestCommands(requestLog));
+    }
     if (hostEvents) assertPermissionPromptObserved(scenario, hostEvents.events);
     await Promise.all(controlPromises);
     if (

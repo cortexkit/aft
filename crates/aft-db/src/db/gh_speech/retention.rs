@@ -10,8 +10,18 @@
 //! database (`gh_speech_legacy_dispatch`) are kept: the relay reads them to
 //! answer a retried request as "already queued, outcome unknown", and task kill
 //! reports count them.
+//!
+//! A tick runs in one of two modes. A full pass walks every authority row still
+//! stored, so its cost grows with the rows kept for their day of margin, not
+//! with the rows it deletes. It runs once when the process starts. After it,
+//! each tick walks only the revocations recorded since the previous tick, in
+//! insertion (rowid) order, and stops at the first one younger than the day of
+//! margin. Revocations are never deleted and are always inserted with the
+//! current time, so rowid order is revocation-time order, and a tick reads
+//! about as many revocations as there are authorities that just became old
+//! enough to delete.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -38,6 +48,26 @@ pub(crate) const INCREMENTAL_VACUUM_PAGES: i64 = 4096;
 /// How long one batch waits for another process's write lock before the tick
 /// stops and leaves the rest to the next tick.
 const BUSY_WAIT: Duration = Duration::from_millis(50);
+
+/// When the first full pass ends, ticks resume walking revocations from the
+/// last one recorded this long before that pass's cutoff. The overlap covers
+/// revocations whose `recorded_at_ms` is out of rowid order because the wall
+/// clock was set back; re-examining a revocation whose authority is already
+/// gone costs one index lookup.
+pub(crate) const RECENT_MARGIN: Duration = Duration::from_secs(60 * 60);
+
+/// Revocations recorded after rowid `?1`, oldest first, at most `?2`. The
+/// revocation table is read by rowid, so this touches only the rows it returns.
+pub(crate) const RECENT_REVOCATIONS: &str =
+    "SELECT rowid, incarnation, recorded_at_ms FROM gh_speech_task_revocations
+     WHERE rowid > ?1 ORDER BY rowid LIMIT ?2";
+
+/// Delete one revoked authority unless a legacy dispatch still names it.
+pub(crate) const DELETE_REVOKED_AUTHORITY: &str = "DELETE FROM gh_speech_authorities
+     WHERE incarnation = ?1 AND phase = 'revoked'
+       AND NOT EXISTS (
+           SELECT 1 FROM gh_speech_legacy_dispatch AS d WHERE d.incarnation = ?1
+       )";
 
 /// Revoked authorities old enough to delete, in incarnation order after `?1`.
 ///
@@ -78,8 +108,61 @@ pub(crate) const DELETE_CANDIDATES: &str = concat!(
     ")"
 );
 
-/// Where the retention tick's next batch resumes (see [`sweep`]).
-static CURSOR: Mutex<String> = Mutex::new(String::new());
+/// Where the retention ticks of this process resume (see [`tick`]), for the
+/// shared connection they last ran on.
+static PROGRESS: Mutex<Option<ConnectionProgress>> = Mutex::new(None);
+
+/// Progress that belongs to one shared connection. A configure that selects
+/// another storage directory opens a new shared connection (a new `Arc`)
+/// instead of reusing the old one, and the new database's rowids say nothing
+/// about the old one's. Holding a `Weak` keeps the old allocation reserved, so
+/// no later connection can be allocated at the same address and be mistaken
+/// for it.
+pub(crate) struct ConnectionProgress {
+    owner: Weak<Mutex<TrackedConnection>>,
+    progress: Progress,
+}
+
+/// The progress saved in `slot` for `db`, or a fresh one (which starts with a
+/// full pass) when `slot` belongs to another connection or is empty.
+pub(crate) fn progress_for<'a>(
+    slot: &'a mut Option<ConnectionProgress>,
+    db: &Arc<Mutex<TrackedConnection>>,
+) -> &'a mut Progress {
+    let same = slot
+        .as_ref()
+        .is_some_and(|saved| std::ptr::eq(saved.owner.as_ptr(), Arc::as_ptr(db)));
+    if !same {
+        *slot = Some(ConnectionProgress {
+            owner: Arc::downgrade(db),
+            progress: Progress::new(),
+        });
+    }
+    &mut slot.as_mut().expect("progress was just stored").progress
+}
+
+/// Where the next retention tick resumes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Progress {
+    /// Incarnation the next full-pass batch resumes after (see [`sweep`]).
+    cursor: String,
+    /// While the full pass runs: the revocation rowid the ticks after it
+    /// resume walking after.
+    resume_after_full: Option<i64>,
+    /// Set once the full pass has ended: every revocation up to this rowid has
+    /// been examined, and ticks walk only the revocations after it.
+    revocations_through: Option<i64>,
+}
+
+impl Progress {
+    pub(crate) const fn new() -> Self {
+        Self {
+            cursor: String::new(),
+            resume_after_full: None,
+            revocations_through: None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Batch {
@@ -94,23 +177,41 @@ pub(crate) struct Batch {
 /// Delete at most `limit` revoked authorities whose revocation was recorded at
 /// or before `cutoff_ms`, starting after `after` in incarnation order, in one
 /// immediate transaction.
+#[cfg(test)]
 pub(crate) fn delete_revoked_batch(
     conn: &mut Connection,
     after: &str,
     cutoff_ms: i64,
     limit: i64,
 ) -> rusqlite::Result<Batch> {
+    delete_revoked_batch_counted(conn, after, cutoff_ms, limit, &mut 0)
+}
+
+/// Delete one full-pass batch (see `delete_revoked_batch`), adding the SQLite
+/// virtual-machine steps its statements ran to `vm_steps`.
+fn delete_revoked_batch_counted(
+    conn: &mut Connection,
+    after: &str,
+    cutoff_ms: i64,
+    limit: i64,
+    vm_steps: &mut u64,
+) -> rusqlite::Result<Batch> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (examined, last): (i64, Option<String>) = tx
-        .prepare_cached(COUNT_CANDIDATES)?
-        .query_row(params![after, cutoff_ms, limit], |row| {
+    let (examined, last): (i64, Option<String>) = {
+        let mut count = tx.prepare_cached(COUNT_CANDIDATES)?;
+        let counted = count.query_row(params![after, cutoff_ms, limit], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })?;
+        *vm_steps += take_vm_steps(&count);
+        counted
+    };
     let deleted = if examined == 0 {
         0
     } else {
-        tx.prepare_cached(DELETE_CANDIDATES)?
-            .execute(params![after, cutoff_ms, limit])?
+        let mut delete = tx.prepare_cached(DELETE_CANDIDATES)?;
+        let deleted = delete.execute(params![after, cutoff_ms, limit])?;
+        *vm_steps += take_vm_steps(&delete);
+        deleted
     };
     tx.commit()?;
     Ok(Batch {
@@ -120,11 +221,122 @@ pub(crate) fn delete_revoked_batch(
     })
 }
 
+/// The virtual-machine steps `statement` ran since this was last called for
+/// it. Cached statements keep their counters between uses, so reading resets.
+fn take_vm_steps(statement: &rusqlite::Statement<'_>) -> u64 {
+    u64::try_from(statement.reset_status(rusqlite::StatementStatus::VmStep)).unwrap_or(0)
+}
+
+/// One batch of either mode, as the sweep loop needs it.
+struct Batched<C> {
+    examined: usize,
+    deleted: usize,
+    vm_steps: u64,
+    /// Where the next batch resumes.
+    next: C,
+    /// True when no candidate is left after this batch.
+    reached_end: bool,
+}
+
+/// Examine the revocations recorded after rowid `through`, oldest first, and
+/// delete the revoked authority of each one recorded at or before `cutoff_ms`,
+/// in one immediate transaction. Stops at the first younger revocation: every
+/// later one is younger too, apart from clock adjustments (see
+/// [`RECENT_MARGIN`]), and the next tick starts from it.
+fn delete_recent_batch(
+    conn: &mut Connection,
+    through: i64,
+    cutoff_ms: i64,
+    limit: i64,
+) -> rusqlite::Result<Batched<i64>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut batched = Batched {
+        examined: 0,
+        deleted: 0,
+        vm_steps: 0,
+        next: through,
+        reached_end: false,
+    };
+    {
+        let mut select = tx.prepare_cached(RECENT_REVOCATIONS)?;
+        let mut delete = tx.prepare_cached(DELETE_REVOKED_AUTHORITY)?;
+        // Read lazily so the walk stops reading at the first young revocation.
+        let mut revocations = select.query(params![through, limit])?;
+        let mut read = 0;
+        loop {
+            let Some(row) = revocations.next()? else {
+                batched.reached_end = read < limit;
+                break;
+            };
+            read += 1;
+            let (rowid, recorded_at_ms): (i64, i64) = (row.get(0)?, row.get(2)?);
+            if recorded_at_ms > cutoff_ms {
+                batched.reached_end = true;
+                break;
+            }
+            let incarnation: String = row.get(1)?;
+            batched.deleted += delete.execute([&incarnation])?;
+            batched.examined += 1;
+            batched.next = rowid;
+        }
+        drop(revocations);
+        batched.vm_steps = take_vm_steps(&select) + take_vm_steps(&delete);
+    }
+    tx.commit()?;
+    Ok(batched)
+}
+
+/// The highest revocation rowid whose revocation was recorded at or before
+/// `cutoff_ms`, or one less than the lowest rowid when there is none. Found by
+/// binary search over rowid, which costs a few index lookups: revocations are
+/// inserted with the current time and never deleted, so `recorded_at_ms` rises
+/// with rowid.
+pub(crate) fn revocations_recorded_through(
+    conn: &Connection,
+    cutoff_ms: i64,
+) -> rusqlite::Result<i64> {
+    // Two scalar subqueries, because SQLite answers each of MIN(rowid) and
+    // MAX(rowid) from one end of the table only when it is alone; together in
+    // one SELECT they scan every revocation.
+    let (lowest, highest): (Option<i64>, Option<i64>) = conn.query_row(
+        "SELECT (SELECT MIN(rowid) FROM gh_speech_task_revocations),
+                (SELECT MAX(rowid) FROM gh_speech_task_revocations)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let (Some(mut low), Some(mut high)) = (lowest, highest) else {
+        return Ok(0);
+    };
+    let mut through = low - 1;
+    let mut first_from = conn.prepare(
+        "SELECT rowid, recorded_at_ms FROM gh_speech_task_revocations
+         WHERE rowid >= ?1 ORDER BY rowid LIMIT 1",
+    )?;
+    while low <= high {
+        let middle = low + (high - low) / 2;
+        // A row exists at or after `middle`: `middle` is at most the highest rowid.
+        let (rowid, recorded_at_ms): (i64, i64) =
+            first_from.query_row([middle], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        if recorded_at_ms <= cutoff_ms {
+            through = rowid;
+            low = rowid + 1;
+        } else {
+            high = middle - 1;
+        }
+    }
+    Ok(through)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Sweep {
+    /// True when the tick walked recent revocations instead of a full pass.
+    pub(crate) recent: bool,
     pub(crate) batches: usize,
     pub(crate) examined: usize,
     pub(crate) deleted: usize,
+    /// SQLite virtual-machine steps the batches' statements ran: the work the
+    /// tick did, which a full pass spends on every stored authority.
+    pub(crate) vm_steps: u64,
     /// True when the last batch reached the end of the candidates.
     pub(crate) exhausted: bool,
     /// Why the tick stopped before reaching the end, if it did.
@@ -135,10 +347,78 @@ pub(crate) struct Sweep {
     pub(crate) elapsed: Duration,
 }
 
-/// Run batches until the candidates run out, `budget` has passed, or another
+fn cutoff(now_ms: i64) -> i64 {
+    now_ms.saturating_sub(REVOKED_MIN_AGE.as_millis() as i64)
+}
+
+/// The stop reason for a batch that could not run, or the error to report.
+fn contention(error: MaintenanceWriteError) -> Result<&'static str, String> {
+    match error {
+        MaintenanceWriteError::MutexHeld => Ok("connection_busy"),
+        MaintenanceWriteError::Busy(_) => Ok("database_busy"),
+        MaintenanceWriteError::Poisoned => {
+            Err("speech authority retention: database mutex poisoned".to_string())
+        }
+        MaintenanceWriteError::Failed(error) => Err(format!("speech authority retention: {error}")),
+    }
+}
+
+/// Run `batch` until the candidates run out, `budget` has passed, or another
 /// thread or process holds the database. Each batch is its own transaction on
 /// the shared connection, taken with `maintenance_write`, so requests waiting
-/// for the connection get it between batches.
+/// for the connection get it between batches. `cursor` moves only when a
+/// batch commits.
+fn run_batches<C>(
+    db: &Mutex<TrackedConnection>,
+    cursor: &mut C,
+    budget: Duration,
+    mut batch: impl FnMut(&mut Connection, &C) -> rusqlite::Result<Batched<C>>,
+) -> Result<Sweep, String> {
+    let started = Instant::now();
+    let deadline = started + budget;
+    let mut sweep = Sweep::default();
+    loop {
+        if Instant::now() >= deadline {
+            sweep.stopped = Some("time_budget");
+            break;
+        }
+        let outcome = crate::db::maintenance_write(db, BUSY_WAIT, |conn| {
+            if conn.is_readonly("main")? {
+                return Ok(None);
+            }
+            batch(conn, cursor).map(Some)
+        });
+        match outcome {
+            Ok(None) => {
+                sweep.stopped = Some("read_only");
+                break;
+            }
+            Ok(Some(batched)) => {
+                sweep.batches += 1;
+                sweep.examined += batched.examined;
+                sweep.deleted += batched.deleted;
+                sweep.vm_steps += batched.vm_steps;
+                *cursor = batched.next;
+                if batched.reached_end {
+                    sweep.exhausted = true;
+                    break;
+                }
+            }
+            Err(error) => {
+                sweep.stopped = Some(contention(error)?);
+                break;
+            }
+        }
+        std::thread::yield_now();
+    }
+    if sweep.stopped != Some("read_only") {
+        sweep.vacuum_pages = incremental_vacuum(db, INCREMENTAL_VACUUM_PAGES)?;
+    }
+    sweep.elapsed = started.elapsed();
+    Ok(sweep)
+}
+
+/// A full pass: run batches over every stored authority (see [`run_batches`]).
 ///
 /// `cursor` is the incarnation the next batch resumes after. Carrying it across
 /// batches and ticks means rows that qualify by revocation time but are not
@@ -151,60 +431,72 @@ pub(crate) fn sweep(
     budget: Duration,
     batch_rows: i64,
 ) -> Result<Sweep, String> {
-    let started = Instant::now();
-    let deadline = started + budget;
-    let cutoff_ms = now_ms.saturating_sub(REVOKED_MIN_AGE.as_millis() as i64);
-    let mut sweep = Sweep::default();
-    loop {
-        if Instant::now() >= deadline {
-            sweep.stopped = Some("time_budget");
-            break;
-        }
-        let batch = crate::db::maintenance_write(db, BUSY_WAIT, |conn| {
-            if conn.is_readonly("main")? {
-                return Ok(None);
-            }
-            delete_revoked_batch(conn, cursor.as_str(), cutoff_ms, batch_rows).map(Some)
-        });
-        match batch {
-            Ok(None) => {
-                sweep.stopped = Some("read_only");
-                break;
-            }
-            Ok(Some(batch)) => {
-                sweep.batches += 1;
-                sweep.examined += batch.examined;
-                sweep.deleted += batch.deleted;
-                match batch.last {
-                    Some(last) if (batch.examined as i64) >= batch_rows => *cursor = last,
-                    _ => {
-                        sweep.exhausted = true;
-                        cursor.clear();
-                        break;
-                    }
-                }
-            }
-            Err(MaintenanceWriteError::MutexHeld) => {
-                sweep.stopped = Some("connection_busy");
-                break;
-            }
-            Err(MaintenanceWriteError::Busy(_)) => {
-                sweep.stopped = Some("database_busy");
-                break;
-            }
-            Err(MaintenanceWriteError::Poisoned) => {
-                return Err("speech authority retention: database mutex poisoned".to_string())
-            }
-            Err(MaintenanceWriteError::Failed(error)) => {
-                return Err(format!("speech authority retention: {error}"))
-            }
-        }
-        std::thread::yield_now();
+    let cutoff_ms = cutoff(now_ms);
+    run_batches(db, cursor, budget, |conn, after: &String| {
+        let mut vm_steps = 0;
+        let batch =
+            delete_revoked_batch_counted(conn, after, cutoff_ms, batch_rows, &mut vm_steps)?;
+        let more = (batch.examined as i64) >= batch_rows;
+        Ok(Batched {
+            examined: batch.examined,
+            deleted: batch.deleted,
+            vm_steps,
+            reached_end: !more || batch.last.is_none(),
+            next: batch.last.filter(|_| more).unwrap_or_default(),
+        })
+    })
+}
+
+/// Walk the revocations recorded after rowid `through` (see
+/// [`delete_recent_batch`]), moving `through` past each one examined.
+pub(crate) fn sweep_recent(
+    db: &Mutex<TrackedConnection>,
+    through: &mut i64,
+    now_ms: i64,
+    budget: Duration,
+    batch_rows: i64,
+) -> Result<Sweep, String> {
+    let cutoff_ms = cutoff(now_ms);
+    let mut sweep = run_batches(db, through, budget, |conn, through: &i64| {
+        delete_recent_batch(conn, *through, cutoff_ms, batch_rows)
+    })?;
+    sweep.recent = true;
+    Ok(sweep)
+}
+
+/// One tick: a full pass until one has ended in this process, then walks of
+/// the revocations recorded since.
+pub(crate) fn tick(
+    db: &Mutex<TrackedConnection>,
+    progress: &mut Progress,
+    now_ms: i64,
+    budget: Duration,
+    batch_rows: i64,
+) -> Result<Sweep, String> {
+    if let Some(through) = progress.revocations_through.as_mut() {
+        return sweep_recent(db, through, now_ms, budget, batch_rows);
     }
-    if sweep.stopped != Some("read_only") {
-        sweep.vacuum_pages = incremental_vacuum(db, INCREMENTAL_VACUUM_PAGES)?;
+    if progress.resume_after_full.is_none() {
+        // A full pass starts here. It examines every authority whose revocation
+        // is at least as old as this tick's cutoff, so the walks after it can
+        // start at that cutoff, less the margin for clock adjustments.
+        let boundary = cutoff(now_ms).saturating_sub(RECENT_MARGIN.as_millis() as i64);
+        match crate::db::maintenance_write(db, BUSY_WAIT, |conn| {
+            revocations_recorded_through(conn, boundary)
+        }) {
+            Ok(through) => progress.resume_after_full = Some(through),
+            Err(error) => {
+                return Ok(Sweep {
+                    stopped: Some(contention(error)?),
+                    ..Sweep::default()
+                })
+            }
+        }
     }
-    sweep.elapsed = started.elapsed();
+    let sweep = sweep(db, &mut progress.cursor, now_ms, budget, batch_rows)?;
+    if sweep.exhausted {
+        progress.revocations_through = progress.resume_after_full.take();
+    }
     Ok(sweep)
 }
 
@@ -239,21 +531,24 @@ fn incremental_vacuum(db: &Mutex<TrackedConnection>, pages: i64) -> Result<Optio
     }
 }
 
-/// The retention tick's entry point: one bounded sweep, logged.
-pub(crate) fn run_tick(db: &Mutex<TrackedConnection>, now_ms: i64) {
-    let mut cursor = CURSOR
+/// The retention tick's entry point: one bounded tick, logged.
+pub(crate) fn run_tick(db: &Arc<Mutex<TrackedConnection>>, now_ms: i64) {
+    let mut slot = PROGRESS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match sweep(db, &mut cursor, now_ms, TICK_BUDGET, BATCH_ROWS) {
+    let progress = progress_for(&mut slot, db);
+    match tick(db, progress, now_ms, TICK_BUDGET, BATCH_ROWS) {
         Ok(sweep) => {
             let message = format!(
-                "speech authority retention: examined={} deleted={} batches={} exhausted={} stopped={} vacuum_pages={:?} elapsed_us={}",
+                "speech authority retention: mode={} examined={} deleted={} batches={} exhausted={} stopped={} vacuum_pages={:?} vm_steps={} elapsed_us={}",
+                if sweep.recent { "recent" } else { "full" },
                 sweep.examined,
                 sweep.deleted,
                 sweep.batches,
                 sweep.exhausted,
                 sweep.stopped.unwrap_or("none"),
                 sweep.vacuum_pages,
+                sweep.vm_steps,
                 sweep.elapsed.as_micros()
             );
             if sweep.deleted > 0 || sweep.vacuum_pages.is_some() {

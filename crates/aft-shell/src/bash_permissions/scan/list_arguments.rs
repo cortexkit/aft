@@ -224,7 +224,16 @@ impl Capture {
                 may_be_missing: true
             }
         );
-        if text.is_empty() || (!response_file && remote_url(text)) {
+        if text.is_empty() {
+            return;
+        }
+        // A program that does not parse URLs opens a network URL as an
+        // ordinary relative filename: when `https:` is a folder or a link to
+        // one, `head https://key` opens `key` inside it. The network reading
+        // names no local file, so the path reading below is the one to check.
+        // Windows cannot name such a folder, because a colon after a file
+        // name selects one of that file's data streams.
+        if cfg!(windows) && !response_file && remote_url(text) {
             return;
         }
         if super::is_device_file(text) {
@@ -357,6 +366,10 @@ mod tests {
 
     mod saved_option_regressions {
         include!("list_arguments/saved_option_regressions.rs");
+    }
+
+    mod network_url_words {
+        include!("list_arguments/network_url_words.rs");
     }
 
     #[test]

@@ -287,6 +287,14 @@ impl FetchDeadline {
     }
 
     fn remaining(&self) -> Duration {
+        #[cfg(test)]
+        if TEST_DEADLINE_ENDED.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|ended| ended.load(std::sync::atomic::Ordering::SeqCst))
+        }) {
+            return Duration::ZERO;
+        }
         self.at.saturating_duration_since(Instant::now())
     }
 
@@ -307,6 +315,29 @@ impl FetchDeadline {
             )
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Once the flag in here is raised, every fetch deadline checked on this
+    /// thread counts as passed. A test raises it from inside a response body
+    /// to end the fetch at an exact point instead of racing the wall clock.
+    static TEST_DEADLINE_ENDED: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Treat this thread's fetch deadlines as passed once `ended` is raised,
+/// until the returned guard drops.
+#[cfg(test)]
+fn end_deadlines_when_raised_for_test(ended: Arc<std::sync::atomic::AtomicBool>) -> impl Drop {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_DEADLINE_ENDED.with(|slot| slot.replace(None));
+        }
+    }
+    TEST_DEADLINE_ENDED.with(|slot| slot.replace(Some(ended)));
+    Restore
 }
 
 impl fmt::Display for UrlFetchError {

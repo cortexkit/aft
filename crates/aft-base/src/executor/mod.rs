@@ -106,9 +106,21 @@ pub enum Lane {
     /// root's last route unbinds; these are not, because a settlement records
     /// a call that already ran.
     CallLedger,
+    /// Tool calls that read only a remote URL (an outline or zoom whose every
+    /// target is an http(s) URL). Such a call reads no file in the root, and
+    /// its network fetch can take tens of seconds, so it takes no epoch gate,
+    /// is not an epoch reader a writer must drain, and does not wait for a
+    /// running or queued writer. Admitted ahead of the interactive deficit
+    /// round-robin pass on general workers, at most `URL_FETCH_CAP` per actor,
+    /// outside the actor's interactive capacity, and never on the last
+    /// `interactive_reserve` idle general workers.
+    UrlFetch,
 }
 
-const ALL_LANES: [Lane; 8] = [
+/// Most URL fetch jobs one actor runs at a time (see [`Lane::UrlFetch`]).
+pub const URL_FETCH_CAP: usize = 2;
+
+const ALL_LANES: [Lane; 9] = [
     Lane::PureRead,
     Lane::SerialLspStatus,
     Lane::HeavyInit,
@@ -117,6 +129,7 @@ const ALL_LANES: [Lane; 8] = [
     Lane::ProviderMetadata,
     Lane::CallLedger,
     Lane::WarmSearch,
+    Lane::UrlFetch,
 ];
 
 /// Scheduler class used to keep deferrable maintenance from occupying the
@@ -1936,6 +1949,7 @@ struct ActorState<C: ExecutorContext> {
     callgraph_acquisition_inflight: bool,
     provider_inflight: bool,
     call_ledger_inflight: bool,
+    url_fetch_inflight: usize,
     mutating_inflight: Option<RunningMutatingJob>,
     reader_admissions_while_promoted_writer_waited: u64,
     deficit: isize,
@@ -1981,6 +1995,7 @@ impl<C: ExecutorContext> ActorState<C> {
             callgraph_acquisition_inflight: false,
             provider_inflight: false,
             call_ledger_inflight: false,
+            url_fetch_inflight: 0,
             mutating_inflight: None,
             reader_admissions_while_promoted_writer_waited: 0,
             deficit: 0,
@@ -2021,11 +2036,14 @@ impl<C: ExecutorContext> ActorState<C> {
 
     fn has_queued_jobs_for(&self, job_class: JobClass) -> bool {
         if job_class == JobClass::Interactive {
-            // Provider and call-ledger jobs are admitted by their own passes.
-            self.interactive
-                .order
-                .iter()
-                .any(|lane| !matches!(lane, Lane::ProviderMetadata | Lane::CallLedger))
+            // Provider, call-ledger and URL fetch jobs are admitted by their
+            // own passes.
+            self.interactive.order.iter().any(|lane| {
+                !matches!(
+                    lane,
+                    Lane::ProviderMetadata | Lane::CallLedger | Lane::UrlFetch
+                )
+            })
         } else {
             self.class_queues(job_class).has_queued_jobs()
         }
@@ -2146,6 +2164,7 @@ struct ClassQueues<C: ExecutorContext> {
     maintenance_commit: VecDeque<QueuedJob<C>>,
     provider_metadata: VecDeque<QueuedJob<C>>,
     call_ledger: VecDeque<QueuedJob<C>>,
+    url_fetch: VecDeque<QueuedJob<C>>,
 }
 }
 
@@ -2161,6 +2180,7 @@ impl<C: ExecutorContext> ClassQueues<C> {
             maintenance_commit: VecDeque::new(),
             provider_metadata: VecDeque::new(),
             call_ledger: VecDeque::new(),
+            url_fetch: VecDeque::new(),
         }
     }
 
@@ -2250,7 +2270,7 @@ impl<C: ExecutorContext> ClassQueues<C> {
         self.order.iter().copied().find(|lane| {
             !matches!(
                 lane,
-                Lane::PureRead | Lane::ProviderMetadata | Lane::CallLedger
+                Lane::PureRead | Lane::ProviderMetadata | Lane::CallLedger | Lane::UrlFetch
             )
         })
     }
@@ -2320,26 +2340,18 @@ impl<C: ExecutorContext> ClassQueues<C> {
 
     fn fail_queued_jobs(&mut self) {
         self.order.clear();
-        fail_queued_job_queue(&mut self.pure_reads);
-        fail_queued_job_queue(&mut self.lsp_status);
-        fail_queued_job_queue(&mut self.heavy_init);
-        fail_queued_job_queue(&mut self.warm_search);
-        fail_queued_job_queue(&mut self.mutating);
-        fail_queued_job_queue(&mut self.maintenance_commit);
-        fail_queued_job_queue(&mut self.provider_metadata);
-        fail_queued_job_queue(&mut self.call_ledger);
+        // Every lane, so a lane added later cannot keep callers waiting.
+        for lane in ALL_LANES {
+            fail_queued_job_queue(self.queue_mut(lane));
+        }
     }
 
     fn cancel_queued_jobs(&mut self) -> usize {
         self.order.clear();
-        cancel_queued_job_queue(&mut self.pure_reads)
-            + cancel_queued_job_queue(&mut self.lsp_status)
-            + cancel_queued_job_queue(&mut self.heavy_init)
-            + cancel_queued_job_queue(&mut self.warm_search)
-            + cancel_queued_job_queue(&mut self.mutating)
-            + cancel_queued_job_queue(&mut self.maintenance_commit)
-            + cancel_queued_job_queue(&mut self.provider_metadata)
-            + cancel_queued_job_queue(&mut self.call_ledger)
+        ALL_LANES
+            .into_iter()
+            .map(|lane| cancel_queued_job_queue(self.queue_mut(lane)))
+            .sum()
     }
 
     fn cancel_queued_provider_jobs(&mut self) -> usize {
@@ -2447,6 +2459,7 @@ impl<C: ExecutorContext> ClassQueues<C> {
             Lane::MaintenanceCommit => &self.maintenance_commit,
             Lane::ProviderMetadata => &self.provider_metadata,
             Lane::CallLedger => &self.call_ledger,
+            Lane::UrlFetch => &self.url_fetch,
         }
     }
 
@@ -2460,6 +2473,7 @@ impl<C: ExecutorContext> ClassQueues<C> {
             Lane::MaintenanceCommit => &mut self.maintenance_commit,
             Lane::ProviderMetadata => &mut self.provider_metadata,
             Lane::CallLedger => &mut self.call_ledger,
+            Lane::UrlFetch => &mut self.url_fetch,
         }
     }
 }
@@ -2546,6 +2560,7 @@ fn lane_index(lane: Lane) -> usize {
         Lane::ProviderMetadata => 5,
         Lane::CallLedger => 6,
         Lane::WarmSearch => 7,
+        Lane::UrlFetch => 8,
     }
 }
 
@@ -2966,6 +2981,9 @@ fn complete_job<C: ExecutorContext>(
             }
             Lane::ProviderMetadata => actor.provider_inflight = false,
             Lane::CallLedger => actor.call_ledger_inflight = false,
+            Lane::UrlFetch => {
+                actor.url_fetch_inflight = actor.url_fetch_inflight.saturating_sub(1);
+            }
         }
 
         if outcome == JobCompletionOutcome::Panicked && lane == Lane::Mutating {
@@ -3061,8 +3079,22 @@ fn dispatch_runnable<C: ExecutorContext>(
             return;
         }
 
-        made_progress |= dispatch_call_ledger(
+        made_progress |= dispatch_side_lane(
             state,
+            AdmissionPass::CallLedger,
+            heavy,
+            run_tx,
+            event_tx,
+            nonrunnable_dispatches,
+            &mut dispatch_failed,
+        );
+        if dispatch_failed || state.idle_workers == 0 {
+            return;
+        }
+
+        made_progress |= dispatch_side_lane(
+            state,
+            AdmissionPass::UrlFetch,
             heavy,
             run_tx,
             event_tx,
@@ -3288,13 +3320,17 @@ fn dispatch_provider_metadata<C: ExecutorContext>(
     made_progress
 }
 
-/// Call-ledger jobs are admitted ahead of the interactive deficit round-robin
-/// (DRR) pass, on general workers, without the actor's read cap, epoch gate or
-/// writer barrier: a keyed reply cannot be written until its settlement
-/// commits, so it must not wait for the reads queued or running on its root.
-/// Each actor runs one at a time, in submission order.
-fn dispatch_call_ledger<C: ExecutorContext>(
+/// Call-ledger and URL fetch jobs are admitted ahead of the interactive
+/// deficit round-robin (DRR) pass, on general workers, without the actor's
+/// read cap, epoch gate or writer barrier. A keyed reply cannot be written
+/// until its call-ledger settlement commits, so it must not wait for the reads
+/// queued or running on its root; a URL fetch reads nothing in the root. Each
+/// actor runs one call-ledger job at a time, in submission order, and up to
+/// `URL_FETCH_CAP` URL fetches; URL fetches also leave general workers free
+/// for other lanes (see [`can_dispatch_url_fetch`]). `pass` names the lane.
+fn dispatch_side_lane<C: ExecutorContext>(
     state: &mut SchedulerState<C>,
+    pass: AdmissionPass,
     heavy: &Arc<HeavySemaphore>,
     run_tx: &Sender<RunJob<C>>,
     event_tx: &Sender<SchedulerEvent<C>>,
@@ -3303,7 +3339,12 @@ fn dispatch_call_ledger<C: ExecutorContext>(
 ) -> bool {
     let mut made_progress = false;
     for _ in 0..state.actor_order.len() {
-        if !can_dispatch_class(state, JobClass::Interactive) {
+        let can_dispatch = if pass == AdmissionPass::UrlFetch {
+            can_dispatch_url_fetch(state)
+        } else {
+            can_dispatch_class(state, JobClass::Interactive)
+        };
+        if !can_dispatch {
             break;
         }
         state.cursor %= state.actor_order.len();
@@ -3312,14 +3353,7 @@ fn dispatch_call_ledger<C: ExecutorContext>(
         let Some(actor) = state.actors.get_mut(&root_id).filter(|actor| !actor.fatal) else {
             continue;
         };
-        if let Some(run_job) = try_admit_actor(
-            &root_id,
-            actor,
-            AdmissionPass::CallLedger,
-            &state.config,
-            heavy,
-            None,
-        ) {
+        if let Some(run_job) = try_admit_actor(&root_id, actor, pass, &state.config, heavy, None) {
             made_progress = true;
             if !launch_run_job(state, run_job, run_tx, event_tx, nonrunnable_dispatches) {
                 *dispatch_failed = true;
@@ -3393,10 +3427,11 @@ fn launch_run_job<C: ExecutorContext>(
     true
 }
 
-fn can_dispatch_class<C: ExecutorContext>(state: &SchedulerState<C>, job_class: JobClass) -> bool {
-    // Running binds and metadata have already reduced idle_workers. Hold back
-    // only the unused part of each reservation, or each running bind would also
-    // remove a general-pool slot. All jobs still use one worker channel.
+/// Idle workers of the general pool: running binds and metadata have already
+/// reduced idle_workers, so hold back only the unused part of each
+/// reservation, or each running bind would also remove a general-pool slot.
+/// All jobs still use one worker channel.
+fn general_idle<C: ExecutorContext>(state: &SchedulerState<C>) -> usize {
     let provider_idle = state
         .config
         .provider_reserve
@@ -3405,7 +3440,11 @@ fn can_dispatch_class<C: ExecutorContext>(state: &SchedulerState<C>, job_class: 
         .config
         .bind_reserve
         .saturating_sub(state.binds_inflight);
-    let general_idle = state.idle_workers.saturating_sub(bind_idle + provider_idle);
+    state.idle_workers.saturating_sub(bind_idle + provider_idle)
+}
+
+fn can_dispatch_class<C: ExecutorContext>(state: &SchedulerState<C>, job_class: JobClass) -> bool {
+    let general_idle = general_idle(state);
     if general_idle == 0 {
         return false;
     }
@@ -3416,6 +3455,14 @@ fn can_dispatch_class<C: ExecutorContext>(state: &SchedulerState<C>, job_class: 
                 && general_idle > state.config.interactive_reserve
         }
     }
+}
+
+/// A URL fetch can wait tens of seconds on a remote server, so like
+/// maintenance it may start only while more than `interactive_reserve`
+/// general workers are idle: however many fetches run, on every root, that
+/// many workers stay free for reads, edits and call-ledger work.
+fn can_dispatch_url_fetch<C: ExecutorContext>(state: &SchedulerState<C>) -> bool {
+    general_idle(state) > state.config.interactive_reserve
 }
 
 #[rustfmt::skip]
@@ -3433,6 +3480,9 @@ enum AdmissionPass {
     /// Call-ledger jobs: like provider jobs they bypass the deficit round-robin
     /// pass and the epoch gate, but they use general workers.
     CallLedger,
+    /// URL fetch jobs: admitted like call-ledger jobs, up to
+    /// `URL_FETCH_CAP` per actor (see [`Lane::UrlFetch`]).
+    UrlFetch,
     /// The ordinary DRR pass for one job class.
     Class(JobClass),
 }
@@ -3451,9 +3501,10 @@ fn try_admit_actor<C: ExecutorContext>(
 ) -> Option<RunJob<C>> {
     let bind_pass = pass == AdmissionPass::Bind;
     let job_class = match pass {
-        AdmissionPass::Bind | AdmissionPass::ProviderMetadata | AdmissionPass::CallLedger => {
-            JobClass::Interactive
-        }
+        AdmissionPass::Bind
+        | AdmissionPass::ProviderMetadata
+        | AdmissionPass::CallLedger
+        | AdmissionPass::UrlFetch => JobClass::Interactive,
         AdmissionPass::Class(job_class) => job_class,
     };
     let lane = match pass {
@@ -3467,6 +3518,11 @@ fn try_admit_actor<C: ExecutorContext>(
             .call_ledger
             .front()
             .map(|_| Lane::CallLedger)?,
+        AdmissionPass::UrlFetch => actor
+            .interactive
+            .url_fetch
+            .front()
+            .map(|_| Lane::UrlFetch)?,
         // Only the bind itself: an edit queued ahead of it waits for the
         // general pool (it is not admitted here, so it can never occupy a
         // reserved bind worker), and the bind runs first.
@@ -3501,7 +3557,10 @@ fn try_admit_actor<C: ExecutorContext>(
             lane,
             Lane::PureRead | Lane::SerialLspStatus | Lane::HeavyInit | Lane::WarmSearch
         );
-    if !matches!(lane, Lane::ProviderMetadata | Lane::CallLedger) {
+    if !matches!(
+        lane,
+        Lane::ProviderMetadata | Lane::CallLedger | Lane::UrlFetch
+    ) {
         if actor.writer_inflight && !shared_bind_admits_lane {
             queue_trace::note_head(actor, job_class, lane, QueueBlocker::Writer);
             return None;
@@ -3546,7 +3605,8 @@ fn try_admit_actor<C: ExecutorContext>(
         .saturating_sub(usize::from(actor.maintenance_commit_inflight))
         .saturating_sub(usize::from(actor.callgraph_acquisition_inflight))
         .saturating_sub(usize::from(actor.provider_inflight))
-        .saturating_sub(usize::from(actor.call_ledger_inflight));
+        .saturating_sub(usize::from(actor.call_ledger_inflight))
+        .saturating_sub(actor.url_fetch_inflight);
     let actor_has_interactive_capacity = actor_interactive_inflight < config.actor_cap;
     let runnable = match lane {
         Lane::PureRead => actor.read_inflight < config.read_cap && actor_has_interactive_capacity,
@@ -3591,6 +3651,9 @@ fn try_admit_actor<C: ExecutorContext>(
         // Short database bookkeeping, outside the per-actor interactive cap:
         // one at a time keeps each actor's ledger writes in submission order.
         Lane::CallLedger => !actor.call_ledger_inflight,
+        // A slow remote server must not take every worker: each actor runs a
+        // few fetches at a time, outside its interactive cap.
+        Lane::UrlFetch => actor.url_fetch_inflight < URL_FETCH_CAP,
     };
 
     if !runnable {
@@ -3663,6 +3726,10 @@ fn try_admit_actor<C: ExecutorContext>(
         }
         Lane::CallLedger => {
             actor.call_ledger_inflight = true;
+            actor.actor_total_inflight += 1;
+        }
+        Lane::UrlFetch => {
+            actor.url_fetch_inflight += 1;
             actor.actor_total_inflight += 1;
         }
     }
@@ -4003,6 +4070,8 @@ fn run_lane_job<C: ExecutorContext>(run_job: &mut RunJob<C>) -> LaneRun {
         // Call-ledger writes go through the database's own mutex and touch no
         // index state, so they take no epoch gate.
         Lane::CallLedger => run(job),
+        // A URL fetch reads no file in the root, so it takes no epoch gate.
+        Lane::UrlFetch => run(job),
         Lane::Mutating if run_job.shared_bind_gate => {
             // A cancelled bind never touches the gate.
             if cancel_requested() {

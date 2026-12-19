@@ -13,22 +13,95 @@ export interface TransportDeadStub {
   dead: string;
   /** The script the stand-in's interpreter runs; its path never changes. */
   deadBody: string;
+  /** Every request a stand-in read while the window was open, one per line. */
+  requestLog: string;
 }
+
+/** The file beside the swapped path that names the real binary. */
+const DEAD_TRANSPORT_LIVE_FILE = "aft-dead-live";
+/** The file beside the swapped path that records every request a stand-in read. */
+const DEAD_TRANSPORT_REQUEST_LOG = "aft-dead-requests.log";
 
 /**
  * What the stand-in a transport-dead window installs actually does.
  *
- * It reads the request the bridge writes to it and only then exits, without
- * answering. That order is the whole point: the request has provably been
- * handed over before the process dies, so nothing can say whether the command
- * ran, and bash has to refuse rather than run it a second time somewhere else.
- * The exit status is an arbitrary non-zero one, chosen so the line it leaves
- * in the plugin log is recognisably this stand-in rather than a real crash.
+ * It dies on the bash tool's request, after reading it and without passing it
+ * on or answering it. That order is the whole point: the bash request has
+ * provably been handed over before the process dies, so nothing can say
+ * whether the command ran, and bash has to refuse rather than run it a second
+ * time somewhere else. The exit status is an arbitrary non-zero one, chosen so
+ * the line it leaves in the plugin log is recognisably this stand-in rather
+ * than a real crash.
+ *
+ * Every other request goes to the real binary, started on the first one, which
+ * answers it as usual. The bridge sends more than bash once the old process is
+ * gone: it configures and version-checks the new one, and the plugin drains
+ * background completions and forwards pending bash detaches on its own
+ * schedule. An earlier stand-in died on whichever request came first. When
+ * that was one of these, the bridge counted a crash and refused new requests
+ * for its restart cooldown, and the bash request that arrived inside the
+ * cooldown was rejected before anything was written. That failure provably
+ * sent nothing, so the plugin rightly offered the host fallback, and the rows
+ * that assert a refusal failed whenever the timing went that way.
+ *
+ * The bridge writes each request as `{"id":"<n>","command":"<name>",...` with
+ * the id first, so the command is read from the text after the id's closing
+ * quote. Every request read is appended to the log beside the swapped path
+ * before it is acted on, which is how the harness checks that a refusal
+ * followed a bash request that was really sent.
  */
-export const DEAD_TRANSPORT_STUB_BODY = `# Accept the request the AFT bridge writes, then die without answering it.
-read -r _request
-exit 7
+export const DEAD_TRANSPORT_STUB_BODY = `# Stand in for the real aft while a transport-dead window is open: pass every
+# request except bash on to the real binary, and die on reading the bash one.
+state=$(dirname "$1")
+engine=""
+while IFS= read -r request || [ -n "$request" ]; do
+  printf '%s\\n' "$request" >>"$state/${DEAD_TRANSPORT_REQUEST_LOG}"
+  rest=\${request#'{"id":"'}
+  rest=\${rest#*'"'}
+  case "$rest" in
+    ',"command":"bash",'*)
+      if [ -n "$engine" ]; then kill -KILL "$engine" 2>/dev/null; fi
+      exit 7
+      ;;
+  esac
+  if [ -z "$engine" ]; then
+    pipe="$state/aft-dead-pipe.$$"
+    rm -f "$pipe"
+    mkfifo "$pipe" || exit 70
+    "$(cat "$state/${DEAD_TRANSPORT_LIVE_FILE}")" <"$pipe" &
+    engine=$!
+    exec 3>"$pipe"
+    rm -f "$pipe"
+  fi
+  printf '%s\\n' "$request" >&3
+done
+# The bridge closed its end without sending bash: let the real binary finish.
+if [ -n "$engine" ]; then
+  exec 3>&-
+  wait "$engine"
+  exit $?
+fi
+exit 0
 `;
+
+/**
+ * Read back which commands the stand-ins took off the transport, in order.
+ * A line that is not a request object is kept as `<unreadable>` so it still
+ * shows up in a failure report.
+ */
+export function deadTransportRequestCommands(log: string): string[] {
+  return log
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((line) => {
+      try {
+        const command = (JSON.parse(line) as { command?: unknown }).command;
+        return typeof command === "string" ? command : "<unreadable>";
+      } catch {
+        return "<unreadable>";
+      }
+    });
+}
 
 /**
  * The file the swapped `aft` symlink points at while the transport is dead.
@@ -91,9 +164,11 @@ export function deadTransportStubSource(bodyPath: string): string {
  * and reported a failure that proves nothing was sent. A CI run took the
  * second branch, the break-glass path opened, and the command ran for real.
  *
- * So the dead state is a stand-in that accepts the request and then dies. Both
- * orderings now end in an undeterminable outcome, and the refusal the rows
- * assert is a property of the transport failure rather than of the timing.
+ * So the dead state is a stand-in that accepts the bash request and then
+ * dies; see DEAD_TRANSPORT_STUB_BODY for why every other request still reaches
+ * the real binary. Both orderings now end in an undeterminable outcome, and
+ * the refusal the rows assert is a property of the transport failure rather
+ * than of the timing.
  *
  * The variable therefore names a symlink: the real binary while the plugin
  * starts and registers, the stand-in for the declared window.
@@ -121,7 +196,12 @@ export async function makeTransportDeadStub(
     live: nativeExecutable,
     dead,
     deadBody,
+    requestLog: join(stateRoot, DEAD_TRANSPORT_REQUEST_LOG),
   };
+  // Per stand-in data lives beside the swapped path, which the stand-in gets
+  // as its first argument; the body itself is shared between scenarios.
+  await writeFile(join(stateRoot, DEAD_TRANSPORT_LIVE_FILE), nativeExecutable);
+  await rm(stub.requestLog, { force: true });
   await pointTransportDeadStub(stub, false);
   return stub;
 }
