@@ -72,6 +72,7 @@ impl fmt::Display for QueueObservation {
             Lane::MaintenanceCommit => "maintenance_commit",
             Lane::ProviderMetadata => "provider_metadata",
             Lane::CallLedger => "call_ledger",
+            Lane::UrlFetch => "url_fetch",
         };
         write!(f, "queue_lane={lane} queue_waited_on=")?;
         let mut separator = "";

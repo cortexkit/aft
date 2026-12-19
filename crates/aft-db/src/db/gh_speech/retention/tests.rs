@@ -638,3 +638,117 @@ fn bench_revoked_retention_on_large_rows() {
         }
     }
 }
+
+/// Compares one full pass with one revocation walk on a database shaped like a
+/// day of launches. Not part of the suite.
+///
+/// `AFT_SPEECH_TICK_BENCH_DIR` names the directory for the database
+/// (required); `AFT_SPEECH_TICK_BENCH_KEPT` the young revoked authorities kept
+/// for their day of margin (default 14400, ten launches a minute);
+/// `AFT_SPEECH_TICK_BENCH_HISTORY` older revocations whose authorities are
+/// already gone (default 200000). Before each measured tick a second
+/// connection writes, as the GitHub shim processes do, so the measured
+/// connection starts with an invalidated page cache.
+#[test]
+#[ignore = "benchmark that writes hundreds of megabytes; see its doc comment"]
+fn bench_full_pass_against_revocation_walk() {
+    let env = |name: &str| std::env::var(name).ok();
+    let dir = std::path::PathBuf::from(env("AFT_SPEECH_TICK_BENCH_DIR").expect("bench dir"));
+    let kept: usize = env("AFT_SPEECH_TICK_BENCH_KEPT").map_or(14_400, |v| v.parse().unwrap());
+    let history: usize =
+        env("AFT_SPEECH_TICK_BENCH_HISTORY").map_or(200_000, |v| v.parse().unwrap());
+    let path = dir.join("aft.db");
+    let payload = "7,".repeat(8 * 1024);
+    let incarnation = |label: &str, index: usize| {
+        format!(
+            "{:032x}-{label}",
+            (index as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        )
+    };
+    {
+        let mut conn = crate::db::open(&path).unwrap();
+        let tx = conn.transaction().unwrap();
+        for index in 0..history {
+            tx.execute(
+                "INSERT INTO gh_speech_task_revocations(incarnation,reason,recorded_at_ms) VALUES(?1,'terminal',?2)",
+                params![incarnation("gone", index), NOW_MS - 3 * DAY_MS],
+            )
+            .unwrap();
+        }
+        let mut authority = |label: &str, index: usize, at: i64| {
+            let id = incarnation(label, index);
+            tx.execute(
+                "INSERT INTO gh_speech_authorities(incarnation,minting_run,harness,session_id,task_id,record_json,record_digest,phase)
+                 VALUES(?1,'run','test','session',?1,?2,?3,'revoked')",
+                params![id, payload, [0_u8; 32].as_slice()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO gh_speech_task_revocations(incarnation,reason,recorded_at_ms) VALUES(?1,'terminal',?2)",
+                params![id, at],
+            )
+            .unwrap();
+        };
+        for index in 0..10 {
+            authority("a", index, NOW_MS - DAY_MS + 30_000);
+        }
+        for index in 0..10 {
+            authority("b", index, NOW_MS - DAY_MS + 90_000);
+        }
+        for index in 0..kept {
+            authority("kept", index, NOW_MS - HOUR_MS);
+        }
+        tx.commit().unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+    }
+    let db = shared(&dir);
+    let other = crate::db::open(&path).unwrap();
+    let foreign_write = || {
+        other
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS bench_touch(x); INSERT INTO bench_touch VALUES(1);",
+            )
+            .unwrap();
+    };
+    let mut progress = Progress::new();
+    let first = tick(
+        &db,
+        &mut progress,
+        NOW_MS,
+        Duration::from_secs(600),
+        BATCH_ROWS,
+    )
+    .unwrap();
+    assert_eq!(
+        (first.recent, first.deleted, first.exhausted),
+        (false, 0, true)
+    );
+
+    foreign_write();
+    let full = sweep(
+        &db,
+        &mut String::new(),
+        NOW_MS + 60_000,
+        Duration::from_secs(600),
+        BATCH_ROWS,
+    )
+    .unwrap();
+    foreign_write();
+    let recent = tick(
+        &db,
+        &mut progress,
+        NOW_MS + 120_000,
+        Duration::from_secs(600),
+        BATCH_ROWS,
+    )
+    .unwrap();
+    eprintln!(
+        "kept={kept} history={history} full: deleted={} vm_steps={} elapsed={:?}; recent: deleted={} examined={} vm_steps={} elapsed={:?}",
+        full.deleted, full.vm_steps, full.elapsed, recent.deleted, recent.examined, recent.vm_steps, recent.elapsed
+    );
+    assert_eq!(
+        (full.deleted, recent.deleted, recent.recent),
+        (10, 10, true)
+    );
+}

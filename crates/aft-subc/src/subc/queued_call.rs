@@ -20,6 +20,9 @@ fn lane_for(
 ) -> Lane {
     use crate::data_layer::surfaces::DataCheckoutProbe;
 
+    if matches!(name, "outline" | "zoom") && reads_only_urls(arguments) {
+        return Lane::UrlFetch;
+    }
     // An explicit path may select another checkout. Don't resolve paths or
     // open views on the transport thread just to pick an executor lane.
     if name != "search"
@@ -49,9 +52,61 @@ fn lane_for(
     Lane::HeavyInit
 }
 
+/// Argument keys an outline or zoom call names a location under, at the top
+/// level or in each entry of `batch` (or the older `targets`).
+const LOCATION_KEYS: [&str; 5] = ["target", "url", "path", "filePath", "file"];
+
+/// True when an outline or zoom call names at least one location and every
+/// location it names is an http(s) URL. Such a call reads no file in the root
+/// (see [`Lane::UrlFetch`]). Any other location, an `issue://` or `pr://`
+/// target, or a value of an unexpected shape keeps the call on its usual lane.
+fn reads_only_urls(arguments: &Value) -> bool {
+    fn collect<'a>(value: &'a Value, locations: &mut Vec<&'a Value>) {
+        match value {
+            Value::Array(items) => locations.extend(items),
+            other => locations.push(other),
+        }
+    }
+    let Some(arguments) = arguments.as_object() else {
+        return false;
+    };
+    let mut locations = Vec::new();
+    for key in LOCATION_KEYS {
+        if let Some(value) = arguments.get(key) {
+            collect(value, &mut locations);
+        }
+    }
+    for key in ["batch", "targets"] {
+        let Some(entries) = arguments.get(key) else {
+            continue;
+        };
+        let Some(entries) = entries.as_array() else {
+            return false;
+        };
+        for entry in entries {
+            let Some(entry) = entry.as_object() else {
+                return false;
+            };
+            for key in LOCATION_KEYS {
+                if let Some(value) = entry.get(key) {
+                    collect(value, &mut locations);
+                }
+            }
+        }
+    }
+    !locations.is_empty()
+        && locations
+            .iter()
+            .all(|location| location.as_str().is_some_and(crate::url_fetch::is_http_url))
+}
+
 #[cfg(test)]
 #[path = "search_queue_tests.rs"]
 mod search_queue_tests;
+
+#[cfg(test)]
+#[path = "url_fetch_lane_tests.rs"]
+mod url_fetch_lane_tests;
 
 #[cfg(all(test, unix))]
 #[tokio::test]
