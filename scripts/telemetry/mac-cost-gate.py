@@ -35,10 +35,25 @@ def utcnow():
     return datetime.now(timezone.utc)
 
 
-def window_end(now):
-    if not 3 <= now.hour < 5:
+def start_window(now):
+    """Return (hold_from, end) for a start between 02:00 and 05:00 UTC, else None.
+
+    The run may build from 02:00 but only measures between hold_from (03:00) and
+    end (05:00), when the MOTOR hold expires. Asking for the hold from 03:00,
+    rather than after a long build, lets MOTOR keep long fleet jobs off the Mac
+    mini for the whole measurement window.
+    """
+    if not 2 <= now.hour < 5:
         return None
-    return now.replace(hour=5, minute=0, second=0, microsecond=0)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return midnight.replace(hour=3), midnight.replace(hour=5)
+
+
+def sleep_until(moment):
+    """Wait until the given UTC time, printing a heartbeat at least once a minute."""
+    while (remaining := (moment - utcnow()).total_seconds()) > 0:
+        print(f"prepared early; waiting until {moment.isoformat()} to request MOTOR hold", flush=True)
+        time.sleep(min(60, remaining))
 
 
 def write_json(path, payload):
@@ -333,10 +348,12 @@ def run(args):
             with Path(summary).open("a", encoding="utf-8") as handle:
                 handle.write(f"### Mac nightly cost: {state}\n\n")
 
-    end = window_end(utcnow())
-    if end is None:
-        status("not run: outside 03:00–05:00 UTC window")
+    launched = utcnow()
+    window = start_window(launched)
+    if window is None:
+        status("not run: outside 02:00–05:00 UTC start window")
         return 0
+    hold_from, end = window
     duration = expected_duration(home / "measured-durations.json")
     if not enough_time(end, duration):
         status("not run: too late in the window")
@@ -353,22 +370,30 @@ def run(args):
     binary = home / "target" / "release" / "aft"
     environment = os.environ.copy()
     environment["CARGO_TARGET_DIR"] = str(home / "target")
-    print("preparing release binary before requesting MOTOR hold", flush=True)
-    subprocess.run(["cargo", "build", "--features", "wasm-grammars", "--release", "-p", "agent-file-tools"],
-                   cwd=source, env=environment, check=True, timeout=75 * 60)
-    if not binary.is_file() or not os.access(binary, os.X_OK):
-        raise RuntimeError(f"prepared binary missing: {binary}")
-    print("preparing pinned corpus before requesting MOTOR hold", flush=True)
-    gate.prepare_repositories(payload, names, home / "corpus")
-    # Setup may consume most of the window on a cold build. Do not make fleet
-    # jobs wait when there is no longer enough time for a useful measurement.
-    if not enough_time(end, duration):
-        status("not run: too late in the window")
-        return 0
     hold = Hold(args.hold_dir, end, args.grant_dir)
+    # A run started inside the measurement window asks for the hold before
+    # building, so MOTOR stops admitting long fleet jobs while the build runs.
+    # An earlier start builds first and asks at 03:00.
+    hold_first = launched >= hold_from
     monitor = None
     try:
-        hold.request()
+        if hold_first:
+            hold.request()
+        print("preparing release binary", flush=True)
+        subprocess.run(["cargo", "build", "--features", "wasm-grammars", "--release", "-p", "agent-file-tools"],
+                       cwd=source, env=environment, check=True, timeout=75 * 60)
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            raise RuntimeError(f"prepared binary missing: {binary}")
+        print("preparing pinned corpus", flush=True)
+        gate.prepare_repositories(payload, names, home / "corpus")
+        sleep_until(hold_from)
+        # Setup may consume most of the window on a cold build. Do not make fleet
+        # jobs wait when there is no longer enough time for a useful measurement.
+        if not enough_time(end, duration):
+            status("not run: too late in the window")
+            return 0
+        if not hold_first:
+            hold.request()
         if not hold.wait():
             status("not run: machine busy")
             return 0

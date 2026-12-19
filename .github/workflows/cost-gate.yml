@@ -93,7 +93,9 @@ jobs:
     name: OSS index cost gate (Mac mini)
     if: ${{ github.event_name == 'schedule' || inputs.runner != 'linux' }}
     runs-on: [self-hosted, mac-mini]
-    timeout-minutes: 180
+    # A dispatch at 02:00 UTC can measure until 05:00; the extra half hour
+    # covers releasing the hold and uploading results after the window.
+    timeout-minutes: 210
     steps:
       - uses: actions/checkout@v5
 
