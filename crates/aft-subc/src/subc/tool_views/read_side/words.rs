@@ -3,7 +3,8 @@
 //! Numbers, file names, patterns and descriptions come from the call, not
 //! from here.
 
-/// Words from the approved text, `aft-read-side-rows.md` (15 Dec 2026).
+/// Words from the approved text, `aft-read-side-rows.md` (15 Dec 2026), and
+/// the singular counts and "+" marker Ufuk approved on 19 Dec 2026.
 pub(super) const APPROVED: &[(&str, &str)] = &[
     // How the call ended, as counts and states.
     ("lines", "lines"),
@@ -48,13 +49,8 @@ pub(super) const APPROVED: &[(&str, &str)] = &[
     ("stopping", "Stopping"),
     ("checked_on", "Checked on"),
     ("checking_on", "Checking on"),
-];
-
-/// Words the approved text does not give. They are provisional: each needs
-/// approval before the rows ship.
-pub(super) const PENDING_APPROVAL: &[(&str, &str)] = &[
     // Singular counts: "1 line", "1 entry", "1 match in 1 file", "1 result",
-    // "1 symbol", "1 comment". "1 file" uses the approved "file". "line" also
+    // "1 symbol", "1 comment". "1 file" uses "file" above. "line" also
     // names a one-line part of a file: "line 5" rather than "lines 5–5".
     ("line", "line"),
     ("entry", "entry"),
@@ -69,7 +65,6 @@ pub(super) const PENDING_APPROVAL: &[(&str, &str)] = &[
 fn word(key: &str) -> &'static str {
     APPROVED
         .iter()
-        .chain(PENDING_APPROVAL)
         .find(|(name, _)| *name == key)
         .map(|(_, text)| *text)
         .unwrap_or_else(|| panic!("no read-side word named {key}"))
@@ -101,11 +96,7 @@ mod tests {
 
     #[test]
     fn read_side_words_have_unique_keys_and_fill_as_literals() {
-        let mut keys: Vec<_> = APPROVED
-            .iter()
-            .chain(PENDING_APPROVAL)
-            .map(|(k, _)| k)
-            .collect();
+        let mut keys: Vec<_> = APPROVED.iter().map(|(k, _)| k).collect();
         let count = keys.len();
         keys.sort();
         keys.dedup();
