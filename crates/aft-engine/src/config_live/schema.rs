@@ -102,6 +102,7 @@ pub fn settings_declaration() -> Value {
         .expect("settings schema")
         .remove("$id");
     setup_sections(&mut schema["properties"]);
+    order_page(&mut schema["properties"]);
     schema
 }
 
@@ -248,6 +249,23 @@ fn setup_sections(fields: &mut Value) {
     ] {
         fields[feature]["x-ck-setup"] =
             json!({"feature": feature, "order": order, "recommended": recommended});
+    }
+}
+
+/// Place each visible top-level setting on the page, and name the two sections
+/// that gather loose settings. The page orders a section by its members' lowest
+/// number.
+fn order_page(fields: &mut Value) {
+    for (step, (members, section)) in page::ORDER.iter().enumerate() {
+        for (offset, name) in members.iter().enumerate() {
+            let node = fields
+                .get_mut(*name)
+                .unwrap_or_else(|| panic!("ordered setting {name}"));
+            node["x-ck-order"] = json!((step + 1) * 10 + offset);
+            if let Some(section) = section {
+                node["x-ck-section"] = json!(section);
+            }
+        }
     }
 }
 

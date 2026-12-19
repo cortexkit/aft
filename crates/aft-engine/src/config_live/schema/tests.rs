@@ -1543,3 +1543,83 @@ fn config_settings_page_descriptions_and_choice_names() {
         assert_eq!(refused.code, RefusalCode::ValueInvalid, "{path}");
     }
 }
+
+#[test]
+fn config_settings_page_order_and_sections() {
+    let schema = validated();
+    let declaration = settings_declaration();
+    for served in [&declaration, schema.normalized()] {
+        let fields = served["properties"].as_object().unwrap();
+        let mut placed = Vec::new();
+        for (name, field) in fields {
+            if field["x-ck-hidden"] == true {
+                assert!(field.get("x-ck-order").is_none(), "{name}");
+                assert!(field.get("x-ck-section").is_none(), "{name}");
+                continue;
+            }
+            let order = field["x-ck-order"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("visible {name} has no place on the page"));
+            placed.push((order, name.as_str(), field["x-ck-section"].as_str()));
+        }
+        placed.sort();
+        assert_eq!(
+            placed,
+            [
+                (10, "file_access", None),
+                (20, "sandbox", None),
+                (30, "approvals", None),
+                (40, "bash", None),
+                (50, "edit_mode", Some("Edits")),
+                (51, "format_on_edit", Some("Edits")),
+                (52, "formatter", Some("Edits")),
+                (53, "formatter_timeout_secs", Some("Edits")),
+                (54, "validate_on_edit", Some("Edits")),
+                (55, "checker", Some("Edits")),
+                (56, "type_checker_timeout_secs", Some("Edits")),
+                (60, "backup", None),
+                (70, "github", None),
+                (71, "git", None),
+                (80, "indexes", None),
+                (81, "search", None),
+                (82, "semantic", None),
+                (90, "inspect", None),
+                (91, "lsp", None),
+                (100, "revision_reads", Some("Tools")),
+                (101, "url_fetch_allow_private", Some("Tools")),
+                (110, "remote_exec", None),
+                (111, "shell", None),
+                (112, "index", None),
+                (113, "gh_shim", None),
+                (120, "storage", None),
+                (121, "durability", None),
+                (122, "idle", None),
+                (123, "experimental", None),
+                (130, "memory", None),
+            ]
+        );
+    }
+    // Only top-level settings are placed; nothing below them, and nothing in
+    // the harness map, carries either mark.
+    fn marks(node: &Value, path: &str, found: &mut Vec<String>) {
+        match node {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    if matches!(key.as_str(), "x-ck-order" | "x-ck-section") {
+                        found.push(path.to_owned());
+                    }
+                    marks(child, &format!("{path}/{key}"), found);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| marks(item, path, found)),
+            _ => {}
+        }
+    }
+    for (name, field) in declaration["properties"].as_object().unwrap() {
+        let mut found = Vec::new();
+        for (key, child) in field.as_object().unwrap() {
+            marks(child, &format!("/{name}/{key}"), &mut found);
+        }
+        assert!(found.is_empty(), "{found:?}");
+    }
+}

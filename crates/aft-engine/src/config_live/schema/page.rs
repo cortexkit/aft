@@ -111,3 +111,37 @@ pub(super) const DESCRIPTIONS: &[(&str, &str)] = &[
 pub(super) fn pointer(path: &str) -> String {
     format!("/{}", path.replace('.', "/properties/"))
 }
+
+/// Top-level settings in the order the Settings page lists them. Each entry is
+/// one step of the page, numbered 10, 20, 30, ...; its members take
+/// consecutive numbers from that base. Members named with a section join that
+/// section; the others are their own sections or sit under "General".
+pub(super) const ORDER: &[(&[&str], Option<&str>)] = &[
+    (&["file_access"], None),
+    (&["sandbox"], None),
+    (&["approvals"], None),
+    (&["bash"], None),
+    (
+        &[
+            "edit_mode",
+            "format_on_edit",
+            "formatter",
+            "formatter_timeout_secs",
+            "validate_on_edit",
+            "checker",
+            "type_checker_timeout_secs",
+        ],
+        Some("Edits"),
+    ),
+    (&["backup"], None),
+    (&["github", "git"], None),
+    (&["indexes", "search", "semantic"], None),
+    (&["inspect", "lsp"], None),
+    (
+        &["revision_reads", "url_fetch_allow_private"],
+        Some("Tools"),
+    ),
+    (&["remote_exec", "shell", "index", "gh_shim"], None),
+    (&["storage", "durability", "idle", "experimental"], None),
+    (&["memory"], None),
+];
