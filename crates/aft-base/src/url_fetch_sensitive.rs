@@ -177,19 +177,25 @@ mod tests {
     use std::io::Cursor;
     const KEY: &[u8] = b"echo-fetch-key-0123456789";
 
+    const READ_FAILURE: &str = "echoed read failure echo-fetch-key-0123456789";
+
+    /// Serves `body`, then fails every later read with [`READ_FAILURE`].
+    /// When `ends_deadline` is set, it is raised as the first failing read
+    /// starts, so the fetch deadline ends only after the whole body has been
+    /// handed over, whatever the wall clock says.
     struct FailsAfterBody {
         body: Cursor<Vec<u8>>,
-        pause: Duration,
+        ends_deadline: Option<Arc<std::sync::atomic::AtomicBool>>,
     }
     impl Read for FailsAfterBody {
         fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
             if self.body.position() < self.body.get_ref().len() as u64 {
                 return self.body.read(output);
             }
-            thread::sleep(self.pause);
-            Err(io::Error::other(
-                "echoed read failure echo-fetch-key-0123456789",
-            ))
+            if let Some(ended) = &self.ends_deadline {
+                ended.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Err(io::Error::other(READ_FAILURE))
         }
     }
 
@@ -226,7 +232,7 @@ mod tests {
         held.hold("test", KEY).unwrap();
         let input = FailsAfterBody {
             body: Cursor::new(KEY.repeat(4000)),
-            pause: Duration::ZERO,
+            ends_deadline: None,
         };
         let error = read_response_body_with(
             input,
@@ -252,19 +258,58 @@ mod tests {
     #[test]
     fn secret_body_deadline_wipes_the_accumulator_and_queued_echoes_on_exit() {
         let (trace, _scope) = super::testing::track(KEY);
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _deadline_hook = end_deadlines_when_raised_for_test(ended.clone());
+        // 100,000 bytes arrive as six 16 KiB reads and one of 1,696 bytes.
+        // The deadline ends when the reader comes back after the last of
+        // them. The body channel holds one chunk, so by then chunk seven has
+        // been sent and the fetch has taken chunk six, which it appends before
+        // it next checks the deadline: the accumulator always reaches its
+        // final 128 KiB. Chunk seven is either appended or dropped with the
+        // channel. The read failure's echo is created next and is dropped by
+        // the fetch (which then reports the deadline), dropped with the
+        // channel, or dropped by the reader when its send fails. Whichever
+        // way each goes, every one of these allocations wipes exactly once.
         let input = FailsAfterBody {
             body: Cursor::new(KEY.repeat(4000)),
-            pause: Duration::from_millis(100),
+            ends_deadline: Some(ended),
         };
-        let mut deadline = FetchDeadline::for_current_call();
-        deadline.at = Instant::now() + Duration::from_millis(30);
+        let error = read_response_body_with(
+            input,
+            "https://api.test/doc",
+            &FetchDeadline::for_current_call(),
+            &str::to_owned,
+        )
+        .unwrap_err();
         assert!(
-            read_response_body_with(input, "https://api.test/doc", &deadline, &str::to_owned)
-                .is_err()
+            error.to_string().contains("timed out in the body phase"),
+            "the fetch must leave through its deadline: {error}"
         );
-        let wipes = trace.wait_for(5);
-        assert!(wipes.len() >= 5);
+        const CHUNK: usize = 16 * 1024;
+        let mut expected = vec![
+            // Old accumulator allocations, wiped as each growth replaces them.
+            (true, CHUNK),
+            (true, 2 * CHUNK),
+            (true, 4 * CHUNK),
+            // The final accumulator, dropped on the deadline exit.
+            (false, 8 * CHUNK),
+            // The reader's scratch buffer and its echo of the read failure.
+            (false, CHUNK),
+            (false, READ_FAILURE.len()),
+            // The echo of the last, short read.
+            (false, KEY.len() * 4000 - 6 * CHUNK),
+        ];
+        // The echoes of the six full reads.
+        expected.extend([(false, CHUNK); 6]);
+        expected.sort_unstable();
+        let wipes = trace.wait_for(expected.len());
         assert!(wipes.iter().all(|wipe| wipe.zeroed));
+        let mut seen: Vec<_> = wipes.iter().map(|w| (w.growth, w.capacity)).collect();
+        seen.sort_unstable();
+        assert_eq!(
+            seen, expected,
+            "every allocation that held the key wipes once"
+        );
     }
 
     struct FailingDecoder {
