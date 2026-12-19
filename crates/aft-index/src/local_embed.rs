@@ -34,7 +34,7 @@ use ort::value::Tensor;
 use tokenizers::Tokenizer;
 
 use crate::search_state::rerank::onnx::{
-    pinned_snapshot_dir, verify_pinned_files, AllowedModel, PinnedFile,
+    pinned_files, pinned_snapshot_dir, verify_pinned_files, AllowedModel, PinnedFile,
 };
 use crate::semantic_index::{format_embedding_init_error, pre_validate_onnx_runtime};
 use crate::slog_info;
@@ -789,23 +789,14 @@ fn provision_pinned_files(
         snapshot.join(pin.model_file.path),
         snapshot.join(pin.tokenizer_file.path),
     );
-    // A cached file that fails its hash is deleted by the check, then
-    // downloaded again below.
-    if pinned_files(pin).all(|file| snapshot.join(file.path).is_file())
-        && verify_pinned_files(&snapshot, pin).is_ok()
-    {
+    // Every cached file that fails its hash is deleted by the check, even when
+    // another file is missing, so one download pass refetches them all.
+    if verify_pinned_files(&snapshot, pin).is_ok() {
         return Ok(local);
     }
     download_via_hf_hub(pin, cache_dir, endpoint)?;
     verify_pinned_files(&snapshot, pin)?;
     Ok(local)
-}
-
-/// Every file of `pin`, in the order `verify_pinned_files` checks them.
-fn pinned_files(pin: &AllowedModel) -> impl Iterator<Item = PinnedFile> + '_ {
-    std::iter::once(pin.model_file)
-        .chain(pin.extra_files.iter().copied())
-        .chain(std::iter::once(pin.tokenizer_file))
 }
 
 /// fastembed read `FASTEMBED_CACHE_DIR`; the bridge/warmup set it to
@@ -1131,10 +1122,19 @@ mod tests {
         (endpoint, requests)
     }
 
-    /// A cached file that fails its pinned hash is deleted and downloaded again
-    /// from the pinned commit; the verified snapshot then serves offline.
-    #[test]
-    fn tampered_cached_model_file_is_deleted_and_fetched_again() {
+    /// A fixture pin served by a local endpoint, with `cached` written into its
+    /// snapshot folder before the first provision.
+    struct PinnedFixture {
+        pin: super::AllowedModel,
+        model: Vec<u8>,
+        tokenizer: Vec<u8>,
+        endpoint: String,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        cache: tempfile::TempDir,
+        snapshot: std::path::PathBuf,
+    }
+
+    fn pinned_fixture(cached: &[(&str, &[u8])]) -> PinnedFixture {
         let model = b"pinned model bytes".to_vec();
         let tokenizer = b"{\"pinned\": \"tokenizer\"}".to_vec();
         let pin = super::AllowedModel {
@@ -1161,35 +1161,84 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let snapshot = super::pinned_snapshot_dir(cache.path(), &pin);
         std::fs::create_dir_all(&snapshot).unwrap();
-        std::fs::write(snapshot.join("model.onnx"), b"tampered model").unwrap();
-        std::fs::write(snapshot.join("tokenizer.json"), &tokenizer).unwrap();
+        for (name, bytes) in cached {
+            std::fs::write(snapshot.join(name), bytes).unwrap();
+        }
+        PinnedFixture {
+            pin,
+            model,
+            tokenizer,
+            endpoint,
+            requests,
+            cache,
+            snapshot,
+        }
+    }
 
-        let (model_path, tokenizer_path) =
-            super::provision_pinned_files(&pin, cache.path(), Some(endpoint.clone())).unwrap();
+    impl PinnedFixture {
+        fn provision(&self) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+            super::provision_pinned_files(&self.pin, self.cache.path(), Some(self.endpoint.clone()))
+        }
 
-        assert_eq!(model_path, snapshot.join("model.onnx"));
-        assert_eq!(tokenizer_path, snapshot.join("tokenizer.json"));
-        assert_eq!(std::fs::read(&model_path).unwrap(), model);
-        assert_eq!(std::fs::read(&tokenizer_path).unwrap(), tokenizer);
-        assert!(
-            requests
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|name| name == "model.onnx"),
-            "the tampered model was not fetched again"
-        );
+        /// One provision call must leave both files verified, refetching
+        /// `refetched`; a second call then serves the cache without a request.
+        fn assert_repaired_in_one_call(&self, refetched: &[&str]) {
+            let (model_path, tokenizer_path) = self.provision().unwrap();
 
-        let fetched = requests.lock().unwrap().len();
-        assert_eq!(
-            super::provision_pinned_files(&pin, cache.path(), Some(endpoint)),
-            Ok((model_path, tokenizer_path))
-        );
-        assert_eq!(
-            requests.lock().unwrap().len(),
-            fetched,
-            "a verified cache must not be downloaded again"
-        );
+            assert_eq!(model_path, self.snapshot.join("model.onnx"));
+            assert_eq!(tokenizer_path, self.snapshot.join("tokenizer.json"));
+            assert_eq!(std::fs::read(&model_path).unwrap(), self.model);
+            assert_eq!(std::fs::read(&tokenizer_path).unwrap(), self.tokenizer);
+            for name in refetched {
+                assert!(
+                    self.requests
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|seen| seen == name),
+                    "{name} was not fetched again"
+                );
+            }
+
+            let fetched = self.requests.lock().unwrap().len();
+            assert_eq!(self.provision(), Ok((model_path, tokenizer_path)));
+            assert_eq!(
+                self.requests.lock().unwrap().len(),
+                fetched,
+                "a verified cache must not be downloaded again"
+            );
+        }
+    }
+
+    /// A cached file that fails its pinned hash is deleted and downloaded again
+    /// from the pinned commit; the verified snapshot then serves offline.
+    #[test]
+    fn tampered_cached_model_file_is_deleted_and_fetched_again() {
+        let tokenizer = b"{\"pinned\": \"tokenizer\"}";
+        pinned_fixture(&[
+            ("model.onnx", b"tampered model"),
+            ("tokenizer.json", tokenizer),
+        ])
+        .assert_repaired_in_one_call(&["model.onnx"]);
+    }
+
+    /// hf-hub reuses any file still in the snapshot, so every corrupt file must
+    /// be deleted before the download, not only the first one found.
+    #[test]
+    fn both_corrupt_cached_files_are_repaired_in_one_provision() {
+        pinned_fixture(&[
+            ("model.onnx", b"tampered model"),
+            ("tokenizer.json", b"tampered tokenizer"),
+        ])
+        .assert_repaired_in_one_call(&["model.onnx", "tokenizer.json"]);
+    }
+
+    /// A missing file must not stop the check from deleting a corrupt
+    /// companion that the download would otherwise reuse.
+    #[test]
+    fn missing_model_with_corrupt_tokenizer_is_repaired_in_one_provision() {
+        pinned_fixture(&[("tokenizer.json", b"tampered tokenizer")])
+            .assert_repaired_in_one_call(&["model.onnx", "tokenizer.json"]);
     }
 
     /// The same refusal on a real second filesystem: the cache folder on the

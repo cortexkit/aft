@@ -1,6 +1,11 @@
 {
-  "slice_class": "non_ranking",
+  "slice_class": "engine_unwired",
   "targeted_mechanism": "none",
   "kind": "harness",
-  "fixtures": ["harness-goldens"]
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "crates/aft-index/src/search_state/rerank/onnx.rs",
+    "crates/aft-tools/src/commands/semantic_search/rerank/tests.rs"
+  ],
+  "note": "The ranking fence hits are search_state/rerank/onnx.rs and its test file. The change only deletes every corrupt cached model file before the pinned download, instead of only the first one, so one download repairs the cache. Model selection, inference, scores, routing and agent-visible responses are unchanged. Ranked rows must remain byte-identical to the committed reference."
 }

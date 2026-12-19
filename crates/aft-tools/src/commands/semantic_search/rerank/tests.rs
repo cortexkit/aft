@@ -1926,6 +1926,33 @@ fn a_cached_file_with_the_wrong_hash_is_refused_and_deleted() {
     assert!(!blob.exists(), "the blob behind the bad file is deleted");
 }
 
+/// The download reuses any file still in the snapshot, so one check must
+/// delete every bad file, including when another file is missing; otherwise a
+/// single download pass cannot repair the model.
+#[test]
+fn every_bad_cached_file_is_deleted_in_one_check() {
+    let model = onnx::find_allowed_model("gte-reranker-modernbert-base").unwrap();
+    for model_cached in [true, false] {
+        let cache = tempfile::tempdir().unwrap();
+        let snapshot = onnx::pinned_snapshot_dir(cache.path(), model);
+        std::fs::create_dir_all(snapshot.join("onnx")).unwrap();
+        let model_path = snapshot.join("onnx/model.onnx");
+        let tokenizer_path = snapshot.join("tokenizer.json");
+        if model_cached {
+            std::fs::write(&model_path, b"not the pinned model").unwrap();
+        }
+        std::fs::write(&tokenizer_path, b"{}").unwrap();
+
+        onnx::verify_pinned_files(&snapshot, model).expect_err("bad files are refused");
+
+        assert!(!model_path.exists(), "model cached: {model_cached}");
+        assert!(
+            !tokenizer_path.exists(),
+            "the bad tokenizer survived (model cached: {model_cached})"
+        );
+    }
+}
+
 // ---- ONNX worker lifecycle (fake scorer) -------------------------------
 
 struct CountingScorer {
