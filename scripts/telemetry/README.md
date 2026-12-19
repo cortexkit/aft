@@ -23,10 +23,20 @@ the runner user's `tmutil addexclusion`, and verifies the exclusion. A missing
 tool, disk or permission is an operator problem: the workflow installs only the
 pinned Rust toolchain into the runner user's home (as the release jobs do) and
 never installs system software or uses sudo. The binary is rebuilt and any changed corpus
-pins fetched **before** asking MOTOR to isolate the machine. Measurement uses
+pins fetched before measuring. Measurement uses
 `--prepared-only`, which refuses to build, fetch or generate missing inputs.
 
-The nightly check keeps its fixed **03:00–05:00 UTC** isolation window. It writes
+The nightly check may start between **02:00 and 05:00 UTC**; a start outside
+that range records **not run: outside 02:00–05:00 UTC start window**. It
+measures only in the fixed **03:00–05:00 UTC** isolation window and asks MOTOR
+for the hold at 03:00, not after a long build. A start before 03:00 prepares
+first, waits for 03:00 if preparation finished early, then requests the hold
+(right after preparation if that ran past 03:00). A start at or after 03:00
+requests the hold first and prepares while it is pending. While a hold is
+pending, MOTOR admits a new fleet job only if that job's time limit ends at
+least 30 minutes before the hold expires, so a hold pending from 03:00 keeps
+long jobs off the Mac mini for the whole window. Every exit before measuring
+(failure, too late, interruption) removes the run's own hold. It writes
 `/Users/Shared/motor-macos-hold/hold.json` with a per-run owner
 `aft-nightly-<GitHub run id>` (lowercase letters, digits and hyphens, at most 64
 characters) and an RFC 3339 UTC expiry of 05:00. The record contains exactly
@@ -39,8 +49,9 @@ A process listing is never the
 start decision. Draining can take about 45 minutes; the check waits for a grant
 until the window ends. No grant records **not run: machine busy**, without
 failing the night. A start with less than the expected measurement duration
-plus ten minutes remaining records **not run: too late in the window**, without
-requesting a hold. The initial expected duration is 30 minutes; subsequent
+plus ten minutes remaining, at the start, when the hold is due, or after the
+grant, records **not run: too late in the window**. The initial expected
+duration is 30 minutes; subsequent
 runs use the longest of the last three successful measured durations.
 
 During capture and independent verification, a one-second monitor records job
