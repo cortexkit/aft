@@ -109,6 +109,10 @@ async fn next_frame(socket: &mut tokio::sync::mpsc::Receiver<WriterFrame>) -> Wr
 }
 
 fn keyed_read(corr: u64, call_key: &str) -> DecodedFrame {
+    request(corr, json!({"name":"read", "arguments":{"filePath":"README.md"}, "call_key":call_key}))
+}
+
+fn request(corr: u64, body: Value) -> DecodedFrame {
     DecodedFrame {
         parsed_body: Default::default(),
         confinement: None,
@@ -120,14 +124,105 @@ fn keyed_read(corr: u64, call_key: &str) -> DecodedFrame {
             42,
             1,
             corr,
-            serde_json::to_vec(
-                &json!({"name":"read", "arguments":{"filePath":"README.md"}, "call_key":call_key}),
-            )
-            .unwrap(),
+            serde_json::to_vec(&body).unwrap(),
         )
         .unwrap(),
         phase_trace: PhaseTrace::new(Instant::now()),
     }
+}
+
+#[test]
+fn keyed_call_logs_successful_patch() {
+    assert_patch_logs("patch-ok", "old", "ok", false);
+}
+
+#[test]
+fn keyed_call_logs_patch_context_mismatch() {
+    assert_patch_logs("patch-mismatch", "missing", "apply_patch_failed", false);
+}
+
+#[test]
+fn keyed_call_logs_late_result() {
+    assert_patch_logs("patch-late", "old", "late", true);
+}
+
+fn assert_patch_logs(key: &str, expected_line: &str, outcome: &str, late: bool) {
+    let (_, logs) = crate::logging::capture_log_lines(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut call = ledger_edge_fixture(key);
+                let route = route_key(42, 1);
+                let identity = call.routes.get_mut(&route).unwrap();
+                Arc::get_mut(&mut identity.0).unwrap().scope = Some(
+                    serde_json::from_value(json!({
+                        "owner":{"kind":"reserved","module_id":"prefrontal-core"},
+                        "ref":"session","scope_epoch":1,"kind":"head","owner_authorized":true
+                    }))
+                    .unwrap(),
+                );
+                let path = call._dir.path().join("private-fixture.txt");
+                std::fs::write(&path, "old\n").unwrap();
+                call.ctx.update_config(|config| {
+                    config.project_root = Some(call._dir.path().into());
+                    config.storage_dir = Some(call._dir.path().join("storage"));
+                    config.format_on_edit = false;
+                });
+                let patch = format!(
+                    "*** Begin Patch\n*** Update File: {}\n@@\n-{expected_line}\n+new\n*** End Patch",
+                    path.display()
+                );
+                let (actual, mut socket) = tokio::sync::mpsc::channel(8);
+                let (writer, proxy) = call.edge.proxy(actual, call.executor.clone(), call.metrics.clone());
+                let decoded = request(7, json!({"name":"patch", "preset":"head", "arguments":{"patchText":patch}, "call_key":key}));
+                assert!(call.edge.defer(decoded, &call.routes, &call.executor, &writer, &call.metrics).is_ok());
+                let admitted = tokio::time::timeout(Duration::from_secs(30), call.ready.recv())
+                    .await.unwrap().unwrap();
+                assert_eq!(admitted.frame.header.corr, 7);
+
+                if late {
+                    let held = consent::held_frame(PROTOCOL_VERSION, route, 7, control_flags()).unwrap();
+                    send_reliable_writer_frame(&writer, &call.metrics, held, "test").await.unwrap();
+                    assert!(next_frame(&mut socket).await.held_reply);
+                }
+
+                let req = serde_json::from_value(json!({
+                    "id":"patch-test", "command":"apply_patch", "patch_text":patch
+                })).unwrap();
+                let native = crate::commands::apply_patch::handle_apply_patch(&req, &call.ctx);
+                if expected_line == "missing" {
+                    assert!(!native.success, "{native:?}");
+                    assert_eq!(native.data["code"], "apply_patch_failed");
+                    assert_eq!(std::fs::read_to_string(path).unwrap(), "old\n");
+                } else {
+                    assert!(native.success, "{native:?}");
+                    assert_eq!(std::fs::read_to_string(path).unwrap(), "new\n");
+                }
+                let frame = build_tool_response_frame(
+                    PROTOCOL_VERSION, route, 7, control_flags(),
+                    &ToolCallResult { text: native.data["output"].as_str().unwrap().into(), response: native },
+                    BindTrust::FirstParty,
+                ).unwrap();
+                send_reliable_writer_frame(&writer, &call.metrics, frame, "test").await.unwrap();
+                if late {
+                    let settled = wait_for_settled(&call.ctx, &call.key).await;
+                    let entry: Value = serde_json::from_str(&settled.late_entry.unwrap()).unwrap();
+                    assert_eq!(entry["kind"], "result");
+                    assert_eq!(entry["call_key"], key);
+                } else {
+                    assert_eq!(next_frame(&mut socket).await.header.corr, 7);
+                }
+                drop(writer);
+                proxy.await.unwrap();
+                assert!(socket.recv().await.is_none());
+            })
+    });
+    let keyed: Vec<_> = logs.iter().filter(|line| line.contains("keyed call ")).collect();
+    let received = format!("INFO keyed call received carrier=direct key={key} route=42 tool=patch");
+    let answered = format!("INFO keyed call answered carrier=direct key={key} route=42 outcome={outcome}");
+    assert_eq!(keyed, [&received, &answered]);
 }
 
 struct Attaching {
