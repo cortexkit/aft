@@ -25,9 +25,7 @@ read-side pins. Colons in pins become underscores.
 - `calls/<case>/input.json`: the agent's arguments.
 - `calls/<case>/reply.txt`: the reply as the agent saw it; the page shows it.
 - `calls/<case>/case.json`: the tool, whether the call failed, and the row's
-expected title, second part and right end. Bash task records also carry
-the task's masked command when it is one line of at most 200 bytes;
-the rows don't draw it yet.
+expected title, second part and right end.
 - `calls/<case>/001-*.json`, …: each display write in order, named by kind.
 Served pins publish a record (and a completion after a held call),
 never a detail: the page shows `reply.txt`, which the apps already hold.

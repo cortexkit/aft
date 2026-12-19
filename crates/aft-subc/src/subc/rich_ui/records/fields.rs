@@ -70,22 +70,6 @@ type Leaving = Vec<(&'static str, Value)>;
 
 /// Remove kind-invalid inputs before measuring the valid record. Return whole
 /// values in detail priority order; callers with no detail just drop them.
-/// Adds the task's masked command to a bash-tool record when it is one line a
-/// label can hold and the record still fits; otherwise the record goes
-/// without it. The command is never clipped or moved to the detail.
-pub(super) fn insert_command(body: &mut Body, command: Option<String>) {
-    let Some(command) = command.map(Value::String) else {
-        return;
-    };
-    if !FieldKind::Label.validate_scalar(&command) {
-        return;
-    }
-    body.insert("command".into(), command);
-    if bytes(body) > super::super::outbox::ceilings().max_record_bytes as usize {
-        body.remove("command");
-    }
-}
-
 pub(super) fn fit_record(body: &mut Body) -> Leaving {
     let mut leaving = [None, None, None, None];
     for (index, field) in OVERFLOW_ORDER.iter().enumerate() {

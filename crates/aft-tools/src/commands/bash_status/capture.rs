@@ -14,9 +14,6 @@ pub struct BashStatusFacts {
     pub exit_code: Option<i64>,
     pub mode: BgMode,
     pub command: Option<CapturedText>,
-    /// The whole masked command when it is short enough for a record label,
-    /// whatever the detail budget, so a row can show it under its line.
-    pub record_command: Option<String>,
     pub output: Option<Window>,
     pub stderr: Option<Window>,
 }
@@ -128,9 +125,6 @@ impl<'a> Pages<'a> {
                 .as_deref()
                 .filter(|_| same_session)
                 .map(|text| CapturedText::new(text, slot.detail_limit())),
-            record_command: capture::record_command(
-                snapshot.display_command.as_deref().filter(|_| same_session),
-            ),
             output: self.output,
             stderr: self.stderr,
         }));

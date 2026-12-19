@@ -3382,7 +3382,6 @@
       "name": "aft/bash-kill/1",
       "revision": 1,
       "fields": {
-        "command": "label",
         "description": "label",
         "exitCode": "integer",
         "finishedAtMs": "integer",
@@ -3455,7 +3454,6 @@
       "name": "aft/bash-status/1",
       "revision": 1,
       "fields": {
-        "command": "label",
         "description": "label",
         "exitCode": "integer",
         "finishedAtMs": "timestamp",
@@ -3553,7 +3551,6 @@
       "name": "aft/bash-watch/1",
       "revision": 1,
       "fields": {
-        "command": "label",
         "coverage": "code",
         "description": "label",
         "exitCode": "integer",
@@ -3653,7 +3650,6 @@
       "name": "aft/bash-watch/1",
       "revision": 1,
       "fields": {
-        "command": "label",
         "coverage": "code",
         "description": "label",
         "exitCode": "integer",

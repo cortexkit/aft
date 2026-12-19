@@ -59,17 +59,6 @@ impl Slot {
     }
 }
 
-/// The most bytes a display record label holds.
-pub const RECORD_LABEL_BYTES: usize = 200;
-
-/// A masked command short enough to keep whole in a display record. A longer
-/// one is left out rather than clipped: a clipped command can read like a
-/// different command.
-pub fn record_command(command: Option<&str>) -> Option<String> {
-    command
-        .filter(|command| command.len() <= RECORD_LABEL_BYTES)
-        .map(str::to_owned)
-}
 thread_local! {
     static ACTIVE: RefCell<Option<Slot>> = const { RefCell::new(None) };
 }

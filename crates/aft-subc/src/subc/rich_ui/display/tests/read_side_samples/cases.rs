@@ -445,9 +445,7 @@ pub(super) fn readme(cases: &[Recorded], views: usize, evaluations: usize) -> St
          - `calls/<case>/input.json`: the agent's arguments.\n\
          - `calls/<case>/reply.txt`: the reply as the agent saw it; the page shows it.\n\
          - `calls/<case>/case.json`: the tool, whether the call failed, and the row's\n\
-           expected title, second part and right end. Bash task records also carry\n\
-           the task's masked command when it is one line of at most 200 bytes;\n\
-           the rows don't draw it yet.\n\
+           expected title, second part and right end.\n\
          - `calls/<case>/001-*.json`, …: each display write in order, named by kind.\n\
            Served pins publish a record (and a completion after a held call),\n\
            never a detail: the page shows `reply.txt`, which the apps already hold.\n\

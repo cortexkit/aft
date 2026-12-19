@@ -10,7 +10,6 @@ pub(super) fn schema() -> RecordSchema {
         [
             ("taskId", FieldKind::Id),
             ("description", FieldKind::Label),
-            ("command", FieldKind::Label),
             ("state", FieldKind::Code),
             ("exitCode", FieldKind::Integer),
             ("startedAtMs", FieldKind::Timestamp),
@@ -41,7 +40,6 @@ pub(super) fn build(input: Build<'_>) -> Option<Value> {
     if let Some(description) = facts.description {
         body.insert("description".into(), json!(description));
     }
-    fields::insert_command(body, facts.record_command);
     if let Some(code) = facts.exit_code {
         body.insert("exitCode".into(), json!(code));
     }
@@ -344,7 +342,6 @@ mod tests {
         let (record, detail) = bodies(&key, &route, &mut sink, 256);
         assert_eq!(record["taskId"], TASK);
         assert_eq!(record["description"], DESCRIPTION);
-        assert_eq!(record["command"], COMMAND);
         assert_eq!(record["state"], "failed");
         assert_eq!(record["exitCode"], 7);
         assert_eq!(record["startedAtMs"], 1_000);
@@ -440,7 +437,6 @@ mod tests {
                 output_dropped: true,
                 command: Some("printf '🦀\\n'".repeat(10)),
                 command_omitted: false,
-                record_command: None,
                 matched: None,
             })),
             detail_limit: 64,

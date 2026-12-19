@@ -358,7 +358,7 @@ pub(super) fn expected_rows(name: &str) -> Vec<Value> {
         "bash_status" => {
             let input = json!({"taskId":"bash-1a2b3c4d"});
             let state = |state: &str, code: Option<i64>| {
-                let mut record = json!({"taskId":"bash-1a2b3c4d","description":"Run the unit tests","command":"cargo test","state":state,"startedAtMs":1});
+                let mut record = json!({"taskId":"bash-1a2b3c4d","description":"Run the unit tests","state":state,"startedAtMs":1});
                 if let Some(code) = code {
                     record["exitCode"] = json!(code);
                 }
@@ -413,7 +413,7 @@ pub(super) fn expected_rows(name: &str) -> Vec<Value> {
         "bash_watch" => {
             let input = json!({"taskId":"bash-1a2b3c4d"});
             let watch = |state: &str, code: Option<i64>, end: &str| {
-                let mut record = json!({"taskId":"bash-1a2b3c4d","description":"Run the unit tests","command":"cargo test","state":state,"startedAtMs":1,"watchEnd":end,"coverage":"complete"});
+                let mut record = json!({"taskId":"bash-1a2b3c4d","description":"Run the unit tests","state":state,"startedAtMs":1,"watchEnd":end,"coverage":"complete"});
                 if let Some(code) = code {
                     record["exitCode"] = json!(code);
                 }
@@ -453,7 +453,7 @@ pub(super) fn expected_rows(name: &str) -> Vec<Value> {
         "bash_kill" => {
             let input = json!({"taskId":"bash-1a2b3c4d"});
             let kill = |state: &str, result: Option<&str>| {
-                let mut record = json!({"taskId":"bash-1a2b3c4d","description":"Run the unit tests","command":"cargo test","state":state,"startedAtMs":1});
+                let mut record = json!({"taskId":"bash-1a2b3c4d","description":"Run the unit tests","state":state,"startedAtMs":1});
                 if let Some(result) = result {
                     record["killResult"] = json!(result);
                 }

@@ -11,7 +11,6 @@ pub(super) fn schema() -> RecordSchema {
         [
             ("taskId".into(), FieldKind::Id),
             ("description".into(), FieldKind::Label),
-            ("command".into(), FieldKind::Label),
             ("state".into(), FieldKind::Code),
             ("exitCode".into(), FieldKind::Integer),
             ("startedAtMs".into(), FieldKind::Integer),
@@ -63,10 +62,6 @@ pub(super) fn build(input: Build<'_>) -> Option<Value> {
     if let Some(description) = facts.description {
         input.body["description"] = Value::String(description);
     }
-    fields::insert_command(
-        input.body.as_object_mut().unwrap(),
-        aft_tools::capture::record_command(facts.command.as_deref()),
-    );
     let leaving = fields::fit_record(input.body.as_object_mut().unwrap());
     let detail = fields::move_record_fields(Map::new(), leaving, input.detail_limit)?;
     if let Some(command) = facts.command {
@@ -219,18 +214,7 @@ mod builder_tests {
             };
             let (body, detail) = build_body(facts, limit);
             assert!(body.get("description").is_none());
-            // The row shows the whole masked command whatever the detail keeps.
-            assert_eq!(body["command"], command);
             assert_eq!(detail, Some(expected));
-        }
-        // A command a label can't hold whole stays out of the record.
-        for long in ["x".repeat(201), "printf a\nprintf b".into()] {
-            let facts = BashKillFacts {
-                command: Some(long),
-                ..task(BgTaskStatus::Killed)
-            };
-            let (body, _) = build_body(facts, 1024);
-            assert!(body.get("command").is_none(), "{body}");
         }
     }
 }
@@ -413,7 +397,6 @@ mod tests {
                 assert_eq!(record["startedAtMs"], metadata.started_at);
                 assert_eq!(record["finishedAtMs"], metadata.finished_at.unwrap());
                 assert_eq!(record["description"], DESCRIPTION);
-                assert_eq!(record["command"], COMMAND);
                 assert_eq!(detail, Some(json!({"command":COMMAND})));
             } else {
                 assert_eq!(record["outcome"], "error");
