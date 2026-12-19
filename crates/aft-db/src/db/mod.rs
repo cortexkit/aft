@@ -46,13 +46,15 @@ pub mod sandbox_escape_records;
 pub mod standing_roots;
 pub mod state;
 
+#[cfg(test)]
+mod local_secret_tables_tests;
 /// Offline reconciliation of the write ledger against the bytes SQLite pushes
 /// into a real callgraph store. Test-only: the probe wraps the platform VFS to
 /// count writes per file, which production has no reason to do.
 #[cfg(test)]
 pub(crate) mod wal_credit_probe;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 30;
+pub const CURRENT_SCHEMA_VERSION: u32 = 29;
 
 const MIGRATION_VERSIONS: &[u32] = &[
     1,
@@ -84,32 +86,7 @@ const MIGRATION_VERSIONS: &[u32] = &[
     access_grant_rows::SCHEMA_VERSION,
     access_grant_rows::SOURCE_SCHEMA_VERSION,
     call_ledger::CARRIER_CUSTODY_SCHEMA_VERSION,
-    30,
 ];
-
-// Only authorization metadata is durable. Per-card decryption keys and answers
-// belong to the live approval broker, never either of these tables.
-const MIGRATION_V30: &str = r#"
-CREATE TABLE IF NOT EXISTS local_secret_pending_cards (
-  elicitation_id TEXT NOT NULL PRIMARY KEY,
-  scope_stamp TEXT NOT NULL,
-  expires_at_ms INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS local_secret_source_a_rules (
-  scope_owner TEXT NOT NULL,
-  scope_kind TEXT NOT NULL,
-  scope_ref TEXT NOT NULL,
-  scope_epoch TEXT NOT NULL,
-  scope_stamp TEXT NOT NULL,
-  program TEXT NOT NULL CHECK (program IN ('ssh', 'git')),
-  use_name TEXT NOT NULL CHECK (use_name IN ('ssh_sign', 'fetch', 'push')),
-  target TEXT NOT NULL,
-  expires_at_ms INTEGER,
-  PRIMARY KEY (scope_owner, scope_kind, scope_ref, scope_epoch, program, use_name, target),
-  CHECK ((program = 'ssh' AND use_name = 'ssh_sign') OR
-         (program = 'git' AND use_name IN ('fetch', 'push')))
-);
-"#;
 
 // Performance-only indexes do not change the table format or reader floor.
 // Install them on writable opens, including databases already at schema 18.
@@ -751,6 +728,7 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
         display_records::install(&conn)?;
         sandbox_escape_records::install(&conn)?;
         program_grants::install(&conn)?;
+        crate::local_secret::install(&conn)?;
         codemode_owners::install(&conn)?;
         access_scope_ends::install(&conn)?;
         clear_stored_compression_commands(&mut conn)?;
@@ -790,6 +768,7 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
             display_records::install(&conn)?;
             sandbox_escape_records::install(&conn)?;
             program_grants::install(&conn)?;
+            crate::local_secret::install(&conn)?;
             codemode_owners::install(&conn)?;
             access_scope_ends::install(&conn)?;
             clear_stored_compression_commands(&mut conn)?;
@@ -1184,7 +1163,6 @@ fn apply_migration_statements(conn: &Connection, version: u32) -> rusqlite::Resu
         access_grant_rows::SCHEMA_VERSION => access_grant_rows::migrate(conn),
         access_grant_rows::SOURCE_SCHEMA_VERSION => access_grant_rows::migrate_source(conn),
         call_ledger::CARRIER_CUSTODY_SCHEMA_VERSION => call_ledger::migrate_carrier_custody(conn),
-        30 => conn.execute_batch(MIGRATION_V30),
         _ => Ok(()),
     }
 }
@@ -1612,67 +1590,6 @@ pub mod tests {
             assert!(tables.contains(&table.to_string()), "missing table {table}");
         }
     }
-    #[cfg(test)]
-    #[test]
-    fn local_secret_schema_thirty_is_additive_and_rolls_back_to_twenty_nine() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_migrations_supported(&mut conn, 29).unwrap();
-        conn.execute(
-            "INSERT INTO host_state(key,value,updated_at) VALUES ('legacy','preserved',1)",
-            [],
-        )
-        .unwrap();
-        let old_tables = sqlite_names(&conn, "table");
-        let old_schema: Vec<(String, String)> = conn
-            .prepare("SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name")
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(run_migrations(&mut conn).unwrap(), 30);
-        for (name, sql) in old_schema {
-            let current: String = conn
-                .query_row(
-                    "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1",
-                    [&name],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(current, sql, "existing table {name} changed");
-        }
-        let new_tables = sqlite_names(&conn, "table");
-        let added: Vec<_> = new_tables
-            .iter()
-            .filter(|name| !old_tables.contains(name))
-            .map(String::as_str)
-            .collect();
-        assert_eq!(
-            added,
-            ["local_secret_pending_cards", "local_secret_source_a_rules"]
-        );
-        assert_eq!(schema_version_row_count(&conn), 1);
-        assert!(matches!(
-            run_migrations_supported(&mut conn, 29),
-            Err(OpenError::DowngradeRefused { .. })
-        ));
-
-        conn.execute_batch(
-            "DROP TABLE local_secret_pending_cards;
-            DROP TABLE local_secret_source_a_rules;
-            DELETE FROM schema_version; INSERT INTO schema_version(version) VALUES (29);",
-        )
-        .unwrap();
-        assert_eq!(run_migrations_supported(&mut conn, 29).unwrap(), 29);
-        let value: String = conn
-            .query_row("SELECT value FROM host_state WHERE key='legacy'", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(value, "preserved");
-        assert_eq!(sqlite_names(&conn, "table"), old_tables);
-    }
-
     #[cfg(test)]
     #[test]
     fn open_fresh_db_creates_all_indexes() {
