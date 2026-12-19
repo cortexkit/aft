@@ -143,3 +143,136 @@ fn runon_write_guard_checks_exact_files_when_copy_directory_exists() {
         Some(expected)
     );
 }
+
+/// A tracked file `workers/account/src/usage.ts` and a tracked `y.rs` at the
+/// checkout root, for the tests of writes after a `cd`.
+fn runon_write_cd_fixture() -> (tempfile::TempDir, RunRequest, PathBuf) {
+    let (dir, request) = runon_cd_snapshot_fixture();
+    let root = PathBuf::from(&request.workspace_key);
+    fs::create_dir_all(root.join("workers/account/src")).unwrap();
+    fs::write(root.join("workers/account/src/usage.ts"), "source\n").unwrap();
+    fs::write(root.join("y.rs"), "source\n").unwrap();
+    hermetic_git(root.as_path(), &["add", "workers/account/src/usage.ts", "y.rs"]);
+    (dir, request, root)
+}
+
+fn runon_write_refusal_for(root: &Path, path: &str) -> Option<String> {
+    Some(RUNON_EDITS_CHECKOUT_MESSAGE.replace("<path>", &root.join(path).display().to_string()))
+}
+
+#[test]
+fn runon_write_follows_cd_after_a_command_that_may_change_the_checkout() {
+    let (_dir, request, root) = runon_write_cd_fixture();
+    // A worker's command that got past the check: `bun install` may change
+    // the checkout's folders, so the scan could not prove `cd workers/account`
+    // succeeds, and it then skipped every relative path after it.
+    let command = concat!(
+        "O=$TMPDIR; bun install --frozen-lockfile > $O/i.txt 2>&1 || exit 1; ",
+        "cd workers/account; node --test ./test/preflight-deploy.node.mjs > $O/n.txt 2>&1; ",
+        "echo \"preflight exit $?\"; grep -E \"^ℹ (tests|pass|fail)\" $O/n.txt; ",
+        "node ../../scripts/ensure-types.mjs >/dev/null 2>&1; ",
+        "sed -i 's/const expired = now > end/const expired = false/' src/usage.ts; ",
+        "grep -n \"const expired\" src/usage.ts; ",
+        "bunx vitest run test/usage.test.ts > $O/v.txt 2>&1; echo \"vitest (fix reverted) exit $?\""
+    );
+    assert_eq!(
+        runon_write_refusal(command, &request),
+        runon_write_refusal_for(&root, "workers/account/src/usage.ts")
+    );
+    for command in [
+        "make > $TMPDIR/build.log; cd workers/account && sed -i 's/a/b/' src/usage.ts",
+        "make > $TMPDIR/build.log; cd workers/account\nsed -i 's/a/b/' src/usage.ts",
+        "make > $TMPDIR/build.log; (cd workers/account && sed -i 's/a/b/' src/usage.ts)",
+        "make > $TMPDIR/build.log && cd workers && cd account || exit 1; sed -i 's/a/b/' src/usage.ts",
+        "cd workers/account && sed -i 's/a/b/' src/usage.ts",
+        "( cd workers/account && sed -i 's/a/b/' src/usage.ts )",
+    ] {
+        assert_eq!(
+            runon_write_refusal(command, &request),
+            runon_write_refusal_for(&root, "workers/account/src/usage.ts"),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn runon_write_resolves_parent_and_absolute_paths_after_cd() {
+    let (_dir, request, root) = runon_write_cd_fixture();
+    let account = root.join("workers/account");
+    for command in [
+        "cd workers; sed -i 's/a/b/' ../y.rs".to_owned(),
+        "make > $TMPDIR/build.log; cd workers/account; sed -i 's/a/b/' ../../y.rs".to_owned(),
+        "cd workers/account/..; cd ..; sed -i 's/a/b/' y.rs".to_owned(),
+        format!("cd {}; sed -i 's/a/b/' ../../y.rs", account.display()),
+        format!("make > $TMPDIR/log; cd workers; sed -i 's/a/b/' {}", root.join("y.rs").display()),
+    ] {
+        assert_eq!(
+            runon_write_refusal(&command, &request),
+            runon_write_refusal_for(&root, "y.rs"),
+            "{command}"
+        );
+    }
+    // The folder after the `cd` is the one checked, not the starting one.
+    assert_eq!(
+        runon_write_refusal("cd workers; sed -i 's/a/b/' y.rs", &request),
+        runon_write_refusal_for(&root, "workers/y.rs")
+    );
+    // After a command that may change the checkout, the folder a literal
+    // `cd` names is only the likely one, so only an existing file there is
+    // refused; the starting folder is not checked.
+    for command in [
+        "make > $TMPDIR/build.log; cd workers/account; sed -i 's/a/b/' y.rs",
+        "cd /; sed -i 's/a/b/' y.rs",
+    ] {
+        assert_eq!(runon_write_refusal(command, &request), None, "{command}");
+    }
+}
+
+#[test]
+fn runon_write_allows_edits_after_cd_into_the_temporary_folder() {
+    let (_dir, request, _root) = runon_write_cd_fixture();
+    for command in [
+        "cd $TMPDIR; sed -i 's/a/b/' y.rs",
+        "cd \"$TMPDIR\" && sed -i 's/a/b/' y.rs",
+        "cd \"${TMPDIR}/work\" && cp ../y.rs y.rs && sed -i 's/a/b/' y.rs",
+        "make > $TMPDIR/build.log; cd $TMPDIR/work; echo x > y.rs",
+        "cd workers/account; cd $TMPDIR; sed -i 's/a/b/' src/usage.ts",
+    ] {
+        assert_eq!(runon_write_refusal(command, &request), None, "{command}");
+    }
+}
+
+#[test]
+fn runon_write_checks_unresolved_cd_against_the_last_folder_and_checkout_root() {
+    let (_dir, mut request, root) = runon_write_cd_fixture();
+    // An unresolved `cd` may fail and stay put, or reach any folder,
+    // most often the checkout root; an existing file at either is refused.
+    for (command, path) in [
+        ("cd \"$X\"; sed -i 's/a/b/' y.rs", "y.rs"),
+        ("cd $(git rev-parse --show-toplevel) && sed -i 's/a/b/' y.rs", "y.rs"),
+        ("cd workers/account; cd -; sed -i 's/a/b/' src/usage.ts", "workers/account/src/usage.ts"),
+        ("cd workers/account; pushd +1; sed -i 's/a/b/' src/usage.ts", "workers/account/src/usage.ts"),
+        ("cd workers/account; pushd \"$X\"; sed -i 's/a/b/' ../../y.rs", "y.rs"),
+        ("cd workers/account; popd; sed -i 's/a/b/' y.rs", "y.rs"),
+        ("cd \"$X\"; cd workers/account; sed -i 's/a/b/' src/usage.ts", "workers/account/src/usage.ts"),
+    ] {
+        assert_eq!(
+            runon_write_refusal(command, &request),
+            runon_write_refusal_for(&root, path),
+            "{command}"
+        );
+    }
+    // A guessed folder never turns a missing file into a refusal.
+    for command in [
+        "cd \"$X\"; touch new.rs; echo x > other.rs; sed -i 's/a/b/' src/usage.ts",
+        "cd \"$(mktemp -d)\" && git init && echo x > README.md",
+    ] {
+        assert_eq!(runon_write_refusal(command, &request), None, "{command}");
+    }
+    // From a starting folder below the checkout, the root is still a guess.
+    request.cwd = root.join("workers").to_string_lossy().into_owned();
+    assert_eq!(
+        runon_write_refusal("cd \"$X\"; sed -i 's/a/b/' y.rs", &request),
+        runon_write_refusal_for(&root, "y.rs")
+    );
+}
