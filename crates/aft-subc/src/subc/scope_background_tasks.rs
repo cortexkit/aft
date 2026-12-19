@@ -1235,7 +1235,7 @@ mod tests {
         let database = dir.path().join("aft.db");
         let registry = fixture::registry();
         registry.set_harness(crate::harness::Harness::Opencode);
-        registry.set_db_pool(Arc::new(std::sync::Mutex::new(
+        registry.set_db_pool(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&database).unwrap(),
         )));
         let selected = selector();
@@ -1312,7 +1312,7 @@ mod tests {
         use std::sync::Mutex;
 
         let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(Mutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         let registry = crate::bash_background::BgTaskRegistry::new(Arc::new(Mutex::new(None)));

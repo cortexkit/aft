@@ -19,7 +19,7 @@ use std::sync::{mpsc, Arc};
 fn sqlite_store_reuses_the_resident_connection_and_creates_its_table_once() {
     let storage = tempfile::tempdir().unwrap();
     let database = storage.path().join("aft.db");
-    let resident = Arc::new(std::sync::Mutex::new(crate::db::open(&database).unwrap()));
+    let resident = Arc::new(crate::db::DbMutex::new(crate::db::open(&database).unwrap()));
     let store = SqliteGithubReadCacheStore::new(&database);
     store.attach_resident_connection(Some(&resident));
     let key = GithubReadCacheKey::new(GithubReadResourceKind::Issue, "owner/repo", 7, "id");
@@ -78,7 +78,7 @@ fn sqlite_store_reuses_legacy_lookup_schema_after_a_failed_migration() {
              PRAGMA query_only = ON;",
         )
         .unwrap();
-    let resident = Arc::new(std::sync::Mutex::new(connection));
+    let resident = Arc::new(crate::db::DbMutex::new(connection));
     let store = SqliteGithubReadCacheStore::new(&database);
     store.attach_resident_connection(Some(&resident));
 

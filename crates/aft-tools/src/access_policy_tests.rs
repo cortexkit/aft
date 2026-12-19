@@ -928,7 +928,7 @@ fn scratch_read_context() -> (
         .unwrap()
         .metadata_mut()
         .sandbox_temp_dir = Some(scratch.clone());
-    let db = std::sync::Arc::new(std::sync::Mutex::new(
+    let db = std::sync::Arc::new(crate::db::DbMutex::new(
         crate::db::open(&directory.path().join("grants.db")).unwrap(),
     ));
     let stamp = serde_json::from_value(json!({

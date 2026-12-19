@@ -27,10 +27,7 @@ use std::{
 };
 
 pub trait BgTaskRegistryTestExt: Sized {
-    fn uses_db_pool(
-        &self,
-        conn: &std::sync::Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
-    ) -> bool;
+    fn uses_db_pool(&self, conn: &std::sync::Arc<crate::db::DbMutex>) -> bool;
     fn running_tasks(&self) -> Vec<std::sync::Arc<BgTask>>;
     fn compress_output(
         &self,
@@ -181,10 +178,7 @@ pub trait BgTaskRegistryTestExt: Sized {
 }
 
 impl BgTaskRegistryTestExt for BgTaskRegistry {
-    fn uses_db_pool(
-        &self,
-        conn: &std::sync::Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
-    ) -> bool {
+    fn uses_db_pool(&self, conn: &std::sync::Arc<crate::db::DbMutex>) -> bool {
         self.uses_db_pool(conn)
     }
     fn running_tasks(&self) -> Vec<std::sync::Arc<BgTask>> {

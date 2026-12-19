@@ -344,7 +344,7 @@ mod tests {
             Box::new(crate::parser::TreeSitterProvider::new()),
             crate::config::Config::default(),
         ));
-        let db = Arc::new(std::sync::Mutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         ctx.set_db(db.clone());
@@ -432,7 +432,7 @@ mod tests {
             Box::new(crate::parser::TreeSitterProvider::new()),
             crate::config::Config::default(),
         ));
-        let db = Arc::new(std::sync::Mutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         ctx.set_db(db.clone());

@@ -68,7 +68,7 @@ impl Fixture {
         tool_provider::prepare_admission();
         let (dir, root) = test_support::test_root(name);
         let ctx = test_support::test_ctx();
-        ctx.set_db(Arc::new(StdMutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).expect("open the call-ledger database"),
         )));
         // Sized like the default pool on a ten-core machine: eight general

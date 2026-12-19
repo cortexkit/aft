@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "The shared database connection reports long holds, and the operator Shells inventory reads bash_tasks through an index in batches. Search routing, candidates, scoring and rendering are unchanged."
+}

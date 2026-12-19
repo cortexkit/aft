@@ -65,7 +65,7 @@ fn context(root: &Path, storage: &Path) -> AppContext {
         Box::new(aft_engine::parser::TreeSitterProvider::new()),
         config,
     );
-    ctx.set_db(Arc::new(StdMutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         aft_engine::db::open(&storage.join("aft.db")).unwrap(),
     )));
     ctx

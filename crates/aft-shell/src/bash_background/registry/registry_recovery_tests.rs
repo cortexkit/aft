@@ -671,7 +671,7 @@ fn project_replay_scan_stops_at_budget_reports_and_resumes() {
 fn project_replay_history_fixture(
     storage: &Path,
     project: &Path,
-    db: &Arc<Mutex<TrackedConnection>>,
+    db: &Arc<crate::db::DbMutex>,
 ) -> (String, Vec<String>) {
     let session = "shared-history-session";
     for index in 0..4003 {
@@ -1388,7 +1388,7 @@ fn replay_recovers_task_stuck_in_killing_with_empty_exit_file() {
 
 fn install_delivered_terminal_with_pending_watch(
     registry: &BgTaskRegistry,
-    db: &Arc<Mutex<TrackedConnection>>,
+    db: &Arc<crate::db::DbMutex>,
     storage: &Path,
     task_id: &str,
 ) -> TaskPaths {
@@ -1446,7 +1446,7 @@ fn install_delivered_terminal_with_pending_watch(
 
 fn replay_store_snapshot(
     storage: &Path,
-    conn: &TrackedConnection,
+    conn: &crate::db::TrackedConnection,
 ) -> (
     BTreeMap<PathBuf, Option<Vec<u8>>>,
     BTreeMap<String, Vec<Vec<rusqlite::types::Value>>>,
@@ -1502,7 +1502,7 @@ fn replay_store_snapshot(
 
 fn dangling_replay_fixture(
     storage: &Path,
-) -> (BgTaskRegistry, Arc<Mutex<TrackedConnection>>, BashTaskRow) {
+) -> (BgTaskRegistry, Arc<crate::db::DbMutex>, BashTaskRow) {
     let (registry, db, _) = registry_with_db_and_frames(storage);
     registry
         .inner
@@ -1972,7 +1972,7 @@ fn queued_row_snapshot_cannot_undo_a_foreign_registry_ack() {
     let (task_id, task) =
         insert_terminal_piped_task(&owner, &storage, "echo done", "done\n", "", false);
     owner.write_current_task_row(&task);
-    let row = |db: &Mutex<TrackedConnection>| {
+    let row = |db: &crate::db::DbMutex| {
         crate::db::bash_tasks::get_bash_task(&db.lock().unwrap(), "opencode", "session", &task_id)
             .unwrap()
             .expect("bash_tasks row")
@@ -2270,7 +2270,7 @@ fn restart_replay_of_many_registries_runs_one_batched_persisted_gc() {
 
     let dir = tempfile::tempdir().unwrap();
     let storage = dir.path();
-    let db = Arc::new(Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&storage.join("aft.db")).expect("open test DB"),
     ));
     let old = SystemTime::now()

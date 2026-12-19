@@ -34,11 +34,7 @@ pub fn wait_terminal(
 /// aft.db with a registered worker scope holding a saved grant for each of
 /// `paths`.
 #[cfg(unix)]
-pub fn grant_database(
-    dir: &Path,
-    scope: &ScopeKey,
-    paths: &[&Path],
-) -> Arc<Mutex<crate::db::TrackedConnection>> {
+pub fn grant_database(dir: &Path, scope: &ScopeKey, paths: &[&Path]) -> Arc<crate::db::DbMutex> {
     std::fs::create_dir_all(dir).unwrap();
     let conn = crate::db::open(&dir.join("aft.db")).unwrap();
     crate::db::access_grants::register_scope(&conn, scope, None, &crate::config::Config::default())
@@ -56,7 +52,7 @@ pub fn grant_database(
         )
         .unwrap();
     }
-    Arc::new(Mutex::new(conn))
+    Arc::new(crate::db::DbMutex::new(conn))
 }
 
 #[cfg(all(unix, feature = "test-support"))]

@@ -2805,7 +2805,7 @@ struct PlaneTiming {
 }
 
 struct RetentionCountSample {
-    database: std::sync::Weak<std::sync::Mutex<crate::db::TrackedConnection>>,
+    database: std::sync::Weak<crate::db::DbMutex>,
     measured_at_ms: u64,
     rows: usize,
 }
@@ -2935,7 +2935,7 @@ impl HealthRollupCache {
 
     pub fn retention_count(
         &self,
-        database: Option<&Arc<std::sync::Mutex<crate::db::TrackedConnection>>>,
+        database: Option<&Arc<crate::db::DbMutex>>,
         now_ms: i64,
     ) -> (Option<usize>, Option<u64>) {
         let mut cached = self

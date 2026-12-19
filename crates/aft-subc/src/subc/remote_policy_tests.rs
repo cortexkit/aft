@@ -601,7 +601,7 @@ async fn keyed_call_waits_for_slow_policy_store_before_confinement_admission() {
             .await
             .is_err()
     );
-    ctx.set_db(Arc::new(std::sync::Mutex::new(db)));
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(db)));
     ctx.finish_database_runtime(Ok(()));
     let decoded = tokio::time::timeout(Duration::from_secs(30), waits.next())
         .await
@@ -886,7 +886,7 @@ fn context_with_user_remote(
     config.remote_exec.enabled = enabled;
     config.semantic.subc_connection_file = connection;
     let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
-    ctx.set_db(Arc::new(StdMutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&storage.join("aft.db")).unwrap(),
     )));
     ctx
@@ -4108,7 +4108,7 @@ fn worker_catalog_offers_runon_only_with_an_enabled_frozen_plan() {
     off.sandbox.profile.head = crate::config::SandboxMode::Off;
     off.remote_exec.project_off = true;
     let off_ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), off);
-    off_ctx.set_db(Arc::new(StdMutex::new(
+    off_ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&storage.path().join("aft.db")).unwrap(),
     )));
     let project_off = catalog(

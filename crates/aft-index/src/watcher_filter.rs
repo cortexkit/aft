@@ -2450,7 +2450,7 @@ fn valid_observed_exclusion_prefix(
 pub fn load_watcher_observations(
     root: &Path,
     counters: &crate::watcher_backend::counters::WatcherCounters,
-    db: Option<&Arc<Mutex<crate::db::TrackedConnection>>>,
+    db: Option<&Arc<crate::db::DbMutex>>,
 ) {
     let Some(db) = db else {
         return;
@@ -2475,7 +2475,7 @@ pub fn load_watcher_observations(
 pub fn persist_watcher_observations(
     root: &Path,
     counters: &crate::watcher_backend::counters::WatcherCounters,
-    db: Option<&Arc<Mutex<crate::db::TrackedConnection>>>,
+    db: Option<&Arc<crate::db::DbMutex>>,
 ) {
     let Some(db) = db else {
         return;
@@ -5987,7 +5987,7 @@ mod tests {
         let hot = std::fs::canonicalize(hot).unwrap();
         let matcher = shared_matcher(&canonical_root);
         let counters = crate::watcher_backend::counters::watcher_counters_for_root(&canonical_root);
-        let db = Arc::new(Mutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.path().join("aft.db")).unwrap(),
         ));
         counters.set_observed_exclusion_prefixes(vec![
@@ -6068,7 +6068,7 @@ mod tests {
             crate::root_identity::key::artifact_cache_key(&sibling)
         );
 
-        let db = Arc::new(Mutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.path().join("aft.db")).unwrap(),
         ));
         let main_counters = crate::watcher_backend::counters::watcher_counters_for_root(&main);

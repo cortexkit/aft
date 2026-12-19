@@ -1,0 +1,472 @@
+//! The mutex a shared SQLite connection sits behind, with a record of who
+//! holds it.
+//!
+//! One `aft.db` connection serves every project root, session and background
+//! job in the process, so a caller that keeps its guard for seconds stalls all
+//! of them. A waiter can only measure its own wait; it cannot say whom it
+//! waited for. [`DbMutex`] remembers where each guard was taken (the caller's
+//! source location, recorded through `#[track_caller]`, so no call site passes
+//! a label and no backtrace is captured). When a guard is released after more
+//! than [`LONG_HOLD`], it logs one warning naming that location, how long the
+//! guard was held, and how much of that time SQLite spent running statements
+//! on the holding thread. The warning comes from the guard's release, so a
+//! long hold logs once however many callers queued behind it.
+
+use std::cell::RefCell;
+use std::mem::ManuallyDrop;
+use std::panic::Location;
+use std::sync::{LockResult, Mutex, MutexGuard, PoisonError, TryLockError, TryLockResult};
+use std::time::{Duration, Instant};
+
+use super::TrackedConnection;
+
+/// Holds longer than this are logged when the guard is released.
+pub const LONG_HOLD: Duration = Duration::from_secs(1);
+
+/// Characters of the slowest statement's SQL kept for the warning.
+const SQL_EXCERPT_CHARS: usize = 160;
+
+/// A [`TrackedConnection`] behind a mutex whose guards report long holds.
+///
+/// It mirrors the `std::sync::Mutex` API its callers use (`lock`, `try_lock`
+/// with the standard poison and would-block results, `into_inner`,
+/// `get_mut`), so swapping it in changes no locking behaviour.
+pub struct DbMutex {
+    inner: Mutex<TrackedConnection>,
+}
+
+impl DbMutex {
+    pub fn new(connection: TrackedConnection) -> Self {
+        Self {
+            inner: Mutex::new(connection),
+        }
+    }
+
+    /// Blocks until the connection is free. The caller's source location is
+    /// recorded as the holder.
+    #[track_caller]
+    pub fn lock(&self) -> LockResult<DbGuard<'_>> {
+        let site = Location::caller();
+        match self.inner.lock() {
+            Ok(guard) => Ok(DbGuard::new(guard, site)),
+            Err(poisoned) => Err(PoisonError::new(DbGuard::new(poisoned.into_inner(), site))),
+        }
+    }
+
+    /// Takes the connection only if it is free right now. The caller's source
+    /// location is recorded as the holder.
+    #[track_caller]
+    pub fn try_lock(&self) -> TryLockResult<DbGuard<'_>> {
+        let site = Location::caller();
+        match self.inner.try_lock() {
+            Ok(guard) => Ok(DbGuard::new(guard, site)),
+            Err(TryLockError::Poisoned(poisoned)) => Err(TryLockError::Poisoned(PoisonError::new(
+                DbGuard::new(poisoned.into_inner(), site),
+            ))),
+            Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
+        }
+    }
+
+    pub fn into_inner(self) -> LockResult<TrackedConnection> {
+        self.inner.into_inner()
+    }
+
+    pub fn get_mut(&mut self) -> LockResult<&mut TrackedConnection> {
+        self.inner.get_mut()
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.inner.is_poisoned()
+    }
+
+    pub fn clear_poison(&self) {
+        self.inner.clear_poison();
+    }
+}
+
+impl From<TrackedConnection> for DbMutex {
+    fn from(connection: TrackedConnection) -> Self {
+        Self::new(connection)
+    }
+}
+
+impl std::fmt::Debug for DbMutex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
+/// Exclusive access to the connection, released on drop. Dereferences to
+/// [`TrackedConnection`] exactly like the standard guard did.
+pub struct DbGuard<'a> {
+    /// Released by hand in `drop`, before the warning is written, so logging
+    /// never extends the hold it reports.
+    guard: ManuallyDrop<MutexGuard<'a, TrackedConnection>>,
+    site: &'static Location<'static>,
+    acquired: Instant,
+    /// The SQL record of a guard this thread already held when this one was
+    /// taken; restored, with this guard's statements added, on release.
+    outer_sql: Option<SqlDuringHold>,
+}
+
+impl<'a> DbGuard<'a> {
+    fn new(guard: MutexGuard<'a, TrackedConnection>, site: &'static Location<'static>) -> Self {
+        let outer_sql = SQL_DURING_HOLD
+            .try_with(|slot| {
+                slot.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut slot| slot.replace(SqlDuringHold::default()))
+            })
+            .ok()
+            .flatten();
+        Self {
+            guard: ManuallyDrop::new(guard),
+            site,
+            acquired: Instant::now(),
+            outer_sql,
+        }
+    }
+}
+
+impl std::ops::Deref for DbGuard<'_> {
+    type Target = TrackedConnection;
+
+    fn deref(&self) -> &TrackedConnection {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for DbGuard<'_> {
+    fn deref_mut(&mut self) -> &mut TrackedConnection {
+        &mut self.guard
+    }
+}
+
+impl std::fmt::Debug for DbGuard<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.guard.fmt(f)
+    }
+}
+
+impl Drop for DbGuard<'_> {
+    fn drop(&mut self) {
+        let held = self.acquired.elapsed();
+        let outer = self.outer_sql.take();
+        let sql = SQL_DURING_HOLD
+            .try_with(|slot| {
+                let Ok(mut slot) = slot.try_borrow_mut() else {
+                    return None;
+                };
+                let own = std::mem::replace(&mut *slot, outer);
+                if let (Some(outer), Some(own)) = (slot.as_mut(), own.as_ref()) {
+                    outer.absorb(own);
+                }
+                own
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let store = self.guard.store().label();
+        // SAFETY: `guard` is dropped exactly once, here, and never used again.
+        unsafe { ManuallyDrop::drop(&mut self.guard) };
+        let hold = Hold {
+            site: self.site,
+            held,
+            store,
+            sql,
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        test_support::observe(&hold);
+        if held > LONG_HOLD {
+            crate::slog_warn!("{}", hold.warning());
+        }
+    }
+}
+
+/// SQL that finished on one thread while it held a guard.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SqlDuringHold {
+    pub statements: u64,
+    pub total: Duration,
+    pub slowest: Duration,
+    /// The start of the slowest statement's SQL text, whitespace collapsed.
+    pub slowest_sql: String,
+}
+
+impl SqlDuringHold {
+    fn note(&mut self, elapsed: Duration, sql: impl FnOnce() -> String) {
+        self.statements += 1;
+        self.total += elapsed;
+        if self.statements == 1 || elapsed > self.slowest {
+            self.slowest = elapsed;
+            self.slowest_sql = sql();
+        }
+    }
+
+    fn absorb(&mut self, inner: &Self) {
+        self.statements += inner.statements;
+        self.total += inner.total;
+        if inner.statements > 0
+            && (self.statements == inner.statements || inner.slowest > self.slowest)
+        {
+            self.slowest = inner.slowest;
+            self.slowest_sql = inner.slowest_sql.clone();
+        }
+    }
+}
+
+thread_local! {
+    /// Statements finished on this thread while it holds a [`DbGuard`];
+    /// `None` when it holds none.
+    static SQL_DURING_HOLD: RefCell<Option<SqlDuringHold>> = const { RefCell::new(None) };
+}
+
+/// Called by the SQLite profile hook of a tracked `aft.db` connection when a
+/// statement finishes. Statements run while the thread holds no guard are
+/// ignored. `sql` is read only for a statement that becomes the slowest.
+pub(crate) fn note_statement(elapsed: Duration, sql: impl FnOnce() -> String) {
+    let _ = SQL_DURING_HOLD.try_with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            if let Some(record) = slot.as_mut() {
+                record.note(elapsed, sql);
+            }
+        }
+    });
+}
+
+/// Collapses whitespace and keeps the first [`SQL_EXCERPT_CHARS`] characters,
+/// so one statement fits on one log line.
+pub(crate) fn sql_excerpt(sql: &str) -> String {
+    let mut excerpt = String::new();
+    for (index, word) in sql.split_whitespace().enumerate() {
+        if index > 0 {
+            excerpt.push(' ');
+        }
+        excerpt.push_str(word);
+        if excerpt.chars().count() >= SQL_EXCERPT_CHARS {
+            break;
+        }
+    }
+    if excerpt.chars().count() > SQL_EXCERPT_CHARS {
+        excerpt = excerpt.chars().take(SQL_EXCERPT_CHARS).collect();
+    }
+    excerpt
+}
+
+/// One released guard.
+#[derive(Clone, Debug)]
+pub struct Hold {
+    pub site: &'static Location<'static>,
+    pub held: Duration,
+    pub store: &'static str,
+    pub sql: SqlDuringHold,
+}
+
+impl Hold {
+    fn warning(&self) -> String {
+        let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+        let phase = if self.sql.statements == 0 {
+            "sql=none".to_owned()
+        } else {
+            format!(
+                "sql_statements={} sql_ms={:.1} slowest_sql_ms={:.1} slowest_sql={:?}",
+                self.sql.statements,
+                ms(self.sql.total),
+                ms(self.sql.slowest),
+                self.sql.slowest_sql
+            )
+        };
+        format!(
+            "long database connection hold: site={}:{} held_ms={:.1} store={} {phase}",
+            self.site.file(),
+            self.site.line(),
+            ms(self.held),
+            self.store,
+        )
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use super::Hold;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static RECORDED: RefCell<Option<Vec<Hold>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn observe(hold: &Hold) {
+        let _ = RECORDED.try_with(|recorded| {
+            if let Ok(mut recorded) = recorded.try_borrow_mut() {
+                if let Some(recorded) = recorded.as_mut() {
+                    recorded.push(hold.clone());
+                }
+            }
+        });
+    }
+
+    /// Runs `work` and returns every guard it released on this thread, in
+    /// release order, whatever the hold time.
+    pub fn record_holds<T>(work: impl FnOnce() -> T) -> (T, Vec<Hold>) {
+        let previous = RECORDED.with(|recorded| recorded.replace(Some(Vec::new())));
+        let value = work();
+        let holds = RECORDED
+            .with(|recorded| recorded.replace(previous))
+            .unwrap_or_default();
+        (value, holds)
+    }
+
+    /// The warning text a released guard logs when held past the threshold.
+    pub fn warning(hold: &Hold) -> String {
+        hold.warning()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{record_holds, warning};
+    use super::*;
+    use std::sync::Arc;
+
+    fn shared(dir: &std::path::Path, name: &str) -> Arc<DbMutex> {
+        Arc::new(DbMutex::new(crate::db::open(&dir.join(name)).unwrap()))
+    }
+
+    /// A hold past the threshold is reported once, by the holder, naming the
+    /// line that took the guard and the SQL it ran; a caller that queued
+    /// behind it reports only its own short hold.
+    #[test]
+    fn a_long_hold_is_reported_once_by_its_holder_with_site_and_sql() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = shared(dir.path(), "aft.db");
+        let (waiter_started, waiter_started_rx) = std::sync::mpsc::channel();
+        let (((site_line, waiter), holds), lines) = crate::logging::capture_log_lines(|| {
+            record_holds(|| {
+                let site_line = line!() + 1;
+                let conn = db.lock().unwrap();
+                conn.query_row("SELECT count(*) FROM bash_tasks", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap();
+                let waiter = {
+                    let db = Arc::clone(&db);
+                    std::thread::spawn(move || {
+                        let started = Instant::now();
+                        waiter_started.send(()).unwrap();
+                        let (waited, holds) = record_holds(|| {
+                            let _conn = db.lock().unwrap();
+                            started.elapsed()
+                        });
+                        (waited, holds)
+                    })
+                };
+                waiter_started_rx.recv().unwrap();
+                std::thread::sleep(LONG_HOLD + Duration::from_millis(200));
+                drop(conn);
+                (site_line, waiter.join().unwrap())
+            })
+        });
+        let warnings: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("long database connection hold"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{lines:?}");
+        assert!(warnings[0].starts_with("WARN "), "{lines:?}");
+        assert!(
+            warnings[0].contains(&format!("site={}:{site_line} ", file!())),
+            "{lines:?}"
+        );
+        assert_eq!(holds.len(), 1, "{holds:?}");
+        let hold = &holds[0];
+        assert_eq!(hold.site.file(), file!());
+        assert_eq!(hold.site.line(), site_line);
+        assert!(hold.held > LONG_HOLD, "{hold:?}");
+        assert_eq!(hold.store, "aft.db");
+        assert_eq!(hold.sql.statements, 1, "{hold:?}");
+        assert!(hold
+            .sql
+            .slowest_sql
+            .starts_with("SELECT count(*) FROM bash_tasks"));
+        assert!(hold.sql.total < hold.held);
+        let text = warning(hold);
+        assert!(
+            text.contains(&format!("site={}:{site_line} ", file!())),
+            "{text}"
+        );
+        assert!(text.contains("sql_statements=1 "), "{text}");
+
+        let (waited, waiter_holds) = waiter;
+        assert!(waited > LONG_HOLD, "the waiter never queued: {waited:?}");
+        assert_eq!(waiter_holds.len(), 1);
+        assert!(waiter_holds[0].held < LONG_HOLD, "{waiter_holds:?}");
+        assert_eq!(waiter_holds[0].sql.statements, 0);
+        assert!(warning(&waiter_holds[0]).ends_with("sql=none"));
+    }
+
+    /// Statements run under a second guard count toward the first one too,
+    /// since they ran while the first was held; statements run with no guard
+    /// held are not counted at all.
+    #[test]
+    fn nested_holds_attribute_sql_to_every_guard_held_at_the_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer_db = shared(dir.path(), "outer.db");
+        let inner_db = shared(dir.path(), "inner.db");
+        let ((), holds) = record_holds(|| {
+            outer_db
+                .lock()
+                .unwrap()
+                .execute_batch("CREATE TABLE unguarded(x)")
+                .unwrap();
+            let unguarded = crate::db::open(&dir.path().join("loose.db")).unwrap();
+            unguarded.execute("CREATE TABLE loose(x)", []).unwrap();
+            let outer = outer_db.lock().unwrap();
+            outer
+                .execute("INSERT INTO unguarded VALUES (1)", [])
+                .unwrap();
+            {
+                let inner = inner_db.try_lock().unwrap();
+                inner.query_row("SELECT 1", [], |_| Ok(())).unwrap();
+                inner.query_row("SELECT 2", [], |_| Ok(())).unwrap();
+            }
+            drop(outer);
+            unguarded
+                .execute("INSERT INTO loose VALUES (1)", [])
+                .unwrap();
+        });
+        let counts: Vec<_> = holds.iter().map(|hold| hold.sql.statements).collect();
+        // The CREATE hold, the inner hold, then the outer hold.
+        assert_eq!(counts, [1, 2, 3], "{holds:?}");
+    }
+
+    #[test]
+    fn poisoned_and_busy_results_match_the_standard_mutex() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = shared(dir.path(), "aft.db");
+        let held = db.lock().unwrap();
+        assert!(matches!(db.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(held);
+        let poisoner = Arc::clone(&db);
+        let _ = std::thread::spawn(move || {
+            let _conn = poisoner.lock().unwrap();
+            panic!("poison the connection mutex");
+        })
+        .join();
+        assert!(db.is_poisoned());
+        let conn = db.lock().unwrap_or_else(PoisonError::into_inner);
+        conn.query_row("SELECT 1", [], |_| Ok(())).unwrap();
+        drop(conn);
+        assert!(matches!(db.try_lock(), Err(TryLockError::Poisoned(_))));
+        db.clear_poison();
+        assert!(db.try_lock().is_ok());
+    }
+
+    #[test]
+    fn sql_excerpt_collapses_whitespace_and_bounds_length() {
+        assert_eq!(
+            sql_excerpt("SELECT a,\n   b FROM t\tWHERE x"),
+            "SELECT a, b FROM t WHERE x"
+        );
+        let long = format!("SELECT {}", "column_name, ".repeat(40));
+        assert_eq!(sql_excerpt(&long).chars().count(), SQL_EXCERPT_CHARS);
+    }
+}

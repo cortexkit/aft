@@ -2607,7 +2607,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path(), dir.path());
-        let db = Arc::new(std::sync::Mutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         ctx.set_db(db.clone());

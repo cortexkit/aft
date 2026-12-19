@@ -1108,7 +1108,7 @@ fn fixture_with_worker_directory(
         Box::new(aft_engine::parser::TreeSitterProvider::new()),
         config,
     ));
-    ctx.set_db(Arc::new(StdMutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         aft_engine::db::open(&dir.path().join("store").join("aft.db")).unwrap(),
     )));
     let head = identity(&head_root, Some(stamp("head", "head", None)));
@@ -2097,7 +2097,7 @@ async fn consent_late_folder_approval_is_confined_to_its_scope_and_epoch() {
 
 #[cfg(unix)]
 fn reopen_consent_database(f: &Fixture) {
-    f.ctx.set_db(Arc::new(StdMutex::new(
+    f.ctx.set_db(Arc::new(crate::db::DbMutex::new(
         aft_engine::db::open(&f.dir.path().join("store").join("aft.db")).unwrap(),
     )));
     let scope = access_grants::scope_key(&f.worker);

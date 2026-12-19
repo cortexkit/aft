@@ -1104,7 +1104,7 @@ mod preset_writer_tests {
         config.storage_dir = Some(storage.into());
         let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
         if with_db {
-            ctx.set_db(Arc::new(StdMutex::new(
+            ctx.set_db(Arc::new(crate::db::DbMutex::new(
                 crate::db::open(&storage.join("aft.db")).unwrap(),
             )));
         }

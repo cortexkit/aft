@@ -4,7 +4,7 @@ use crate::bash_background::persistence::{
 };
 use crate::db::access_grants::{self as scopes, ScopeKey};
 use crate::protocol::BgTaskStatus;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -86,7 +86,7 @@ fn fixture() -> Fixture {
             ..Config::default()
         },
     );
-    let db = Arc::new(Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&storage.join("aft.db")).unwrap(),
     ));
     ctx.set_db(Arc::clone(&db));

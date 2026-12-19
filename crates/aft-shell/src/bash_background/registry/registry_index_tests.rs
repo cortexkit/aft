@@ -4,7 +4,7 @@
 fn shared_database_install_does_not_recover_another_live_actor_call() {
     use crate::db::call_ledger::{self as ledger, Key, State};
     let dir = tempfile::tempdir().unwrap();
-    let pool = Arc::new(Mutex::new(
+    let pool = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     ));
     let first = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
@@ -182,7 +182,7 @@ fn scope_watch_nonterminal_publication_keeps_scope_before_process_discovery() {
 pub(super) fn scope_task_store_fixture() -> (
     tempfile::TempDir,
     BgTaskRegistry,
-    Arc<Mutex<TrackedConnection>>,
+    Arc<crate::db::DbMutex>,
     Arc<BgTask>,
 ) {
     let storage = tempfile::tempdir().unwrap();
@@ -959,7 +959,7 @@ fn task_launch_identity_survives_restart_and_legacy_records_remain_session_scope
 
 #[cfg(unix)]
 fn task_row_exists(
-    db: &Arc<Mutex<TrackedConnection>>,
+    db: &Arc<crate::db::DbMutex>,
     harness: &str,
     session: &str,
     task_id: &str,
@@ -972,7 +972,7 @@ fn task_row_exists(
 
 #[cfg(unix)]
 fn watch_row_exists(
-    db: &Arc<Mutex<TrackedConnection>>,
+    db: &Arc<crate::db::DbMutex>,
     harness: &str,
     session: &str,
     task_id: &str,
@@ -1037,7 +1037,7 @@ fn watch_on_task_spawned_before_db_attach_writes_the_missing_task_row() {
     let session = "ses-late-db";
     let task_id = spawn_long_running_task(&registry, session, storage.path(), project.path());
 
-    let db = Arc::new(Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&storage.path().join("aft.db")).expect("open test DB"),
     ));
     registry.set_db_pool(Arc::clone(&db));
@@ -1169,7 +1169,7 @@ fn erased_row_under_an_ended_task_still_tombstones_its_watch() {
 }
 
 #[cfg(unix)]
-fn mark_watches_pending(db: &Arc<Mutex<TrackedConnection>>, task_id: &str) {
+fn mark_watches_pending(db: &Arc<crate::db::DbMutex>, task_id: &str) {
     db.lock()
         .unwrap()
         .execute(

@@ -3,7 +3,7 @@ use super::{ConsentError, ConsentTransport, HeldCall, Hold, Prepared, SubcConsen
 use crate::context::App;
 use crate::db::access_asks::AskKey;
 use crate::db::access_grants::ScopeKey;
-use crate::db::TrackedConnection;
+use crate::db::DbMutex;
 use rusqlite::{params, Connection};
 use serde_json::json;
 use std::collections::HashMap;
@@ -17,7 +17,7 @@ const SWEEP_PERIOD: Duration = Duration::from_secs(60);
 const SWEEP_BUDGET: Duration = Duration::from_secs(5);
 const ROW_LIMIT: i64 = 32;
 
-type Db = Arc<Mutex<TrackedConnection>>;
+type Db = Arc<DbMutex>;
 
 enum Lease {
     Waiting(usize),
@@ -374,7 +374,7 @@ mod tests {
     #[tokio::test]
     async fn daemon_edge_idle_sweep_forgets_failed_withdrawals_for_removed_rows() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(std::sync::Mutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         let key = AskKey {

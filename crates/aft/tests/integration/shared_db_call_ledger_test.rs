@@ -92,7 +92,7 @@ fn standalone_configure_leaves_a_running_module_s_unsettled_calls_alone() {
     // The module process itself still recovers after a restart: once this
     // process is marked as the provider, a fresh pool settles both rows.
     ledger::mark_provider_process();
-    let pool = std::sync::Arc::new(std::sync::Mutex::new(
+    let pool = std::sync::Arc::new(aft::db::DbMutex::new(
         aft::db::open(&db_path).expect("open as the restarted module"),
     ));
     ledger::recover_pool_once(&pool).expect("module recovery");

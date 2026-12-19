@@ -152,7 +152,7 @@ async fn block_actor_lanes(f: &Fixture) -> Vec<ActorLaneBlock> {
 }
 
 struct SpeechEndWriteFault {
-    db: Arc<StdMutex<aft_engine::db::TrackedConnection>>,
+    db: Arc<aft_engine::db::DbMutex>,
     service: Arc<aft_engine::gh_shim_speech::service::Service>,
     stamp: subc_protocol::scope::ScopeStamp,
 }

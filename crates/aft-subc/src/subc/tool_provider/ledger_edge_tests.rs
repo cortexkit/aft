@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 fn ledger_ctx(dir: &tempfile::TempDir) -> Arc<crate::context::AppContext> {
     let ctx = test_support::test_ctx();
-    ctx.set_db(Arc::new(std::sync::Mutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     )));
     ctx

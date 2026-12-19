@@ -106,7 +106,7 @@ pub(crate) mod root_reclaim_fixture;
 #[path = "../root_reclaim_tests.rs"]
 pub(crate) mod root_reclaim_tests;
 
-use crate::db::TrackedConnection;
+use crate::db::DbMutex;
 use serde::Serialize;
 
 use crate::bash_permissions::PermissionAsk;
@@ -1321,7 +1321,7 @@ pub(crate) struct RegistryInner {
     /// uncompressed.
     pub(crate) compressor:
         Mutex<Option<Arc<dyn Fn(&str, String, Option<i64>) -> CompressionResult + Send + Sync>>>,
-    pub(crate) db_pool: RwLock<Option<Arc<Mutex<TrackedConnection>>>>,
+    pub(crate) db_pool: RwLock<Option<Arc<DbMutex>>>,
     runner_completion_delivery_cutover: std::sync::OnceLock<u64>,
     speech_db_path: RwLock<Option<PathBuf>>,
     /// Ids of tasks whose aft.db row write found no handle attached. A

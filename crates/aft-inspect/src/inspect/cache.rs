@@ -39,7 +39,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use crate::cache_freshness::{FileFreshness, FreshnessVerdict};
 use crate::config::Config;
-use crate::db::{SqliteStore, TrackedConnection};
+use crate::db::{DbMutex, SqliteStore, TrackedConnection};
 use crate::jsonc::strip_jsonc;
 
 use super::job::{
@@ -615,7 +615,7 @@ pub struct InspectCache {
     sqlite_path: PathBuf,
     writer_lease: Option<Arc<crate::root_cache::WriterLease>>,
     read_marker: Option<crate::root_cache::ReadMarker>,
-    conn: Arc<Mutex<TrackedConnection>>,
+    conn: Arc<DbMutex>,
     memory: RwLock<MemoryAggregates>,
     writer_retry_at: Option<Instant>,
 }
@@ -841,7 +841,7 @@ impl InspectCache {
         read_marker: Option<crate::root_cache::ReadMarker>,
         conn: TrackedConnection,
     ) -> Self {
-        let conn = Arc::new(Mutex::new(conn));
+        let conn = Arc::new(crate::db::DbMutex::new(conn));
         crate::db::deferred_checkpoint::register(&conn);
         Self {
             memory_clock: AtomicU64::new(0),
