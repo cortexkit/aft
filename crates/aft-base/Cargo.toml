@@ -65,7 +65,7 @@ rustls.workspace = true
 rustls-platform-verifier = "0.6"
 htmd = "0.5.4"
 markup5ever_rcdom = "0.38"
-cortexkit-role-tool-provider = "=0.15.33"
+cortexkit-role-tool-provider = "=0.15.35"
 schemars = "1"
 subc-protocol = "=0.40.0"
 subc-transport = { version = "=0.20.0", optional = true }

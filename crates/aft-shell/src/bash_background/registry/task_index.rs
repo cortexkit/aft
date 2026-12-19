@@ -148,6 +148,19 @@ impl BgTask {
                 .then(|| self.elapsed_for_metadata(metadata).as_millis() as u64)
         });
         let (output_preview, output_truncated) = self.poll_output_preview(state, preview_bytes);
+        let (display_command, description) = {
+            // Do not wait for an output masker while holding the task's state lock.
+            let secrets = self.completion_secrets.try_lock().ok();
+            let secrets = secrets.as_deref().and_then(Option::as_ref);
+            let mask = |text: &str| super::status::display_text(metadata, secrets, text);
+            (
+                mask(&metadata.command),
+                metadata
+                    .shell_call
+                    .as_ref()
+                    .and_then(|call| mask(call.description.as_deref()?)),
+            )
+        };
         BgTaskSnapshot {
             changed_files: None,
             info: BgTaskInfo {
@@ -167,6 +180,9 @@ impl BgTask {
                 duration_ms,
                 status_reason: metadata.status_reason.clone(),
             },
+            display_command,
+            description,
+            finished_at: metadata.finished_at,
             exit_code: metadata.exit_code,
             timeout_cleanup: metadata.timeout_cleanup,
             exit_marker_unavailable: metadata.exit_marker_unavailable.clone(),
@@ -492,7 +508,8 @@ impl BgTaskRegistry {
 
     pub(crate) fn retire_watchdog_task(&self, task_id: &str) {
         if let Ok(mut tasks) = self.inner.watchdog_tasks.lock() {
-            if tasks.remove(task_id).is_some() {
+            if let Some(task) = tasks.remove(task_id) {
+                super::super::hard_kill_timer::cancel(self, &task);
                 aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
             }
         }
@@ -703,6 +720,7 @@ impl BgTaskRegistry {
                 .lock()
                 .map_err(|_| "background watchdog lock poisoned")?
                 .insert(task_id.clone(), Arc::clone(&task));
+            super::super::hard_kill_timer::arm(self, &task);
         }
         // Re-arm durable pattern watches after the task is addressable again so
         // gap matches (bytes written while the bridge was down) are scanned and

@@ -22,6 +22,9 @@ mod program_approvals {
     include!("consent_held_update_tests.rs");
     include!("consent_security_audit_tests.rs");
     include!("consent_speech_end_tests.rs");
+    mod rich_ui_records {
+        include!("rich_ui_records.rs");
+    }
     #[cfg(test)]
     mod outside_project_bash {
         use super::*;

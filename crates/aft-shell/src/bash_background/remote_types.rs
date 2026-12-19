@@ -85,6 +85,7 @@ pub struct TaskSink {
     // metadata until the files are synced. Cancellation also saves that metadata.
     pub(super) output_progress: OutputProgress,
     pub(super) last_progress_persist: Instant,
+    pub(super) last_queue_wait_write: Option<Instant>,
     pub(super) sent_at: Option<Instant>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) progress_clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,

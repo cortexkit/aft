@@ -1,4 +1,6 @@
 use crate::bash_background::output::RUNNING_OUTPUT_PREVIEW_BYTES;
+
+pub(crate) mod capture;
 use crate::bash_background::persistence::BgMode;
 use crate::bash_background::registry::BgTaskSnapshot;
 use crate::context::AppContext;
@@ -9,7 +11,7 @@ use serde_json::json;
 
 const PREVIEW_BYTES: usize = RUNNING_OUTPUT_PREVIEW_BYTES;
 // Reserve the same delivery space as list bodies for page headers, task
-// status and reminders. Both streams share this budget in a single reply.
+// status and reminders. Stdout and stderr pages share this budget in a reply.
 const STATUS_PAGE_TEXT_BYTES: usize = crate::tool_output::LIST_BODY_BYTES;
 
 /// Guidance for the `bash` call paths (foreground wait, promotion) whose own
@@ -181,6 +183,7 @@ pub fn handle_with_observation_only(
     };
     let mut worker_owner = None;
     let snapshot = own_snapshot
+        .map(|snapshot| (snapshot, true))
         .or_else(|| {
             // An observation-only read is restricted to the request's session;
             // ordinary reads may also resolve a delegated worker's task.
@@ -214,6 +217,7 @@ pub fn handle_with_observation_only(
                     PREVIEW_BYTES,
                 )
             }
+            .map(|snapshot| (snapshot, owner == req.session()))
         })
         .or_else(|| {
             // Standalone unstamped tasks retain their existing same-project fallback.
@@ -222,20 +226,22 @@ pub fn handle_with_observation_only(
                 && crate::access_policy::current_scope().is_none()
                 && store_unavailable.is_none()
             {
-                ctx.bash_background().status_settled(
-                    &task_id,
-                    req.session(),
-                    project_root,
-                    Some(&storage_dir),
-                    PREVIEW_BYTES,
-                )
+                ctx.bash_background()
+                    .status_settled(
+                        &task_id,
+                        req.session(),
+                        project_root,
+                        Some(&storage_dir),
+                        PREVIEW_BYTES,
+                    )
+                    .map(|snapshot| (snapshot, false))
             } else {
                 None
             }
         });
     let task_session = worker_owner.as_deref().unwrap_or(req.session());
     match snapshot {
-        Some(mut snapshot) => {
+        Some((mut snapshot, same_session)) => {
             let inputs_captured = snapshot.remote_inputs_captured;
             // The capture warning asks the caller to wait for queued or running,
             // so it is added only while the task is not terminal; a terminal
@@ -297,6 +303,7 @@ pub fn handle_with_observation_only(
                     STATUS_PAGE_TEXT_BYTES
                 };
                 let mut data = json!(snapshot);
+                let mut pages = capture::Pages::new(&task_id, task_session, disk_paths.as_ref());
                 if let Some(warning) = snapshot.timeout_cleanup_warning() {
                     data["timeout_cleanup_warning"] = json!(warning);
                 }
@@ -323,9 +330,7 @@ pub fn handle_with_observation_only(
                     };
                     match read_status_artifact_page(
                         ctx,
-                        disk_paths.as_ref(),
-                        &task_id,
-                        task_session,
+                        &mut pages,
                         artifact,
                         offset,
                         page_text_budget,
@@ -355,9 +360,7 @@ pub fn handle_with_observation_only(
                     if let Some(offset) = stderr_offset {
                         match read_status_artifact_page(
                             ctx,
-                            disk_paths.as_ref(),
-                            &task_id,
-                            task_session,
+                            &mut pages,
                             crate::bash_background::persistence::TaskArtifact::Stderr,
                             offset,
                             page_text_budget,
@@ -380,6 +383,7 @@ pub fn handle_with_observation_only(
                         }
                     }
                 }
+                pages.finish(&mut snapshot, same_session);
                 let mut response = Response::success(&req.id, data);
                 if structured_output && !in_flight {
                     super::bash_orchestrate::attach_structured_output(
@@ -517,19 +521,17 @@ mod pty_view;
 
 fn read_status_artifact_page(
     ctx: &AppContext,
-    disk_paths: Option<&crate::bash_background::persistence::TaskPaths>,
-    task_id: &str,
-    session: &str,
+    pages: &mut capture::Pages<'_>,
     artifact: crate::bash_background::persistence::TaskArtifact,
     offset: u64,
     text_budget: usize,
 ) -> Result<(crate::bash_background::registry::ArtifactPage, String), String> {
     let registry = ctx.bash_background();
-    let mut page = if let Some(paths) = disk_paths {
+    let mut page = if let Some(paths) = pages.disk_paths {
         crate::bash_background::capture_cut::read_page_with(paths, artifact, offset, || {})
             .map_err(|error| format!("artifact_refused: {error}"))?
     } else {
-        registry.read_artifact_page(task_id, session, artifact, offset)?
+        registry.read_artifact_page(pages.task, pages.session, artifact, offset)?
     };
     let start = page.next_offset - page.bytes.len() as u64;
     // The line budget shrinks with the byte budget when two streams share a reply.
@@ -538,10 +540,10 @@ fn read_status_artifact_page(
         .nth(line_budget.saturating_sub(1))
         .map_or(page.bytes.len(), |newline| newline + 1);
     let mut end = status_page_endpoint(&page.bytes, text_budget.min(line_end));
-    let text = loop {
-        let text = registry.masked_status_page(task_id, artifact, start, &page.bytes[..end]);
+    let (text, display) = loop {
+        let (text, display) = pages.render(ctx, artifact, start, &page.bytes[..end]);
         if text.len() <= text_budget && crate::tool_output::line_count(&text) <= line_budget {
-            break text;
+            break (text, display);
         }
         // Lossy UTF-8 conversion and masking can expand the preview. Retry
         // with fewer source bytes rather than cutting text past its cursor.
@@ -550,6 +552,7 @@ fn read_status_artifact_page(
     page.has_more |= end < page.bytes.len();
     page.next_offset = start + end as u64;
     page.bytes.truncate(end);
+    pages.record(artifact, start, page.next_offset, display.as_deref());
     Ok((page, text))
 }
 

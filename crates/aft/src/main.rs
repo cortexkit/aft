@@ -1792,7 +1792,28 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
         aft::response_finalize::query_pending(ctx, &req.command);
     let requester = (req.id.clone(), req.session().to_owned());
     let backup_bookkeeping = !aft::run_tool_call::is_read_only_request(&req);
-    let mut response = dispatch_command(req, ctx);
+    let close_data_walks = matches!(
+        req.command.as_str(),
+        "grep" | "glob" | "semantic_search" | "outline" | "zoom"
+    ) && ctx.config().sandbox.close_cortexkit_data;
+    let mut response =
+        aft::context::confinement::with_closed_cortexkit_data(close_data_walks, || {
+            // An implicit search root needs the same check as an explicit path.
+            if close_data_walks
+                && req.command == "semantic_search"
+                && req.params["path"]
+                    .as_str()
+                    .is_none_or(|path| path.trim().is_empty())
+            {
+                if let Some(root) = ctx.config().project_root.as_deref() {
+                    if let Err(refusal) = aft::context::confinement::check_walk_root(&req.id, root)
+                    {
+                        return refusal;
+                    }
+                }
+            }
+            dispatch_command(req, ctx)
+        });
     aft::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
     aft::response_finalize::attach_request_callgraph_pending_gaps(
         &mut response,

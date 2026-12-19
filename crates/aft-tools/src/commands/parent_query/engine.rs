@@ -37,6 +37,7 @@ fn fan_out_children<T: Sync, U: Sync, R: Send>(
     // Child searches hold their engine mutex while using Rayon for file work.
     // Keep the child jobs off the pool so a Rayon worker waiting for a file
     // job cannot steal a child search that blocks on the same engine mutex.
+    let close_data = crate::project_content::closes_cortexkit_data();
     let reply_names = aft_base::host_tool_names::ReplyToolNames::current();
     std::thread::scope(|scope| {
         let run = &run;
@@ -46,7 +47,9 @@ fn fan_out_children<T: Sync, U: Sync, R: Send>(
             .map(|(child, checkout)| {
                 scope.spawn(move || {
                     let _names = reply_names.enter();
-                    run(child, checkout)
+                    crate::context::confinement::with_closed_cortexkit_data(close_data, || {
+                        run(child, checkout)
+                    })
                 })
             })
             .collect::<Vec<_>>();
@@ -468,6 +471,7 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
         .children()
         .into_iter()
         .filter(|child| child.root.starts_with(&scope) || scope.starts_with(&child.root))
+        .filter(|child| !crate::project_content::is_in_closed_cortexkit_data(&child.root))
         .collect::<Vec<_>>();
     // With the data layer, each child's engine answers from the checkout the
     // session holds for that child, as grep does: its text plane, and its

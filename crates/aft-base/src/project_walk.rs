@@ -1,6 +1,9 @@
-//! Shared project-walk ignore policy without request-local state.
+//! Shared project-walk ignore policy.
 
 use std::path::Path;
+
+mod bounded_ignores;
+pub use bounded_ignores::BoundedIgnoreRules;
 
 /// Whether a traversal may open ignore files for the current request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,9 +55,12 @@ pub fn apply_project_ignore_rules<'a>(
     walk_root: &Path,
     access: IgnoreFileAccess,
 ) -> &'a mut ignore::WalkBuilder {
-    if access == IgnoreFileAccess::Fenced {
+    if access == IgnoreFileAccess::Fenced
+        || crate::project_content::has_closed_cortexkit_ancestor(walk_root)
+    {
         // Ignore files can themselves be symlinks to another checkout. A
-        // confined walk must not read those files, even to filter its results.
+        // confined walk or a walk below a closed data folder loads its own
+        // checked ignore rules instead of the walker's automatic sources.
         return builder
             .ignore(false)
             .git_ignore(false)

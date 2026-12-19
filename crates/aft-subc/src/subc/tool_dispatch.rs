@@ -1717,6 +1717,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                 &request,
                             ));
                             let wait_fields = phase_trace.deferred_search_wait_fields();
+                            let _display = rich_ui::display::enter(ledger_key_for_setup.as_ref());
                             crate::commands::semantic_search::handle_first_index_search_deferred(
                                 &request,
                                 Arc::clone(&deferred_ctx),
@@ -1731,6 +1732,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                 matches!(bind_trust, BindTrust::Untrusted),
                             )
                         } else if bare_name_for_run == "bash_watch" {
+                            let _display = rich_ui::display::enter(ledger_key_for_setup.as_ref());
                             crate::commands::bash_watch::handle_deferred_yieldable(
                                 &request,
                                 Arc::clone(&deferred_ctx),

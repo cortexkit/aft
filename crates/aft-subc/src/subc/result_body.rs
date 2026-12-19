@@ -44,6 +44,33 @@ pub(super) fn accepts(capabilities: Option<&[String]>) -> bool {
     capabilities.is_some_and(|items| items.iter().any(|item| item == RESULT_FORMAT))
 }
 
+/// The source document size for a PDF attachment, before base64 and envelope overhead.
+pub(super) fn pdf_attachment_size(data: &serde_json::Value) -> Option<usize> {
+    data.get("attachments")?
+        .as_array()?
+        .iter()
+        .find_map(|part| {
+            let is_pdf = part["kind"] == "pdf" || part["mime"] == "application/pdf";
+            is_pdf
+                .then(|| part["bytes"].as_u64())
+                .flatten()
+                .and_then(|bytes| usize::try_from(bytes).ok())
+        })
+}
+
+pub(super) fn too_large_for_data(
+    id: &str,
+    body_size: usize,
+    data: &serde_json::Value,
+    action: &str,
+) -> crate::protocol::Response {
+    if let Some(byte_size) = pdf_attachment_size(data) {
+        aft_tools::response_finalize::pdf_too_large(id, byte_size)
+    } else {
+        too_large(id, body_size, action)
+    }
+}
+
 #[cfg(test)]
 pub(crate) use crate::context::call_context::active;
 pub(crate) use crate::context::call_context::enter;

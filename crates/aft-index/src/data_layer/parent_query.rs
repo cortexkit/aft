@@ -66,7 +66,10 @@ impl Gaps {
                 DISCOVERY_ENTRY_LIMIT_REASON.to_string(),
             );
         }
-        let in_scope = |path: &Path| path.starts_with(scope) || scope.starts_with(path);
+        let in_scope = |path: &Path| {
+            !crate::project_content::is_in_closed_cortexkit_data(path)
+                && (path.starts_with(scope) || scope.starts_with(path))
+        };
         let skipped = discovery
             .skipped
             .iter()
@@ -77,12 +80,19 @@ impl Gaps {
             self.push(
                 "parent_children_over_cap",
                 display_relative(&discovery.root, scope),
-                format!(
-                    "{} child repositories beyond the {}-repository cap were not searched: {}",
-                    skipped.len(),
-                    discovery.children.len(),
-                    skipped.join(", ")
-                ),
+                if crate::project_content::intersects_closed_cortexkit_data(scope) {
+                    format!(
+                        "Child repositories beyond the discovery cap were not searched: {}",
+                        skipped.join(", ")
+                    )
+                } else {
+                    format!(
+                        "{} child repositories beyond the {}-repository cap were not searched: {}",
+                        skipped.len(),
+                        discovery.children.len(),
+                        skipped.join(", ")
+                    )
+                },
             );
         }
         for outside in discovery.outside.iter().filter(|path| in_scope(path)) {
@@ -180,6 +190,7 @@ fn overlapping(session: &dyn ParentView, scope: &Path) -> Vec<Arc<Child>> {
         .children()
         .into_iter()
         .filter(|child| child.root.starts_with(scope) || scope.starts_with(&child.root))
+        .filter(|child| !crate::project_content::is_in_closed_cortexkit_data(&child.root))
         .collect()
 }
 

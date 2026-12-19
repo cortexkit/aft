@@ -139,19 +139,18 @@ pub fn apply_update_chunks(
     file_path: &str,
     chunks: &[UpdateFileChunk],
 ) -> Result<String, String> {
-    apply_update_chunks_reporting(original_content, file_path, chunks, |_| {})
+    apply_update_chunks_reporting(original_content, file_path, chunks, |_, _| {})
 }
 
-/// Like `apply_update_chunks`, but when a chunk can't be placed, `report_miss`
-/// receives what was missing (a context line, or the expected lines and the
-/// nearest candidate when one exists), so the app's change page can show them.
-/// The returned error text is unchanged.
+/// Like `apply_update_chunks`, but reports a miss with the chunk's zero-based
+/// index in this update block and what was missing, so the change page can show
+/// both. The returned error text is unchanged.
 #[doc(hidden)]
 pub fn apply_update_chunks_reporting(
     original_content: &str,
     file_path: &str,
     chunks: &[UpdateFileChunk],
-    mut report_miss: impl FnMut(PatchMiss<'_>),
+    mut report_miss: impl FnMut(usize, PatchMiss<'_>),
 ) -> Result<String, String> {
     let line_ending = LineEnding::dominant(original_content).as_str();
     // Remember at split time whether the file ended with a newline. The join below
@@ -176,7 +175,7 @@ pub fn apply_update_chunks_reporting(
 
     let ambiguous =
         |message| format!("{message} in {file_path}; add unique context or an EOF anchor");
-    for chunk in chunks {
+    for (hunk_index, chunk) in chunks.iter().enumerate() {
         let change_context = chunk
             .change_context
             .as_ref()
@@ -187,7 +186,7 @@ pub fn apply_update_chunks_reporting(
                 seek_sequence_tiered_checked(&line_refs, &context_pattern, line_index, false)
                     .map_err(ambiguous)?
             else {
-                report_miss(PatchMiss::Context(context));
+                report_miss(hunk_index, PatchMiss::Context(context));
                 return Err(format!("Failed to find context '{context}' in {file_path}"));
             };
             line_index = context_match.found + context_match.line_count;
@@ -264,7 +263,7 @@ pub fn apply_update_chunks_reporting(
 
             let pattern_refs: Vec<&str> = pattern.iter().map(String::as_str).collect();
             let nearest = find_nearest_miss(&line_refs, &pattern_refs, original_content.len());
-            report_miss(PatchMiss::ExpectedLines {
+            let miss = PatchMiss::ExpectedLines {
                 expected: &chunk.old_lines,
                 nearest: match nearest {
                     NearestMissSearch::Found(candidate) => Some((
@@ -276,7 +275,8 @@ pub fn apply_update_chunks_reporting(
                     )),
                     _ => None,
                 },
-            });
+            };
+            report_miss(hunk_index, miss);
             let nearest_miss =
                 render_nearest_miss(&line_refs, &pattern_refs, original_content.len(), nearest);
             let tried_tiers =

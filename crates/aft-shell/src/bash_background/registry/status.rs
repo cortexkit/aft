@@ -2,6 +2,29 @@
 
 use super::*;
 
+pub(super) fn display_text(
+    metadata: &PersistedTask,
+    secrets: Option<&crate::log_redact::SecretValues>,
+    text: &str,
+) -> Option<String> {
+    if secret_rules::placeholder::contains_placeholder_prefix_loose(text)
+        || (secrets.is_none() && !metadata.has_safe_completion_redaction_after_restart())
+    {
+        return None;
+    }
+    // Mask task-specific values before the shell-word redactor can split them
+    // across a replacement. A ticket scan that exhausts its budget withholds the text.
+    let text = secrets.map_or(std::borrow::Cow::Borrowed(text), |secrets| {
+        secrets.redact(text)
+    });
+    let text = crate::log_redact::redact_ticket_digest(
+        &text,
+        metadata.completion_ticket_digest.as_deref(),
+    )
+    .ok()?;
+    Some(crate::log_redact::redact_command(&text).into_owned())
+}
+
 pub(super) fn terminal_db_row_snapshot(
     row: BashTaskRow,
     metadata: PersistedTask,
@@ -38,6 +61,11 @@ pub(super) fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnaps
         .map(|r| r.accepted);
     let remote_job_id = remote_job_id(&metadata);
     let remote_oom_kill = remote::remote_oom_kill(&metadata);
+    let display_command = display_text(&metadata, None, &metadata.command);
+    let description = metadata
+        .shell_call
+        .as_ref()
+        .and_then(|call| display_text(&metadata, None, call.description.as_deref()?));
     BgTaskSnapshot {
         changed_files: None,
         info: BgTaskInfo {
@@ -49,6 +77,9 @@ pub(super) fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnaps
             duration_ms,
             status_reason: metadata.status_reason,
         },
+        display_command,
+        description,
+        finished_at: metadata.finished_at,
         exit_code: metadata.exit_code,
         timeout_cleanup: metadata.timeout_cleanup,
         exit_marker_unavailable: metadata.exit_marker_unavailable,

@@ -301,7 +301,7 @@ fn config_settings_visible_stack_settings_have_levels() {
     let schema = validated();
     let mut counts = [0; 3];
     walk(schema.normalized(), "", &mut counts);
-    assert_eq!(counts, [15, 78, 33]);
+    assert_eq!(counts, [15, 79, 33]);
 
     for (path, expected) in [
         ("indexes", "simple"),
@@ -812,6 +812,34 @@ fn project_filters_declaration_is_advanced_live_and_user_only() {
             "{value}"
         );
     }
+}
+
+#[test]
+fn config_settings_sandbox_close_cortexkit_data_is_live_and_raise_only() {
+    let schema = validated();
+    let fields = &schema.normalized()["properties"];
+    let setting = &fields["sandbox"]["properties"]["close_cortexkit_data"];
+    assert_eq!(
+        setting["title"],
+        "Keep file tools out of the CortexKit data folder"
+    );
+    assert_eq!(setting["description"], "When on, file tools refuse every path in the CortexKit data folder, as in AFT 0.68.0. A session can still read its own command output, worker checkouts and the staging folder.");
+    assert_eq!(setting["type"], "boolean");
+    assert_eq!(setting["default"], false);
+    assert_eq!(setting["x-ck-level"], "advanced");
+    assert_eq!(setting["x-ck-apply"], "live");
+    assert_eq!(setting["x-ck-bound"], "raise_only");
+    assert_eq!(setting["x-ck-ordering"], json!([false, true]));
+    let context = ValidationContext::default();
+    let close = json!({"sandbox": {"close_cortexkit_data": true}});
+    for layer in [Layer::User, Layer::Project] {
+        assert!(schema.validate_layer(layer, &close, &context).is_ok());
+    }
+    assert!(
+        fields["harnesses"]["patternProperties"][MAP_KEY]["properties"]["sandbox"]["properties"]
+            .get("close_cortexkit_data")
+            .is_none()
+    );
 }
 
 #[test]

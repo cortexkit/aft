@@ -176,6 +176,7 @@ pub use live_delivery::RouteDeliverySessions;
 
 #[path = "../display_bodies.rs"]
 mod display_bodies;
+mod display_finish;
 #[path = "../recovery_hints.rs"]
 mod recovery_hints;
 use recovery_hints::{is_recovery_marker, recovery_marker, structured_output_pointer};
@@ -649,6 +650,14 @@ pub struct BgTaskSnapshot {
     pub changed_files: Option<crate::protocol::Report>,
     #[serde(flatten)]
     pub info: BgTaskInfo,
+    /// Command and launch description after task-aware masking. Neither is
+    /// available for display if the snapshot cannot establish safe masking.
+    #[serde(skip)]
+    pub display_command: Option<String>,
+    #[serde(skip)]
+    pub description: Option<String>,
+    #[serde(skip)]
+    pub finished_at: Option<u64>,
     pub exit_code: Option<i64>,
     #[serde(skip)]
     pub timeout_cleanup: Option<super::process::TimeoutCleanup>,

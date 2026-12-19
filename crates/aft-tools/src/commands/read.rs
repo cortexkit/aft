@@ -5,6 +5,8 @@
 //! For symbol-based reading and call-graph annotations, use `zoom` instead.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+pub(crate) mod capture;
 use std::fs;
 use std::io::{BufRead, Cursor, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -236,6 +238,7 @@ fn prepare_media_read(
     capture_source: bool,
     captured_source: &mut Option<CapturedRead>,
 ) -> PreparedPathRead {
+    capture::media(media, byte_size);
     if byte_size > MAX_FILE_READ_BYTES {
         return PreparedPathRead::Response(media_file_too_large_response(&req.id, byte_size));
     }
@@ -278,6 +281,9 @@ fn handle_pdf_media(id: &str, raw_bytes: Vec<u8>) -> Response {
         )
     }) {
         Ok(data) => data,
+        Err(_) if byte_size >= crate::response_finalize::MAX_RESULT_BYTES => {
+            return crate::response_finalize::pdf_too_large(id, byte_size);
+        }
         Err(reason) => return media_omitted_response(id, byte_size, reason),
     };
     let base64_bytes = data.len();
@@ -1043,6 +1049,7 @@ fn handle_registered_artifact_read(req: &RawRequest, bytes: Vec<u8>) -> Response
     let byte_size = bytes.len();
     crate::run_tool_call::read_trace::note_file(byte_size as u64);
     if let Some(media) = sniff_media(&bytes[..bytes.len().min(MEDIA_MAGIC_BYTES)]) {
+        capture::media(media, byte_size as u64);
         if byte_size as u64 > MAX_FILE_READ_BYTES {
             return media_file_too_large_response(&req.id, byte_size as u64);
         }
@@ -1167,6 +1174,7 @@ fn handle_registered_artifact_read(req: &RawRequest, bytes: Vec<u8>) -> Response
         lines_read = lines_read.saturating_add(1);
     }
     let actual_end = start_line + lines_read - u32::from(lines_read > 0);
+    capture::text(&clipped_lines, truncated_by_size);
     let missing_lines = truncated_by_size || (!has_requested_range(req) && end < lines.len());
     append_clipped_line_notice(
         &mut output,
@@ -1416,6 +1424,7 @@ fn github_read_response(
     start_line: usize,
     comment_read: Option<&GithubCommentRead>,
 ) -> Response {
+    capture::github(&completion);
     let mut tagged = match comment_read
         .and_then(|read| read.publish(req, &completion))
         .transpose()
@@ -1850,7 +1859,7 @@ pub fn build_read_outcome(req: RawRequest, ctx: &AppContext) -> DispatchOutcome 
 /// Returns for binary files:
 ///   `{ binary: true, byte_size }`
 pub fn handle_read(req: &RawRequest, ctx: &AppContext) -> Response {
-    let mut response = crate::bounded_io_command::command(req, ctx, handle_read_inner);
+    let mut response = capture::read(req, ctx, handle_read_inner);
     if crate::context::call_context::active() {
         if let Some(attachments) = response
             .data
@@ -2014,6 +2023,7 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
                 snapshot,
                 rendering,
             } => {
+                capture::tagged(&rendering);
                 let (first_line, last_line) =
                     rendered_line_bounds(&rendering.rendered_lines, rendering.elided_range);
                 if reused_source.is_some() && raw_text::wants_hashline_text(req) {
@@ -2042,6 +2052,7 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             }
             crate::hashline::snapshot::ReadPublication::Tagless { rendering, reason } => {
                 if !rendering.text.is_empty() {
+                    capture::tagless(&rendering);
                     let (first_line, last_line) =
                         rendered_line_bounds(&rendering.rendered_lines, rendering.elided_range);
                     data.insert(
@@ -2124,8 +2135,9 @@ fn handle_revision_read(req: &RawRequest, ctx: &AppContext, reference: &str) -> 
             "read: 'ref' reads repository files; a GitHub issue or pull request has no git revision",
         );
     }
-    if let Err(refusal) = ctx.validate_read_path(&req.id, req.session(), Path::new(file)) {
-        return refusal;
+    match ctx.validate_read_path(&req.id, req.session(), Path::new(file)) {
+        Ok(path) => capture::admit_path(&path),
+        Err(refusal) => return refusal,
     }
     let session = match crate::revision_read::RevisionSession::open(
         req,
@@ -2308,6 +2320,7 @@ fn handle_read_local(
         }
         Err(resp) => return resp,
     };
+    capture::admit_path(path.as_path());
     #[cfg(test)]
     opened_checks::authorized();
 
@@ -2348,7 +2361,7 @@ fn handle_read_local(
     let legacy = LEGACY_HASHLINE_READ.with(|legacy| legacy.get());
     #[cfg(test)]
     let image_delay = IMAGE_PROCESSING_DELAY.with(|delay| delay.get());
-    let result = crate::bounded_io::run(path.as_path(), None, move |path| {
+    let result = capture::io(path.as_path(), move |path| {
         #[cfg(test)]
         LEGACY_HASHLINE_READ.with(|value| value.set(legacy));
         #[cfg(test)]
@@ -2717,6 +2730,7 @@ fn render_text_read(
     }
 
     let actual_end = start_line + lines_read - if lines_read > 0 { 1 } else { 0 };
+    capture::text(&clipped_lines, truncated_by_size);
     let missing_lines = (end_idx as u32) < total_lines || truncated_by_size;
     if !skip_render {
         append_clipped_line_notice(
@@ -2955,6 +2969,7 @@ fn handle_streaming_range_read(
     }
 
     if selected_lines.is_empty() {
+        capture::text(&[], scan_gap);
         let mut data = serde_json::json!({
             "content": if scan_gap { format!("shown 0 of at least {observed_lines} examined lines (scan budget before requested range; {scanned_bytes} bytes scanned) · narrow: earlier startLine or smaller file") } else { String::new() },
             "complete": !scan_gap,
@@ -3016,6 +3031,11 @@ fn handle_streaming_range_read(
     }
 
     let actual_end = start_line - 1 + lines_read;
+    capture::streamed_text(
+        &clipped_lines,
+        missing_lines || truncated_by_size,
+        !has_requested_range(req) && has_more_after_range,
+    );
     let missing_lines =
         missing_lines || truncated_by_size || (!has_requested_range(req) && has_more_after_range);
     let truncated = missing_lines || !clipped_lines.is_empty() || scan_gap;
@@ -3204,6 +3224,7 @@ fn handle_directory_entries<F: FnOnce() -> std::io::Result<bool>>(
     let skip = start.saturating_sub(1).min(total as u64) as usize;
     entries = entries.into_iter().skip(skip).take(count).collect();
     let shown = entries.len();
+    capture::directory(req, start, end, count, total - skip, enumeration_cut);
     let enumeration_incomplete = enumeration_cut || enumeration_errors > 0;
     let truncated = enumeration_incomplete || type_errors > 0 || shown < total;
     let envelope =

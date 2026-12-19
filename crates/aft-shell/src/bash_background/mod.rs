@@ -15,6 +15,9 @@ mod gc_cursor;
 mod gc_memo;
 #[doc(hidden)]
 pub mod gh_ticket;
+mod hard_kill_timer;
+#[cfg(all(test, unix))]
+mod hard_kill_timer_tests;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod held_release_hooks;
@@ -1928,7 +1931,7 @@ fn provision_worker_read_broker(
         ] {
             env.remove(key);
         }
-        crate::gh_shim_worker_broker::log_unavailable(task_id, reason);
+        crate::gh_shim_worker_broker::log_unavailable(task_id, reason, remote);
         return;
     }
     crate::gh_shim_worker_broker::provision_optional(

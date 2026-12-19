@@ -190,10 +190,10 @@ impl BgTaskRegistry {
                 .sample_task_process_group(task)
                 .is_some_and(|listing| !listing.is_clean());
         if !survivors_at_exit {
-            let result = self.finish_terminal_transition(task, emit_frame, token_policy);
-            self.inner.terminal_transition.notify_waiters();
-            aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
-            return result;
+            if self.defer_watchdog_display(task, emit_frame, token_policy) {
+                return Ok(());
+            }
+            return self.finish_and_signal_terminal(task, emit_frame, token_policy);
         }
 
         // Survivors exist. Give them a short grace before the frame names them
@@ -208,15 +208,13 @@ impl BgTaskRegistry {
                 std::thread::sleep(Duration::from_millis(300));
                 let settled = registry.sample_task_process_group(&task);
                 if let Err(error) =
-                    registry.finish_terminal_transition(&task, emit_frame, token_policy)
+                    registry.finish_and_signal_terminal(&task, emit_frame, token_policy)
                 {
                     crate::slog_warn!(
                         "failed to finish background task {} after descendant sampling: {error}",
                         task.task_id
                     );
                 }
-                registry.inner.terminal_transition.notify_waiters();
-                aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
                 if settled.as_ref().is_some_and(|listing| !listing.is_clean()) {
                     std::thread::sleep(Duration::from_millis(1_700));
                     let _ = registry.sample_task_process_group(&task);
@@ -229,6 +227,18 @@ impl BgTaskRegistry {
                 format!("failed to start descendant sampler: {error}")
             })?;
         Ok(())
+    }
+
+    pub(super) fn finish_and_signal_terminal(
+        &self,
+        task: &Arc<BgTask>,
+        emit_frame: bool,
+        token_policy: CompletionTokenPolicy,
+    ) -> Result<(), String> {
+        let result = self.finish_terminal_transition(task, emit_frame, token_policy);
+        self.inner.terminal_transition.notify_waiters();
+        aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
+        result
     }
 
     pub(super) fn finish_terminal_transition(

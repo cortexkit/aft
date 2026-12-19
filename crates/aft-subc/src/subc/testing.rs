@@ -238,7 +238,16 @@ pub fn register_lower_hooks() {
 }
 
 #[cfg(unix)]
-pub use super::rich_ui::display::RoutedTestSink;
+pub use super::rich_ui::display::{test_record_pin, with_test_resolver, RoutedTestSink};
+
+#[cfg(unix)]
+pub fn current_edit_view_schema_pin() -> String {
+    super::tool_views::SHIPPED
+        .keys()
+        .find(|pin| pin.starts_with("tp1:edit:"))
+        .unwrap()
+        .clone()
+}
 
 #[cfg(unix)]
 pub fn current_bash_schema_pin() -> String {

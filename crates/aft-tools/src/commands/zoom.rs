@@ -1,4 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+
+pub(crate) mod capture;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -480,6 +482,7 @@ fn zoom_target_symbol_names(
     // A fetched URL's cache path carries its actual document language. Parsing
     // before resolution would split comma-bearing headings at extensionless URLs.
     let (path, _) = &memo.files[file];
+    capture::resolved_target(path);
     let names = parse_zoom_symbol_names(&target_req.params, detect_language(path))?;
     if names.is_empty() {
         return Err(Response::error(
@@ -525,13 +528,16 @@ fn handle_zoom_targets(
         ..ZoomTargetMemo::default()
     };
     for (index, target) in targets.iter().enumerate() {
+        capture::batch_target(index, target, entries.len());
         match zoom_target_fields(target, index) {
             Ok((file, symbols, target_label)) => {
                 any_usable = true;
                 match zoom_target_symbol_names(req, ctx, file, symbols, &mut memo) {
                     Ok(names) => {
+                        capture::parsed(file, &names);
                         crate::run_tool_call::read_trace::note_symbols(names.len());
                         for name in names {
+                            capture::leaf(entries.len());
                             let mut response = zoom_one_target_response(
                                 req,
                                 ctx,
@@ -610,6 +616,7 @@ fn handle_zoom_targets(
                 }));
             }
         }
+        capture::batch_target_end(entries.len());
     }
     if !any_usable {
         if let Some(message) = first_refusal {
@@ -669,7 +676,9 @@ fn same_file_zoom_targets(req: &RawRequest, file: &str) -> Vec<serde_json::Value
 /// signature text stays intact.
 pub fn handle_zoom(req: &RawRequest, ctx: &AppContext) -> Response {
     let _fetch_temp = super::url_resolution::FetchTempScope::enter();
-    super::url_output::cap_zoom_response(req, ctx, handle_zoom_inner(req, ctx))
+    capture::run(req, ctx, || {
+        super::url_output::cap_zoom_response(req, ctx, handle_zoom_inner(req, ctx))
+    })
 }
 
 fn handle_zoom_inner(req: &RawRequest, ctx: &AppContext) -> Response {
@@ -722,6 +731,7 @@ fn handle_zoom_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     };
     let mut response =
         finalize_zoom_read_paths(req, ctx, zoom_at(req, ctx, Some(&session)), Some(&session));
+    capture::use_logical_paths(&session);
     session.annotate(&mut response);
     response
 }
@@ -913,6 +923,7 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
             );
         }
     };
+    capture::single_target(file);
 
     if is_github_read_target(file) {
         if revision.is_some() {
@@ -922,6 +933,7 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
             Ok(selector) => selector,
             Err(response) => return response,
         };
+        capture::selector(&selector);
         crate::run_tool_call::read_trace::note_symbols(1);
         return handle_github_zoom(req, ctx, file, &selector);
     }
@@ -942,6 +954,7 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
         Ok(file) => file,
         Err(resp) => return resp,
     };
+    capture::resolved_target(&path);
 
     if is_http_url(file)
         && detect_language(&path) == Some(LangId::Json)
@@ -1015,6 +1028,7 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
                 );
             }
 
+            capture::line_range(start, end);
             let content = lines[start_idx..=end_idx].join("\n");
             crate::run_tool_call::read_trace::note_symbols(0);
             let ctx_start = start_idx.saturating_sub(context_lines);
@@ -1081,6 +1095,7 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
         Ok(names) => names,
         Err(resp) => return resp,
     };
+    capture::parsed(file, &symbol_names);
     crate::run_tool_call::read_trace::note_symbols(symbol_names.len());
 
     if symbol_names.is_empty() {
@@ -1516,6 +1531,7 @@ fn zoom_batch_symbols(
     let mut analysis = ZoomAnalysisMemo::default();
 
     for name in symbol_names {
+        capture::leaf(entries.len());
         let resp = zoom_one_symbol(
             req,
             ctx,
@@ -1827,6 +1843,7 @@ fn zoom_one_symbol_inner(
 
     // When re-export following resolved to a different file, re-read that file's lines.
     let resolved_file_path = std::path::Path::new(&matches[0].file);
+    capture::followed_path(path, resolved_file_path);
     let resolved_source = if resolved_file_path != path {
         std::fs::read_to_string(resolved_file_path).ok()
     } else {

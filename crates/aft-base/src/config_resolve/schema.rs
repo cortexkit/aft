@@ -76,6 +76,9 @@ pub fn editor_schema() -> Value {
     card_check["default"] = json!(crate::config::CardCheck::default());
     let sandbox = fields.get_mut("sandbox").expect("sandbox schema");
     sandbox["title"] = json!("Command sandbox");
+    let close_data = &mut sandbox["properties"]["close_cortexkit_data"];
+    close_data["title"] = json!("Keep file tools out of the CortexKit data folder");
+    close_data["default"] = json!(crate::config::SandboxConfig::default().close_cortexkit_data);
     let escape = &mut sandbox["properties"]["escape"];
     escape["title"] = json!("Sandbox escape");
     escape["default"] = json!(crate::config::SandboxEscape::default());
@@ -94,7 +97,12 @@ pub fn editor_schema() -> Value {
     harness_fields["sandbox"]["properties"]
         .as_object_mut()
         .expect("sandbox override fields")
-        .retain(|key, _| key != "escape" && key != "worker_escape_route");
+        .retain(|key, _| {
+            !matches!(
+                key.as_str(),
+                "escape" | "close_cortexkit_data" | "worker_escape_route"
+            )
+        });
     fields.get_mut("harnesses").expect("harness schema")["additionalProperties"] = json!({
         "properties": harness_fields,
     });

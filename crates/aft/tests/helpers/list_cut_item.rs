@@ -1,3 +1,22 @@
+pub(crate) fn contains_cut_primitive(line: &str, primitive: &str) -> bool {
+    if primitive == ".take(" {
+        // Option::take() moves a value; Iterator::take(n) limits rows.
+        return line
+            .match_indices(primitive)
+            .any(|(index, _)| !line[index..].starts_with(".take()"));
+    }
+    line.contains(primitive)
+}
+
+#[test]
+fn option_take_is_not_a_cut_and_does_not_hide_iterator_take() {
+    assert!(!contains_cut_primitive("value: opt.take(),", ".take("));
+    assert!(contains_cut_primitive(
+        "let rows = opt.take()?.iter().take(5);",
+        ".take("
+    ));
+}
+
 pub(crate) fn extract_item_name(line: &str) -> Option<String> {
     let trimmed = line.trim();
     let declaration = if let Some(restricted) = trimmed.strip_prefix("pub(") {
