@@ -114,24 +114,50 @@ fn saved_argument_routes_for_literal_options_under_both_outside_policies() {
         53
     );
 
+    let gate = ctx.app().grant_revoke_gate().clone();
+    let run = |command: &str| {
+        // The fixture drains once and runs no live reader, so nothing sends
+        // the keepalive probes. Saved programs stop being used 30 seconds
+        // after the last probe, which a slow runner reaches partway through
+        // these 106 launches. Probe before each launch, as a healthy reader
+        // would, so the test checks argument routing, not probe expiry; a
+        // stale probe would also turn every expected card into a false pass.
+        gate.drain_for_test();
+        crate::bash_permissions::with_no_shell_permission_responder(true, || {
+            launch_and_settle(&ctx, &request(command))
+        })
+    };
+    let mut unexpected = Vec::new();
     for policy in [
         crate::config::OutsideProject::Ask,
         crate::config::OutsideProject::Allow,
     ] {
         ctx.update_config(|cfg| cfg.file_access.outside_project = policy);
-        expect_codes(&ctx, &card, "sandbox_escape_required", true);
-        expect_codes(&ctx, &ordinary_asks, ERROR_PERMISSION_REQUIRED, true);
-        expect_codes(&ctx, &refusals, "path_access_denied", true);
+        // Act as a runner slow enough that the last probe is already older
+        // than the freshness window, so the result cannot depend on how fast
+        // the earlier steps ran.
+        gate.age_probe_for_test(
+            aft_engine::late_result_bus::grant_revokes::REVOKE_PROBE_FRESHNESS
+                + Duration::from_secs(1),
+        );
+        for (cases, code) in [
+            (&card[..], "sandbox_escape_required"),
+            (&ordinary_asks[..], ERROR_PERMISSION_REQUIRED),
+            (&refusals[..], "path_access_denied"),
+        ] {
+            for command in cases {
+                let response = run(command);
+                if response.data["code"] != code {
+                    unexpected.push((policy, command, code, response.data));
+                }
+            }
+        }
         for command in &on_list {
-            let response =
-                crate::bash_permissions::with_no_shell_permission_responder(true, || {
-                    launch_and_settle(&ctx, &request(command))
-                });
-            assert!(
-                response.success,
-                "{policy:?} {command}: {:?}",
-                response.data
-            );
+            let response = run(command);
+            if !response.success {
+                unexpected.push((policy, command, "launch", response.data));
+            }
         }
     }
+    assert!(unexpected.is_empty(), "unexpected routes: {unexpected:#?}");
 }
