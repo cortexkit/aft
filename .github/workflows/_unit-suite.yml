@@ -388,10 +388,10 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     # ck-subc release binaries need glibc 2.39 (Ubuntu 24.04).
     runs-on: ubuntu-24.04
-    # Green runs take 17-24 minutes (library tests, conformance, then the Bun
-    # unit suites), so 25 left no margin: a loaded merge-queue run was
-    # cancelled while its Bun tests were still passing.
-    timeout-minutes: 35
+    # Green runs take 28-30 minutes (library tests, conformance, then the Bun
+    # unit suites). 35 left about five minutes of margin, and a slow runner on
+    # 18 Dec was cancelled at 35 while its conformance tests were still passing.
+    timeout-minutes: 45
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
@@ -734,7 +734,9 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     # The Ubuntu 24.04 runner kernel meets the required Landlock ABI v3 floor.
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    # Green runs take 14-25 minutes, most of it building the aft binary; on
+    # 19 Dec a slow build ran 33 minutes and the job was cancelled at 35.
+    timeout-minutes: 45
     env:
       AFT_REQUIRE_LANDLOCK: "1"
     steps:
