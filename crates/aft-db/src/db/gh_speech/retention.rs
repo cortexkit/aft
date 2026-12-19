@@ -295,8 +295,12 @@ pub(crate) fn revocations_recorded_through(
     conn: &Connection,
     cutoff_ms: i64,
 ) -> rusqlite::Result<i64> {
+    // Two scalar subqueries, because SQLite answers each of MIN(rowid) and
+    // MAX(rowid) from one end of the table only when it is alone; together in
+    // one SELECT they scan every revocation.
     let (lowest, highest): (Option<i64>, Option<i64>) = conn.query_row(
-        "SELECT MIN(rowid), MAX(rowid) FROM gh_speech_task_revocations",
+        "SELECT (SELECT MIN(rowid) FROM gh_speech_task_revocations),
+                (SELECT MAX(rowid) FROM gh_speech_task_revocations)",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
