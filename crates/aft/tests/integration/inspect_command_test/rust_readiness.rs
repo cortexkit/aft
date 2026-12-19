@@ -148,15 +148,23 @@ fn unscoped_inspect_names_an_unfinished_cargo_check() {
     });
     // A scoped Metrics request over the root exercises the same filesystem
     // census and final stat check without spending time on Rust diagnostics.
-    let warmup = inspect_tool_call(
-        &ctx,
-        json!({
-            "id": "warm-unscoped-flycheck-fixture",
-            "command": "inspect",
-            "scope": ".",
-            "sections": "metrics",
-        }),
-    );
+    // The warmup is not under test, so it runs with a long hang budget rather
+    // than the 10 s request budget configured above: under that budget the
+    // Metrics scan may wait only half of the 5 s left after the terminal
+    // reserve, and a cold scan on a slow hosted Windows runner overran it.
+    let warmup = serde_json::to_value(
+        aft::commands::inspect::handle_inspect_with_hang_budget_for_test(
+            &request(json!({
+                "id": "warm-unscoped-flycheck-fixture",
+                "command": "inspect",
+                "scope": ".",
+                "sections": "metrics",
+            })),
+            &ctx,
+            Duration::from_secs(120),
+        ),
+    )
+    .expect("warmup inspect response serializes");
     assert_eq!(warmup["inspect_terminal"], "fresh", "{warmup:#}");
     let metrics = &warmup["summary"]["metrics"];
     assert_eq!(metrics["symbols_complete"], true, "{warmup:#}");

@@ -103,10 +103,16 @@ fn grammar_loader_parse_timeout_is_typed_for_the_file_and_has_no_partial_answer(
         "local function f(x) if x then return x + 1 else return 0 end end\n".repeat(500),
     )
     .unwrap();
+    // The untimed parse proves the file itself is valid, so the timeout below
+    // comes from the deadline alone. It gets an explicit ten-minute deadline:
+    // a debug build on a slow hosted Windows runner took longer than the
+    // default 30 s to parse this file, which failed this step instead of
+    // the timeout under test.
     let normal = result(
         command(root.path(), false)
             .arg("--file")
             .arg(&source)
+            .env("AFT_TEST_GRAMMAR_PARSE_DEADLINE_MS", "600000")
             .output()
             .unwrap(),
     );
