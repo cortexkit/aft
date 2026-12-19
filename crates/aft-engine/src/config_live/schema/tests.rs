@@ -983,8 +983,8 @@ fn card_check_declaration_is_advanced_live_and_user_only() {
     let check = &section["properties"]["card_check"];
     assert_eq!(section["title"], "Approvals");
     assert_eq!(section["description"], "Settings for AFT approval cards.");
-    assert_eq!(check["title"], "Approval card check");
-    assert_eq!(check["description"], "Choose whether to require an identity check when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`.");
+    assert_eq!(check["title"], "Verify it's you for approvals");
+    assert_eq!(check["description"], "Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`.");
     assert_eq!(check["default"], "tap");
     assert_eq!(check["x-ck-level"], "advanced");
     assert_eq!(check["x-ck-apply"], "live");

@@ -948,7 +948,7 @@ pub struct RawRemoteExec {
 #[serde(default, deny_unknown_fields)]
 pub struct RawApprovals {
     #[schemars(
-        description = "Choose whether to require an identity check when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`."
+        description = "Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`."
     )]
     pub card_check: Option<CardCheck>,
 }

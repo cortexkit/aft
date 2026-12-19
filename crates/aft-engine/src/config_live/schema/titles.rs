@@ -22,7 +22,7 @@ pub(super) fn title(path: &str) -> Option<&'static str> {
         "disabled_tools" => Some("Disabled tools"),
         "restrict_to_project_root" => Some("Keep edits inside project"),
         "approvals" => Some("Approvals"),
-        "approvals.card_check" => Some("Approval card check"),
+        "approvals.card_check" => Some("Verify it's you for approvals"),
         "file_access" => Some("File access"),
         "file_access.outside_project" => Some("Access outside the project"),
         "indexes" => Some("Background indexes"),
