@@ -69,8 +69,10 @@ fn bwrap_roles_snapshot_restores_only_the_provisioned_worker_read_socket() {
     assert_eq!(snapshot.mounts[&f.credential], Mount::EmptyFile);
     assert!(!snapshot.mounts.contains_key(&f.other_socket));
     assert!(!snapshot.mounts.contains_key(&f.record));
-    let inner = prepare_inner(f.profile.clone(), &snapshot);
-    assert_eq!(inner.profile.read_allow, f.profile.read_allow);
+    let inner = inner_trace(&f.profile, &std::env::current_exe().unwrap()).unwrap();
+    for path in &f.profile.read_allow {
+        assert!(grants(&inner, path), "{path:?}");
+    }
 
     f.profile
         .linux_mounts

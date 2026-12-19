@@ -17,13 +17,20 @@ use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "sandbox_launch/tests/bwrap/tests.rs"]
+mod bwrap_tests;
 #[cfg(target_os = "linux")]
-mod bubblewrap;
-#[cfg(target_os = "linux")]
-mod landlock_backend;
+mod linux_host;
 #[cfg(any(windows, test))]
 mod mxc_policy;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod native;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[path = "sandbox_launch/tests/policy_goldens.rs"]
+mod policy_goldens;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[path = "sandbox_launch/tests/seatbelt_tests.rs"]
 mod seatbelt;
 #[cfg(windows)]
 mod windows;
@@ -38,7 +45,7 @@ pub(crate) fn managed_path_backend(
     // The launcher applies Seatbelt for every non-Off mode and fails closed on error.
     return Some(ManagedPathBackend::Seatbelt);
     #[cfg(target_os = "linux")]
-    return bubblewrap::available().then_some(ManagedPathBackend::Bubblewrap);
+    return linux_host::bubblewrap_available().then_some(ManagedPathBackend::Bubblewrap);
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     return None;
 }
@@ -102,6 +109,10 @@ pub fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
+        // The re-entered launcher inside bubblewrap hands these arguments,
+        // unchanged, to the shared launcher after AFT's own checks.
+        #[cfg(target_os = "linux")]
+        let raw_args = args.clone();
         let args = LaunchArgs::parse(args)?;
         if args.help {
             super::help::print_usage("sandbox-launch");
@@ -116,17 +127,13 @@ pub fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
         }
         #[cfg(target_os = "linux")]
         if args.bwrap_inner {
-            let setup =
-                if args.remote_strict || args.profile_file.is_some() || args.profile_json.is_some()
-                {
-                    Err(SandboxLaunchError::unavailable(
-                        "--bwrap-inner accepts only a local descriptor-backed profile",
-                    ))
-                } else {
-                    bubblewrap::apply_inner(&args)
-                };
-            report_failure(&args, setup)?;
-            return exec_target(&args.command);
+            return native::run_inner(&args, raw_args);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(arg) = args.inner_only_argument() {
+            return Err(SandboxLaunchError::usage(format!(
+                "unknown sandbox-launch argument: {arg}"
+            )));
         }
 
         let source_count = usize::from(args.profile_fd.is_some())
@@ -161,10 +168,6 @@ pub fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
             .canonicalize_for_launch()
             .map_err(|error| SandboxLaunchError::unavailable(error.to_string()));
         let applied = profile.and_then(|profile| {
-            #[cfg(target_os = "linux")]
-            if !args.remote_strict && profile.linux_mounts.is_some() {
-                return bubblewrap::launch(&args, profile);
-            }
             // Seal while still privileged: confinement must not be able to
             // block descriptor flag changes. CLOEXEC keeps this launcher’s
             // error write available but closes the channel in the target.
@@ -177,12 +180,20 @@ pub fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
                         "remote shell sandbox paths changed before launch",
                     ));
                 }
-                return apply_remote_sandbox(&profile);
+                return apply_remote_sandbox(&profile).map(|()| true);
             }
-            apply_sandbox(&profile)
+            if profile.mode == aft::config::SandboxMode::Off {
+                emit_off_worker_gh_warning(&profile);
+                return Ok(true);
+            }
+            // The shared launcher applies the backend and execs the target
+            // itself; it returns only with a refusal or a failed exec.
+            native::launch(&args, &profile).map(|()| false)
         });
-        report_failure(&args, applied)?;
-        exec_target(&args.command)
+        if report_failure(&args, applied)? {
+            exec_target(&args.command)?;
+        }
+        Ok(())
     }
 }
 
@@ -191,6 +202,12 @@ pub fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
 struct LaunchArgs {
     #[cfg(target_os = "linux")]
     bwrap_inner: bool,
+    /// Private setup channel of the launcher re-entered inside bubblewrap.
+    #[cfg(target_os = "linux")]
+    setup_fd: Option<i32>,
+    /// Descriptors the re-entered launcher passes on to the target.
+    #[cfg(target_os = "linux")]
+    keep_fds: Vec<i32>,
     #[cfg(feature = "test-timing-hooks")]
     start_gate: Option<PathBuf>,
     profile_fd: Option<i32>,
@@ -213,6 +230,10 @@ struct LaunchArgs {
 enum LaunchOption {
     #[cfg(target_os = "linux")]
     BwrapInner,
+    #[cfg(target_os = "linux")]
+    SetupFd,
+    #[cfg(target_os = "linux")]
+    KeepFd,
     #[cfg(feature = "test-timing-hooks")]
     StartGate,
     Help,
@@ -241,6 +262,10 @@ const LAUNCH_OPTIONS: &[(LaunchOption, &str, ValueSyntax)] = {
     &[
         #[cfg(target_os = "linux")]
         (BwrapInner, "--bwrap-inner", Flag),
+        #[cfg(target_os = "linux")]
+        (SetupFd, "--setup-fd", Separate("an integer value")),
+        #[cfg(target_os = "linux")]
+        (KeepFd, "--keep-fd", Separate("an integer value")),
         #[cfg(feature = "test-timing-hooks")]
         (StartGate, "--test-start-gate", Separate("a path")),
         (Help, "--help", Flag),
@@ -312,6 +337,10 @@ impl LaunchArgs {
             match option {
                 #[cfg(target_os = "linux")]
                 LaunchOption::BwrapInner => parsed.bwrap_inner = true,
+                #[cfg(target_os = "linux")]
+                LaunchOption::SetupFd => parsed.setup_fd = Some(parse_fd(name, &value()?)?),
+                #[cfg(target_os = "linux")]
+                LaunchOption::KeepFd => parsed.keep_fds.push(parse_fd(name, &value()?)?),
                 #[cfg(feature = "test-timing-hooks")]
                 LaunchOption::StartGate => parsed.start_gate = Some(PathBuf::from(value()?)),
                 LaunchOption::Help => parsed.help = true,
@@ -332,6 +361,18 @@ impl LaunchArgs {
             }
         }
         Ok(parsed)
+    }
+
+    /// An option that only the re-entered launcher inside bubblewrap takes.
+    #[cfg(target_os = "linux")]
+    fn inner_only_argument(&self) -> Option<&'static str> {
+        if self.setup_fd.is_some() {
+            Some("--setup-fd")
+        } else if !self.keep_fds.is_empty() {
+            Some("--keep-fd")
+        } else {
+            None
+        }
     }
 }
 
@@ -405,10 +446,10 @@ fn read_profile_file(path: &Path) -> Result<SandboxProfile, SandboxLaunchError> 
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn report_failure(
+fn report_failure<T>(
     args: &LaunchArgs,
-    setup: Result<(), SandboxLaunchError>,
-) -> Result<(), SandboxLaunchError> {
+    setup: Result<T, SandboxLaunchError>,
+) -> Result<T, SandboxLaunchError> {
     if setup
         .as_ref()
         .is_err_and(|error| error.exit_code == SANDBOX_UNAVAILABLE_EXIT_CODE)
@@ -417,11 +458,6 @@ fn report_failure(
             let _ = write_failure_marker(path);
         }
         if let Some(fd) = args.failure_fd {
-            #[cfg(target_os = "linux")]
-            if args.bwrap_inner {
-                let _ = bubblewrap::mark_inner_failure(fd);
-                return setup;
-            }
             let _ = write_failure_fd(fd);
         }
     }
@@ -481,60 +517,6 @@ fn seal_failure_fd(fd: RawFd) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn apply_sandbox(profile: &SandboxProfile) -> Result<(), SandboxLaunchError> {
-    if profile.mode == aft::config::SandboxMode::Off {
-        emit_off_worker_gh_warning(profile);
-        return Ok(());
-    }
-    aft::launch_fds::close_inherited().map_err(SandboxLaunchError::unavailable)?;
-    seatbelt::apply(profile).map_err(|error| {
-        SandboxLaunchError::unavailable(format!("failed to apply Seatbelt profile: {error}"))
-    })?;
-    if profile.mode == aft::config::SandboxMode::Credentials
-        && profile.worker_gh_fence == Some(aft::sandbox_profile::WorkerGhFence::Unenforced)
-    {
-        eprintln!("sandbox-launch: profile=credentials unenforced=[operator gh fence: unenforced (credentials profile)]");
-    }
-    verify_worker_gh_fence(profile)
-}
-
-/// A worker jail must deny its gh-shim canary once applied; otherwise the
-/// shim could not tell the worker from a head and the shell must not start.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn verify_worker_gh_fence(profile: &SandboxProfile) -> Result<(), SandboxLaunchError> {
-    if let Some(aft::sandbox_profile::WorkerGhFence::Canary { paths }) = &profile.worker_gh_fence {
-        for path in paths {
-            crate::worker_jail_canary::verify_denied_after_apply(path)
-                .map_err(SandboxLaunchError::unavailable)?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn apply_sandbox(profile: &SandboxProfile) -> Result<(), SandboxLaunchError> {
-    apply_linux_sandbox(profile, &[], &[])
-}
-
-#[cfg(target_os = "linux")]
-fn apply_linux_sandbox(
-    profile: &SandboxProfile,
-    listing_dirs: &[PathBuf],
-    exact_write_denies: &[PathBuf],
-) -> Result<(), SandboxLaunchError> {
-    if profile.mode == aft::config::SandboxMode::Off {
-        emit_off_worker_gh_warning(profile);
-        return Ok(());
-    }
-    let applied =
-        landlock_backend::apply(profile, listing_dirs, exact_write_denies).map_err(|error| {
-            SandboxLaunchError::unavailable(format!("failed to apply Landlock ruleset: {error}"))
-        })?;
-    emit_linux_warning(profile, applied);
-    verify_worker_gh_fence(profile)
-}
-
-#[cfg(target_os = "macos")]
 fn apply_remote_sandbox(_: &SandboxProfile) -> Result<(), SandboxLaunchError> {
     Err(SandboxLaunchError::unavailable(
         "remote shell confinement is not enforceable on macOS",
@@ -542,191 +524,13 @@ fn apply_remote_sandbox(_: &SandboxProfile) -> Result<(), SandboxLaunchError> {
 }
 
 #[cfg(target_os = "linux")]
-use aft::sandbox_spawn::checkout_controls::REMOTE_PROTECTED_GRANT;
-
-#[cfg(target_os = "linux")]
-fn apply_remote_sandbox(profile: &SandboxProfile) -> Result<(), SandboxLaunchError> {
-    if profile.mode != aft::config::SandboxMode::Strict {
-        return Err(SandboxLaunchError::unavailable(
-            "remote shells require a strict Landlock profile",
-        ));
-    }
-    let granted = profile
-        .read_allow
-        .iter()
-        .map(PathBuf::as_path)
-        .chain(profile.write_allow_roots());
-    for path in granted {
-        if profile
-            .keychain_deny
-            .iter()
-            .any(|deny| paths_overlap(path, deny))
-            || profile.deny_prefixes.iter().any(|prefix| {
-                path.as_os_str()
-                    .as_encoded_bytes()
-                    .starts_with(prefix.as_os_str().as_encoded_bytes())
-                    || prefix.starts_with(path)
-            })
-        {
-            return Err(SandboxLaunchError::unavailable(REMOTE_PROTECTED_GRANT));
-        }
-    }
-    landlock_backend::apply_remote(profile).map_err(SandboxLaunchError::unavailable)?;
-    // The failure channel closes on exec. Do not delegate the other reserved
-    // launcher descriptor or any host service to the untrusted shell.
-    unsafe { libc::close(4) };
-    aft::sandbox_spawn::remote_shell_guard::apply().map_err(SandboxLaunchError::unavailable)
-}
+use linux_host::apply_remote_sandbox;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn emit_off_worker_gh_warning(profile: &SandboxProfile) {
     if profile.worker_gh_fence == Some(aft::sandbox_profile::WorkerGhFence::Unenforced) {
         eprintln!("sandbox-launch: profile=off unenforced=[operator gh fence: unenforced (no OS sandbox)]");
     }
-}
-
-#[cfg(target_os = "linux")]
-const SESSION_DBUS_KEYRING: &str = "session_dbus_keyring";
-#[cfg(target_os = "linux")]
-const SESSION_DBUS_KEYRING_REASON: &str =
-    " session_dbus_keyring_reason=Landlock_does_not_mediate_AF_UNIX_connect";
-
-#[cfg(target_os = "linux")]
-fn emit_linux_warning(profile: &SandboxProfile, applied: landlock_backend::AppliedLandlock) {
-    let signal_scope = signal_scope_label(applied.signal_scope_enforced);
-    if profile.worker_jail {
-        eprintln!("sandbox-launch: signal_scope={signal_scope}");
-        // Landlock scopes kill(pid, 0) too and has no per-signal exception, so
-        // a worker's existence probe of a process outside its own command
-        // fails with EPERM on Linux. docs/config.md states this limit; real
-        // signals stay confined.
-    }
-    // Landlock's filesystem rights do not mediate AF_UNIX connect. Removing the
-    // address from the environment does not hide predictable session-bus paths.
-    let session_bus_reason = if profile.worker_jail {
-        SESSION_DBUS_KEYRING_REASON
-    } else {
-        ""
-    };
-    if matches!(
-        profile.mode,
-        aft::config::SandboxMode::Standard | aft::config::SandboxMode::Credentials
-    ) {
-        let mut denies = Vec::new();
-        if profile.worker_jail {
-            denies.push(SESSION_DBUS_KEYRING.to_string());
-        }
-        for path in applied
-            .unenforced_reads
-            .iter()
-            .chain(&profile.data_policy.deny)
-        {
-            denies.push(format!("read:{}", path.display()));
-        }
-        for path in profile
-            .write_deny
-            .iter()
-            .chain(&profile.write_deny_nested)
-            .chain(&profile.data_policy.deny)
-        {
-            denies.push(format!("write:{}", path.display()));
-        }
-        for path in &profile.deny_prefixes {
-            denies.push(format!("read:{}*", path.display()));
-            denies.push(format!("write:{}*", path.display()));
-        }
-        // The direct Landlock policy does not install the gh-shim canary, so
-        // the shim cannot recognize this worker shell.
-        if profile.worker_gh_fence == Some(aft::sandbox_profile::WorkerGhFence::Unenforced) {
-            denies.push(format!(
-                "operator gh fence: unenforced ({} profile)",
-                profile.mode
-            ));
-        }
-        eprintln!(
-            "sandbox-launch: profile={} backend=landlock unenforced=[{}]{session_bus_reason}",
-            profile.mode,
-            denies.join(",")
-        );
-        return;
-    }
-    let write_roots = profile.write_allow_roots();
-    let mut unenforced = Vec::new();
-    if profile.worker_jail {
-        unenforced.push(SESSION_DBUS_KEYRING);
-    }
-    if !profile.deny_prefixes.is_empty() {
-        unenforced.push("credential_filename_prefix_future_entries_unenforced_on_landlock");
-    }
-    if profile
-        .write_deny_nested
-        .iter()
-        .any(|deny| write_roots.iter().any(|root| paths_overlap(deny, root)))
-    {
-        unenforced.push("nested_write_deny");
-    }
-    let nested_paths = profile
-        .write_deny_nested
-        .iter()
-        .filter(|deny| write_roots.iter().any(|root| paths_overlap(deny, root)))
-        .map(|path| format!("write:{}", path.display()))
-        .collect::<Vec<_>>();
-    if profile.read_deny.iter().any(|deny| {
-        profile
-            .read_allow
-            .iter()
-            .any(|grant| paths_overlap(deny, grant))
-    }) {
-        unenforced.push("read_deny");
-    }
-    if !profile.socket_deny.is_empty() {
-        unenforced.push("socket_deny");
-    }
-    if !profile.loopback_tcp_connect_deny.is_empty() {
-        // Handling TCP connect in Landlock would deny every unlisted port;
-        // leave networking alone rather than break builds and local test servers.
-        unenforced.push("sccache_server_unblockable_on_landlock");
-    }
-    if profile.write_deny_nested.iter().any(|deny| {
-        matches!(
-            deny.file_name().and_then(|name| name.to_str()),
-            Some("config" | "config.worktree")
-        ) && write_roots.iter().any(|root| paths_overlap(deny, root))
-    }) {
-        // Git metadata must be writable for index updates, but Landlock's
-        // additive grants cannot subtract repository configuration.
-        unenforced.push("worktree_git_config_mutable_on_landlock");
-    }
-    if profile.write_deny_nested.iter().any(|deny| {
-        matches!(
-            deny.file_name().and_then(|name| name.to_str()),
-            Some("commondir" | "gitdir")
-        ) && write_roots.iter().any(|root| paths_overlap(deny, root))
-    }) {
-        unenforced.push("worktree_git_binding_mutable_on_landlock");
-    }
-
-    eprint!(
-        "sandbox-launch: unenforced=[{}] nested_write_deny_paths=[{}]",
-        unenforced.join(","),
-        nested_paths.join(",")
-    );
-    if applied.partially_enforced {
-        eprint!(
-            " landlock_abi={} landlock_required={}",
-            landlock_backend::abi_label(applied.effective_abi),
-            landlock_backend::abi_label(landlock_backend::REQUIRED_WRITE_ABI)
-        );
-    }
-    if applied.yama_same_uid_exposed {
-        eprint!(" proc_same_uid_exposure=[environ,maps,mem] yama_ptrace_scope=zero_or_unknown");
-    }
-    eprintln!("{session_bus_reason}");
-}
-
-#[cfg(target_os = "linux")]
-fn paths_overlap(left: &Path, right: &Path) -> bool {
-    left == right || left.starts_with(right) || right.starts_with(left)
 }
 
 #[cfg(unix)]
@@ -740,24 +544,36 @@ fn exec_target(command: &[OsString]) -> Result<(), SandboxLaunchError> {
 
 #[cfg(target_os = "macos")]
 fn print_support() -> Result<(), SandboxLaunchError> {
+    let support = cortexkit_sandbox::probe_native();
+    let backend = match support.backend {
+        Ok(cortexkit_sandbox::NativeBackend::Seatbelt) => "seatbelt",
+        Ok(other) => {
+            return Err(SandboxLaunchError::unavailable(format!(
+                "unexpected macOS sandbox backend {other:?}"
+            )))
+        }
+        Err(reason) => return Err(SandboxLaunchError::unavailable(reason.to_string())),
+    };
     print_json(serde_json::json!({
         "platform": "macos",
         "supported": true,
-        "backend": "seatbelt",
-        "signal_scope": "same_command",
+        "backend": backend,
+        "signal_scope": signal_scope_label(
+            support.signal_scope == cortexkit_sandbox::SignalScope::SameCommand
+        ),
         "signal_scope_profile": "worker"
     }))
 }
 
 #[cfg(target_os = "linux")]
 fn print_support() -> Result<(), SandboxLaunchError> {
-    let applied = landlock_backend::probe().map_err(|error| {
+    let applied = linux_host::probe_landlock().map_err(|error| {
         SandboxLaunchError::unavailable(format!("failed to probe Landlock: {error}"))
     })?;
     print_json(landlock_support_status(applied))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn signal_scope_label(enforced: bool) -> &'static str {
     if enforced {
         "same_command"
@@ -767,7 +583,10 @@ fn signal_scope_label(enforced: bool) -> &'static str {
 }
 
 #[cfg(target_os = "linux")]
-fn landlock_support_status(applied: landlock_backend::AppliedLandlock) -> serde_json::Value {
+fn landlock_support_status(
+    applied: cortexkit_sandbox::landlock::AppliedLandlock,
+) -> serde_json::Value {
+    use cortexkit_sandbox::landlock as landlock_backend;
     let mut unenforced = vec!["sccache_server_unblockable_on_landlock"];
     if !applied.signal_scope_enforced {
         unenforced.push("signal_scope");
@@ -852,7 +671,7 @@ mod tests {
     #[test]
     fn older_landlock_signal_scope_is_reported_not_enforced() {
         for effective_abi in [landlock::ABI::V3, landlock::ABI::V4, landlock::ABI::V5] {
-            let status = landlock_support_status(landlock_backend::AppliedLandlock {
+            let status = landlock_support_status(cortexkit_sandbox::landlock::AppliedLandlock {
                 effective_abi,
                 partially_enforced: false,
                 yama_same_uid_exposed: false,

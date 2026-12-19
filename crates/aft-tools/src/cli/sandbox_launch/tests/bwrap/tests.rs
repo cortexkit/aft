@@ -1,8 +1,10 @@
-use super::*;
-use crate::cli::sandbox_launch::tests::home_startup_controls;
-use std::fs;
-use std::path::PathBuf;
-use std::process::Output;
+//! AFT's bubblewrap tests, run against `cortexkit-sandbox`'s planner and
+//! AFT's real launcher.
+
+use super::tests::home_startup_controls;
+#[path = "support.rs"]
+mod support;
+use support::*;
 
 #[path = "failure_tests.rs"]
 mod failure_tests;
@@ -14,33 +16,6 @@ mod symlink_control_tests;
 mod task_executable_tests;
 #[path = "worker_read_broker_tests.rs"]
 mod worker_read_broker_tests;
-
-const SEED: &str = "s5-disposable-secret";
-
-fn seed(path: &Path) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, SEED).unwrap();
-}
-
-fn fixture(base: &Path, mode: SandboxMode) -> SandboxProfile {
-    let project = base.join("checkout");
-    let temp = base.join("temp");
-    fs::create_dir_all(&project).unwrap();
-    fs::create_dir_all(&temp).unwrap();
-    let mut profile = SandboxProfile::build(
-        vec![project],
-        vec![],
-        vec![],
-        vec![PathBuf::from("/")],
-        vec![],
-        vec![],
-        vec![],
-        temp,
-    )
-    .unwrap();
-    profile.mode = mode;
-    profile
-}
 
 #[test]
 fn bwrap_core_snapshot_orders_guards_and_nested_masks_and_names_missing_targets() {
@@ -87,8 +62,44 @@ fn bwrap_core_snapshot_orders_guards_and_nested_masks_and_names_missing_targets(
     for unrelated in [aws_child, sibling, absent.clone(), control.clone()] {
         assert!(!snapshot.mounts.contains_key(&unrelated), "{unrelated:?}");
     }
+    assert!(!absent.exists() && !control.exists());
+}
+
+/// The mount line of the policy above, from a real launch.
+#[test]
+fn bwrap_core_snapshot_orders_guards_and_nested_masks_and_names_missing_targets_live_mount_report()
+{
+    let Some(launcher) = enforcing_launcher() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    let git = home.join(".config/git");
+    let credential = git.join("credentials");
+    seed(&credential);
+    let aliases = home.join("aliases");
+    fs::create_dir(&aliases).unwrap();
+    let alias = aliases.join("git-credentials");
+    std::os::unix::fs::symlink(&credential, &alias).unwrap();
+    let aws = home.join(".aws");
+    let aws_child = aws.join("nested/secret");
+    seed(&aws_child);
+    let cargo = home.join(".cargo");
+    let late = cargo.join("Credentials.TOML");
+    seed(&cargo.join("config.toml"));
+    let absent = home.join(".netrc");
+    let control = home.join(".bashrc");
+    let keychains = home.join("Library/Keychains");
+    let mut profile = fixture(home, SandboxMode::Credentials);
+    profile.linux_mounts = Some(LinuxMountPolicy {
+        credential_masks: vec![credential.clone(), alias, aws, absent.clone(), keychains],
+        read_only: vec![git, aws_child, control.clone()],
+        cargo_homes: vec![cargo.clone()],
+        ..Default::default()
+    });
+    seed(&late);
     assert_eq!(
-        snapshot.unenforced,
+        live_mount_report(&launcher, &profile),
         [
             format!(
                 "credential_filename_prefix_future_entries_unenforced_on_bwrap:{}*",
@@ -115,17 +126,13 @@ fn bwrap_core_strict_fallback_restores_checkout_relative_kube_mandatory_deny() {
         fallback_write_deny: vec![kube.clone()],
         ..Default::default()
     });
-    let snapshot = Snapshot::take(&profile, &std::env::current_exe().unwrap()).unwrap();
-    let inner = prepare_inner(profile.clone(), &snapshot);
+    let executable = std::env::current_exe().unwrap();
+    let snapshot = Snapshot::take(&profile, &executable).unwrap();
     assert_eq!(snapshot.mounts[&kube], Mount::EmptyFile);
-    assert!(inner.profile.write_deny.is_empty());
-    let (fallback, listing_dirs) = fallback_profile(profile, Fallback::Missing).unwrap();
-    let error = landlock_backend::apply(
-        &fallback,
-        &listing_dirs,
-        fallback_exact_write_denies(&fallback),
-    )
-    .unwrap_err();
+    // Inside bubblewrap the mount enforces the deny, so Landlock has no
+    // write deny that could collide with the checkout grant.
+    inner_trace(&profile, &executable).unwrap();
+    let error = fallback_trace(&profile).unwrap_err();
     assert!(
         error.contains("overlaps mandatory deny") && error.contains("kube/dev"),
         "{error}"
@@ -152,12 +159,36 @@ fn bwrap_core_project_controls_bind_existing_targets_and_report_absent_targets()
         let snapshot = Snapshot::take(&profile, &executable).unwrap();
         assert_eq!(snapshot.mounts[&config], Mount::ReadOnly);
         assert!(!snapshot.mounts.contains_key(&editor));
+        assert!(!editor.exists());
+    }
+}
+
+#[test]
+fn bwrap_core_project_controls_bind_existing_targets_and_report_absent_targets_live_mount_report() {
+    let Some(launcher) = enforcing_launcher() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+        let mut profile = fixture(&root, mode);
+        profile.worker_jail = true;
+        let project = &profile.writable_roots[0];
+        let config = project.join(".mcp.json");
+        let editor = project.join(".vscode");
+        seed(&config);
+        profile.data_policy.write_allow.push(project.clone());
+        profile.linux_mounts = Some(LinuxMountPolicy {
+            read_only: vec![config.clone(), editor.clone()],
+            ..Default::default()
+        });
         assert_eq!(
-            snapshot.unenforced,
+            live_mount_report(&launcher, &profile),
             [format!(
                 "standard_control_target_absent_on_bwrap:{}",
                 editor.display()
-            )]
+            )],
+            "{mode}"
         );
         assert!(!editor.exists());
     }
@@ -175,8 +206,12 @@ fn bwrap_core_strict_root_listing_requires_only_default_hook_mask() {
         read_masks: vec![hooks.clone()],
         ..Default::default()
     });
-    let eligible =
-        |profile: &SandboxProfile| hook_listing_roots(profile, profile.linux_mounts.as_ref());
+    // AFT's spawn policy decides the listing; the crate only applies it.
+    let eligible = |profile: &SandboxProfile| {
+        native_profile(profile, NativeBackend::Linux)
+            .unwrap()
+            .list_directories
+    };
     assert_eq!(eligible(&profile), [root.clone()]);
 
     let mut other_hook = profile.clone();
@@ -203,45 +238,6 @@ fn bwrap_core_strict_root_listing_requires_only_default_hook_mask() {
     // An operator-configured deny can even name the same path as the hook mask.
     masks.push(hooks);
     assert!(eligible(&credentials).is_empty());
-}
-
-fn enforcing_launcher() -> Option<PathBuf> {
-    let Some(path) = std::env::var_os("AFT_TEST_BWRAP_AFT") else {
-        eprintln!(
-            "skipped active bubblewrap oracle: AFT_TEST_BWRAP_AFT does not name a built aft binary"
-        );
-        return None;
-    };
-    assert_eq!(
-        probe().expect("trusted bubblewrap namespace probe"),
-        None,
-        "enforcing CI requires active bubblewrap"
-    );
-    Some(
-        PathBuf::from(path)
-            .canonicalize()
-            .expect("AFT_TEST_BWRAP_AFT must name a built aft binary"),
-    )
-}
-
-fn launch(launcher: &Path, profile: &SandboxProfile) -> Command {
-    let mut command = Command::new(launcher);
-    command
-        .arg("sandbox-launch")
-        .arg("--profile-json")
-        .arg(serde_json::to_string(profile).unwrap());
-    command
-}
-
-fn passed(output: Output) -> String {
-    assert!(
-        output.status.success(),
-        "{}\nstdout: {}\nstderr: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stderr).unwrap()
 }
 
 #[test]
@@ -370,7 +366,7 @@ fn bwrap_core_active_levels_keep_nested_masks_read_only_controls_and_ancestor_in
             let failure = run(&invalid);
             assert_eq!(
                 failure.status.code(),
-                Some(super::super::SANDBOX_UNAVAILABLE_EXIT_CODE)
+                Some(super::SANDBOX_UNAVAILABLE_EXIT_CODE)
             );
             let stderr = String::from_utf8(failure.stderr).unwrap();
             assert!(
@@ -585,9 +581,29 @@ fn bwrap_core_standard_reports_missing_controls_but_not_enforced_store_masks() {
     assert_eq!(snapshot.mounts[&hooks], Mount::ReadOnly);
     assert_eq!(snapshot.mounts[root.path()], Mount::DeferredReadOnly);
     assert_eq!(snapshot.mounts[&elsewhere], Mount::PrivateDir);
-    let inner = prepare_inner(profile, &snapshot);
+}
+
+#[test]
+fn bwrap_core_standard_reports_missing_controls_but_not_enforced_store_masks_live_mount_report() {
+    let Some(launcher) = enforcing_launcher() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut profile = fixture(root.path(), SandboxMode::Standard);
+    let hooks = root.path().join("checkout/.git/hooks");
+    let elsewhere = root.path().join("private");
+    fs::create_dir(&elsewhere).unwrap();
+    seed(&hooks.join("control"));
+    profile.data_policy.deny.push(elsewhere.clone());
+    profile.data_policy.write_allow = profile.writable_roots.clone();
+    let absent = root.path().join("absent");
+    profile.linux_mounts = Some(LinuxMountPolicy {
+        read_only: vec![hooks.clone()],
+        deferred_read_only: vec![root.path().to_path_buf(), absent.clone()],
+        ..Default::default()
+    });
     assert_eq!(
-        inner.unenforced,
+        live_mount_report(&launcher, &profile),
         [format!(
             "standard_control_target_absent_on_bwrap:{}",
             absent.display()
@@ -615,46 +631,42 @@ fn bwrap_core_home_startup_controls_bind_existing_and_report_absent() {
         let snapshot = Snapshot::take(&profile, &std::env::current_exe().unwrap()).unwrap();
         assert_eq!(snapshot.mounts[&file], Mount::ReadOnly);
         assert_eq!(snapshot.mounts[&folder], Mount::ReadOnly);
-        let mut expected = Vec::new();
         for path in controls
             .iter()
             .filter(|path| **path != file && **path != folder)
         {
             assert!(!snapshot.mounts.contains_key(path), "{mode}: {path:?}");
             assert!(!path.exists(), "{mode}: {path:?}");
-            expected.push(format!(
-                "standard_control_target_absent_on_bwrap:{}",
-                path.display()
-            ));
         }
-        expected.sort_unstable();
-        assert_eq!(
-            prepare_inner(profile, &snapshot).unenforced,
-            expected,
-            "{mode}"
-        );
     }
 }
 
 #[test]
-fn bwrap_core_reports_unenforced_worker_session_bus() {
+fn bwrap_core_home_startup_controls_bind_existing_and_report_absent_live_mount_report() {
+    let Some(launcher) = enforcing_launcher() else {
+        return;
+    };
     let root = tempfile::tempdir().unwrap();
-    for mode in [SandboxMode::Credentials, SandboxMode::Standard] {
-        let mut profile = fixture(root.path(), mode);
-        profile.linux_mounts = Some(LinuxMountPolicy::default());
-        let snapshot = Snapshot::take(&profile, &std::env::current_exe().unwrap()).unwrap();
-        let head = prepare_inner(profile.clone(), &snapshot).mount_report();
-        assert_eq!(
-            head,
-            format!("sandbox-launch: profile={mode} backend=bwrap unenforced=[]")
-        );
-        profile.worker_jail = true;
-        let worker = prepare_inner(profile, &snapshot).mount_report();
-        assert_eq!(
-            worker,
-            format!(
-                "sandbox-launch: profile={mode} backend=bwrap unenforced=[session_dbus_keyring] session_dbus_keyring_reason=Landlock_does_not_mediate_AF_UNIX_connect"
-            )
-        );
+    let base = root.path().canonicalize().unwrap();
+    let home = base.join("home");
+    let file = home.join(".zshenv");
+    let folder = home.join(".config/fish");
+    seed(&file);
+    fs::create_dir_all(&folder).unwrap();
+    let controls = home_startup_controls(&home);
+
+    for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+        let mut profile = fixture(&base, mode);
+        profile.linux_mounts = Some(LinuxMountPolicy {
+            read_only: controls.to_vec(),
+            ..Default::default()
+        });
+        let mut expected = controls
+            .iter()
+            .filter(|path| **path != file && **path != folder)
+            .map(|path| format!("standard_control_target_absent_on_bwrap:{}", path.display()))
+            .collect::<Vec<_>>();
+        expected.sort_unstable();
+        assert_eq!(live_mount_report(&launcher, &profile), expected, "{mode}");
     }
 }
