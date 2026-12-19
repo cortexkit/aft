@@ -366,7 +366,8 @@ pub(super) fn read_side_pin(tool: &str) -> Option<&'static String> {
     read_side::pin_for(tool)
 }
 
-#[cfg(test)]
+// Only the read-side sample recorder calls this, and it runs on Unix only.
+#[cfg(all(test, unix))]
 pub(super) fn is_read_side_pin(pin: &str) -> bool {
     read_side::view(pin).is_some()
 }
