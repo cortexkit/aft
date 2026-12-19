@@ -466,12 +466,44 @@ async fn serve(server: Server, shared: Arc<Shared>, handler: Handler) {
                             }
                         }
                     }
+                    if !wait_for_client_close(&server, &mut stop).await { return; }
                 } else if let Err(refusal) = verified { audit(shared.program, refusal); }
                 if server.disconnect().is_err() { break; }
             }
         }
     }
     shared.revoke();
+}
+
+/// Disconnecting a named pipe discards reply bytes the client has not read yet,
+/// so a slow client would lose an answer the handler already wrote. Before the
+/// pipe is reused, wait for the client to close its end, discarding anything it
+/// still sends, for at most the delivery deadline. Returns false when the
+/// listener is stopping.
+#[cfg(windows)]
+async fn wait_for_client_close(server: &Stream, stop: &mut watch::Receiver<bool>) -> bool {
+    let deadline = tokio::time::sleep(SYNC_SEND_TIMEOUT);
+    tokio::pin!(deadline);
+    let mut discard = [0u8; 4096];
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.changed() => return false,
+            _ = &mut deadline => return true,
+            ready = server.readable() => {
+                if ready.is_err() {
+                    return true;
+                }
+                match server.try_read(&mut discard) {
+                    Ok(0) => return true,
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    // A closed client reports a broken pipe.
+                    Err(_) => return true,
+                }
+            }
+        }
+    }
 }
 
 fn audit(program: Program, refusal: Refusal<'_>) {
@@ -620,13 +652,17 @@ mod sync_windows_tests {
         if std::env::var_os("AFT_SYNC_PIPE_NO_READ").is_some() {
             std::thread::sleep(Duration::from_secs(2));
         } else {
+            if std::env::var_os("AFT_SYNC_PIPE_LATE_READ").is_some() {
+                // Hold the read until the test says the handler has returned.
+                std::io::stdin().read_line(&mut release).unwrap();
+            }
             let mut response = [0; 4];
             pipe.read_exact(&mut response).unwrap();
             assert_eq!(&response, b"pong");
         }
     }
 
-    fn exercise(nonreading: bool) {
+    fn exercise(nonreading: bool, late_read: bool) {
         let authorization = Arc::new(RwLock::new(true));
         let revoke = authorization.clone();
         let (start_tx, start_rx) = mpsc::channel();
@@ -684,14 +720,26 @@ mod sync_windows_tests {
         if nonreading {
             command.env("AFT_SYNC_PIPE_NO_READ", "1");
         }
+        if late_read {
+            command.env("AFT_SYNC_PIPE_LATE_READ", "1");
+        }
         let mut child = command.spawn().unwrap();
         job.assign_and_resume(&mut child).unwrap();
         let identity = ProcessIdentity::of_spawned(&child, Program::Ssh).unwrap();
         listener
             .arm(CallSession::with_job(identity, job, Program::Ssh).unwrap())
             .unwrap();
-        child.stdin.take().unwrap().write_all(b"start\n").unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"start\n").unwrap();
         let (sent, elapsed) = result_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        if late_read {
+            // The handler returns right after reporting its result. Let the
+            // listener finish with the connection before the client reads,
+            // well inside the delivery deadline the listener waits for.
+            std::thread::sleep(Duration::from_millis(100));
+            stdin.write_all(b"read\n").unwrap();
+        }
+        drop(stdin);
         assert_eq!(sent.is_err(), nonreading);
         if nonreading {
             assert!(
@@ -708,11 +756,15 @@ mod sync_windows_tests {
 
     #[test]
     fn sync_pipe_delivers_under_the_authorization_guard() {
-        exercise(false);
+        exercise(false, false);
+    }
+    #[test]
+    fn sync_pipe_reply_survives_the_handler_returning_before_the_client_reads() {
+        exercise(false, true);
     }
     #[test]
     fn sync_pipe_deadline_releases_the_guard_for_a_nonreading_peer() {
-        exercise(true);
+        exercise(true, false);
     }
 }
 
