@@ -4067,14 +4067,9 @@ async fn drive_readiness_daemon(
     )
     .await;
 
-    // With no user file, the ready catalog omits the default-disabled tools
-    // and otherwise preserves the HELLO roles and their metadata.
-    let mut expected_roles = hello_body.manifest.provides;
-    for role in &mut expected_roles {
-        if let ProviderRole::ToolProvider { tools, .. } = role {
-            tools.retain(|tool| !matches!(tool.name.as_str(), "delete" | "move"));
-        }
-    }
+    // The ready catalog keeps every HELLO role, tool and metadata field,
+    // including `delete` and `move`, which plugin routes disable by default.
+    let expected_roles = hello_body.manifest.provides;
 
     // There are no live-root artifacts to warm in this test, so the first
     // request must be the ready flip. Refuse it once to exercise the retry.
@@ -4083,7 +4078,7 @@ async fn drive_readiness_daemon(
         let (corr, provides) = read_ready_catalog_update(&mut stream).await;
         assert_eq!(
             provides, expected_roles,
-            "the flip must keep the registered roles except for default-disabled tools"
+            "the flip must keep every registered role and tool"
         );
         flip_corrs.push(corr);
         if attempt == 0 {

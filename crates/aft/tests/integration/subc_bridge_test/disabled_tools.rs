@@ -107,7 +107,7 @@ async fn drive_disabled_tools_daemon(input: FakeDaemonInput) {
         1,
         107,
         "read",
-        json!({ "filePath": "victim.txt" }),
+        json!({ "path": "victim.txt" }),
         "disabled read",
     )
     .await;
@@ -195,7 +195,7 @@ async fn drive_disabled_tools_daemon(input: FakeDaemonInput) {
         3,
         301,
         "read",
-        json!({ "filePath": "victim.txt" }),
+        json!({ "path": "victim.txt" }),
         "runner read",
     )
     .await;
