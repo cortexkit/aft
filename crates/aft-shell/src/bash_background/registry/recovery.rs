@@ -1239,6 +1239,9 @@ impl BgTaskRegistry {
             .is_some()
             .then(|| (metadata.task_id.clone(), metadata.session_id.clone()));
         self.await_foreign_kill(&metadata);
+        // Lets a test start another registry's kill after the check above.
+        #[cfg(test)]
+        wait_on_kill_signal_gate_for_test(&format!("{}:before-exit-probe", metadata.task_id));
         let (marker, process_alive, memory_reason) =
             self.replay_exit_observation(&mut metadata, &paths, process_is_alive);
         match metadata.status {
@@ -1366,8 +1369,10 @@ impl BgTaskRegistry {
     /// dies at that kill's signal, before the kill writes its exit marker, so
     /// observing it now would record a stopped command's outcome as unknown.
     /// Wait, bounded like any reader of a kill in flight, for the kill to
-    /// write its outcome first.
-    fn await_foreign_kill(&self, metadata: &PersistedTask) {
+    /// write its outcome first. Replay checks before observing the command and
+    /// again once it finds the command gone without a marker, since a kill can
+    /// start between the two.
+    pub(super) fn await_foreign_kill(&self, metadata: &PersistedTask) {
         if metadata.remote.is_some()
             || !matches!(
                 metadata.status,

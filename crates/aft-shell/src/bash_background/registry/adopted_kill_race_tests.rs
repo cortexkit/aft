@@ -240,3 +240,60 @@ fn adopted_holder_leaves_another_registrys_kill_to_write_the_outcome() {
     );
     project.detach();
 }
+
+#[test]
+fn replay_rechecks_for_a_kill_that_started_after_its_first_check() {
+    let storage = tempfile::tempdir().unwrap();
+    let command = SavedCommand::start(storage.path(), "bash-00000000000000c3");
+    // Replay passes its first check while no kill is in flight, then pauses
+    // before it probes the command.
+    let (probing, release_probe) =
+        install_kill_signal_gate_for_test(&format!("{}:before-exit-probe", command.id));
+    let project = BgTaskRegistry::default();
+    let (replayed_tx, replayed) = crossbeam_channel::bounded(1);
+    let replay = {
+        let project = project.clone();
+        let storage = storage.path().to_path_buf();
+        let id = command.id.clone();
+        std::thread::spawn(move || {
+            let result = without_named_task_scope(|| {
+                project.recover_watch_task(&storage, SESSION, &id, None, None)
+            });
+            let _ = replayed_tx.send(());
+            result
+        })
+    };
+    probing.recv_timeout(Duration::from_secs(30)).unwrap();
+
+    // Only now does the stop start its kill, and it pauses after its signal.
+    let (signalled, release) =
+        install_kill_signal_gate_for_test(&format!("{}:signalled", command.id));
+    let stop = stop_saved_session(storage.path());
+    signalled.recv_timeout(Duration::from_secs(30)).unwrap();
+    command
+        .exited
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the stop's signal ended the command");
+
+    // Replay probes a dead command with no marker while the kill is paused.
+    // Only its recheck of the kill keeps it from recording the outcome as
+    // unknown now; without the recheck it finishes during this wait.
+    release_probe.send(()).unwrap();
+    let _ = replayed.recv_timeout(Duration::from_secs(2));
+    finish_stop(release, stop);
+    replay.join().unwrap().unwrap();
+
+    let task = project
+        .task_for_session(&command.id, SESSION)
+        .expect("replay registers the command");
+    assert_eq!(
+        wait_until_terminal(&project, &task),
+        BgTaskStatus::Killed,
+        "a command the stop reported stopped must not read as fate unknown"
+    );
+    assert_eq!(
+        read_task(&command.paths.json).unwrap().status,
+        BgTaskStatus::Killed
+    );
+    project.detach();
+}
