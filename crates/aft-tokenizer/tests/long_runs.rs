@@ -74,7 +74,10 @@ fn fastest_small_and_large(text: &str) -> ((usize, Duration), (usize, Duration))
     for _ in 0..RUNS {
         for (input, best) in [(&text[..SMALL_BYTES], &mut small), (text, &mut large)] {
             let (count, elapsed) = timed_count(input);
-            assert!(best.0 == 0 || best.0 == count, "token count changed between runs");
+            assert!(
+                best.0 == 0 || best.0 == count,
+                "token count changed between runs"
+            );
             *best = (count, best.1.min(elapsed));
         }
     }
