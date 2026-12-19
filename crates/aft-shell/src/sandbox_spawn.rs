@@ -8468,14 +8468,16 @@ mod policy_tests {
         let raw_exit_fd = exit.as_raw_fd();
         let exit_fd = CHILD_EXIT_FD.to_string();
         let mut command = Command::new("/bin/sh");
-        command.args([
-            OsStr::new("-c"),
-            payload.wrapper_text.as_os_str(),
-            OsStr::new("aft-payload-wrapper"),
-            OsStr::new("/bin/sh"),
-            payload.command_text.as_os_str(),
-            OsStr::new(&exit_fd),
-        ]);
+        command
+            .args(crate::bash_background::process::payload_wrapper_args([
+                OsString::from("/bin/sh"),
+                payload.command_text.clone(),
+                OsString::from(&exit_fd),
+            ]))
+            .env(
+                crate::bash_background::process::PAYLOAD_WRAPPER_ENV,
+                &payload.wrapper_text,
+            );
         {
             use std::os::unix::process::CommandExt;
             unsafe {
