@@ -1,0 +1,1 @@
+{"slice_class": "non_ranking", "targeted_mechanism": "none", "kind": "harness", "fixtures": ["harness-goldens"], "note": "Test-only: four Windows load-sensitive tests stop depending on runner speed; no search code changes."}
