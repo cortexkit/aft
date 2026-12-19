@@ -104,26 +104,30 @@ pub struct DbGuard<'a> {
     guard: ManuallyDrop<MutexGuard<'a, TrackedConnection>>,
     site: &'static Location<'static>,
     acquired: Instant,
-    /// The SQL record of a guard this thread already held when this one was
-    /// taken; restored, with this guard's statements added, on release.
-    outer_sql: Option<SqlDuringHold>,
+    /// Identifies this guard's own record among the thread's active ones, so
+    /// guards released in any order each take back only their own record.
+    hold_id: u64,
 }
 
 impl<'a> DbGuard<'a> {
     fn new(guard: MutexGuard<'a, TrackedConnection>, site: &'static Location<'static>) -> Self {
-        let outer_sql = SQL_DURING_HOLD
-            .try_with(|slot| {
-                slot.try_borrow_mut()
-                    .ok()
-                    .and_then(|mut slot| slot.replace(SqlDuringHold::default()))
+        let hold_id = NEXT_HOLD_ID
+            .try_with(|next| {
+                let id = next.get();
+                next.set(id.wrapping_add(1));
+                id
             })
-            .ok()
-            .flatten();
+            .unwrap_or(u64::MAX);
+        let _ = ACTIVE_HOLDS.try_with(|holds| {
+            if let Ok(mut holds) = holds.try_borrow_mut() {
+                holds.push((hold_id, SqlDuringHold::default()));
+            }
+        });
         Self {
             guard: ManuallyDrop::new(guard),
             site,
             acquired: Instant::now(),
-            outer_sql,
+            hold_id,
         }
     }
 }
@@ -151,17 +155,12 @@ impl std::fmt::Debug for DbGuard<'_> {
 impl Drop for DbGuard<'_> {
     fn drop(&mut self) {
         let held = self.acquired.elapsed();
-        let outer = self.outer_sql.take();
-        let sql = SQL_DURING_HOLD
-            .try_with(|slot| {
-                let Ok(mut slot) = slot.try_borrow_mut() else {
-                    return None;
-                };
-                let own = std::mem::replace(&mut *slot, outer);
-                if let (Some(outer), Some(own)) = (slot.as_mut(), own.as_ref()) {
-                    outer.absorb(own);
-                }
-                own
+        let hold_id = self.hold_id;
+        let sql = ACTIVE_HOLDS
+            .try_with(|holds| {
+                let mut holds = holds.try_borrow_mut().ok()?;
+                let index = holds.iter().position(|(id, _)| *id == hold_id)?;
+                Some(holds.remove(index).1)
             })
             .ok()
             .flatten()
@@ -202,34 +201,32 @@ impl SqlDuringHold {
             self.slowest_sql = sql();
         }
     }
-
-    fn absorb(&mut self, inner: &Self) {
-        self.statements += inner.statements;
-        self.total += inner.total;
-        if inner.statements > 0
-            && (self.statements == inner.statements || inner.slowest > self.slowest)
-        {
-            self.slowest = inner.slowest;
-            self.slowest_sql = inner.slowest_sql.clone();
-        }
-    }
 }
 
 thread_local! {
-    /// Statements finished on this thread while it holds a [`DbGuard`];
-    /// `None` when it holds none.
-    static SQL_DURING_HOLD: RefCell<Option<SqlDuringHold>> = const { RefCell::new(None) };
+    /// One record per guard this thread holds, in acquisition order, keyed by
+    /// the guard's id. A statement counts toward every guard held when it
+    /// finished; a released guard removes only its own entry.
+    static ACTIVE_HOLDS: RefCell<Vec<(u64, SqlDuringHold)>> = const { RefCell::new(Vec::new()) };
+    static NEXT_HOLD_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Called by the SQLite profile hook of a tracked `aft.db` connection when a
 /// statement finishes. Statements run while the thread holds no guard are
-/// ignored. `sql` is read only for a statement that becomes the slowest.
+/// ignored. `sql` is read at most once, and only for a statement that becomes
+/// the slowest of some guard's hold.
 pub(crate) fn note_statement(elapsed: Duration, sql: impl FnOnce() -> String) {
-    let _ = SQL_DURING_HOLD.try_with(|slot| {
-        if let Ok(mut slot) = slot.try_borrow_mut() {
-            if let Some(record) = slot.as_mut() {
-                record.note(elapsed, sql);
-            }
+    let _ = ACTIVE_HOLDS.try_with(|holds| {
+        let Ok(mut holds) = holds.try_borrow_mut() else {
+            return;
+        };
+        let mut sql = Some(sql);
+        let mut text: Option<String> = None;
+        for (_, record) in holds.iter_mut() {
+            record.note(elapsed, || {
+                text.get_or_insert_with(|| sql.take().map(|read| read()).unwrap_or_default())
+                    .clone()
+            });
         }
     });
 }
@@ -500,6 +497,73 @@ mod tests {
         let counts: Vec<_> = holds.iter().map(|hold| hold.sql.statements).collect();
         // The CREATE hold, the inner hold, then the outer hold.
         assert_eq!(counts, [1, 2, 3], "{holds:?}");
+    }
+
+    /// Guards on two connections released in the order they were taken, not
+    /// the reverse: each long-hold warning names only SQL that ran while its
+    /// own guard was held, and SQL run once both are released counts toward
+    /// no guard.
+    #[test]
+    fn guards_released_out_of_order_keep_their_own_sql() {
+        let dir = tempfile::tempdir().unwrap();
+        let a_db = shared(dir.path(), "a.db");
+        let b_db = shared(dir.path(), "b.db");
+        let loose = crate::db::open(&dir.path().join("loose.db")).unwrap();
+        fn select(conn: &rusqlite::Connection, sql: &str) {
+            conn.query_row(sql, [], |_| Ok(())).unwrap();
+        }
+        let (((a_line, b_line, c_line), holds), lines) = crate::logging::capture_log_lines(|| {
+            record_holds(|| {
+                let a_line = line!() + 1;
+                let a = a_db.lock().unwrap();
+                select(&a, "SELECT 'only a'");
+                let b_line = line!() + 1;
+                let b = b_db.lock().unwrap();
+                select(&b, "SELECT 'a and b'");
+                std::thread::sleep(LONG_HOLD + Duration::from_millis(100));
+                drop(a);
+                select(&b, "SELECT 'only b'");
+                drop(b);
+                select(&loose, "SELECT 'after both'");
+                let c_line = line!() + 1;
+                let c = a_db.lock().unwrap();
+                drop(c);
+                select(&loose, "SELECT 'after all'");
+                (a_line, b_line, c_line)
+            })
+        });
+        let sites: Vec<_> = holds.iter().map(|hold| hold.site.line()).collect();
+        assert_eq!(sites, [a_line, b_line, c_line], "{holds:?}");
+        let (a, b, c) = (&holds[0].sql, &holds[1].sql, &holds[2].sql);
+        assert_eq!(a.statements, 2, "{a:?}");
+        assert!(
+            ["SELECT 'only a'", "SELECT 'a and b'"].contains(&a.slowest_sql.as_str()),
+            "{a:?}"
+        );
+        assert_eq!(b.statements, 2, "{b:?}");
+        assert!(
+            ["SELECT 'a and b'", "SELECT 'only b'"].contains(&b.slowest_sql.as_str()),
+            "{b:?}"
+        );
+        assert_eq!(c.statements, 0, "{c:?}");
+
+        let warnings: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("long database connection hold"))
+            .collect();
+        assert_eq!(warnings.len(), 2, "{lines:?}");
+        for (line, own) in [
+            (a_line, ["'only a'", "'a and b'"]),
+            (b_line, ["'a and b'", "'only b'"]),
+        ] {
+            let warning = warnings
+                .iter()
+                .find(|warning| warning.contains(&format!("site={}:{line} ", file!())))
+                .unwrap_or_else(|| panic!("no warning for line {line}: {lines:?}"));
+            assert!(warning.contains(" sql_statements=2 "), "{warning}");
+            assert!(own.iter().any(|sql| warning.contains(sql)), "{warning}");
+            assert!(!warning.contains("after"), "{warning}");
+        }
     }
 
     #[test]
