@@ -1,512 +1,21 @@
-//! Minimal macOS Seatbelt binding for the sandbox launcher.
-//!
-//! This module contains the entire unsafe FFI surface. `apply()` constructs a
-//! NUL-free profile, passes stable pointers to `sandbox_init`, and frees only
-//! error buffers allocated by that API.
+//! AFT's Seatbelt render tests. Each AFT profile is translated by AFT's spawn
+//! policy and rendered by `cortexkit-sandbox`'s launch renderer; the expected
+//! rules are built with the same escaping the renderer applies.
+
+#![allow(dead_code)]
 
 use aft::sandbox_profile::SandboxProfile;
-#[cfg(target_os = "macos")]
-use std::ffi::{CStr, CString};
-#[cfg(target_os = "macos")]
-use std::os::raw::c_char;
+use aft::sandbox_spawn::native_profile::{native_profile, NativeBackend};
 use std::path::Path;
-#[cfg(target_os = "macos")]
-use std::ptr;
 
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    fn sandbox_init(profile: *const c_char, flags: u64, errorbuf: *mut *mut c_char) -> i32;
-    fn sandbox_free_error(errorbuf: *mut c_char);
-}
-
-#[cfg(target_os = "macos")]
-pub(super) fn apply(profile: &SandboxProfile) -> Result<(), String> {
-    let source = render_profile(profile)?;
-    let source = CString::new(source)
-        .map_err(|_| "generated Seatbelt profile contains a NUL byte".to_string())?;
-    let mut error_buffer = ptr::null_mut();
-
-    // SAFETY: `source` is a live NUL-terminated string, flags=0 selects raw
-    // profile mode, and `error_buffer` is a valid out-pointer.
-    let result = unsafe { sandbox_init(source.as_ptr(), 0, &mut error_buffer) };
-    if result == 0 {
-        return Ok(());
-    }
-
-    let message = if error_buffer.is_null() {
-        format!("sandbox_init returned error code {result}")
-    } else {
-        // SAFETY: sandbox_init documents a NUL-terminated error string on
-        // failure, owned by the sandbox API and released below.
-        let message = unsafe { CStr::from_ptr(error_buffer) }
-            .to_string_lossy()
-            .into_owned();
-        // SAFETY: this non-null pointer came directly from sandbox_init.
-        unsafe { sandbox_free_error(error_buffer) };
-        message
-    };
-    Err(message)
-}
-
+/// The Seatbelt profile a launch of `profile` applies.
 fn render_profile(profile: &SandboxProfile) -> Result<String, String> {
-    match profile.mode {
-        aft::config::SandboxMode::Credentials => return render_credentials_profile(profile),
-        aft::config::SandboxMode::Standard => return render_relaxed_profile(profile),
-        _ => {}
-    }
-    let mut source = String::from(
-        "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (literal \"/dev/null\"))\n",
-    );
-    render_signal_scope(&mut source, profile);
-    render_secret_memory_boundary(&mut source, profile);
-
-    for root in profile.write_allow_roots() {
-        source.push_str(&format!(
-            "(allow file-write* (subpath \"{}\"))\n",
-            escape_path(root)?
-        ));
-    }
-    for file in &profile.writable_files {
-        source.push_str(&format!(
-            "(allow file-write* (literal \"{}\"))\n",
-            escape_path(file)?
-        ));
-    }
-    for path in &profile.write_deny {
-        source.push_str(&format!(
-            "(deny file-write* (subpath \"{}\"))\n",
-            escape_path(path)?
-        ));
-    }
-    for path in &profile.write_deny_nested {
-        // Worker checkout controls must also catch a case alias of a name
-        // that is still absent when the launcher resolves the path.
-        let filter = if profile.worker_jail {
-            relaxed_filter(path, false)?
-        } else {
-            format!("(subpath \"{}\")", escape_path(path)?)
-        };
-        source.push_str(&format!("(deny file-write* {filter})\n"));
-    }
-    render_data_denies(
-        &mut source,
-        "file-write*",
-        &profile.data_policy.deny,
-        &profile.data_policy.write_allow,
-        &profile.writable_files,
-    )?;
-    let reads = profile
-        .data_policy
-        .read_allow
-        .iter()
-        .chain(&profile.data_policy.read_files)
-        .cloned()
-        .collect::<Vec<_>>();
-    let read_files = profile
-        .writable_files
-        .iter()
-        .chain(&profile.data_policy.read_files)
-        .cloned()
-        .collect::<Vec<_>>();
-    render_data_denies(
-        &mut source,
-        "file-read*",
-        &profile.data_policy.deny,
-        &reads,
-        &read_files,
-    )?;
-    render_session_task_reads(&mut source, profile)?;
-    // Git resolves the cwd by statting each ancestor. Permit metadata on the
-    // exact exception's ancestor chain, not directory contents or sibling data.
-    for allow in profile
-        .data_policy
-        .read_allow
-        .iter()
-        .chain(&profile.data_policy.read_files)
-        .chain(&profile.data_policy.read_metadata_allow)
-    {
-        for ancestor in allow.ancestors() {
-            if profile
-                .data_policy
-                .deny
-                .iter()
-                .any(|deny| ancestor.starts_with(deny))
-                && !profile
-                    .read_deny
-                    .iter()
-                    .any(|deny| ancestor.starts_with(deny))
-            {
-                source.push_str(&format!(
-                    "(allow file-read-metadata (literal \"{}\"))\n",
-                    escape_path(ancestor)?
-                ));
-            }
-        }
-    }
-    for path in &profile.read_deny {
-        source.push_str(&format!(
-            "(deny file-read* ({} \"{}\"))\n",
-            read_path_filter(path),
-            escape_path(path)?
-        ));
-    }
-    render_prefix_denies(&mut source, profile)?;
-    render_ancestor_unlink_denies(&mut source, all_file_denies(profile))?;
-    render_socket_denies(&mut source, profile)?;
-
-    for port in &profile.loopback_tcp_connect_deny {
-        source.push_str(&format!(
-            "(deny network-outbound (remote tcp \"localhost:{port}\"))\n"
-        ));
-    }
-    render_worker_canary_metadata(&mut source, profile)?;
-
-    render_keychain_denies(&mut source, profile)?;
-    Ok(source)
+    cortexkit_sandbox::test_support::render_seatbelt(&native_profile(
+        profile,
+        NativeBackend::Seatbelt,
+    )?)
 }
 
-fn render_credentials_profile(profile: &SandboxProfile) -> Result<String, String> {
-    let mut source = String::from("(version 1)\n(allow default)\n");
-    render_signal_scope(&mut source, profile);
-    for path in &profile.read_deny {
-        source.push_str(&format!(
-            "(deny file-read* file-write* {})\n",
-            relaxed_filter(path, false)?
-        ));
-    }
-    render_prefix_denies(&mut source, profile)?;
-    render_ancestor_unlink_denies(
-        &mut source,
-        profile.read_deny.iter().chain(&profile.deny_prefixes),
-    )?;
-    render_socket_denies(&mut source, profile)?;
-    render_keychain_item_denies(&mut source);
-    Ok(source)
-}
-
-fn render_relaxed_profile(profile: &SandboxProfile) -> Result<String, String> {
-    let mut source = String::from("(version 1)\n(allow default)\n");
-    render_signal_scope(&mut source, profile);
-    render_secret_memory_boundary(&mut source, profile);
-    for path in &profile.write_deny {
-        source.push_str(&format!(
-            "(deny file-write* {})\n",
-            relaxed_filter(path, false)?
-        ));
-    }
-    render_ancestor_unlink_denies(&mut source, all_file_denies(profile))?;
-    for path in &profile.read_deny {
-        source.push_str(&format!(
-            "(deny file-read* {})\n",
-            relaxed_filter(path, false)?
-        ));
-    }
-    render_prefix_denies(&mut source, profile)?;
-    let writes = profile
-        .write_allow_roots()
-        .into_iter()
-        .map(Path::to_path_buf)
-        .chain(profile.writable_files.iter().cloned())
-        .collect::<Vec<_>>();
-    render_relaxed_scopes(
-        &mut source,
-        "file-write*",
-        &profile.write_deny_nested,
-        &writes,
-        &profile.writable_files,
-        &profile.writable_roots,
-    )?;
-    render_relaxed_scopes(
-        &mut source,
-        "file-write*",
-        &profile.data_policy.deny,
-        &profile.data_policy.write_allow,
-        &profile.writable_files,
-        &[],
-    )?;
-    let reads = profile
-        .data_policy
-        .read_allow
-        .iter()
-        .chain(&profile.data_policy.read_files)
-        .cloned()
-        .collect::<Vec<_>>();
-    let read_files = profile
-        .writable_files
-        .iter()
-        .chain(&profile.data_policy.read_files)
-        .cloned()
-        .collect::<Vec<_>>();
-    render_relaxed_scopes(
-        &mut source,
-        "file-read*",
-        &profile.data_policy.deny,
-        &reads,
-        &read_files,
-        &[],
-    )?;
-    render_session_task_reads(&mut source, profile)?;
-    for allow in profile
-        .data_policy
-        .read_allow
-        .iter()
-        .chain(&profile.data_policy.read_files)
-        .chain(&profile.data_policy.read_metadata_allow)
-    {
-        for ancestor in allow.ancestors() {
-            if profile
-                .data_policy
-                .deny
-                .iter()
-                .any(|deny| ancestor.starts_with(deny))
-                && !profile
-                    .read_deny
-                    .iter()
-                    .any(|deny| ancestor.starts_with(deny))
-            {
-                source.push_str(&format!(
-                    "(allow file-read-metadata (literal \"{}\"))\n",
-                    escape_path(ancestor)?
-                ));
-            }
-        }
-    }
-    render_worker_canary_metadata(&mut source, profile)?;
-    render_socket_denies(&mut source, profile)?;
-    render_keychain_denies(&mut source, profile)?;
-    Ok(source)
-}
-
-fn all_file_denies(profile: &SandboxProfile) -> impl Iterator<Item = &std::path::PathBuf> {
-    profile
-        .write_deny
-        .iter()
-        .chain(&profile.write_deny_nested)
-        .chain(&profile.deny_prefixes)
-        .chain(&profile.read_deny)
-        .chain(&profile.data_policy.deny)
-        .chain(&profile.keychain_deny)
-}
-
-fn render_ancestor_unlink_denies<'a>(
-    source: &mut String,
-    denies: impl Iterator<Item = &'a std::path::PathBuf>,
-) -> Result<(), String> {
-    // Path-based denies must survive renaming any enclosing directory, including
-    // parents of private files outside the usual credential and store locations.
-    let ancestors = denies
-        .flat_map(|path| path.ancestors().skip(1))
-        .collect::<std::collections::BTreeSet<_>>();
-    for ancestor in ancestors {
-        source.push_str(&format!(
-            "(deny file-write-unlink (literal \"{}\"))\n",
-            escape_path(ancestor)?
-        ));
-    }
-    Ok(())
-}
-
-fn render_prefix_denies(source: &mut String, profile: &SandboxProfile) -> Result<(), String> {
-    for path in &profile.deny_prefixes {
-        source.push_str(&format!(
-            "(deny file-read* file-write* {})\n",
-            relaxed_filter(path, true)?
-        ));
-    }
-    Ok(())
-}
-
-fn render_socket_denies(source: &mut String, profile: &SandboxProfile) -> Result<(), String> {
-    for path in &profile.socket_deny {
-        source.push_str(&format!(
-            "(deny network-outbound (path \"{}\"))\n",
-            escape_path(path)?
-        ));
-    }
-    Ok(())
-}
-
-fn render_secret_memory_boundary(source: &mut String, profile: &SandboxProfile) {
-    if profile.secret_proxy {
-        source.push_str("(deny mach-priv-task-port)\n");
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn secret_bash_task_ports_are_denied_only_for_secret_profiles() {
-    let root = tempfile::tempdir().unwrap();
-    let mut profile = SandboxProfile::build(
-        vec![],
-        vec![],
-        vec![],
-        vec![],
-        vec![],
-        vec![],
-        vec![],
-        root.path().to_owned(),
-    )
-    .unwrap();
-    for mode in [
-        aft::config::SandboxMode::Strict,
-        aft::config::SandboxMode::Standard,
-    ] {
-        profile.mode = mode;
-        profile.secret_proxy = false;
-        let ordinary = render_profile(&profile).unwrap();
-        assert!(!ordinary.contains("mach-priv-task-port"));
-        profile.secret_proxy = true;
-        let secret = render_profile(&profile).unwrap();
-        assert!(secret.contains("(deny mach-priv-task-port)\n"));
-        assert_eq!(secret.replace("(deny mach-priv-task-port)\n", ""), ordinary);
-    }
-}
-
-fn render_signal_scope(source: &mut String, profile: &SandboxProfile) {
-    if !profile.worker_jail {
-        return;
-    }
-    // Separate sandbox_init calls do not share a signal domain, even with an
-    // identical profile. Host-side AFT cancellation remains available across
-    // commands; a command may signal only processes in its own sandbox.
-    source.push_str("(deny signal)\n(allow signal (target same-sandbox))\n");
-    // Signal 0 existence probes deliver no signal; scripts use their success
-    // to judge liveness, including for processes outside this command.
-    source.push_str("(allow signal (signal-number 0))\n");
-}
-
-const KEYCHAIN_ITEM_SERVICES: &[&str] = &[
-    "com.apple.SecurityServer",           // File-based keychains (securityd).
-    "com.apple.securityd.xpc",            // Data-protection keychain (secd).
-    "com.apple.securityd.systemkeychain", // System-keychain service in recovery.
-];
-
-fn render_keychain_item_denies(source: &mut String) {
-    // Deny item lookups without denying trust evaluation or code signing.
-    for service in KEYCHAIN_ITEM_SERVICES {
-        source.push_str(&format!("(deny mach-lookup (global-name \"{service}\"))\n"));
-    }
-}
-
-fn render_keychain_denies(source: &mut String, profile: &SandboxProfile) -> Result<(), String> {
-    render_keychain_item_denies(source);
-    render_worker_broker_denies(source, profile)?;
-    if !profile.worker_jail {
-        return Ok(());
-    }
-    // Workers at Standard and Strict also retain their authorization-service denies.
-    for service in [
-        "com.apple.authd",                // Authorization Services rights and interaction.
-        "com.apple.security.agent",       // Keychain unlock / ACL prompts.
-        "com.apple.security.agent.login", // Privileged login-session agent.
-        "com.apple.security.authhost",    // Authorization mechanism host.
-        "com.apple.security.authtrampoline", // Authorization execution trampoline.
-    ] {
-        source.push_str(&format!("(deny mach-lookup (global-name \"{service}\"))\n"));
-    }
-    // Keep these last: neither writable project roots nor private-store read
-    // exceptions may reopen a keychain directory. Match case aliases as well.
-    for path in &profile.keychain_deny {
-        source.push_str(&format!(
-            "(deny file-read* file-write* {})\n",
-            relaxed_filter(path, false)?
-        ));
-    }
-    Ok(())
-}
-
-fn render_worker_broker_denies(
-    source: &mut String,
-    profile: &SandboxProfile,
-) -> Result<(), String> {
-    #[cfg(not(unix))]
-    {
-        let _ = (source, profile);
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        if !profile.worker_jail {
-            return Ok(());
-        }
-        // Broker endpoints are host-owned siblings of task temp directories.
-        // A worker may connect to its own endpoint, never another command's.
-        let name = profile
-            .temp_dir
-            .file_name()
-            .ok_or("worker temp has no name")?
-            .to_string_lossy();
-        let own_socket = profile
-            .temp_dir
-            .with_file_name(format!("{name}.gh-read.sock"));
-        let root = aft::sandbox_spawn::managed_task_temp_root()
-            .to_str()
-            .ok_or("broker root is not UTF-8")?;
-        source.push_str(&format!(
-        "(deny network-outbound (require-all (remote unix-socket (path-regex #\"^{}/[^/]+[.]gh-read[.]sock$\")) (require-not (path \"{}\"))))\n",
-        regex::escape(root),
-        escape_path(&own_socket)?
-    ));
-        Ok(())
-    }
-}
-
-/// The shim stats and resolves its marker before a no-report data-access query.
-/// Permit only metadata, after broader denies, so those lookups do not generate
-/// sandbox violations. Data reads and writes remain denied by the worker profile.
-fn render_worker_canary_metadata(
-    source: &mut String,
-    profile: &SandboxProfile,
-) -> Result<(), String> {
-    if let Some(aft::sandbox_profile::WorkerGhFence::Canary { paths }) = &profile.worker_gh_fence {
-        for path in paths {
-            for ancestor in path.ancestors() {
-                source.push_str(&format!(
-                    "(allow file-read-metadata (literal \"{}\"))\n",
-                    escape_path(ancestor)?
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn render_relaxed_scopes(
-    source: &mut String,
-    operation: &str,
-    denies: &[std::path::PathBuf],
-    allows: &[std::path::PathBuf],
-    files: &[std::path::PathBuf],
-    equal_roots: &[std::path::PathBuf],
-) -> Result<(), String> {
-    for deny in denies {
-        source.push_str(&format!(
-            "(deny {operation} (require-all {}",
-            relaxed_filter(deny, false)?
-        ));
-        for allow in allows
-            .iter()
-            // Only checkout exceptions may equal a denied directory, such as ~/Work.
-            // Unrelated nested repos then belong to that checkout; linked siblings
-            // retain their own denies. Private-store allows stay strict descendants.
-            .filter(|allow| {
-                allow.starts_with(deny) && (*allow != deny || equal_roots.contains(allow))
-            })
-        {
-            let filter = if files.contains(allow) {
-                format!("(literal \"{}\")", escape_path(allow)?)
-            } else {
-                relaxed_filter(allow, false)?
-            };
-            source.push_str(&format!(" (require-not {filter})"));
-        }
-        source.push_str("))\n");
-    }
-    Ok(())
-}
-
-/// Canonicalize before rendering, then also match ASCII case aliases for
-/// missing filenames on case-insensitive volumes (for example .SSH).
 fn relaxed_filter(path: &Path, prefix: bool) -> Result<String, String> {
     let text = path
         .to_str()
@@ -555,32 +64,6 @@ fn session_task_pattern(root: &Path) -> Result<String, String> {
         names(TaskLayout::Directory),
         names(TaskLayout::Flat)
     ))
-}
-
-fn render_session_task_reads(source: &mut String, profile: &SandboxProfile) -> Result<(), String> {
-    let Some(root) = &profile.data_policy.session_task_read_dir else {
-        return Ok(());
-    };
-    // This allow must follow the storage denies. Only registered readable names
-    // match; resolved symlink targets outside the session do not match the regex.
-    let pattern = session_task_pattern(root)?.replace('"', "\\\"");
-    source.push_str(&format!(
-        "(allow file-read* (require-all (regex #\"{pattern}\")"
-    ));
-    for path in &profile.read_deny {
-        source.push_str(&format!(" (require-not {})", relaxed_filter(path, false)?));
-    }
-    for path in &profile.deny_prefixes {
-        source.push_str(&format!(" (require-not {})", relaxed_filter(path, true)?));
-    }
-    source.push_str("))\n");
-    for ancestor in root.ancestors() {
-        source.push_str(&format!(
-            "(allow file-read-metadata (literal \"{}\"))\n",
-            escape_path(ancestor)?
-        ));
-    }
-    Ok(())
 }
 
 fn render_data_denies(
@@ -644,6 +127,35 @@ fn escape_path(path: &Path) -> Result<String, String> {
         }
     }
     Ok(escaped)
+}
+
+#[test]
+fn secret_bash_task_ports_are_denied_only_for_secret_profiles() {
+    let root = tempfile::tempdir().unwrap();
+    let mut profile = SandboxProfile::build(
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        root.path().to_owned(),
+    )
+    .unwrap();
+    for mode in [
+        aft::config::SandboxMode::Strict,
+        aft::config::SandboxMode::Standard,
+    ] {
+        profile.mode = mode;
+        profile.secret_proxy = false;
+        let ordinary = render_profile(&profile).unwrap();
+        assert!(!ordinary.contains("mach-priv-task-port"));
+        profile.secret_proxy = true;
+        let secret = render_profile(&profile).unwrap();
+        assert!(secret.contains("(deny mach-priv-task-port)\n"));
+        assert_eq!(secret.replace("(deny mach-priv-task-port)\n", ""), ordinary);
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

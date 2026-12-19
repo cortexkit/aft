@@ -39,6 +39,8 @@ cortexkit-bus-client = "=0.5.4"
 cortexkit-bus-naming = "=0.5.18"
 cortexkit-exec-remote-types = "=0.2.24"
 cortexkit-worktree-include = "=0.1.0"
+# Shared native sandbox profile type; AFT translates its own profile at launch.
+cortexkit-sandbox = "=0.3.1"
 cortexkit-role-agent-orchestrator = "=0.2.0"
 cortexkit-role-llm-runner = "=0.10.9"
 cortexkit-role-tool-display = "=0.1.18"

@@ -1,0 +1,172 @@
+=== off/head ===
+(no native launcher)
+=== off/worker ===
+(no native launcher)
+=== credentials/head ===
+--- bubblewrap inner ---
+handle BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate)
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /
+--- direct fallback ---
+handle BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate)
+grant BitFlags<AccessFs>(0b111111111111010, WriteFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /dev
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/cache
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/checkout
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/git
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/home/cargo
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/home/jail
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/pinned
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/shared
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/store
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/task-temp
+=== credentials/worker ===
+--- bubblewrap inner ---
+handle BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate)
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /
+scope Signal
+--- direct fallback ---
+handle BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate)
+grant BitFlags<AccessFs>(0b111111111111010, WriteFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /dev
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/cache
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/checkout
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/git
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/home/cargo
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/home/jail
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/pinned
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/shared
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/store
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/task-temp
+scope Signal
+=== standard/head ===
+--- bubblewrap inner ---
+handle BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate)
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /
+--- direct fallback ---
+handle BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate)
+grant BitFlags<AccessFs>(0b111111111111010, WriteFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /dev
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/cache
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/checkout
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/git
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/home/cargo
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/home/jail
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/pinned
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/shared
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/store
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/task-temp
+=== standard/worker ===
+--- bubblewrap inner ---
+handle BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate)
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /
+scope Signal
+--- direct fallback ---
+handle BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate)
+grant BitFlags<AccessFs>(0b111111111111010, WriteFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /dev
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/cache
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/checkout
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/git
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/home/cargo
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/home/jail
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/pinned
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/shared
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/store
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/task-temp
+scope Signal
+=== strict/head ===
+--- bubblewrap inner ---
+handle BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate)
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/cache
+grant BitFlags<AccessFs>(0b111111111111010, WriteFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/checkout
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/task-temp/0123456789ab
+grant BitFlags<AccessFs>(0b100000000000010, WriteFile | Truncate) /dev/null
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/checkout/.mcp.json
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/pinned/aft
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/store/public
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/control/metadata.json
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/io/stdout
+--- direct fallback ---
+handle BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate)
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/cache
+grant BitFlags<AccessFs>(0b111111111111010, WriteFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/checkout
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/task-temp/0123456789ab
+grant BitFlags<AccessFs>(0b100000000000010, WriteFile | Truncate) /dev/null
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/checkout/.mcp.json
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/pinned/aft
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/store/public
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/control/metadata.json
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/io/stdout
+=== strict/worker ===
+--- bubblewrap inner ---
+handle BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate)
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/cache
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/checkout
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/task-temp/0123456789ab
+grant BitFlags<AccessFs>(0b100000000000111, Execute | WriteFile | ReadFile | Truncate) /fixture/git/worktree.lock
+grant BitFlags<AccessFs>(0b100000000000010, WriteFile | Truncate) /dev/null
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/pinned/aft
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/store/public
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/control/metadata.json
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/io/stdout
+scope Signal
+--- direct fallback ---
+handle BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate)
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/cache
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/checkout
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/task-temp/0123456789ab
+grant BitFlags<AccessFs>(0b100000000000111, Execute | WriteFile | ReadFile | Truncate) /fixture/git/worktree.lock
+grant BitFlags<AccessFs>(0b100000000000010, WriteFile | Truncate) /dev/null
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/pinned/aft
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/store/public
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/control/metadata.json
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/io/stdout
+scope Signal
+=== strict/head+secret-proxy ===
+--- bubblewrap inner ---
+handle BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate)
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/cache
+grant BitFlags<AccessFs>(0b111111111111010, WriteFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/checkout
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/task-temp/0123456789ab
+grant BitFlags<AccessFs>(0b100000000000010, WriteFile | Truncate) /dev/null
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/checkout/.mcp.json
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/pinned/aft
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/store/public
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/control/metadata.json
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/io/stdout
+--- direct fallback ---
+handle BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate)
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/cache
+grant BitFlags<AccessFs>(0b111111111111010, WriteFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/checkout
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/task-temp/0123456789ab
+grant BitFlags<AccessFs>(0b100000000000010, WriteFile | Truncate) /dev/null
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/checkout/.mcp.json
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/pinned/aft
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/store/public
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/control/metadata.json
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/io/stdout
+=== strict/worker+secret-proxy ===
+--- bubblewrap inner ---
+handle BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate)
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/cache
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/checkout
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/task-temp/0123456789ab
+grant BitFlags<AccessFs>(0b100000000000111, Execute | WriteFile | ReadFile | Truncate) /fixture/git/worktree.lock
+grant BitFlags<AccessFs>(0b100000000000010, WriteFile | Truncate) /dev/null
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/pinned/aft
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/store/public
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/control/metadata.json
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/io/stdout
+scope Signal
+--- direct fallback ---
+handle BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate)
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/cache
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/checkout
+grant BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate) /fixture/task-temp/0123456789ab
+grant BitFlags<AccessFs>(0b100000000000111, Execute | WriteFile | ReadFile | Truncate) /fixture/git/worktree.lock
+grant BitFlags<AccessFs>(0b100000000000010, WriteFile | Truncate) /dev/null
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/pinned/aft
+grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/store/public
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/control/metadata.json
+grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/io/stdout
+scope Signal
