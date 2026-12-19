@@ -2273,6 +2273,7 @@ echo 'ancestor listing denials and read boundaries passed'
 mod worker_broker_scope_tests {
     use super::*;
     use aft::config::SandboxMode;
+    use std::path::PathBuf;
 
     /// The worker's GitHub read broker rule, and whether its pattern matches
     /// `path` as Seatbelt's `path-regex` would.
@@ -2289,7 +2290,10 @@ mod worker_broker_scope_tests {
         (line, regex::Regex::new(pattern).unwrap())
     }
 
-    fn worker(temp: &Path, checkout: &Path) -> SandboxProfile {
+    /// A Standard worker whose temp is `temp`. Neither translation nor the
+    /// Seatbelt renderer reads the temp folder, so it need not exist: this
+    /// test never creates or changes anything under the real managed root.
+    fn worker(checkout: &Path, temp: PathBuf) -> SandboxProfile {
         let mut profile = SandboxProfile::build(
             vec![checkout.to_path_buf()],
             vec![],
@@ -2298,11 +2302,12 @@ mod worker_broker_scope_tests {
             vec![],
             vec![],
             vec![],
-            temp.to_path_buf(),
+            checkout.to_path_buf(),
         )
         .unwrap();
         profile.mode = SandboxMode::Standard;
         profile.worker_jail = true;
+        profile.temp_dir = temp;
         profile
     }
 
@@ -2311,25 +2316,17 @@ mod worker_broker_scope_tests {
         let root = aft::sandbox_spawn::managed_task_temp_root();
         let checkout = tempfile::tempdir().unwrap();
         let checkout = checkout.path().canonicalize().unwrap();
-        let unique = format!("scope-test-{}", std::process::id());
         // A provider preflight temp sits one level below the managed root;
         // an ordinary task temp is a direct child of it.
-        let provider = aft::task_temp_reads::provider_root().join(&unique);
-        let task = root.join(format!("{:012x}", std::process::id()));
-        for temp in [&provider, &task] {
-            std::fs::create_dir_all(temp).unwrap();
-        }
-        let cleanup = || {
-            let _ = std::fs::remove_dir(&provider);
-            let _ = std::fs::remove_dir(&task);
-        };
-        for (temp, own_in_scope) in [(&provider, false), (&task, true)] {
-            let profile = worker(temp, &checkout);
-            let shared = native_profile(&profile, NativeBackend::Seatbelt).unwrap();
+        let provider = aft::task_temp_reads::provider_root().join("0123456789ab");
+        let task = root.join("0123456789ab");
+        for (temp, own_in_scope) in [(provider, false), (task, true)] {
             let own = temp.with_file_name(format!(
                 "{}.gh-read.sock",
                 temp.file_name().unwrap().to_string_lossy()
             ));
+            let profile = worker(&checkout, temp.clone());
+            let shared = native_profile(&profile, NativeBackend::Seatbelt).unwrap();
             let scope = shared.socket_scope.clone().unwrap();
             assert_eq!(
                 scope.allowed,
@@ -2338,11 +2335,14 @@ mod worker_broker_scope_tests {
                     .into_iter()
                     .collect::<Vec<_>>()
             );
-            // The shared launcher validates the scope before applying it.
-            if let Err(error) = shared.clone().canonicalize_for_launch() {
-                cleanup();
+            // The shared launcher validates the scope while canonicalizing the
+            // profile. Carry the translated scope into a profile whose other
+            // paths are this test's own folders; the scope check is lexical.
+            let mut probe = shared.clone();
+            probe.temp_dir = checkout.clone();
+            probe.canonicalize_for_launch().unwrap_or_else(|error| {
                 panic!("{temp:?}: {error}");
-            }
+            });
             let rendered = render_profile(&profile).unwrap();
             let (line, pattern) = broker_rule(&rendered);
             assert!(
@@ -2362,6 +2362,5 @@ mod worker_broker_scope_tests {
                 "{line}"
             );
         }
-        cleanup();
     }
 }
