@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Test-only: the GitHub read capture test runs under a 60 s call budget so slow runners don't hit the default wait. No search code changes."
+}
