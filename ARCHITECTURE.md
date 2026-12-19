@@ -38,24 +38,28 @@ missing connection file fails loudly rather than falling back to standalone.
 
 `aft-engine` (`crates/aft-engine/src/`) composes the project runtime. Its
 `AppContext` binds the area implementations to each project's configuration and
-lifecycle. The engine keeps runtime coordination and the re-exports and adapters
-that preserve existing `aft_engine::` paths. It does not depend on `aft-tools`,
-`aft-subc`, or `agent-file-tools`.
+lifecycle. The engine owns the ENGRAM backup catalog (`engram_catalog`) and keeps
+the re-exports and adapters that preserve existing `aft_engine::` paths. It does
+not depend on `aft-tools`, `aft-subc`, or `agent-file-tools`.
 
 Below the engine, six area crates own the implementations:
 
 | Area crate | Owns | Allowed dependencies on other areas |
 |---|---|---|
 | `aft-edit` | File edits, formatting, patches, hashline, backups and checkpoints | None |
-| `aft-index` | Search, index maintenance, embeddings and file watchers | `aft-edit` |
-| `aft-inspect` | Inspection, language servers and alert state | `aft-index`, `aft-edit` |
+| `aft-index` | Search and query classification (`query_shape`), index maintenance, embeddings and ONNX Runtime pinning (`ort_pin`), list-envelope surfaces and file watchers | `aft-edit` |
+| `aft-inspect` | Inspection, language servers, alert state and process-group supervision (`process`) | `aft-index`, `aft-edit` |
 | `aft-lsp-install` | Managed language server installation and cache verification | None |
-| `aft-github` | GitHub reads, the `gh` shim and the worker broker client and protocol | `aft-edit` |
+| `aft-github` | GitHub reads, the `gh` shim, worker-jail canary (`worker_jail_canary`) and the worker broker client and protocol | `aft-edit` |
 | `aft-shell` | Shell execution, sandbox spawning, task tracking and worker broker provisioning | `aft-github`, `aft-inspect`, `aft-index`, `aft-edit` |
 
 Areas can use shared foundation, database, parsing and index-format code from
-`aft-base`, `aft-db`, `aft-parse` and `aft-store`, and the standalone
-`aft-tokenizer` and `aft-secret-rules` libraries. Areas do not import
+`aft-base`, `aft-compress`, `aft-db`, `aft-net`, `aft-parse` and `aft-store`, and the standalone
+`aft-tokenizer` and `aft-secret-rules` libraries. `aft-compress` sits above
+`aft-base` and below the area crates, and owns bash output compression and
+the filter registry. `aft-net` also sits below the area crates, above `aft-base`
+and `aft-compress`; it owns URL fetching, secret consent, and the secret proxy.
+Areas do not import
 `AppContext`; the engine supplies the narrow interfaces they need. The
 [engine boundary table](crates/aft-engine/BOUNDARY.md) records the owners and
 reasons for these interfaces, compatibility paths and other cross-crate items.
@@ -172,7 +176,7 @@ projects; running output stays raw.
 bash calls with `runon` to the daemon's `exec-remote/v1` capability. The job gets
 a copy of the checkout; only output, exit status, and files in `return_paths`
 come back. AFT refuses commands that would edit tracked files before submitting
-them. Secret resolution and the proxy live in `aft-base`; the daemon consent
+them. Secret resolution and the proxy live in `aft-net`; the daemon consent
 adapter lives in `aft-subc`.
 
 **Inspect.** `crates/aft-inspect/src/inspect/` reports diagnostics, metrics,
@@ -244,7 +248,7 @@ in `aft.db` under `~/.local/share/cortexkit/aft/` by default; set
 | CLI | `packages/aft-cli/src/`; native subcommands in `crates/aft-tools/src/cli/` |
 | Process entry, standalone loop | `crates/aft/src/main.rs`, `crates/aft-base/src/protocol.rs` |
 | Subc edge (binds, trust, push, drain) | `crates/aft-subc/src/subc/` |
-| Tool-call pipeline | `crates/aft-tools/src/` (`run_tool_call.rs`, `subc_translate.rs`, `subc_format.rs`, `response_finalize.rs`, `bounded_io_command.rs`, `tool_output.rs`, `commands/tool_call.rs`), `crates/aft-base/src/list_surfaces/` |
+| Tool-call pipeline | `crates/aft-tools/src/` (`run_tool_call.rs`, `subc_translate.rs`, `subc_format.rs`, `response_finalize.rs`, `bounded_io_command.rs`, `tool_output.rs`, `commands/tool_call.rs`), `crates/aft-index/src/list_surfaces/` |
 | Tool-provider role | `crates/aft-subc/src/subc/` (`tool_provider.rs`, `remote_policy.rs`, `keepalive.rs`), `crates/aft-db/src/db/call_ledger.rs`, `crates/aft-db/src/db/catalog_edit_modes.rs` |
 | Remote calls (federated) | `crates/aft-subc/src/subc/` (`remote_calls.rs`, `remote_call_service.rs`, `remote_consent.rs`, `remote_bash.rs`), `crates/aft-edit/src/agent_data/transport.rs` (project registry), `crates/aft-shell/src/sandbox_spawn/remote.rs`, `crates/aft-db/src/db/` (`remote_grant_rows.rs`, `remote_audit_rows.rs`) |
 | Scopes, runs, code mode | `crates/aft-subc/src/subc/` (`scope_describe.rs`, `run_scope.rs`, `codemode.rs`, `flow_read.rs`) |
@@ -252,6 +256,7 @@ in `aft.db` under `~/.local/share/cortexkit/aft/` by default; set
 | Command handlers | `crates/aft-tools/src/commands/` |
 | Executor | `crates/aft-base/src/executor/`, `crates/aft-base/src/cold_build_limiter.rs` |
 | Runtime state | `crates/aft-engine/src/context.rs` (`AppContext`) |
+| ENGRAM backup catalog | `crates/aft-engine/src/engram_catalog.rs` |
 | Index store formats | `crates/aft-store/` |
 | Index store in AFT | `crates/aft-index/src/data_layer/` (checkout, runtime, incremental, meaning), `crates/aft-inspect/src/inspect/data_sources.rs`, `crates/aft-tools/src/` (`data_layer.rs`, `trace_measure_run.rs`, `commands/data_callgraph.rs`, `commands/data_search.rs`) |
 | Text search | `crates/aft-index/src/grep_executor.rs`, `crates/aft-index/src/data_layer/text_scope.rs` |
@@ -262,13 +267,15 @@ in `aft.db` under `~/.local/share/cortexkit/aft/` by default; set
 | Parsing and symbols | `crates/aft-parse/src/` (`parser.rs`, `grammar/`, `imports/`), `crates/aft-base/src/` (`symbols.rs`, `language.rs`) |
 | Edit, patch, hashline | `crates/aft-edit/src/` (`edit.rs`, `format.rs`, `patch/`, `hashline/`), `crates/aft-parse/src/fuzzy_match.rs` |
 | Bash | `crates/aft-shell/src/` (`bash_rewrite/`, `bash_permissions/`, `bash_background/`, `bash_db_hints/`, `sandbox_spawn.rs`, `agent_child_env.rs`), `crates/aft-engine/src/bash_rewrite/` (context wiring), `crates/aft-db/src/sandbox_profile.rs`, `crates/aft-tools/src/cli/sandbox_launch/`, `crates/aft-base/src/pty_render.rs` |
-| Remote execution, secrets | `crates/aft-shell/src/` (`exec_remote/`, `bash_background/remote.rs`), `crates/aft-base/src/` (`secret/`, `secret_proxy/`), `crates/aft-subc/src/subc/secret_consent.rs` |
-| Output compression | `crates/aft-base/src/compress/` |
+| Remote execution, secrets | `crates/aft-shell/src/` (`exec_remote/`, `bash_background/remote.rs`), `crates/aft-net/src/` (`secret/`, `secret_proxy/`), `crates/aft-subc/src/subc/secret_consent.rs` |
+| URL fetching | `crates/aft-net/src/url_fetch.rs` |
+| Output compression | `crates/aft-compress/src/compress/` |
 | Inspect | `crates/aft-inspect/src/inspect/`, `crates/aft-tools/src/commands/inspect.rs` |
 | LSP | `crates/aft-inspect/src/` (`lsp/`, `lsp_hints.rs`) |
+| Process-group supervision | `crates/aft-inspect/src/process.rs`, `crates/aft-inspect/src/process/macos_ancestry.rs` |
 | LSP installation | `crates/aft-lsp-install/src/`, `crates/aft-engine/src/lsp_install/` (coordinator), `crates/aft-base/src/lsp_install_state.rs` (shared state) |
 | Config | `crates/aft-base/src/` (`config.rs`, `config_resolve.rs`, `feature_config.rs`, `config_fix.rs`, `subc_config.rs`), `crates/aft-engine/src/config_live/` (reloads) |
-| GitHub | `crates/aft-github/src/` (`gh_shim.rs`, `gh_shim_relay/`, `gh_shim_speech/`, `github_read/`, `gh_shim_worker_broker.rs`), `crates/aft-shell/src/gh_shim_worker_broker.rs` (provisioning), `crates/aft-db/src/db/github_read_cache.rs` |
+| GitHub | `crates/aft-github/src/` (`gh_shim.rs`, `gh_shim_relay/`, `gh_shim_speech/`, `github_read/`, `gh_shim_worker_broker.rs`, `worker_jail_canary.rs`), `crates/aft-shell/src/gh_shim_worker_broker.rs` (provisioning), `crates/aft-db/src/db/github_read_cache.rs` |
 | Apps: display records, page bundles | `crates/aft-subc/src/subc/` (`rich_ui/`, `tool_views.rs`), `crates/aft-engine/src/page_collect/`, `crates/aft-db/src/db/rich_ui.rs` |
 | Backups, checkpoints | `crates/aft-edit/src/` (`backup.rs`, `checkpoint.rs`, `agent_data/`), `crates/aft-db/src/db/backups.rs` |
 | Health, alerts | `crates/aft-engine/src/status_snapshot.rs`, `crates/aft-inspect/src/alert_state.rs`, `crates/aft-tools/src/` (`response_finalize.rs`, `commands/health_digest.rs`), `crates/aft-subc/src/subc/health.rs`, `crates/aft-base/src/` (`alert_records.rs`, `memory.rs`) |

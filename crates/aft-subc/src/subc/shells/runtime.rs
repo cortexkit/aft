@@ -10,6 +10,7 @@ use crate::bash_background::registry::{
 use crate::bash_background::BgTaskStatus;
 use crate::db::access_grant_rows::GrantHolder;
 use crate::db::access_grants::ScopeKey;
+use aft_base::text_boundary::floor_char_boundary;
 use futures_util::FutureExt;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -1000,10 +1001,7 @@ fn project_row(
     } else {
         "running"
     };
-    let command_end = crate::compress::generic::floor_char_boundary(
-        &metadata.command,
-        metadata.command.len().min(2048),
-    );
+    let command_end = floor_char_boundary(&metadata.command, metadata.command.len().min(2048));
     let end_reason = terminal.then(|| match metadata.status {
         BgTaskStatus::FateUnknown => "lost",
         BgTaskStatus::TimedOut => "timed_out",

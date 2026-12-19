@@ -103,10 +103,10 @@ fn outside_project_reload_holds_all_concurrent_project_loosenings() {
 
 #[test]
 fn project_filters_change_the_next_compression_after_reload_or_configure() {
-    use crate::compress::{
+    use crate::harness::Harness;
+    use aft_compress::compress::{
         compress, compress_with_registry_exit_code, project_filter_dir, user_filter_dir,
     };
-    use crate::harness::Harness;
 
     const PROJECT_COMMAND: &str = "project-filter-fixture";
     const USER_COMMAND: &str = "user-filter-fixture";
@@ -198,7 +198,7 @@ fn project_filters_change_the_next_compression_after_reload_or_configure() {
             let published = ctx.config();
             assert_eq!(published.bash.project_filters, policy);
             assert_eq!(published.project_root.as_deref(), Some(root.as_path()));
-            assert!(!crate::compress::trust::is_project_trusted(
+            assert!(!aft_compress::compress::trust::is_project_trusted(
                 published.storage_dir.as_deref(),
                 &root
             ));

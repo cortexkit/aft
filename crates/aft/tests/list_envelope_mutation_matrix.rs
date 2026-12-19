@@ -3,7 +3,7 @@ mod support;
 
 use aft::commands::callgraph_store_adapter::callgraph_surface::HUB_SUMMARY_LIMIT;
 use aft::list_envelope::{Reason, Total, Unit};
-use aft::list_surfaces::ReasonKind;
+use aft_index::list_surfaces::ReasonKind;
 use serde_json::json;
 use support::{
     capped_fixtures, capped_parity_fixtures, discover_list_cutting_sites, find_call_sites,

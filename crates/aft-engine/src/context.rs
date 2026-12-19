@@ -1,6 +1,6 @@
-pub use crate::secret::call_context;
 #[doc(hidden)]
 pub use aft_base::policy_path::canonicalize_lenient;
+pub use aft_net::secret::call_context;
 
 #[cfg(test)]
 thread_local! {
@@ -51,13 +51,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::db::TrackedConnection;
 use crate::lsp_install::InstallCoordinator;
+use aft_compress::compress;
 use lsp_types::FileChangeType;
 use notify::RecommendedWatcher;
 use serde::Serialize;
 
 use crate::access_policy::linked_worktree;
-use crate::backup::hash_session;
-use crate::backup::BackupStore;
+use crate::backup::{hash_session, BackupStore};
 
 mod read_policy_cache;
 
@@ -2451,7 +2451,7 @@ pub struct AppContext {
     #[cfg(any(unix, windows))]
     escalation_grants: Arc<aft_shell::sandbox_spawn::EscalationGrantState>,
     /// TOML output filters shared by command handlers and the Bash watchdog.
-    filter_registry: crate::compress::SharedFilterRegistry,
+    filter_registry: compress::SharedFilterRegistry,
     /// Set when idle eviction cleared the shared registry slot, until a
     /// background bash spawn has loaded it again (see
     /// [`AppContext::reload_released_filter_registry`]).
@@ -3601,7 +3601,7 @@ impl AppContext {
     }
 
     /// Read-only snapshot of the TOML filter registry, loaded on demand.
-    pub fn filter_registry(&self) -> Arc<crate::compress::toml_filter::FilterRegistry> {
+    pub fn filter_registry(&self) -> Arc<compress::toml_filter::FilterRegistry> {
         self.request_filter_registry_load(false);
         self.filter_registry
             .read()
@@ -3610,7 +3610,7 @@ impl AppContext {
 
     /// Returns the shared handle used by the Bash watchdog to load and read
     /// filters without retaining the context.
-    pub fn shared_filter_registry(&self) -> crate::compress::SharedFilterRegistry {
+    pub fn shared_filter_registry(&self) -> compress::SharedFilterRegistry {
         drop(self.filter_registry());
         self.filter_registry.clone()
     }
@@ -3629,8 +3629,8 @@ impl AppContext {
         }
     }
 
-    fn filter_registry_paths(&self, config: &Config) -> crate::compress::FilterRegistryPaths {
-        crate::compress::FilterRegistryPaths {
+    fn filter_registry_paths(&self, config: &Config) -> compress::FilterRegistryPaths {
+        compress::FilterRegistryPaths {
             // Configure publishes the new harness before updating its runtime mirror.
             harness: config
                 .harness
@@ -3657,7 +3657,7 @@ impl AppContext {
     /// Remove an idle root's compiled filters. A foreground read or the next
     /// background Bash spawn repopulates the cache. Immutable compiled builtin
     /// regexes remain shared by the process.
-    pub(crate) fn take_filter_registry(&self) -> Arc<crate::compress::toml_filter::FilterRegistry> {
+    pub(crate) fn take_filter_registry(&self) -> Arc<compress::toml_filter::FilterRegistry> {
         let registry = self.filter_registry.release();
         self.filter_registry_released.store(true, Ordering::Release);
         registry

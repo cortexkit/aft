@@ -186,7 +186,8 @@ impl Budget {
         budget.excludes_grammar_preparation = false;
         budget
     }
-    pub(crate) fn deadline_before_reply(&self, margin: Duration) -> Instant {
+    #[doc(hidden)]
+    pub fn deadline_before_reply(&self, margin: Duration) -> Instant {
         if self.reply_margin_kept {
             self.deadline
         } else {
@@ -767,7 +768,7 @@ pub(crate) fn disclose_large_read_skips(response: &mut Response) {
     response.data["complete"] = serde_json::json!(false);
     response.data["skipped_files"] = serde_json::json!(names);
     response.data["skipped_files_remaining"] = serde_json::json!(total - names.len());
-    let envelope = crate::list_surfaces::search::skipped_files_envelope(names.len(), total);
+    let envelope = crate::list_envelope::skipped_files_envelope(names.len(), total);
     response.data["skipped_files_list_envelope"] = serde_json::json!(envelope);
     // Leave empty search text for format_search to supply "No results." and
     // notes about capped enumeration, more available rows and degraded search.
@@ -977,7 +978,8 @@ pub(crate) fn enter_disclosure_if_absent() -> Scope {
 
 /// Person approval has its own deadline; preserve the remaining filesystem and
 /// reply budget when a held fetch resumes on this tool thread.
-pub(crate) fn exclude_secret_approval_wait(elapsed: Duration) {
+#[doc(hidden)]
+pub fn exclude_secret_approval_wait(elapsed: Duration) {
     CURRENT.with(|current| {
         if let Some(budget) = current.borrow_mut().as_mut() {
             budget.deadline += elapsed;

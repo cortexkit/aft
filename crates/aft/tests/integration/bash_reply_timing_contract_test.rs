@@ -480,7 +480,7 @@ fn assert_macos_timeout_ancestry(
     warn: bool,
     exit_before_timeout: bool,
 ) {
-    use aft_base::process::ProcessIdentity;
+    use aft_inspect::process::ProcessIdentity;
 
     let dir = tempfile::tempdir().unwrap();
     let storage = dir.path().join("storage");
@@ -639,8 +639,8 @@ fn macos_fixture_python() -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_fixture_child_stopped(identity: &aft_base::process::ProcessIdentity) -> bool {
-    use aft_base::process::{has_exited, ProcessIdentity};
+fn macos_fixture_child_stopped(identity: &aft_inspect::process::ProcessIdentity) -> bool {
+    use aft_inspect::process::{has_exited, ProcessIdentity};
     has_exited(identity.pid)
         || ProcessIdentity::of(identity.pid).is_some_and(|current| !identity.same_process(&current))
 }

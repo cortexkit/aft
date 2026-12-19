@@ -2316,7 +2316,8 @@ pub struct MacosKinfo {
     pub ruid: u32,
     pub pgid: i32,
     #[cfg(target_os = "macos")]
-    pub(crate) ppid: u32,
+    #[doc(hidden)]
+    pub ppid: u32,
     #[cfg(any(test, feature = "test-support"))]
     pub state: u8,
     #[cfg(not(any(test, feature = "test-support")))]
@@ -2328,7 +2329,8 @@ pub struct MacosKinfo {
     #[cfg(any(test, feature = "test-support"))]
     pub started_at_us: Option<u64>,
     #[cfg(not(any(test, feature = "test-support")))]
-    pub(crate) started_at_us: Option<u64>,
+    #[doc(hidden)]
+    pub started_at_us: Option<u64>,
 }
 
 #[cfg(any(target_os = "macos", any(test, feature = "test-support")))]

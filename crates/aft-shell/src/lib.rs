@@ -48,19 +48,20 @@ use aft_base::test_gate;
 #[cfg(windows)]
 use aft_base::windows_command;
 use aft_base::{
-    agent_commands, alloc_trace, atomic_replace, bash_env, bounded_io, compress, config,
-    cross_volume, effective_path, environment, file_identity, gh_shim_paths, git_revision, harness,
-    host_tool_names, list_envelope, list_surfaces, lock_diagnostics, log_ctx, log_redact, memory,
-    pinned_dir, pinned_executable, policy_path, privacy_spawn, private_storage, process_identity,
-    process_spawn, project_content, protocol, secret, shell_format, storage_path, system_temp,
+    agent_commands, alloc_trace, atomic_replace, bash_env, bounded_io, config, cross_volume,
+    effective_path, environment, file_identity, gh_shim_paths, git_revision, harness,
+    host_tool_names, list_envelope, lock_diagnostics, log_ctx, log_redact, memory, pinned_dir,
+    pinned_executable, policy_path, privacy_spawn, private_storage, process_identity,
+    process_spawn, project_content, protocol, shell_format, storage_path, system_temp,
     task_temp_reads, tool_call_result, windows_path,
 };
 #[cfg(unix)]
-use aft_base::{developer_tools, file_kind, posix_spawn, worker_jail_canary};
+use aft_base::{developer_tools, file_kind, posix_spawn};
 #[cfg(test)]
 use aft_base::{durability, test_support, walk_boundary};
 #[cfg(any(test, all(unix, feature = "test-support")))]
 use aft_base::{logging, test_env};
+use aft_compress::compress;
 #[cfg(test)]
 use aft_db::reader_floor;
 #[cfg(unix)]
@@ -72,10 +73,14 @@ use aft_db::{
 use aft_edit::{backup, edit, file_read_exact, format};
 #[cfg(unix)]
 use aft_github::gh_shim_worker_endpoints;
+#[cfg(unix)]
+use aft_github::worker_jail_canary;
 use aft_github::{gh_shim, gh_shim_relay, gh_shim_speech};
+use aft_index::list_surfaces;
 use aft_index::{watcher_backend, watcher_filter};
 #[cfg(unix)]
 use aft_inspect::{inspect, lsp};
+use aft_net::secret;
 
 use bash_background::gh_ticket as gh_shim_ticket;
 

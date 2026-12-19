@@ -2582,7 +2582,7 @@ async fn restart_recovers_shell_once(hold_running_record: bool) {
         )
         .unwrap();
         assert_eq!(metadata["status"], "starting");
-        assert!(aft::bash_background::process::is_process_alive(
+        assert!(aft_inspect::process::is_process_alive(
             checkpoint["child_pid"].as_u64().unwrap() as u32
         ));
         eprintln!("live child before parent kill: {checkpoint}; persisted task: {metadata}");
@@ -2638,9 +2638,7 @@ async fn restart_recovers_shell_once(hold_running_record: bool) {
         .await
         .expect("created child was not recovered");
         assert!(
-            aft::bash_background::process::is_process_alive(
-                checkpoint["child_pid"].as_u64().unwrap() as u32
-            ),
+            aft_inspect::process::is_process_alive(checkpoint["child_pid"].as_u64().unwrap() as u32),
             "detached child died with the old parent"
         );
         assert_eq!(
