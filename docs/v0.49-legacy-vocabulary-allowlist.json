@@ -8257,6 +8257,17 @@
       "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
     },
     {
+      "path": "crates/aft-subc/src/subc/queued_call.rs",
+      "line": 57,
+      "column": 61,
+      "token": "filePath",
+      "text": "const LOCATION_KEYS: [&str; 5] = [\"target\", \"url\", \"path\", \"filePath\", \"file\"];",
+      "location": "line 57, column 61",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
+    },
+    {
       "path": "crates/aft-subc/src/subc/tool_provider/ledger_edge_tests.rs",
       "line": 122,
       "column": 54,
