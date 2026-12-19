@@ -566,15 +566,10 @@ pub fn provision_model_files_in(
     super::note_io();
     let snapshot = pinned_snapshot_dir(cache_dir, model);
     let local = files_in_snapshot(&snapshot, model);
-    if pinned_files(model)
-        .iter()
-        .all(|file| snapshot.join(file.path).is_file())
-    {
-        // A cached file that fails its hash is removed here, then downloaded
-        // again below.
-        if verify_pinned_files(&snapshot, model).is_ok() {
-            return Ok(local);
-        }
+    // Every cached file that fails its hash is removed here, even when another
+    // file is missing, so the download below refetches them all in one pass.
+    if verify_pinned_files(&snapshot, model).is_ok() {
+        return Ok(local);
     }
 
     crate::local_embed::run_hf_download(async {
@@ -638,7 +633,7 @@ pub fn with_provision_probe<T>(model: &'static str, work: impl FnOnce() -> T) ->
     (result, paths)
 }
 
-fn pinned_files(model: &AllowedModel) -> Vec<PinnedFile> {
+pub(crate) fn pinned_files(model: &AllowedModel) -> Vec<PinnedFile> {
     let mut files = vec![model.model_file];
     files.extend(model.extra_files.iter().copied());
     files.push(model.tokenizer_file);
@@ -665,26 +660,33 @@ fn files_in_snapshot(snapshot: &Path, model: &AllowedModel) -> ModelFiles {
     }
 }
 
-/// Check every file of the snapshot against its pinned sha256. A missing or
+/// Check every file of the snapshot against its pinned sha256. Every
 /// mismatching file is deleted (the snapshot entry and, when it is a link into
-/// hf-hub's blob store, the blob it points to), so no later load can use it.
+/// hf-hub's blob store, the blob it points to), so no later load can use it and
+/// a single download pass refetches all of them: hf-hub reuses any file still
+/// present. A missing file has nothing to delete. Returns the first problem in
+/// file order.
 pub fn verify_pinned_files(snapshot: &Path, model: &AllowedModel) -> Result<(), String> {
+    let mut first_error = None;
     for file in pinned_files(model) {
         let path = snapshot.join(file.path);
-        let actual =
-            sha256_file(&path).map_err(|error| format!("hash {}: {error}", path.display()))?;
-        if actual != file.sha256 {
-            if let Ok(target) = std::fs::canonicalize(&path) {
-                let _ = std::fs::remove_file(target);
+        let error = match sha256_file(&path) {
+            Err(error) => format!("hash {}: {error}", path.display()),
+            Ok(actual) if actual != file.sha256 => {
+                if let Ok(target) = std::fs::canonicalize(&path) {
+                    let _ = std::fs::remove_file(target);
+                }
+                let _ = std::fs::remove_file(&path);
+                format!(
+                    "{} of {}@{} has sha256 {actual}, expected {}; the file was deleted",
+                    file.path, model.repo, model.commit, file.sha256
+                )
             }
-            let _ = std::fs::remove_file(&path);
-            return Err(format!(
-                "{} of {}@{} has sha256 {actual}, expected {}; the file was deleted",
-                file.path, model.repo, model.commit, file.sha256
-            ));
-        }
+            Ok(_) => continue,
+        };
+        first_error.get_or_insert(error);
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 fn sha256_file(path: &Path) -> std::io::Result<String> {
