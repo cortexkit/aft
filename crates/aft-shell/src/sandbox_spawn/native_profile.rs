@@ -207,10 +207,21 @@ fn worker_broker_scope(profile: &SandboxProfile) -> Result<native::SocketScope, 
     let own_socket = profile
         .temp_dir
         .with_file_name(format!("{name}{WORKER_READ_BROKER_SUFFIX}"));
+    let root = super::managed_task_temp_root();
+    // The deny matches only `ROOT/<name>.gh-read.sock`, direct children of the
+    // root. An endpoint anywhere else (a provider temp under a subdirectory,
+    // or a test's temp) can never match it, so an exception for it would
+    // change nothing; the shared profile accepts exceptions only inside the
+    // scope directory, so leave it out.
+    let allowed = if own_socket.parent() == Some(root) {
+        vec![own_socket]
+    } else {
+        Vec::new()
+    };
     Ok(native::SocketScope {
-        directory: super::managed_task_temp_root().to_path_buf(),
+        directory: root.to_path_buf(),
         denied_suffix: WORKER_READ_BROKER_SUFFIX.to_string(),
-        allowed: vec![own_socket],
+        allowed,
     })
 }
 
