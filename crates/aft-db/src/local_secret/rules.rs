@@ -205,6 +205,7 @@ mod tests {
     fn database() -> Connection {
         let mut conn = Connection::open_in_memory().unwrap();
         crate::db::run_migrations(&mut conn).unwrap();
+        super::super::install(&conn).unwrap();
         conn
     }
 

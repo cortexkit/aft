@@ -46,8 +46,16 @@ fn local_secret_tables_are_additive_and_leave_the_schema_29_reader_and_floor_int
 
     let conn = open(&path).unwrap();
     assert_eq!(current_schema_version(&conn).unwrap(), 29);
+    // Other writable-open steps also adjust tables, so compare the install
+    // alone: remove the two tables, snapshot, and install them again.
+    conn.execute_batch(
+        "DROP TABLE local_secret_pending_cards; DROP TABLE local_secret_source_a_rules;",
+    )
+    .unwrap();
+    let before_install = table_sql(&conn);
+    crate::local_secret::install(&conn).unwrap();
     let current = table_sql(&conn);
-    for (name, sql) in &old_schema {
+    for (name, sql) in &before_install {
         let now = current.iter().find(|(table, _)| table == name);
         assert_eq!(
             now.map(|(_, sql)| sql),
@@ -58,9 +66,10 @@ fn local_secret_tables_are_additive_and_leave_the_schema_29_reader_and_floor_int
     let added: Vec<&str> = current
         .iter()
         .map(|(name, _)| name.as_str())
-        .filter(|name| !old_schema.iter().any(|(old, _)| old == name))
+        .filter(|name| !before_install.iter().any(|(old, _)| old == name))
         .collect();
     assert_eq!(added, TABLES);
+    assert_eq!(current_schema_version(&conn).unwrap(), 29);
     conn.execute(
         "INSERT INTO local_secret_pending_cards (elicitation_id, scope_stamp, expires_at_ms)
          VALUES ('el_1', '{}', 1)",
