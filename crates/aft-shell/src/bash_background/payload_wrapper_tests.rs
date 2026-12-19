@@ -107,9 +107,12 @@ fn run_wrapper(
     let exit_file = std::fs::File::create(io.join("exit")).unwrap();
     let failure_file = std::fs::File::create(io.join("failure")).unwrap();
     command
-        .args(["-c", wrapper, "aft-payload-wrapper", shell, payload, "3"])
+        .args(super::payload_wrapper_args(
+            [shell, payload, "3"].map(std::ffi::OsString::from),
+        ))
         .arg(status_path)
-        .arg(kind);
+        .arg(kind)
+        .env(super::PAYLOAD_WRAPPER_ENV, wrapper);
     crate::sandbox_spawn::apply_marker_fd_allowlist(
         &mut command,
         exit_file.as_raw_fd(),
