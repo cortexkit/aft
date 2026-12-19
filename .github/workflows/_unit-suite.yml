@@ -734,7 +734,9 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     # The Ubuntu 24.04 runner kernel meets the required Landlock ABI v3 floor.
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    # Green runs take 14-25 minutes, most of it building the aft binary; on
+    # 19 Dec a slow build ran 33 minutes and the job was cancelled at 35.
+    timeout-minutes: 45
     env:
       AFT_REQUIRE_LANDLOCK: "1"
     steps:
