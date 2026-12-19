@@ -246,7 +246,6 @@ pub(in crate::subc) struct Registry {
 #[derive(Default)]
 struct Snapshot {
     entries: BTreeMap<String, Entry>,
-    disabled_tools: Vec<String>,
     advertised: bool,
 }
 
@@ -368,7 +367,7 @@ impl Registry {
                 )
             });
         }
-        self.publish(paths, config.disabled_tools.clone());
+        self.publish(paths);
     }
 
     fn reload(&self, changed: &Path) {
@@ -382,10 +381,10 @@ impl Registry {
             .iter()
             .map(|(name, entry)| (name.clone(), entry.path.clone()))
             .collect();
-        self.publish(&paths, previous.disabled_tools.clone());
+        self.publish(&paths);
     }
 
-    fn publish(&self, paths: &Paths, disabled_tools: Vec<String>) {
+    fn publish(&self, paths: &Paths) {
         let entries: BTreeMap<_, _> = paths
             .iter()
             .map(|(name, path)| (name.clone(), load(name, path)))
@@ -394,7 +393,6 @@ impl Registry {
         let advertised = entries.keys().any(|name| valid_name(name));
         *self.snapshot.write() = Arc::new(Snapshot {
             entries,
-            disabled_tools,
             advertised,
         });
     }
@@ -447,8 +445,9 @@ impl Registry {
             match &entry.text {
                 Ok(text) => {
                     let hidden = text.tools.iter().filter_map(|(name, tool)| tool.hidden.then_some(name)).collect::<Vec<_>>();
+                    // Overrides serve runner sessions, which never apply `disabled_tools`.
                     let effective = |preset| {
-                        let mut tools = super::tools_for_session(preset, &snapshot.disabled_tools, powershell, false, false);
+                        let mut tools = super::tools_for_session(preset, &[], powershell, false, false);
                         text.hide_tools(&mut tools, |_| None);
                         tools.into_iter().map(|tool| tool.name).collect::<Vec<_>>()
                     };

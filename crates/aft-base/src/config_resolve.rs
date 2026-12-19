@@ -1337,6 +1337,13 @@ fn resolve_parsed_config<'a>(
     let mut errors = apply_resolved_config(&merged, &mut config, &mut warnings, mode)
         .err()
         .unwrap_or_default();
+    if matches!(harness, Some(Harness::Runner)) {
+        // In the CortexKit stack the persona alone picks a session's tools, so
+        // runner sessions apply neither the user's list nor the built-in
+        // default. The OpenCode and Pi plugins keep applying both.
+        config.disabled_tools.clear();
+        config.aft_search_registered = config.tool_registered("aft_search");
+    }
     if errors.is_empty() && check_provider_mode {
         errors = provider_key_mode_errors(&config, mode);
     }
@@ -7916,6 +7923,32 @@ mod tests {
             .disabled_tools
             .iter()
             .any(|tool| tool == "aft_search"));
+    }
+
+    #[test]
+    fn runner_sessions_ignore_disabled_tools_but_plugins_keep_them() {
+        let tiers = [
+            tier("user", r#"{ "disabled_tools": ["read", "aft_search"] }"#),
+            tier("project", r#"{ "disabled_tools": ["aft_zoom"] }"#),
+        ];
+        for tiers in [&[][..], &tiers[..]] {
+            let runner = resolve_config_for_harness(tiers, Some(&Harness::Runner));
+            assert!(runner.errors.is_empty(), "{:?}", runner.errors);
+            assert!(runner.config.disabled_tools.is_empty(), "{}", tiers.len());
+            assert!(runner.config.aft_search_registered);
+            assert!(runner.config.read_slot_survives());
+        }
+        for harness in [Harness::Opencode, Harness::Pi] {
+            let plugin = resolve_config_for_harness(&tiers, Some(&harness));
+            assert_eq!(
+                plugin.config.disabled_tools,
+                ["aft_search", "aft_zoom", "read"],
+                "{harness:?}"
+            );
+            assert!(!plugin.config.aft_search_registered);
+            let default = resolve_config_for_harness(&[], Some(&harness));
+            assert_eq!(default.config.disabled_tools, ["aft_delete", "aft_move"]);
+        }
     }
 
     #[test]

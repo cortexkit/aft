@@ -46,7 +46,6 @@ pub(super) async fn run_module_loop_with_task_scopes(
     let hello = settings::negotiate(
         &mut read,
         &mut write,
-        user_config_path.as_deref(),
         manage_settings,
         using_registration,
         shared_app.grant_revoke_gate(),
@@ -153,7 +152,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
         settings::initialize_storage(shared_app.clone(), storage_dir);
         crate::engram_catalog::refresh_catalog(storage_dir);
         if !gated {
-            settings::legacy_catalog(&control, user_config_path.as_deref());
+            settings::legacy_catalog(&control);
         }
         settings::initialize_task_cleanup(ctx, storage_dir);
     }

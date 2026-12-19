@@ -4824,11 +4824,14 @@ async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
         );
     };
     let request = json!({"system_text":{"preset":"broca","params":{"worker":false}}});
+    // Runner routes never apply `disabled_tools`, so every runner catalog
+    // lists all tools whatever the user, harness and project files disable.
+    let all_tools = "all_tools_worker_false";
     let mut routes = vec![];
     for (root, harness, fixture) in [
-        (&p1, "runner", "p1_runner"),
+        (&p1, "runner", all_tools),
         (&p1, "opencode", "p1_opencode"),
-        (&p2, "runner", "p2_runner"),
+        (&p2, "runner", all_tools),
         (&p2, "opencode", "p2_opencode"),
     ] {
         let route = bind_route(&process, root, harness, fixture).await.unwrap();
@@ -4844,10 +4847,7 @@ async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
     for (route, reply) in &routes {
         assert_eq!(&catalog_reply(route, request.clone()).await, reply);
     }
-    for (harness, fixture) in [
-        ("runner", "p1_runner_rebound"),
-        ("opencode", "p1_opencode_rebound"),
-    ] {
+    for (harness, fixture) in [("runner", all_tools), ("opencode", "p1_opencode_rebound")] {
         let route = bind_route(&process, &p1, harness, fixture).await.unwrap();
         let reply = catalog_reply(&route, request.clone()).await;
         check_reply(fixture, &reply);
@@ -4869,7 +4869,7 @@ async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
         .await
         .unwrap();
     let reply = catalog_reply(&route, request).await;
-    check_reply("p1_runner", &reply);
+    check_reply(all_tools, &reply);
     assert!(
         bind_route(&restarted, &p1, "not-a-harness", "unsupported-harness")
             .await
