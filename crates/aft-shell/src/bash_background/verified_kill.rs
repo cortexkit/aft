@@ -850,12 +850,17 @@ impl BgTaskRegistry {
 
 /// Keeps a kill's `kill_in_flight` claim until the kill has published its
 /// outcome, and releases it on every exit, early returns and panics included,
-/// so no task is left `killing` with nothing to finish it.
+/// so no task is left `killing` with nothing to finish it. The claim is also
+/// recorded on the task's process-wide [`DbWriteOrder`], where another
+/// registry holding the same task can see it.
 pub(super) struct KillInFlight<'a>(Option<&'a BgTask>);
 
 impl<'a> KillInFlight<'a> {
     /// A claim for `task`, if this kill set its `kill_in_flight`.
     pub(super) fn new(task: &'a BgTask, claimed: bool) -> Self {
+        if claimed {
+            task.db_write_order.begin_kill();
+        }
         Self(claimed.then_some(task))
     }
 
@@ -866,6 +871,7 @@ impl<'a> KillInFlight<'a> {
                 state.kill_in_flight = false;
             }
             task.kill_settled.notify_all();
+            task.db_write_order.end_kill();
         }
     }
 }
