@@ -297,8 +297,8 @@ pub(super) fn scan_in_launch_shell(
 
 /// Collect protected-path candidates from explicitly selected PowerShell, not
 /// from the platform's default shell. The caller still owns its ordinary asks.
-pub fn collect_powershell_escape_arguments(command: &str, cwd: &Path) {
-    super::powershell::collect_escape_arguments(command, cwd);
+pub fn collect_powershell_escape_arguments(command: &str, cwd: &Path, project_root: Option<&Path>) {
+    super::powershell::collect_escape_arguments(command, cwd, project_root);
 }
 
 #[cfg(feature = "test-support")]
@@ -4538,7 +4538,7 @@ mod tests {
             ("rg -fpatterns.txt README.md", &allowed),
         ] {
             let (_, targets) = capture_escape_argument_targets(|| {
-                collect_powershell_escape_arguments(command, &root);
+                collect_powershell_escape_arguments(command, &root, Some(&root));
             });
             assert!(
                 targets
@@ -4593,7 +4593,11 @@ mod tests {
                 )
             });
             let (_, pwsh_targets) = capture_escape_argument_targets(|| {
-                collect_powershell_escape_arguments(&format!("& $env:PROGRAM '{path}'"), &root);
+                collect_powershell_escape_arguments(
+                    &format!("& $env:PROGRAM '{path}'"),
+                    &root,
+                    Some(&root),
+                );
             });
             for targets in [&bash_targets, &pwsh_targets] {
                 assert!(

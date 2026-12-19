@@ -15,16 +15,24 @@ use crate::access_policy::AccessGrant;
 use crate::context::AppContext;
 use crate::protocol::Response;
 
+/// An explicitly selected PowerShell command, its working folder and the
+/// project root, for PowerShell's own argument reader.
+pub(super) type PowerShellLine<'a> = Option<(&'a str, &'a Path, Option<&'a Path>)>;
+
 /// Run `scan` while collecting argument paths: the whole words, then the
 /// paths written inside words. An explicitly selected PowerShell command is
 /// read by its own argument reader as well.
 pub(super) fn capture<T>(
-    powershell: Option<(&str, &Path)>,
+    powershell: PowerShellLine<'_>,
     scan: impl FnOnce() -> T,
 ) -> (T, Vec<AccessGrant>, Vec<AccessGrant>) {
     crate::bash_permissions::scan::capture_escape_argument_check(|| {
-        if let Some((command, cwd)) = powershell {
-            crate::bash_permissions::scan::collect_powershell_escape_arguments(command, cwd);
+        if let Some((command, cwd, project_root)) = powershell {
+            crate::bash_permissions::scan::collect_powershell_escape_arguments(
+                command,
+                cwd,
+                project_root,
+            );
         }
         scan()
     })
@@ -81,7 +89,7 @@ pub(super) fn recheck_at_launch(
     command: &str,
     request_env: &HashMap<String, String>,
     cwds: &[&Path],
-    powershell: Option<(&str, &Path)>,
+    powershell: PowerShellLine<'_>,
     scan: impl FnOnce(),
 ) -> Result<(), Response> {
     #[cfg(feature = "test-support")]

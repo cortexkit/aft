@@ -1,153 +1,171 @@
+use std::cell::Cell;
 use std::path::Path;
 
 use super::{
     array_arguments::{PartSyntax, WordSyntax},
+    escape_folders::{self, Folders},
     heads, lex, paths, policy, ScannedCommand,
 };
 use crate::access_policy::AccessOperation;
 use crate::bash_permissions::path_resolution;
 use crate::bash_permissions::scan::escape_arguments::{
-    collect_redirect, collect_resolved_escape_path, file_scheme, file_url_path, option_key,
-    remote_url, short_option_value_offsets,
+    collect_redirect, collect_resolved_escape_path, collect_written, file_scheme, file_url_path,
+    option_key, remote_url, short_option_value_offsets,
 };
 
 /// Collect literal argument paths. A computed or splatted argument, a method
 /// call, or a word after `--%` has no literal path here; the card shows it.
+///
+/// A relative argument is resolved in the folder the line has reached: each
+/// literal location change is followed in order, and a folder the line may
+/// only be in (see `escape_folders`) contributes the paths that exist there.
 pub(super) fn collect(
     commands: &[ScannedCommand],
     cwd: &Path,
+    project_root: Option<&Path>,
     legacy: bool,
     has_unreadable_effects: bool,
 ) {
-    let cwd = super::super::scan::resolve_on_disk(cwd);
-    #[cfg(windows)]
-    let cwd = crate::windows_path::normalize_windows_path(&cwd);
-    // The PowerShell scanner flattens nested commands, so their order does not
-    // tell us the working directory after a location change.
-    let relative_cwd = (!has_unreadable_effects
-        && (commands.len() == 1
-            || commands.iter().all(|command| {
-                let raw = &command.raw_words[0];
-                let head = String::from_utf16_lossy(&command.words[0]);
-                policy::is_static_word(raw)
-                    && !paths::changes_directory(heads::canonical(&head, legacy))
-            })))
-    .then_some(cwd.as_path());
-
+    let normalize = |path: &Path| {
+        let path = super::super::scan::resolve_on_disk(path);
+        #[cfg(windows)]
+        let path = crate::windows_path::normalize_windows_path(&path);
+        path
+    };
+    let mut folders = Folders::new(normalize(cwd), project_root.map(normalize));
+    if has_unreadable_effects {
+        // Something the reader does not model may move the line anywhere.
+        folders.change(None);
+    }
     for command in commands {
         if command.method {
             continue;
         }
         let head = String::from_utf16_lossy(&command.words[0]);
-        let canonical = heads::canonical(&head, legacy);
-        let kind = heads::classify(&head, canonical, legacy);
-        let cmdlet = matches!(kind, heads::Head::Cmdlet(_));
-        // A comma separates array elements for PowerShell commands, but is
-        // passed as part of the argument to a native executable.
-        let separates =
-            cmdlet || matches!(kind, heads::Head::PowerShell) || heads::module_qualified(&head);
-        let native = matches!(kind, heads::Head::Native) && !separates;
-        let empty = WordSyntax::default();
-        let syntax_at = |index: usize| {
-            command
-                .argument_syntax
-                .binary_search_by_key(&index, |(index, _)| *index)
-                .ok()
-                .map_or(&empty, |found| &command.argument_syntax[found].1)
-        };
-        let starts_array =
-            |index| separates && syntax_at(index).commas.first().is_some_and(|c| c.raw == 0);
-        let mut literal_path = false;
-        let mut after_comma = false;
-        for (index, (raw, word)) in command
-            .raw_words
-            .iter()
-            .zip(&command.words)
-            .enumerate()
-            .skip(1)
-        {
-            let syntax = syntax_at(index);
-            if syntax.stop_parsing {
-                break;
-            }
-            let starts_with_comma = starts_array(index);
-            let in_array =
-                separates && (after_comma || !syntax.commas.is_empty() || starts_array(index + 1));
-            if in_array || syntax.part.array.is_some() {
-                let begins_argument = !after_comma && !starts_with_comma;
-                if begins_argument {
-                    if let Some((parameter, _)) = raw.split_once(':') {
-                        literal_path |= parameter.eq_ignore_ascii_case("-LiteralPath");
-                    }
-                }
-                collect_array_word(
-                    raw,
-                    word,
-                    syntax,
-                    begins_argument && separates,
-                    literal_path,
-                    relative_cwd,
-                );
-                after_comma =
-                    separates && syntax.commas.last().is_some_and(|c| c.raw + 1 == raw.len());
-                if !after_comma && !starts_array(index + 1) {
-                    literal_path = false;
-                }
-                continue;
-            }
-            if syntax.part.computed || syntax.part.splat {
-                continue;
-            }
-            let Ok(word) = String::from_utf16(word) else {
-                continue;
-            };
-            // Unlisted PowerShell commands can also take a file URL as a
-            // named parameter, for example Invoke-WebRequest -Uri:FILE_URL.
-            let file_parameter = if separates && !cmdlet {
-                option_value(raw, &word, true).filter(|(_, value, _)| file_scheme(value).is_some())
-            } else {
-                None
-            };
-            let attached = file_parameter.or_else(|| option_value(raw, &word, cmdlet));
-            if attached.is_none() || (!cmdlet && !native && file_parameter.is_none()) {
-                add_scalar(raw, &word, literal_path, relative_cwd, native);
-            } else if native {
-                // Keep plausible literal paths in the check, but an attached
-                // value can be a path even when the full option is not one.
-                if let Some(path) = paths::resolve_literal(&word, literal_path, relative_cwd) {
-                    collect_resolved_escape_path(path);
-                }
-            }
-            if !cmdlet {
-                let static_word = policy::is_static_word(raw);
-                for at in short_option_value_offsets(&word) {
-                    // A candidate suffix is speculative, so not every suffix
-                    // must name a valid path.
-                    let value_raw = if static_word {
-                        Some(raw.as_str())
-                    } else {
-                        raw.strip_prefix(&word[..at])
-                    };
-                    if value_raw.is_some_and(policy::is_static_word) {
-                        add_path(&word[at..], true, relative_cwd);
-                    }
-                }
-            }
-            if let Some((raw, word, literal)) = attached {
-                add_scalar(raw, word, literal, relative_cwd, native);
-            }
-            literal_path = cmdlet && raw.eq_ignore_ascii_case("-LiteralPath");
+        collect_command(command, &head, legacy, folders.exact());
+        for guess in folders.guesses() {
+            only_existing(|| collect_command(command, &head, legacy, Some(guess)));
         }
-        for redirect in &command.redirects {
-            if redirect.raw.eq_ignore_ascii_case("$null") {
-                continue;
+        if let Some(change) = escape_folders::location_change(command, &head, legacy) {
+            folders.change(change);
+        }
+    }
+}
+
+fn collect_command(
+    command: &ScannedCommand,
+    head: &str,
+    legacy: bool,
+    relative_cwd: Option<&Path>,
+) {
+    let canonical = heads::canonical(head, legacy);
+    let kind = heads::classify(head, canonical, legacy);
+    let cmdlet = matches!(kind, heads::Head::Cmdlet(_));
+    // A comma separates array elements for PowerShell commands, but is
+    // passed as part of the argument to a native executable.
+    let separates =
+        cmdlet || matches!(kind, heads::Head::PowerShell) || heads::module_qualified(head);
+    let native = matches!(kind, heads::Head::Native) && !separates;
+    let empty = WordSyntax::default();
+    let syntax_at = |index: usize| {
+        command
+            .argument_syntax
+            .binary_search_by_key(&index, |(index, _)| *index)
+            .ok()
+            .map_or(&empty, |found| &command.argument_syntax[found].1)
+    };
+    let starts_array =
+        |index| separates && syntax_at(index).commas.first().is_some_and(|c| c.raw == 0);
+    let mut literal_path = false;
+    let mut after_comma = false;
+    for (index, (raw, word)) in command
+        .raw_words
+        .iter()
+        .zip(&command.words)
+        .enumerate()
+        .skip(1)
+    {
+        let syntax = syntax_at(index);
+        if syntax.stop_parsing {
+            break;
+        }
+        let starts_with_comma = starts_array(index);
+        let in_array =
+            separates && (after_comma || !syntax.commas.is_empty() || starts_array(index + 1));
+        if in_array || syntax.part.array.is_some() {
+            let begins_argument = !after_comma && !starts_with_comma;
+            if begins_argument {
+                if let Some((parameter, _)) = raw.split_once(':') {
+                    literal_path |= parameter.eq_ignore_ascii_case("-LiteralPath");
+                }
             }
-            if let Some(path) = String::from_utf16(&redirect.word)
-                .ok()
-                .and_then(|word| paths::resolve(&redirect.raw, &word, false, relative_cwd))
-            {
-                collect_redirect(&path, AccessOperation::Write);
+            collect_array_word(
+                raw,
+                word,
+                syntax,
+                begins_argument && separates,
+                literal_path,
+                relative_cwd,
+            );
+            after_comma = separates && syntax.commas.last().is_some_and(|c| c.raw + 1 == raw.len());
+            if !after_comma && !starts_array(index + 1) {
+                literal_path = false;
             }
+            continue;
+        }
+        if syntax.part.computed || syntax.part.splat {
+            continue;
+        }
+        let Ok(word) = String::from_utf16(word) else {
+            continue;
+        };
+        // Unlisted PowerShell commands can also take a file URL as a
+        // named parameter, for example Invoke-WebRequest -Uri:FILE_URL.
+        let file_parameter = if separates && !cmdlet {
+            option_value(raw, &word, true).filter(|(_, value, _)| file_scheme(value).is_some())
+        } else {
+            None
+        };
+        let attached = file_parameter.or_else(|| option_value(raw, &word, cmdlet));
+        if attached.is_none() || (!cmdlet && !native && file_parameter.is_none()) {
+            add_scalar(raw, &word, literal_path, relative_cwd, native);
+        } else if native {
+            // Keep plausible literal paths in the check, but an attached
+            // value can be a path even when the full option is not one.
+            if let Some(path) = paths::resolve_literal(&word, literal_path, relative_cwd) {
+                add_resolved(Some(path));
+            }
+        }
+        if !cmdlet {
+            let static_word = policy::is_static_word(raw);
+            for at in short_option_value_offsets(&word) {
+                // A candidate suffix is speculative, so not every suffix
+                // must name a valid path.
+                let value_raw = if static_word {
+                    Some(raw.as_str())
+                } else {
+                    raw.strip_prefix(&word[..at])
+                };
+                if value_raw.is_some_and(policy::is_static_word) {
+                    add_path(&word[at..], true, relative_cwd);
+                }
+            }
+        }
+        if let Some((raw, word, literal)) = attached {
+            add_scalar(raw, word, literal, relative_cwd, native);
+        }
+        literal_path = cmdlet && raw.eq_ignore_ascii_case("-LiteralPath");
+    }
+    for redirect in &command.redirects {
+        if redirect.raw.eq_ignore_ascii_case("$null") {
+            continue;
+        }
+        if let Some(path) = String::from_utf16(&redirect.word)
+            .ok()
+            .and_then(|word| paths::resolve(&redirect.raw, &word, false, relative_cwd))
+            .filter(|path| !ONLY_EXISTING.get() || path.exists())
+        {
+            collect_redirect(&path, AccessOperation::Write);
         }
     }
 }
@@ -156,6 +174,9 @@ fn add_scalar(raw: &str, word: &str, literal: bool, cwd: Option<&Path>, native: 
     if word.is_empty() || !policy::is_static_word(raw) {
         return;
     }
+    // Paths written inside the word, such as in a code string, from the
+    // folder this command runs in.
+    collect_written(word, cwd, ONLY_EXISTING.get());
     if native && remote_url(word) {
         add_network_url(word, literal, cwd);
     } else {
@@ -216,9 +237,21 @@ fn wildcard(word: &str, literal: bool) -> bool {
 }
 
 fn add_resolved(path: Option<std::path::PathBuf>) {
-    if let Some(path) = path {
+    if let Some(path) = path.filter(|path| !ONLY_EXISTING.get() || path.exists()) {
         collect_resolved_escape_path(path);
     }
+}
+
+thread_local! {
+    /// Set while collecting from a folder the line may only be in: a path
+    /// that does not exist there is no reason to refuse.
+    static ONLY_EXISTING: Cell<bool> = const { Cell::new(false) };
+}
+
+fn only_existing(collect: impl FnOnce()) {
+    let previous = ONLY_EXISTING.replace(true);
+    collect();
+    ONLY_EXISTING.set(previous);
 }
 
 fn collect_array_word(
@@ -319,7 +352,7 @@ mod tests {
             // hide whether its file URL argument was collected.
             let (_, targets) = capture_escape_argument_targets(|| {
                 let (commands, effects) = super::super::scan_with_effects(&command).unwrap();
-                super::collect(&commands, &root, false, effects);
+                super::collect(&commands, &root, Some(&root), false, effects);
             });
             assert!(
                 targets
@@ -338,8 +371,10 @@ mod tests {
         std::fs::create_dir(root.join("private")).unwrap();
         std::fs::write(root.join("private/key"), "fixture").unwrap();
         let scan = |command: &str| {
-            capture_escape_argument_targets(|| collect_powershell_escape_arguments(command, &root))
-                .1
+            capture_escape_argument_targets(|| {
+                collect_powershell_escape_arguments(command, &root, Some(&root))
+            })
+            .1
         };
         // The PowerShell reader does not resolve a relative word containing a
         // colon, which may name a provider drive. A guessed split that decodes
@@ -366,7 +401,7 @@ mod tests {
         std::os::unix::fs::symlink("private", root.join("file:")).unwrap();
         for command in ["head.exe file:/key", "head.exe 'file:///key'"] {
             let (_, targets) = capture_escape_argument_targets(|| {
-                collect_powershell_escape_arguments(command, &root)
+                collect_powershell_escape_arguments(command, &root, Some(&root))
             });
             for expected in [std::path::Path::new("/key"), &root.join("private/key")] {
                 assert!(
@@ -387,8 +422,10 @@ mod tests {
         std::fs::create_dir(root.join("private")).unwrap();
         std::fs::write(root.join("private/key"), "fixture").unwrap();
         let scan = |command: &str| {
-            capture_escape_argument_targets(|| collect_powershell_escape_arguments(command, &root))
-                .1
+            capture_escape_argument_targets(|| {
+                collect_powershell_escape_arguments(command, &root, Some(&root))
+            })
+            .1
         };
         // With no `https:` entry, a query string that looks like a wildcard
         // can match no local file, so the word reads only from the network.
@@ -452,7 +489,7 @@ mod tests {
             ("rg a,b.txt", vec!["a,b.txt"]),
         ] {
             let (_, targets) = capture_escape_argument_targets(|| {
-                collect_powershell_escape_arguments(command, &root);
+                collect_powershell_escape_arguments(command, &root, Some(&root));
             });
             assert_eq!(targets.len(), expected.len(), "{command}: {targets:?}");
             for (target, path) in targets.iter().zip(expected) {
@@ -469,8 +506,10 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let root = project.path().canonicalize().unwrap();
         let scan = |command| {
-            capture_escape_argument_targets(|| collect_powershell_escape_arguments(command, &root))
-                .1
+            capture_escape_argument_targets(|| {
+                collect_powershell_escape_arguments(command, &root, Some(&root))
+            })
+            .1
         };
         let targets = scan("Get-Content ('a.txt', 'b.txt')");
         assert_eq!(targets.len(), 2, "{targets:?}");

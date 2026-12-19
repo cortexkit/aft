@@ -29,7 +29,13 @@ pub(in crate::bash_permissions) fn permission_asks(
         return vec![parse_failed_ask(true)];
     };
     if escape_arguments::active() {
-        super::escape_arguments::collect(&commands, cwd, legacy, has_unreadable_effects);
+        super::escape_arguments::collect(
+            &commands,
+            cwd,
+            Some(project_root),
+            legacy,
+            has_unreadable_effects,
+        );
     }
     if has_unreadable_effects {
         return vec![parse_failed_ask(true)];
