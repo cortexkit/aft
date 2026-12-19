@@ -430,19 +430,21 @@ export async function runHarnessControlSuite(root: string): Promise<HarnessContr
       );
     }
 
-    child.stdin.write('{"id":"1","command":"configure"}\n');
+    // The bash request is the one the stand-in must take and then die on; any
+    // other request would go on to the real binary, here the bun executable.
+    child.stdin.write('{"id":"1","command":"bash","params":{"command":"true"}}\n');
     await child.stdin.flush();
     const exitCode = await child.exited;
     const answered = await new Response(child.stdout).text();
     if (exitCode === 0 || answered.length > 0) {
       throw new Error(
-        `the transport-dead stand-in answered the request (exit ${exitCode}, ${answered.length} bytes), so the transport would report an outcome instead of leaving it undetermined`,
+        `the transport-dead stand-in answered the bash request (exit ${exitCode}, ${answered.length} bytes), so the transport would report an outcome instead of leaving it undetermined`,
       );
     }
     evidence.push({
       control: "dead-transport-stub-accepts-then-dies",
       expected: "pass",
-      observed: `accepted one request, then exited ${exitCode} without answering`,
+      observed: `accepted the bash request, then exited ${exitCode} without answering`,
       outcome: "passed",
     });
   }
