@@ -281,6 +281,9 @@ fn handle_pdf_media(id: &str, raw_bytes: Vec<u8>) -> Response {
         )
     }) {
         Ok(data) => data,
+        Err(_) if byte_size >= crate::response_finalize::MAX_RESULT_BYTES => {
+            return crate::response_finalize::pdf_too_large(id, byte_size);
+        }
         Err(reason) => return media_omitted_response(id, byte_size, reason),
     };
     let base64_bytes = data.len();

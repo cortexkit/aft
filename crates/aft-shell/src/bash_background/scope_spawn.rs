@@ -82,10 +82,9 @@ pub(super) fn spawn_detached_child(
             OsString::new()
         };
         let base_executable = PathBuf::from("/bin/sh");
-        let base_args = vec![
-            OsString::from("-c"),
-            payload.wrapper_text.clone(),
-            OsString::from("aft-payload-wrapper"),
+        // The wrapper text itself travels in the environment (set below), so
+        // the command line stays short in process listings.
+        let base_args = super::super::process::payload_wrapper_args(vec![
             shell_path.as_os_str().to_os_string(),
             payload.command_text.clone(),
             OsString::from(crate::sandbox_spawn::CHILD_EXIT_FD.to_string()),
@@ -98,7 +97,7 @@ pub(super) fn spawn_detached_child(
             #[cfg(target_os = "linux")]
             super::super::process::oom_priority_marker(spawn_plan.temp_dir(), &paths.io_dir)
                 .into_os_string(),
-        ];
+        ]);
         let (executable, args) = if let Some(scope) = scope {
             scope.argv(&base_executable, &base_args)
         } else {
@@ -115,6 +114,11 @@ pub(super) fn spawn_detached_child(
         child_command.current_dir(workdir);
         crate::agent_child_env::apply_to_command(&mut child_command, env);
         crate::sandbox_spawn::apply_sandbox_environment(spawn_plan, &mut child_command, env);
+        // After the plan's environment, which may clear everything set before.
+        child_command.env(
+            super::super::process::PAYLOAD_WRAPPER_ENV,
+            &payload.wrapper_text,
+        );
         let child = crate::sandbox_spawn::spawn_detached_for_plan(
             spawn_plan,
             &mut child_command,
