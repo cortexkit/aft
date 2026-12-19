@@ -33,15 +33,16 @@ const PLUGIN_ONLY_KEYS: &[&str] = &[
     "subc.client_reaper",
 ];
 
-// The Settings page serves the stack, so it also hides these whole groups:
-// `subc` holds the connection file that only plugins read, and every stack
-// session runs as one harness, so per-app overrides never apply there.
-const STACK_HIDDEN_GROUPS: &[&str] = &["subc", "harnesses"];
+// The Settings page serves the stack, so it also hides these settings that
+// only plugins act on: `subc` holds the connection file that only plugins
+// read, every stack session runs as one harness so per-app overrides never
+// apply there, and the persona alone picks a stack session's tools.
+const STACK_HIDDEN_SETTINGS: &[&str] = &["subc", "harnesses", "disabled_tools"];
 
 /// Hide settings the stack never reads. The daemon still validates their values,
 /// so a settings file shared with the plugins keeps loading.
 fn hide_plugin_settings(fields: &mut Value) {
-    for path in PLUGIN_ONLY_KEYS.iter().chain(STACK_HIDDEN_GROUPS) {
+    for path in PLUGIN_ONLY_KEYS.iter().chain(STACK_HIDDEN_SETTINGS) {
         let pointer = format!("/{}", path.replace('.', "/properties/"));
         if let Some(node) = fields.pointer_mut(&pointer) {
             node["x-ck-hidden"] = json!(true);

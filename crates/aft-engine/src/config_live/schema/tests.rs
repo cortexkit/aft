@@ -274,7 +274,7 @@ fn config_settings_editor_keeps_plugin_preferences() {
 fn config_settings_hides_plugin_only_settings_but_accepts_their_values() {
     let schema = validated();
     let declaration = settings_declaration();
-    for path in PLUGIN_ONLY_KEYS.iter().chain([&"subc", &"harnesses"]) {
+    for path in PLUGIN_ONLY_KEYS.iter().chain(STACK_HIDDEN_SETTINGS) {
         let pointer = format!("/properties/{}", path.replace('.', "/properties/"));
         for (name, served) in [
             ("declaration", &declaration),
@@ -303,10 +303,12 @@ fn config_settings_hides_plugin_only_settings_but_accepts_their_values() {
             "subagent_background": true, "detach_on_user_message": false
         },
         "subc": {"connection_file": "/mock/subc-connection.json", "client_reaper": false},
+        "disabled_tools": ["aft_delete", "aft_move", "read"],
         "harnesses": {"opencode": {
             "edit_mode": "hashline",
             "bash": {"subagent_background": false, "env": {"EXAMPLE": "example"}},
-            "pi": {"external_access_ask": false}
+            "pi": {"external_access_ask": false},
+            "disabled_tools": []
         }}
     });
     let context = ValidationContext::new("aft", None);
@@ -322,6 +324,7 @@ fn config_settings_hides_plugin_only_settings_but_accepts_their_values() {
         "/harnesses/opencode",
         "/pi",
         "/bridge",
+        "/disabled_tools",
     ] {
         assert_eq!(
             effective.pointer(pointer),
@@ -362,7 +365,7 @@ fn config_settings_visible_stack_settings_have_levels() {
     let schema = validated();
     let mut counts = [0; 3];
     walk(schema.normalized(), "", &mut counts);
-    assert_eq!(counts, [15, 78, 31]);
+    assert_eq!(counts, [15, 77, 31]);
 
     for (path, expected) in [
         ("indexes", "simple"),

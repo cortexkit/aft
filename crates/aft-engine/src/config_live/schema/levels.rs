@@ -77,7 +77,6 @@ fn approved_level(path: &str) -> Level {
         | "bash.rewrite"
         | "bash.runon_env"
         | "checker"
-        | "disabled_tools"
         | "edit_mode"
         | "experimental.lsp_ty"
         | "formatter"
