@@ -72,8 +72,8 @@ pub(super) fn too_large_for_data(
 }
 
 #[cfg(test)]
-pub(crate) use crate::context::call_context::active;
-pub(crate) use crate::context::call_context::enter;
+pub(crate) use aft_net::secret::call_context::active;
+pub(crate) use aft_net::secret::call_context::enter;
 
 pub(super) fn error_code(code: Option<&str>) -> String {
     let mut normalized = String::new();

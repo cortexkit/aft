@@ -243,7 +243,7 @@ mod tests {
                 // on a process-group listing to succeed at terminal publication.
                 let pgid = persistence::read_task_at(&task).unwrap().pgid.unwrap();
                 pty_listing_failure =
-                    Some(aft_base::process::group_listing_test::scoped_listing_failure(pgid));
+                    Some(aft_inspect::process::group_listing_test::scoped_listing_failure(pgid));
             }
             tasks.push((mode, task_id, task.paths.io_dir));
         }

@@ -1216,17 +1216,15 @@ assert open(sys.argv[2], 'rb').read() in open(paths[0], 'rb').read().replace(b'\
         } else {
             ctx.bash_background().detach();
             assert!(
-                crate::bash_background::process::is_process_alive(pid as u32),
+                aft_base::process_identity::is_process_alive(pid as u32),
                 "detach should leave the child alive but revoke its proxy"
             );
             assert!(
                 std::net::TcpStream::connect(address).is_err(),
                 "detach left listener alive while child was alive"
             );
-            assert!(crate::bash_background::process::is_process_alive(
-                pid as u32
-            ));
-            crate::bash_background::process::terminate_pgid(pid, None);
+            assert!(aft_base::process_identity::is_process_alive(pid as u32));
+            aft_inspect::process::terminate_pgid(pid, None);
         }
         assert!(
             std::net::TcpStream::connect(address).is_err(),
