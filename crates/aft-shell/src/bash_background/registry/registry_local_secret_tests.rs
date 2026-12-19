@@ -251,6 +251,21 @@ fn local_proxy_failed_pty_setup_rolls_back_registered_resources() {
             .unwrap()
             .join("aft");
     assert!(launcher.is_file());
+    // macOS assesses a freshly linked binary on its first exec, which can take
+    // longer than the 5-second proxy readiness wait. This test is about
+    // rollback after PTY setup fails, so launch once first to pay that cost
+    // outside the timed wait.
+    {
+        use crate::process_spawn::CommandExt as _;
+        let warmed = std::process::Command::new(&launcher)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output_locked()
+            .unwrap();
+        assert!(warmed.status.success(), "{warmed:?}");
+    }
     let mut plan = SpawnPlan::launcher_for_test(profile, launcher).with_prepared_task(prepared);
     let _call = super::super::secrets::local_call_scope(Some(local_proxy_test_call()));
     super::super::secrets::prepare_local(&mut plan, &layout, &HashMap::new(), &root)
@@ -848,9 +863,18 @@ fn local_secret_listener_survives_background_reply_and_revokes_at_terminal_cance
         let job = registry.local_secret_job(&id).unwrap();
         #[cfg(windows)]
         let session = CallSession::with_job(identity, job.clone(), Program::Ssh).unwrap();
+        // Socket paths are limited to 104 bytes on macOS, and a deep default
+        // temp folder (hosted CI runners) leaves no room for the helper socket.
+        #[cfg(unix)]
+        let sockets =
+            tempfile::tempdir_in(crate::local_secret::helper::socket_parent()).unwrap();
+        #[cfg(unix)]
+        let socket_parent = sockets.path();
+        #[cfg(windows)]
+        let socket_parent = root.path();
         let bind = || {
             Listener::bind(
-                root.path(),
+                socket_parent,
                 Program::Ssh,
                 Arc::new(|_, _| Ok(())),
                 Arc::new(|_| Box::pin(async { Ok(()) })),

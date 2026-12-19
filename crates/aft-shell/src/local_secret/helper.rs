@@ -1182,7 +1182,7 @@ mod tests {
 
     #[test]
     fn helper_accepts_call_child_and_never_invokes_handler_for_outsider() {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(super::socket_parent()).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let listener = listener(root.path(), calls.clone(), Arc::new(|_, _| Ok(())));
         assert_eq!(
@@ -1214,7 +1214,7 @@ mod tests {
 
     #[test]
     fn helper_program_check_runs_before_handler_and_again_before_delivery() {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(super::socket_parent()).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let checks = Arc::new(AtomicUsize::new(0));
         let observed = checks.clone();
@@ -1254,7 +1254,7 @@ mod tests {
 
     #[test]
     fn helper_unarmed_and_revoked_connections_deliver_nothing() {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(super::socket_parent()).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let listener = listener(root.path(), calls.clone(), Arc::new(|_, _| Ok(())));
         let mut peer = spawn_peer(&listener, true, true);
@@ -1270,7 +1270,7 @@ mod tests {
 
     #[test]
     fn helper_leader_exit_removes_socket_without_a_connection() {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(super::socket_parent()).unwrap();
         let listener = listener(
             root.path(),
             Arc::new(AtomicUsize::new(0)),
@@ -1289,7 +1289,7 @@ mod tests {
 
     #[test]
     fn helper_setup_does_not_probe_ssh_or_change_plain_ls() {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(super::socket_parent()).unwrap();
         let listener = listener(
             root.path(),
             Arc::new(AtomicUsize::new(0)),
@@ -1332,7 +1332,7 @@ mod tests {
         // Carry invented sensitive bytes through real transport I/O, then cause
         // a logged handler refusal. Neither I/O nor diagnostics may print them.
         let payload = b"value-marker typed-text-marker sealed-bytes-marker private-key-marker";
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(super::socket_parent()).unwrap();
         let listener = Listener::bind(
             root.path(),
             Program::Sudo,

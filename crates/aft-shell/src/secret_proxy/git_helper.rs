@@ -270,13 +270,33 @@ mod tests {
             Program::Git,
         )
         .unwrap();
-        let mut probe = GitHelper::new(git, SpawnPlan::Unsandboxed).unwrap();
-        probe.environment = vec![
+        let environment: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![
             ("HOME".into(), root.path().into()),
             ("PATH".into(), "/usr/bin:/bin".into()),
             ("GIT_CONFIG_GLOBAL".into(), config.into()),
             ("GIT_CONFIG_SYSTEM".into(), "/dev/null".into()),
         ];
+        // On macOS /usr/bin/git is the xcrun shim. With a cold xcrun cache
+        // (fresh CI hosts), its first lookup can outlast the probe's 2-second
+        // limit, and a run killed at the limit never fills the cache, so every
+        // probe would time out. Run git once to completion in the probe's
+        // environment so the timed probes below measure AFT, not that lookup.
+        #[cfg(target_os = "macos")]
+        {
+            use crate::process_spawn::CommandExt as _;
+            let warmed = std::process::Command::new(git.path())
+                .env_clear()
+                .envs(environment.iter().cloned())
+                .arg("--version")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .output_locked()
+                .unwrap();
+            assert!(warmed.status.success(), "{warmed:?}");
+        }
+        let mut probe = GitHelper::new(git, SpawnPlan::Unsandboxed).unwrap();
+        probe.environment = environment;
         (probe, root)
     }
 
