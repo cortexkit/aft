@@ -12,8 +12,8 @@ use crate::access_policy::AccessOperation;
 use crate::bash_permissions::{
     arity,
     scan::{
-        parse_failed_ask, push_ask, push_external_path, resolve_on_disk, ReadExemption,
-        READ_ONLY_FILE_COMMANDS,
+        escape_arguments, parse_failed_ask, push_ask, push_external_path, resolve_on_disk,
+        ReadExemption, READ_ONLY_FILE_COMMANDS,
     },
     PermissionAsk, PermissionKind,
 };
@@ -28,6 +28,9 @@ pub(in crate::bash_permissions) fn permission_asks(
     let Ok((commands, has_unreadable_effects)) = scan_with_effects(source) else {
         return vec![parse_failed_ask(true)];
     };
+    if escape_arguments::active() {
+        super::escape_arguments::collect(&commands, cwd, legacy, has_unreadable_effects);
+    }
     if has_unreadable_effects {
         return vec![parse_failed_ask(true)];
     }
