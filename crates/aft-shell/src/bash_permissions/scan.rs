@@ -1713,6 +1713,17 @@ fn walk_shell_commands_with_effects(
         snapshot_unchanged: bool,
         // A possible failure after another command, not a missing snapshot folder.
         uncertain_cd_failure: bool,
+        // Reached only by a `cd` or `pushd` that may have failed. Guesses
+        // prefer other states: a literal `cd` most likely succeeds.
+        after_failed_cd: bool,
+    }
+    impl ShellState {
+        fn same_shell(&self, other: &Self) -> bool {
+            self.cwd == other.cwd
+                && self.options == other.options
+                && self.snapshot_unchanged == other.snapshot_unchanged
+                && self.uncertain_cd_failure == other.uncertain_cd_failure
+        }
     }
     /// Join two lists of guessed folders. When either side has no useful
     /// guess, neither has the join; a list that grows past a few folders is
@@ -1728,6 +1739,18 @@ fn walk_shell_commands_with_effects(
             }
         }
         (merged.len() <= 2 * MAX_CWD_PATHS).then_some(merged)
+    }
+    /// The folders of `states`, leaving out those only a failed `cd` reaches
+    /// unless every state is one.
+    fn likely_folders(states: &[ShellState]) -> Vec<PathBuf> {
+        let mut likely: Vec<PathBuf> = Vec::new();
+        let all_failed = states.iter().all(|state| state.after_failed_cd);
+        for state in states {
+            if (all_failed || !state.after_failed_cd) && !likely.contains(&state.cwd) {
+                likely.push(state.cwd.clone());
+            }
+        }
+        likely
     }
     #[derive(Clone)]
     enum Paths {
@@ -1751,6 +1774,7 @@ fn walk_shell_commands_with_effects(
                 },
                 snapshot_unchanged: true,
                 uncertain_cd_failure: false,
+                after_failed_cd: false,
             }])
         }
         fn is_empty(&self) -> bool {
@@ -1772,7 +1796,11 @@ fn walk_shell_commands_with_effects(
                     *options = options.join(state.options);
                     *guesses = merge_guesses(guesses.take(), Some(vec![state.cwd]));
                 }
-                Self::Known(paths) if !paths.contains(&state) => {
+                Self::Known(paths) => {
+                    if let Some(existing) = paths.iter_mut().find(|path| path.same_shell(&state)) {
+                        existing.after_failed_cd &= state.after_failed_cd;
+                        return;
+                    }
                     // Too many possible shell states make the set unknown; never discard
                     // just the extra folder and keep pretending the set is complete.
                     if paths.len() >= MAX_CWD_PATHS {
@@ -1844,21 +1872,20 @@ fn walk_shell_commands_with_effects(
             }
         }
         /// The folder a command starts in when every state agrees on it, and
-        /// otherwise the folders it may start in.
+        /// otherwise the folders it most likely starts in.
         fn command_cwd(&self) -> (Option<&Path>, Vec<PathBuf>) {
-            let cwd = match self {
-                Self::Known(states) => states
-                    .first()
-                    .filter(|first| states.iter().all(|state| state.cwd == first.cwd))
-                    .map(|state| state.cwd.as_path()),
-                Self::Unknown(..) => None,
-            };
-            let guesses = if cwd.is_some() {
-                Vec::new()
-            } else {
-                self.guesses().unwrap_or_default()
-            };
-            (cwd, guesses)
+            match self {
+                Self::Known(states) => {
+                    if let Some(first) = states
+                        .first()
+                        .filter(|first| states.iter().all(|state| state.cwd == first.cwd))
+                    {
+                        return (Some(first.cwd.as_path()), Vec::new());
+                    }
+                    (None, likely_folders(states))
+                }
+                Self::Unknown(_, guesses) => (None, guesses.clone().unwrap_or_default()),
+            }
         }
         fn invalidate_snapshot(mut self) -> Self {
             if let Self::Known(states) = &mut self {
@@ -1919,20 +1946,7 @@ fn walk_shell_commands_with_effects(
                     .first()
                     .is_some_and(|first| states.iter().any(|state| state.cwd != first.cwd));
                 if uncertain_failure && different_folders {
-                    // The uncertain failures stay where a `cd` to a folder
-                    // in the snapshot started; that `cd` most likely
-                    // succeeded, unless every state is such a failure.
-                    let likely: Vec<_> = states
-                        .iter()
-                        .filter(|state| !state.uncertain_cd_failure)
-                        .map(|state| state.cwd.clone())
-                        .collect();
-                    let guesses = if likely.is_empty() {
-                        states.iter().map(|state| state.cwd.clone()).collect()
-                    } else {
-                        likely
-                    };
-                    return Paths::Unknown(options, merge_guesses(Some(Vec::new()), Some(guesses)));
+                    return Paths::Unknown(options, Some(likely_folders(states)));
                 }
                 for state in states {
                     state.uncertain_cd_failure = false;
@@ -2234,6 +2248,7 @@ fn walk_shell_commands_with_effects(
                         options,
                         snapshot_unchanged,
                         uncertain_cd_failure: false,
+                        after_failed_cd: false,
                     });
                 } else {
                     let guesses = std::iter::once(target.path.clone())
@@ -2264,6 +2279,7 @@ fn walk_shell_commands_with_effects(
                     ) {
                         let mut unchanged = state.clone();
                         unchanged.uncertain_cd_failure |= !state.snapshot_unchanged;
+                        unchanged.after_failed_cd = true;
                         failure.insert(unchanged);
                     }
                 }
@@ -2583,9 +2599,10 @@ fn walk_shell_commands_with_effects(
                     Paths::Known(states) if states.len() == 1 => Some(states[0].cwd.as_path()),
                     _ => None,
                 };
-                let guesses = match cwd {
-                    Some(_) => Vec::new(),
-                    None => incoming.guesses().unwrap_or_default(),
+                let guesses = match (cwd, incoming.command_cwd()) {
+                    (Some(_), _) => Vec::new(),
+                    (None, (Some(cwd), _)) => vec![cwd.to_path_buf()],
+                    (None, (None, guesses)) => guesses,
                 };
                 (targets.on_command)(node, cwd, &guesses);
                 return Flow::either(incoming.invalidate_snapshot());
