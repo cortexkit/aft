@@ -696,9 +696,13 @@ async fn grants_stalled_restore_keeps_other_routes_and_cancel_live() {
         json!({"name":"read", "arguments":{}}),
     )
     .await;
-    let healthy = wire.reply(101, Duration::from_millis(300)).await;
+    // The stall is held until both replies are read, so these waits prove
+    // the route and the cancel answer while restoration is stuck. They are
+    // positive waits: a loaded CI runner took over 300 ms to answer
+    // (train post074zz48), so they get a generous budget.
+    let healthy = wire.reply(101, Duration::from_secs(10)).await;
     wire.send(FrameType::Cancel, 41, 100, json!({})).await;
-    let cancelled = wire.reply(100, Duration::from_millis(300)).await;
+    let cancelled = wire.reply(100, Duration::from_secs(10)).await;
     drop(stall);
     wire.stop().await;
     assert!(
