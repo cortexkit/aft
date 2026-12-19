@@ -344,7 +344,8 @@ impl BgTaskRegistry {
         }
     }
 
-    #[cfg(all(any(test, feature = "test-support"), unix))]
+    // Only the test bridge and dependent crates' tests read the address.
+    #[cfg(all(feature = "test-support", unix))]
     pub(crate) fn secret_proxy_address_for_test(
         &self,
         task_id: &str,

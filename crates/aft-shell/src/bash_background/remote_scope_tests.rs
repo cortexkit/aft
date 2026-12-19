@@ -1,5 +1,7 @@
 use super::*;
 
+// Only the Linux scope tests below persist scoped launches.
+#[cfg(target_os = "linux")]
 use super::super::fixture::persist_accepted_with_snapshot_scope;
 
 #[tokio::test]
