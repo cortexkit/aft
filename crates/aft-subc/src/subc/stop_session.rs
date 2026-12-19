@@ -512,6 +512,19 @@ async fn stop_shells_before_saved(
             &live,
         );
         schedule(&saved, &claimed);
+        // Held-task startup recovery adopts saved tasks into project
+        // registries in the background. One it adopted after the first pass
+        // looked at the live registries but before the saved pass checked them
+        // was skipped by both passes as belonging to the other. Look at the
+        // live registries, including any registered since, once more. A task
+        // adopted after this point was not live when the saved pass checked,
+        // so that pass recovered and is stopping it.
+        let live_now: Vec<_> = executor
+            .actor_contexts()
+            .iter()
+            .map(|ctx| ctx.bash_background().clone())
+            .collect();
+        schedule(&live_now, &HashSet::new());
         for task in uncertain {
             let _ = progress.send(Progress::Task(unconfirmed_task(&task, None)));
         }
@@ -1174,6 +1187,113 @@ mod tests {
         })
         .await
         .expect("saved discovery and its kill continue after returning the receipt");
+    }
+
+    /// Held-task startup recovery adopts a saved shell into an already
+    /// registered project registry exactly between the stop's live pass and
+    /// its saved pass: the saved pass then skips the task as live. The stop
+    /// must still stop it and report it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_session_stops_saved_shell_adopted_between_its_live_and_saved_passes() {
+        use crate::bash_background::persistence::read_task;
+        use crate::protocol::BgTaskStatus;
+        use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let storage = dir.path().join("storage");
+        let config = crate::config::Config {
+            project_root: Some(root.clone()),
+            storage_dir: Some(storage.clone()),
+            harness: Some(crate::harness::Harness::Runner),
+            experimental_bash_background: true,
+            ..Default::default()
+        };
+        let previous = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            config.clone(),
+        );
+        previous
+            .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+        let key = SessionKey::new("direct", "runner", "adopted-mid-stop");
+        let principal = AuthenticatedPrincipal::RouteBind {
+            trust: crate::sandbox_spawn::PrincipalTrust::FirstParty,
+            route_channel: 1,
+            route_epoch: 1,
+            project_root: root.clone(),
+            harness: key.harness.clone(),
+            session_id: key.session.clone(),
+            principal_id: Some(key.principal.clone()),
+        };
+        let request = serde_json::from_value(
+            json!({"id":"saved", "command":"bash", "session_id":key.session,
+            "params":{"command":"sleep 20", "description":"Saved shell", "background":true}}),
+        )
+        .unwrap();
+        let launched = crate::sandbox_spawn::with_authenticated_principal(principal, || {
+            crate::commands::bash::handle(&request, &previous)
+        });
+        assert!(launched.success, "{launched:?}");
+        let task = launched.data["task_id"].as_str().unwrap().to_owned();
+        let record = previous
+            .bash_background()
+            .task_json_path(&task, &key.session)
+            .unwrap();
+        let task_storage = crate::bash_background::task_storage_dir(&previous);
+        // The previous AFT process is gone; its command keeps running.
+        previous.bash_background().detach();
+
+        // Startup recovery has registered the project's actor but has not yet
+        // adopted the saved task when the stop looks at the live registries.
+        let executor = Arc::new(Executor::new());
+        let project = Arc::new(crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            config,
+        ));
+        executor.register_actor(ProjectRootId::from_path(&root).unwrap(), project.clone());
+        let adopting = project.bash_background().clone();
+        let harness = read_task(&record).unwrap().harness;
+        let (session, adopted_task) = (key.session.clone(), task.clone());
+        let reply = stop_shells_before_saved(
+            executor,
+            storage,
+            key.clone(),
+            crate::bash_background::persistence::unix_millis(),
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            Vec::new(),
+            StopWitnesses::default(),
+            move || {
+                // Startup recovery adopts the task between the two passes.
+                adopting
+                    .recover_watch_task(
+                        &task_storage,
+                        &session,
+                        &adopted_task,
+                        Some(&root),
+                        harness.as_deref(),
+                    )
+                    .unwrap();
+                assert!(adopting.task_registration_exists(&adopted_task));
+            },
+        )
+        .await;
+
+        let killed = read_task(&record).unwrap().status == BgTaskStatus::Killed;
+        if !killed {
+            let _ = project.bash_background().kill(&task, &key.session);
+        }
+        let item = reply
+            .items
+            .iter()
+            .find(|item| item.id.as_deref() == Some(task.as_str()));
+        assert_eq!(
+            item.map(|item| item.outcome.as_str()),
+            Some(outcomes::STOPPED),
+            "the stop must report the adopted task stopped: {:?}",
+            reply.items
+        );
+        assert!(killed, "the stop left the adopted task running");
     }
 
     #[test]
