@@ -79,7 +79,7 @@ SH
   done
   [[ "$output" == *'--lib subc:: -- --test-threads 4'* ]] || fail "${FUNCNAME[0]} library features"
   [[ "$output" == *'-p aft-subc --test health_status --features test-hooks'* ]] || fail "${FUNCNAME[0]} health harness"
-  [[ "$output" == *'-p agent-file-tools -p aft-base -p aft-db -p aft-edit -p aft-engine -p aft-github -p aft-index -p aft-inspect -p aft-shell -p aft-tools -p aft-subc --lib'* ]] || fail "${FUNCNAME[0]} library owners"
+  [[ "$output" == *'-p agent-file-tools -p aft-base -p aft-compress -p aft-db -p aft-edit -p aft-engine -p aft-github -p aft-index -p aft-inspect -p aft-net -p aft-shell -p aft-tools -p aft-subc --lib'* ]] || fail "${FUNCNAME[0]} library owners"
   output=$(PATH="$temp:$PATH" bash "$script" --plan --test-target integration --features test-timing-hooks 2>&1)
   [[ "$output" == *'--test integration --features test-hooks --features test-timing-hooks'* ]] || fail "${FUNCNAME[0]} integration hooks"
   rm -rf "$temp"
@@ -140,7 +140,7 @@ SH
     'crates/aft-subc/src/subc/route_bind.rs both' \
     'crates/aft-subc/src/subc/test_root_fixture.rs both' \
     'crates/aft-subc/Cargo.toml both' \
-    'crates/aft-base/src/config.rs both'; do
+    'crates/aft-base/src/config.rs both' 'crates/aft-compress/src/compress/mod.rs both' 'crates/aft-net/src/url_fetch.rs both'; do
     read -r path expected <<< "$row"
     output=$(CHANGED_LIBRARY_FILE="$path" PATH="$temp:$PATH" bash "$script" --plan 2>&1)
     if [[ "$expected" == consent || "$expected" == both ]]; then

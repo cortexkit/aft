@@ -21,10 +21,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "aft-base"
 version = "0.74.0"
 dependencies = [
- "aft-secret-rules",
  "aft-store",
- "async-compression",
- "base64 0.22.1",
  "blake3",
  "bytes",
  "cortexkit-paths",
@@ -34,25 +31,16 @@ dependencies = [
  "crossbeam-channel",
  "env_logger",
  "filetime",
- "flate2",
- "futures-util",
  "getrandom 0.3.4",
  "glob",
- "htmd",
- "http-body-util",
- "hyper",
- "hyper-util",
  "ignore",
  "jsonc-parser",
  "libc",
- "libproc",
  "log",
- "markup5ever_rcdom",
  "memchr",
  "parking_lot",
  "portable-pty",
  "rayon",
- "rcgen",
  "regex",
  "regex-automata",
  "reqwest",
@@ -74,16 +62,24 @@ dependencies = [
  "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "tokio",
- "tokio-rustls",
  "tokio-util",
- "toml",
- "tower-layer",
- "tower-service",
  "url",
  "vt100",
  "which",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "aft-compress"
+version = "0.74.0"
+dependencies = [
+ "aft-base",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]
@@ -152,12 +148,14 @@ name = "aft-engine"
 version = "0.74.0"
 dependencies = [
  "aft-base",
+ "aft-compress",
  "aft-db",
  "aft-edit",
  "aft-github",
  "aft-index",
  "aft-inspect",
  "aft-lsp-install",
+ "aft-net",
  "aft-parse",
  "aft-secret-rules",
  "aft-shell",
@@ -308,6 +306,7 @@ dependencies = [
  "aft-base",
  "aft-db",
  "aft-edit",
+ "aft-net",
  "aft-store",
  "apollo-parser",
  "base64 0.22.1",
@@ -346,8 +345,10 @@ name = "aft-index"
 version = "0.74.0"
 dependencies = [
  "aft-base",
+ "aft-compress",
  "aft-db",
  "aft-edit",
+ "aft-net",
  "aft-parse",
  "aft-secret-rules",
  "aft-store",
@@ -484,6 +485,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "aft-net"
+version = "0.74.0"
+dependencies = [
+ "aft-base",
+ "aft-secret-rules",
+ "async-compression",
+ "base64 0.22.1",
+ "bytes",
+ "flate2",
+ "futures-util",
+ "getrandom 0.3.4",
+ "htmd",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "libproc",
+ "log",
+ "markup5ever_rcdom",
+ "parking_lot",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subc-client-rs",
+ "subc-protocol",
+ "subc-transport",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tower-layer",
+ "tower-service",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "aft-parse"
 version = "0.74.0"
 dependencies = [
@@ -564,11 +605,13 @@ name = "aft-shell"
 version = "0.74.0"
 dependencies = [
  "aft-base",
+ "aft-compress",
  "aft-db",
  "aft-edit",
  "aft-github",
  "aft-index",
  "aft-inspect",
+ "aft-net",
  "aft-parse",
  "aft-secret-rules",
  "aft-store",
@@ -651,8 +694,12 @@ name = "aft-subc"
 version = "0.74.0"
 dependencies = [
  "aft-base",
+ "aft-compress",
  "aft-db",
  "aft-engine",
+ "aft-github",
+ "aft-inspect",
+ "aft-net",
  "aft-secret-rules",
  "aft-store",
  "aft-tokenizer",
@@ -740,8 +787,13 @@ name = "aft-tools"
 version = "0.74.0"
 dependencies = [
  "aft-base",
+ "aft-compress",
  "aft-db",
  "aft-engine",
+ "aft-github",
+ "aft-index",
+ "aft-inspect",
+ "aft-net",
  "aft-parse",
  "aft-secret-rules",
  "aft-store",
@@ -796,8 +848,13 @@ name = "agent-file-tools"
 version = "0.74.0"
 dependencies = [
  "aft-base",
+ "aft-compress",
  "aft-db",
  "aft-engine",
+ "aft-github",
+ "aft-index",
+ "aft-inspect",
+ "aft-net",
  "aft-parse",
  "aft-store",
  "aft-subc",

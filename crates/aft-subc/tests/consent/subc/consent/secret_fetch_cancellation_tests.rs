@@ -1,8 +1,8 @@
 //! Foreground executor cancellation must reach a real placeholder fetch.
 use super::*;
-use aft_engine::secret::transport::fake::{FakeClaustrum, Record, NONCE};
-use aft_engine::secret::{SecretVault, SubcSecretVault};
-use aft_engine::url_fetch::UrlFetchOptions;
+use aft_net::secret::transport::fake::{FakeClaustrum, Record, NONCE};
+use aft_net::secret::{SecretVault, SubcSecretVault};
+use aft_net::url_fetch::UrlFetchOptions;
 use std::sync::atomic::AtomicUsize;
 
 static FINISHED: AtomicUsize = AtomicUsize::new(0);
@@ -97,7 +97,7 @@ static PHONE: std::sync::LazyLock<StdMutex<Option<Arc<Phone>>>> =
 struct Restore;
 impl Drop for Restore {
     fn drop(&mut self) {
-        aft_engine::secret::consent::install_transport(None);
+        aft_net::secret::consent::install_transport(None);
         FETCH_ENV.lock().unwrap().take();
         if let Some(phone) = PHONE.lock().unwrap().take() {
             for index in 0..phone.requests.lock().unwrap().len() {
@@ -177,10 +177,10 @@ async fn foreground_fetch_cancel_with_two_pending_labels_withdraws_both_and_a_la
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foreground_fetch_cancel_during_tls_setup_never_hands_the_keyed_request_to_http() {
-    use aft_engine::secret::SecretVault;
+    use aft_net::secret::SecretVault;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let _consent_lock = CONSENT_TEST_LOCK.lock().await;
-    let _secret_lock = aft_engine::secret::consent::TEST_TRANSPORT_LOCK
+    let _secret_lock = aft_net::secret::consent::TEST_TRANSPORT_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     // The uncancelled control uses the same certificate and held handshake,
@@ -191,7 +191,7 @@ async fn foreground_fetch_cancel_during_tls_setup_never_hands_the_keyed_request_
         let daemon = FakeClaustrum::start();
         {
             let mut state = daemon.state.lock().unwrap();
-            state.pending_expires_at_ms = Some(aft_engine::secret::vault::now_ms() + 600_000);
+            state.pending_expires_at_ms = Some(aft_net::secret::vault::now_ms() + 600_000);
             state.once = true;
             state.record = Some(Record {
                 name: "first".into(),
@@ -201,7 +201,7 @@ async fn foreground_fetch_cancel_during_tls_setup_never_hands_the_keyed_request_
                 key: b"tls-stall-released-key-0123456789".to_vec(),
             });
         }
-        let transport = aft_engine::secret::transport::SubcSecretUseTransport::for_test(
+        let transport = aft_net::secret::transport::SubcSecretUseTransport::for_test(
             daemon.path.clone(),
             subc_protocol::BindIdentity::new("test", "session"),
             Duration::from_secs(2),
@@ -211,14 +211,14 @@ async fn foreground_fetch_cancel_during_tls_setup_never_hands_the_keyed_request_
             },
         );
         let vault = Arc::new(SubcSecretVault::new(Arc::new(transport)));
-        let scope = aft_engine::secret::SecretScope::from_stamp(f.head.scope.as_ref().unwrap());
-        let target = aft_engine::secret::ApiKeyTarget {
+        let scope = aft_net::secret::SecretScope::from_stamp(f.head.scope.as_ref().unwrap());
+        let target = aft_net::secret::ApiKeyTarget {
             scheme: "https".into(),
             host: "api.secret.test".into(),
             port: Some(443),
             path: "/v1/doc.md".into(),
         };
-        let aft_engine::secret::UseAnswer::ApprovalRequired(pending) =
+        let aft_net::secret::UseAnswer::ApprovalRequired(pending) =
             vault.use_secret(&scope, "first", &target)
         else {
             panic!("approval required")
@@ -337,7 +337,7 @@ async fn outline_slow_approval_after_reply_deadline_still_times_out() {
 
 async fn outline_with_slow_approval(after_reply_deadline: bool) {
     let _consent_lock = CONSENT_TEST_LOCK.lock().await;
-    let _secret_lock = aft_engine::secret::consent::TEST_TRANSPORT_LOCK
+    let _secret_lock = aft_net::secret::consent::TEST_TRANSPORT_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let f = fixture(FakeCingulate::up()).with_production_os_access_cap();
@@ -345,7 +345,7 @@ async fn outline_with_slow_approval(after_reply_deadline: bool) {
     let daemon = FakeClaustrum::start();
     {
         let mut state = daemon.state.lock().unwrap();
-        state.pending_expires_at_ms = Some(aft_engine::secret::vault::now_ms() + 600_000);
+        state.pending_expires_at_ms = Some(aft_net::secret::vault::now_ms() + 600_000);
         state.records.push(Record {
             name: "test".into(),
             host: "api.secret.test".into(),
@@ -354,7 +354,7 @@ async fn outline_with_slow_approval(after_reply_deadline: bool) {
             key: b"released-test-key-0000".to_vec(),
         });
     }
-    let transport = aft_engine::secret::transport::SubcSecretUseTransport::for_test(
+    let transport = aft_net::secret::transport::SubcSecretUseTransport::for_test(
         daemon.path.clone(),
         subc_protocol::BindIdentity::new("test", "session"),
         Duration::from_secs(2),
@@ -382,7 +382,7 @@ async fn outline_with_slow_approval(after_reply_deadline: bool) {
     // Subc reserves half of a short transport window for reply delivery. The
     // successful case needs room for work after the 5 s filesystem window.
     let transport_window_ms = if after_reply_deadline { 10_000 } else { 20_000 };
-    let reply_deadline_ms = aft_engine::secret::vault::now_ms() + transport_window_ms;
+    let reply_deadline_ms = aft_net::secret::vault::now_ms() + transport_window_ms;
     f.deadlines.lock().unwrap().insert(93, reply_deadline_ms);
     let url = format!(
         "https://api.secret.test:{}/v1/doc.md?key={{{{ck-secret:test}}}}",
@@ -400,14 +400,14 @@ async fn outline_with_slow_approval(after_reply_deadline: bool) {
     wait_for(|| phone.awaiting.load(Ordering::SeqCst) == 1).await;
     assert_eq!(sends.load(Ordering::SeqCst), 0);
     if after_reply_deadline {
-        let remaining = reply_deadline_ms.saturating_sub(aft_engine::secret::vault::now_ms());
+        let remaining = reply_deadline_ms.saturating_sub(aft_net::secret::vault::now_ms());
         tokio::time::sleep(Duration::from_millis(remaining + 50)).await;
-        assert!(aft_engine::secret::vault::now_ms() > reply_deadline_ms);
+        assert!(aft_net::secret::vault::now_ms() > reply_deadline_ms);
     } else {
         let original_io_deadline = phone.outline_io_deadline.lock().unwrap().unwrap();
         tokio::time::sleep_until(tokio::time::Instant::from_std(original_io_deadline)).await;
         assert!(Instant::now() >= original_io_deadline);
-        assert!(aft_engine::secret::vault::now_ms() < reply_deadline_ms - 1000);
+        assert!(aft_net::secret::vault::now_ms() < reply_deadline_ms - 1000);
     }
     let request = phone.requests.lock().unwrap()[0].clone();
     let item = &request["secret_use"]["items"][0];
@@ -457,7 +457,7 @@ async fn outline_with_slow_approval(after_reply_deadline: bool) {
 
 async fn held_foreground_fetch_late_allow(expire: bool) {
     let _consent_lock = CONSENT_TEST_LOCK.lock().await;
-    let _secret_lock = aft_engine::secret::consent::TEST_TRANSPORT_LOCK
+    let _secret_lock = aft_net::secret::consent::TEST_TRANSPORT_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let f = fixture(FakeCingulate::up());
@@ -465,7 +465,7 @@ async fn held_foreground_fetch_late_allow(expire: bool) {
     let _restore = Restore;
     let daemon = FakeClaustrum::start();
     daemon.state.lock().unwrap().pending_expires_at_ms =
-        Some(aft_engine::secret::vault::now_ms() + 600_000);
+        Some(aft_net::secret::vault::now_ms() + 600_000);
     for label in ["first", "second"] {
         daemon.state.lock().unwrap().records.push(Record {
             name: label.into(),
@@ -475,7 +475,7 @@ async fn held_foreground_fetch_late_allow(expire: bool) {
             key: format!("released-key-for-{label}-0000").into_bytes(),
         });
     }
-    let transport = aft_engine::secret::transport::SubcSecretUseTransport::for_test(
+    let transport = aft_net::secret::transport::SubcSecretUseTransport::for_test(
         daemon.path.clone(),
         subc_protocol::BindIdentity::new("test", "session"),
         Duration::from_secs(2),
@@ -496,7 +496,7 @@ async fn held_foreground_fetch_late_allow(expire: bool) {
         // Give the real call and the card holds more wall-clock time than
         // setup needs. Advance the fetch's clock past the reply deadline only
         // after both cards have IDs and are awaiting answers.
-        let deadline = aft_engine::secret::vault::now_ms() + window.as_millis() as u64;
+        let deadline = aft_net::secret::vault::now_ms() + window.as_millis() as u64;
         f.deadlines.lock().unwrap().insert(91, deadline);
     }
     *FETCH_ENV.lock().unwrap() = Some((
@@ -611,21 +611,21 @@ impl HeldVault {
 impl SecretVault for HeldVault {
     fn use_secret(
         &self,
-        _: &aft_engine::secret::SecretScope,
+        _: &aft_net::secret::SecretScope,
         _: &str,
-        _: &aft_engine::secret::ApiKeyTarget,
-    ) -> aft_engine::secret::UseAnswer {
+        _: &aft_net::secret::ApiKeyTarget,
+    ) -> aft_net::secret::UseAnswer {
         self.entered.store(true, Ordering::SeqCst);
         let mut released = self.released.lock().unwrap();
         while !*released {
             released = self.wake.wait(released).unwrap();
         }
-        aft_engine::secret::UseAnswer::Unavailable
+        aft_net::secret::UseAnswer::Unavailable
     }
     fn audit(
         &self,
         _: &secret_rules::audit::AuditRecordV1,
-    ) -> Result<(), aft_engine::secret::AuditError> {
+    ) -> Result<(), aft_net::secret::AuditError> {
         Ok(())
     }
     fn can_release_material(&self) -> bool {
@@ -697,7 +697,7 @@ async fn foreground_fetch_cancellation_does_not_wait_for_local_runtime_blocking_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foreground_fetch_refuses_non_query_locations_before_any_card_or_releasing_retry() {
     let _consent_lock = CONSENT_TEST_LOCK.lock().await;
-    let _secret_lock = aft_engine::secret::consent::TEST_TRANSPORT_LOCK
+    let _secret_lock = aft_net::secret::consent::TEST_TRANSPORT_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for covered in [false, true] {
@@ -706,7 +706,7 @@ async fn foreground_fetch_refuses_non_query_locations_before_any_card_or_releasi
         let daemon = FakeClaustrum::start();
         {
             let mut state = daemon.state.lock().unwrap();
-            state.pending_expires_at_ms = Some(aft_engine::secret::vault::now_ms() + 600_000);
+            state.pending_expires_at_ms = Some(aft_net::secret::vault::now_ms() + 600_000);
             state.record = Some(Record {
                 name: "first".into(),
                 host: "api.secret.test".into(),
@@ -715,7 +715,7 @@ async fn foreground_fetch_refuses_non_query_locations_before_any_card_or_releasi
                 key: b"must-never-leave-fetch-0123456789".to_vec(),
             });
         }
-        let transport = aft_engine::secret::transport::SubcSecretUseTransport::for_test(
+        let transport = aft_net::secret::transport::SubcSecretUseTransport::for_test(
             daemon.path.clone(),
             subc_protocol::BindIdentity::new("test", "session"),
             Duration::from_secs(2),
@@ -726,13 +726,13 @@ async fn foreground_fetch_refuses_non_query_locations_before_any_card_or_releasi
         );
         let vault = Arc::new(SubcSecretVault::new(Arc::new(transport)));
         if covered {
-            let scope = aft_engine::secret::SecretScope::from_stamp(f.head.scope.as_ref().unwrap());
+            let scope = aft_net::secret::SecretScope::from_stamp(f.head.scope.as_ref().unwrap());
             let ask = vault.clone();
             let answer = tokio::task::spawn_blocking(move || {
                 ask.use_secret(
                     &scope,
                     "first",
-                    &aft_engine::secret::ApiKeyTarget {
+                    &aft_net::secret::ApiKeyTarget {
                         scheme: "https".into(),
                         host: "api.secret.test".into(),
                         port: Some(443),
@@ -742,7 +742,7 @@ async fn foreground_fetch_refuses_non_query_locations_before_any_card_or_releasi
             })
             .await
             .unwrap();
-            let aft_engine::secret::UseAnswer::ApprovalRequired(pending) = answer else {
+            let aft_net::secret::UseAnswer::ApprovalRequired(pending) = answer else {
                 panic!("setup needs one real vault statement")
             };
             daemon

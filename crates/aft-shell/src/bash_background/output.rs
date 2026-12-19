@@ -1,4 +1,4 @@
-use crate::compress::generic::{ceil_char_boundary, floor_char_boundary};
+use aft_base::text_boundary::{ceil_char_boundary, floor_char_boundary};
 
 pub const FINAL_OUTPUT_CAP_BYTES: usize = 16 * 1024;
 // Reserve room for `\nshown N of M lines (cap)` in the status preview.
@@ -1438,7 +1438,7 @@ mod tests {
     fn cargo_show_output_failure_leads_capped_bash_previews() {
         use crate::compress::{compress_with_registry_exit_code, toml_filter::FilterRegistry};
 
-        let input = include_str!("../../../aft-base/tests/fixtures/cargo_test_show_output.txt")
+        let input = include_str!("../../../aft-compress/tests/fixtures/cargo_test_show_output.txt")
             .replace("{SUCCESS_OUTPUT}", &"family inventory row\n".repeat(1200))
             .replace(
                 "{EVENTS}",
@@ -1479,7 +1479,8 @@ mod tests {
     fn cargo_grouped_panic_reason_survives_notice_cap_with_long_failure_list() {
         use crate::compress::{compress_with_registry_exit_code, toml_filter::FilterRegistry};
 
-        let capture = include_str!("../../../aft-base/tests/fixtures/cargo_test_ckdesk_dacl.txt");
+        let capture =
+            include_str!("../../../aft-compress/tests/fixtures/cargo_test_ckdesk_dacl.txt");
         let other_names: String = (0..34)
             .map(|index| {
                 format!(

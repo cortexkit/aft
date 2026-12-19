@@ -9,10 +9,10 @@ use aft::commands::callgraph_store_adapter::{
     StoreImpactCaller, StoreImpactResult,
 };
 use aft::list_envelope::{ListEnvelope, Reason, Total, Unit};
-use aft::list_surfaces::find_surface;
 use aft::ndjson_text::build_ndjson_text;
 use aft::protocol::Response;
 use aft::subc_format::{format_response_with_context, FormatContext};
+use aft_index::list_surfaces::find_surface;
 use serde_json::{json, Value};
 
 fn load_golden(name: &str) -> String {

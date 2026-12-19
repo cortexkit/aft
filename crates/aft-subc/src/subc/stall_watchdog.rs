@@ -2109,8 +2109,7 @@ mod tests {
         let recent = write(2, "stderr", now);
         let unknown = write(3, "profiler", old);
         let active = write(4, "stderr", old);
-        let child =
-            crate::bash_background::process::ProcessIdentity::of(std::process::id()).unwrap();
+        let child = aft_base::process_identity::ProcessIdentity::of(std::process::id()).unwrap();
         let active_marker = mark(
             4,
             ArtifactOwner {
