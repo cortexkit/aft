@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "readiness",
+  "fixtures": ["harness-goldens"],
+  "note": "Adds call-ledger and step-key queue timings and a slow abandoned-probe log line. No change to search routing, scoring, or result order."
+}

@@ -1,9 +1,8 @@
+use super::warning_discovery::{Discovery, DiscoverySlot};
 use super::{
-    detect_missing_tools_for_languages, signal_configure_deferred_walk_start_for_test,
-    ConfigureWarningWork, FileServerSelection, InstallerSnapshot, LspWarningCandidates,
-    WarningBoundary,
+    detect_missing_tools_for_languages, ConfigureWarningWork, InstallerSnapshot,
+    LspWarningCandidates, WarningBoundary,
 };
-use crate::parser::detect_language;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -25,8 +24,9 @@ pub(super) fn is_inflight(snapshot: &InstallerSnapshot, root: &Path, binary: &st
 impl ConfigureWarningWork {
     // Per-call observers let tests supersede a worker at real work boundaries;
     // production supplies a no-op observer rather than a process-wide delay.
-    pub(super) fn run_with_follow_up(
+    pub(super) fn run_with_discovery(
         self,
+        discovery: Option<Arc<DiscoverySlot>>,
         mut boundary: impl FnMut(WarningBoundary),
     ) -> Option<HeldWarnings> {
         let current = || self.is_current();
@@ -34,30 +34,16 @@ impl ConfigureWarningWork {
         if !current() {
             return None;
         }
-        boundary(WarningBoundary::Walking);
-        signal_configure_deferred_walk_start_for_test();
-        let mut languages = HashSet::new();
-        let mut lsp = LspWarningCandidates::default();
-        {
-            let project_root = self.config.project_root.as_deref();
-            let mut selection = FileServerSelection::new(&self.config);
-            self.visit_source_paths(
-                |path| {
-                    if let Some(language) = detect_language(path) {
-                        languages.insert(language);
-                    }
-                    lsp.observe(path, project_root, selection.for_file(path));
-                },
-                #[cfg(test)]
-                &mut boundary,
-            );
-        }
+        let discovery = match discovery {
+            Some(slot) => slot.get(&self, &mut boundary)?,
+            None => Arc::new(Discovery::collect(&self, &mut boundary)),
+        };
         boundary(WarningBoundary::Tools);
         if !current() {
             return None;
         }
         boundary(WarningBoundary::ParsingTools);
-        let mut warnings = detect_missing_tools_for_languages(&languages, &self.config)
+        let mut warnings = detect_missing_tools_for_languages(&discovery.languages, &self.config)
             .into_iter()
             .map(|warning| json!(warning))
             .collect::<Vec<_>>();
@@ -73,7 +59,10 @@ impl ConfigureWarningWork {
         }
         boundary(WarningBoundary::ResolvingLsp);
         let mut held = HashMap::new();
-        for warning in lsp.warnings_matching(&self.config, &snapshot, false, |_| true) {
+        for warning in discovery
+            .lsp
+            .warnings_matching(&self.config, &snapshot, false, |_| true)
+        {
             let binary = binary(&warning);
             if is_inflight(&snapshot, &self.installer_root, binary) {
                 held.insert(binary.to_owned(), warning);
@@ -88,7 +77,7 @@ impl ConfigureWarningWork {
             return None;
         }
         self.send(warnings).ok()?;
-        (!held.is_empty()).then_some(HeldWarnings::new(self, lsp, held))
+        (!held.is_empty()).then(|| HeldWarnings::new(self, &discovery.lsp, held))
     }
 
     fn send(&self, warnings: Vec<Value>) -> Result<(), ()> {
@@ -110,15 +99,23 @@ pub(super) struct HeldWarnings {
 impl HeldWarnings {
     fn new(
         work: ConfigureWarningWork,
-        mut candidates: LspWarningCandidates,
+        candidates: &LspWarningCandidates,
         pending: HashMap<String, Value>,
     ) -> Self {
-        candidates
-            .builtins
-            .retain(|(_, binary), _| pending.contains_key(binary));
-        candidates
-            .custom
-            .retain(|(_, binary), _| pending.contains_key(binary));
+        let candidates = LspWarningCandidates {
+            builtins: candidates
+                .builtins
+                .iter()
+                .filter(|((_, binary), _)| pending.contains_key(binary))
+                .map(|(key, workspaces)| (key.clone(), workspaces.clone()))
+                .collect(),
+            custom: candidates
+                .custom
+                .iter()
+                .filter(|((_, binary), _)| pending.contains_key(binary))
+                .map(|(key, server)| (key.clone(), server.clone()))
+                .collect(),
+        };
         Self {
             work,
             candidates: Arc::new(candidates),
@@ -263,7 +260,7 @@ mod tests {
                 .map(|warning| (binary(&warning).to_owned(), warning))
                 .collect();
             assert!(pending.contains_key("texlab"));
-            let held = HeldWarnings::new(work, candidates, pending);
+            let held = HeldWarnings::new(work, &candidates, pending);
             let route = app.lsp_install_warning_route(root, None);
 
             if disable_server {

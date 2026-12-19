@@ -401,6 +401,15 @@ impl WatcherCounters {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// A cheap stamp for work derived from the files and markers under a root.
+    #[doc(hidden)]
+    pub fn file_observation_stamp(&self) -> (u64, u64) {
+        (
+            self.invalidating_events_total.load(Ordering::Relaxed),
+            self.overflows_total.load(Ordering::Relaxed),
+        )
+    }
+
     #[doc(hidden)]
     pub fn note_paths_after_gitignore(&self, count: usize) {
         let count = count as u64;

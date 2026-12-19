@@ -644,6 +644,73 @@ fn bash_posix_spawn_fallback_session_fds_and_health() {
     );
 }
 
+/// Process listings (`ps`, `pgrep -f`) print each process's command line. The
+/// wrapper shell's line must carry a short loader and its arguments, never the
+/// wrapper script itself, and the variable that carries the script must not
+/// reach the user's command.
+#[test]
+fn bash_wrapper_command_line_is_short_and_omits_wrapper_script() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    let ready = dir.path().join("ready");
+    let command = format!(
+        "printf '%s' \"${{{}-absent}}\" > seen; : > '{}'; sleep 60",
+        super::super::process::PAYLOAD_WRAPPER_ENV,
+        ready.display()
+    );
+    let id = spawn(&registry, dir.path(), &command, false);
+    let start = Instant::now();
+    while !ready.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "command did not start"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let wrapper = match &registry.task(&id).unwrap().lock_state().unwrap().runtime {
+        TaskRuntime::Piped(Some(child)) => child.id(),
+        _ => panic!("running pipe child missing"),
+    };
+    #[cfg(target_os = "linux")]
+    let command_line =
+        String::from_utf8_lossy(&std::fs::read(format!("/proc/{wrapper}/cmdline")).unwrap())
+            .replace('\0', " ");
+    #[cfg(not(target_os = "linux"))]
+    let command_line = String::from_utf8_lossy(
+        &std::process::Command::new("/bin/ps")
+            .args(["-ww", "-o", "command=", "-p", &wrapper.to_string()])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .into_owned();
+    registry.kill(&id, "spawn-contract").unwrap();
+    wait_done(&registry, &id);
+    assert!(
+        command_line.contains(super::super::process::PAYLOAD_WRAPPER_NAME)
+            && command_line.contains("sleep 60"),
+        "not the wrapper's command line: {command_line}"
+    );
+    let script = std::str::from_utf8(super::super::process::PAYLOAD_WRAPPER).unwrap();
+    assert!(
+        !command_line.contains("run_captured_pipeline")
+            && !script
+                .lines()
+                .any(|line| line.len() > 20 && command_line.contains(line)),
+        "wrapper script is in the command line: {command_line}"
+    );
+    // The script alone is several kilobytes; the arguments stay well under 1 KB.
+    assert!(
+        command_line.len() < 1024 + command.len(),
+        "wrapper command line is {} bytes: {command_line}",
+        command_line.len()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("seen")).unwrap(),
+        "absent"
+    );
+}
+
 fn assert_grandchild_killed(action: &str, fallback: bool) {
     let dir = tempfile::tempdir().unwrap();
     let registry = BgTaskRegistry::default();

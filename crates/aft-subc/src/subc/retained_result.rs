@@ -245,6 +245,34 @@ pub(super) fn oversized_match_action(source: &[u8]) -> Option<String> {
     super::result_body::oversized_match_rows_action(&rows)
 }
 
+pub(super) fn pdf_attachment_size(source: &[u8]) -> Option<usize> {
+    let snapshot: Snapshot = serde_json::from_slice(source).ok()?;
+    let attachments = snapshot
+        .fields
+        .iter()
+        .find(|(key, _)| key == "attachments")
+        .map(|(_, raw)| raw)?;
+    let parts = serde_json::from_str::<Vec<&RawValue>>(attachments.get()).ok()?;
+    parts.into_iter().find_map(|part| {
+        let fields =
+            serde_json::from_str::<std::collections::BTreeMap<String, &RawValue>>(part.get())
+                .ok()?;
+        let text = |key| {
+            fields
+                .get(key)
+                .and_then(|value| serde_json::from_str::<String>(value.get()).ok())
+        };
+        if text("kind").as_deref() != Some("pdf")
+            && text("mime").as_deref() != Some("application/pdf")
+        {
+            return None;
+        }
+        fields
+            .get("bytes")
+            .and_then(|value| serde_json::from_str::<usize>(value.get()).ok())
+    })
+}
+
 impl Snapshot {
     fn field<'a>(&'a self, key: &str, text: &'a RawValue) -> Option<&'a RawValue> {
         self.fields
