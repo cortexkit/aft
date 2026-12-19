@@ -95,9 +95,11 @@ fn reads_only_urls(arguments: &Value) -> bool {
         }
     }
     !locations.is_empty()
-        && locations
-            .iter()
-            .all(|location| location.as_str().is_some_and(crate::url_fetch::is_http_url))
+        && locations.iter().all(|location| {
+            location
+                .as_str()
+                .is_some_and(aft_base::url_fetch::is_http_url)
+        })
 }
 
 #[cfg(test)]

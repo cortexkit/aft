@@ -735,7 +735,7 @@ fn bench_full_pass_against_revocation_walk() {
             )
             .unwrap();
         }
-        let mut authority = |label: &str, index: usize, at: i64| {
+        let authority = |label: &str, index: usize, at: i64| {
             let id = incarnation(label, index);
             tx.execute(
                 "INSERT INTO gh_speech_authorities(incarnation,minting_run,harness,session_id,task_id,record_json,record_digest,phase)

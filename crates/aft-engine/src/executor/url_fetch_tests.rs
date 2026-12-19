@@ -303,8 +303,16 @@ fn ordinary_work_runs_while_url_fetches_hold_their_maximum() {
     );
     assert!(reply_within(ledger, within, "call-ledger job beside fetches").success);
 
-    for (pending, release) in fetches {
-        release.send(()).unwrap();
+    // Release every fetch before waiting: only one runs at a time here, and
+    // the scheduler picks which root's fetch goes next.
+    let pending: Vec<_> = fetches
+        .into_iter()
+        .map(|(pending, release)| {
+            release.send(()).unwrap();
+            pending
+        })
+        .collect();
+    for pending in pending {
         assert!(reply_within(pending, WAIT, "slow fetch").success);
     }
 }
