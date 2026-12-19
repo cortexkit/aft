@@ -820,6 +820,7 @@ impl BgTaskRegistry {
             .lock()
             .map_err(|_| "background watchdog lock poisoned")?
             .insert(task_id.clone(), Arc::clone(&task));
+        super::super::hard_kill_timer::arm(self, &task);
         // Admission is now represented by the registered task, not this lock.
         // A kill while startup is paused must let another background call start.
         drop(_admission);
@@ -1363,6 +1364,7 @@ impl BgTaskRegistry {
             .lock()
             .map_err(|_| "background watchdog lock poisoned")?
             .insert(task_id.clone(), Arc::clone(&task));
+        super::super::hard_kill_timer::arm(self, &task);
 
         drop(_admission);
         if defer_bootstrap {

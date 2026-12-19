@@ -805,6 +805,34 @@ pub fn too_large(id: &str, size: usize, action: &str) -> Response {
     Response::error(id, "response_too_large", message)
 }
 
+const PDF_RENDER_RECOVERY: &str =
+    "Render its pages to images (for example with pdftoppm or PDFKit) and read those.";
+
+/// Explain that a route with text and image content blocks cannot deliver a PDF.
+pub fn pdf_not_shown(id: &str, byte_size: usize) -> Response {
+    Response::success(
+        id,
+        serde_json::json!({
+            "attachments": [],
+            "content": format!("PDF not shown: this chat can't receive PDF attachments. {PDF_RENDER_RECOVERY}"),
+            "complete": false,
+            "byte_size": byte_size,
+        }),
+    )
+}
+
+pub fn pdf_too_large_message(byte_size: usize) -> String {
+    format!(
+        "PDF not shown: it is too large to send ({:.1} MiB, limit 3 MiB). {PDF_RENDER_RECOVERY}",
+        byte_size as f64 / (1024.0 * 1024.0)
+    )
+}
+
+/// Refuse an oversized PDF with recovery that works for a document rather than text.
+pub fn pdf_too_large(id: &str, byte_size: usize) -> Response {
+    Response::error(id, "response_too_large", pdf_too_large_message(byte_size))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
