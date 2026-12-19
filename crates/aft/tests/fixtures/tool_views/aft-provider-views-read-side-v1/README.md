@@ -15,7 +15,7 @@ test resolver, then run through AFT's native handler. Every display write
 passes through the production `Outbox`, so each saved frame is the exact
 `display.write` request AFT sends. The recorder evaluates each case's row
 and page with occipital-lang and checks the row's title, second part and
-right end (62 evaluations). File contents are synthetic, and the
+right end (64 evaluations). File contents are synthetic, and the
 temporary project root is written as `<fixture-root>` in replies.
 
 ## Layout
@@ -34,4 +34,4 @@ between recordings.
 
 ## Cases
 
-`read-file`, `read-lines`, `read-one-line`, `read-picture`, `read-folder`, `read-not-found`, `read-not-allowed`, `read-failed`, `read-issue`, `read-pull-request`, `grep-matches`, `grep-no-matches`, `search-results`, `search-no-results`, `glob-files`, `glob-no-files`, `outline-file`, `outline-folder`, `outline-not-found`, `zoom-symbols`, `bash-status-running`, `bash-status-exit-0`, `bash-status-exit-101`, `bash-status-stopped`, `bash-status-not-found`, `bash-watch-exit-0`, `bash-watch-still-running`, `bash-watch-timed-out`, `bash-kill-stopped`, `bash-kill-already-finished`, `bash-kill-not-stopped`
+`read-file`, `read-lines`, `read-one-line`, `read-picture`, `read-folder`, `read-not-found`, `read-not-allowed`, `read-failed`, `read-issue`, `read-pull-request`, `grep-matches`, `grep-no-matches`, `search-results`, `search-no-results`, `glob-files`, `glob-no-files`, `outline-file`, `outline-folder`, `outline-files`, `outline-not-found`, `zoom-symbols`, `bash-status-running`, `bash-status-exit-0`, `bash-status-exit-101`, `bash-status-stopped`, `bash-status-not-found`, `bash-watch-exit-0`, `bash-watch-still-running`, `bash-watch-timed-out`, `bash-kill-stopped`, `bash-kill-already-finished`, `bash-kill-not-stopped`

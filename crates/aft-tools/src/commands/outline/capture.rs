@@ -698,15 +698,7 @@ pub(super) fn files_rows(
         for row in rows {
             match *row {
                 OutlineTableRow::File(id) => {
-                    let group = page.groups.partition_point(|(_, files, _)| files.end <= id);
-                    let Some((index, files, _)) = page.groups.get(group) else {
-                        continue;
-                    };
-                    if !files.contains(&id) {
-                        continue;
-                    }
                     let entry = &entries[id];
-                    let label = project_label(page.root.as_deref(), &entry.absolute_path);
                     let status = if entry.parse_failed {
                         "error"
                     } else if entry.recovery.is_some()
@@ -721,7 +713,26 @@ pub(super) fn files_rows(
                     } else {
                         "shown"
                     };
-                    page.start_file(*index, label, status);
+                    let group = page.groups.partition_point(|(_, files, _)| files.end <= id);
+                    let index = page
+                        .groups
+                        .get(group)
+                        .filter(|(_, files, _)| files.contains(&id))
+                        .map(|(index, _, _)| *index);
+                    let Some(index) = index else {
+                        // The detail budget had no room for this file's target,
+                        // so the detail leaves the file out. The row still
+                        // counts it, and a file with a gap still makes the
+                        // outline incomplete, so the row reads the same at
+                        // every detail budget.
+                        page.file_count += 1;
+                        if status != "shown" {
+                            page.incomplete = true;
+                        }
+                        continue;
+                    };
+                    let label = project_label(page.root.as_deref(), &entry.absolute_path);
+                    page.start_file(index, label, status);
                     page.accept_file(true);
                 }
                 OutlineTableRow::Rollup(id) => {
@@ -787,5 +798,43 @@ mod tests {
                 ]}
             ]})
         );
+    }
+
+    #[test]
+    fn outline_files_mode_counts_listed_files_without_detail_room() {
+        // A call under a served view pin publishes no detail, so its detail
+        // limit is zero. The row's file count must still be every file the
+        // reply listed, the same as when the detail has room.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/alpha.rs"), "fn alpha() {}\n").unwrap();
+        std::fs::write(root.join("src/beta.rs"), "fn beta() {}\n").unwrap();
+        std::fs::write(root.join("src/notes.txt"), "notes\n").unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        let request = serde_json::from_value(json!({
+            "id":"outline-files-no-detail", "command":"outline",
+            "directory":root.join("src"), "files":true,
+        }))
+        .unwrap();
+        let mut counts = Vec::new();
+        for limit in [0, 4096] {
+            let slot = crate::capture::Slot::new(limit);
+            let _active = crate::capture::enter(Some(slot.clone()));
+            let response = super::super::handle_outline(&request, &ctx);
+            assert!(response.success, "{response:?}");
+            let Some(Facts::Outline(facts)) = slot.take() else {
+                panic!("missing outline facts")
+            };
+            counts.push((facts.file_count, facts.complete));
+        }
+        assert_eq!(counts[0].0, 3, "{counts:?}");
+        assert_eq!(counts[0], counts[1], "{counts:?}");
     }
 }

@@ -6,6 +6,6 @@ export const exact = (view.completion.totalNames ?? view.record.totalNames)
 
 export const names = exact ?? (view.completion.totalNamesLowerBound ?? view.record.totalNamesLowerBound)
 
-export const ended = names == 0 ? $W{no_files} : names == null ? null : FormatNumber(names, 0, true) + (exact == null ? $W{at_least} : "") + " " + (names == 1 && exact != null ? $W{file} : $W{files})
+export const ended = exact == 0 ? $W{no_files} : names == null ? null : FormatNumber(names, 0, true) + (exact == null ? $W{at_least} : "") + " " + (names == 1 && exact != null ? $W{file} : $W{files})
 
 export const warn = false

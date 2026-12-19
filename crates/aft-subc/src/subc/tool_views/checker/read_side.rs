@@ -188,6 +188,17 @@ pub(super) fn expected_rows(name: &str) -> Vec<Value> {
                     None,
                     Some("No matches"),
                 ),
+                // A search AFT stopped short of has found nothing yet; that is
+                // not proof nothing matches.
+                case(
+                    json!({"pattern":"needle"}),
+                    ok(
+                        json!({"pattern":"needle","folder":".","shownFiles":0,"shownHits":0,"totalFilesLowerBound":0,"totalHitsLowerBound":0,"coverage":"incomplete"}),
+                    ),
+                    "needle",
+                    None,
+                    Some("0+ matches in 0+ files"),
+                ),
                 case(
                     input.clone(),
                     error("invalid_pattern"),
@@ -237,6 +248,15 @@ pub(super) fn expected_rows(name: &str) -> Vec<Value> {
                     None,
                     Some("No results"),
                 ),
+                case(
+                    json!({"query":"never_present_needle","path":"src"}),
+                    ok(
+                        json!({"query":"never_present_needle","folder":"src","shownResults":0,"shownFiles":0,"totalResultsLowerBound":0,"totalFilesLowerBound":0,"coverage":"incomplete"}),
+                    ),
+                    "never_present_needle",
+                    Some("src"),
+                    Some("0+ results"),
+                ),
                 running(input, "how are retries bounded", None),
             ]
         }
@@ -279,6 +299,15 @@ pub(super) fn expected_rows(name: &str) -> Vec<Value> {
                     None,
                     Some("No files"),
                 ),
+                case(
+                    input.clone(),
+                    ok(
+                        json!({"pattern":"**/*.rs","folder":".","shownNames":0,"totalNamesLowerBound":0,"coverage":"incomplete"}),
+                    ),
+                    "**/*.rs",
+                    None,
+                    Some("0+ files"),
+                ),
                 running(input, "**/*.rs", None),
             ]
         }
@@ -300,6 +329,16 @@ pub(super) fn expected_rows(name: &str) -> Vec<Value> {
                 "src",
                 Some("crates/aft"),
                 Some("12 files"),
+            ),
+            // A file listing counts files, even when it lists only one.
+            case(
+                json!({"target":"src","files":true}),
+                ok(
+                    json!({"path":"src","targetCount":1,"symbolCount":0,"fileCount":1,"coverage":"complete"}),
+                ),
+                "src",
+                Some(""),
+                Some("1 file"),
             ),
             case(
                 json!({"target":"https://example.com/docs/guide.md"}),

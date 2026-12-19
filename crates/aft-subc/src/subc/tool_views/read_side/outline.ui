@@ -16,7 +16,7 @@ export const files = (view.completion.fileCount ?? view.record.fileCount)
 
 export const lower = (view.completion.coverage ?? view.record.coverage) == "incomplete"
 
-export const folder = (view.completion.folder ?? view.record.folder) == true || (files != null && files > 1)
+export const folder = input.files == true || (view.completion.folder ?? view.record.folder) == true || (files != null && files > 1)
 
 export const fileCount = FormatNumber(files ?? 0, 0, true) + (lower ? $W{at_least} : "") + " " + (files == 1 && !lower ? $W{file} : $W{files})
 

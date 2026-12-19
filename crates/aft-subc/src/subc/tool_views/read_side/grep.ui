@@ -14,6 +14,6 @@ export const hitCount = FormatNumber(hits ?? 0, 0, true) + (hitsExact == null ? 
 
 export const fileCount = FormatNumber(files ?? 0, 0, true) + (filesExact == null ? $W{at_least} : "") + " " + (files == 1 && filesExact != null ? $W{file} : $W{files})
 
-export const ended = hits == 0 ? $W{no_matches} : hits == null ? null : files == null ? hitCount : hitCount + " " + $W{in} + " " + fileCount
+export const ended = hitsExact == 0 ? $W{no_matches} : hits == null ? null : files == null ? hitCount : hitCount + " " + $W{in} + " " + fileCount
 
 export const warn = false

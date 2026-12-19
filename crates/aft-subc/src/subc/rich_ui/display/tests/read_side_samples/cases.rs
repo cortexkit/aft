@@ -134,7 +134,7 @@ fn searches(p: &Project) -> Vec<Recorded> {
             "search-no-results",
             "search",
             json!({"query":"never_present_needle","path":"src"}),
-            row("never_present_needle", Some("src"), "No results"),
+            row("never_present_needle", Some("src"), "0+ results"),
         ),
         p.call(
             "glob-files",
@@ -146,7 +146,7 @@ fn searches(p: &Project) -> Vec<Recorded> {
             "glob-no-files",
             "glob",
             json!({"pattern":"**/*.zig"}),
-            row("**/*.zig", None, "No files"),
+            row("**/*.zig", None, "0+ files"),
         ),
     ]
 }
@@ -164,6 +164,14 @@ fn structure(p: &Project) -> Vec<Recorded> {
             "outline",
             json!({"target":"src"}),
             row("src", Some(""), "1+ files"),
+        ),
+        // A file listing shows its file count. A call under a served view pin
+        // publishes no detail, so the count must not come from the detail.
+        p.call(
+            "outline-files",
+            "outline",
+            json!({"target":"src","files":true}),
+            row("src", Some(""), "2 files"),
         ),
         p.call(
             "outline-not-found",
