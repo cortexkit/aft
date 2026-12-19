@@ -112,7 +112,8 @@ pub enum Lane {
     /// is not an epoch reader a writer must drain, and does not wait for a
     /// running or queued writer. Admitted ahead of the interactive deficit
     /// round-robin pass on general workers, at most `URL_FETCH_CAP` per actor,
-    /// outside the actor's interactive capacity.
+    /// outside the actor's interactive capacity, and never on the last
+    /// `interactive_reserve` idle general workers.
     UrlFetch,
 }
 
@@ -2339,26 +2340,18 @@ impl<C: ExecutorContext> ClassQueues<C> {
 
     fn fail_queued_jobs(&mut self) {
         self.order.clear();
-        fail_queued_job_queue(&mut self.pure_reads);
-        fail_queued_job_queue(&mut self.lsp_status);
-        fail_queued_job_queue(&mut self.heavy_init);
-        fail_queued_job_queue(&mut self.warm_search);
-        fail_queued_job_queue(&mut self.mutating);
-        fail_queued_job_queue(&mut self.maintenance_commit);
-        fail_queued_job_queue(&mut self.provider_metadata);
-        fail_queued_job_queue(&mut self.call_ledger);
+        // Every lane, so a lane added later cannot keep callers waiting.
+        for lane in ALL_LANES {
+            fail_queued_job_queue(self.queue_mut(lane));
+        }
     }
 
     fn cancel_queued_jobs(&mut self) -> usize {
         self.order.clear();
-        cancel_queued_job_queue(&mut self.pure_reads)
-            + cancel_queued_job_queue(&mut self.lsp_status)
-            + cancel_queued_job_queue(&mut self.heavy_init)
-            + cancel_queued_job_queue(&mut self.warm_search)
-            + cancel_queued_job_queue(&mut self.mutating)
-            + cancel_queued_job_queue(&mut self.maintenance_commit)
-            + cancel_queued_job_queue(&mut self.provider_metadata)
-            + cancel_queued_job_queue(&mut self.call_ledger)
+        ALL_LANES
+            .into_iter()
+            .map(|lane| cancel_queued_job_queue(self.queue_mut(lane)))
+            .sum()
     }
 
     fn cancel_queued_provider_jobs(&mut self) -> usize {
@@ -3333,7 +3326,8 @@ fn dispatch_provider_metadata<C: ExecutorContext>(
 /// until its call-ledger settlement commits, so it must not wait for the reads
 /// queued or running on its root; a URL fetch reads nothing in the root. Each
 /// actor runs one call-ledger job at a time, in submission order, and up to
-/// `URL_FETCH_CAP` URL fetches. `pass` names the lane.
+/// `URL_FETCH_CAP` URL fetches; URL fetches also leave general workers free
+/// for other lanes (see [`can_dispatch_url_fetch`]). `pass` names the lane.
 fn dispatch_side_lane<C: ExecutorContext>(
     state: &mut SchedulerState<C>,
     pass: AdmissionPass,
@@ -3345,7 +3339,12 @@ fn dispatch_side_lane<C: ExecutorContext>(
 ) -> bool {
     let mut made_progress = false;
     for _ in 0..state.actor_order.len() {
-        if !can_dispatch_class(state, JobClass::Interactive) {
+        let can_dispatch = if pass == AdmissionPass::UrlFetch {
+            can_dispatch_url_fetch(state)
+        } else {
+            can_dispatch_class(state, JobClass::Interactive)
+        };
+        if !can_dispatch {
             break;
         }
         state.cursor %= state.actor_order.len();
@@ -3428,10 +3427,11 @@ fn launch_run_job<C: ExecutorContext>(
     true
 }
 
-fn can_dispatch_class<C: ExecutorContext>(state: &SchedulerState<C>, job_class: JobClass) -> bool {
-    // Running binds and metadata have already reduced idle_workers. Hold back
-    // only the unused part of each reservation, or each running bind would also
-    // remove a general-pool slot. All jobs still use one worker channel.
+/// Idle workers of the general pool: running binds and metadata have already
+/// reduced idle_workers, so hold back only the unused part of each
+/// reservation, or each running bind would also remove a general-pool slot.
+/// All jobs still use one worker channel.
+fn general_idle<C: ExecutorContext>(state: &SchedulerState<C>) -> usize {
     let provider_idle = state
         .config
         .provider_reserve
@@ -3440,7 +3440,11 @@ fn can_dispatch_class<C: ExecutorContext>(state: &SchedulerState<C>, job_class: 
         .config
         .bind_reserve
         .saturating_sub(state.binds_inflight);
-    let general_idle = state.idle_workers.saturating_sub(bind_idle + provider_idle);
+    state.idle_workers.saturating_sub(bind_idle + provider_idle)
+}
+
+fn can_dispatch_class<C: ExecutorContext>(state: &SchedulerState<C>, job_class: JobClass) -> bool {
+    let general_idle = general_idle(state);
     if general_idle == 0 {
         return false;
     }
@@ -3451,6 +3455,14 @@ fn can_dispatch_class<C: ExecutorContext>(state: &SchedulerState<C>, job_class: 
                 && general_idle > state.config.interactive_reserve
         }
     }
+}
+
+/// A URL fetch can wait tens of seconds on a remote server, so like
+/// maintenance it may start only while more than `interactive_reserve`
+/// general workers are idle: however many fetches run, on every root, that
+/// many workers stay free for reads, edits and call-ledger work.
+fn can_dispatch_url_fetch<C: ExecutorContext>(state: &SchedulerState<C>) -> bool {
+    general_idle(state) > state.config.interactive_reserve
 }
 
 #[rustfmt::skip]

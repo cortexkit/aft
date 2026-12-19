@@ -21,7 +21,7 @@
 //! about as many revocations as there are authorities that just became old
 //! enough to delete.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -108,8 +108,38 @@ pub(crate) const DELETE_CANDIDATES: &str = concat!(
     ")"
 );
 
-/// Where the retention ticks of this process resume (see [`tick`]).
-static PROGRESS: Mutex<Progress> = Mutex::new(Progress::new());
+/// Where the retention ticks of this process resume (see [`tick`]), for the
+/// shared connection they last ran on.
+static PROGRESS: Mutex<Option<ConnectionProgress>> = Mutex::new(None);
+
+/// Progress that belongs to one shared connection. A configure that selects
+/// another storage directory opens a new shared connection (a new `Arc`)
+/// instead of reusing the old one, and the new database's rowids say nothing
+/// about the old one's. Holding a `Weak` keeps the old allocation reserved, so
+/// no later connection can be allocated at the same address and be mistaken
+/// for it.
+pub(crate) struct ConnectionProgress {
+    owner: Weak<Mutex<TrackedConnection>>,
+    progress: Progress,
+}
+
+/// The progress saved in `slot` for `db`, or a fresh one (which starts with a
+/// full pass) when `slot` belongs to another connection or is empty.
+pub(crate) fn progress_for<'a>(
+    slot: &'a mut Option<ConnectionProgress>,
+    db: &Arc<Mutex<TrackedConnection>>,
+) -> &'a mut Progress {
+    let same = slot
+        .as_ref()
+        .is_some_and(|saved| std::ptr::eq(saved.owner.as_ptr(), Arc::as_ptr(db)));
+    if !same {
+        *slot = Some(ConnectionProgress {
+            owner: Arc::downgrade(db),
+            progress: Progress::new(),
+        });
+    }
+    &mut slot.as_mut().expect("progress was just stored").progress
+}
 
 /// Where the next retention tick resumes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -498,11 +528,12 @@ fn incremental_vacuum(db: &Mutex<TrackedConnection>, pages: i64) -> Result<Optio
 }
 
 /// The retention tick's entry point: one bounded tick, logged.
-pub(crate) fn run_tick(db: &Mutex<TrackedConnection>, now_ms: i64) {
-    let mut progress = PROGRESS
+pub(crate) fn run_tick(db: &Arc<Mutex<TrackedConnection>>, now_ms: i64) {
+    let mut slot = PROGRESS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match tick(db, &mut progress, now_ms, TICK_BUDGET, BATCH_ROWS) {
+    let progress = progress_for(&mut slot, db);
+    match tick(db, progress, now_ms, TICK_BUDGET, BATCH_ROWS) {
         Ok(sweep) => {
             let message = format!(
                 "speech authority retention: mode={} examined={} deleted={} batches={} exhausted={} stopped={} vacuum_pages={:?} vm_steps={} elapsed_us={}",

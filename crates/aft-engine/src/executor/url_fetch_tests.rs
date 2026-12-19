@@ -177,3 +177,134 @@ fn url_fetch_lane_refuses_maintenance_admission() {
     assert!(!response.success);
     assert_eq!(response.data["code"], "invalid_lane");
 }
+
+/// Wait for a reply for at most `within`, so a reply that never comes fails
+/// the test instead of hanging it.
+fn reply_within(
+    rx: tokio::sync::oneshot::Receiver<crate::protocol::Response>,
+    within: Duration,
+    awaited: &str,
+) -> crate::protocol::Response {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            match tokio::time::timeout(within, rx).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(_)) => panic!("reply sender dropped while awaiting {awaited}"),
+                Err(_) => panic!("no reply within {within:?} for {awaited}"),
+            }
+        })
+}
+
+/// A writer that panics makes its actor fatal, and every call still queued on
+/// that actor, URL fetches included, is answered `actor_fatal` at once: the
+/// scheduler never visits a fatal actor again, so a call left queued would
+/// never get a reply.
+#[test]
+fn queued_url_fetches_are_answered_when_a_writer_panic_makes_the_actor_fatal() {
+    let executor = test_executor(8, 2, 2, 1);
+    let (_dir, root) = test_root("url-fetch-fatal-actor");
+    assert!(executor.register_actor(root.clone(), test_ctx()));
+    // Fill the per-actor fetch cap so the next fetch stays queued.
+    let mut held = Vec::new();
+    for index in 0..URL_FETCH_CAP {
+        let (job, started, release) = held_job("running-fetch");
+        let pending = executor.submit_async(
+            root.clone(),
+            Lane::UrlFetch,
+            format!("running-{index}"),
+            job,
+        );
+        started.recv_timeout(WAIT).unwrap();
+        held.push((pending, release));
+    }
+    let queued = executor.submit_async(
+        root.clone(),
+        Lane::UrlFetch,
+        "queued-fetch".into(),
+        Box::new(|_| ok("queued-fetch")),
+    );
+    let writer = executor.submit_async(
+        root.clone(),
+        Lane::Mutating,
+        "panicking-writer".into(),
+        Box::new(|_| -> crate::protocol::Response { panic!("writer panics on purpose") }),
+    );
+    assert!(!reply_within(writer, WAIT, "panicking writer").success);
+
+    let response = reply_within(queued, Duration::from_secs(10), "queued fetch");
+    assert!(!response.success);
+    assert_eq!(response.data["code"], "actor_fatal");
+    for (pending, release) in held {
+        release.send(()).unwrap();
+        assert!(reply_within(pending, WAIT, "running fetch").success);
+    }
+}
+
+/// URL fetches never take the general workers other lanes need: on the
+/// smallest pool, with fetches queued to their per-actor cap on two roots,
+/// a read, an edit and call-ledger work still run while the fetches hold
+/// every slot they may take.
+#[test]
+fn ordinary_work_runs_while_url_fetches_hold_their_maximum() {
+    let executor = test_executor(2, 1, 1, 1);
+    let mut roots = Vec::new();
+    let mut fetches = Vec::new();
+    let mut started = Vec::new();
+    for label in ["url-fetch-reserve-a", "url-fetch-reserve-b"] {
+        let (dir, root) = test_root(label);
+        assert!(executor.register_actor(root.clone(), test_ctx()));
+        for index in 0..URL_FETCH_CAP {
+            let (job, started_rx, release) = held_job("slow-fetch");
+            let pending = executor.submit_async(
+                root.clone(),
+                Lane::UrlFetch,
+                format!("{label}-{index}"),
+                job,
+            );
+            fetches.push((pending, release));
+            started.push(started_rx);
+        }
+        roots.push((dir, root));
+    }
+    // Let every fetch that may start do so.
+    started[0].recv_timeout(WAIT).expect("no URL fetch started");
+    std::thread::sleep(Duration::from_millis(200));
+    let running = 1 + started[1..]
+        .iter()
+        .filter(|started| started.try_recv().is_ok())
+        .count();
+    // A two-worker pool keeps one general worker for other lanes.
+    assert_eq!(running, 1, "{running} fetches ran on a two-worker pool");
+
+    let (root_a, root_b) = (roots[0].1.clone(), roots[1].1.clone());
+    let within = Duration::from_secs(10);
+    let read = executor.submit_async(
+        root_a.clone(),
+        Lane::PureRead,
+        "read-beside-fetches".into(),
+        Box::new(|_| ok("read-beside-fetches")),
+    );
+    assert!(reply_within(read, within, "read beside fetches").success);
+    let edit = executor.submit_async(
+        root_b,
+        Lane::Mutating,
+        "edit-beside-fetches".into(),
+        Box::new(|_| ok("edit-beside-fetches")),
+    );
+    assert!(reply_within(edit, within, "edit beside fetches").success);
+    let ledger = executor.submit_async(
+        root_a,
+        Lane::CallLedger,
+        "ledger-beside-fetches".into(),
+        Box::new(|_| ok("ledger-beside-fetches")),
+    );
+    assert!(reply_within(ledger, within, "call-ledger job beside fetches").success);
+
+    for (pending, release) in fetches {
+        release.send(()).unwrap();
+        assert!(reply_within(pending, WAIT, "slow fetch").success);
+    }
+}

@@ -434,6 +434,66 @@ fn recent_ticks_keep_live_and_legacy_rows_and_stop_at_the_first_young_revocation
     assert_eq!(revocations(&db.lock().unwrap()), 7);
 }
 
+/// Progress belongs to one shared connection. A configure that opens another
+/// storage directory installs a new connection, whose revocation rowids are
+/// unrelated to the old database's, so its ticks start with a full pass
+/// instead of resuming at the old database's rowid.
+#[test]
+fn progress_saved_for_one_database_is_not_used_on_another() {
+    let first_dir = tempfile::tempdir().unwrap();
+    let second_dir = tempfile::tempdir().unwrap();
+    let first = shared(first_dir.path());
+    let second = shared(second_dir.path());
+    {
+        let conn = first.lock().unwrap();
+        for index in 0..5 {
+            insert(
+                &conn,
+                &format!("first-{index}"),
+                "revoked",
+                Some(NOW_MS - 2 * DAY_MS),
+            );
+        }
+    }
+    {
+        // Old rows at rowids the first database's walk has already passed.
+        let conn = second.lock().unwrap();
+        for index in 0..3 {
+            insert(
+                &conn,
+                &format!("second-{index}"),
+                "revoked",
+                Some(NOW_MS - 2 * DAY_MS),
+            );
+        }
+    }
+    let mut slot = None;
+    let full = tick(
+        &first,
+        progress_for(&mut slot, &first),
+        NOW_MS,
+        Duration::from_secs(60),
+        BATCH_ROWS,
+    )
+    .unwrap();
+    assert_eq!((full.recent, full.deleted), (false, 5));
+    assert_eq!(progress_for(&mut slot, &first).revocations_through, Some(5));
+
+    let other = tick(
+        &second,
+        progress_for(&mut slot, &second),
+        NOW_MS,
+        Duration::from_secs(60),
+        BATCH_ROWS,
+    )
+    .unwrap();
+    assert_eq!((other.recent, other.deleted), (false, 3), "{other:?}");
+    assert!(authorities(&second.lock().unwrap()).is_empty());
+
+    // Going back to the first connection starts it over too.
+    assert_eq!(progress_for(&mut slot, &first).revocations_through, None);
+}
+
 #[test]
 fn revocations_recorded_through_finds_the_last_revocation_at_or_before_the_cutoff() {
     let dir = tempfile::tempdir().unwrap();
