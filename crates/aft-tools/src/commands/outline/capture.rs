@@ -832,6 +832,7 @@ mod tests {
             let Some(Facts::Outline(facts)) = slot.take() else {
                 panic!("missing outline facts")
             };
+            assert!(facts.folder, "files mode listed a known directory");
             counts.push((facts.file_count, facts.complete));
         }
         assert_eq!(counts[0].0, 3, "{counts:?}");

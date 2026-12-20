@@ -73,65 +73,136 @@ fn read_side_templates_use_only_listed_words() {
 
 #[test]
 fn read_side_bash_kill_folds_only_confirmed_stops_as_stopped() {
-    let view = view(pin_for("bash_kill").unwrap()).unwrap();
-    let summary = serde_json::to_value(view.summary.as_ref().unwrap()).unwrap();
-    macro_rules! record {
-        ($case:literal) => {
-            serde_json::from_str::<Value>(include_str!(concat!(
-                "../../../../../aft/tests/fixtures/tool_views/aft-provider-views-read-side-v1/calls/",
-                $case,
-                "/001-record.json"
-            )))
-            .unwrap()
-        };
-    }
     let records = [
-        record!("bash-kill-stopped"),
-        record!("bash-kill-already-finished"),
-        record!("bash-kill-not-stopped"),
-    ];
+        "bash-kill-stopped",
+        "bash-kill-already-finished",
+        "bash-kill-not-stopped",
+    ]
+    .map(|case| fixture(case, "001-record.json"));
     for (count, tried) in [
         (3, "Tried to stop 2 commands"),
         (4, "Tried to stop 3 commands"),
     ] {
-        let mut items = Vec::new();
-        let mut words = BTreeMap::new();
-        for i in 0..count {
-            let key = format!("kill-{i}");
-            let record = records.get(i).map(|frame| &frame["arguments"]["body"]);
-            words.insert(
-                key.clone(),
-                chat::call_words("bash_kill", Some(&summary), record, None),
-            );
-            items.push(Item {
-                id: key.clone(),
-                kind: ItemKind::Call,
-                message_id: "kill-commands".into(),
-                call: Some(CallItem {
-                    key,
-                    tool: "bash_kill".into(),
-                    ..CallItem::default()
-                }),
-                of: None,
-            });
-        }
-        let update = Fold::new(Settings {
-            kinds: BTreeMap::new(),
-            stretches: Stretches::Collapsed,
-        })
-        .update(Change {
-            replace: Some(items),
-            words,
-            reaches_start: Some(true),
-            ..Change::default()
-        });
-        let [Entry::Stretch(stretch)] = update.entries.as_slice() else {
-            panic!("expected one stretch for {count} calls: {update:?}");
-        };
+        let calls: Vec<_> = (0..count)
+            .map(|i| {
+                (
+                    "bash_kill",
+                    records.get(i).map(|frame| &frame["arguments"]["body"]),
+                )
+            })
+            .collect();
         assert_eq!(
-            stretch.phrases,
+            folded(&calls),
             ["Stopped 1 command", tried],
             "{count} calls"
         );
     }
+}
+
+#[test]
+fn read_side_folded_lines_match_recorded_outcomes() {
+    let mut mismatches = Vec::new();
+    for (case, expected) in [
+        ("bash-kill-already-finished", "Tried to stop 1 command"),
+        ("bash-kill-not-stopped", "Tried to stop 1 command"),
+        ("bash-kill-stopped", "Stopped 1 command"),
+        ("bash-status-exit-0", "Checked on 1 command"),
+        ("bash-status-exit-101", "Checked on 1 command"),
+        ("bash-status-not-found", "Checked on 1 command"),
+        ("bash-status-running", "Checked on 1 command"),
+        ("bash-status-stopped", "Checked on 1 command"),
+        ("bash-watch-exit-0", "Waited for 1 command"),
+        ("bash-watch-still-running", "Waited for 1 command"),
+        ("bash-watch-timed-out", "Waited for 1 command"),
+        ("glob-files", "Searched"),
+        ("glob-no-files", "Searched"),
+        ("grep-matches", "Searched"),
+        ("grep-no-matches", "Searched"),
+        ("outline-file", "Read 1 file"),
+        ("outline-files", "Listed 1 folder"),
+        ("outline-folder", "Listed 1 folder"),
+        ("outline-not-found", "Tried to read 1 file"),
+        ("read-failed", "Tried to read 1 file"),
+        ("read-file", "Read 1 file"),
+        ("read-folder", "Listed 1 folder"),
+        ("read-issue", "Read 1 issue"),
+        ("read-lines", "Read 1 file"),
+        ("read-not-allowed", "Tried to read 1 file"),
+        ("read-not-found", "Tried to read 1 file"),
+        ("read-one-line", "Read 1 file"),
+        ("read-picture", "Read 1 file"),
+        ("read-pull-request", "Read 1 pull request"),
+        ("search-no-results", "Searched"),
+        ("search-results", "Searched"),
+        ("zoom-symbols", "Read 1 file"),
+    ] {
+        let frame = fixture(case, "001-record.json");
+        let meta = fixture(case, "case.json");
+        let tool = meta["tool"].as_str().unwrap();
+        let actual = folded(&[(tool, Some(&frame["arguments"]["body"]))]);
+        if actual != [expected] {
+            mismatches.push(format!("{case}: expected {expected:?}; got {actual:?}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn read_side_folds_missing_records_and_failed_zoom_as_attempts() {
+    for tool in ["read", "outline", "zoom"] {
+        assert_eq!(folded(&[(tool, None)]), ["Tried to read 1 file"], "{tool}");
+    }
+    let failed_zoom = json!({"outcome":"error", "path":"src/display.rs", "targetCount":1});
+    assert_eq!(
+        folded(&[("zoom", Some(&failed_zoom)), ("zoom", None)]),
+        ["Tried to read 2 files"]
+    );
+}
+
+fn fixture(case: &str, file: &str) -> Value {
+    let path = crate::test_support::manifest_dir()
+        .join("../aft/tests/fixtures/tool_views/aft-provider-views-read-side-v1/calls")
+        .join(case)
+        .join(file);
+    let bytes = std::fs::read(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn folded(calls: &[(&str, Option<&Value>)]) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut words = BTreeMap::new();
+    for (i, &(tool, record)) in calls.iter().enumerate() {
+        let key = format!("call-{i}");
+        let view = view(pin_for(tool).unwrap()).unwrap();
+        let summary = serde_json::to_value(view.summary.as_ref().unwrap()).unwrap();
+        words.insert(
+            key.clone(),
+            chat::call_words(tool, Some(&summary), record, None),
+        );
+        items.push(Item {
+            id: key.clone(),
+            kind: ItemKind::Call,
+            message_id: "tool-calls".into(),
+            call: Some(CallItem {
+                key,
+                tool: tool.into(),
+                ..CallItem::default()
+            }),
+            of: None,
+        });
+    }
+    let update = Fold::new(Settings {
+        kinds: BTreeMap::new(),
+        stretches: Stretches::Collapsed,
+    })
+    .update(Change {
+        replace: Some(items),
+        words,
+        reaches_start: Some(true),
+        ..Change::default()
+    });
+    let [Entry::Stretch(stretch)] = update.entries.as_slice() else {
+        panic!("expected one stretch: {update:?}");
+    };
+    stretch.phrases.clone()
 }
