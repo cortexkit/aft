@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 const MAX_METADATA_OPS: usize = 2_000;
 const MAX_DIRECTORY_ENTRIES: usize = 50_000;
-const MAX_TIME: Duration = Duration::from_millis(50);
+const MAX_TIME: Duration = Duration::from_millis(250);
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
 #[path = "typescript_config_inputs.rs"]
