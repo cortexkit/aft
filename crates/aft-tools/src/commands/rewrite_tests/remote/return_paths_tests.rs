@@ -1,6 +1,35 @@
 use super::*;
 
 #[tokio::test]
+async fn runon_return_paths_refuses_missing_workdir_before_checking_destinations() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    git_fixture(&project);
+    let scratch = temp.path().join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let workdir = scratch.join("not-yet-created");
+    let ctx = restarted_context(&project);
+    let daemon = return_daemon("failed-missing").await;
+    let mut call = return_call(&["out/ck-occipital.gz"]);
+    call["runon"] = serde_json::json!("macos");
+    call["workdir"] = serde_json::json!(workdir);
+
+    let response = handle_with_policy(&ctx, Some(launch(daemon.connection().clone())), call);
+
+    assert!(!response.success, "{response:?}");
+    assert_eq!(
+        response.data["message"],
+        format!(
+            "runon refused: the working folder {} doesn't exist; the command did not run",
+            workdir.display()
+        )
+    );
+    assert_eq!(response.data["code"], "remote_run_refused");
+    assert!(response.data.get("task_id").is_none());
+    assert!(exec_runs(&daemon).is_empty(), "nothing may be submitted");
+}
+
+#[tokio::test]
 async fn runon_return_paths_macos_accepts_new_output_directory_in_linked_worktree() {
     const REQUESTED: &[&str] = &["out/ck-occipital.gz", "out/absent.txt"];
     let temp = tempfile::tempdir().unwrap();
