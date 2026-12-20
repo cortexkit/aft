@@ -109,7 +109,10 @@ async fn next_frame(socket: &mut tokio::sync::mpsc::Receiver<WriterFrame>) -> Wr
 }
 
 fn keyed_read(corr: u64, call_key: &str) -> DecodedFrame {
-    request(corr, json!({"name":"read", "arguments":{"filePath":"README.md"}, "call_key":call_key}))
+    request(
+        corr,
+        json!({"name":"read", "arguments":{"filePath":"README.md"}, "call_key":call_key}),
+    )
 }
 
 fn request(corr: u64, body: Value) -> DecodedFrame {
@@ -144,6 +147,136 @@ fn keyed_call_logs_patch_context_mismatch() {
 #[test]
 fn keyed_call_logs_late_result() {
     assert_patch_logs("patch-late", "old", "late", true);
+}
+
+#[test]
+fn keyed_call_logs_admission_refusal_but_not_unkeyed_calls() {
+    let (_, logs) = crate::logging::capture_log_lines(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut call = ledger_edge_fixture("refused-read");
+                call.ctx.clear_db();
+                let (actual, mut socket) = tokio::sync::mpsc::channel(8);
+                let (writer, proxy) =
+                    call.edge
+                        .proxy(actual, call.executor.clone(), call.metrics.clone());
+                assert!(call
+                    .edge
+                    .defer(
+                        keyed_read(7, "refused-read"),
+                        &call.routes,
+                        &call.executor,
+                        &writer,
+                        &call.metrics,
+                    )
+                    .is_ok());
+                let reply = next_frame(&mut socket).await;
+                let body: Value = serde_json::from_slice(&reply.body).unwrap();
+                assert_eq!(body["errorCode"], "database_unavailable", "{body}");
+                assert!(call.ready.try_recv().is_err());
+
+                let unkeyed = request(
+                    8,
+                    json!({"name":"read", "arguments":{"filePath":"README.md"}}),
+                );
+                assert!(call
+                    .edge
+                    .defer(
+                        unkeyed,
+                        &call.routes,
+                        &call.executor,
+                        &writer,
+                        &call.metrics
+                    )
+                    .is_err());
+                send_reliable_writer_frame(
+                    &writer,
+                    &call.metrics,
+                    response(
+                        42,
+                        1,
+                        8,
+                        json!({"content":[{"type":"text","text":"unkeyed"}]}),
+                    ),
+                    "test",
+                )
+                .await
+                .unwrap();
+                assert_eq!(next_frame(&mut socket).await.header.corr, 8);
+                drop(writer);
+                proxy.await.unwrap();
+            })
+    });
+    assert_keyed_call_logs(&logs, "refused-read", "read", "database_unavailable");
+}
+
+#[test]
+fn keyed_call_logs_running_handoff_with_task_id() {
+    let (_, logs) = crate::logging::capture_log_lines(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut call = ledger_edge_fixture("handed-back");
+                let (actual, mut socket) = tokio::sync::mpsc::channel(8);
+                let (writer, proxy) =
+                    call.edge
+                        .proxy(actual, call.executor.clone(), call.metrics.clone());
+                let decoded = request(
+                    7,
+                    json!({
+                        "name":"bash", "arguments":{"command":"true","description":"fixture"},
+                        "call_key":"handed-back"
+                    }),
+                );
+                assert!(call
+                    .edge
+                    .defer(
+                        decoded,
+                        &call.routes,
+                        &call.executor,
+                        &writer,
+                        &call.metrics
+                    )
+                    .is_ok());
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(30), call.ready.recv())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .frame
+                        .header
+                        .corr,
+                    7
+                );
+                let frame = wire::build_held_frame(
+                    PROTOCOL_VERSION,
+                    route_key(42, 1),
+                    7,
+                    control_flags(),
+                    "running",
+                    Some(json!({"task_id":"bash-0000000000000001"})),
+                )
+                .unwrap();
+                let held = WriterFrame::held(frame, "running", false);
+                send_reliable_writer_frame(&writer, &call.metrics, held, "test")
+                    .await
+                    .unwrap();
+                assert!(next_frame(&mut socket).await.held_reply);
+                drop(writer);
+                proxy.await.unwrap();
+            })
+    });
+    assert_keyed_call_logs(
+        &logs,
+        "handed-back",
+        "bash",
+        "held task=bash-0000000000000001",
+    );
 }
 
 fn assert_patch_logs(key: &str, expected_line: &str, outcome: &str, late: bool) {
@@ -219,9 +352,18 @@ fn assert_patch_logs(key: &str, expected_line: &str, outcome: &str, late: bool) 
                 assert!(socket.recv().await.is_none());
             })
     });
-    let keyed: Vec<_> = logs.iter().filter(|line| line.contains("keyed call ")).collect();
-    let received = format!("INFO keyed call received carrier=direct key={key} route=42 tool=patch");
-    let answered = format!("INFO keyed call answered carrier=direct key={key} route=42 outcome={outcome}");
+    assert_keyed_call_logs(&logs, key, "patch", outcome);
+}
+
+fn assert_keyed_call_logs(logs: &[String], key: &str, tool: &str, outcome: &str) {
+    let keyed: Vec<_> = logs
+        .iter()
+        .filter(|line| line.contains("keyed call "))
+        .collect();
+    let received =
+        format!("INFO keyed call received carrier=direct key={key} route=42 tool={tool}");
+    let answered =
+        format!("INFO keyed call answered carrier=direct key={key} route=42 outcome={outcome}");
     assert_eq!(keyed, [&received, &answered]);
 }
 

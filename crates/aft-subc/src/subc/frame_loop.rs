@@ -806,6 +806,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 }
 
                 if step_resume.is_none() && !database_waited && !ledger_waited && frame.frame.header.ty == FrameType::Request && frame.frame.header.channel != 0 {
+                    ledger_edge.log_received(&frame, &routes);
                     dispatch_path_metrics.tool_received_decoded(&frame);
                 }
                 let DecodedFrame { frame, phase_trace, parsed_body, confinement, launch_restore, codemode_policies } = frame;
