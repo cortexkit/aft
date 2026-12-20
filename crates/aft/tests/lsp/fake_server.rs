@@ -1217,12 +1217,19 @@ pub(crate) fn main() -> io::Result<()> {
                     }
                     let args = &params["arguments"];
                     let command = args[0].as_str().unwrap_or_default();
-                    if command == "reloadProjects" {
+                    // Project commands do not carry the diagnostics file arguments.
+                    // When the SDK may not acknowledge a reload, AFT sends status
+                    // afterward to confirm the server processed the reload first.
+                    if matches!(command, "reloadProjects" | "status") {
                         assert_eq!(params["command"], "typescript.tsserverRequest");
                         assert_eq!(args[2]["executionTarget"], 0);
-                        write_response(&mut writer, id, json!({
-                            "type": "response", "command": command, "success": true, "body": true
-                        }))?;
+                        let reply = if args[2]["expectsResult"] == false {
+                            Value::Null
+                        } else {
+                            let body = (command == "status").then(|| json!({"version": "5.9.3"}));
+                            json!({"type": "response", "command": command, "success": true, "body": body})
+                        };
+                        write_response(&mut writer, id, reply)?;
                         continue;
                     }
                     let mode = std::env::var("AFT_FAKE_LSP_TYPESCRIPT_SYNC").unwrap_or_default();
