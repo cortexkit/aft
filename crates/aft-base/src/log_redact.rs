@@ -1319,7 +1319,8 @@ impl SecretValues {
         }
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
-        #[allow(deprecated)] // fetch_update became try_update in Rust 1.99; the MSRV (1.92) lacks try_update
+        #[allow(deprecated)]
+        // fetch_update became try_update in Rust 1.99; the MSRV (1.92) lacks try_update
         let generation = NEXT_GENERATION
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                 next.checked_add(1)
