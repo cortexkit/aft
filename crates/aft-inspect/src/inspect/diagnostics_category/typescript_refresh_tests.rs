@@ -186,6 +186,95 @@ fn scoped_typescript_refreshes_a_nested_config_with_generated_worker_types() {
 }
 
 #[test]
+fn scoped_typescript_handles_bom_in_owning_and_extended_configs() {
+    let Some(modules) =
+        pinned_ts5_modules("scoped_typescript_handles_bom_in_owning_and_extended_configs")
+    else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    link_sdk(&root, &modules);
+    std::fs::create_dir(root.join("configs")).unwrap();
+    std::fs::create_dir(root.join("generated")).unwrap();
+    std::fs::write(
+        root.join("tsconfig.json"),
+        "\u{feff}{\"extends\":\"./configs/base.json\",\"include\":[\"*.ts\",],}",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("configs/base.json"),
+        concat!(
+            "\u{feff}",
+            r#"{
+                "compilerOptions":{"lib":["ES2022",],"types":["./generated/runtime.d.ts",],},
+                "watchOptions":{"excludeDirectories":["**"],"excludeFiles":["**/*.d.ts"]},
+            }"#,
+        ),
+    )
+    .unwrap();
+    let file = root.join("index.ts");
+    std::fs::write(&file, "export const name = (req: Request) => req.name;\n").unwrap();
+    let ts = ScopedTypescript::start(&root, &file, &modules);
+    let before = ts.inspect();
+    assert_eq!(before["coverage"]["authoritative"], 1, "{before:#}");
+    assert!(
+        before.to_string().contains("Cannot find name 'Request'"),
+        "{before:#}"
+    );
+    let epoch = ts.refresh_epoch();
+
+    std::fs::write(
+        root.join("generated/runtime.d.ts"),
+        "interface Request { name: string; }\n",
+    )
+    .unwrap();
+    let after = ts.inspect();
+    assert_eq!(after["coverage"]["authoritative"], 1, "{after:#}");
+    assert_eq!(after["errors"], 0, "{after:#}");
+    assert!(
+        ts.refresh_epoch() > epoch,
+        "the inherited declaration must be tracked"
+    );
+}
+
+#[test]
+fn scoped_typescript_handles_config_whitespace_accepted_only_by_tsserver() {
+    let Some(modules) =
+        pinned_ts5_modules("scoped_typescript_handles_config_whitespace_accepted_only_by_tsserver")
+    else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    link_sdk(&root, &modules);
+    std::fs::write(
+        root.join("tsconfig.json"),
+        "{\u{a0}\"compilerOptions\":{\"strict\":true},\"include\":[\"index.ts\"]}",
+    )
+    .unwrap();
+    let file = root.join("index.ts");
+    std::fs::write(&file, "export function print(value) { return value; }\n").unwrap();
+    let ts = ScopedTypescript::start(&root, &file, &modules);
+    let first = ts.inspect();
+    assert_eq!(first["coverage"]["authoritative"], 1, "{first:#}");
+    assert!(
+        first.to_string().contains("implicitly has an 'any' type"),
+        "{first:#}"
+    );
+    let epoch = ts.refresh_epoch();
+
+    let second = ts.inspect();
+    assert_eq!(second["coverage"]["authoritative"], 1, "{second:#}");
+    assert_eq!(second["errors"], 1, "{second:#}");
+    assert_eq!(
+        ts.refresh_epoch(),
+        epoch,
+        "unchanged opaque configs must not reload"
+    );
+}
+
+#[test]
 fn scoped_typescript_4_refreshes_warm_project_after_type_generation() {
     check_warm_typescript_4_refresh(
         "scoped_typescript_4_refreshes_warm_project_after_type_generation",
