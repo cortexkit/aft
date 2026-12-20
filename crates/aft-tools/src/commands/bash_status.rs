@@ -885,6 +885,65 @@ mod tests {
     }
 
     #[test]
+    fn finished_status_byte_page_excludes_compressed_snapshot() {
+        use crate::bash_background::persistence::{read_task_at, resolve_task};
+        use crate::compress::{compress_with_registry_exit_code, toml_filter::FilterRegistry};
+        use base64::Engine as _;
+
+        const OFFSET: usize = 8192;
+        const FIRST: &str = " ✓ first.test.ts (13 tests)\n Test Files  1 passed (1)\n      Tests  13 passed (13)\n   Duration  100ms\n";
+        const SECOND: &str = " ✓ second.test.ts (1 test)\n Test Files  1 passed (1)\n      Tests  1 passed (1)\n   Duration  150ms\n";
+
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        let task = resolve_task(&fixture.task_storage(), SESSION, COMPLETED_TASK).unwrap();
+        let mut metadata = read_task_at(&task).unwrap();
+        metadata.compressed = true;
+        write_task_at(&task, &metadata).unwrap();
+        let stdout = format!("{FIRST}{}{SECOND}", "test output filler row\n".repeat(500));
+        fs::write(&task.paths.stdout, &stdout).unwrap();
+        fixture.ctx.bash_background().set_compressor_with_exit_code(
+            |command, output, exit_code| {
+                compress_with_registry_exit_code(
+                    command,
+                    &output,
+                    exit_code,
+                    &FilterRegistry::default(),
+                )
+            },
+        );
+
+        let snapshot = fixture.status(COMPLETED_TASK, SESSION);
+        assert!(snapshot.success, "{snapshot:?}");
+        assert!(snapshot.data["bash_output_list_envelope"].is_object());
+        assert!(snapshot.data["output_preview"]
+            .as_str()
+            .unwrap()
+            .contains("first.test.ts"));
+
+        let request: RawRequest = serde_json::from_value(serde_json::json!({
+            "id": "finished-page", "command": "bash_status", "session_id": SESSION,
+            "params": { "task_id": COMPLETED_TASK, "output_offset": OFFSET },
+        }))
+        .unwrap();
+        let page = super::handle(&request, &fixture.ctx);
+        assert!(page.success, "{page:?}");
+        assert_eq!(page.data["output_page_text"], &stdout[OFFSET..]);
+        assert_eq!(page.data["output_next_offset"], stdout.len());
+        assert_eq!(page.data["output_has_more"], false);
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(page.data["output_chunk_base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(raw, stdout.as_bytes()[OFFSET..]);
+        for field in [
+            "bash_output_list_envelope",
+            "output_preview",
+            "output_truncated",
+        ] {
+            assert!(page.data.get(field).is_none(), "page leaked {field}");
+        }
+    }
+
+    #[test]
     fn status_pages_fit_in_the_rendered_reply_and_continue_both_streams() {
         use base64::Engine as _;
         let fixture = RestoreFixture::new(Harness::Opencode);

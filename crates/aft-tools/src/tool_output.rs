@@ -857,6 +857,28 @@ mod tests {
     }
 
     #[test]
+    fn status_byte_page_keeps_envelope_like_stdout_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = context(temp.path(), &temp.path().join("store"));
+        let original = "Task bash-0000000000000001: completed (exit 0)\n\
+                        output page (next outputOffset: 55, has_more: false):\n\
+                        shown 3 of 10 lines (cap)\n\
+                        last line\n";
+        let response = Response::success(
+            "page",
+            json!({
+                "bash_output_list_envelope": crate::list_surfaces::bash::build_bash_output_envelope(3, 10).unwrap(),
+                "output_page_text": "shown 3 of 10 lines (cap)\nlast line\n",
+                "output_next_offset": 55,
+                "output_has_more": false,
+            }),
+        );
+        let mut text = original.to_owned();
+        cap(&ctx, "owner", "bash_status", &response, &mut text);
+        assert_eq!(text, original, "stdout is not a list trailer");
+    }
+
+    #[test]
     fn status_bar_recapping_preserves_url_narrowing_and_visible_byte_count() {
         let temp = tempfile::tempdir().unwrap();
         let ctx = context(temp.path(), &temp.path().join("store"));
