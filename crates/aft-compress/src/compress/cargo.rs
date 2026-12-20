@@ -2184,6 +2184,25 @@ error: could not compile `demo` (lib test) due to 1 previous error
     }
 
     #[test]
+    fn cargo_test_total_keeps_same_count_cut_off_without_headers() {
+        let output = concat!(
+            "running 2 tests\n",
+            "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+            "running 1 test\n",
+            "running 1 test\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+        );
+        let result = compress_test(output, Some(101));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 3 passed, 0 failed, 0 ignored across 2 binaries (incomplete: 1 test binary was cut off before reporting a result)"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
     fn cargo_test_total_keeps_same_count_cut_off_across_verdicts() {
         let output = concat!(
             "running 1 test\n",
