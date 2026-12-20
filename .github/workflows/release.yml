@@ -265,6 +265,10 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Record build provenance
+        shell: bash
+        run: bash scripts/ci-build-provenance.sh
+
       - name: Sync versions from tag
         if: startsWith(github.ref, 'refs/tags/v')
         run: node scripts/version-sync.mjs --from-tag
@@ -275,10 +279,6 @@ jobs:
         uses: taiki-e/install-action@ab6895351a88b908e96a4697860d4ffea5e57dbe # v2.87.27
         with:
           tool: cross@0.2.5
-
-      - name: Record build provenance
-        shell: bash
-        run: bash scripts/ci-build-provenance.sh
 
       # Use gnu target (not musl) so dlopen works for ONNX Runtime loading.
       # musl produces static binaries where dlopen is a stub that always fails.
@@ -351,6 +351,10 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Record build provenance
+        shell: bash
+        run: bash scripts/ci-build-provenance.sh
+
       - name: Sync versions from tag
         if: startsWith(github.ref, 'refs/tags/v')
         run: node scripts/version-sync.mjs --from-tag
@@ -374,10 +378,6 @@ jobs:
           sudo mkswap /mnt/aft-lto-swap
           sudo swapon /mnt/aft-lto-swap
           free -h
-
-      - name: Record build provenance
-        shell: bash
-        run: bash scripts/ci-build-provenance.sh
 
       - name: Build
         run: cross build --release --target x86_64-unknown-linux-gnu --config 'profile.release.strip=false' --config 'profile.release.split-debuginfo="off"' --features wasm-grammars
@@ -458,14 +458,14 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Record build provenance
+        shell: bash
+        run: bash scripts/ci-build-provenance.sh
+
       - name: Sync versions from tag
         if: startsWith(github.ref, 'refs/tags/v')
         run: node scripts/version-sync.mjs --from-tag
         shell: pwsh
-
-      - name: Record build provenance
-        shell: bash
-        run: bash scripts/ci-build-provenance.sh
 
       - name: Verify MSVC ARM64 tools
         shell: pwsh
@@ -623,14 +623,14 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Record build provenance
+        shell: bash
+        run: bash scripts/ci-build-provenance.sh
+
       - name: Sync versions from tag
         if: startsWith(github.ref, 'refs/tags/v')
         run: node scripts/version-sync.mjs --from-tag
         shell: pwsh
-
-      - name: Record build provenance
-        shell: bash
-        run: bash scripts/ci-build-provenance.sh
 
       - name: Release library codegen (shipped profile)
         run: cargo build --release --lib --target x86_64-pc-windows-msvc -p agent-file-tools --timings --config 'profile.release.strip=false' --features wasm-grammars

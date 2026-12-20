@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Export build facts to later GitHub Actions steps after version synchronization.
+# Record the checkout before the release updates version files from the tag.
 set -euo pipefail
+sha="${AFT_BUILD_GIT_SHA:-}"
 if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  sha=""; reason=not_a_git_checkout
+  reason=not_a_git_checkout
 elif ! status="$(git status --porcelain)"; then
-  sha=""; reason=unknown
+  reason=unknown
 elif [ -n "$status" ]; then
-  sha=""; reason=dirty_tree
-elif ! sha="$(git rev-parse HEAD)"; then
-  sha=""; reason=unknown
+  reason=dirty_tree
+elif [ -z "$sha" ] && ! sha="$(git rev-parse HEAD)"; then
+  reason=unknown
 else
   reason=""
 fi
