@@ -5450,10 +5450,13 @@ mod github_deferred_deadline_tests {
         let wake = pending
             .poll_interval()
             .expect("the deferred read has a timer for its deadline");
-        // The deadline is one reply margin before the end of the budget.
+        // The deadline is one reply margin before the end of the budget, 500 ms
+        // after `started`. A slow runner can spend most of that before the
+        // timer is armed, so check where the wake lands, not how long it is.
+        let armed_after = started.elapsed();
         assert!(
-            wake <= Duration::from_millis(500) && wake > Duration::from_millis(300),
-            "the timer wakes at the deadline: {wake:?}"
+            wake <= Duration::from_millis(500) && wake + armed_after >= Duration::from_millis(490),
+            "the timer wakes at the deadline: {wake:?} after {armed_after:?}"
         );
         assert!((pending.poll)(&ctx).is_none(), "nothing to answer yet");
 
