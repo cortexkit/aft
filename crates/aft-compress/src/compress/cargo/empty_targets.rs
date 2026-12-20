@@ -1,0 +1,155 @@
+use super::{failure_list_headers, success_output_mask, LibtestEvent};
+
+fn zero_result(line: &str) -> Option<(bool, usize)> {
+    let rest = line
+        .trim()
+        .strip_prefix("test result: ok. 0 passed; 0 failed; ")?;
+    let mut fields = rest.split(';');
+    let count = |field: &str, suffix: &str| {
+        field
+            .trim()
+            .strip_suffix(suffix)?
+            .trim()
+            .parse::<usize>()
+            .ok()
+    };
+    let ignored = count(fields.next()?, " ignored")?;
+    let measured = count(fields.next()?, " measured")?;
+    let filtered = count(fields.next()?, " filtered out")?;
+    Some((ignored != 0 || measured != 0 || filtered != 0, ignored))
+}
+
+pub(super) fn has_filtered_targets(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| zero_result(line).is_some_and(|(nonzero, _)| nonzero))
+}
+
+pub(super) fn fold(output: &str) -> String {
+    let lines: Vec<_> = output.lines().collect();
+    let headers = failure_list_headers(&lines);
+    let successes = success_output_mask(&lines, &headers);
+    let mut indices = Vec::new();
+    let mut has_nonzero = false;
+    for (index, line) in lines.iter().enumerate() {
+        if !successes[index] {
+            if let Some((nonzero, ignored)) = zero_result(line) {
+                indices.push((index, ignored));
+                has_nonzero |= nonzero;
+            }
+        }
+    }
+    if !has_nonzero {
+        return output.to_string();
+    }
+    let summary = format!(
+        "test result: ok. 0 passed; 0 failed ({} test targets ran no tests)",
+        indices.len()
+    );
+    let mut skip = vec![false; lines.len()];
+    for &(index, ignored) in &indices {
+        skip[index] = true;
+        if let Some(previous) = (0..index).rev().find(|&i| !lines[i].trim().is_empty()) {
+            if matches!(LibtestEvent::parse(lines[previous]), Some(LibtestEvent::Start(n)) if n == ignored)
+            {
+                skip[previous] = true;
+            }
+        }
+    }
+    let first = indices[0].0;
+    let mut result = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if index == first {
+            result.push(summary.as_str());
+        }
+        if !skip[index] {
+            result.push(*line);
+        }
+    }
+    result.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::compress::cargo::CargoCompressor;
+    use crate::compress::Compressor;
+
+    #[test]
+    fn cargo_test_folds_filtered_targets_and_keeps_real_results() {
+        let empty = |name: &str, counts: &str| {
+            format!(
+            "     Running tests/{name}.rs (target/debug/deps/{name}-123)\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; {counts}; finished in 0.00s\n\n"
+        )
+        };
+        let mut output = empty("filtered_a", "0 ignored; 0 measured; 8 filtered out");
+        output.push_str(&empty("empty", "0 ignored; 0 measured; 0 filtered out"));
+        output.push_str(&empty(
+            "filtered_b",
+            "2 ignored; 1 measured; 3 filtered out",
+        ));
+        output.push_str("     Running tests/passes.rs (target/debug/deps/passes-123)\n\nrunning 73 tests\ntest result: ok. 73 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n");
+        output.push_str("     Running tests/passes2.rs (target/debug/deps/passes2-123)\n\nrunning 38 tests\ntest result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n");
+        output.push_str("     Running tests/failure.rs (target/debug/deps/failure-123)\n\nrunning 1 test\ntest broken ... FAILED\n\nfailures:\n\n---- broken stdout ----\nthread 'broken' panicked at src/lib.rs:1:1:\nbroken\n\nfailures:\n    broken\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\nerror: test failed, to rerun pass `--test failure`\n");
+        let result = CargoCompressor.compress_with_exit_code("cargo test", &output, Some(101));
+        let text = &result.text;
+        assert!(
+            text.contains("test result: ok. 0 passed; 0 failed (3 test targets ran no tests)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("test result: ok. 73 passed; 0 failed"),
+            "{text}"
+        );
+        assert!(
+            text.contains("test result: ok. 38 passed; 0 failed"),
+            "{text}"
+        );
+        assert!(
+            text.contains("test result: FAILED. 0 passed; 1 failed"),
+            "{text}"
+        );
+        assert!(
+            text.find("test result: FAILED.") < text.find("test result: ok. 73 passed"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("filtered_a") && !text.contains("filtered_b"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("8 filtered out") && !text.contains("3 filtered out"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn cargo_test_folds_short_filtered_output_but_not_ordinary_empty_output() {
+        let filtered = "     Running tests/a.rs (target/debug/deps/a-123)\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 0.00s\n";
+        let result = CargoCompressor.compress_with_exit_code("cargo test", filtered, Some(0));
+        assert_eq!(
+            result.text,
+            "test result: ok. 0 passed; 0 failed (1 test targets ran no tests)"
+        );
+        let empty = filtered.replace("19 filtered out", "0 filtered out");
+        assert_eq!(
+            CargoCompressor
+                .compress_with_exit_code("cargo test", &empty, Some(0))
+                .text,
+            empty
+        );
+    }
+
+    #[test]
+    fn cargo_test_fold_keeps_failed_and_unparseable_results() {
+        let output = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s\n\
+test result: FAILED. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s\n\
+test result: ok. 0 passed; 0 failed; unknown ignored; 0 measured; 2 filtered out; finished in 0.00s";
+        let result = super::fold(output);
+        assert!(result.contains("(1 test targets ran no tests)"), "{result}");
+        assert!(
+            result.contains("test result: FAILED. 0 passed; 0 failed"),
+            "{result}"
+        );
+        assert!(result.contains("unknown ignored"), "{result}");
+    }
+}
