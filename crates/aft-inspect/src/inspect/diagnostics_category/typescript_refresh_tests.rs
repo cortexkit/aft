@@ -121,10 +121,11 @@ fn scoped_typescript_refreshes_a_nested_config_with_generated_worker_types() {
     let generated = worker.join("generated");
     std::fs::create_dir_all(&tests).unwrap();
     std::fs::create_dir(&generated).unwrap();
+    // TypeScript resolves inherited `types` from the consuming config in test/.
     std::fs::write(
         worker.join("tsconfig.worker.json"),
         r#"{
-            "compilerOptions":{"lib":["ES2022"],"types":["./generated/worker-configuration.d.ts"]},
+            "compilerOptions":{"lib":["ES2022"],"types":["../generated/worker-configuration.d.ts"]},
             "watchOptions":{"excludeDirectories":["**"],"excludeFiles":["**/*.d.ts"]}
         }"#,
     )
@@ -149,6 +150,7 @@ fn scoped_typescript_refreshes_a_nested_config_with_generated_worker_types() {
             .contains("Cannot find name 'TextEncoder'"),
         "{before:#}"
     );
+    let before_generation = ts.refresh_epoch();
 
     std::fs::write(
         generated.join("worker-configuration.d.ts"),
@@ -159,6 +161,10 @@ fn scoped_typescript_refreshes_a_nested_config_with_generated_worker_types() {
     assert_eq!(after["coverage"]["authoritative"], 1, "{after:#}");
     assert_eq!(after["errors"], 0, "{after:#}");
     let refreshed = ts.refresh_epoch();
+    assert!(
+        refreshed > before_generation,
+        "the generated types must refresh the project"
+    );
 
     std::fs::write(
         &file,
