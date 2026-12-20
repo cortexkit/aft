@@ -47,6 +47,8 @@ use build_report::{BuildCause, ColdBuildLog};
 use conversion::{extract_recorded, parse_record, staged_failure, warn_conversion_failure};
 use staged_records::StagedKind;
 
+mod build_admission;
+pub(super) use build_admission::COLD_BUILD_CAP;
 mod build_report;
 #[cfg(test)]
 mod cold_build_probe;
@@ -1313,31 +1315,6 @@ impl Checkout {
         reservation: BuildReservation,
     ) -> Result<BuildReport, DataError> {
         self.build_reserved_as(measure, reservation, BuildCause::Build)
-    }
-
-    fn build_reserved_as(
-        &self,
-        measure: bool,
-        reservation: BuildReservation,
-        cause: BuildCause,
-    ) -> Result<BuildReport, DataError> {
-        // A refresh already inside the engine finishes first. The reservation
-        // blocks new refreshes, so no decoded engine overlaps the cold scan.
-        let result = self.disk_write_attempt(WriteClass::Large, |attempt| {
-            if attempt.adopt_installed()? && !self.needs_build() {
-                return Ok(BuildReport {
-                    superseded: true,
-                    ..BuildReport::default()
-                });
-            }
-            self.clear_engine_for_build();
-            let _alloc_label =
-                crate::alloc_trace::scope(crate::alloc_trace::Label::INDEX_BUILD, Some(&self.root));
-            self.build_inner(measure, cause, attempt)
-        });
-        drop(reservation);
-        self.note_outcome("build", &result);
-        result
     }
 
     fn clear_engine_for_build(&self) {

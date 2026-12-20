@@ -313,7 +313,8 @@ enum Pool {
 impl Pool {
     fn cap(self) -> usize {
         match self {
-            Pool::Build | Pool::Fill => 2,
+            Pool::Build => super::checkout::COLD_BUILD_CAP,
+            Pool::Fill => 2,
             Pool::Refresh => 4,
         }
     }

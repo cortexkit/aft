@@ -98,6 +98,8 @@ pub fn render_memory_census_with_roots(
             "last_relief_allocator_accounting_source": relief.accounting_source,
             "last_relief_rss_drop_bytes": relief.rss_drop_bytes,
             "last_relief_phys_footprint_drop_bytes": relief.phys_footprint_drop_bytes,
+            "last_relief_phys_footprint_before_bytes": relief.phys_footprint_before_bytes,
+            "last_relief_phys_footprint_after_bytes": relief.phys_footprint_after_bytes,
             "dead_code_snapshots": {
                 "roots": dead_code_snapshots.roots,
                 "bytes": dead_code_snapshots.bytes,
@@ -530,6 +532,13 @@ mod tests {
         let census = render_memory_census(&snapshot, None);
         let relief_source = census["process"].get("last_relief_source").unwrap();
         assert!(relief_source.is_null() || relief_source.is_string());
+        for field in [
+            "last_relief_phys_footprint_before_bytes",
+            "last_relief_phys_footprint_after_bytes",
+        ] {
+            let reading = census["process"].get(field).unwrap();
+            assert!(reading.is_null() || reading.is_u64());
+        }
         assert_eq!(
             census["process"]["reusable_parser_pools"]["bytes_status"],
             "partial"

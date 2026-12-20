@@ -165,7 +165,7 @@ impl Checkout {
                 drop(changes);
                 drop(state);
                 drop(published);
-                return self.cold_after_refresh(fallback, &work, reservation, building);
+                return self.cold_after_refresh(fallback, work, reservation, building);
             }
         }
         // Opening the family's reader needs I/O. Do it before locking the
@@ -240,7 +240,7 @@ impl Checkout {
                 if !by_build && reservation.is_none() {
                     return Ok(None);
                 }
-                return self.cold_after_refresh(fallback, &work, reservation, building);
+                return self.cold_after_refresh(fallback, work, reservation, building);
             }
             Ok(Err(error)) => {
                 self.clear_engine_slot(&mut slot);
@@ -346,7 +346,7 @@ impl Checkout {
     fn cold_after_refresh(
         &self,
         fallback: EngineUpdate,
-        work: &RefreshWork<'_>,
+        work: RefreshWork<'_>,
         reservation: Option<BuildReservation>,
         building: Option<&mut DiskWrite<'_>>,
     ) -> Result<Option<UpdateStats>, DataError> {
@@ -367,17 +367,22 @@ impl Checkout {
             }
             EngineUpdate::Applied(..) => unreachable!("only cold fallbacks reach this branch"),
         }
+        drop(work);
         let started = Instant::now();
         let rebuilt = if let Some(reservation) = reservation {
             self.build_reserved_as(false, reservation, BuildCause::RefreshFallback)?
         } else {
             // The outer build is reusing another checkout's publication
             // and already holds the reservation.
-            self.build_inner(
+            let rebuilt = self.build_inner(
                 false,
                 BuildCause::RefreshFallback,
                 building.expect("the refresh is inside its own build"),
-            )?
+            );
+            crate::memory::request_checkout_allocator_relief(
+                crate::memory::CheckoutReliefSource::RefreshFallback,
+            );
+            rebuilt?
         };
         Ok(Some(UpdateStats {
             cold_build: true,
