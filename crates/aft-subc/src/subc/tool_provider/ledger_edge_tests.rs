@@ -111,11 +111,11 @@ async fn next_frame(socket: &mut tokio::sync::mpsc::Receiver<WriterFrame>) -> Wr
 fn keyed_read(corr: u64, call_key: &str) -> DecodedFrame {
     request(
         corr,
-        json!({"name":"read", "arguments":{"filePath":"README.md"}, "call_key":call_key}),
+        &json!({"name":"read", "arguments":{"filePath":"README.md"}, "call_key":call_key}),
     )
 }
 
-fn request(corr: u64, body: Value) -> DecodedFrame {
+fn request(corr: u64, body: &Value) -> DecodedFrame {
     DecodedFrame {
         parsed_body: Default::default(),
         confinement: None,
@@ -127,7 +127,7 @@ fn request(corr: u64, body: Value) -> DecodedFrame {
             42,
             1,
             corr,
-            serde_json::to_vec(&body).unwrap(),
+            serde_json::to_vec(body).unwrap(),
         )
         .unwrap(),
         phase_trace: PhaseTrace::new(Instant::now()),
@@ -203,18 +203,7 @@ fn closed_writer_logs(key: &str, durable: bool) -> Vec<String> {
                 send_reliable_writer_frame(&writer, &call.metrics, terminal, "test")
                     .await
                     .unwrap();
-                drop(writer);
-                proxy.await.unwrap();
-
-                // The settlement task holds its own writer sender until it has
-                // tried to forward the reply. Wait for it before checking logs.
-                tokio::time::timeout(Duration::from_secs(30), async {
-                    while writer_refs.strong_count() != 0 {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                })
-                .await
-                .expect("the settlement task must finish");
+                finish_closed_writer(writer, proxy, writer_refs).await;
                 assert!(!call
                     .edge
                     .calls
@@ -233,6 +222,239 @@ fn closed_writer_logs(key: &str, durable: bool) -> Vec<String> {
             })
     });
     logs
+}
+
+async fn finish_closed_writer(
+    writer: WriterSender,
+    proxy: tokio::task::JoinHandle<()>,
+    writer_refs: tokio::sync::mpsc::WeakSender<WriterFrame>,
+) {
+    drop(writer);
+    proxy.await.unwrap();
+    // The settlement task holds its own writer sender until it has tried to
+    // forward the reply. Wait for that task before checking the captured logs.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while writer_refs.strong_count() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the settlement task must finish");
+}
+
+fn capture_ledger_logs(test: impl std::future::Future<Output = ()>) -> Vec<String> {
+    crate::logging::capture_log_lines(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(test)
+    })
+    .1
+}
+
+#[test]
+fn keyed_call_logs_retained_failed_replay() {
+    assert_failed_replay_logs("failed-replay", false);
+}
+
+#[test]
+fn keyed_call_logs_retained_failed_attached_replay() {
+    assert_failed_replay_logs("failed-attached-replay", true);
+}
+
+fn assert_failed_replay_logs(key: &str, attached: bool) {
+    let logs = capture_ledger_logs(async {
+        let mut call = ledger_edge_fixture(key);
+        let route = route_key(42, 1);
+        let identity = call.routes.get_mut(&route).unwrap();
+        Arc::get_mut(&mut identity.0).unwrap().trust = BindTrust::Untrusted;
+        let arguments = json!({"path":"README.md"});
+        let digest =
+            composition_digest(&json!({"name":"read", "schema_pin":null, "arguments":arguments}))
+                .unwrap();
+        let recorded = RecordedFrame {
+            ty: FrameType::Response,
+            body: serde_json::to_vec(
+                &json!({"content":[{"type":"text","text":"read failed"}], "isError":true}),
+            )
+            .unwrap(),
+        };
+        let settle = || {
+            call.with_conn(|conn| {
+                assert!(ledger::settle(
+                    conn,
+                    &call.key,
+                    &recorded,
+                    "not_found",
+                    None,
+                    ledger::now_ms()
+                )
+                .unwrap());
+            })
+        };
+        call.with_conn(|conn| {
+            ledger::admit(conn, &call.key, &digest, None, State::DispatchStarted).unwrap();
+        });
+        let waiting = call
+            .edge
+            .attach_wait_without_poll
+            .get_or_init(Default::default);
+        if !attached {
+            settle();
+        }
+        let (actual, mut socket) = tokio::sync::mpsc::channel(8);
+        let (writer, proxy) = call
+            .edge
+            .proxy(actual, call.executor.clone(), call.metrics.clone());
+        let decoded = request(
+            8,
+            &json!({"name":"read", "arguments":arguments, "call_key":key}),
+        );
+        assert!(call
+            .edge
+            .defer(
+                decoded,
+                &call.routes,
+                &call.executor,
+                &writer,
+                &call.metrics
+            )
+            .is_ok());
+        if attached {
+            tokio::time::timeout(Duration::from_secs(30), waiting.notified())
+                .await
+                .expect("the repeat must attach before the row settles");
+            settle();
+        }
+        let mut reply = next_frame(&mut socket).await;
+        assert_eq!(
+            (reply.header.corr, reply.header.ty),
+            (8, FrameType::Response)
+        );
+        reply.prepare_client_delivery().unwrap();
+        assert_eq!(
+            reply.body(),
+            recorded.body.as_slice(),
+            "the private code must not change the replay body"
+        );
+        drop(writer);
+        proxy.await.unwrap();
+        assert!(socket.recv().await.is_none());
+    });
+    assert_keyed_call_logs(&logs, key, "read", "not_found");
+}
+
+#[test]
+fn keyed_call_logs_retained_running_hold_on_closed_writer() {
+    let key = "saved-running-hold";
+    assert_keyed_call_logs(&closed_handoff_logs(key, None), key, "bash", "late");
+}
+
+#[test]
+fn keyed_call_logs_retained_drain_handoff_on_closed_writer() {
+    let key = "saved-drain-handoff";
+    assert_keyed_call_logs(&closed_handoff_logs(key, Some(true)), key, "bash", "late");
+}
+
+#[test]
+fn keyed_call_logs_no_answer_for_unsaved_drain_handoff_on_closed_writer() {
+    let logs = closed_handoff_logs("unsaved-drain-handoff", Some(false));
+    assert_eq!(
+        logs.iter()
+            .filter(|line| line.contains("keyed call "))
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["INFO keyed call received carrier=direct key=unsaved-drain-handoff route=42 tool=bash"]
+    );
+}
+
+fn closed_handoff_logs(key: &str, drain_saved: Option<bool>) -> Vec<String> {
+    capture_ledger_logs(async {
+        let mut call = ledger_edge_fixture(key);
+        let route = route_key(42, 1);
+        let (actual, socket) = tokio::sync::mpsc::channel(8);
+        let writer_refs = actual.downgrade();
+        let (writer, proxy) = call
+            .edge
+            .proxy(actual, call.executor.clone(), call.metrics.clone());
+        let decoded = request(
+            7,
+            &json!({"name":"bash", "arguments":{"command":"true","description":"fixture"}, "call_key":key}),
+        );
+        assert!(call
+            .edge
+            .defer(
+                decoded,
+                &call.routes,
+                &call.executor,
+                &writer,
+                &call.metrics
+            )
+            .is_ok());
+        let admitted = tokio::time::timeout(Duration::from_secs(30), call.ready.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.frame.header.corr, 7);
+        assert!(!call.edge.finish_waiting(&admitted.frame));
+        call.with_conn(|conn| ledger::link_task(conn, &call.key, DRAIN_TASK).unwrap());
+        drop(socket);
+
+        if let Some(saved) = drain_saved {
+            if !saved {
+                call.with_conn(|conn| {
+                    conn.execute_batch(
+                        "CREATE TRIGGER refuse_detach BEFORE UPDATE OF recovered ON call_ledger
+                     BEGIN SELECT RAISE(ABORT, 'detach fixture failure'); END;",
+                    )
+                    .unwrap()
+                });
+            }
+            drain_bash(
+                &call.ctx,
+                &call.metrics,
+                &writer,
+                route,
+                call.routes[&route].clone(),
+            )
+            .await;
+        } else {
+            let frame = wire::build_held_frame(
+                PROTOCOL_VERSION,
+                route,
+                7,
+                control_flags(),
+                "running",
+                Some(json!({"task_id":DRAIN_TASK})),
+            )
+            .unwrap();
+            call.with_conn(|conn| {
+                assert!(
+                    ledger::hold_running(conn, &call.key, DRAIN_TASK, &frame.body, true).unwrap()
+                );
+            });
+            let held = WriterFrame::held(frame, "running", false);
+            send_reliable_writer_frame(&writer, &call.metrics, held, "test")
+                .await
+                .unwrap();
+        }
+        finish_closed_writer(writer, proxy, writer_refs).await;
+        call.with_conn(|conn| {
+            let recovered = conn
+                .query_row(
+                    "SELECT recovered FROM call_ledger WHERE carrier=?1 AND call_key=?2",
+                    rusqlite::params![call.key.carrier, call.key.call_key],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap();
+            assert_eq!(
+                recovered,
+                drain_saved.unwrap_or(true),
+                "the test must distinguish saved and unsaved handoffs"
+            );
+        });
+    })
 }
 
 #[test]
@@ -270,10 +492,7 @@ fn keyed_call_logs_admission_refusal_but_not_unkeyed_calls() {
                 );
                 assert!(call.ready.try_recv().is_err());
 
-                let unkeyed = request(
-                    8,
-                    json!({"name":"read", "arguments":{"filePath":"README.md"}}),
-                );
+                let unkeyed = request(8, &json!({"name":"read", "arguments":{"path":"README.md"}}));
                 assert!(call
                     .edge
                     .defer(
@@ -320,7 +539,7 @@ fn keyed_call_logs_running_handoff_with_task_id() {
                         .proxy(actual, call.executor.clone(), call.metrics.clone());
                 let decoded = request(
                     7,
-                    json!({
+                    &json!({
                         "name":"bash", "arguments":{"command":"true","description":"fixture"},
                         "call_key":"handed-back"
                     }),
@@ -401,7 +620,7 @@ fn assert_patch_logs(key: &str, expected_line: &str, outcome: &str, late: bool) 
                 );
                 let (actual, mut socket) = tokio::sync::mpsc::channel(8);
                 let (writer, proxy) = call.edge.proxy(actual, call.executor.clone(), call.metrics.clone());
-                let decoded = request(7, json!({"name":"patch", "preset":"head", "arguments":{"patchText":patch}, "call_key":key}));
+                let decoded = request(7, &json!({"name":"patch", "preset":"head", "arguments":{"patchText":patch}, "call_key":key}));
                 assert!(call.edge.defer(decoded, &call.routes, &call.executor, &writer, &call.metrics).is_ok());
                 let admitted = tokio::time::timeout(Duration::from_secs(30), call.ready.recv())
                     .await.unwrap().unwrap();
