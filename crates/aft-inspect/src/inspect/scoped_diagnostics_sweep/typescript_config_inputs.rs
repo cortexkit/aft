@@ -1,12 +1,35 @@
 use super::{hash_mtime, hash_path, Probe};
 use crate::lsp::tsconfig_membership::{
-    extends_candidates, has_wildcard, parse_tsconfig_source, MAX_EXTENDS_DEPTH,
+    extends_candidates, has_wildcard, parse_tsconfig_source, RawTsConfig, MAX_EXTENDS_DEPTH,
 };
 use aft_base::path_identity::normalize_path;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, Metadata};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+#[derive(Default)]
+pub(super) struct ConfigInputs {
+    configs: HashMap<PathBuf, ParsedConfig>,
+    source_names: HashMap<PathBuf, HashMap<PathBuf, HashSet<OsString>>>,
+}
+
+impl ConfigInputs {
+    pub(super) fn clear_source_listings(&mut self) {
+        self.source_names.clear();
+    }
+}
+
+#[derive(Clone)]
+struct ParsedConfig {
+    modified: SystemTime,
+    len: u64,
+    digest: blake3::Hash,
+    fields: Arc<RawTsConfig>,
+}
 
 impl Probe {
     pub(super) fn explicit_config_inputs(
@@ -34,13 +57,13 @@ impl Probe {
         if parents.len() > MAX_EXTENDS_DEPTH || !parents.insert(config.to_path_buf()) {
             return None;
         }
-        let source = self.read_config(config, metadata)?;
-        hasher.update(blake3::hash(source.as_bytes()).as_bytes());
-        let fields = parse_tsconfig_source(&source).ok()?;
+        let parsed = self.parsed_config(config, metadata)?;
+        hasher.update(parsed.digest.as_bytes());
+        let fields = &parsed.fields;
         let origin = config.parent()?;
 
         let mut inherited_types = None;
-        for parent in fields.extends {
+        for parent in &fields.extends {
             self.check_deadline()?;
             let parent = parent.trim().replace('\\', "/");
             if !has_explicit_path(&parent) {
@@ -59,23 +82,23 @@ impl Probe {
             }
         }
 
-        for file in fields.files.into_iter().flatten() {
+        for file in fields.files.iter().flatten() {
             self.check_deadline()?;
             let file = file.trim().replace('\\', "/");
             if !file.is_empty() && !has_wildcard(&file) {
-                let _ = self.local_file_input(hasher, &origin.join(file), boundary)?;
+                self.literal_input(hasher, &origin.join(file), boundary)?;
             }
         }
-        for file in fields.include.into_iter().flatten() {
+        for file in fields.include.iter().flatten() {
             self.check_deadline()?;
             let file = file.trim().replace('\\', "/");
             // Extensionless include entries name directory trees, not files.
             if !has_wildcard(&file) && Path::new(&file).extension().is_some() {
-                let _ = self.local_file_input(hasher, &origin.join(file), boundary)?;
+                self.literal_input(hasher, &origin.join(file), boundary)?;
             }
         }
         parents.remove(config);
-        Some(fields.types.or(inherited_types))
+        Some(fields.types.clone().or(inherited_types))
     }
 
     fn type_inputs(
@@ -88,10 +111,7 @@ impl Probe {
         for file in types.into_iter().flatten() {
             self.check_deadline()?;
             let file = file.trim().replace('\\', "/");
-            let declaration_name = !file.contains('/')
-                && [".d.ts", ".d.mts", ".d.cts"]
-                    .iter()
-                    .any(|suffix| file.ends_with(suffix));
+            let declaration_name = !file.contains('/') && super::is_declaration_name(&file);
             if !has_wildcard(&file) && (has_explicit_path(&file) || declaration_name) {
                 let path = origin.join(&file);
                 let _ = self.local_file_input(hasher, &path, boundary)?;
@@ -102,6 +122,78 @@ impl Probe {
             }
         }
         Some(())
+    }
+
+    fn literal_input(
+        &mut self,
+        hasher: &mut blake3::Hasher,
+        path: &Path,
+        boundary: &Path,
+    ) -> Option<()> {
+        let path = normalize_path(path);
+        if !path.starts_with(boundary) || path == boundary {
+            return Some(());
+        }
+        let name = path.file_name()?;
+        if name.to_str().is_some_and(super::is_declaration_name) {
+            let _ = self.local_file_input(hasher, &path, boundary)?;
+            return Some(());
+        }
+
+        // tsserver watches ordinary sources. Only their absence is an extra
+        // project input; one directory listing covers every source in it.
+        let parent = path.parent()?;
+        let present = match self
+            .config_inputs
+            .source_names
+            .get(boundary)
+            .and_then(|directories| directories.get(parent))
+        {
+            Some(names) => names.contains(name),
+            None => {
+                let names = self.source_names(parent, boundary)?;
+                let present = names.contains(name);
+                self.config_inputs
+                    .source_names
+                    .entry(boundary.to_path_buf())
+                    .or_default()
+                    .insert(parent.to_path_buf(), names);
+                present
+            }
+        };
+        if !present {
+            hasher.update(b"missing source");
+            hash_path(hasher, &path);
+        }
+        Some(())
+    }
+
+    fn source_names(&mut self, parent: &Path, boundary: &Path) -> Option<HashSet<OsString>> {
+        let mut names = HashSet::new();
+        let Some(target) = self.canonical_input(parent, boundary)? else {
+            return Some(names);
+        };
+        self.charge_metadata_op()?;
+        let mut entries = match fs::read_dir(target) {
+            Ok(entries) => entries,
+            Err(error) if is_absent(&error) => return Some(names),
+            Err(_) => return None,
+        };
+        while let Some(entry) = self.next_entry(&mut entries)? {
+            names.insert(entry.file_name());
+        }
+        Some(names)
+    }
+
+    fn canonical_input(&mut self, path: &Path, boundary: &Path) -> Option<Option<PathBuf>> {
+        debug_assert!(path.starts_with(boundary));
+        self.charge_metadata_op()?;
+        let target = match fs::canonicalize(path) {
+            Ok(target) => normalize_path(&target),
+            Err(error) if is_absent(&error) => return Some(None),
+            Err(_) => return None,
+        };
+        target.starts_with(boundary).then_some(Some(target))
     }
 
     /// Record absent paths as well as existing files. An error for an in-scope
@@ -117,20 +209,10 @@ impl Probe {
             return Some(None);
         }
         hash_path(hasher, &path);
-        self.charge_metadata_op()?;
-        let target = match fs::canonicalize(&path) {
-            Ok(target) => normalize_path(&target),
-            Err(error)
-                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
-            {
-                hasher.update(&[0]);
-                return Some(None);
-            }
-            Err(_) => return None,
+        let Some(target) = self.canonical_input(&path, boundary)? else {
+            hasher.update(&[0]);
+            return Some(None);
         };
-        if !target.starts_with(boundary) {
-            return None;
-        }
         self.charge_metadata_op()?;
         let metadata = fs::symlink_metadata(&target).ok()?;
         if metadata.is_symlink() {
@@ -145,6 +227,27 @@ impl Probe {
         hasher.update(&metadata.len().to_le_bytes());
         hash_mtime(hasher, metadata.modified().ok()?);
         Some(Some((target, metadata)))
+    }
+
+    fn parsed_config(&mut self, config: &Path, metadata: &Metadata) -> Option<ParsedConfig> {
+        let modified = metadata.modified().ok()?;
+        let len = metadata.len();
+        if let Some(parsed) = self.config_inputs.configs.get(config) {
+            if parsed.modified == modified && parsed.len == len {
+                return Some(parsed.clone());
+            }
+        }
+        let source = self.read_config(config, metadata)?;
+        let parsed = ParsedConfig {
+            modified,
+            len,
+            digest: blake3::hash(source.as_bytes()),
+            fields: Arc::new(parse_tsconfig_source(&source).ok()?),
+        };
+        self.config_inputs
+            .configs
+            .insert(config.to_path_buf(), parsed.clone());
+        Some(parsed)
     }
 
     fn read_config(&mut self, config: &Path, metadata: &Metadata) -> Option<String> {
@@ -163,6 +266,10 @@ impl Probe {
         self.check_deadline()?;
         Some(source)
     }
+}
+
+fn is_absent(error: &std::io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
 fn has_explicit_path(reference: &str) -> bool {

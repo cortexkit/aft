@@ -18,6 +18,7 @@ pub(super) struct Probe {
     remaining_entries: usize,
     remaining_config_bytes: usize,
     directories: HashMap<(PathBuf, Option<PathBuf>), blake3::Hash>,
+    config_inputs: config::ConfigInputs,
 }
 
 impl Probe {
@@ -28,6 +29,7 @@ impl Probe {
             remaining_entries: MAX_DIRECTORY_ENTRIES,
             remaining_config_bytes: MAX_CONFIG_BYTES,
             directories: HashMap::new(),
+            config_inputs: config::ConfigInputs::default(),
         }
     }
 
@@ -43,6 +45,7 @@ impl Probe {
     /// spent waiting for the server. No directory observations cross passes.
     pub(super) fn start_recheck(&mut self, deadline: Instant, remaining_time: Duration) {
         self.directories.clear();
+        self.config_inputs.clear_source_listings();
         self.deadline = deadline.min(Instant::now() + remaining_time);
     }
 
@@ -102,7 +105,7 @@ impl Probe {
         while let Some(entry) = self.next_entry(&mut entries)? {
             let name = entry.file_name();
             let name = name.to_str().unwrap_or_default();
-            if is_project_input(name) || (project_boundary.is_some() && name.ends_with(".d.ts")) {
+            if is_project_input(name) || (project_boundary.is_some() && is_declaration_name(name)) {
                 self.charge_metadata_op()?;
                 let metadata = entry.metadata().ok()?;
                 if metadata.is_symlink() {
@@ -203,6 +206,12 @@ fn is_project_input(name: &str) -> bool {
                 | "pnpm-lock.yaml"
                 | "yarn.lock"
         )
+}
+
+fn is_declaration_name(name: &str) -> bool {
+    [".d.ts", ".d.mts", ".d.cts"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
 }
 
 fn hash_path(hasher: &mut blake3::Hasher, path: &Path) {
@@ -356,8 +365,8 @@ mod tests {
         fs::write(
             &parent,
             r#"{
-                "include":["../generated/runtime.d.ts","../ignored/**/*.d.ts"],
-                "files":["../generated/bindings.d.ts"]
+                "include":["../generated/runtime.d.mts","../ignored/**/*.d.ts"],
+                "files":["../generated/bindings.d.cts"]
             }"#,
         )
         .unwrap();
@@ -365,26 +374,70 @@ mod tests {
         let initial = snapshot();
         fs::write(ignored.join("not-walked.d.ts"), "").unwrap();
         assert_eq!(snapshot(), initial);
-        fs::write(generated.join("runtime.d.ts"), "").unwrap();
+        fs::write(generated.join("runtime.d.mts"), "").unwrap();
         let runtime = snapshot();
         assert_ne!(runtime, initial, "literal include appeared");
-        fs::write(generated.join("bindings.d.ts"), "").unwrap();
+        fs::write(generated.join("bindings.d.cts"), "").unwrap();
         let bindings = snapshot();
         assert_ne!(bindings, runtime, "literal files entry appeared");
-        fs::write(parent, r#"{"include":["../generated/runtime.d.ts"]}"#).unwrap();
-        assert_ne!(snapshot(), bindings, "extended config changed");
+        fs::write(
+            generated.join("bindings.d.cts"),
+            "export declare const binding: number;",
+        )
+        .unwrap();
+        let edited = snapshot();
+        assert_ne!(edited, bindings, "a declaration edit changes the stamp");
+        fs::write(parent, r#"{"include":["../generated/runtime.d.mts"]}"#).unwrap();
+        assert_ne!(snapshot(), edited, "extended config changed");
     }
 
     #[test]
-    fn config_reads_share_the_byte_budget_across_both_passes() {
+    fn recheck_reuses_only_parsed_configs_with_unchanged_metadata() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        fs::write(root.join("tsconfig.json"), "{}").unwrap();
+        let config = root.join("tsconfig.json");
+        fs::write(&config, "{}").unwrap();
         let mut bounded = probe();
         bounded.remaining_config_bytes = 3;
-        assert!(bounded.snapshot(root, root).is_some());
+        let initial = bounded.snapshot(root, root).unwrap();
+        bounded.start_recheck(Instant::now() + MAX_TIME, MAX_TIME);
+        assert_eq!(bounded.snapshot(root, root), Some(initial));
+        assert_eq!(bounded.remaining_config_bytes, 1);
+
+        fs::write(config, r#"{"files":[]}"#).unwrap();
         bounded.start_recheck(Instant::now() + MAX_TIME, MAX_TIME);
         assert!(bounded.snapshot(root, root).is_none());
+    }
+
+    #[test]
+    fn recheck_tracks_missing_literal_sources_but_not_ordinary_source_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let src = root.join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(
+            root.join("tsconfig.json"),
+            r#"{"files":["src/existing.ts","src/generated.ts"],"include":["src/later.mts"]}"#,
+        )
+        .unwrap();
+        fs::write(src.join("existing.ts"), "").unwrap();
+        let mut current = probe();
+        let initial = current.snapshot(root, root).unwrap();
+        fs::write(src.join("existing.ts"), "export const value = true;").unwrap();
+        current.start_recheck(Instant::now() + MAX_TIME, MAX_TIME);
+        assert_eq!(current.snapshot(root, root), Some(initial));
+
+        fs::write(src.join("generated.ts"), "").unwrap();
+        current.start_recheck(Instant::now() + MAX_TIME, MAX_TIME);
+        let generated = current.snapshot(root, root).unwrap();
+        assert_ne!(generated, initial, "missing files entry appeared");
+        fs::write(src.join("later.mts"), "").unwrap();
+        current.start_recheck(Instant::now() + MAX_TIME, MAX_TIME);
+        assert_ne!(
+            current.snapshot(root, root).unwrap(),
+            generated,
+            "missing include appeared"
+        );
     }
 
     #[test]
