@@ -150,6 +150,92 @@ fn keyed_call_logs_late_result() {
 }
 
 #[test]
+fn keyed_call_logs_closed_writer_durable() {
+    let key = "closed-writer-durable";
+    let logs = closed_writer_logs(key, true);
+    assert_keyed_call_logs(&logs, key, "read", "late");
+}
+
+#[test]
+fn keyed_call_logs_closed_writer_non_durable() {
+    let key = "closed-writer-non-durable";
+    let logs = closed_writer_logs(key, false);
+    assert_eq!(
+        logs.iter()
+            .filter(|line| line.contains("keyed call "))
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["INFO keyed call received carrier=direct key=closed-writer-non-durable route=42 tool=read"],
+        "no reply was sent and no result was retained"
+    );
+}
+
+fn closed_writer_logs(key: &str, durable: bool) -> Vec<String> {
+    let (_, logs) = crate::logging::capture_log_lines(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let call = admitted_call(key).await;
+                let request = keyed_read(7, key);
+                assert!(call.edge.has_waiting(&request.frame));
+                assert!(!call.edge.finish_waiting(&request.frame));
+                if !durable {
+                    call.with_conn(|conn| {
+                        conn.execute_batch(
+                            "CREATE TRIGGER refuse_settlement BEFORE UPDATE ON call_ledger
+                             BEGIN SELECT RAISE(ABORT, 'settlement fixture failure'); END;",
+                        )
+                        .unwrap();
+                    });
+                }
+
+                let (actual, socket) = tokio::sync::mpsc::channel(8);
+                let writer_refs = actual.downgrade();
+                let (writer, proxy) =
+                    call.edge
+                        .proxy(actual, call.executor.clone(), call.metrics.clone());
+                drop(socket);
+                let terminal =
+                    response(42, 1, 7, json!({"content":[{"type":"text","text":"done"}]}));
+                let expected_body = terminal.body.clone();
+                send_reliable_writer_frame(&writer, &call.metrics, terminal, "test")
+                    .await
+                    .unwrap();
+                drop(writer);
+                proxy.await.unwrap();
+
+                // The settlement task holds its own writer sender until it has
+                // tried to forward the reply. Wait for it before checking logs.
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while writer_refs.strong_count() != 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the settlement task must finish");
+                assert!(!call
+                    .edge
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .contains_key(&(route_key(42, 1), 7)));
+                let row = row(&call.ctx, &call.key).unwrap();
+                if durable {
+                    assert_eq!(row.state, State::Settled);
+                    assert_eq!(row.outcome.as_deref(), Some("ok"));
+                    assert_eq!(row.frame.unwrap().body, expected_body);
+                } else {
+                    assert_eq!(row.state, State::DispatchStarted);
+                    assert!(row.frame.is_none());
+                }
+            })
+    });
+    logs
+}
+
+#[test]
 fn keyed_call_logs_admission_refusal_but_not_unkeyed_calls() {
     let (_, logs) = crate::logging::capture_log_lines(|| {
         tokio::runtime::Builder::new_current_thread()
