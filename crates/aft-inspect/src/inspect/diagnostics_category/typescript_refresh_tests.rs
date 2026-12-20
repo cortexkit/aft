@@ -275,6 +275,67 @@ fn scoped_typescript_handles_config_whitespace_accepted_only_by_tsserver() {
 }
 
 #[test]
+fn scoped_typescript_reloads_for_types_in_an_opaque_extended_config() {
+    let Some(modules) =
+        pinned_ts5_modules("scoped_typescript_reloads_for_types_in_an_opaque_extended_config")
+    else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    link_sdk(&root, &modules);
+    std::fs::create_dir(root.join("configs")).unwrap();
+    std::fs::create_dir(root.join("generated")).unwrap();
+    std::fs::write(
+        root.join("tsconfig.json"),
+        r#"{"extends":"./configs/base.json","include":["*.ts"]}"#,
+    )
+    .unwrap();
+    // tsserver reads UTF-16LE. The input probe cannot extract paths from it.
+    let parent = r#"{
+        "compilerOptions":{"lib":["ES2022"],"types":["./generated/runtime.d.ts"]},
+        "watchOptions":{"excludeDirectories":["**"],"excludeFiles":["**/*.d.ts"]}
+    }"#;
+    let parent = std::iter::once(0xfeffu16)
+        .chain(parent.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    std::fs::write(root.join("configs/base.json"), parent).unwrap();
+    let file = root.join("index.ts");
+    std::fs::write(&file, "export const name = (req: Request) => req.name;\n").unwrap();
+    let ts = ScopedTypescript::start(&root, &file, &modules);
+    let before = ts.inspect();
+    assert_eq!(before["coverage"]["authoritative"], 1, "{before:#}");
+    assert!(
+        before.to_string().contains("Cannot find name 'Request'"),
+        "{before:#}"
+    );
+    let epoch = ts.refresh_epoch();
+
+    std::fs::write(
+        root.join("generated/runtime.d.ts"),
+        "interface Request { name: string; }\n",
+    )
+    .unwrap();
+    let after = ts.inspect();
+    assert_eq!(after["coverage"]["authoritative"], 1, "{after:#}");
+    assert_eq!(after["errors"], 0, "{after:#}");
+    let refreshed = ts.refresh_epoch();
+    assert!(
+        refreshed > epoch,
+        "an opaque parent must not be a reload baseline"
+    );
+
+    let unchanged = ts.inspect();
+    assert_eq!(unchanged["coverage"]["authoritative"], 1, "{unchanged:#}");
+    assert_eq!(unchanged["errors"], 0, "{unchanged:#}");
+    assert!(
+        ts.refresh_epoch() > refreshed,
+        "opaque inputs require a reload on every warm inspect"
+    );
+}
+
+#[test]
 fn scoped_typescript_4_refreshes_warm_project_after_type_generation() {
     check_warm_typescript_4_refresh(
         "scoped_typescript_4_refreshes_warm_project_after_type_generation",
