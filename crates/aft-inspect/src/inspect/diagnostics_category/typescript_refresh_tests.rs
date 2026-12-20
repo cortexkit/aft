@@ -107,6 +107,76 @@ fn scoped_typescript_refreshes_after_install_and_type_generation() {
 }
 
 #[test]
+fn scoped_typescript_refreshes_a_nested_config_with_generated_worker_types() {
+    let Some(modules) = pinned_ts5_modules(
+        "scoped_typescript_refreshes_a_nested_config_with_generated_worker_types",
+    ) else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    link_sdk(&root, &modules);
+    let worker = root.join("workers/models");
+    let tests = worker.join("test");
+    let generated = worker.join("generated");
+    std::fs::create_dir_all(&tests).unwrap();
+    std::fs::create_dir(&generated).unwrap();
+    std::fs::write(
+        worker.join("tsconfig.worker.json"),
+        r#"{
+            "compilerOptions":{"lib":["ES2022"],"types":["./generated/worker-configuration.d.ts"]},
+            "watchOptions":{"excludeDirectories":["**"],"excludeFiles":["**/*.d.ts"]}
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tests.join("tsconfig.json"),
+        r#"{"extends":"../tsconfig.worker.json","include":["*.ts"]}"#,
+    )
+    .unwrap();
+    let file = tests.join("fleet-keys.test.ts");
+    std::fs::write(
+        &file,
+        "declare const env: Env;\nexport const state = [new TextEncoder(), env.MODELS_DB];\n",
+    )
+    .unwrap();
+    let ts = ScopedTypescript::start(&root, &file, &modules);
+    let before = ts.inspect();
+    assert_eq!(before["coverage"]["authoritative"], 1, "{before:#}");
+    assert!(
+        before
+            .to_string()
+            .contains("Cannot find name 'TextEncoder'"),
+        "{before:#}"
+    );
+
+    std::fs::write(
+        generated.join("worker-configuration.d.ts"),
+        "declare class TextEncoder {}\ninterface Env { MODELS_DB: string; }\n",
+    )
+    .unwrap();
+    let after = ts.inspect();
+    assert_eq!(after["coverage"]["authoritative"], 1, "{after:#}");
+    assert_eq!(after["errors"], 0, "{after:#}");
+    let refreshed = ts.refresh_epoch();
+
+    std::fs::write(
+        &file,
+        "declare const env: Env;\nexport const state: number = env.MODELS_DB;\nexport const encoder = new TextEncoder();\n",
+    )
+    .unwrap();
+    let edited = ts.inspect();
+    assert_eq!(edited["coverage"]["authoritative"], 1, "{edited:#}");
+    assert_eq!(edited["errors"], 1, "{edited:#}");
+    assert!(edited.to_string().contains("not assignable"), "{edited:#}");
+    assert_eq!(
+        ts.refresh_epoch(),
+        refreshed,
+        "editing the document does not change project inputs"
+    );
+}
+
+#[test]
 fn scoped_typescript_4_refreshes_warm_project_after_type_generation() {
     let test = "scoped_typescript_4_refreshes_warm_project_after_type_generation";
     let Some(bridge) = pinned_ts5_modules(test) else {
