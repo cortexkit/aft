@@ -255,15 +255,25 @@ fn capture_ledger_logs(test: impl std::future::Future<Output = ()>) -> Vec<Strin
 
 #[test]
 fn keyed_call_logs_retained_failed_replay() {
-    assert_failed_replay_logs("failed-replay", false);
+    assert_failed_replay_logs("failed-replay", false, false);
 }
 
 #[test]
 fn keyed_call_logs_retained_failed_attached_replay() {
-    assert_failed_replay_logs("failed-attached-replay", true);
+    assert_failed_replay_logs("failed-attached-replay", true, false);
 }
 
-fn assert_failed_replay_logs(key: &str, attached: bool) {
+#[test]
+fn keyed_call_logs_closed_writer_replay() {
+    assert_failed_replay_logs("closed-replay", false, true);
+}
+
+#[test]
+fn keyed_call_logs_closed_writer_replay_after_attach() {
+    assert_failed_replay_logs("closed-attached-replay", true, true);
+}
+
+fn assert_failed_replay_logs(key: &str, attached: bool, closed_writer: bool) {
     let logs = capture_ledger_logs(async {
         let mut call = ledger_edge_fixture(key);
         let route = route_key(42, 1);
@@ -303,7 +313,9 @@ fn assert_failed_replay_logs(key: &str, attached: bool) {
         if !attached {
             settle();
         }
-        let (actual, mut socket) = tokio::sync::mpsc::channel(8);
+        let (actual, socket) = tokio::sync::mpsc::channel(8);
+        let writer_refs = actual.downgrade();
+        let socket = (!closed_writer).then_some(socket);
         let (writer, proxy) = call
             .edge
             .proxy(actual, call.executor.clone(), call.metrics.clone());
@@ -327,22 +339,34 @@ fn assert_failed_replay_logs(key: &str, attached: bool) {
                 .expect("the repeat must attach before the row settles");
             settle();
         }
-        let mut reply = next_frame(&mut socket).await;
-        assert_eq!(
-            (reply.header.corr, reply.header.ty),
-            (8, FrameType::Response)
-        );
-        reply.prepare_client_delivery().unwrap();
-        assert_eq!(
-            reply.body(),
-            recorded.body.as_slice(),
-            "the private code must not change the replay body"
-        );
-        drop(writer);
-        proxy.await.unwrap();
-        assert!(socket.recv().await.is_none());
+        if let Some(mut socket) = socket {
+            let mut reply = next_frame(&mut socket).await;
+            assert_eq!(
+                (reply.header.corr, reply.header.ty),
+                (8, FrameType::Response)
+            );
+            reply.prepare_client_delivery().unwrap();
+            assert_eq!(
+                reply.body(),
+                recorded.body.as_slice(),
+                "the private code must not change the replay body"
+            );
+            drop(writer);
+            proxy.await.unwrap();
+            assert!(socket.recv().await.is_none());
+        } else {
+            finish_closed_writer(writer, proxy, writer_refs).await;
+            let settled = row(&call.ctx, &call.key).unwrap();
+            assert_eq!(settled.state, State::Settled);
+            assert_eq!(settled.frame.unwrap().body, recorded.body);
+        }
     });
-    assert_keyed_call_logs(&logs, key, "read", "not_found");
+    assert_keyed_call_logs(
+        &logs,
+        key,
+        "read",
+        if closed_writer { "late" } else { "not_found" },
+    );
 }
 
 #[test]
