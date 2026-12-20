@@ -292,6 +292,7 @@ fn parse_tsconfig(tsconfig_path: &Path) -> Result<RawTsConfig, String> {
 }
 
 pub(crate) fn parse_tsconfig_source(source: &str) -> serde_json::Result<RawTsConfig> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let value = serde_json::from_str::<Value>(&strip_jsonc(source))?;
     Ok(RawTsConfig {
         extends: match value.get("extends") {

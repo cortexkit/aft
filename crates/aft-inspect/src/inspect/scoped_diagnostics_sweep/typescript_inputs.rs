@@ -416,6 +416,30 @@ mod tests {
     }
 
     #[test]
+    fn opaque_extended_config_preserves_other_project_inputs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("configs")).unwrap();
+        fs::create_dir(root.join("generated")).unwrap();
+        fs::write(
+            root.join("tsconfig.json"),
+            r#"{"extends":"./configs/base.json","files":["generated/runtime.d.ts"]}"#,
+        )
+        .unwrap();
+        // UTF-16LE with a BOM. The probe can hash it without decoding it.
+        fs::write(
+            root.join("configs/base.json"),
+            [0xff, 0xfe, b'{', 0, b'}', 0],
+        )
+        .unwrap();
+        let snapshot = || probe().snapshot(root, root).unwrap();
+        let initial = snapshot();
+        assert_eq!(snapshot(), initial);
+        fs::write(root.join("generated/runtime.d.ts"), "").unwrap();
+        assert_ne!(snapshot(), initial, "parsed paths are still tracked");
+    }
+
+    #[test]
     fn recheck_reuses_only_parsed_configs_with_unchanged_metadata() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();

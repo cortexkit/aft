@@ -237,11 +237,18 @@ impl Probe {
             }
         }
         let source = self.read_config(config, metadata)?;
+        // TypeScript can accept syntax or encodings this JSONC parser cannot.
+        // Track the raw bytes in that case, but do not infer referenced paths
+        // from the unparsed config. All other inputs are still checked.
+        let fields = std::str::from_utf8(&source)
+            .ok()
+            .and_then(|text| parse_tsconfig_source(text).ok())
+            .unwrap_or_default();
         let parsed = ParsedConfig {
             modified,
             len,
-            digest: blake3::hash(source.as_bytes()),
-            fields: Arc::new(parse_tsconfig_source(&source).ok()?),
+            digest: blake3::hash(&source),
+            fields: Arc::new(fields),
         };
         self.config_inputs
             .configs
@@ -249,18 +256,16 @@ impl Probe {
         Some(parsed)
     }
 
-    fn read_config(&mut self, config: &Path, metadata: &Metadata) -> Option<String> {
+    fn read_config(&mut self, config: &Path, metadata: &Metadata) -> Option<Vec<u8>> {
         let limit = self.remaining_config_bytes;
         if metadata.len() > limit as u64 {
             return None;
         }
         self.charge_metadata_op()?;
         let file = crate::project_content::open(config).ok()?;
-        let mut source = String::new();
+        let mut source = Vec::new();
         // A file can grow between metadata collection and the read.
-        file.take(limit as u64 + 1)
-            .read_to_string(&mut source)
-            .ok()?;
+        file.take(limit as u64 + 1).read_to_end(&mut source).ok()?;
         self.remaining_config_bytes = limit.checked_sub(source.len())?;
         self.check_deadline()?;
         Some(source)
