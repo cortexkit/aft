@@ -107,6 +107,59 @@ fn scoped_typescript_refreshes_after_install_and_type_generation() {
 }
 
 #[test]
+fn scoped_typescript_4_refreshes_warm_project_after_type_generation() {
+    let test = "scoped_typescript_4_refreshes_warm_project_after_type_generation";
+    let Some(bridge) = pinned_ts5_modules(test) else {
+        return;
+    };
+    let Some(ts4) = std::env::var_os("AFT_TEST_TS4_NODE_MODULES").map(PathBuf::from) else {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "SKIP {test}: pinned ts4/node_modules not configured"
+        );
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    link_sdk(&root, &ts4);
+    std::fs::write(
+        root.join("tsconfig.json"),
+        r#"{"compilerOptions":{"lib":["ES2022"]},"include":["*.ts"],"watchOptions":{"excludeDirectories":["**"],"excludeFiles":["**/*.d.ts"]}}"#,
+    )
+    .unwrap();
+    let file = root.join("index.ts");
+    std::fs::write(&file, "export const name = (req: Request) => req.name;\n").unwrap();
+    let ts = ScopedTypescript::new(&root, &file, &bridge);
+    assert_eq!(ts.key.kind, ServerKind::TypeScript(Some("4.9.5".into())));
+    let started = settled_lsp(&mut ts.ctx.lsp(), |lsp| {
+        lsp.ensure_server_for_file(&file, &ts.snapshot.config)
+    });
+    assert!(started.contains(&ts.key), "{started:?}");
+    let before = ts.inspect();
+    assert_eq!(before["coverage"]["authoritative"], 1, "{before:#}");
+    assert_eq!(before["errors"], 1, "{before:#}");
+    assert!(
+        before.to_string().contains("Cannot find name 'Request'"),
+        "{before:#}"
+    );
+
+    ts.open(&file);
+    let epoch = ts.refresh_epoch();
+    std::fs::write(
+        root.join("worker-configuration.d.ts"),
+        "interface Request { name: string; }\n",
+    )
+    .unwrap();
+    let after = ts.inspect();
+    assert_eq!(after["coverage"]["authoritative"], 1, "{after:#}");
+    assert_eq!(after["errors"], 0, "{after:#}");
+    assert!(
+        ts.refresh_epoch() > epoch,
+        "the warm TypeScript project must reload"
+    );
+}
+
+#[test]
 fn scoped_typescript_does_not_reload_unchanged_large_install() {
     let Some(modules) =
         pinned_ts5_modules("scoped_typescript_does_not_reload_unchanged_large_install")
@@ -243,6 +296,13 @@ struct ScopedTypescript {
 
 impl ScopedTypescript {
     fn start(root: &Path, file: &Path, modules: &Path) -> Self {
+        let ts = Self::new(root, file, modules);
+        // Open the file first so inspect reuses the server's existing project state.
+        ts.open(file);
+        ts
+    }
+
+    fn new(root: &Path, file: &Path, modules: &Path) -> Self {
         let mut config = Config {
             project_root: Some(root.to_owned()),
             ..Config::default()
@@ -259,10 +319,6 @@ impl ScopedTypescript {
             key.kind.clone(),
             modules.join(".bin/typescript-language-server"),
         );
-        // Open the file first so inspect reuses the server's existing project state.
-        let opened =
-            settled_lsp(&mut ctx.lsp(), |lsp| lsp.ensure_file_open(file, &config)).unwrap();
-        assert!(opened.server_keys.contains(&key), "{opened:?}");
         Self {
             ctx,
             key,
@@ -274,6 +330,14 @@ impl ScopedTypescript {
             ),
             scope: JobScope::from_roots(root.to_owned(), vec![file.to_owned()]),
         }
+    }
+
+    fn open(&self, file: &Path) {
+        let opened = settled_lsp(&mut self.ctx.lsp(), |lsp| {
+            lsp.ensure_file_open(file, &self.snapshot.config)
+        })
+        .unwrap();
+        assert!(opened.server_keys.contains(&self.key), "{opened:?}");
     }
 
     fn inspect(&self) -> Value {
