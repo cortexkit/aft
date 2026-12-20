@@ -1,6 +1,86 @@
 use super::*;
 
 #[tokio::test]
+async fn runon_return_paths_macos_accepts_new_output_directory_in_linked_worktree() {
+    const REQUESTED: &[&str] = &["out/ck-occipital.gz", "out/absent.txt"];
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("projects/occipital");
+    git_fixture(&project);
+    let scratch = temp.path().join("scratch");
+    let worktree = scratch.join("occipital-release");
+    add_git_worktree(&project, &worktree, "release");
+    std::os::unix::fs::symlink(&project, scratch.join("occipital")).unwrap();
+    std::os::unix::fs::symlink(&project, worktree.join("back-to-project")).unwrap();
+    assert!(worktree.join(".git").is_file());
+    assert!(!worktree
+        .canonicalize()
+        .unwrap()
+        .starts_with(project.canonicalize().unwrap()));
+    assert!(!worktree.join("out").exists());
+
+    let ctx = restarted_context(&project);
+    let daemon = aft_engine::test_bridge::bash_remote::remote_wire::daemon_with_capabilities(
+        Script::ReturnVectorReporting {
+            vector: "failed-missing",
+            paths: REQUESTED,
+            changed: REQUESTED,
+            acknowledge_windows: false,
+        },
+        RETURN_CLAIMS,
+        1,
+    )
+    .await;
+    for (path, reason) in [
+        ("../x", "return_paths path ../x must not use .."),
+        (
+            "back-to-project/x",
+            "back-to-project/x resolves outside the project",
+        ),
+        (
+            "back-to-project/missing/x",
+            "back-to-project/missing/x resolves outside the project",
+        ),
+    ] {
+        let response = handle_with_policy(
+            &ctx,
+            Some(launch(daemon.connection().clone())),
+            serde_json::json!({"command": "make dist", "runon": "macos", "workdir": worktree, "return_paths": [path]}),
+        );
+        assert!(!response.success, "{response:?}");
+        assert_eq!(response.data["code"], "return_paths_refused");
+        assert_eq!(
+            response.data["message"],
+            format!("return_paths refused: {reason}; the command did not run")
+        );
+    }
+    assert!(exec_runs(&daemon).is_empty());
+
+    let mut call = return_call(REQUESTED);
+    call["runon"] = serde_json::json!("macos");
+    call["workdir"] = serde_json::json!(worktree);
+    let (reply, _) = orchestrated_reply(&ctx, &daemon, call).await;
+    assert!(reply.success, "{reply:?}");
+    let runs = exec_runs(&daemon);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["platform"], "macos");
+    for (field, expected) in [
+        ("cwd", &worktree),
+        ("workspace_key", &worktree),
+        ("repository_root", &project),
+    ] {
+        let actual = std::path::Path::new(runs[0][field].as_str().unwrap());
+        assert_eq!(
+            actual.canonicalize().unwrap(),
+            expected.canonicalize().unwrap(),
+            "{field}"
+        );
+    }
+    assert_eq!(runs[0]["return_paths"], serde_json::json!(REQUESTED));
+    assert_eq!(fs::read(worktree.join(REQUESTED[0])).unwrap(), b"hello");
+    assert!(!project.join("out").exists());
+}
+
+#[tokio::test]
 async fn runon_return_paths_read_lists_new_side_checkout_directory() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().join("project");

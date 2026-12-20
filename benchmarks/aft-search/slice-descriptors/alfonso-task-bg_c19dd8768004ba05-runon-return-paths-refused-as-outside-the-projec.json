@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["runon-return-paths"],
+  "note": "Exercise macOS runon output admission in a linked worktree outside the project root. No search routing or ranking changes."
+}
