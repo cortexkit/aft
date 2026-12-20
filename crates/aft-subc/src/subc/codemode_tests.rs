@@ -9,6 +9,8 @@ use subc_protocol::scope::ScopeStamp;
 
 const OWNER: &str = "prefrontal";
 
+#[path = "codemode_completion_tests.rs"]
+mod completions;
 #[path = "codemode_restart_tests.rs"]
 mod restart;
 
@@ -477,6 +479,32 @@ async fn dispatch_read(
     executor: &Arc<Executor>,
     body: &Value,
 ) -> String {
+    let mut replies = dispatch_call(routes, route, corr, executor, body, audit_read)
+        .await
+        .plain;
+    let mut reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
+        .await
+        .expect("the read terminates")
+        .expect("writer stays open");
+    reply.project_tool_result().unwrap();
+    String::from_utf8_lossy(&reply.body).into_owned()
+}
+
+struct CallReplies {
+    plain: mpsc::Receiver<WriterFrame>,
+    bash: mpsc::Receiver<bash::BashDeferredCompletion>,
+    deferred: mpsc::UnboundedReceiver<PendingSubcResponse>,
+    metrics: Arc<DispatchPathMetrics>,
+}
+
+async fn dispatch_call(
+    routes: &HashMap<RouteChannel, RouteIdentity>,
+    route: RouteChannel,
+    corr: u64,
+    executor: &Arc<Executor>,
+    body: &Value,
+    dispatch: DispatchFn,
+) -> CallReplies {
     let frame = Frame::build(
         FrameType::Request,
         control_flags(),
@@ -486,10 +514,11 @@ async fn dispatch_read(
         serde_json::to_vec(body).unwrap(),
     )
     .unwrap();
-    let (writer, mut replies) = mpsc::channel(8);
-    let (bash_tx, _bash_rx) = mpsc::channel(8);
+    let (writer, plain) = mpsc::channel(8);
+    let (bash_tx, bash) = mpsc::channel(8);
     let (touch_tx, _touch_rx) = mpsc::channel(8);
-    let (entries, _deferred_rx) = mpsc::unbounded_channel();
+    let (entries, deferred) = mpsc::unbounded_channel();
+    let metrics = Arc::new(DispatchPathMetrics::new());
     let deferred_tx = DeferredResponseSender {
         entries,
         wake: crate::pending_response::DeferredResponseWake::default(),
@@ -511,7 +540,7 @@ async fn dispatch_read(
         &PersistentCancelSignal::new(),
         &bash_tx,
         &touch_tx,
-        &Arc::new(DispatchPathMetrics::new()),
+        &metrics,
         &mut HashMap::new(),
         &mut HashMap::new(),
         &mut 1,
@@ -519,7 +548,7 @@ async fn dispatch_read(
         &mut HashMap::new(),
         &mut HashMap::new(),
         &mut HashMap::new(),
-        audit_read,
+        dispatch,
         &deferred_tx,
         false,
         1024 * 1024,
@@ -528,12 +557,12 @@ async fn dispatch_read(
     )
     .await
     .unwrap();
-    let mut reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
-        .await
-        .expect("the read terminates")
-        .expect("writer stays open");
-    reply.project_tool_result().unwrap();
-    String::from_utf8_lossy(&reply.body).into_owned()
+    CallReplies {
+        plain,
+        bash,
+        deferred,
+        metrics,
+    }
 }
 
 #[tokio::test]
