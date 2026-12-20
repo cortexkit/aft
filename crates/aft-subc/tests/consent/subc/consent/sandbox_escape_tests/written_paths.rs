@@ -100,6 +100,24 @@ async fn sandbox_escape_refuses_protected_paths_written_inside_words() {
     assert!(f.fake.calls("consent.request").is_empty());
 }
 
+/// A function the line defines moves the shell to a folder the check cannot
+/// follow, so a later relative operand has no folder to be checked in. The
+/// command is refused before the Run once card rather than shown on it
+/// unchecked.
+#[tokio::test]
+async fn sandbox_escape_refuses_relative_operands_after_an_unfollowed_folder_change() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = escape_argument_fixture();
+    let cases = [
+        json!({ "command": r#"f() { cd "$DIR"; }; f; cat key"#, "env": { "DIR": "private" } }),
+        json!({ "command": r#"f() { cd "$DIR"; }; f && head key"#, "env": { "DIR": "private" } }),
+    ];
+    let mut mismatches = Vec::new();
+    expect_code(&f, &cases, "sandbox_escape_unavailable", &mut mismatches);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    assert!(f.fake.calls("consent.request").is_empty());
+}
+
 #[tokio::test]
 async fn sandbox_escape_refuses_settings_that_point_at_credential_files() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
