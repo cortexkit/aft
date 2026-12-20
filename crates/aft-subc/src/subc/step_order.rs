@@ -42,9 +42,8 @@ const UNRECORDED: usize = ACTIVE_CALLS;
 
 fn changes_files(name: &str, args: &Value) -> Option<bool> {
     Some(match crate::tool_gate::canonical_tool_name(name)? {
-        "edit" | "write" | "apply_patch" | "aft_delete" | "aft_move" | "bash" | "powershell" => {
-            true
-        }
+        "edit" | "write" | "apply_patch" | "aft_delete" | "aft_move" | "powershell" => true,
+        "bash" => !bash_runs_only_remotely_without_returns(args),
         "ast_grep_replace" => args.get("dryRun").and_then(Value::as_bool) != Some(true),
         "aft_safety" => matches!(
             args.get("op").and_then(Value::as_str),
@@ -55,6 +54,37 @@ fn changes_files(name: &str, args: &Value) -> Option<bool> {
         | "bash_kill" | "bash_write" => false,
         _ => return None,
     })
+}
+
+fn bash_runs_only_remotely_without_returns(args: &Value) -> bool {
+    let Some(args) = args.as_object() else {
+        return false;
+    };
+    // Explicit runon is refused rather than falling back locally. Blank demands
+    // are dropped by shell translation, and implicit routing may run locally.
+    let mut explicit_runon = false;
+    for (key, value) in args {
+        // Shell translation trims argument keys and accepts return_paths as JSON text.
+        match key.trim() {
+            "runon" if !explicit_runon && value.as_str().is_some_and(|s| !s.trim().is_empty()) => {
+                explicit_runon = true;
+            }
+            "runon" => return false,
+            "return_paths" => {
+                let empty = match value {
+                    Value::Null => true,
+                    Value::Array(paths) => paths.is_empty(),
+                    Value::String(text) => serde_json::from_str::<[(); 0]>(text).is_ok(),
+                    _ => false,
+                };
+                if !empty {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    explicit_runon
 }
 
 pub(super) fn shell_starts_in_background(args: &Value) -> bool {

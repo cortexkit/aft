@@ -258,6 +258,55 @@ async fn two_reads_start_together_but_a_writer_waits_for_both() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn same_step_read_only_waits_for_bash_that_can_write_locally() {
+    let owner = identity("runner");
+    for (mut args, waits) in [
+        (json!({"runon":"linux"}), false),
+        (json!({"runon":"linux","return_paths":null}), false),
+        (json!({"runon":"linux","return_paths":[]}), false),
+        (json!({" runon ":"linux","return_paths":"[ ]"}), false),
+        (json!({"runon":"linux","return_paths":["out"]}), true),
+        (json!({"runon":"linux"," return_paths ":"[\"out\"]"}), true),
+        (json!({"runon":" \t"}), true),
+        (json!({"runon":null}), true),
+        (json!({}), true),
+    ] {
+        let order = StepOrder::default();
+        args["command"] = json!("echo ready");
+        args["background"] = json!(true);
+        assert!(matches!(
+            admit(
+                &order,
+                &owner,
+                2,
+                "read",
+                json!({"path":"out"}),
+                CallStep::new("msg", 1, vec![0], vec![])
+            ),
+            Admission::Wait
+        ));
+        assert!(poll_ready(&order).is_pending());
+        assert!(matches!(
+            admit(
+                &order,
+                &owner,
+                1,
+                "bash",
+                args.clone(),
+                CallStep::new("msg", 0, vec![], vec![])
+            ),
+            Admission::Ready(_)
+        ));
+        let before_start = if waits { Poll::Pending } else { Poll::Ready(2) };
+        assert_eq!(poll_ready(&order), before_start, "{args}");
+        order.shell_started(route_key(1, 1), 1, true);
+        if waits {
+            assert_eq!(poll_ready(&order), Poll::Ready(2), "{args}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn foreground_bash_releases_on_result_and_background_bash_on_start() {
     let order = StepOrder::default();
     let owner = identity("runner");
