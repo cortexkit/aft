@@ -216,6 +216,41 @@ mod tests {
         assert_ne!(snapshot(), generated);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tracks_scoped_package_membership_when_directory_metadata_matches() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let scope = root.join("node_modules/@workspace");
+        fs::create_dir_all(scope.join("package-a")).unwrap();
+        let handle = fs::File::open(&scope).unwrap();
+        let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let restore_mtime = || {
+            handle
+                .set_times(fs::FileTimes::new().set_modified(mtime))
+                .unwrap();
+        };
+        restore_mtime();
+        let old_metadata = handle.metadata().unwrap();
+        let initial = probe().snapshot(root, root).unwrap();
+
+        // A same-length rename keeps the directory size stable; restore the
+        // timestamp to model enumeration returning unchanged attributes.
+        fs::rename(scope.join("package-a"), scope.join("package-b")).unwrap();
+        restore_mtime();
+        let new_metadata = handle.metadata().unwrap();
+        assert_eq!(new_metadata.len(), old_metadata.len());
+        assert_eq!(
+            new_metadata.modified().unwrap(),
+            old_metadata.modified().unwrap()
+        );
+        let renamed = probe().snapshot(root, root).unwrap();
+        assert_ne!(
+            renamed, initial,
+            "package names changed under an unchanged @scope stamp"
+        );
+    }
+
     #[test]
     fn exhausted_metadata_budget_cannot_certify_a_partial_snapshot() {
         let temp = tempfile::tempdir().unwrap();
