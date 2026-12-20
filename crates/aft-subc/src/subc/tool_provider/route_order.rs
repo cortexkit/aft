@@ -15,7 +15,10 @@ use std::sync::Arc;
 
 use subc_protocol::FrameType;
 
+use super::call_log::{Answer, Receipt};
+use super::uncertain_settlement_frame;
 use crate::memory::MemoryEstimate;
+use crate::protocol::Response;
 use crate::subc::memory_owners::CensusInstances;
 use crate::subc::{RouteChannel, WriterFrame, WriterSender};
 
@@ -46,7 +49,80 @@ struct RouteQueue {
 
 enum Slot {
     Pending(u64),
-    Ready(Option<WriterFrame>),
+    Ready(Option<Reply>),
+}
+
+pub(super) struct Reply {
+    frame: WriterFrame,
+    answer: Option<Answer>,
+    durable: bool,
+}
+
+impl Reply {
+    pub(super) fn new(frame: WriterFrame, answer: Option<Answer>, durable: bool) -> Self {
+        Self {
+            frame,
+            answer,
+            durable,
+        }
+    }
+
+    pub(super) fn settled(
+        mut frame: WriterFrame,
+        receipt: Option<Receipt>,
+        settlement: Response,
+        withdrawn: bool,
+        live: bool,
+    ) -> Option<Self> {
+        if !settlement.success {
+            log::warn!(
+                "call ledger settlement failed channel={} epoch={} corr={}: {}",
+                frame.header.channel,
+                frame.header.epoch,
+                frame.header.corr,
+                settlement.data
+            );
+            frame.frame = uncertain_settlement_frame(&frame);
+        }
+        let answer = receipt.map(|receipt| {
+            let outcome = if !settlement.success {
+                "outcome_unknown"
+            } else if !live {
+                "late"
+            } else if withdrawn {
+                "withdrawn"
+            } else {
+                settlement.data["outcome"]
+                    .as_str()
+                    .filter(|code| *code != "unknown")
+                    .or(frame.native_error_code.as_deref())
+                    .unwrap_or("unknown")
+            };
+            receipt.answer(outcome, None)
+        });
+        if live {
+            Some(Self::new(frame, answer, settlement.success))
+        } else {
+            if let Some(answer) = answer.filter(|_| settlement.success) {
+                answer.log();
+            }
+            None
+        }
+    }
+
+    pub(super) async fn send(self, actual: &WriterSender) -> bool {
+        let Ok(permit) = actual.reserve().await else {
+            if let Some(answer) = self.answer.filter(|_| self.durable) {
+                answer.log_late();
+            }
+            return false;
+        };
+        if let Some(answer) = self.answer {
+            answer.log();
+        }
+        permit.send(self.frame);
+        true
+    }
 }
 
 /// A held terminal's place in its route's order.
@@ -76,9 +152,9 @@ impl RouteOrder {
             for slot in &route.queue {
                 match slot {
                     Slot::Pending(_) => pending += 1,
-                    Slot::Ready(Some(frame)) => {
+                    Slot::Ready(Some(reply)) => {
                         frames += 1;
-                        body_bytes += frame.body().len();
+                        body_bytes += reply.frame.body().len();
                     }
                     Slot::Ready(None) => {}
                 }
@@ -90,6 +166,7 @@ impl RouteOrder {
             .count("queued_frame_bytes", body_bytes)
             .count("pending_terminals", pending)
             .gap("body_spare_capacity_shared_bodies_and_frames_outside_route_queue")
+            .gap("queued_call_log_metadata")
     }
 
     /// Takes a place for a terminal that is forwarded later by
@@ -113,19 +190,19 @@ impl RouteOrder {
 
     /// Returns `frame` when it can be sent now. Otherwise it is queued and a
     /// settlement task sends it in order.
-    pub(super) fn admit(&self, route: RouteChannel, frame: WriterFrame) -> Option<WriterFrame> {
+    pub(super) fn admit(&self, route: RouteChannel, reply: Reply) -> Option<Reply> {
         let mut routes = self.routes.lock().unwrap();
         let Some(queue) = routes.get_mut(&route) else {
-            return Some(frame);
+            return Some(reply);
         };
         if queue.flushing
             || !queue.queue.is_empty()
-            || (frame.header.ty == FrameType::Goodbye && queue.settling > 0)
+            || (reply.frame.header.ty == FrameType::Goodbye && queue.settling > 0)
         {
-            queue.queue.push_back(Slot::Ready(Some(frame)));
+            queue.queue.push_back(Slot::Ready(Some(reply)));
             return None;
         }
-        Some(frame)
+        Some(reply)
     }
 
     /// Forwards a reserved terminal (`None` when it sends nothing), then any
@@ -134,14 +211,14 @@ impl RouteOrder {
     pub(super) async fn complete(
         &self,
         ticket: Ticket,
-        frame: Option<WriterFrame>,
+        reply: Option<Reply>,
         actual: &WriterSender,
     ) -> bool {
         let mut open = true;
         match ticket.slot {
             None => {
-                if let Some(frame) = frame {
-                    open = actual.send(frame).await.is_ok();
+                if let Some(reply) = reply {
+                    open = reply.send(actual).await;
                 }
                 let mut routes = self.routes.lock().unwrap();
                 if let Some(queue) = routes.get_mut(&ticket.route) {
@@ -157,7 +234,7 @@ impl RouteOrder {
                         .find(|slot| matches!(slot, Slot::Pending(pending) if *pending == id))
                 });
                 if let Some(slot) = slot {
-                    *slot = Slot::Ready(frame);
+                    *slot = Slot::Ready(reply);
                 }
             }
         }
@@ -193,8 +270,8 @@ impl RouteOrder {
                 owner = true;
                 ready
             };
-            for frame in ready {
-                open &= actual.send(frame).await.is_ok();
+            for reply in ready {
+                open &= reply.send(actual).await;
             }
         }
     }
@@ -212,7 +289,9 @@ mod census_tests {
         let mut frame =
             crate::subc::build_goodbye_frame(subc_protocol::PROTOCOL_VERSION, 42, 3, 0).unwrap();
         frame.body = vec![0; 128];
-        assert!(order.admit(route, frame.into()).is_none());
+        assert!(order
+            .admit(route, Reply::new(frame.into(), None, false))
+            .is_none());
         let queued = order.memory();
         assert_eq!(queued.counts["queued_frames"], 1);
         assert_eq!(queued.counts["queued_frame_bytes"], 128);

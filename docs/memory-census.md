@@ -85,7 +85,9 @@ The `data` payload is:
     "last_relief_allocator_accounting_bytes": 0,
     "last_relief_allocator_accounting_source": "jemalloc_stats_resident_drop",
     "last_relief_rss_drop_bytes": null,
-    "last_relief_phys_footprint_drop_bytes": null
+    "last_relief_phys_footprint_drop_bytes": null,
+    "last_relief_phys_footprint_before_bytes": null,
+    "last_relief_phys_footprint_after_bytes": null
   }
 }
 ```
@@ -291,12 +293,14 @@ only sampled instances. No owner counter waits for a contended lock.
 | `detached_drop_queue` | Outstanding detached idle-release jobs and old publications held by the kept-graph worker. `oldest_age_ms` is the age since that work was handed off, and bytes are the last known checkout estimate or shallow generation estimate at handoff. Other resources released by those jobs are not estimated. |
 
 The `last_relief_*` fields separate the relief request, allocator accounting and
-observed process memory. On macOS, `last_relief_at_ms` is the monotonic timestamp
+observed process memory. `last_relief_at_ms` is the monotonic timestamp
 of the latest completed request, in milliseconds since allocator telemetry began;
-`last_relief_source` identifies `cold_build_stage`, `build_pool_job`, or
-`all_roots_idle` (or `memory_comparison` / `explicit` in probes). Both are null
-until a request has been recorded. On Linux, `last_relief_source` is `periodic`
-once a pass has been scheduled; the timestamp can refer to a pass still running.
+`last_relief_source` identifies `refresh_fallback` and `checkout_teardown` on
+both macOS and Linux. Each of these sources requests allocator relief off the
+routing loop, at most once every 30 seconds. On macOS, the source can also be
+`cold_build_stage`, `build_pool_job`, or `all_roots_idle` (or
+`memory_comparison` / `explicit` in probes); on Linux it can also be `periodic`.
+The timestamp and source are null until a request has completed.
 
 - `last_relief_allocator_accounting_bytes` is what the allocator's own
   accounting says; `last_relief_allocator_accounting_source` names it. On Linux
@@ -312,6 +316,10 @@ once a pass has been scheduled; the timestamp can refer to a pass still running.
   observable when measured. Cold-build and build-pool requests take no
   allocator statistics or before/after memory readings: both drop fields are
   null even if libmalloc reported returning bytes.
+- `last_relief_phys_footprint_before_bytes` and
+  `last_relief_phys_footprint_after_bytes` show the macOS footprint readings
+  when taken. The readings include memory other threads allocated or freed
+  during the pass and can show an increase even when relief returned pages.
 
 There is no periodic relief pass on macOS. On Linux the periodic pass triggers
 on at least 1 GiB of allocator address-space slack, at most once every five

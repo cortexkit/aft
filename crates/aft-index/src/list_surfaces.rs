@@ -821,12 +821,6 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "bounds encoded reply bytes, not a particular result list; oversized replies keep existing status and recovery fields in a transport fallback",
     },
     ExclusionEntry {
-        file: "cli/sandbox_launch/landlock_backend.rs",
-        enclosing_item: "session_task_read_paths",
-        location_or_primitive: "tasks.truncate(MAX_SESSION_READ_TASKS)",
-        reason: "internal Landlock read-grant snapshot; tasks beyond the 500-entry budget stay unreadable without a broader grant, not an agent-visible list",
-    },
-    ExclusionEntry {
         file: "gh_shim.rs",
         enclosing_item: "summarize_bypass_audit",
         location_or_primitive: "BYPASS_AUDIT_RECENT_LIMIT (10), VecDeque::pop_front",

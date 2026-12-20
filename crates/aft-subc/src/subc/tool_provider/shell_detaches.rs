@@ -63,7 +63,7 @@ impl LedgerEdge {
                     Lane::Mutating,
                     "ledger-detach".into(),
                     Box::new(move |ctx| {
-                        detach_shell_row(ctx, &key);
+                        let _ = detach_shell_row(ctx, &key);
                         Response::success("ledger-detach", json!({}))
                     }),
                 );

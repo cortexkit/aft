@@ -53,6 +53,14 @@ pub fn render_memory_census_with_roots(
     snapshot: &crate::memory::MemorySnapshot,
     roots: Map<String, Value>,
 ) -> Value {
+    render_memory_census_with_relief(snapshot, roots, crate::memory::last_allocator_relief())
+}
+
+fn render_memory_census_with_relief(
+    snapshot: &crate::memory::MemorySnapshot,
+    roots: Map<String, Value>,
+    relief: crate::memory::LastAllocatorRelief,
+) -> Value {
     let process = &snapshot.process;
     let dead_code_snapshots = crate::inspect::InspectManager::dead_code_snapshot_census();
     let slack = process.allocator.retained_slack_bytes.unwrap_or(0);
@@ -63,7 +71,6 @@ pub fn render_memory_census_with_roots(
         .bytes_in_use
         .map(|in_use| crate::memory::signed_difference(in_use, process.total_attributed_bytes));
     let process_io = crate::process_io::ProcessIoSnapshot::capture().to_value();
-    let relief = crate::memory::last_allocator_relief();
     let mut result = json!({
         "process": {
             "phys_footprint_bytes": process.phys_footprint_bytes,
@@ -91,6 +98,8 @@ pub fn render_memory_census_with_roots(
             "last_relief_allocator_accounting_source": relief.accounting_source,
             "last_relief_rss_drop_bytes": relief.rss_drop_bytes,
             "last_relief_phys_footprint_drop_bytes": relief.phys_footprint_drop_bytes,
+            "last_relief_phys_footprint_before_bytes": relief.phys_footprint_before_bytes,
+            "last_relief_phys_footprint_after_bytes": relief.phys_footprint_after_bytes,
             "dead_code_snapshots": {
                 "roots": dead_code_snapshots.roots,
                 "bytes": dead_code_snapshots.bytes,
@@ -374,6 +383,34 @@ mod tests {
     }
 
     #[test]
+    fn memory_census_renders_checkout_relief_alongside_owner_and_allocator_samples() {
+        let snapshot = row_cache_fixture();
+        for source in ["refresh_fallback", "checkout_teardown"] {
+            let relief = crate::memory::LastAllocatorRelief {
+                at_ms: Some(50),
+                source: Some(source),
+                accounting_bytes: 4096,
+                accounting_source: Some(crate::memory::RELIEF_ACCOUNTING_SOURCE_MACOS),
+                rss_drop_bytes: Some(0),
+                phys_footprint_drop_bytes: Some(2048),
+                phys_footprint_before_bytes: Some(8192),
+                phys_footprint_after_bytes: Some(6144),
+            };
+            let census = render_memory_census_with_relief(&snapshot, Map::new(), relief);
+            let process = &census["process"];
+            assert_eq!(process["last_relief_source"], source);
+            assert_eq!(process["last_relief_at_ms"], 50);
+            assert_eq!(process["last_relief_phys_footprint_before_bytes"], 8192);
+            assert_eq!(process["last_relief_phys_footprint_after_bytes"], 6144);
+            assert_eq!(process["last_relief_phys_footprint_drop_bytes"], 2048);
+            assert!(process.get("unattributed_in_use_bytes").is_some());
+            assert!(process["malloc_default_zone"]["status"].is_string());
+            assert!(process["jemalloc"]["status"].is_string());
+            assert_eq!(census["owners"]["complete"], false);
+        }
+    }
+
+    #[test]
     fn census_render_moves_110_prebuilt_rows_without_copying() {
         let snapshot = row_cache_fixture();
         let roots = (0..110)
@@ -562,6 +599,13 @@ mod tests {
         let census = render_memory_census(&snapshot, None);
         let relief_source = census["process"].get("last_relief_source").unwrap();
         assert!(relief_source.is_null() || relief_source.is_string());
+        for field in [
+            "last_relief_phys_footprint_before_bytes",
+            "last_relief_phys_footprint_after_bytes",
+        ] {
+            let reading = census["process"].get(field).unwrap();
+            assert!(reading.is_null() || reading.is_u64());
+        }
         assert_eq!(
             census["process"]["reusable_parser_pools"]["bytes_status"],
             "partial"

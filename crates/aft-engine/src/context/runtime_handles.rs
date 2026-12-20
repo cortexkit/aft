@@ -135,6 +135,14 @@ impl AppContext {
         }
         semantic_index.take();
         backup.release_memory();
+        let has_batch = embedding_model.is_some()
+            || refresh_events.is_some()
+            || refresh_requests.is_some()
+            || refresh_worker.is_some()
+            || data_checkout.is_some()
+            || !data_external.is_empty()
+            || !side_callgraphs.is_empty()
+            || data_children.has_slots();
         let released = (
             embedding_model.take(),
             refresh_events.take(),
@@ -170,6 +178,11 @@ impl AppContext {
             .spawn(move || {
                 drop(released);
                 drop(queued);
+                if has_batch {
+                    crate::memory::request_checkout_allocator_relief(
+                        crate::memory::CheckoutReliefSource::CheckoutTeardown,
+                    );
+                }
             });
         drop((semantic_index, backup));
         self.inspect_manager.evict_idle_caches();
