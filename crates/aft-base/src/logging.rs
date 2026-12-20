@@ -2370,7 +2370,7 @@ pub fn note_tool_call_trace(
     name: &str,
     session: &str,
     root: &Path,
-    channel: u16,
+    (channel, epoch): (u16, u32),
     corr: u64,
     phases: ToolCallPhaseDurations,
     caller: ToolCallCaller,
@@ -2441,7 +2441,7 @@ pub fn note_tool_call_trace(
         use std::fmt::Write as _;
         let _ = write!(
             detail,
-            " pre_dispatch_ms={:.3} pre_dispatch_other_ms={:.3}",
+            " epoch={epoch} pre_dispatch_ms={:.3} pre_dispatch_other_ms={:.3}",
             duration_millis_f64(phases.pre_dispatch),
             duration_millis_f64(phases.pre_dispatch_other),
         );
@@ -3652,7 +3652,7 @@ pub mod tests {
             name,
             "test-session",
             Path::new("/repo"),
-            7,
+            (7, 42),
             1,
             slow_phases(),
             caller,
@@ -3662,7 +3662,9 @@ pub mod tests {
                 .borrow_mut()
                 .drain(..)
                 .inspect(|(_, message)| {
-                    assert!(message.starts_with(&format!("slow tool_call name={name} ")))
+                    assert!(message.starts_with(&format!("slow tool_call name={name} ")));
+                    assert!(message.contains(" channel=7 corr=1 "));
+                    assert!(message.contains(" epoch=42 "));
                 })
                 .map(|(level, _)| level)
                 .collect()
@@ -3715,7 +3717,7 @@ pub mod tests {
             "bash_watch",
             "waiting-session",
             Path::new("/repo"),
-            7,
+            (7, 1),
             1,
             phases.clone(),
             ToolCallCaller::Agent,
@@ -3728,7 +3730,7 @@ pub mod tests {
             "bash_watch",
             "waiting-session",
             Path::new("/repo"),
-            7,
+            (7, 1),
             2,
             phases.clone(),
             ToolCallCaller::Agent,
@@ -3744,7 +3746,7 @@ pub mod tests {
             "bash",
             "waiting-session",
             Path::new("/repo"),
-            7,
+            (7, 1),
             3,
             phases,
             ToolCallCaller::Agent,
@@ -3763,7 +3765,7 @@ pub mod tests {
             "read",
             "test-session",
             Path::new("/repo"),
-            7,
+            (7, 1),
             1,
             phases,
             ToolCallCaller::Agent,
@@ -3780,7 +3782,7 @@ pub mod tests {
             "tool.catalog",
             "catalog-fast",
             Path::new("/repo"),
-            7,
+            (7, 1),
             1,
             phases,
             ToolCallCaller::Agent,

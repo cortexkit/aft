@@ -1448,6 +1448,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
                     expires_at: reply_budget.cap(Instant::now() + bash_elicitation_timeout()),
                 },
             );
+            metrics.step_order.shell_phase(
+                route_id,
+                frame.header.corr,
+                super::step_order::BashPhase::PermissionAsk,
+            );
             return send_reliable_writer_frame(tx, metrics, ask_frame, "bash elicitation request")
                 .await;
         }

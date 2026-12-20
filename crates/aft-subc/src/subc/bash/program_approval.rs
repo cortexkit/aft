@@ -338,6 +338,11 @@ pub(super) fn submit(
                 .await;
                 return;
             }
+            metrics.step_order.shell_phase(
+                route,
+                corr,
+                super::super::step_order::BashPhase::PermissionCard,
+            );
         }
         metrics
             .held_bash_calls

@@ -135,6 +135,11 @@ pub fn submit_deferred_bash(
     }
     // Granted permissions resume a call after a prompt, which may outlast the
     // startup allowance. Start admission now, but keep the caller's reply clock.
+    if permissions_granted.is_some() {
+        metrics
+            .step_order
+            .shell_phase(route, corr, super::super::step_order::BashPhase::Starting);
+    }
     let startup_started_at = if permissions_granted.is_some() {
         reply_budget.now()
     } else {
