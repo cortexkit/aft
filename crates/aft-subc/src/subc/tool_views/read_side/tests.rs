@@ -16,7 +16,11 @@ fn read_side_views_cover_every_current_pin_and_no_older_one() {
         let pin = tool.schema_pin().encode().unwrap();
         let view = view(&pin).unwrap_or_else(|| panic!("missing read-side view {pin}"));
         assert!(view.check_pin(&pin).unwrap(), "{pin}");
-        assert_eq!(view.template_revision, 1, "{pin}");
+        let expected_revision = match tool.name.as_str() {
+            "read" | "outline" | "zoom" | "bash_kill" => 2,
+            _ => 1,
+        };
+        assert_eq!(view.template_revision, expected_revision, "{pin}");
         assert_eq!(view.record_schema, registry::schema(&tool.name).unwrap());
         view.summary
             .as_ref()
@@ -53,9 +57,10 @@ fn read_side_templates_use_only_listed_words() {
     }
     let summary = |tool: &str| serde_json::to_value(summary(tool)).unwrap();
     assert_eq!(
-        summary("read"),
-        json!([{"verb":"Read","now":"Reading","one":"file","many":"files","same":"path",
-            "kind":"read","what":{"field":"path","form":"file_name"}}])
+        summary("read")[3],
+        json!({"when":{"field":"readKind","is":["text","picture","binary"]},
+            "verb":"Read","now":"Reading","one":"file","many":"files","same":"path",
+            "kind":"read","what":{"field":"path","form":"file_name"}})
     );
     assert_eq!(
         summary("grep"),
@@ -69,6 +74,7 @@ fn read_side_templates_use_only_listed_words() {
     );
     assert_eq!(summary("bash_watch")[0]["verb"], "Waited for");
     assert_eq!(summary("bash_kill")[0]["now"], "Stopping");
+    assert_eq!(summary("bash_kill")[1]["now"], "Stopping");
 }
 
 #[test]

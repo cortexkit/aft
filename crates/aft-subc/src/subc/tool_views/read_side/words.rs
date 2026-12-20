@@ -62,9 +62,23 @@ pub(super) const APPROVED: &[(&str, &str)] = &[
     ("at_least", "+"),
 ];
 
+// Text for collapsed activity summaries, pending approval of the user-facing wording.
+const PENDING: &[(&str, &str)] = &[
+    ("tried_to_stop", "Tried to stop"),
+    ("tried_to_read", "Tried to read"),
+    ("listed", "Listed"),
+    ("folder", "folder"),
+    ("folders", "folders"),
+    ("github_issue", "issue"),
+    ("github_issues", "issues"),
+    ("github_pull_request", "pull request"),
+    ("github_pull_requests", "pull requests"),
+];
+
 fn word(key: &str) -> &'static str {
     APPROVED
         .iter()
+        .chain(PENDING)
         .find(|(name, _)| *name == key)
         .map(|(_, text)| *text)
         .unwrap_or_else(|| panic!("no read-side word named {key}"))
@@ -96,7 +110,7 @@ mod tests {
 
     #[test]
     fn read_side_words_have_unique_keys_and_fill_as_literals() {
-        let mut keys: Vec<_> = APPROVED.iter().map(|(k, _)| k).collect();
+        let mut keys: Vec<_> = APPROVED.iter().chain(PENDING).map(|(k, _)| k).collect();
         let count = keys.len();
         keys.sort();
         keys.dedup();

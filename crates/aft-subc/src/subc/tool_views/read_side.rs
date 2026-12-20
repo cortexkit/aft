@@ -7,9 +7,9 @@ use std::sync::LazyLock;
 
 use cortexkit_role_tool_provider::{
     catalog::{CatalogTool, ToolVersion},
-    views::{Summary, SummaryCase, SummaryForm, SummaryWhat, ViewManifest, ViewTool},
+    views::{Summary, SummaryCase, SummaryForm, SummaryWhat, SummaryWhen, ViewManifest, ViewTool},
 };
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::{current::CATALOG_DIGEST, versions};
 use crate::subc::rich_ui::records::registry;
@@ -17,6 +17,7 @@ use crate::subc::rich_ui::records::registry;
 pub(super) mod words;
 
 const TEMPLATE_REVISION: u64 = 1;
+const OUTCOME_SUMMARY_REVISION: u64 = 2;
 
 /// The tools that get these views, with the sign each row shows.
 const TOOLS: [(&str, &str); 9] = [
@@ -84,8 +85,12 @@ fn manifest(tool: &CatalogTool, icon: &str) -> ViewManifest {
         ),
         None => ViewTool::new(&tool.name, tool.input_schema.clone(), tool.semantics),
     };
+    let revision = match tool.name.as_str() {
+        "read" | "outline" | "zoom" | "bash_kill" => OUTCOME_SUMMARY_REVISION,
+        _ => TEMPLATE_REVISION,
+    };
     ViewManifest::new(schema, Vec::new(), template)
-        .with_template_revision(TEMPLATE_REVISION)
+        .with_template_revision(revision)
         .with_tool(view_tool)
         .with_summary(summary(&tool.name))
 }
@@ -114,15 +119,7 @@ fn declarations(tool: &str) -> String {
 fn summary(tool: &str) -> Summary {
     let case = |verb: &str, now: &str| SummaryCase::new(words::text(verb), words::text(now));
     let mut case = match tool {
-        "read" | "outline" | "zoom" => {
-            let mut case = case("read", "reading");
-            case.one = Some(words::text("file"));
-            case.many = Some(words::text("files"));
-            case.same = Some("path".into());
-            case.what = Some(SummaryWhat::new("path", Some(SummaryForm::FileName)));
-            case.kind = Some("read".into());
-            case
-        }
+        "read" | "outline" | "zoom" => return read_summary(tool),
         "grep" | "search" | "glob" => {
             let mut case = case("searched", "searching");
             let what = if tool == "search" { "query" } else { "pattern" };
@@ -148,7 +145,65 @@ fn summary(tool: &str) -> Summary {
         case.same = Some("taskId".into());
         case.what = Some(SummaryWhat::new("description", Some(SummaryForm::Text)));
     }
+    if tool == "bash_kill" {
+        let mut stopped = case.clone();
+        // The record emits this result only for a killed task.
+        stopped.when = Some(SummaryWhen::new("killResult", json!("stopped")));
+        case.verb = words::text("tried_to_stop");
+        return Summary::new(vec![stopped, case]);
+    }
     Summary::new(vec![case])
+}
+
+fn read_summary(tool: &str) -> Summary {
+    let named = |verb: &str, one: &str, many: &str| {
+        let mut case = SummaryCase::new(words::text(verb), words::text("reading"));
+        case.one = Some(words::text(one));
+        case.many = Some(words::text(many));
+        case.same = Some("path".into());
+        case.what = Some(SummaryWhat::new("path", Some(SummaryForm::FileName)));
+        case.kind = Some("read".into());
+        case
+    };
+    let when = |mut case: SummaryCase, field: &str, is: Value| {
+        case.when = Some(SummaryWhen::new(field, is));
+        case
+    };
+    let mut cases = match tool {
+        "read" => vec![
+            when(
+                named("listed", "folder", "folders"),
+                "readKind",
+                json!("folder"),
+            ),
+            when(
+                named("read", "github_issue", "github_issues"),
+                "readKind",
+                json!("github_issue"),
+            ),
+            when(
+                named("read", "github_pull_request", "github_pull_requests"),
+                "readKind",
+                json!("github_pull_request"),
+            ),
+        ],
+        "outline" => vec![when(
+            named("listed", "folder", "folders"),
+            "folder",
+            json!(true),
+        )],
+        "zoom" => Vec::new(),
+        other => unreachable!("no read summary for {other}"),
+    };
+    // Failed or missing records have neither of these success-only fields.
+    let (field, is) = if tool == "read" {
+        ("readKind", json!(["text", "picture", "binary"]))
+    } else {
+        ("coverage", json!(["complete", "incomplete"]))
+    };
+    cases.push(when(named("read", "file", "files"), field, is));
+    cases.push(named("tried_to_read", "file", "files"));
+    Summary::new(cases)
 }
 
 pub(super) fn view(pin: &str) -> Option<&'static ViewManifest> {

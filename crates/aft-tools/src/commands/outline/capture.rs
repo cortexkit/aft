@@ -676,6 +676,7 @@ pub(super) fn files_analysis_skip(reason: &str) {
 
 pub(super) fn files_group(path: &Path, discovery: &OutlineFileDiscovery) {
     active(|page| {
+        page.single_dir = page.count == 1;
         page.local(page.index, path);
         page.walk(page.index, discovery);
     });
