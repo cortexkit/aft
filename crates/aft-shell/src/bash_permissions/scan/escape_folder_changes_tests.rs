@@ -365,3 +365,25 @@ fn bash_escape_folder_changes_in_child_shells_stay_there() {
         assert!(report.unplaced_relative, "{command}: {:?}", report.targets);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn bash_escape_folder_changes_hidden_in_strings_count() {
+    let f = fixture();
+    let mut missed = Vec::new();
+    // Each of these can move the shell to a folder the walker can't follow
+    // before the read, through code the walker doesn't parse as commands.
+    for command in [
+        r#"eval 'cd "$DIR"'; head README.md"#,
+        r#". ./setup.sh; head README.md"#,
+        r#"source ./setup.sh; head README.md"#,
+        r#"trap 'cd "$DIR"' DEBUG; head README.md"#,
+        "shopt -s expand_aliases\nalias c='cd \"$DIR\"'\nc\nhead README.md",
+    ] {
+        let report = bash_report(&f, command, false);
+        if !report.unplaced_relative {
+            missed.push(format!("{command}: {:?}", report.targets));
+        }
+    }
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
+}
