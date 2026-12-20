@@ -914,23 +914,14 @@ async fn runon_missing_workdir_is_refused_by_name_before_dispatch() {
             "compressed": false,
         }),
     );
-    assert!(response.success, "{response:?}");
-    let task_id = response.data["task_id"].as_str().unwrap();
-    let done = terminal(ctx.bash_background(), task_id).await;
-    assert_eq!(done.info.status, BgTaskStatus::Failed, "{done:?}");
+    assert!(!response.success, "{response:?}");
+    assert_eq!(response.data["code"], "remote_run_refused");
     let expected = format!(
-        "runon refused: working directory does not exist: {}; command did not run (os error 2)",
+        "runon refused: the working folder {} doesn't exist; the command did not run",
         missing_workdir.display()
     );
-    assert_eq!(
-        done.info.status_reason.as_deref(),
-        Some(expected.as_str()),
-        "{done:?}"
-    );
-    assert_eq!(done.child_pid, None);
-    assert_eq!(done.remote_job_id, None);
-    let task = ctx.bash_background().test_task(task_id).unwrap();
-    assert!(!task.test_state().lock().unwrap().metadata().local_fallback_started);
+    assert_eq!(response.data["message"], expected, "{response:?}");
+    assert!(response.data.get("task_id").is_none());
     assert!(!marker.exists(), "a refused runon must never spawn locally");
     assert!(
         exec_runs(&daemon).is_empty(),
