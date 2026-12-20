@@ -1436,16 +1436,12 @@ mod tests {
         assert_eq!(body["complete"], false, "{body}");
         assert_eq!(body["walk_entries_examined"], 3, "{body}");
 
-        let timed =
-            aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_budget_for_test(
-                Duration::from_millis(100),
-                || {
-                    aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_entry_delay_for_test(
-                    Duration::from_millis(250),
-                    || handle_glob(&request, &ctx),
-                )
-                },
-            );
+        // The walk's time budget runs out right after its first match, so the
+        // result does not depend on how fast this runner reaches that match.
+        let timed = aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_deadline_after_matches_for_test(
+            1,
+            || handle_glob(&request, &ctx),
+        );
         let body = serde_json::to_value(&timed).unwrap();
         assert_eq!(body["success"], true, "{body}");
         assert_eq!(body["total"], 1, "{body}");
@@ -1477,16 +1473,13 @@ mod tests {
         }))
         .unwrap();
 
-        let response =
-            aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_budget_for_test(
-                Duration::from_millis(100),
-                || {
-                    aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_entry_delay_for_test(
-                    Duration::from_millis(250),
-                    || handle_glob(&request, &ctx),
-                )
-                },
-            );
+        // Two files match, and the walk's time budget runs out right after the
+        // first one. A wall-clock budget would also start before the walk
+        // itself, so a slow runner could spend it before reaching any match.
+        let response = aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_deadline_after_matches_for_test(
+            1,
+            || handle_glob(&request, &ctx),
+        );
         let body = serde_json::to_value(&response).unwrap();
         assert_eq!(body["success"], true, "{body}");
         assert_eq!(body["complete"], false, "{body}");
@@ -1639,16 +1632,10 @@ mod tests {
         }))
         .unwrap();
 
-        let response =
-            aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_budget_for_test(
-                Duration::from_millis(100),
-                || {
-                    aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_entry_delay_for_test(
-                    Duration::from_millis(250),
-                    || handle_glob(&request, &ctx),
-                )
-                },
-            );
+        let response = aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_deadline_after_matches_for_test(
+            1,
+            || handle_glob(&request, &ctx),
+        );
         let body = serde_json::to_value(&response).unwrap();
         assert_eq!(body["success"], true, "{body}");
         assert_eq!(body["complete"], false, "{body}");
@@ -1682,22 +1669,23 @@ mod tests {
         }))
         .unwrap();
 
-        let response =
-            aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_budget_for_test(
-                Duration::from_millis(50),
-                || {
-                    aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_entry_delay_for_test(
-                    Duration::from_millis(80),
-                    || {
-                        aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_sort_metadata_delay_for_test(
-                            Duration::from_secs(6),
-                            || handle_glob(&request, &ctx),
-                        )
-                    },
-                )
-                },
-            );
+        // The walk's time budget runs out right after its first match, so the
+        // result does not depend on how fast this runner reaches that match.
+        // A walk stopped by its time limit must skip the post-walk sort, whose
+        // per-path metadata reads it has no time for. The reply alone cannot
+        // show a skipped sort (the caller returns the published paths at the
+        // request deadline either way), so count timed-out walks that sorted.
+        let sorts_before =
+            aft_engine::test_bridge::search_misc::grep_executor::timed_out_walk_sorts_for_test();
+        let response = aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_deadline_after_matches_for_test(
+            1,
+            || handle_glob(&request, &ctx),
+        );
+        let sorts =
+            aft_engine::test_bridge::search_misc::grep_executor::timed_out_walk_sorts_for_test()
+                - sorts_before;
         let body = serde_json::to_value(&response).unwrap();
+        assert_eq!(sorts, 0, "a timed-out walk ran the post-walk sort: {body}");
         assert_eq!(body["success"], true, "{body}");
         assert_eq!(body["complete"], false, "{body}");
         assert_eq!(body["files"].as_array().unwrap().len(), 1, "{body}");

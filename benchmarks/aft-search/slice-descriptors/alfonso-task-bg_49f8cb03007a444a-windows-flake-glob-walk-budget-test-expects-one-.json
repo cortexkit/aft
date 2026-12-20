@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Adds a test-support hook that ends the bounded fallback walk with its deadline error after N matches, and moves the glob time-limit tests onto it. Production walks, search routing, candidates, scoring and rendering are unchanged."
+}
