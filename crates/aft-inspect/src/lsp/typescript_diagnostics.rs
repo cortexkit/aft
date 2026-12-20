@@ -27,14 +27,23 @@ pub(super) fn start_semantic_request(
     command: &str,
     arguments: serde_json::Value,
 ) -> Result<PendingLspRequest, LspError> {
+    start_semantic_command(client, command, arguments, true)
+}
+
+pub(super) fn start_semantic_command(
+    client: &mut LspClient,
+    command: &str,
+    arguments: serde_json::Value,
+    expects_result: bool,
+) -> Result<PendingLspRequest, LspError> {
+    // Route the command to the semantic tsserver, not the syntax server.
+    let mut options = serde_json::json!({ "executionTarget": 0 });
+    if !expects_result {
+        options["expectsResult"] = serde_json::Value::Bool(false);
+    }
     client.start_request::<ExecuteCommand>(ExecuteCommandParams {
         command: "typescript.tsserverRequest".into(),
-        arguments: vec![
-            serde_json::json!(command),
-            arguments,
-            // These requests need the full semantic server, not the syntax server.
-            serde_json::json!({ "executionTarget": 0 }),
-        ],
+        arguments: vec![serde_json::json!(command), arguments, options],
         work_done_progress_params: Default::default(),
     })
 }

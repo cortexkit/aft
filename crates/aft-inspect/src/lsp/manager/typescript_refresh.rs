@@ -1,9 +1,21 @@
 use super::*;
-use crate::lsp::typescript_diagnostics::start_semantic_request;
+use crate::lsp::typescript_diagnostics::{start_semantic_command, start_semantic_request};
 use parking_lot::Mutex;
 
 const RELOAD_PROJECTS: &str = "reloadProjects";
+const SERVER_STATUS: &str = "status";
 const MAX_REMEMBERED_PROJECTS: usize = 256;
+
+fn reload_is_notification(kind: &ServerKind) -> bool {
+    let ServerKind::TypeScript(Some(version)) = kind else {
+        return false;
+    };
+    // tsserver started acknowledging reloadProjects in TypeScript 5.6.
+    let mut parts = version.split('.');
+    let major = parts.next().and_then(|part| part.parse::<u32>().ok());
+    let minor = parts.next().and_then(|part| part.parse::<u32>().ok());
+    matches!((major, minor), (Some(0..=4), _) | (Some(5), Some(0..=5)))
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct TypescriptRefreshEpoch(ServerInstanceId, u64);
@@ -50,6 +62,7 @@ impl LspManager {
     ) -> Result<TypescriptRefreshEpoch, LspError> {
         let not_ready =
             || LspError::ServerNotReady("TypeScript project reload did not finish".into());
+        let legacy = reload_is_notification(&key.kind);
         let (epoch, request) = {
             let mut lsp = manager.lock();
             lsp.deliver_pending_watched_backlog();
@@ -85,14 +98,39 @@ impl LspManager {
             client.watched_epoch = client.watched_epoch.wrapping_add(1);
             let epoch = TypescriptRefreshEpoch(client.instance, client.watched_epoch);
             // tsserver's reloadProjects command takes no project selector.
-            let request = start_semantic_request(client, RELOAD_PROJECTS, serde_json::json!({}))?;
+            let request =
+                start_semantic_command(client, RELOAD_PROJECTS, serde_json::json!({}), !legacy)?;
             client.typescript_scoped_inputs.reloading = true;
             (epoch, request)
         };
 
-        // The semantic requests must follow the reload response, not merely
-        // the command's write. Do not hold the manager lock while waiting.
-        let response = request.wait(deadline.saturating_duration_since(Instant::now()));
+        // Wait without holding the manager lock. On versions without a reload
+        // reply, a status reply fences the earlier command on the same semantic
+        // server after the bridge has queued the reload.
+        let ack_command = if legacy {
+            SERVER_STATUS
+        } else {
+            RELOAD_PROJECTS
+        };
+        let response = (|| {
+            let queued = request.wait(deadline.saturating_duration_since(Instant::now()))?;
+            if !legacy {
+                return Ok(queued);
+            }
+            let barrier = {
+                let mut lsp = manager.lock();
+                let client = lsp
+                    .clients
+                    .get_mut(key)
+                    .filter(|client| (client.instance, client.watched_epoch) == (epoch.0, epoch.1))
+                    .ok_or_else(not_ready)?;
+                if Instant::now() >= deadline {
+                    return Err(not_ready());
+                }
+                start_semantic_request(client, SERVER_STATUS, serde_json::json!({}))?
+            };
+            barrier.wait(deadline.saturating_duration_since(Instant::now()))
+        })();
         let mut lsp = manager.lock();
         let client = lsp
             .clients
@@ -102,7 +140,7 @@ impl LspManager {
         client.typescript_scoped_inputs.reloading = false;
         let response = response?;
         if response["type"] != "response"
-            || response["command"] != RELOAD_PROJECTS
+            || response["command"] != ack_command
             || response["success"] != true
             || client.watched_epoch != epoch.1
         {
@@ -139,6 +177,22 @@ impl LspManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_typescript_needs_a_status_reply_to_fence_a_reload() {
+        for version in ["4.9.5", "5.0.4", "5.5.4"] {
+            assert!(
+                reload_is_notification(&ServerKind::TypeScript(Some(version.into()))),
+                "{version}"
+            );
+        }
+        for version in ["5.6.3", "5.9.3", "unknown"] {
+            assert!(
+                !reload_is_notification(&ServerKind::TypeScript(Some(version.into()))),
+                "{version}"
+            );
+        }
+    }
 
     #[test]
     fn evicts_the_oldest_verified_project() {
