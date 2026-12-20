@@ -388,6 +388,32 @@ mod tests {
     }
 
     #[test]
+    fn child_types_replace_inherited_types() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let project = root.join("test");
+        let generated = root.join("generated");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&generated).unwrap();
+        fs::write(
+            root.join("base.json"),
+            r#"{"compilerOptions":{"types":["../generated/parent.d.ts"]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            project.join("tsconfig.json"),
+            r#"{"extends":"../base.json","compilerOptions":{"types":["../generated/child.d.ts"]}}"#,
+        )
+        .unwrap();
+        let snapshot = || probe().snapshot(&project, root).unwrap();
+        let initial = snapshot();
+        fs::write(generated.join("parent.d.ts"), "").unwrap();
+        assert_eq!(snapshot(), initial, "overridden types must not be inputs");
+        fs::write(generated.join("child.d.ts"), "").unwrap();
+        assert_ne!(snapshot(), initial, "the child's type input appeared");
+    }
+
+    #[test]
     #[ignore = "manual no-change metadata probe measurement"]
     fn measure_no_change_probe_on_large_install() {
         let temp = tempfile::tempdir().unwrap();

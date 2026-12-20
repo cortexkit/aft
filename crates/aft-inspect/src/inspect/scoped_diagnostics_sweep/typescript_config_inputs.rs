@@ -17,7 +17,10 @@ impl Probe {
     ) -> Option<()> {
         let boundary = normalize_path(boundary);
         let (config, metadata) = self.local_file_input(hasher, config, &boundary)??;
-        self.config_tree(hasher, &config, &metadata, &boundary, &mut HashSet::new())
+        let types = self.config_tree(hasher, &config, &metadata, &boundary, &mut HashSet::new())?;
+        // TypeScript resolves automatic type directives from the consuming config,
+        // including types inherited from a config in a different directory.
+        self.type_inputs(hasher, types, config.parent()?, &boundary)
     }
 
     fn config_tree(
@@ -27,7 +30,7 @@ impl Probe {
         metadata: &Metadata,
         boundary: &Path,
         parents: &mut HashSet<PathBuf>,
-    ) -> Option<()> {
+    ) -> Option<Option<Vec<String>>> {
         if parents.len() > MAX_EXTENDS_DEPTH || !parents.insert(config.to_path_buf()) {
             return None;
         }
@@ -36,6 +39,7 @@ impl Probe {
         let fields = parse_tsconfig_source(&source).ok()?;
         let origin = config.parent()?;
 
+        let mut inherited_types = None;
         for parent in fields.extends {
             self.check_deadline()?;
             let parent = parent.trim().replace('\\', "/");
@@ -46,7 +50,10 @@ impl Probe {
                 if let Some((parent, metadata)) =
                     self.local_file_input(hasher, &candidate, boundary)?
                 {
-                    self.config_tree(hasher, &parent, &metadata, boundary, parents)?;
+                    let types = self.config_tree(hasher, &parent, &metadata, boundary, parents)?;
+                    if types.is_some() {
+                        inherited_types = types;
+                    }
                     break;
                 }
             }
@@ -67,7 +74,18 @@ impl Probe {
                 let _ = self.local_file_input(hasher, &origin.join(file), boundary)?;
             }
         }
-        for file in fields.types.into_iter().flatten() {
+        parents.remove(config);
+        Some(fields.types.or(inherited_types))
+    }
+
+    fn type_inputs(
+        &mut self,
+        hasher: &mut blake3::Hasher,
+        types: Option<Vec<String>>,
+        origin: &Path,
+        boundary: &Path,
+    ) -> Option<()> {
+        for file in types.into_iter().flatten() {
             self.check_deadline()?;
             let file = file.trim().replace('\\', "/");
             let declaration_name = !file.contains('/')
@@ -83,7 +101,6 @@ impl Probe {
                 }
             }
         }
-        parents.remove(config);
         Some(())
     }
 
