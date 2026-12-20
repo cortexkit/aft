@@ -36,7 +36,10 @@ pub(super) mod escape_arguments;
 mod list_arguments;
 mod operands;
 mod written_paths;
-pub use escape_arguments::{capture_escape_argument_check, capture_escape_argument_targets};
+pub use escape_arguments::{
+    capture_escape_argument_check, capture_escape_argument_report, capture_escape_argument_targets,
+    EscapeArgumentReport,
+};
 #[cfg(unix)]
 pub use list_arguments::capture_list_argument_targets;
 pub use written_paths::{assigned_credential_env_name, written_path_targets};

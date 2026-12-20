@@ -649,10 +649,10 @@ fn handle_with_preflight(
                 analysis_workdir,
                 project_root.as_deref(),
             ));
-            let (asks, argument_targets, written) = if check_arguments {
+            let (asks, arguments) = if check_arguments {
                 run_once_check::capture(powershell, scan_for_escape)
             } else {
-                (scan_for_escape(), Vec::new(), Vec::new())
+                (scan_for_escape(), Default::default())
             };
             let mut asks = match asks {
                 Ok(asks) => asks,
@@ -662,7 +662,7 @@ fn handle_with_preflight(
             // a saved program does not either: check the whole words and the
             // paths written inside them before asks and saved programs.
             if let Err(response) =
-                ctx.check_shell_escape_argument_targets(&req.id, &argument_targets)
+                ctx.check_shell_escape_argument_targets(&req.id, &arguments.targets)
             {
                 return response;
             }
@@ -673,8 +673,13 @@ fn handle_with_preflight(
                     &params.command,
                     &request_env,
                     &[analysis_workdir, cwd.as_path()],
-                    written,
+                    arguments.written,
                 ) {
+                    return response;
+                }
+                if let Err(response) =
+                    run_once_check::refuse_unplaced(&req.id, arguments.unplaced_relative)
+                {
                     return response;
                 }
             }

@@ -25,8 +25,8 @@ pub(super) type PowerShellLine<'a> = Option<(&'a str, &'a Path, Option<&'a Path>
 pub(super) fn capture<T>(
     powershell: PowerShellLine<'_>,
     scan: impl FnOnce() -> T,
-) -> (T, Vec<AccessGrant>, Vec<AccessGrant>) {
-    crate::bash_permissions::scan::capture_escape_argument_check(|| {
+) -> (T, crate::bash_permissions::scan::EscapeArgumentReport) {
+    crate::bash_permissions::scan::capture_escape_argument_report(|| {
         if let Some((command, cwd, project_root)) = powershell {
             crate::bash_permissions::scan::collect_powershell_escape_arguments(
                 command,
@@ -94,9 +94,20 @@ pub(super) fn recheck_at_launch(
 ) -> Result<(), Response> {
     #[cfg(feature = "test-support")]
     hooks::before_launch_recheck();
-    let ((), arguments, written) = capture(powershell, scan);
-    ctx.check_shell_escape_argument_targets(req_id, &arguments)?;
-    check_written(ctx, req_id, command, request_env, cwds, written)
+    let ((), arguments) = capture(powershell, scan);
+    ctx.check_shell_escape_argument_targets(req_id, &arguments.targets)?;
+    check_written(ctx, req_id, command, request_env, cwds, arguments.written)?;
+    refuse_unplaced(req_id, arguments.unplaced_relative)
+}
+
+/// A relative argument the reader could place in no folder cannot be
+/// checked for protected paths, so it refuses with the unavailable-escape
+/// wording rather than reaching the card unchecked.
+pub(super) fn refuse_unplaced(req_id: &str, unplaced_relative: bool) -> Result<(), Response> {
+    if unplaced_relative {
+        return Err(super::sandbox_escape_unavailable(req_id));
+    }
+    Ok(())
 }
 
 /// Lets a test change the filesystem between the card's check and the

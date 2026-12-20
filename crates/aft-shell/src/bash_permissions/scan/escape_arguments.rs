@@ -12,6 +12,21 @@ use tree_sitter::Node;
 struct Capture {
     candidates: Vec<AccessGrant>,
     written: Vec<AccessGrant>,
+    /// Set while collecting from a folder the command may only be in: a path
+    /// that does not exist there adds nothing.
+    only_existing: bool,
+    /// A relative argument whose folder the scan cannot place at all.
+    unplaced_relative: bool,
+}
+
+/// What the escape capture found (see [`capture_escape_argument_report`]).
+#[derive(Debug, Default)]
+pub struct EscapeArgumentReport {
+    pub targets: Vec<AccessGrant>,
+    pub written: Vec<AccessGrant>,
+    /// A literal relative argument of a command whose working folder the
+    /// scan can neither name nor guess, so no path check could read it.
+    pub unplaced_relative: bool,
 }
 
 thread_local! {
@@ -40,12 +55,25 @@ pub fn capture_escape_argument_targets<T>(scan: impl FnOnce() -> T) -> (T, Vec<A
 pub fn capture_escape_argument_check<T>(
     scan: impl FnOnce() -> T,
 ) -> (T, Vec<AccessGrant>, Vec<AccessGrant>) {
+    let (result, report) = capture_escape_argument_report(scan);
+    (result, report.targets, report.written)
+}
+
+/// Also report whether a relative argument could not be placed in any folder.
+pub fn capture_escape_argument_report<T>(scan: impl FnOnce() -> T) -> (T, EscapeArgumentReport) {
     let _restore = Restore(CAPTURE.replace(Some(Capture::default())));
     let result = scan();
     let capture = CAPTURE
         .take()
         .expect("the escape argument capture is active");
-    (result, capture.candidates, capture.written)
+    (
+        result,
+        EscapeArgumentReport {
+            targets: capture.candidates,
+            written: capture.written,
+            unplaced_relative: capture.unplaced_relative,
+        },
+    )
 }
 
 pub(in crate::bash_permissions) fn active() -> bool {
@@ -128,8 +156,13 @@ pub(in crate::bash_permissions) fn collect_redirect(path: &Path, operation: Acce
 
 /// A computed command name or an unsupported option can make the permission
 /// scan unreadable without hiding the other argument words. Use only checked
-/// word boundaries, and resolve relative paths only where the directory walker
-/// knows the working folder.
+/// word boundaries. A relative argument resolves in each folder the directory
+/// walker says the command may start in. When the walker can only guess, the
+/// guessed folders and the starting folder add the paths that exist there.
+/// When it can neither name nor guess a folder and the line has a folder
+/// change it could not follow, a literal relative argument is reported as
+/// unplaced, because no check could read it. Without such a change, the
+/// command runs in the starting folder.
 pub(super) fn recover_unreadable_arguments<'tree>(
     root: Node<'tree>,
     source: &str,
@@ -138,6 +171,12 @@ pub(super) fn recover_unreadable_arguments<'tree>(
     cwd: Option<&Path>,
     cdpath: bool,
 ) {
+    #[derive(Default)]
+    struct Placement {
+        known: Vec<PathBuf>,
+        guesses: Vec<PathBuf>,
+        unplaced: bool,
+    }
     let head = |node: Node<'_>| {
         node.child_by_field_name("name")
             .and_then(|head| decode_literal_word(super::node_text(source, head)))
@@ -147,7 +186,7 @@ pub(super) fn recover_unreadable_arguments<'tree>(
     }
     let functions = function_scope::definitions(root, source);
     let is_function = |head: &str| functions.iter().any(|(name, _)| *name == head);
-    let mut bases = std::collections::HashMap::new();
+    let mut placements = std::collections::HashMap::<_, Placement>::new();
     if let Some(cwd) = cwd {
         super::walk_shell_commands_with_effects(
             source,
@@ -161,38 +200,142 @@ pub(super) fn recover_unreadable_arguments<'tree>(
                         || is_function(&head)
                 })
             },
-            // A command whose folder the walk can only guess keeps no base;
-            // the guesses don't name one folder the arguments are read from.
-            &mut |node, cwd, _| {
+            &mut |node, folder, guesses| {
                 if node.kind() != "command" {
                     return;
                 }
-                bases
-                    .entry(node.byte_range())
-                    .and_modify(|previous| {
-                        if *previous != cwd.map(Path::to_owned) {
-                            *previous = None;
+                let placement = placements.entry(node.byte_range()).or_default();
+                let add = |into: &mut Vec<PathBuf>, folder: &Path| {
+                    if !into.iter().any(|known| known == folder) {
+                        into.push(folder.to_owned());
+                    }
+                };
+                match folder {
+                    Some(folder) => add(&mut placement.known, folder),
+                    None if guesses.is_empty() => placement.unplaced = true,
+                    None => {
+                        for guess in guesses {
+                            add(&mut placement.guesses, guess);
                         }
-                    })
-                    .or_insert_with(|| cwd.map(Path::to_owned));
+                    }
+                }
             },
         );
     }
+    let unplaced = Placement {
+        unplaced: true,
+        ..Placement::default()
+    };
+    // The commands that may move the shell to a folder the walker cannot
+    // follow. Without one, a command the walker cannot place runs in the
+    // starting folder; it only lost track inside a loop or a branch.
+    let unfollowed: Vec<_> = commands
+        .iter()
+        .filter(|&&node| changes_folder_unfollowably(node, source, cdpath, &is_function))
+        .map(|node| node.byte_range())
+        .collect();
     for &node in commands {
         if head(node)
             .is_some_and(|head| super::CWD_COMMANDS.contains(&head.as_str()) && !is_function(&head))
         {
             continue;
         }
-        if let Some(args) = redirect_args::arguments(node, source) {
-            collect(
-                args.into_iter()
-                    .chain(heredoc_args.get(&node).into_iter().flatten().copied())
-                    .map(|arg| super::node_text(source, arg)),
-                bases.get(&node.byte_range()).and_then(Option::as_deref),
-            );
-        }
+        let Some(args) = redirect_args::arguments(node, source) else {
+            continue;
+        };
+        let words: Vec<&str> = args
+            .into_iter()
+            .chain(heredoc_args.get(&node).into_iter().flatten().copied())
+            .map(|arg| super::node_text(source, arg))
+            .collect();
+        let placement = placements.get(&node.byte_range()).unwrap_or(&unplaced);
+        let lost =
+            placement.unplaced && unfollowed.iter().any(|change| *change != node.byte_range());
+        CAPTURE.with_borrow_mut(|state| {
+            let Some(state) = state else { return };
+            for folder in &placement.known {
+                state.collect(words.iter().copied(), Some(folder), None);
+            }
+            let mut possible: Vec<&Path> = placement.guesses.iter().map(PathBuf::as_path).collect();
+            if !possible.is_empty() || (placement.unplaced && !lost) {
+                possible.extend(cwd);
+            }
+            state.only_existing = true;
+            for folder in possible {
+                state.collect(words.iter().copied(), Some(folder), None);
+            }
+            state.only_existing = false;
+            if placement.unplaced {
+                // Absolute paths still resolve wherever the command runs.
+                state.collect(words.iter().copied(), None, None);
+                state.unplaced_relative |= lost && has_relative_literal(&words);
+            }
+        });
     }
+}
+
+/// Whether `node` may move the shell to a folder the directory walker cannot
+/// follow: a computed command name, `source`, `.`, `eval`, a builtin wrapper,
+/// a call of the line's own function, a `cd` or `pushd` under CDPATH, or one
+/// whose target is not literal (`cd "$DIR"`, `cd -`, `cd $TMPDIR`). A literal
+/// target, the home folder and `popd` are followed.
+fn changes_folder_unfollowably(
+    node: Node<'_>,
+    source: &str,
+    cdpath: bool,
+    is_function: &dyn Fn(&str) -> bool,
+) -> bool {
+    // A test (`[ … ]`) or other command without a name changes no folder. A
+    // name built from an expansion may be `cd` or anything else; a name that
+    // is merely not a plain word, such as `[`, is not computed.
+    let Some(name) = node.child_by_field_name("name") else {
+        return false;
+    };
+    let name = super::node_text(source, name);
+    let Some(head) = decode_literal_word(name) else {
+        return name.contains(['$', '`']);
+    };
+    if is_function(&head) {
+        return true;
+    }
+    match head.as_str() {
+        "source" | "." | "eval" | "builtin" | "command" | "trap" | "enable" => true,
+        "cd" | "pushd" => {
+            cdpath
+                || redirect_args::arguments(node, source)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|arg| super::node_text(source, arg))
+                    .find(|word| !word.starts_with('-') || *word == "-")
+                    .is_some_and(|word| {
+                        decode_literal_word(word).is_none_or(|word| word == "-")
+                            && !word.starts_with('~')
+                            && !word.starts_with("$HOME")
+                            && !word.starts_with("\"$HOME")
+                            && !word.starts_with("${HOME}")
+                    })
+        }
+        _ => false,
+    }
+}
+
+/// Whether a literal operand (not an option) is a relative path.
+fn has_relative_literal(words: &[&str]) -> bool {
+    let mut options = true;
+    words.iter().any(|raw| {
+        let Ok(Some(word)) = decode_escape_argument_word(raw) else {
+            return false;
+        };
+        if options && word == "--" {
+            options = false;
+            return false;
+        }
+        !word.is_empty()
+            && !(options && word.starts_with('-'))
+            && !remote_url(&word)
+            && file_scheme(&word).is_none()
+            && resolve_bash_path(&word, None).is_none()
+    })
 }
 
 impl Capture {
@@ -208,8 +351,12 @@ impl Capture {
             let Ok(Some(word)) = decode_escape_argument_word(arg) else {
                 continue;
             };
-            self.written
-                .extend(super::written_paths::written_path_targets(&word, cwd));
+            let only_existing = self.only_existing;
+            self.written.extend(
+                super::written_paths::written_path_targets(&word, cwd)
+                    .into_iter()
+                    .filter(|target| !only_existing || target.path.exists()),
+            );
             if options && word == "--" {
                 options = false;
                 continue;
@@ -267,6 +414,9 @@ impl Capture {
     }
 
     fn push(&mut self, path: PathBuf) {
+        if self.only_existing && !path.exists() {
+            return;
+        }
         let path = expand_short_names(path);
         let kind = if path.is_dir() {
             GrantKind::Subtree
