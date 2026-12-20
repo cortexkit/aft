@@ -1600,6 +1600,79 @@ async fn grants_revived_launch_first_call_restores_without_catalog() {
     assert_eq!(markers, 2, "old-epoch history must remain intact");
 }
 
+#[tokio::test]
+async fn grants_revived_keyed_launch_restores_after_database_wait() {
+    let (_dir, ctx, head, worker) = fixture();
+    let target = head.project_root.join("shared");
+    std::fs::create_dir(&target).unwrap();
+    remote_policy::catalog(
+        catalog_request(json!([{"path":target,"mode":"write"}])),
+        &worker,
+        &ctx,
+    )
+    .unwrap();
+    let revived = at_epoch(&worker, 8);
+    ctx.update_config(|config| config.project_root = Some(revived.project_root.clone()));
+    let db = ctx.db().unwrap();
+    assert!(store::list(&db.lock().unwrap(), &scope_key(&revived))
+        .unwrap()
+        .is_empty());
+
+    let ctx = Arc::new(ctx);
+    ctx.mark_database_runtime_initializing_for_test();
+    let executor = Executor::new();
+    assert!(executor.register_actor(revived.root.clone(), ctx.clone()));
+    let routes = HashMap::from([(route_key(41, 1), revived.clone())]);
+    // Model fourteen seconds already spent waiting since ingress, with time
+    // remaining on the original sixty-second caller deadline.
+    let received_at = Instant::now() - Duration::from_secs(14);
+    let deadline_ms = aft_engine::bash_background::persistence::unix_millis() + 46_000;
+    let decoded = DecodedFrame {
+        parsed_body: Default::default(),
+        confinement: None,
+        launch_restore: None,
+        codemode_policies: None,
+        frame: Frame::build(
+            FrameType::Request,
+            control_flags(),
+            41,
+            1,
+            7,
+            serde_json::to_vec(&json!({
+                "op":"tool.call", "name":"read", "preset":"worker",
+                "arguments":{"filePath":target.join("probe.txt")},
+                "call_key":"revived-read", "deadline_ms":deadline_ms,
+            }))
+            .unwrap(),
+        )
+        .unwrap(),
+        phase_trace: PhaseTrace::new(received_at),
+    };
+    let mut waits = persistence::DatabaseWaits::default();
+    assert!(waits.read_confinement(decoded, &routes, &executor).is_ok());
+    ctx.finish_database_runtime(Ok(()));
+    let decoded = tokio::time::timeout(Duration::from_secs(5), waits.next())
+        .await
+        .expect("database readiness must release the confinement read");
+    assert!(decoded.confinement.is_some());
+    assert!(
+        waits.restore_launch(decoded, &routes, &executor).is_ok(),
+        "the revived keyed read must start restoring grants within its remaining deadline"
+    );
+    let decoded = tokio::time::timeout(Duration::from_secs(5), waits.next())
+        .await
+        .expect("the saved grant must be restored");
+    assert!(matches!(decoded.launch_restore, Some(Ok(()))));
+    assert_eq!(
+        store::list(&db.lock().unwrap(), &scope_key(&revived)).unwrap(),
+        vec![AccessGrant {
+            path: policy_path(&target),
+            kind: GrantKind::Subtree,
+            operation: AccessOperation::Write,
+        }]
+    );
+}
+
 #[test]
 fn grants_future_targets_restore_only_while_launch_parent_exists() {
     let (_dir, ctx, head, worker) = fixture();
