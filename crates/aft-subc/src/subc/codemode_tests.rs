@@ -528,10 +528,11 @@ async fn dispatch_read(
     )
     .await
     .unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
+    let mut reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .expect("the read terminates")
         .expect("writer stays open");
+    reply.project_tool_result().unwrap();
     String::from_utf8_lossy(&reply.body).into_owned()
 }
 
@@ -581,12 +582,18 @@ async fn codemode_reads_leave_background_completion_for_top_level_delivery() {
     let routes = overlay(&f.routes, run, effective);
     for corr in 1..=3 {
         let reply = dispatch_read(&routes, run, corr, &executor, &body).await;
-        assert!(reply.contains("read contents"), "read must succeed: {reply}");
-        let reply: Value = serde_json::from_str(&reply).unwrap();
         assert!(
-            reply["structuredContent"].get("bg_completions").is_none(),
+            reply.contains("read contents"),
+            "read must succeed: {reply}"
+        );
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let structured = reply["structuredContent"]
+            .as_object()
+            .expect("code-mode receives structured results");
+        assert!(
+            !structured.contains_key("bg_completions"),
             "nested read {corr} carried a background completion: {}",
-            reply["structuredContent"]["bg_completions"][0]["task_id"]
+            structured["bg_completions"][0]["task_id"]
         );
     }
 
@@ -605,7 +612,10 @@ async fn codemode_reads_leave_background_completion_for_top_level_delivery() {
         );
     }
     let reply = dispatch_read(&f.routes, head, 5, &executor, &body).await;
-    assert!(reply.contains("read contents"), "read must succeed: {reply}");
+    assert!(
+        reply.contains("read contents"),
+        "read must succeed: {reply}"
+    );
     let reply: Value = serde_json::from_str(&reply).unwrap();
     assert!(reply["structuredContent"].get("bg_completions").is_none());
 }

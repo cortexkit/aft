@@ -599,6 +599,7 @@ mod frame_loop_lock_tests {
                 },
                 Arc::new(drain::BashCallClaim::default()),
                 None,
+                true,
                 false,
                 crate::blocking_wait::ReplyBudget::new(Instant::now(), None),
                 None,
@@ -2070,10 +2071,18 @@ fn finish_bash_poll_done(
     format_context: &crate::subc_format::FormatContext,
     text_tx: &mut Option<oneshot::Sender<String>>,
     control_tx: &mut Option<oneshot::Sender<BashPollControl>>,
+    allow_bg_completions: bool,
     control: BashPollControl,
 ) -> Response {
     let terminal = matches!(control, BashPollControl::Done);
-    let result = finalized_bash_result(response, ctx, session_id, format_context, terminal, None);
+    let result = finalized_bash_result(
+        response,
+        ctx,
+        session_id,
+        format_context,
+        terminal && allow_bg_completions,
+        None,
+    );
     let ToolCallResult { text, response } = result;
     if let Some(tx) = text_tx.take() {
         let _ = tx.send(text);
@@ -2185,6 +2194,9 @@ fn submit_admitted_bash(
     let scope_stamp = cancel.scope.clone();
     let speech_seed = cancel.speech_seed.clone();
     let secret_identity = super::secret_consent::current_identity();
+    let allow_bg_completions = secret_identity
+        .as_ref()
+        .is_none_or(|identity| identity.allows_inline_bg_completions());
     let program_held = secret_identity.as_ref().is_some_and(running_hold_route);
     let task_identity = secret_identity
         .as_ref()
@@ -2655,7 +2667,7 @@ fn submit_admitted_bash(
                                 &format_context_for_spawn,
                                 &mut spawn_text_tx,
                                 &mut spawn_control_tx,
-                                true,
+                                allow_bg_completions,
                                 &mut repeat_for_spawn,
                             );
                         }
@@ -2710,7 +2722,7 @@ fn submit_admitted_bash(
                             return finish_bash_spawn_immediate(
                                 Response::error(&request_id_for_spawn, &error.code, error.message),
                                 ctx, &session_for_spawn, &format_context_for_spawn,
-                                &mut spawn_text_tx, &mut spawn_control_tx, true, &mut repeat_for_spawn,
+                                &mut spawn_text_tx, &mut spawn_control_tx, allow_bg_completions, &mut repeat_for_spawn,
                             );
                         }
                     }
@@ -2735,14 +2747,14 @@ fn submit_admitted_bash(
                     if program_call {
                         if let Err(response) = super::tool_provider::check_program_scope(ctx, &request_id_for_spawn, secret_identity.as_ref().expect("program call has an authenticated identity")) {
                             return finish_bash_spawn_immediate(response, ctx, &session_for_spawn,
-                                &format_context_for_spawn, &mut spawn_text_tx, &mut spawn_control_tx, true, &mut repeat_for_spawn);
+                                &format_context_for_spawn, &mut spawn_text_tx, &mut spawn_control_tx, allow_bg_completions, &mut repeat_for_spawn);
                         }
                     }
                     if program_approval {
                         if let Some(key) = &ledger_key {
                             if let Err(response) = super::tool_provider::begin_approved_call(ctx, key, &request_id_for_spawn, secret_identity.as_ref().expect("program approval has an authenticated identity")) {
                                 return finish_bash_spawn_immediate(response, ctx, &session_for_spawn,
-                                    &format_context_for_spawn, &mut spawn_text_tx, &mut spawn_control_tx, true, &mut repeat_for_spawn);
+                                    &format_context_for_spawn, &mut spawn_text_tx, &mut spawn_control_tx, allow_bg_completions, &mut repeat_for_spawn);
                             }
                         }
                     }
@@ -2847,7 +2859,7 @@ fn submit_admitted_bash(
                             &format_context_for_spawn,
                             &mut spawn_text_tx,
                             &mut spawn_control_tx,
-                            true,
+                            allow_bg_completions,
                             &mut repeat_for_spawn,
                         );
                     }
@@ -2865,7 +2877,7 @@ fn submit_admitted_bash(
                             &format_context_for_spawn,
                             &mut spawn_text_tx,
                             &mut spawn_control_tx,
-                            true,
+                            allow_bg_completions,
                             &mut repeat_for_spawn,
                         );
                     };
@@ -2908,7 +2920,7 @@ fn submit_admitted_bash(
                             &format_context_for_spawn,
                             &mut spawn_text_tx,
                             &mut spawn_control_tx,
-                            true,
+                            allow_bg_completions,
                             &mut repeat_for_spawn,
                         );
                     }
@@ -3216,7 +3228,14 @@ fn submit_admitted_bash(
                                 } else {
                                     launch
                                 };
-                                finalized_bash_result(launch, &ctx, &session, &format, true, repeat)
+                                finalized_bash_result(
+                                    launch,
+                                    &ctx,
+                                    &session,
+                                    &format,
+                                    allow_bg_completions,
+                                    repeat,
+                                )
                             })
                             .await
                             .ok()
@@ -3496,6 +3515,7 @@ fn submit_admitted_bash(
                     cancel,
                     claim.clone(),
                     repeat,
+                    allow_bg_completions,
                     server_completion,
                     reply_budget,
                     awaited_promotion.clone(),
@@ -3954,6 +3974,7 @@ async fn run_deferred_bash_wait(
     cancel: BashWaitCancel,
     claim: Arc<drain::BashCallClaim>,
     repeat: Option<crate::run_tool_call::RepeatObservation>,
+    allow_bg_completions: bool,
     server_completion: bool,
     reply_budget: crate::blocking_wait::ReplyBudget,
     awaited_promotion: Option<AwaitedPromotion>,
@@ -4252,6 +4273,7 @@ async fn run_deferred_bash_wait(
                                     &format_context_for_poll,
                                     &mut poll_text_tx,
                                     &mut poll_control_tx,
+                                    allow_bg_completions,
                                     BashPollControl::Done,
 
                                 );
@@ -4291,6 +4313,7 @@ async fn run_deferred_bash_wait(
                                     &format_context_for_poll,
                                     &mut poll_text_tx,
                                     &mut poll_control_tx,
+                                    allow_bg_completions,
                                     BashPollControl::HandedOff,
 
                                 );
@@ -4326,6 +4349,7 @@ async fn run_deferred_bash_wait(
                                     &format_context_for_poll,
                                     &mut poll_text_tx,
                                     &mut poll_control_tx,
+                                    allow_bg_completions,
                                     BashPollControl::HandedOff,
 
                                 );
@@ -4369,6 +4393,7 @@ async fn run_deferred_bash_wait(
                                     &format_context_for_poll,
                                     &mut poll_text_tx,
                                     &mut poll_control_tx,
+                                    allow_bg_completions,
                                     BashPollControl::TimedHandback,
                                 );
                             }
@@ -4416,6 +4441,7 @@ async fn run_deferred_bash_wait(
                                         &format_context_for_poll,
                                         &mut poll_text_tx,
                                         &mut poll_control_tx,
+                                        allow_bg_completions,
                                         BashPollControl::Done,
                                     )
                                 }

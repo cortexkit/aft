@@ -177,7 +177,8 @@ fn prepare(
                 ctx,
                 &entry.session_id,
                 &entry.bare_name,
-                entry.bind_trust.allows_bash_observation(),
+                entry.bind_trust.allows_bash_observation()
+                    && identity.allows_inline_bg_completions(),
             );
         }
     };
