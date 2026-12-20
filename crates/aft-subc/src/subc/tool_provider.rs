@@ -3085,7 +3085,7 @@ impl LedgerEdge {
                             _ = cancel.cancelled(), if !cancelled_before_read => continue,
                         }
                         let read = row_rx.await.unwrap_or(attach::AttachRead::Unavailable);
-                        let (frame, source) = match read {
+                        let (frame, source, outcome) = match read {
                             attach::AttachRead::Running => {
                                 // Only an identity-matching running row read after the
                                 // stop token proves the repeat attachment can be stopped.
@@ -3156,7 +3156,7 @@ impl LedgerEdge {
                                 } else {
                                     edge.finish_replay(&decoded.frame, &recorded)
                                 };
-                                (frame, None)
+                                (frame, None, None)
                             }
                             attach::AttachRead::Settled(row) => (
                                 edge.finish_recorded_result(
@@ -3165,22 +3165,20 @@ impl LedgerEdge {
                                     row.frame.as_ref(),
                                 ),
                                 row.tool_result_source,
+                                row.outcome,
                             ),
                         };
                         if let Ok(frame) = frame {
                             let _ = send_reliable_writer_frame(
                                 &writer,
                                 &metrics,
-                                if carrier {
-                                    WriterFrame::plain(frame)
-                                } else {
-                                    WriterFrame::retained_tool_response_with_source(
-                                        frame,
-                                        identity.reply_policy(),
-                                        call.arguments.get("path").and_then(Value::as_str),
-                                        source,
-                                    )
-                                },
+                                attach::replay_frame(
+                                    frame,
+                                    (!carrier).then(|| identity.reply_policy()),
+                                    call.arguments.get("path").and_then(Value::as_str),
+                                    source,
+                                    outcome,
+                                ),
                                 "attached ledger result",
                             )
                             .await;
@@ -3209,16 +3207,13 @@ impl LedgerEdge {
                         let _ = send_reliable_writer_frame(
                             &writer,
                             &metrics,
-                            if carrier {
-                                WriterFrame::plain(frame)
-                            } else {
-                                WriterFrame::retained_tool_response_with_source(
-                                    frame,
-                                    identity.reply_policy(),
-                                    call.arguments.get("path").and_then(Value::as_str),
-                                    row.tool_result_source,
-                                )
-                            },
+                            attach::replay_frame(
+                                frame,
+                                (!carrier).then(|| identity.reply_policy()),
+                                call.arguments.get("path").and_then(Value::as_str),
+                                row.tool_result_source,
+                                row.outcome,
+                            ),
                             "ledger replay",
                         )
                         .await;
@@ -4135,8 +4130,11 @@ impl LedgerEdge {
                             Lane::Mutating,
                             "ledger-detach".into(),
                             Box::new(move |ctx| {
-                                let task = detach_shell_row(ctx, &key);
-                                Response::success("ledger-detach", json!({"task": task}))
+                                let (saved, task) = detach_shell_row(ctx, &key);
+                                Response::success(
+                                    "ledger-detach",
+                                    json!({"saved": saved, "task": task}),
+                                )
                             }),
                         );
                         let receipt = edge.call_log.take(route, corr);
@@ -4144,16 +4142,17 @@ impl LedgerEdge {
                         tokio::spawn(async move {
                             let detached =
                                 await_executor_response(rx, "ledger-detach".into()).await;
+                            let saved = detached.data["saved"] == true;
                             let answer = receipt.map(|receipt| {
                                 receipt.answer("held", detached.data["task"].as_str())
                             });
                             let reply = if already_detached {
-                                if let Some(answer) = answer {
+                                if let Some(answer) = answer.filter(|_| saved) {
                                     answer.log();
                                 }
                                 None
                             } else {
-                                Some(Reply::new(outgoing, answer))
+                                Some(Reply::new(outgoing, answer, saved))
                             };
                             order.complete(ticket, reply, &actual).await;
                         });
@@ -4164,6 +4163,8 @@ impl LedgerEdge {
                 let mut parsed = None;
                 let hold = held_mark(&outgoing, &mut parsed);
                 let handoff = hold.as_ref().is_some_and(|hold| hold.reason == "running");
+                // Producers send marked running holds only after saving them.
+                let saved_handoff = handoff && outgoing.held_mark.is_some();
                 let receipt = if terminal && (hold.is_none() || handoff) {
                     edge.call_log.take(route, corr)
                 } else {
@@ -4213,7 +4214,9 @@ impl LedgerEdge {
                     });
                     // A route's Goodbye, and frames after it, may wait behind
                     // the route's terminals that are still settling.
-                    let Some(reply) = order.admit(route, Reply::new(outgoing, answer)) else {
+                    let Some(reply) =
+                        order.admit(route, Reply::new(outgoing, answer, saved_handoff))
+                    else {
                         continue;
                     };
                     if !reply.send(&actual).await {
@@ -4412,25 +4415,29 @@ fn publish_call_display(
 fn detach_shell_row(
     ctx: &crate::context::AppContext,
     key: &crate::db::call_ledger::Key,
-) -> Option<String> {
-    let task = ctx.db().and_then(|db| {
+) -> (bool, Option<String>) {
+    let (saved, task) = ctx.db().and_then(|db| {
         let conn = db.lock().ok()?;
         // recovered=1 makes terminal task writes record the call's result
         // instead of waiting for an attached reply. A detach needs that same
         // behavior as restart recovery, since the command keeps running.
-        if let Err(error) = conn.execute("UPDATE call_ledger SET recovered=1 WHERE carrier=?1 AND call_key=?2 AND state='DispatchStarted'", rusqlite::params![key.carrier, key.call_key]) {
-            log::warn!("call ledger detach failed: {error}");
-            return None;
-        }
-        crate::db::call_ledger::get(&conn, key).ok().flatten()?.task_id
-    });
+        let saved = match conn.execute("UPDATE call_ledger SET recovered=1 WHERE carrier=?1 AND call_key=?2 AND state='DispatchStarted'", rusqlite::params![key.carrier, key.call_key]) {
+            Ok(rows) => rows > 0,
+            Err(error) => {
+                log::warn!("call ledger detach failed: {error}");
+                return None;
+            }
+        };
+        let task = crate::db::call_ledger::get(&conn, key).ok().flatten().and_then(|row| row.task_id);
+        Some((saved, task))
+    }).unwrap_or_default();
     if let Some(task) = task.as_deref() {
         ctx.bash_background()
             .capture_display_reply(&json!({"task_id":task,"status":"running"}));
         super::rich_ui::display::reply(key, true, false, Some("running"));
         ctx.bash_background().settle_detached_call(task);
     }
-    task
+    (saved, task)
 }
 
 pub(super) const AUTHORIZATION_FAILURE_MESSAGE: &str =

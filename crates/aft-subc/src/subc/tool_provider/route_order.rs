@@ -50,11 +50,11 @@ pub(super) struct Reply {
 }
 
 impl Reply {
-    pub(super) fn new(frame: WriterFrame, answer: Option<Answer>) -> Self {
+    pub(super) fn new(frame: WriterFrame, answer: Option<Answer>, durable: bool) -> Self {
         Self {
             frame,
             answer,
-            durable: false,
+            durable,
         }
     }
 
@@ -92,11 +92,7 @@ impl Reply {
             receipt.answer(outcome, None)
         });
         if live {
-            Some(Self {
-                frame,
-                answer,
-                durable: settlement.success,
-            })
+            Some(Self::new(frame, answer, settlement.success))
         } else {
             if let Some(answer) = answer.filter(|_| settlement.success) {
                 answer.log();
