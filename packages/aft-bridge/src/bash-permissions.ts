@@ -214,6 +214,12 @@ export async function withBashPermissionLoop(
     try {
       await options.approve(pendingAsks);
     } catch (error) {
+      // Rejecting a prompt without feedback ends the current step; preserve
+      // PermissionStepAbort rather than replacing it with a loop error.
+      if (error instanceof Error && error.name === "PermissionStepAbort") {
+        await settleDenied(error.message || "Permission denied.");
+        throw error;
+      }
       const parts = pendingAsks.flatMap(permissionAskParts);
       const denied = hostDeniedParts(error, parts, options.platform ?? process.platform);
       const quotedParts = (parts: readonly string[]) =>

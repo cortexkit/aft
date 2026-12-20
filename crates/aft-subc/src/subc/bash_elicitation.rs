@@ -209,18 +209,26 @@ async fn settle_pending_bash_ask_denied(
     routes: &HashMap<RouteChannel, RouteIdentity>,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     route_bash_cancels: &mut HashMap<RouteChannel, bash::RouteBashCancel>,
+    executor: Option<&Arc<Executor>>,
     shutdown: &Arc<Notify>,
     metrics: &DispatchPathMetrics,
 ) -> Result<(), SubcError> {
-    let completion = bash::bash_denied_untrusted_completion(
+    let mut completion = bash::bash_denied_untrusted_completion(
         pending.route,
         pending.tool_corr,
         pending.tool_flags,
         pending.tool_ver,
-        pending.root,
+        pending.root.clone(),
         pending.request_id,
         pending.format_context,
     );
+    if let (Some(repeat), Some(exec), Some(result)) =
+        (pending.repeat, executor, completion.result_mut())
+    {
+        if let Some(ctx) = exec.actor_context(&pending.root) {
+            repeat.observe(&ctx, &mut result.response, &mut result.text);
+        }
+    }
     bash::handle_bash_deferred_completion(
         tx,
         completion,
@@ -265,6 +273,7 @@ pub(super) async fn settle_pending_bash_asks_for_route(
             routes,
             live_roots,
             route_bash_cancels,
+            None,
             shutdown,
             metrics,
         )
@@ -294,6 +303,7 @@ pub(super) async fn settle_all_pending_bash_asks(
             routes,
             live_roots,
             route_bash_cancels,
+            None,
             shutdown,
             metrics,
         )
@@ -351,6 +361,7 @@ pub(super) async fn expire_pending_bash_asks(
     routes: &HashMap<RouteChannel, RouteIdentity>,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     route_bash_cancels: &mut HashMap<RouteChannel, bash::RouteBashCancel>,
+    executor: &Arc<Executor>,
     shutdown: &Arc<Notify>,
     metrics: &DispatchPathMetrics,
 ) -> Result<(), SubcError> {
@@ -372,6 +383,7 @@ pub(super) async fn expire_pending_bash_asks(
                 routes,
                 live_roots,
                 route_bash_cancels,
+                Some(executor),
                 shutdown,
                 metrics,
             )
@@ -492,6 +504,7 @@ pub(super) async fn handle_bash_elicitation_reply(
         routes,
         live_roots,
         route_bash_cancels,
+        Some(executor),
         shutdown,
         metrics,
     )
@@ -524,6 +537,7 @@ pub(super) async fn cancel_pending_bash_ask_for_tool_call(
                 routes,
                 live_roots,
                 route_bash_cancels,
+                None,
                 shutdown,
                 metrics,
             )

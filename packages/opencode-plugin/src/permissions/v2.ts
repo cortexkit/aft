@@ -21,6 +21,7 @@ type AssertInput = Parameters<PermissionDomain["assert"]>[0];
 export class PermissionStepAbort extends Error {
   constructor(readonly original: unknown) {
     super("OpenCode ended the current step");
+    this.name = "PermissionStepAbort";
   }
 }
 

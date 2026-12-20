@@ -1022,6 +1022,11 @@ impl RepeatObservation {
     /// trailers are attached. Those decorations carry moving counts, so hashing
     /// afterward would make identical results appear different forever and
     /// silently prevent the breaker from firing.
+    pub fn with_retry_ask_token(mut self, token: Option<String>) -> Self {
+        self.retry_ask_token = token;
+        self
+    }
+
     pub fn observe(self, app_ctx: &AppContext, response: &mut Response, text: &mut String) {
         self.observe_at(app_ctx, response, text, Instant::now());
     }
@@ -1035,7 +1040,9 @@ impl RepeatObservation {
     ) {
         let permission_ask = is_intermediate_permission_ask(response);
         if !permission_ask && self.call.reports_file_changes(&response.data) {
-            app_ctx.repeat_breaker().clear_session(&self.session_id);
+            app_ctx
+                .repeat_breaker()
+                .clear_completed_history(&self.session_id);
             return;
         }
         if permission_ask
@@ -1044,9 +1051,11 @@ impl RepeatObservation {
         {
             // A batch mutation (e.g. `delete`) can mutate earlier targets before
             // a later target asks for permission; if anything was already
-            // deleted, reset prior read history even though the ask itself is
-            // not a completed mutation.
-            app_ctx.repeat_breaker().clear_session(&self.session_id);
+            // deleted, reset prior completed read history while keeping
+            // in-flight permission asks intact.
+            app_ctx
+                .repeat_breaker()
+                .clear_completed_history(&self.session_id);
             return;
         }
         let output = if permission_ask || self.call.is_reset_only() {

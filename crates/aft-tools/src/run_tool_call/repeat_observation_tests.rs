@@ -175,8 +175,8 @@ fn permission_retry_replaces_provisional_ask_and_does_not_pollute_output_hash() 
         aft_engine::test_bridge::search_misc::session_call_counts(ctx.repeat_breaker())
             .get("perm-sess")
             .copied(),
-        Some(1),
-        "initial ask leaves a single provisional observation in case the host stops"
+        None,
+        "initial pending ask must not count as a completed observation before host verdict"
     );
 
     let mut ok1 = Response::success("ok-1", json!({"content": "real body"}));
@@ -601,7 +601,8 @@ fn interleaved_identical_calls_keep_separate_ask_tokens_and_unmatched_ask_does_n
     );
 
     // Call A is approved and succeeds at t=10 — it must replace ONLY ask A,
-    // leaving Call B's provisional ask intact (count stays 2).
+    // leaving Call B's pending ask intact (only 1 completed observation so far;
+    // Call B is still in flight and must not inflate completed repeat counts).
     let mut ok_a = Response::success("interleave-ok-a", json!({"content": "same file"}));
     let mut ok_a_text = "same file".to_string();
     RepeatObservation::for_agent_call(
@@ -623,16 +624,39 @@ fn interleaved_identical_calls_keep_separate_ask_tokens_and_unmatched_ask_does_n
         aft_engine::test_bridge::search_misc::session_call_counts(ctx.repeat_breaker())
             .get("interleave-sess")
             .copied(),
-        Some(2),
-        "Call A's retry must replace only Call A, keeping Call B's slot"
+        Some(1),
+        "Call A's retry must record 1 completed observation while Call B remains pending"
     );
 
-    // Call B is abandoned without explicit settlement (e.g. older host or
-    // dropped request). A fresh Call C carrying inherited permissions (but NO
-    // retry token for B) succeeds at t=40 with the exact same real output.
-    // Call C must NOT consume Call B's slot (total = 3), AND Call B's
-    // unmatched provisional ask must NOT poison output comparison — so Call C
-    // fires with IDENTICAL (not DRIFTING).
+    // Call B is still pending; now settle Call B as denied at t=20 using tok_b.
+    // If Call A had mistakenly consumed Call B's slot, settling tok_b would be a
+    // no-op and the completed count would stay 1 instead of becoming 2.
+    let denial_output = aft_engine::repeat_state::RepeatOutput {
+        text_hash: crate::response_finalize::repeat_breaker::output_hash("Permission denied"),
+        attachment_hash: None,
+    };
+    assert!(
+        ctx.repeat_breaker()
+            .settle_permission_denial_at(
+                "interleave-sess",
+                &tok_b,
+                denial_output,
+                start + Duration::from_secs(20),
+            )
+            .is_none(),
+        "2nd completed observation must not fire yet"
+    );
+    assert_eq!(
+        aft_engine::test_bridge::search_misc::session_call_counts(ctx.repeat_breaker())
+            .get("interleave-sess")
+            .copied(),
+        Some(2),
+        "settling Call B's own token after Call A finished must still resolve Call B"
+    );
+
+    // A fresh Call C carrying inherited permissions (no retry token) succeeds
+    // at t=40. Total completed observations = 3 (A + denied B + C) and since
+    // Call A's output differed from Call B's refusal, Call C fires.
     let mut ok_c = Response::success("interleave-ok-c", json!({"content": "same file"}));
     ok_c.notices.route = Some(notices.clone());
     let mut ok_c_text = "same file".to_string();
@@ -660,12 +684,172 @@ fn interleaved_identical_calls_keep_separate_ask_tokens_and_unmatched_ask_does_n
             .get("interleave-sess")
             .copied(),
         Some(3),
-        "a fresh call carrying inherited grants must not consume an earlier abandoned ask"
+        "Call A + settled Call B + fresh Call C must total 3 completed observations"
     );
     assert_eq!(
-        *notices.0.lock().unwrap(),
-        vec![Some(crate::response_finalize::IDENTICAL)],
-        "an unmatched provisional ask must not mark stable real outputs as drifting"
+        notices.0.lock().unwrap().len(),
+        1,
+        "3rd completed call past 30s must emit one reminder"
+    );
+}
+
+#[test]
+fn pending_sibling_asks_never_inflate_single_completed_answer_into_repeat() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = crate::config::Config {
+        project_root: Some(temp.path().to_owned()),
+        storage_dir: Some(temp.path().join("storage")),
+        ..Default::default()
+    };
+    let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
+    let args = json!({"path": "/outside/shared.txt"});
+    let start = Instant::now();
+    let notices = Arc::new(RepeatNotices::default());
+
+    // Two concurrent sibling asks are still awaiting host prompts at t=0 and t=5.
+    for (id, offset) in [("pend-1", 0_u64), ("pend-2", 5_u64)] {
+        let mut ask = Response::error(id, crate::protocol::ERROR_PERMISSION_REQUIRED, "allow?");
+        let mut text = "allow?".to_string();
+        RepeatObservation::for_agent_call("pend-sess", "read", &args, false, false, false)
+            .unwrap()
+            .observe_at(
+                &ctx,
+                &mut ask,
+                &mut text,
+                start + Duration::from_secs(offset),
+            );
+    }
+
+    // A single completed answer arrives at t=40. With only 1 completed call,
+    // the breaker MUST NOT count the two still-pending siblings as prior
+    // identical answers and fire on the first finished call.
+    let mut ok = Response::success("pend-ok", json!({"content": "same file"}));
+    ok.notices.route = Some(notices.clone());
+    let mut ok_text = "same file".to_string();
+    RepeatObservation::for_agent_call("pend-sess", "read", &args, false, false, false)
+        .unwrap()
+        .observe_at(&ctx, &mut ok, &mut ok_text, start + Duration::from_secs(40));
+
+    assert!(
+        notices.0.lock().unwrap().is_empty(),
+        "pending sibling asks must not make one finished answer look like three identical answers"
+    );
+    assert_eq!(
+        aft_engine::test_bridge::search_misc::session_call_counts(ctx.repeat_breaker())
+            .get("pend-sess")
+            .copied(),
+        Some(1)
+    );
+}
+
+#[test]
+fn replayed_retry_and_raced_denial_never_double_count_and_unrelated_reset_preserves_pending_ask() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = crate::config::Config {
+        project_root: Some(temp.path().to_owned()),
+        storage_dir: Some(temp.path().join("storage")),
+        ..Default::default()
+    };
+    let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
+    let args = json!({"path": "/outside/raced.txt"});
+    let start = Instant::now();
+
+    // 1) Issue a pending ask, then run an unrelated workspace mutation (write)
+    // and a shell file-change reset — both clear completed read history, NOT
+    // the in-flight pending ask.
+    let mut ask = Response::error(
+        "race-ask",
+        crate::protocol::ERROR_PERMISSION_REQUIRED,
+        "allow?",
+    );
+    let mut ask_text = "allow?".to_string();
+    RepeatObservation::for_agent_call("race-sess", "read", &args, false, false, false)
+        .unwrap()
+        .observe_at(&ctx, &mut ask, &mut ask_text, start);
+    let tok = ask_token_of(&ask);
+
+    let mut write_resp = Response::success("unrelated-write", json!({}));
+    let mut write_text = "wrote".to_string();
+    RepeatObservation::for_agent_call(
+        "race-sess",
+        "write",
+        &json!({"path": "other.txt"}),
+        false,
+        false,
+        false,
+    )
+    .unwrap()
+    .observe_at(
+        &ctx,
+        &mut write_resp,
+        &mut write_text,
+        start + Duration::from_secs(2),
+    );
+    ctx.repeat_breaker().clear_completed_history("race-sess");
+
+    // 2) Settle the pending ask as approved at t=5 -> count becomes 1.
+    let mut ok1 = Response::success("race-ok-1", json!({"content": "v1"}));
+    let mut ok1_text = "v1".to_string();
+    RepeatObservation::for_agent_call(
+        "race-sess",
+        "read",
+        &with_ask_token(&args, &tok),
+        false,
+        false,
+        false,
+    )
+    .unwrap()
+    .observe_at(
+        &ctx,
+        &mut ok1,
+        &mut ok1_text,
+        start + Duration::from_secs(5),
+    );
+    assert_eq!(
+        aft_engine::test_bridge::search_misc::session_call_counts(ctx.repeat_breaker())
+            .get("race-sess")
+            .copied(),
+        Some(1)
+    );
+
+    // 3) Replaying the same retry with the already-settled token AND racing a
+    // late denial settlement for that same token must both be no-ops (count stays 1).
+    let mut ok2 = Response::success("race-ok-2", json!({"content": "v1"}));
+    let mut ok2_text = "v1".to_string();
+    RepeatObservation::for_agent_call(
+        "race-sess",
+        "read",
+        &with_ask_token(&args, &tok),
+        false,
+        false,
+        false,
+    )
+    .unwrap()
+    .observe_at(
+        &ctx,
+        &mut ok2,
+        &mut ok2_text,
+        start + Duration::from_secs(10),
+    );
+    let denial_output = aft_engine::repeat_state::RepeatOutput {
+        text_hash: crate::response_finalize::repeat_breaker::output_hash("Permission denied"),
+        attachment_hash: None,
+    };
+    assert!(ctx
+        .repeat_breaker()
+        .settle_permission_denial_at(
+            "race-sess",
+            &tok,
+            denial_output,
+            start + Duration::from_secs(12),
+        )
+        .is_none());
+    assert_eq!(
+        aft_engine::test_bridge::search_misc::session_call_counts(ctx.repeat_breaker())
+            .get("race-sess")
+            .copied(),
+        Some(1),
+        "replayed retry and late denial on an already-settled token must leave count at 1"
     );
 }
 
@@ -1010,8 +1194,8 @@ fn run_tool_call_with_permission_retry_does_not_fire_early() {
         aft_engine::test_bridge::search_misc::session_call_counts(ctx.repeat_breaker())
             .get("runner-perm-sess")
             .copied(),
-        Some(1),
-        "initial permission_required through run_tool_call records 1 provisional observation"
+        None,
+        "initial pending permission_required must not count as a completed observation before settlement"
     );
 
     let _ = run_tool_call(

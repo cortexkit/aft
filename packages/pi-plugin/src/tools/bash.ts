@@ -77,7 +77,7 @@ import type { PluginContext } from "../types.js";
 import {
   BridgeError,
   bridgeFor,
-  callBridge,
+  callBridgeForSession,
   coerceOptionalInt,
   currentOutsideAccessPolicy,
   optionalInt,
@@ -583,8 +583,9 @@ async function callBashBridge(
   params: Record<string, unknown> = {},
   extCtx?: ExtensionContext,
   options?: BridgeRequestOptions,
+  sessionId?: string,
 ): Promise<Record<string, unknown>> {
-  return await callBridge(bridge, command, params, extCtx, {
+  return await callBridgeForSession(bridge, command, params, sessionId, extCtx, {
     transportTimeoutMs: BASH_TRANSPORT_TIMEOUT_MS,
     ...options,
     keepBridgeOnTimeout: true,
@@ -645,6 +646,7 @@ async function callBashWithPermissionLoop(
 ): Promise<Record<string, unknown>> {
   try {
     const sessionId = resolveSessionId(extCtx);
+    const workerSession = isPiWorkerSession(extCtx);
     return await withBashPermissionLoop({
       operation: bridgeCommand,
       request: async (granted, askToken) => {
@@ -655,6 +657,7 @@ async function callBashWithPermissionLoop(
             withHostPermissionGrants(params, granted, askToken),
             extCtx,
             options,
+            sessionId,
           );
         } catch (error) {
           if (!(error instanceof BridgeError)) {
@@ -668,7 +671,15 @@ async function callBashWithPermissionLoop(
         }
       },
       onDenied: (info) =>
-        settlePermissionDenial(bridge, bridgeCommand, params, info, sessionId, extCtx),
+        settlePermissionDenial(
+          bridge,
+          bridgeCommand,
+          params,
+          info,
+          sessionId,
+          extCtx,
+          workerSession,
+        ),
       approve: async (asks) => {
         if (!extCtx.hasUI || typeof extCtx.ui?.confirm !== "function") {
           throw new BridgeError(

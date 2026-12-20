@@ -415,21 +415,23 @@ async fn hold_for_consent(
             return None;
         }
     }
-    let ask_token = response
-        .data
-        .get(crate::run_tool_call::REPEAT_ASK_TOKEN_FIELD)
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let latest_ask_token = Arc::new(std::sync::Mutex::new(
+        response
+            .data
+            .get(crate::run_tool_call::REPEAT_ASK_TOKEN_FIELD)
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    ));
     let rerun = |ask_route, _shell| {
         let (done_tx, done_rx) = oneshot::channel::<ToolCallCompletion>();
         // Start the renewed allowance when the executor admits the approved
         // work. Queueing after approval must not spend its filesystem budget.
         let mut approved_run = plain_run.clone();
-        if let Some(token) = &ask_token {
+        if let Some(token) = latest_ask_token.lock().unwrap().as_deref() {
             if let Some(map) = approved_run.arguments.as_object_mut() {
                 map.insert(
                     crate::run_tool_call::REPEAT_ASK_TOKEN_FIELD.to_string(),
-                    Value::String(token.clone()),
+                    Value::String(token.to_owned()),
                 );
             }
         }
@@ -450,8 +452,16 @@ async fn hold_for_consent(
         let request_id = plain_run.request_id.clone();
         let bare_name = plain_run.bare_name.clone();
         let format_context = plain_run.format_context.clone();
+        let latest_ask_token = Arc::clone(&latest_ask_token);
         async move {
             let response = await_executor_response(rx, request_id).await;
+            if let Some(token) = response
+                .data
+                .get(crate::run_tool_call::REPEAT_ASK_TOKEN_FIELD)
+                .and_then(Value::as_str)
+            {
+                *latest_ask_token.lock().unwrap() = Some(token.to_owned());
+            }
             let text = match done_rx.await {
                 Ok(completion) => completion.text,
                 Err(_) => crate::subc_format::format_response_with_context(
@@ -493,17 +503,20 @@ async fn hold_for_consent(
             });
             // When Cingulate or standalone reverse elicitation terminated the
             // held ask with a daemon-synthesized refusal (`text` is `None`),
-            // no rerun ran so the provisional repeat slot is still pending and
-            // no plugin will settle it. Settle it here against the rendered
+            // no rerun ran so the pending repeat slot is still open and no
+            // plugin will settle it. Settle it here against the rendered
             // refusal text and deliver any reminder through the notice channel.
-            // Skip `access_pending` (an unanswered timeout, not a refusal) and
-            // any intermediate ask codes.
+            // Skip `access_pending` (an unanswered timeout, not a refusal),
+            // any intermediate ask codes, and codemode program calls (which
+            // never belong in the calling agent's repeat history).
             if daemon_synthesized_refusal
+                && plain_run.identity.run_owner.is_none()
                 && !crate::run_tool_call::is_intermediate_permission_ask(&response)
                 && response.data.get("code").and_then(Value::as_str) != Some("access_pending")
             {
+                let active_token = latest_ask_token.lock().unwrap().clone();
                 if let (Some(token), Some(ctx)) = (
-                    ask_token.as_deref(),
+                    active_token.as_deref(),
                     executor.actor_context(&plain_run.identity.root),
                 ) {
                     crate::run_tool_call::settle_daemon_permission_denial(

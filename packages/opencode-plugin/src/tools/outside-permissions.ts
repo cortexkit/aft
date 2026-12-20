@@ -105,7 +105,8 @@ function visibleHostDenialText(error: unknown): string {
 }
 
 /** Attach a repeat-breaker reminder to a host denial error, preserving OC2's
- * Tool.Error / Permission.BlockedError / Permission.CorrectedError shape. */
+ * Tool.Error / Permission.BlockedError / Permission.CorrectedError shape and
+ * leaving PermissionStepAbort untouched. */
 function appendReminderToHostError(
   error: unknown,
   baseText: string,
@@ -113,6 +114,9 @@ function appendReminderToHostError(
 ): unknown {
   if (typeof reminder !== "string" || !reminder.trim()) return error;
   if (error instanceof Error) {
+    // Rejecting a prompt without feedback aborts the current step via
+    // PermissionStepAbort; preserve that control-flow object untouched.
+    if (error.name === "PermissionStepAbort") return error;
     const tagged = error as Error & { _tag?: unknown; error?: unknown; metadata?: unknown };
     if (tagged._tag === "Tool.Error" && tagged.error instanceof Error) {
       const inner = tagged.error as Error & Record<string, unknown>;
@@ -124,14 +128,20 @@ function appendReminderToHostError(
         ) => Error & Record<string, unknown>;
         const InnerClass = inner.constructor as HostErrorClass;
         let rebuilt: Error & Record<string, unknown>;
+        let shown: unknown;
         if (tag === "Permission.BlockedError") {
           const { rules, permission, resources } = inner;
           rebuilt = new InnerClass({ rules, permission, resources, reason: text });
+          shown = rebuilt.message;
         } else if (tag === "Permission.CorrectedError") {
           rebuilt = new InnerClass({ feedback: text });
+          shown = rebuilt.feedback;
         } else {
           // Preserve unknown host error shapes intact rather than replacing them
           // with a plain Error that loses the host's error type.
+          return error;
+        }
+        if (!(rebuilt instanceof InnerClass) || rebuilt._tag !== tag || shown !== text) {
           return error;
         }
         const ToolErrorClass = error.constructor as HostErrorClass;
@@ -140,7 +150,12 @@ function appendReminderToHostError(
           error: rebuilt,
           ...(tagged.metadata === undefined ? {} : { metadata: tagged.metadata }),
         });
-        if (rebuiltOuter instanceof ToolErrorClass && rebuiltOuter.message === text) {
+        if (
+          rebuiltOuter instanceof ToolErrorClass &&
+          rebuiltOuter._tag === "Tool.Error" &&
+          rebuiltOuter.message === text &&
+          rebuiltOuter.error === rebuilt
+        ) {
           return rebuiltOuter;
         }
       } catch {

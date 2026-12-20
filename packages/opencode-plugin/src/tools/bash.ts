@@ -238,6 +238,7 @@ async function withPermissionLoop(
   params: Record<string, unknown> & { command: string },
   bridgeCall: BridgeCaller,
   options?: BridgeRequestOptions,
+  workerSession?: boolean,
 ): ReturnType<BridgeCaller> {
   return withBashPermissionLoop({
     request: (granted, askToken) =>
@@ -248,7 +249,7 @@ async function withPermissionLoop(
         withHostPermissionGrants(params, granted, askToken),
         options,
       ),
-    onDenied: (info) => settlePermissionDenial(ctx, runtime, "bash", params, info),
+    onDenied: (info) => settlePermissionDenial(ctx, runtime, "bash", params, info, workerSession),
     approve: async (asks: readonly BashPermissionAsk[]) => {
       for (const ask of groupBashPermissionAsks(asks)) {
         const permission = ask.kind === "external_directory" ? "external_directory" : "bash";
@@ -602,6 +603,7 @@ export function createBashTool(
               void metadata({ output: accumulatedOutput, description });
             },
           },
+          isSubagent,
         );
       } catch (error) {
         // This Location was disposed before dispatch, not disconnected from a

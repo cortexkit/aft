@@ -346,3 +346,51 @@ test.each([
   );
   expect(error.cause).toBe(cause);
 });
+
+test("permission loop preserves PermissionStepAbort while still settling the ask token", async () => {
+  const stepAbort = new Error("OpenCode ended the current step");
+  stepAbort.name = "PermissionStepAbort";
+  const settled: Array<{ askToken?: string; message: string }> = [];
+  const thrown = await withBashPermissionLoop({
+    request: async () => ({ ...required, repeat_ask_token: "ask:step-abort" }),
+    approve: async () => {
+      throw stepAbort;
+    },
+    onDenied: async (info) => {
+      settled.push(info);
+      return "<system-reminder>ignored for step abort</system-reminder>";
+    },
+  }).catch((error) => error);
+  expect(thrown).toBe(stepAbort);
+  expect(settled).toEqual([
+    { askToken: "ask:step-abort", message: "OpenCode ended the current step" },
+  ]);
+});
+
+test("permission loop settles latest ask token and appends reminder when denied on a second prompt", async () => {
+  const laterAsk = { kind: "bash", patterns: ["rm -rf x"] };
+  const seenTokens: Array<string | undefined> = [];
+  const settled: Array<{ askToken?: string; message: string }> = [];
+  let approvals = 0;
+  const error = await withBashPermissionLoop({
+    request: async (_grants, askToken) => {
+      seenTokens.push(askToken);
+      return seenTokens.length === 1
+        ? { ...required, repeat_ask_token: "ask:bash-multi" }
+        : { ...required, repeat_ask_token: "ask:bash-multi", asks: [ask, laterAsk] };
+    },
+    approve: async () => {
+      if (++approvals === 1) return;
+      throw new Error("Permission denied: shell");
+    },
+    onDenied: async (info) => {
+      settled.push(info);
+      return "<system-reminder>Stop repeating this denied shell call.</system-reminder>";
+    },
+  }).catch((error) => error);
+  expect(error).toBeInstanceOf(BashPermissionLoopError);
+  expect(seenTokens).toEqual([undefined, "ask:bash-multi"]);
+  expect(settled).toHaveLength(1);
+  expect(settled[0]?.askToken).toBe("ask:bash-multi");
+  expect(error.message).toContain("Stop repeating this denied shell call.");
+});

@@ -571,17 +571,19 @@ export async function settlePermissionDenial(
   info: { askToken?: string; message: string },
   sessionId?: string,
   extCtx?: ExtensionContext,
+  workerSession?: boolean,
 ): Promise<string | undefined> {
   if (!info.askToken) return undefined;
   const signals = cancellationSignals(extCtx);
   if (signals.some((signal) => signal.aborted)) return undefined;
   try {
     if (typeof bridge?.send !== "function") return undefined;
+    const isWorker = workerSession ?? isPiWorkerSession(extCtx);
     const payload: Record<string, unknown> = {
       ask_token: info.askToken,
       message: info.message,
       ...(sessionId ? { session_id: sessionId } : {}),
-      ...(isPiWorkerSession(extCtx) ? { [WORKER_SESSION_FIELD]: true } : {}),
+      ...(isWorker ? { [WORKER_SESSION_FIELD]: true } : {}),
     };
     const controller = new AbortController();
     const onAbort = () => controller.abort();
@@ -620,19 +622,38 @@ export async function callBridge(
   extCtx?: ExtensionContext,
   options?: BridgeRequestOptions,
 ): Promise<Record<string, unknown>> {
+  const sessionId = extCtx ? resolveSessionId(extCtx) : undefined;
+  return callBridgeForSession(bridge, command, params, sessionId, extCtx, options);
+}
+
+/**
+ * Same as `callBridge` but pinned to a session ID captured at the start of a
+ * multi-round logical operation (e.g. bash permission retries + denial
+ * settlement) so session switches across `await` boundaries cannot split
+ * retries and denial settlement across different sessions.
+ */
+export async function callBridgeForSession(
+  bridge: AftProjectTransport,
+  command: string,
+  params: Record<string, unknown> = {},
+  sessionId?: string,
+  extCtx?: ExtensionContext,
+  options?: BridgeRequestOptions,
+): Promise<Record<string, unknown>> {
   const timeoutMs = timeoutForCommand(command);
   const merged: Record<string, unknown> = { ...params };
   const trustedGrants = hostPermissionGrants.get(params);
   if (trustedGrants) hostPermissionGrants.set(merged, trustedGrants);
   const trustedAskToken = hostAskTokens.get(params);
   if (trustedAskToken) hostAskTokens.set(merged, trustedAskToken);
-  const sessionId = extCtx ? resolveSessionId(extCtx) : undefined;
-  if (sessionId) {
-    merged.session_id = sessionId;
+  const resolvedSessionId = sessionId ?? (extCtx ? resolveSessionId(extCtx) : undefined);
+  if (resolvedSessionId) {
+    merged.session_id = resolvedSessionId;
   }
+  const workerSession = isPiWorkerSession(extCtx);
   // The caller's role travels with every request, beside the session; AFT
   // words its replies by it (see WORKER_SESSION_FIELD).
-  if (isPiWorkerSession(extCtx)) {
+  if (workerSession) {
     merged[WORKER_SESSION_FIELD] = true;
   }
   const sendOptions = {
@@ -643,7 +664,8 @@ export async function callBridge(
   let response: Record<string, unknown>;
   try {
     const pool = bridgePools.get(bridge);
-    if (pool) await forwardPendingBashWaitDetach(pool, bridge, sessionId, command === "bash");
+    if (pool)
+      await forwardPendingBashWaitDetach(pool, bridge, resolvedSessionId, command === "bash");
     const isPreview = ["undo_preview", "checkpoint_paths", "hashline_preflight"].includes(command);
     response = await withOutsidePermissions(
       merged,
@@ -656,10 +678,19 @@ export async function callBridge(
         ),
       isPreview,
       command,
-      sessionId,
+      resolvedSessionId,
       isPreview
         ? undefined
-        : (info) => settlePermissionDenial(bridge, command, merged, info, sessionId, extCtx),
+        : (info) =>
+            settlePermissionDenial(
+              bridge,
+              command,
+              merged,
+              info,
+              resolvedSessionId,
+              extCtx,
+              workerSession,
+            ),
     );
   } catch (error) {
     // Host fallback and gate-off propagation both require the untouched bridge
@@ -681,7 +712,7 @@ export async function callBridge(
       response,
     );
   }
-  ingestBgCompletions(sessionId, response.bg_completions);
+  ingestBgCompletions(resolvedSessionId, response.bg_completions);
   return response;
 }
 
@@ -722,11 +753,12 @@ export async function callToolCallForSession(
   options?: ToolCallOptions,
 ): Promise<ToolCallResult> {
   const timeoutMs = timeoutForCommand(name);
+  const workerSession = isPiWorkerSession(extCtx);
   const sendOptions = {
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     configureWarningClient: extCtx,
     // The caller's role travels in the tool_call envelope, beside the session.
-    ...(isPiWorkerSession(extCtx) ? { workerSession: true } : {}),
+    ...(workerSession ? { workerSession: true } : {}),
     ...options,
   };
   let response: ToolCallResult;
@@ -751,7 +783,8 @@ export async function callToolCallForSession(
       sessionId,
       isPreview
         ? undefined
-        : (info) => settlePermissionDenial(bridge, name, rawArgs, info, sessionId, extCtx),
+        : (info) =>
+            settlePermissionDenial(bridge, name, rawArgs, info, sessionId, extCtx, workerSession),
     );
   } catch (error) {
     const noFallbackOption =
