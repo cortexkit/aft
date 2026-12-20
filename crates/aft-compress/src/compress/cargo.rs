@@ -1016,17 +1016,19 @@ fn cargo_test_total_line(lines: &[&str], successes: &[bool]) -> Option<String> {
     let mut unparsed_binaries = 0usize;
     let mut result_binaries = std::collections::HashSet::new();
 
-    // The latest matching start may be from a killed helper. Its verdict also
-    // covers the earlier same-count parent start if no header or verdict
-    // separates the two starts.
+    // A verdict may pair with a killed helper's start rather than its parent's
+    // start. Only treat the earlier same-count start as covered if both share a
+    // Cargo binary header and no verdict separates them. Headerless starts may
+    // be separate binaries.
     let mut unmatched_starts = open_starts
         .into_iter()
         .rev()
-        .filter_map(|(count, index, _, group)| {
-            latest_match_in_group
-                .get(&(count, group))
-                .is_none_or(|&matched_index| matched_index < index)
-                .then_some(index)
+        .filter_map(|(count, index, binary, group)| {
+            let covered = binary.is_some()
+                && latest_match_in_group
+                    .get(&(count, group))
+                    .is_some_and(|&matched_index| matched_index > index);
+            (!covered).then_some(index)
         })
         .peekable();
 
