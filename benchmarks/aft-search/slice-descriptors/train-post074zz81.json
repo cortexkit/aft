@@ -1,0 +1,12 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "slices": [
+    "offline-manifest-provenance"
+  ],
+  "note": "Train of #2194, #2196, #2197, #2198; strictest member class, from #2194, #2196, #2197, #2198."
+}
