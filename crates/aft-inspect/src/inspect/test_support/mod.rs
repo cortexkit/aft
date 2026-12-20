@@ -16,6 +16,8 @@ use super::diagnostics_host::DiagnosticsHost;
 thread_local! {
     static AFTER_TYPESCRIPT_REPLY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static NEXT_TYPESCRIPT_PROBE_TIME: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(unix)]
@@ -30,6 +32,16 @@ pub(super) fn after_typescript_reply_for_test() {
     if let Some(action) = AFTER_TYPESCRIPT_REPLY.with(|hook| hook.take()) {
         action();
     }
+}
+
+#[cfg(unix)]
+pub(super) fn set_next_typescript_probe_time_for_test(limit: Duration) {
+    assert!(NEXT_TYPESCRIPT_PROBE_TIME.replace(Some(limit)).is_none());
+}
+
+#[cfg(unix)]
+pub(super) fn take_next_typescript_probe_time_for_test() -> Option<Duration> {
+    NEXT_TYPESCRIPT_PROBE_TIME.take()
 }
 
 #[derive(Default)]

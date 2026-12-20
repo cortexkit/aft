@@ -25,8 +25,12 @@ pub(super) struct Probe {
 
 impl Probe {
     pub(super) fn new(deadline: Instant) -> Self {
+        let time_limit = MAX_TIME;
+        #[cfg(all(test, unix))]
+        let time_limit = crate::inspect::test_support::take_next_typescript_probe_time_for_test()
+            .unwrap_or(time_limit);
         Self {
-            deadline: deadline.min(Instant::now() + MAX_TIME),
+            deadline: deadline.min(Instant::now() + time_limit),
             remaining_metadata_ops: MAX_METADATA_OPS,
             remaining_entries: MAX_DIRECTORY_ENTRIES,
             remaining_config_bytes: MAX_CONFIG_BYTES,

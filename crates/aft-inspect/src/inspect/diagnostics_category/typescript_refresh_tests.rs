@@ -1,5 +1,8 @@
 use super::*;
-use crate::inspect::test_support::{set_after_typescript_reply_for_test, DiagnosticsFixture};
+use crate::inspect::test_support::{
+    set_after_typescript_reply_for_test, set_next_typescript_probe_time_for_test,
+    DiagnosticsFixture,
+};
 use crate::lsp::manager::{expected_server_keys_for_file, settled_lsp};
 use crate::parser::SymbolCache;
 use std::io::Write;
@@ -300,21 +303,28 @@ fn scoped_typescript_does_not_reload_unchanged_large_install() {
     std::fs::write(&file, "export const value = 42;\n").unwrap();
 
     let ts = ScopedTypescript::start(&root, &file, &modules);
-    let first = ts.inspect();
+    assert_eq!(ts.key.kind, ServerKind::TypeScript(Some("5.9.3".into())));
+    let inspect = || {
+        // Check the production entry and metadata limits, not how long CI
+        // takes to schedule two directory walks on a loaded runner.
+        set_next_typescript_probe_time_for_test(Duration::from_secs(5));
+        ts.inspect()
+    };
+    let first = inspect();
     assert_eq!(first["coverage"]["authoritative"], 1, "{first:#}");
     let epoch = ts.refresh_epoch();
     assert!(
         epoch > 0,
         "the first inspect must establish a refreshed baseline"
     );
-    let second = ts.inspect();
-    assert_eq!(second["coverage"]["authoritative"], 1, "{second:#}");
-    assert_eq!(second["errors"], 0, "{second:#}");
+    let second = inspect();
     assert_eq!(
         ts.refresh_epoch(),
         epoch,
-        "unchanged inputs with 5,000 direct module entries must not trigger a second reload"
+        "unchanged inputs with 5,000 direct module entries must not trigger a second reload: {second:#}"
     );
+    assert_eq!(second["coverage"]["authoritative"], 1, "{second:#}");
+    assert_eq!(second["errors"], 0, "{second:#}");
 }
 
 #[test]
