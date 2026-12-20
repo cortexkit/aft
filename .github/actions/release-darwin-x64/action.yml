@@ -39,6 +39,10 @@ runs:
       shell: bash -e {0}
       run: node scripts/version-sync.mjs --from-tag
 
+    - name: Record build provenance
+      shell: bash -e {0}
+      run: bash scripts/ci-build-provenance.sh
+
     - name: Build
       shell: bash -e {0}
       run: cargo build --release --target x86_64-apple-darwin --features wasm-grammars

@@ -42,6 +42,10 @@ runs:
       shell: bash -e {0}
       run: node scripts/version-sync.mjs --from-tag
 
+    - name: Record build provenance
+      shell: bash -e {0}
+      run: bash scripts/ci-build-provenance.sh
+
     - name: Release library codegen (shipped profile)
       shell: bash -e {0}
       run: cargo build --release --lib -p agent-file-tools --timings --features wasm-grammars

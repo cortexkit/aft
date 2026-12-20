@@ -27,7 +27,7 @@ env:
   # with the daemon. The crate has no build script, so the release sets it here;
   # cross runs the Linux builds in a container and needs it passed through.
   AFT_BUILD_GIT_SHA: ${{ github.sha }}
-  CROSS_BUILD_ENV_PASSTHROUGH: AFT_BUILD_GIT_SHA CARGO_INCREMENTAL
+  CROSS_BUILD_ENV_PASSTHROUGH: AFT_BUILD_GIT_SHA AFT_BUILD_GIT_SHA_ABSENCE_REASON CARGO_INCREMENTAL
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   SCCACHE_IDLE_TIMEOUT: "0"
   # Tags restore the main baseline without creating tag-private compiler caches.
@@ -276,6 +276,10 @@ jobs:
         with:
           tool: cross@0.2.5
 
+      - name: Record build provenance
+        shell: bash
+        run: bash scripts/ci-build-provenance.sh
+
       # Use gnu target (not musl) so dlopen works for ONNX Runtime loading.
       # musl produces static binaries where dlopen is a stub that always fails.
       # The fat-LTO link of the binary with the Wasm grammar runtime outgrows
@@ -298,7 +302,7 @@ jobs:
         env:
           # ARM64 Linux kernels use 4K, 16K or 64K pages; build for the largest.
           JEMALLOC_SYS_WITH_LG_PAGE: "16"
-          CROSS_BUILD_ENV_PASSTHROUGH: AFT_BUILD_GIT_SHA CARGO_INCREMENTAL JEMALLOC_SYS_WITH_LG_PAGE
+          CROSS_BUILD_ENV_PASSTHROUGH: AFT_BUILD_GIT_SHA AFT_BUILD_GIT_SHA_ABSENCE_REASON CARGO_INCREMENTAL JEMALLOC_SYS_WITH_LG_PAGE
           # Cross runs this script inside the target build image, before Cargo.
           CROSS_TARGET_AARCH64_UNKNOWN_LINUX_GNU_PRE_BUILD: scripts/check-cmake.sh
           CROSS_BUILD_OPTS: --no-cache
@@ -370,6 +374,10 @@ jobs:
           sudo mkswap /mnt/aft-lto-swap
           sudo swapon /mnt/aft-lto-swap
           free -h
+
+      - name: Record build provenance
+        shell: bash
+        run: bash scripts/ci-build-provenance.sh
 
       - name: Build
         run: cross build --release --target x86_64-unknown-linux-gnu --config 'profile.release.strip=false' --config 'profile.release.split-debuginfo="off"' --features wasm-grammars
@@ -454,6 +462,10 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: node scripts/version-sync.mjs --from-tag
         shell: pwsh
+
+      - name: Record build provenance
+        shell: bash
+        run: bash scripts/ci-build-provenance.sh
 
       - name: Verify MSVC ARM64 tools
         shell: pwsh
@@ -615,6 +627,10 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: node scripts/version-sync.mjs --from-tag
         shell: pwsh
+
+      - name: Record build provenance
+        shell: bash
+        run: bash scripts/ci-build-provenance.sh
 
       - name: Release library codegen (shipped profile)
         run: cargo build --release --lib --target x86_64-pc-windows-msvc -p agent-file-tools --timings --config 'profile.release.strip=false' --features wasm-grammars
