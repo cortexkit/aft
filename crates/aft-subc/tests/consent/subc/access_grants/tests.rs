@@ -1640,7 +1640,7 @@ async fn grants_revived_keyed_launch_restores_after_database_wait() {
             7,
             serde_json::to_vec(&json!({
                 "op":"tool.call", "name":"read", "preset":"worker",
-                "arguments":{"filePath":target.join("probe.txt")},
+                "arguments":{"path":target.join("probe.txt")},
                 "call_key":"revived-read", "deadline_ms":deadline_ms,
             }))
             .unwrap(),
