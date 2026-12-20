@@ -26,6 +26,7 @@ struct State {
     describes: usize,
     writes: Vec<(u16, String)>,
     close_on_write: bool,
+    end_watch: bool,
 }
 
 impl Daemon {
@@ -69,13 +70,19 @@ impl Daemon {
                     }
                     // Send the update before the next request's reply so a test
                     // can use server.describe as a barrier on this connection.
-                    if let Some(watch) = &watch {
-                        let generation = self.state.lock().generation;
-                        if sent_generation != Some(generation) {
+                    if let Some(active) = &watch {
+                        let (generation, end_watch) = {
+                            let state = self.state.lock();
+                            (state.generation, state.end_watch)
+                        };
+                        if end_watch {
+                            reply(stream, active, FrameType::StreamEnd, vec![]).await;
+                            watch = None;
+                        } else if sent_generation != Some(generation) {
                             let event = json!({"op":"catalog.watch", "generation":generation});
                             reply(
                                 stream,
-                                watch,
+                                active,
                                 FrameType::StreamData,
                                 event.to_string().into_bytes(),
                             )
@@ -312,6 +319,31 @@ async fn second_claimant_blocks_writes_without_a_reconnect() {
             (1, "first".into()),
             (2, "after".into()),
             (2, "waiting".into())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn ended_catalog_watch_disables_reuse_but_not_writes() {
+    let mut fixture = Fixture::new(vec![provider("display")]).await;
+    let now = Instant::now();
+    let mut outbox = queue(&["first", "second", "third"], now);
+    assert!(!fixture.send(&outbox.pop_due(now).unwrap()).await);
+
+    fixture.daemon.state.lock().end_watch = true;
+    fixture.client.server_describe().await.unwrap();
+    while let Some(entry) = outbox.pop_due(now) {
+        assert!(!fixture.send(&entry).await);
+    }
+    let state = fixture.daemon.state.lock();
+    assert_eq!(state.lists, 3);
+    assert_eq!(state.opens, ["display", "display", "display"]);
+    assert_eq!(
+        state.writes,
+        [
+            (1, "first".into()),
+            (2, "second".into()),
+            (3, "third".into())
         ]
     );
 }

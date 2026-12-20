@@ -21,6 +21,7 @@ use subc_protocol::{BindIdentity, Principal, RouteTarget};
 
 pub(crate) mod bash_tail;
 mod capture;
+mod catalog_watch;
 pub(super) mod counters;
 mod diagnostics;
 mod edit_hunks;
@@ -30,6 +31,7 @@ mod store;
 pub(in crate::subc) use capture::with_detail_byte_limit_for_test;
 #[cfg(any(test, all(unix, feature = "test-hooks")))]
 pub use capture::{test_record_pin, with_test_resolver};
+use catalog_watch::CatalogWatch;
 use counters::{count, Counter::*};
 pub(crate) use notice_pull::publish_awaited_notice;
 #[cfg(all(test, unix))]
@@ -1144,12 +1146,14 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
 struct DisplayProvider {
     presence: CatalogPresence,
     catalog_epoch: u64,
+    watch: CatalogWatch,
     route: Option<DisplayRoute>,
 }
 
 struct DisplayRoute {
     handle: RouteHandle,
     limits: DisplayLimits,
+    generation: u64,
 }
 
 impl DisplayProvider {
@@ -1165,11 +1169,17 @@ impl DisplayProvider {
             // its last running declarations carry over to a reconnect.
             self.route = None;
             self.presence = CatalogPresence::default();
+            self.watch = CatalogWatch::default();
             self.catalog_epoch = epoch;
         }
+        // Check already delivered catalog events before trusting a retained route.
+        self.watch.drain();
         let route = match self.route.take() {
-            Some(route) => route,
-            None => {
+            Some(route) if self.watch.covers(route.generation) => route,
+            stale => {
+                if let Some(route) = stale {
+                    close_display_route(client, &route.handle).await;
+                }
                 let Some(route) = self.resolve(client, epoch).await else {
                     return true;
                 };
@@ -1182,7 +1192,7 @@ impl DisplayProvider {
         // Lose that optional kind rather than change its first bytes.
         if entry.body.len() as u64 > route.limits.max_bytes(&entry.kind).unwrap_or(0) {
             count(WriterTooLarge);
-            self.route = Some(route);
+            self.retain_or_close(client, route).await;
             return false;
         }
 
@@ -1193,7 +1203,7 @@ impl DisplayProvider {
         {
             Ok(bytes) => match write_reply(&bytes) {
                 WriteReply::Stored => {
-                    self.route = Some(route);
+                    self.retain_or_close(client, route).await;
                     return false;
                 }
                 WriteReply::Refused => false,
@@ -1217,6 +1227,14 @@ impl DisplayProvider {
         retry
     }
 
+    async fn retain_or_close(&mut self, client: &SubcConsumer, route: DisplayRoute) {
+        if self.watch.covers(route.generation) {
+            self.route = Some(route);
+        } else {
+            close_display_route(client, &route.handle).await;
+        }
+    }
+
     async fn resolve(&mut self, client: &SubcConsumer, epoch: u64) -> Option<DisplayRoute> {
         let mut catalog = match client.catalog_list().await {
             Ok(catalog) => catalog,
@@ -1229,6 +1247,14 @@ impl DisplayProvider {
         if client.current_epoch() != epoch {
             // catalog.list can reconnect internally; its reply is not tagged
             // with a transport epoch. Retry without projecting this snapshot.
+            return None;
+        }
+        let generation = catalog.generation;
+        self.watch
+            .start_if_supported(client, &catalog.subc_ops)
+            .await;
+        self.watch.drain();
+        if client.current_epoch() != epoch || self.watch.newer_than(generation) {
             return None;
         }
         self.presence.update(&mut catalog.modules);
@@ -1277,8 +1303,15 @@ impl DisplayProvider {
                 None
             }
         };
-        if let Some(limits) = limits.filter(|_| client.current_epoch() == epoch) {
-            Some(DisplayRoute { handle, limits })
+        self.watch.drain();
+        if let Some(limits) =
+            limits.filter(|_| client.current_epoch() == epoch && !self.watch.newer_than(generation))
+        {
+            Some(DisplayRoute {
+                handle,
+                limits,
+                generation,
+            })
         } else {
             close_display_route(client, &handle).await;
             None
