@@ -4172,7 +4172,7 @@ impl LedgerEdge {
                     None
                 };
                 if terminal && hold.is_none() && !outgoing.held_reply {
-                    metrics.step_order.terminal_reply(route, corr);
+                    metrics.step_order.reply(route, corr, outgoing.header.ty);
                 }
                 let call = match &hold {
                     Some(hold) => {

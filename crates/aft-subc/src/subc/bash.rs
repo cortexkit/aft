@@ -2570,8 +2570,8 @@ fn submit_admitted_bash(
     let submit_request_id = request_id.clone();
     let awaited_for_spawn = awaited.clone();
     let identity_for_reply = task_identity.clone();
-    let step_metrics =
-        super::step_order::shell_starts_in_background(raw_args).then(|| Arc::clone(metrics));
+    let step_order = Arc::clone(&metrics.step_order);
+    let step_background_shell = super::step_order::shell_starts_in_background(raw_args);
     // Even submission can wait for a scheduler lock. The reply timer below
     // lives on the frame runtime; submission and every spawn syscall do not.
     let spawn_submission = tokio::task::spawn_blocking(move || {
@@ -2828,9 +2828,7 @@ fn submit_admitted_bash(
                             })
                         });
                      if response.success && response.data["task_id"].is_string() {
-                         if let Some(metrics) = &step_metrics {
-                             metrics.step_order.shell_started(route, corr);
-                         }
+                         step_order.shell_started(route, corr, step_background_shell);
                      }
                      if let (Some(key), Some(db)) = (&ledger_key, ctx.db()) {
                         if let Ok(conn) = db.lock() {

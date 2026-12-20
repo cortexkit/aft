@@ -1663,7 +1663,7 @@ mod tests {
             "read",
             "held-confinement",
             root.as_path(),
-            43,
+            (43, 1),
             2,
             phases,
             crate::logging::ToolCallCaller::Agent,

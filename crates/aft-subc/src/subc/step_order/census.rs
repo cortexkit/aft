@@ -52,13 +52,12 @@ pub(super) fn registry_memory(r: &Registry) -> MemoryEstimate {
             .values()
             .map(|recent| recent.settled.len() * size_of::<u32>())
             .sum::<usize>()
-        + r.calls
-            .values()
-            .map(|call| call.name.capacity())
-            .sum::<usize>()
         + r.waiters
             .values()
-            .map(|waiter| waiter.earlier.capacity() * size_of::<u32>())
+            .map(|waiter| {
+                waiter.earlier.capacity() * size_of::<u32>()
+                    + waiter.log.as_ref().map_or(0, WaitLog::retained_bytes)
+            })
             .sum::<usize>()
         + r.withdrawing
             .values()
@@ -75,6 +74,7 @@ pub(super) fn registry_memory(r: &Registry) -> MemoryEstimate {
         .count("withdrawing", r.withdrawing.len())
         .count("frame_buffer_bytes", frame_bytes)
         .gap("nested_keys_decoded_arguments_and_ledger_results")
+        .gap("shared_shell_phase_allocations")
         .gap("container_bookkeeping")
 }
 
