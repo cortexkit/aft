@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["windows-flow-read-and-smoke-test-timing"],
+  "note": "Order the flow-read test's deadline after executor start and give the GitHub metadata migration fixture time to run its smoke process. Production timeout budgets and search ranking are unchanged."
+}
