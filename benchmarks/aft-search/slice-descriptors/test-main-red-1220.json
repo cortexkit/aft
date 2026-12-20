@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Test-only: wider positive waits for the watcher root-deleted test and the bash_status e2e test. No search code changes."
+}

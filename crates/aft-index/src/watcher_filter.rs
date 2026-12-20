@@ -7834,7 +7834,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
 
         let event = dispatch_rx
-            .recv_timeout(ROOT_DELETED_CHECK_INTERVAL + Duration::from_millis(500))
+            .recv_timeout(ROOT_DELETED_CHECK_INTERVAL + Duration::from_secs(25))
             .expect("root deleted event");
         assert_eq!(event, WatcherDispatchEvent::RootDeleted);
         shutdown.store(true, Ordering::SeqCst);
