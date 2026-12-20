@@ -245,7 +245,7 @@ pub(super) struct WaitLog {
     earlier: Positions,
     done: Positions,
     pub(super) blockers: Vec<Blocker>,
-    blockers_cut: usize,
+    omitted_blockers: Vec<u64>,
 }
 
 impl WaitLog {
@@ -253,6 +253,7 @@ impl WaitLog {
         // The waiter holds the log inline; count only the log's owned buffers.
         (self.earlier.indices.capacity() + self.done.indices.capacity()) * size_of::<u32>()
             + self.blockers.capacity() * size_of::<Blocker>()
+            + self.omitted_blockers.capacity() * size_of::<u64>()
             + self
                 .blockers
                 .iter()
@@ -270,15 +271,24 @@ impl WaitLog {
             earlier: Positions::new(earlier),
             done: Positions::new(done),
             blockers: Vec::new(),
-            blockers_cut: 0,
+            omitted_blockers: Vec::new(),
         })
     }
 
-    pub(super) fn add_blocker(&mut self, index: u32) {
+    pub(super) fn add_blocker(&mut self, earlier: &[u32], offset: usize) -> Option<&mut Blocker> {
         if self.blockers.len() == POSITION_LIMIT {
-            self.blockers_cut += 1;
+            // Count each omitted dependency once, even if it is reopened again.
+            // Use one bit per dependency only after the detailed records fill up.
+            const BITS: usize = u64::BITS as usize;
+            if self.omitted_blockers.is_empty() {
+                self.omitted_blockers
+                    .resize(earlier.len().div_ceil(BITS), 0);
+            }
+            self.omitted_blockers[offset / BITS] |= 1 << (offset % BITS);
+            None
         } else {
-            self.blockers.push(Blocker::new(index));
+            self.blockers.push(Blocker::new(earlier[offset]));
+            self.blockers.last_mut()
         }
     }
 
@@ -321,6 +331,23 @@ impl WaitLog {
         self.blockers
             .iter_mut()
             .find(|blocker| blocker.index == index)
+    }
+
+    fn blocker_for_change(
+        &mut self,
+        earlier: &[u32],
+        offset: usize,
+        ready: bool,
+    ) -> Option<&mut Blocker> {
+        match self
+            .blockers
+            .iter()
+            .position(|blocker| blocker.index == earlier[offset])
+        {
+            Some(blocker) => self.blockers.get_mut(blocker),
+            None if !ready => self.add_blocker(earlier, offset),
+            None => None,
+        }
     }
 
     pub(super) fn release(
@@ -409,6 +436,11 @@ impl WaitLog {
             })
             .collect::<Vec<_>>()
             .join(",");
+        let blockers_cut = self
+            .omitted_blockers
+            .iter()
+            .map(|bits| bits.count_ones() as usize)
+            .sum::<usize>();
         let line = format!(
             "step_order wait tool={} channel={} epoch={} corr={} step={:016x} index={} \
              earlier={:?} earlier_cut={} done={:?} done_cut={} start_unix_ms={} release_unix_ms={} \
@@ -428,7 +460,7 @@ impl WaitLog {
             elapsed.as_millis(),
             why.label(),
             blockers,
-            self.blockers_cut,
+            blockers_cut,
         );
         #[cfg(test)]
         CAPTURE.with(|lines| lines.borrow_mut().push(line.clone()));
@@ -482,11 +514,7 @@ impl Registry {
     ) {
         let matches = |request: &Request| &self.calls[request].step == step;
         if !self.waiters.iter().any(|(request, waiter)| {
-            matches(request)
-                && waiter
-                    .log
-                    .as_ref()
-                    .is_some_and(|log| log.blockers.iter().any(|blocker| blocker.index == index))
+            matches(request) && waiter.log.is_some() && waiter.earlier.binary_search(&index).is_ok()
         }) {
             return;
         }
@@ -511,20 +539,27 @@ impl Registry {
             Some((entry, new_request))
         });
         for (request, waiter) in &mut self.waiters {
-            if matches(request) {
-                if let Some(blocker) = waiter.log.as_mut().and_then(|log| log.blocker_mut(index)) {
-                    let ready = if self.calls[request].writes {
-                        write_ready
-                    } else {
-                        read_ready
-                    };
-                    if let Some((entry, new_request)) = &arriving_tool {
-                        if blocker.cleared.is_none() || !ready {
-                            blocker.add_tool(entry, Some(now), *new_request);
-                        }
+            if !matches(request) {
+                continue;
+            }
+            let Some(log) = waiter.log.as_mut() else {
+                continue;
+            };
+            let Ok(offset) = waiter.earlier.binary_search(&index) else {
+                continue;
+            };
+            let ready = if self.calls[request].writes {
+                write_ready
+            } else {
+                read_ready
+            };
+            if let Some(blocker) = log.blocker_for_change(&waiter.earlier, offset, ready) {
+                if let Some((entry, new_request)) = &arriving_tool {
+                    if blocker.cleared.is_none() || !ready {
+                        blocker.add_tool(entry, Some(now), *new_request);
                     }
-                    blocker.changed(now, why, ready);
                 }
+                blocker.changed(now, why, ready);
             }
         }
     }

@@ -125,7 +125,7 @@ fn owner_census_step_order_counts_active_maps_and_custody_payload() {
     let filled = census::registry_memory(&r);
     assert!(filled.counts["frame_buffer_bytes"] >= 3 * 7);
     let mut log = WaitLog::begin(now, &[0, 1], &[1]).unwrap();
-    log.add_blocker(0);
+    assert!(log.add_blocker(&[0], 0).is_some());
     log.observe_tools(&r, &r.calls[&at(1)].step, true);
     r.waiters.get_mut(&at(3)).unwrap().log = Some(log);
     let with_log = census::registry_memory(&r);
@@ -1362,6 +1362,104 @@ async fn step_wait_log_records_a_shell_that_arrives_after_its_follower() {
     );
     assert!(report.contains("release=terminal@650ms"), "{report}");
     assert!(report.contains("arrived_at=100ms"), "{report}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn step_wait_log_records_a_position_reopened_during_the_wait() {
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    for (corr, index) in [(1, 0), (2, 1)] {
+        assert!(matches!(
+            admit(
+                &order,
+                &owner,
+                corr,
+                "edit",
+                json!({}),
+                CallStep::new("msg", index, vec![], vec![])
+            ),
+            Admission::Ready(_)
+        ));
+    }
+    order.terminal_reply(route_key(1, 1), 1);
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            3,
+            "read",
+            json!({}),
+            CallStep::new("msg", 2, vec![0, 1], vec![])
+        ),
+        Admission::Wait
+    ));
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            4,
+            "bash",
+            json!({}),
+            CallStep::new("msg", 0, vec![], vec![])
+        ),
+        Admission::Ready(_)
+    ));
+    order.shell_started(route_key(1, 1), 4, false);
+    tokio::time::advance(Duration::from_millis(200)).await;
+    order.terminal_reply(route_key(1, 1), 2);
+    assert!(poll_ready(&order).is_pending());
+    tokio::time::advance(MAX_WAIT - Duration::from_millis(300)).await;
+    assert_eq!(poll_ready(&order), Poll::Ready(3));
+    let report = only_wait_log();
+    assert!(
+        report.contains("1:edit:writes:tools_cut=0:release=terminal@300ms"),
+        "{report}"
+    );
+    assert!(report.contains("0:bash:writes:foreground:local:return_paths=false:phase=starting->running:arrived_at=100ms:tools_cut=0:release=deadline@2000ms"), "{report}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn step_wait_log_counts_an_omitted_reopened_position_only_once() {
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    let admit_edit = |corr, index| {
+        assert!(matches!(
+            admit(
+                &order,
+                &owner,
+                corr,
+                "edit",
+                json!({}),
+                CallStep::new("msg", index, vec![], vec![])
+            ),
+            Admission::Ready(_)
+        ));
+    };
+    admit_edit(1, 12);
+    order.terminal_reply(route_key(1, 1), 1);
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            2,
+            "read",
+            json!({}),
+            CallStep::new("msg", 15, (0..15).collect(), vec![14])
+        ),
+        Admission::Wait
+    ));
+    // Positions 0–11 fill the detailed slots; 13 is omitted at entry.
+    // Retrying 12 twice adds one omission, while 14 was submitted as done.
+    for (corr, index) in [(3, 12), (4, 12), (5, 14)] {
+        admit_edit(corr, index);
+        order.terminal_reply(route_key(1, 1), corr);
+    }
+    tokio::time::advance(MAX_WAIT).await;
+    assert_eq!(poll_ready(&order), Poll::Ready(2));
+    let report = only_wait_log();
+    assert_eq!(report.matches(":missing:unknown:").count(), 12, "{report}");
+    assert!(report.ends_with(" blockers_cut=2"), "{report}");
 }
 
 #[tokio::test(start_paused = true)]

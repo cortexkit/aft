@@ -802,9 +802,9 @@ impl StepOrder {
             registry.calls[&request].tool.phase(BashPhase::Queued);
             frame.phase_trace.begin_pre_dispatch_wait("step_order");
             let log = WaitLog::begin(Instant::now(), &step.earlier, &step.done).map(|mut log| {
-                for &index in &earlier {
+                for (offset, &index) in earlier.iter().enumerate() {
                     if !registry.position_ready(&key, index, writes) {
-                        log.add_blocker(index);
+                        let _ = log.add_blocker(&earlier, offset);
                     }
                 }
                 log.observe_tools(registry, &key, writes);
