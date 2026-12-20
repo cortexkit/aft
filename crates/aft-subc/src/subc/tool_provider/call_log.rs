@@ -97,6 +97,19 @@ impl CallLog {
             None
         }
     }
+
+    /// Log the durable withdrawal even when the caller's route has closed
+    /// and AFT cannot send the caller a reply frame.
+    pub(super) fn withdraw_settled(&self, route: RouteChannel, corr: u64, reason: &str) {
+        if let Some(receipt) = self.take(route, corr) {
+            let outcome = if reason == "withdrawn" {
+                "withdrawn"
+            } else {
+                "not_started"
+            };
+            receipt.answer(outcome, None).log();
+        }
+    }
 }
 
 pub(super) struct Receipt {

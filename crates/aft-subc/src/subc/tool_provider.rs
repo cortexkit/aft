@@ -3748,6 +3748,7 @@ impl LedgerEdge {
         super::rich_ui::display::person_answered(key);
         super::rich_ui::display::reply(key, false, true, Some("cancelled"));
         for (route, corr) in requests {
+            self.call_log.withdraw_settled(route, corr, reason);
             match subc_protocol::Frame::build(
                 subc_protocol::FrameType::Cancel,
                 super::control_flags(),
