@@ -3,7 +3,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::registry::PortablePath;
+use super::copy_session::paths::CopyPath;
+use super::registry::{PathDrop, PortablePath};
 use super::ProjectRegistry;
 
 pub const SESSION_LIMIT: u64 = 64 * 1024 * 1024;
@@ -91,15 +92,15 @@ impl ExpectedState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImportedGuard {
-    pub path: PortablePath,
+    pub(crate) path: CopyPath,
     pub expected: ExpectedState,
 }
 
 impl ImportedGuard {
     pub(crate) fn from_meta(value: Option<&serde_json::Value>) -> Option<Self> {
         let value = value.filter(|value| !value.is_null())?;
-        Some(
-            serde_json::from_value(value.clone()).unwrap_or_else(|_| Self {
+        Some(serde_json::from_value(value.clone()).unwrap_or_else(|_| {
+            Self {
                 path: PortablePath {
                     project_id: String::new(),
                     root_key: cortexkit_project_identity::RootKey::new(
@@ -107,10 +108,11 @@ impl ImportedGuard {
                         String::new(),
                     ),
                     relative_path: String::new(),
-                },
+                }
+                .into(),
                 expected: ExpectedState::File(String::new()),
-            }),
-        )
+            }
+        }))
     }
 
     pub(crate) fn check(
@@ -120,9 +122,7 @@ impl ImportedGuard {
     ) -> Result<(), crate::error::AftError> {
         let result: Result<(), String> = (|| {
             let registry = registry.ok_or("registry unavailable".to_string())?;
-            let roots = registry.enumerate()?;
-            let resolved = super::registry::import_path(&self.path, &roots)
-                .map_err(|reason| reason.reason().to_string())?;
+            let resolved = self.path.restore_path(registry)?;
             if resolved != path || !self.expected.matches(path) {
                 return Err("postimage_mismatch".into());
             }
@@ -155,8 +155,8 @@ impl DropCounts {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FileRecord {
-    pub path: PortablePath,
+pub struct FileRecord<P = PortablePath> {
+    pub path: P,
     pub id: String,
     #[serde(with = "decimal_order")]
     pub order: u128,
@@ -182,16 +182,16 @@ mod decimal_order {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum SnapshotGroup {
+pub enum SnapshotGroup<P = PortablePath> {
     Undo {
         id: String,
-        files: Vec<FileRecord>,
+        files: Vec<FileRecord<P>>,
     },
     Checkpoint {
         name: String,
         created_at: u64,
         created_order: u64,
-        files: Vec<FileRecord>,
+        files: Vec<FileRecord<P>>,
     },
 }
 
@@ -205,8 +205,8 @@ pub enum GroupKey {
     Checkpoint(String),
 }
 
-impl SnapshotGroup {
-    pub fn files(&self) -> &[FileRecord] {
+impl<P> SnapshotGroup<P> {
+    pub fn files(&self) -> &[FileRecord<P>] {
         match self {
             Self::Undo { files, .. } | Self::Checkpoint { files, .. } => files,
         }
@@ -226,6 +226,8 @@ pub struct SessionSnapshot {
     pub groups: Vec<SnapshotGroup>,
 }
 
+pub(crate) type ProjectedGroups<P> = Vec<(SnapshotGroup<P>, Vec<std::path::PathBuf>)>;
+
 impl SessionSnapshot {
     pub fn project(
         &self,
@@ -233,10 +235,20 @@ impl SessionSnapshot {
         drops: &mut DropCounts,
     ) -> Result<Vec<(SnapshotGroup, Vec<std::path::PathBuf>)>, String> {
         let roots = registry.enumerate()?;
+        Self::project_groups(&self.groups, drops, |path| {
+            Ok(super::registry::import_path(path, &roots))
+        })
+    }
+
+    pub(crate) fn project_groups<P: Clone + Serialize>(
+        groups: &[SnapshotGroup<P>],
+        drops: &mut DropCounts,
+        mut resolve: impl FnMut(&P) -> Result<Result<std::path::PathBuf, PathDrop>, String>,
+    ) -> Result<ProjectedGroups<P>, String> {
         let mut simulated = BTreeMap::new();
         let mut broken = std::collections::BTreeSet::new();
         let mut retained = Vec::new();
-        for group in self.groups.iter().rev() {
+        for group in groups.iter().rev() {
             let undo = matches!(group, SnapshotGroup::Undo { .. });
             let mut paths = Vec::new();
             let mut reason = None;
@@ -245,7 +257,7 @@ impl SessionSnapshot {
                 if undo && broken.contains(&key) {
                     reason = Some("broken_chain");
                 }
-                match super::registry::import_path(&file.path, &roots) {
+                match resolve(&file.path)? {
                     Ok(path) => paths.push(path),
                     Err(drop) => {
                         reason = Some(drop.reason());
