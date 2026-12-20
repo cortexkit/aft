@@ -970,28 +970,36 @@ fn libtest_result_count(counts: &[Option<usize>; 4]) -> Option<usize> {
 
 fn cargo_test_total_line(lines: &[&str], successes: &[bool]) -> Option<String> {
     let mut open_starts = Vec::new();
+    let mut latest_match_in_group = std::collections::HashMap::new();
     let mut verdicts = Vec::new();
     let mut current_binary = None;
+    let mut start_group = 0usize;
     for (index, line) in lines.iter().enumerate() {
         if successes[index] {
             continue;
         }
         if let Some(binary) = cargo_test_binary_header(line) {
             current_binary = Some(binary);
+            start_group += 1;
         }
         match LibtestEvent::parse(line) {
             Some(LibtestEvent::Start(count)) => {
-                open_starts.push((count, index, current_binary));
+                open_starts.push((count, index, current_binary, start_group));
             }
             Some(LibtestEvent::Result(counts)) => {
                 let start = libtest_result_count(&counts).and_then(|reported| {
                     let at = open_starts
                         .iter()
-                        .rposition(|&(count, _, _)| count == reported)?;
-                    let (_, index, binary) = open_starts.remove(at);
+                        .rposition(|&(count, ..)| count == reported)?;
+                    let (_, index, binary, group) = open_starts.remove(at);
+                    let latest = latest_match_in_group
+                        .entry((reported, group))
+                        .or_insert(index);
+                    *latest = (*latest).max(index);
                     Some((index, binary))
                 });
                 verdicts.push((index, start, counts));
+                start_group += 1;
                 // A later libtest start without a new Cargo header may be a
                 // quiet binary, or a launcher whose status arrives late. Do
                 // not attribute it to the previous binary by default.
@@ -1008,14 +1016,23 @@ fn cargo_test_total_line(lines: &[&str], successes: &[bool]) -> Option<String> {
     let mut unparsed_binaries = 0usize;
     let mut result_binaries = std::collections::HashSet::new();
 
-    // Scan backwards: the earliest start paired with a later verdict tells us
-    // whether a start or result is inside a finished run. Cargo runs its test
-    // binaries sequentially, so an unmatched start inside one is a helper.
+    // The latest matching start may be from a killed helper. Its verdict also
+    // covers the earlier same-count parent start if no header or verdict
+    // separates the two starts.
     let mut unmatched_starts = open_starts
         .into_iter()
         .rev()
-        .map(|(_, index, _)| index)
+        .filter_map(|(count, index, _, group)| {
+            latest_match_in_group
+                .get(&(count, group))
+                .is_none_or(|&matched_index| matched_index < index)
+                .then_some(index)
+        })
         .peekable();
+
+    // Scan backwards: the earliest start paired with a later verdict tells us
+    // whether a start or result is inside a finished run. Cargo runs its test
+    // binaries sequentially, so an unmatched start inside one is a helper.
     let mut earliest_later_start = lines.len();
     for (index, start, counts) in verdicts.into_iter().rev() {
         while let Some(unmatched_index) = unmatched_starts.next_if(|&start| start > index) {
@@ -2119,8 +2136,11 @@ error: could not compile `demo` (lib test) due to 1 previous error
         let result = compress_test(&output, Some(0));
 
         assert!(
-            result.text.lines().any(|line| line
-                == "cargo test total: 3 passed, 0 failed, 0 ignored across 2 binaries"),
+            result
+                .text
+                .lines()
+                .any(|line| line
+                    == "cargo test total: 3 passed, 0 failed, 0 ignored across 2 binaries"),
             "{}",
             result.text
         );
@@ -2134,8 +2154,11 @@ error: could not compile `demo` (lib test) due to 1 previous error
         let result = compress_test(&output, Some(0));
 
         assert!(
-            result.text.lines().any(|line| line
-                == "cargo test total: 3 passed, 0 failed, 0 ignored across 2 binaries"),
+            result
+                .text
+                .lines()
+                .any(|line| line
+                    == "cargo test total: 3 passed, 0 failed, 0 ignored across 2 binaries"),
             "{}",
             result.text
         );
