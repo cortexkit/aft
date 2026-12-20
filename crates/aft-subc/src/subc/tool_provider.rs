@@ -3156,7 +3156,7 @@ impl LedgerEdge {
                                 } else {
                                     edge.finish_replay(&decoded.frame, &recorded)
                                 };
-                                (frame, None, None)
+                                (frame.map(|frame| (frame, false)), None, None)
                             }
                             attach::AttachRead::Settled(row) => (
                                 edge.finish_recorded_result(
@@ -4214,8 +4214,8 @@ impl LedgerEdge {
                     });
                     // A route's Goodbye, and frames after it, may wait behind
                     // the route's terminals that are still settling.
-                    let Some(reply) =
-                        order.admit(route, Reply::new(outgoing, answer, saved_handoff))
+                    let durable = saved_handoff || outgoing.retained_call_replay;
+                    let Some(reply) = order.admit(route, Reply::new(outgoing, answer, durable))
                     else {
                         continue;
                     };
@@ -13346,9 +13346,10 @@ mod ledger_terminal_tests {
                 custody_identity: None,
             },
         );
-        let frame = edge
+        let (frame, retained) = edge
             .finish_recorded_result(&request(), &key(), None)
             .unwrap();
+        assert!(!retained);
         assert!(edge.waiting.lock().unwrap().is_empty());
         assert_eq!(frame.header.corr, 7);
         assert_eq!(frame.header.ty, FrameType::Error);

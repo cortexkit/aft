@@ -156,6 +156,8 @@ pub struct WriterFrame {
     pub(super) bash_drain_detach: bool,
     /// An error code for logging when the response body omits it on purpose.
     pub(super) native_error_code: Option<Box<str>>,
+    /// The replay was rebuilt from a terminal frame already stored in the ledger.
+    pub(super) retained_call_replay: bool,
     /// Keep the recipient policy after retention consumes result_projection.
     response_policy: Option<ToolResponsePolicy>,
     result_projection: Option<(ToolResponsePolicy, usize, Option<ToolCallResult>)>,
@@ -193,6 +195,7 @@ impl WriterFrame {
             bash_display_handoff: None,
             bash_drain_detach: false,
             native_error_code: None,
+            retained_call_replay: false,
             response_policy: None,
             result_projection: None,
             prepared_projection: None,
@@ -224,6 +227,7 @@ impl WriterFrame {
             bash_display_handoff: None,
             bash_drain_detach: false,
             native_error_code: None,
+            retained_call_replay: false,
             response_policy: None,
             result_projection: None,
             prepared_projection: None,

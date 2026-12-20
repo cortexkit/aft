@@ -71,7 +71,7 @@ pub(super) enum AttachRead {
 }
 
 pub(super) fn replay_frame(
-    frame: subc_protocol::Frame,
+    (frame, retained): (subc_protocol::Frame, bool),
     policy: Option<ToolResponsePolicy>,
     image_alt: Option<&str>,
     source: Option<Vec<u8>>,
@@ -82,6 +82,7 @@ pub(super) fn replay_frame(
     } else {
         WriterFrame::plain(frame)
     };
+    outgoing.retained_call_replay = retained;
     // The retained body may have omitted the error code. Restore it only as
     // writer metadata, without altering the answer sent to the caller.
     if outgoing.native_error_code.is_none() {
