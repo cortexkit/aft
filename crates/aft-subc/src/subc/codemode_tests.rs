@@ -535,6 +535,81 @@ async fn dispatch_read(
     String::from_utf8_lossy(&reply.body).into_owned()
 }
 
+#[tokio::test]
+async fn codemode_reads_leave_background_completion_for_top_level_delivery() {
+    use crate::bash_background::persistence::{create_task_layout, write_task_at, PersistedTask};
+    use crate::bash_background::{task_identity_scope, BgTaskStatus};
+
+    let f = linked_fixture();
+    let head = channel(1);
+    let run = channel(9);
+    let identity = f.routes[&head].task_identity();
+    let session = &identity.session;
+    let root = f.head_root.as_path();
+    let ctx = crate::subc::test_support::test_ctx();
+    ctx.update_config(|config| config.project_root = Some(root.to_path_buf()));
+    let executor = Arc::new(Executor::new());
+    assert!(executor.register_actor(f.head_root.clone(), ctx.clone()));
+
+    let task_id = "bash-0123456789abcdef";
+    let storage = root.join("task-storage");
+    let task = create_task_layout(&storage, session, task_id).unwrap();
+    let mut metadata = PersistedTask::starting(
+        task_id.into(),
+        session.clone(),
+        "echo background-output".into(),
+        root.into(),
+        Some(root.into()),
+        None,
+        true,
+        false,
+    );
+    metadata.harness = Some(identity.harness.clone());
+    metadata.launching_identity = Some(identity.clone());
+    metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
+    write_task_at(&task, &metadata).unwrap();
+    std::fs::write(&task.paths.stdout, "background-output\n").unwrap();
+    std::fs::write(&task.paths.stderr, "").unwrap();
+    std::fs::write(&task.paths.exit, "0\n").unwrap();
+    let registry = ctx.bash_background();
+    registry.replay_session(&storage, session).unwrap();
+
+    let path = root.join("notes.txt");
+    std::fs::write(&path, "read contents\n").unwrap();
+    let body = call("read", json!({"path": path}));
+    let effective = owner(admit(&f.routes, run, Some(&body)));
+    let routes = overlay(&f.routes, run, effective);
+    for corr in 1..=3 {
+        let reply = dispatch_read(&routes, run, corr, &executor, &body).await;
+        assert!(reply.contains("read contents"), "read must succeed: {reply}");
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert!(
+            reply["structuredContent"].get("bg_completions").is_none(),
+            "nested read {corr} carried a background completion: {}",
+            reply["structuredContent"]["bg_completions"][0]["task_id"]
+        );
+    }
+
+    let reply = dispatch_read(&f.routes, head, 4, &executor, &body).await;
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    let completions = reply["structuredContent"]["bg_completions"]
+        .as_array()
+        .expect("the owning session should receive its pending completion");
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0]["task_id"], task_id);
+    {
+        let _identity = task_identity_scope(Some(identity.clone()));
+        assert_eq!(
+            registry.ack_completions_for_session(Some(session), &[task_id.into()]),
+            [task_id]
+        );
+    }
+    let reply = dispatch_read(&f.routes, head, 5, &executor, &body).await;
+    assert!(reply.contains("read contents"), "read must succeed: {reply}");
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert!(reply["structuredContent"].get("bg_completions").is_none());
+}
+
 #[test]
 fn codemode_program_reads_do_not_count_toward_repeat_breaker() {
     use crate::response_finalize::repeat_breaker::RepeatCall;
