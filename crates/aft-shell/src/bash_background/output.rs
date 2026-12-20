@@ -398,7 +398,10 @@ fn cap_test_verdict(
     let verdict = crate::compress::cargo::test_verdict(&lines);
     let last = lines.len().checked_sub(1)?;
     let completion_preview = completion_exit_ok.is_some();
-    let successful_test = verdict.is_some() && completion_exit_ok.unwrap_or(!rescue_failures);
+    let successful_test = verdict
+        .as_ref()
+        .is_some_and(|verdict| verdict.leading_failure_end.is_none())
+        && completion_exit_ok.unwrap_or(!rescue_failures);
     let last_line_overflows = completion_preview && lines[last].len() >= threshold;
     if !rescue_failures
         && verdict.is_none()
@@ -609,8 +612,8 @@ fn cap_test_verdict(
 }
 
 // Nextest can print an individual libtest verdict for every successful test.
-// Spend bytes on the aggregate verdicts and command endings before keeping
-// those individual results, so a flood of them cannot cut every line short.
+// Test output can also contain expected panics. Spend bytes on the aggregate
+// verdicts and command endings before keeping individual test details.
 fn select_successful_test_lines(
     lines: &[&str],
     required: &[bool],
@@ -620,9 +623,11 @@ fn select_successful_test_lines(
 ) -> Vec<bool> {
     let mut keep = Vec::with_capacity(lines.len());
     for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
         let important = required[index]
             && (closing_lines.contains(&index)
-                || !line.trim_start().starts_with("test result: ok."));
+                || trimmed.starts_with("cargo test total:")
+                || trimmed.starts_with("Summary ["));
         keep.push(important);
         if important {
             room = room.saturating_sub(line.len() + 1);

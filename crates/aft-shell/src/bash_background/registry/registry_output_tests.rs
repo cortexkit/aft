@@ -982,11 +982,19 @@ fn gate_tail_fixture_keeps_verdict_through_extractors_and_caps() {
 #[test]
 fn gate_tail_success_keeps_whole_closing_verdicts_after_many_test_results() {
     // Nextest's success-output pass repeats libtest's result for every test.
+    let successes: String = (0..219)
+        .map(|case| {
+            format!(
+                "        PASS [   0.001s] fixture::tests smoke_{case}\n  stdout ───\n\n    running 1 test\n\n    thread 'smoke_{case}' panicked at src/lib.rs:{case}:1:\n    expected panic caught by test\n    test smoke_{case} ... ok\n\n    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.01s\n\n"
+            )
+        })
+        .collect();
     let stdout = format!(
-        "     Summary [ 164.065s] 220 tests run: 220 passed, 0 skipped\n{}\
+        "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\
+        {summary}\n{successes}\
          integration executed=220; clock proof passed\n\
          linux-preflight: all fixture-independent lanes passed; full fixtures/doctests/scripts/Postgres remain in CI/Mac gates\n",
-        "        PASS [   0.001s] fixture::tests smoke\n  stdout ───\n\n    running 1 test\n    test smoke ... ok\n\n    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.01s\n\n".repeat(220),
+        summary = "     Summary [ 164.065s] 219 tests run: 219 passed, 0 skipped",
     );
     let (status, completion) = gate_tail_agent_text(
         "bash scripts/linux-preflight.sh",
@@ -995,7 +1003,7 @@ fn gate_tail_success_keeps_whole_closing_verdicts_after_many_test_results() {
     );
     for (name, preview) in [("status", &status), ("completion", &completion)] {
         for line in [
-            "     Summary [ 164.065s] 220 tests run: 220 passed, 0 skipped",
+            "     Summary [ 164.065s] 219 tests run: 219 passed, 0 skipped",
             "integration executed=220; clock proof passed",
             "linux-preflight: all fixture-independent lanes passed; full fixtures/doctests/scripts/Postgres remain in CI/Mac gates",
             "cargo test total: 220 passed, 0 failed, 0 ignored across 220 binaries",
