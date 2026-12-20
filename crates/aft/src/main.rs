@@ -3,6 +3,7 @@ mod conformance_custody_gate;
 #[cfg(feature = "test-hooks")]
 mod conformance_read_gate;
 mod doctor;
+mod offline_manifest;
 mod standalone_database_retry;
 mod standalone_input;
 
@@ -367,7 +368,10 @@ fn run_entry() -> std::process::ExitCode {
             return std::process::ExitCode::SUCCESS;
         }
         if invocation.path() == "--manifest" {
-            let manifest = aft::subc::manifest::build_manifest();
+            let manifest = offline_manifest::build(
+                option_env!("AFT_BUILD_GIT_SHA"),
+                option_env!("AFT_BUILD_GIT_SHA_ABSENCE_REASON"),
+            );
             println!(
                 "{}",
                 serde_json::to_string(&manifest).expect("serialize AFT manifest")

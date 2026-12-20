@@ -37,6 +37,10 @@ runs:
         cache-on-failure: true
         save-if: ${{ github.ref == 'refs/heads/main' }}
 
+    - name: Record build provenance
+      shell: bash -e {0}
+      run: bash scripts/ci-build-provenance.sh
+
     - name: Sync versions from tag
       if: startsWith(github.ref, 'refs/tags/v')
       shell: bash -e {0}
