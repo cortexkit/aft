@@ -20,6 +20,7 @@ struct Daemon {
 #[derive(Default)]
 struct State {
     modules: Vec<Value>,
+    generation: u64,
     lists: usize,
     opens: Vec<String>,
     describes: usize,
@@ -51,12 +52,46 @@ impl Daemon {
     }
 
     async fn connection(&self, stream: &mut TcpStream) {
-        while let Some(frame) = crate::subc::subc_fake::read_frame(stream).await.unwrap() {
+        let mut watch: Option<Frame> = None;
+        let mut sent_generation = None;
+        while let Some(frame) = subc_transport::read_frame(stream).await.unwrap() {
             match frame.header.ty {
                 FrameType::Goodbye if frame.header.channel == 0 => return,
                 FrameType::Goodbye => continue,
                 FrameType::Ping => reply(stream, &frame, FrameType::Pong, vec![]).await,
+                FrameType::Cancel => watch = None,
                 FrameType::Request => {
+                    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+                    let opening_watch = body["op"] == "catalog.watch";
+                    if opening_watch {
+                        watch = Some(frame.clone());
+                        sent_generation = None;
+                    }
+                    // Send the update before the next request's reply so a test
+                    // can use server.describe as a barrier on this connection.
+                    if let Some(watch) = &watch {
+                        let generation = self.state.lock().generation;
+                        if sent_generation != Some(generation) {
+                            let event = json!({"op":"catalog.watch", "generation":generation});
+                            reply(
+                                stream,
+                                watch,
+                                FrameType::StreamData,
+                                event.to_string().into_bytes(),
+                            )
+                            .await;
+                            sent_generation = Some(generation);
+                        }
+                    }
+                    if opening_watch {
+                        continue;
+                    }
+                    if let Some(response) = crate::subc::subc_fake::server_describe_reply(&frame) {
+                        subc_transport::write_frame(stream, &response)
+                            .await
+                            .unwrap();
+                        continue;
+                    }
                     let (kind, body) = self.reply_to(&frame);
                     reply(stream, &frame, kind, body).await;
                 }
@@ -72,8 +107,8 @@ impl Daemon {
         let response = match body["op"].as_str().or(body["name"].as_str()) {
             Some("catalog.list") => {
                 state.lists += 1;
-                json!({"op":"catalog.list", "generation":1, "modules":state.modules,
-                    "subc_ops":["catalog.list","route.open"]})
+                json!({"op":"catalog.list", "generation":state.generation, "modules":state.modules,
+                    "subc_ops":["catalog.list","catalog.watch","route.open"]})
             }
             Some("route.open") => {
                 let module = body["target"]["module_id"].as_str().unwrap();
@@ -182,6 +217,15 @@ impl Fixture {
         self.client.server_describe().await.unwrap();
         assert_ne!(self.client.current_epoch(), previous);
     }
+
+    async fn publish_catalog(&self, modules: Vec<Value>) {
+        {
+            let mut state = self.daemon.state.lock();
+            state.modules = modules;
+            state.generation += 1;
+        }
+        self.client.server_describe().await.unwrap();
+    }
 }
 
 impl Drop for Fixture {
@@ -228,6 +272,46 @@ async fn queued_entries_share_one_catalog_list_and_described_route() {
             (1, "first".into()),
             (1, "second".into()),
             (1, "third".into())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn second_claimant_blocks_writes_without_a_reconnect() {
+    let mut fixture = Fixture::new(vec![provider("display-a")]).await;
+    let epoch = fixture.client.current_epoch();
+    let now = Instant::now();
+    let mut outbox = queue(&["first", "waiting", "after"], now);
+    assert!(!fixture.send(&outbox.pop_due(now).unwrap()).await);
+
+    fixture
+        .publish_catalog(vec![provider("display-a"), provider("display-b")])
+        .await;
+    assert_eq!(fixture.client.current_epoch(), epoch);
+    let waiting = outbox.pop_due(now).unwrap();
+    assert!(fixture.send(&waiting).await, "ambiguous write must wait");
+    outbox.retry(waiting, now);
+    {
+        let state = fixture.daemon.state.lock();
+        assert_eq!(state.lists, 2);
+        assert_eq!(state.opens, ["display-a"]);
+        assert_eq!(state.writes, [(1, "first".into())]);
+    }
+
+    fixture.publish_catalog(vec![provider("display-b")]).await;
+    let then = now + Duration::from_secs(1);
+    while let Some(entry) = outbox.pop_due(then) {
+        assert!(!fixture.send(&entry).await);
+    }
+    let state = fixture.daemon.state.lock();
+    assert_eq!(state.lists, 3);
+    assert_eq!(state.opens, ["display-a", "display-b"]);
+    assert_eq!(
+        state.writes,
+        [
+            (1, "first".into()),
+            (2, "after".into()),
+            (2, "waiting".into())
         ]
     );
 }
