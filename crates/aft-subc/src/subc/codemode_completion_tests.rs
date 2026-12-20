@@ -1,4 +1,5 @@
 use super::*;
+use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
 
 const PENDING_TASK: &str = "bash-0123456789abcdef";
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -169,9 +170,8 @@ async fn codemode_foreground_bash_leaves_pending_completion_for_owner() {
     assert!(response.success, "{response:?}");
     assert_eq!(response.data["status"], "completed", "{response:?}");
     assert_eq!(response.data["exit_code"], 0);
-    assert_eq!(
-        response.data.get("bg_completions"),
-        None,
+    assert!(
+        response.data.get("bg_completions").is_none(),
         "foreground poll carried the queued completion"
     );
     f.assert_top_level_delivery().await;
@@ -199,9 +199,8 @@ async fn codemode_background_bash_handoff_leaves_pending_completion_for_owner() 
     assert_eq!(response.data["status"], "running", "{response:?}");
     let task = response.data["task_id"].as_str().expect("handoff task id");
     assert_ne!(task, PENDING_TASK);
-    assert_eq!(
-        response.data.get("bg_completions"),
-        None,
+    assert!(
+        response.data.get("bg_completions").is_none(),
         "background handoff carried the queued completion"
     );
     f.assert_top_level_delivery().await;
@@ -264,9 +263,8 @@ async fn codemode_deferred_reply_leaves_pending_completion_for_owner() {
     let structured = body["structuredContent"]
         .as_object()
         .expect("code-mode receives structured results");
-    assert_eq!(
-        structured.get("bg_completions"),
-        None,
+    assert!(
+        !structured.contains_key("bg_completions"),
         "deferred reply carried the queued completion"
     );
     f.assert_top_level_delivery().await;
