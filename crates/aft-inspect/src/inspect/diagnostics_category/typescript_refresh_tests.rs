@@ -184,7 +184,21 @@ fn scoped_typescript_refreshes_a_nested_config_with_generated_worker_types() {
 
 #[test]
 fn scoped_typescript_4_refreshes_warm_project_after_type_generation() {
-    let test = "scoped_typescript_4_refreshes_warm_project_after_type_generation";
+    check_warm_typescript_4_refresh(
+        "scoped_typescript_4_refreshes_warm_project_after_type_generation",
+        false,
+    );
+}
+
+#[test]
+fn scoped_typescript_refreshes_a_configured_server_with_an_unknown_sdk_version() {
+    check_warm_typescript_4_refresh(
+        "scoped_typescript_refreshes_a_configured_server_with_an_unknown_sdk_version",
+        true,
+    );
+}
+
+fn check_warm_typescript_4_refresh(test: &str, configured: bool) {
     let Some(bridge) = pinned_ts5_modules(test) else {
         return;
     };
@@ -205,8 +219,34 @@ fn scoped_typescript_4_refreshes_warm_project_after_type_generation() {
     .unwrap();
     let file = root.join("index.ts");
     std::fs::write(&file, "export const name = (req: Request) => req.name;\n").unwrap();
-    let ts = ScopedTypescript::new(&root, &file, &bridge);
-    assert_eq!(ts.key.kind, ServerKind::TypeScript(Some("4.9.5".into())));
+    let ts = if configured {
+        let server = crate::config::UserServerDef {
+            id: "typescript".into(),
+            binary: bridge
+                .join(".bin/typescript-language-server")
+                .to_str()
+                .unwrap()
+                .into(),
+            args: vec!["--stdio".into()],
+            initialization_options: Some(serde_json::json!({
+                "tsserver": {"path": ts4.join("typescript/lib/tsserver.js")}
+            })),
+            ..Default::default()
+        };
+        ScopedTypescript::with_config(
+            &root,
+            &file,
+            &bridge,
+            Config {
+                lsp_servers: vec![server],
+                ..Config::default()
+            },
+        )
+    } else {
+        ScopedTypescript::new(&root, &file, &bridge)
+    };
+    let version = (!configured).then(|| "4.9.5".into());
+    assert_eq!(ts.key.kind, ServerKind::TypeScript(version));
     let started = settled_lsp(&mut ts.ctx.lsp(), |lsp| {
         lsp.ensure_server_for_file(&file, &ts.snapshot.config)
     });
@@ -433,10 +473,11 @@ impl ScopedTypescript {
     }
 
     fn new(root: &Path, file: &Path, modules: &Path) -> Self {
-        let mut config = Config {
-            project_root: Some(root.to_owned()),
-            ..Config::default()
-        };
+        Self::with_config(root, file, modules, Config::default())
+    }
+
+    fn with_config(root: &Path, file: &Path, modules: &Path, mut config: Config) -> Self {
+        config.project_root = Some(root.to_owned());
         config
             .disabled_lsp
             .extend(["biome".into(), "oxlint".into()]);
@@ -445,10 +486,12 @@ impl ScopedTypescript {
             .find(|key| matches!(key.kind, ServerKind::TypeScript(_)))
             .unwrap();
         let ctx = DiagnosticsFixture::default();
-        ctx.lsp().override_binary(
-            key.kind.clone(),
-            modules.join(".bin/typescript-language-server"),
-        );
+        if config.lsp_servers.is_empty() {
+            ctx.lsp().override_binary(
+                key.kind.clone(),
+                modules.join(".bin/typescript-language-server"),
+            );
+        }
         Self {
             ctx,
             key,
