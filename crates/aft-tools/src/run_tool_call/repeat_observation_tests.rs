@@ -356,9 +356,9 @@ fn two_grant_search_retry_counts_as_single_logical_call() {
         start + Duration::from_secs(20),
     );
     let tok_b = ask_token_of(&ask_b);
-    assert_eq!(
+    assert_ne!(
         tok_b, tok_a,
-        "second ask in same retry chain keeps the same token"
+        "second ask in same retry chain rotates to a fresh token so stale round-1 denials cannot settle round 2"
     );
 
     // Round 3 (grants A + B + tok_b): succeeds with real search results.
@@ -1005,6 +1005,180 @@ fn read_attachment_change_preserves_sibling_pending_ask_slot() {
             .copied(),
         Some(2),
         "only r2 and ok_a should remain after r1 was cleared and tok_a was consumed"
+    );
+}
+
+#[test]
+fn multi_round_ask_rotates_token_so_stale_first_round_denial_cannot_settle_second_prompt() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = crate::config::Config {
+        project_root: Some(temp.path().to_owned()),
+        storage_dir: Some(temp.path().join("storage")),
+        ..Default::default()
+    };
+    let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
+    let args = json!({"query": "needle", "path": "/outside/workspace"});
+    let start = Instant::now();
+
+    // Round 1 asks for Grant A -> token_1.
+    let mut ask_a = Response::error(
+        "rot-ask-a",
+        crate::protocol::ERROR_PERMISSION_REQUIRED,
+        "allow A?",
+    );
+    let mut text_a = "allow A?".to_string();
+    RepeatObservation::for_agent_call("rot-sess", "aft_search", &args, false, false, false)
+        .unwrap()
+        .observe_at(&ctx, &mut ask_a, &mut text_a, start);
+    let tok_a = ask_token_of(&ask_a);
+
+    // Round 2 retries with tok_a and asks for Grant B -> must rotate to a fresh tok_b.
+    let mut ask_b = Response::error(
+        "rot-ask-b",
+        crate::protocol::ERROR_PERMISSION_REQUIRED,
+        "allow B?",
+    );
+    let mut text_b = "allow B?".to_string();
+    let retry_args = json!({
+        "query": "needle",
+        "path": "/outside/workspace",
+        "permissions_granted": ["outside:grant-a"],
+        crate::run_tool_call::REPEAT_ASK_TOKEN_FIELD: tok_a,
+    });
+    RepeatObservation::for_agent_call("rot-sess", "aft_search", &retry_args, false, false, false)
+        .unwrap()
+        .observe_at(
+            &ctx,
+            &mut ask_b,
+            &mut text_b,
+            start + Duration::from_secs(5),
+        );
+    let tok_b = ask_token_of(&ask_b);
+    assert_ne!(
+        tok_a, tok_b,
+        "a second-round ask must mint a fresh token so round-1 responses cannot settle round 2"
+    );
+
+    // A stale/late denial carrying round 1's tok_a MUST be a no-op and leave
+    // round 2's tok_b live.
+    let denial_output = aft_engine::repeat_state::RepeatOutput {
+        text_hash: crate::response_finalize::repeat_breaker::output_hash("Permission denied"),
+        attachment_hash: None,
+    };
+    assert!(ctx
+        .repeat_breaker()
+        .settle_permission_denial_at(
+            "rot-sess",
+            &tok_a,
+            denial_output,
+            start + Duration::from_secs(6),
+        )
+        .is_none());
+    assert_eq!(
+        aft_engine::test_bridge::search_misc::session_call_counts(ctx.repeat_breaker())
+            .get("rot-sess")
+            .copied(),
+        None,
+        "stale round-1 denial must not record an observation or consume round 2"
+    );
+
+    // Now the real round-2 denial carrying tok_b settles exactly once.
+    assert!(ctx
+        .repeat_breaker()
+        .settle_permission_denial_at(
+            "rot-sess",
+            &tok_b,
+            denial_output,
+            start + Duration::from_secs(7),
+        )
+        .is_none());
+    assert_eq!(
+        aft_engine::test_bridge::search_misc::session_call_counts(ctx.repeat_breaker())
+            .get("rot-sess")
+            .copied(),
+        Some(1),
+        "round 2's own denial must still settle cleanly after stale round-1 denial was ignored"
+    );
+}
+
+#[test]
+fn approved_shell_command_reporting_file_changes_retires_its_pending_ask() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = crate::config::Config {
+        project_root: Some(temp.path().to_owned()),
+        storage_dir: Some(temp.path().join("storage")),
+        ..Default::default()
+    };
+    let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
+    let bash_args = json!({"command": "touch a.txt"});
+    let start = Instant::now();
+
+    // Seed prior read history so we also verify history clears.
+    let mut read_resp = Response::success("pre-read", json!({"content": "v1"}));
+    let mut read_text = "v1".to_string();
+    RepeatObservation::for_agent_call(
+        "shell-fc-sess",
+        "read",
+        &json!({"path": "a.txt"}),
+        false,
+        false,
+        false,
+    )
+    .unwrap()
+    .observe_at(&ctx, &mut read_resp, &mut read_text, start);
+
+    // Shell command asks for permission -> pending ask token minted.
+    let mut ask = Response::error(
+        "shell-fc-ask",
+        crate::protocol::ERROR_PERMISSION_REQUIRED,
+        "allow shell?",
+    );
+    let mut ask_text = "allow shell?".to_string();
+    RepeatObservation::for_agent_call("shell-fc-sess", "bash", &bash_args, false, false, false)
+        .unwrap()
+        .observe_at(
+            &ctx,
+            &mut ask,
+            &mut ask_text,
+            start + Duration::from_secs(2),
+        );
+    let tok = ask_token_of(&ask);
+
+    // Approved retry runs and reports changed files.
+    let mut ok = Response::success(
+        "shell-fc-ok",
+        json!({
+            "exit_code": 0,
+            "_bash_changed_files": {"files": [{"path": "a.txt", "status": "created"}]}
+        }),
+    );
+    let mut ok_text = "ok".to_string();
+    let retry_args = with_ask_token(&bash_args, &tok);
+    RepeatObservation::for_agent_call("shell-fc-sess", "bash", &retry_args, false, false, false)
+        .unwrap()
+        .observe_at(&ctx, &mut ok, &mut ok_text, start + Duration::from_secs(5));
+
+    // Completed history was cleared, AND a late denial for `tok` MUST be a no-op
+    // because the file-changing retry retired its own pending ask.
+    let denial_output = aft_engine::repeat_state::RepeatOutput {
+        text_hash: crate::response_finalize::repeat_breaker::output_hash("Permission denied"),
+        attachment_hash: None,
+    };
+    assert!(ctx
+        .repeat_breaker()
+        .settle_permission_denial_at(
+            "shell-fc-sess",
+            &tok,
+            denial_output,
+            start + Duration::from_secs(8),
+        )
+        .is_none());
+    assert_eq!(
+        aft_engine::test_bridge::search_misc::session_call_counts(ctx.repeat_breaker())
+            .get("shell-fc-sess")
+            .copied(),
+        None,
+        "late denial after a file-changing shell approval must not record a phantom refusal"
     );
 }
 

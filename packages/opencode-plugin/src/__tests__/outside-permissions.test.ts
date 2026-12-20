@@ -1,5 +1,5 @@
 import { describe, expect, mock, test } from "bun:test";
-import { callToolCall } from "../tools/_shared.js";
+import { callToolCall, settlePermissionDenial } from "../tools/_shared.js";
 import { withOutsidePermissions } from "../tools/outside-permissions.js";
 import type { PluginContext } from "../types.js";
 
@@ -707,7 +707,7 @@ describe("repeat-breaker ask token propagation and terminal denial settlement", 
         return {
           success: false,
           code: "permission_required",
-          repeat_ask_token: "ask:two-stage",
+          repeat_ask_token: "ask:two-stage-r2",
           permissions_continuation: granted,
           asks: [
             {
@@ -728,7 +728,101 @@ describe("repeat-breaker ask token propagation and terminal denial settlement", 
     ).catch((e) => e as Error);
     expect(promptRound).toBe(2);
     expect(settled).toHaveLength(1);
-    expect(settled[0]?.askToken).toBe("ask:two-stage");
+    expect(settled[0]?.askToken).toBe("ask:two-stage-r2");
     expect(error.message).toContain("Repeated denial reminder");
+  });
+
+  test("real plugin settlePermissionDenial still records a real refusal when caller abort signal is already aborted, while plain cancellation skips settlement", async () => {
+    const sentPayloads: Array<{ command: string; payload: Record<string, unknown> }> = [];
+    const fakeCtx = {
+      projectRoot: "/tmp/project",
+      pool: {
+        getBridge: () => ({
+          send: async (command: string, payload: Record<string, unknown>) => {
+            sentPayloads.push({ command, payload });
+            return {
+              success: true,
+              reminder: "<system-reminder>\nSettled even after caller abort\n</system-reminder>",
+            };
+          },
+        }),
+      },
+    } as unknown as PluginContext;
+
+    const aborted = new AbortController();
+    const askResponse = {
+      success: false,
+      code: "permission_required",
+      repeat_ask_token: "ask:race-oc2",
+      asks: [
+        {
+          kind: "external_directory",
+          grant_id: "outside:race",
+          path: "/outside/secret.txt",
+          operation: "read",
+        },
+      ],
+    };
+
+    // 1) Real refusal (PermissionStepAbort with interrupted=false) racing with
+    //    caller abort: must call `repeat_permission_denied` through the real
+    //    `settlePermissionDenial` helper and still rethrow PermissionStepAbort untouched.
+    const stepAbort = Object.assign(new Error("OpenCode ended the current step"), {
+      name: "PermissionStepAbort",
+      original: new Error("RejectedError"),
+      interrupted: false,
+    });
+    const runtime = {
+      hostVersion: 2 as const,
+      directory: process.cwd(),
+      sessionID: "oc2-race-sess",
+      effectAbort: aborted.signal,
+      ask: async () => {
+        aborted.abort();
+        throw stepAbort;
+      },
+    };
+    const thrown = await withOutsidePermissions(
+      runtime,
+      { path: "/outside/secret.txt" },
+      async () => askResponse,
+      false,
+      "read",
+      (info) => settlePermissionDenial(fakeCtx, runtime, "read", {}, info, false),
+    ).catch((e) => e);
+    expect(thrown).toBe(stepAbort);
+    expect(sentPayloads).toHaveLength(1);
+    expect(sentPayloads[0]?.command).toBe("repeat_permission_denied");
+    expect(sentPayloads[0]?.payload.ask_token).toBe("ask:race-oc2");
+    expect(sentPayloads[0]?.payload.session_id).toBe("oc2-race-sess");
+
+    // 2) Plain cancellation (interrupted=true on PermissionStepAbort) must NOT
+    //    invoke `repeat_permission_denied`.
+    const cancelAbort = new AbortController();
+    const interruptedAbort = Object.assign(new Error("OpenCode ended the current step"), {
+      name: "PermissionStepAbort",
+      original: { _tag: "Interrupt" },
+      interrupted: true,
+    });
+    const cancelRuntime = {
+      hostVersion: 2 as const,
+      directory: process.cwd(),
+      sessionID: "oc2-cancel-sess",
+      effectAbort: cancelAbort.signal,
+      ask: async () => {
+        cancelAbort.abort();
+        throw interruptedAbort;
+      },
+    };
+    const thrownCancel = await withOutsidePermissions(
+      cancelRuntime,
+      { path: "/outside/secret.txt" },
+      async () => askResponse,
+      false,
+      "read",
+      (info) => settlePermissionDenial(fakeCtx, cancelRuntime, "read", {}, info, false),
+    ).catch((e) => e);
+    expect(thrownCancel).toBe(interruptedAbort);
+    expect(sentPayloads).toHaveLength(1);
   });
 });

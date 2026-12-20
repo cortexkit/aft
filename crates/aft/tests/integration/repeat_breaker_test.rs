@@ -1385,7 +1385,10 @@ fn repeat_breaker_real_two_grant_outside_search_and_terminal_denial_and_interlea
                 .expect("permission_required must include repeat_ask_token")
                 .to_string();
             if let Some(prev) = &ask_token {
-                assert_eq!(prev, &token, "retry chain must preserve the same ask token");
+                assert_ne!(
+                    prev, &token,
+                    "each follow-up ask round must rotate repeat_ask_token so stale replies cannot settle it"
+                );
             }
             ask_token = Some(token);
             granted = continuation;
@@ -1482,7 +1485,10 @@ fn repeat_breaker_real_two_grant_outside_search_and_terminal_denial_and_interlea
                 .expect("permission_required must include repeat_ask_token")
                 .to_string();
             if let Some(prev) = &file_ask_token {
-                assert_eq!(prev, &token, "file search retry chain must keep ask token");
+                assert_ne!(
+                    prev, &token,
+                    "file search follow-up ask must rotate repeat_ask_token"
+                );
             }
             file_ask_token = Some(token);
             file_granted = continuation;

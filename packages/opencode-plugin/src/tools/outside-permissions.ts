@@ -1,4 +1,8 @@
-import { appendRepeatReminder, REPEAT_ASK_TOKEN_FIELD } from "@cortexkit/aft-bridge";
+import {
+  appendRepeatReminder,
+  isPermissionCancellationError,
+  REPEAT_ASK_TOKEN_FIELD,
+} from "@cortexkit/aft-bridge";
 import type { ToolContext } from "@opencode-ai/plugin";
 import { classifyPermissionError, permissionRuleDenial, runAsk } from "./permissions.js";
 
@@ -329,6 +333,11 @@ export async function withOutsidePermissions<T extends Record<string, unknown>>(
           }),
         );
       } catch (error) {
+        // Plain caller cancellation (interrupted while waiting for a prompt)
+        // must NOT be counted as a permission refusal.
+        if (isPermissionCancellationError(error, signals)) {
+          throw error;
+        }
         // The OC2 adapter preserves host denial and step-abort objects.
         if (runtime.hostVersion === 2) {
           const message = visibleHostDenialText(error);

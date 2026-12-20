@@ -649,6 +649,7 @@ async function callBashWithPermissionLoop(
     const workerSession = isPiWorkerSession(extCtx);
     return await withBashPermissionLoop({
       operation: bridgeCommand,
+      abortSignals: [extCtx.signal],
       request: async (granted, askToken) => {
         try {
           return await callBashBridge(
@@ -696,6 +697,7 @@ async function callBashWithPermissionLoop(
             piPowerShellAskText(String(params.command ?? "")),
             { signal: extCtx.signal },
           );
+          extCtx.signal?.throwIfAborted();
           if (!approved) {
             throw new BridgeError(
               "Permission denied: PowerShell command was denied.",

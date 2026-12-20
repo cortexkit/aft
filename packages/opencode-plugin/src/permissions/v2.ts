@@ -19,7 +19,10 @@ import {
 type AssertInput = Parameters<PermissionDomain["assert"]>[0];
 /** Rejecting a prompt without feedback ends the model's current step, not just the tool call. */
 export class PermissionStepAbort extends Error {
-  constructor(readonly original: unknown) {
+  constructor(
+    readonly original: unknown,
+    readonly interrupted = false,
+  ) {
     super("OpenCode ended the current step");
     this.name = "PermissionStepAbort";
   }
@@ -163,6 +166,6 @@ export async function requestPermission(
     ) {
       throw error;
     }
-    throw new PermissionStepAbort(error);
+    throw new PermissionStepAbort(error, Cause.hasInterruptsOnly(result.cause));
   }
 }

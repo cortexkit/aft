@@ -1042,7 +1042,10 @@ impl RepeatObservation {
         if !permission_ask && self.call.reports_file_changes(&response.data) {
             app_ctx
                 .repeat_breaker()
-                .clear_completed_history(&self.session_id);
+                .clear_completed_history_and_retire_ask(
+                    &self.session_id,
+                    self.retry_ask_token.as_deref(),
+                );
             return;
         }
         if permission_ask

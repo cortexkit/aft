@@ -10,9 +10,12 @@ use crate::test_helpers::{hold_bash_until_release_command, ReleaseOnDrop};
 
 use super::super::repeat_breaker_test as fixture;
 use super::{
-    assert_bg_completion_matching, assert_tool_success, bridge_executor_config, call_tool_response,
-    expect_route_bind_ack, open_fake_daemon_session, remove_test_env, run_subc_bridge_test_inner,
-    send_connection_goodbye, send_route_bind_with_session_and_doc, wait_for_path_event,
+    assert_bg_completion_matching, assert_tool_success, bind_route_with_principal,
+    bridge_executor_config, call_tool_response, call_untrusted_tool_text,
+    expect_bash_elicitation_request, expect_route_bind_ack, open_fake_daemon_session,
+    read_frame_timeout, remove_test_env, run_subc_bridge_test_inner, send_bash_elicitation_reply,
+    send_connection_goodbye, send_route_bind_with_session_and_doc, send_tool_call,
+    subc_mcp_principal, touch_command, untrusted_tool_response_text, wait_for_path_event,
     FakeDaemonInput, FakeDaemonSession,
 };
 
@@ -158,6 +161,150 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
     fixture::assert_third_call_steers("foreground-finished bash", &finished, true);
     // Each promotion names a new task, so the output drifts.
     fixture::assert_third_call_steers("promoted bash", &promoted, false);
+    send_connection_goodbye(&mut stream).await;
+}
+
+pub(super) fn run_daemon_shell_denials() {
+    run_subc_bridge_test_inner(
+        "subc_bridge_repeat_breaker_steers_daemon_shell_denials",
+        Duration::from_secs(120),
+        Vec::new,
+        drive_daemon_shell_denials,
+        |_, _, _| {},
+        false,
+        None,
+        bash_repeat_dispatch,
+        bridge_executor_config(),
+        None,
+        None,
+        None,
+    );
+}
+
+/// Real daemon shell denial paths — both untrusted bash without elicitation
+/// capability (`bash_denied_untrusted_response`) and untrusted bash declined
+/// via reverse elicitation — must record each terminal refusal in the repeat
+/// breaker and steer the model on the 3rd repeated denial past 30s.
+async fn drive_daemon_shell_denials(input: FakeDaemonInput) {
+    let FakeDaemonSession {
+        mut stream, root1, ..
+    } = open_fake_daemon_session(input).await;
+
+    // Channel 1: untrusted MCP bind without elicitation capability -> immediate
+    // daemon shell denial (`bash_denied_untrusted_response`).
+    bind_route_with_principal(
+        &mut stream,
+        1,
+        101,
+        &root1,
+        "opencode",
+        "daemon-no-elicit-deny-session",
+        Some(subc_mcp_principal()),
+    )
+    .await;
+
+    // Channel 2: untrusted bind with elicitation capability (non-runner harness
+    // so repeat reminders append to tool text rather than routing through a
+    // runner notice sink) -> reverse elicitation declined by consumer.
+    {
+        let mut bind = serde_json::to_value(super::ModuleControlRequest::RouteBind {
+            route_channel: 2,
+            epoch: 1,
+            target: subc_protocol::RouteTarget::ToolProvider {
+                module_id: "aft".to_string(),
+            },
+            identity: subc_protocol::BindIdentity::new(
+                "opencode".to_string(),
+                "daemon-elicit-deny-session".to_string(),
+            ),
+            principal: Some(subc_mcp_principal()),
+            consumer_capabilities: Some(vec!["elicitation".to_string()]),
+            admission_facts: Default::default(),
+            scope: None,
+            role_versions: None,
+            call_mode: None,
+        })
+        .unwrap();
+        bind["identity"]["project_root"] = serde_json::json!(root1.to_path_buf());
+        super::send_frame(
+            &mut stream,
+            subc_protocol::Frame::build(
+                subc_protocol::FrameType::Request,
+                super::control_flags(),
+                0,
+                0,
+                102,
+                serde_json::to_vec(&bind).expect("route bind body"),
+            )
+            .expect("route bind frame"),
+        )
+        .await;
+        expect_route_bind_ack(&mut stream, 102).await;
+    }
+
+    let denied_file_1 = root1.join("daemon-deny-no-elicit.txt");
+    let denied_file_2 = root1.join("daemon-deny-elicit.txt");
+    let cmd_no_elicit = touch_command(&denied_file_1);
+    let cmd_elicit = touch_command(&denied_file_2);
+
+    let mut no_elicit_texts = Vec::new();
+    let mut elicit_texts = Vec::new();
+    let mut third_round_after = None;
+
+    for idx in 0..3_u64 {
+        if idx == 2 {
+            tokio::time::sleep_until(third_round_after.expect("first round finished")).await;
+        }
+
+        // 1) Immediate untrusted shell denial.
+        let (text1, is_error1) = call_untrusted_tool_text(
+            &mut stream,
+            1,
+            200 + idx,
+            "bash",
+            json!({ "command": cmd_no_elicit, "compressed": false }),
+            "untrusted no-elicitation bash denial",
+        )
+        .await;
+        assert!(is_error1, "no-elicitation bash must fail: {text1:?}");
+        assert!(!denied_file_1.exists(), "denied bash must not run");
+        no_elicit_texts.push(text1);
+
+        // 2) Reverse-elicitation shell denial.
+        let corr2 = 300 + idx;
+        send_tool_call(
+            &mut stream,
+            2,
+            corr2,
+            "bash",
+            json!({ "command": cmd_elicit, "compressed": false }),
+        )
+        .await;
+        let (ask_corr, _) = expect_bash_elicitation_request(&mut stream, 2, "touch").await;
+        send_bash_elicitation_reply(&mut stream, 2, ask_corr, json!({ "action": "decline" })).await;
+        let frame2 = read_frame_timeout(&mut stream, "declined elicitation bash reply").await;
+        assert_eq!(frame2.header.channel, 2);
+        assert_eq!(frame2.header.corr, corr2);
+        let (text2, is_error2) = untrusted_tool_response_text(&frame2);
+        assert!(is_error2, "declined elicitation bash must fail: {text2:?}");
+        assert!(!denied_file_2.exists(), "declined bash must not run");
+        elicit_texts.push(text2);
+
+        if idx == 0 {
+            third_round_after = Some(Instant::now() + Duration::from_secs(31));
+        }
+    }
+
+    fixture::assert_third_call_steers(
+        "daemon untrusted bash without elicitation",
+        &no_elicit_texts,
+        true,
+    );
+    fixture::assert_third_call_steers(
+        "daemon reverse-elicitation bash decline",
+        &elicit_texts,
+        true,
+    );
     send_connection_goodbye(&mut stream).await;
 }
 

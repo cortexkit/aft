@@ -241,6 +241,7 @@ async function withPermissionLoop(
   workerSession?: boolean,
 ): ReturnType<BridgeCaller> {
   return withBashPermissionLoop({
+    abortSignals: [(runtime as { effectAbort?: AbortSignal }).effectAbort, runtime.abort],
     request: (granted, askToken) =>
       bridgeCall(
         ctx,

@@ -1282,12 +1282,29 @@ pub(super) async fn handle_tool_call_with_capabilities(
         && (!matches!(bare_name.as_str(), "bash" | "powershell")
             || !identity.consumer_elicitation_capable)
     {
-        let response = bash::bash_denied_untrusted_response(request_id.clone());
-        let text = crate::subc_format::format_response_with_context(
+        let mut response = bash::bash_denied_untrusted_response(request_id.clone());
+        let mut text = crate::subc_format::format_response_with_context(
             &bare_name,
             &response,
             &format_context,
         );
+        if identity.run_owner.is_none() {
+            if let (Some(repeat), Some(ctx)) = (
+                crate::run_tool_call::RepeatObservation::for_agent_call(
+                    &identity.session,
+                    &bare_name,
+                    &arguments,
+                    call.preview,
+                    role.is_worker(),
+                    format_context
+                        .bash_watch_available
+                        .unwrap_or(role.is_worker()),
+                ),
+                executor.actor_context(&identity.root),
+            ) {
+                repeat.observe(&ctx, &mut response, &mut text);
+            }
+        }
         let result = ToolCallResult { text, response };
         let response_frame = build_tool_response_frame_with_limit(
             frame.header.ver,

@@ -574,8 +574,6 @@ export async function settlePermissionDenial(
   workerSession?: boolean,
 ): Promise<string | undefined> {
   if (!info.askToken) return undefined;
-  const signals = cancellationSignals(extCtx);
-  if (signals.some((signal) => signal.aborted)) return undefined;
   try {
     if (typeof bridge?.send !== "function") return undefined;
     const isWorker = workerSession ?? isPiWorkerSession(extCtx);
@@ -585,9 +583,11 @@ export async function settlePermissionDenial(
       ...(sessionId ? { session_id: sessionId } : {}),
       ...(isWorker ? { [WORKER_SESSION_FIELD]: true } : {}),
     };
+    // Do NOT gate or cancel settlement on the caller's abort signal: by the
+    // time `settlePermissionDenial` runs, the caller already distinguished a
+    // real refusal from plain cancellation, and an already-aborted caller
+    // signal must still let the refusal record land within the bounded budget.
     const controller = new AbortController();
-    const onAbort = () => controller.abort();
-    for (const signal of signals) signal.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => controller.abort(), SETTLE_PERMISSION_DENIAL_TIMEOUT_MS);
     try {
       const response = await bridge.send("repeat_permission_denied", payload, {
@@ -600,7 +600,6 @@ export async function settlePermissionDenial(
         : undefined;
     } finally {
       clearTimeout(timer);
-      for (const signal of signals) signal.removeEventListener("abort", onAbort);
     }
   } catch {
     return undefined;

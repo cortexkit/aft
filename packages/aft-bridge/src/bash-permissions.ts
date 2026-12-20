@@ -137,6 +137,47 @@ function hostDeniedParts(
   return denied;
 }
 
+/**
+ * Whether an error thrown by a host approval prompt represents a plain caller
+ * cancellation rather than a real permission refusal.
+ *
+ * OpenCode 2's `PermissionStepAbort` wraps a host Effect failure when the user
+ * rejects a prompt without feedback — that is a real refusal (and must still be
+ * counted). When the caller's own abort signal interrupts `requestPermission`
+ * instead, `PermissionStepAbort.original` carries an interruption / abort
+ * error (e.g. `AbortError`, `Cause.InterruptedException`, or the abort
+ * signal's reason), which is a plain cancellation and must not be counted.
+ */
+export function isPermissionCancellationError(
+  error: unknown,
+  signals: readonly AbortSignal[] = [],
+): boolean {
+  if (error instanceof Error && error.name === "PermissionStepAbort") {
+    const abortErr = error as { original?: unknown; interrupted?: boolean };
+    if (abortErr.interrupted === true) return true;
+    return isCancellationValue(abortErr.original, signals);
+  }
+  return isCancellationValue(error, signals);
+}
+
+function isCancellationValue(value: unknown, signals: readonly AbortSignal[]): boolean {
+  if (value === undefined || value === null) return false;
+  for (const signal of signals) {
+    if (signal.aborted && signal.reason !== undefined && value === signal.reason) {
+      return true;
+    }
+  }
+  if (value instanceof Error) {
+    if (value.name === "AbortError" || value.name === "InterruptedException") return true;
+  }
+  if (typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    if (record.name === "AbortError" || record.name === "InterruptedException") return true;
+    if (record._tag === "Interrupt" || record._tag === "InterruptedException") return true;
+  }
+  return false;
+}
+
 /** Protocol field tying a permission retry or terminal denial to its exact ask. */
 export const REPEAT_ASK_TOKEN_FIELD = "repeat_ask_token";
 
@@ -157,6 +198,13 @@ export interface BashPermissionLoopOptions {
    * string when the breaker fires so it can be appended to the final error.
    */
   onDenied?: (info: { askToken?: string; message: string }) => Promise<string | undefined>;
+  /**
+   * Optional cancellation signals for the calling tool execution. Used to
+   * distinguish a plain cancellation (interrupted while waiting on a prompt)
+   * from a real permission refusal (which still settles even if the caller's
+   * signal also aborted as the denial arrived).
+   */
+  abortSignals?: readonly (AbortSignal | undefined)[];
   operation?: string;
   platform?: NodeJS.Platform;
 }
@@ -214,8 +262,17 @@ export async function withBashPermissionLoop(
     try {
       await options.approve(pendingAsks);
     } catch (error) {
+      const activeSignals = (options.abortSignals ?? []).filter(
+        (signal): signal is AbortSignal => signal !== undefined,
+      );
+      // A plain cancellation (e.g. user stopped the turn while the prompt was
+      // open) must NOT be counted as a permission refusal.
+      if (isPermissionCancellationError(error, activeSignals)) {
+        throw error;
+      }
       // Rejecting a prompt without feedback ends the current step; preserve
-      // PermissionStepAbort rather than replacing it with a loop error.
+      // PermissionStepAbort rather than replacing it with a loop error, while
+      // still recording the refusal with the engine.
       if (error instanceof Error && error.name === "PermissionStepAbort") {
         await settleDenied(error.message || "Permission denied.");
         throw error;

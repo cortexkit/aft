@@ -301,11 +301,6 @@ export async function settlePermissionDenial(
   workerSession?: boolean,
 ): Promise<string | undefined> {
   if (!info.askToken) return undefined;
-  const runtimeSignals = [
-    (runtime as { effectAbort?: AbortSignal }).effectAbort,
-    (runtime as { abort?: AbortSignal }).abort,
-  ].filter((signal): signal is AbortSignal => signal !== undefined);
-  if (runtimeSignals.some((signal) => signal.aborted)) return undefined;
   try {
     const root = asCanonicalRootPath(checkedProjectRoot(ctx, runtime));
     const bridge = ctx.pool.getBridge(root);
@@ -318,9 +313,12 @@ export async function settlePermissionDenial(
       ...(runtime.sessionID ? { session_id: runtime.sessionID } : {}),
       ...(workerSession ? { [WORKER_SESSION_FIELD]: true } : {}),
     };
+    // Do NOT gate or cancel settlement on the caller's abort signal: by the
+    // time `settlePermissionDenial` runs, the caller already distinguished a
+    // real refusal from plain cancellation, and an already-aborted caller
+    // signal (e.g. a denial racing with step abort) must still let the refusal
+    // record land within the short bounded budget.
     const controller = new AbortController();
-    const onAbort = () => controller.abort();
-    for (const signal of runtimeSignals) signal.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => controller.abort(), SETTLE_PERMISSION_DENIAL_TIMEOUT_MS);
     try {
       const options: BridgeRequestOptions = {
@@ -336,7 +334,6 @@ export async function settlePermissionDenial(
         : undefined;
     } finally {
       clearTimeout(timer);
-      for (const signal of runtimeSignals) signal.removeEventListener("abort", onAbort);
     }
   } catch {
     return undefined;

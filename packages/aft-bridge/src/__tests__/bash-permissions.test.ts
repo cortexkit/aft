@@ -394,3 +394,96 @@ test("permission loop settles latest ask token and appends reminder when denied 
   expect(settled[0]?.askToken).toBe("ask:bash-multi");
   expect(error.message).toContain("Stop repeating this denied shell call.");
 });
+
+test("bash permission loop settles real refusal even when caller abort signal is already aborted, but ignores plain cancellation", async () => {
+  const required = {
+    success: false,
+    code: "permission_required",
+    repeat_ask_token: "ask:bash-race",
+    asks: [ask],
+  };
+
+  // 1) Real host denial arriving alongside an already-aborted caller signal
+  //    MUST still settle via onDenied.
+  const settledOnDenial: Array<{ askToken?: string; message: string }> = [];
+  const abortedController = new AbortController();
+  abortedController.abort();
+  const denialError = await withBashPermissionLoop({
+    abortSignals: [abortedController.signal],
+    request: async () => required,
+    approve: async () => {
+      throw new Error("The user rejected permission to use this specific tool call.");
+    },
+    onDenied: async (info) => {
+      settledOnDenial.push(info);
+      return "<system-reminder>Denied shell call reminder.</system-reminder>";
+    },
+  }).catch((error) => error);
+  expect(denialError).toBeInstanceOf(BashPermissionLoopError);
+  expect(settledOnDenial).toHaveLength(1);
+  expect(settledOnDenial[0]?.askToken).toBe("ask:bash-race");
+  expect(denialError.message).toContain("Denied shell call reminder.");
+
+  // 2) Plain cancellation (AbortError) while waiting on the prompt MUST NOT
+  //    settle as a denial.
+  const settledOnCancel: Array<{ askToken?: string; message: string }> = [];
+  const cancelController = new AbortController();
+  const cancelErr = new DOMException("The operation was aborted.", "AbortError");
+  cancelController.abort(cancelErr);
+  const thrownCancel = await withBashPermissionLoop({
+    abortSignals: [cancelController.signal],
+    request: async () => required,
+    approve: async () => {
+      throw cancelErr;
+    },
+    onDenied: async (info) => {
+      settledOnCancel.push(info);
+      return "<system-reminder>Should not fire.</system-reminder>";
+    },
+  }).catch((error) => error);
+  expect(thrownCancel).toBe(cancelErr);
+  expect(settledOnCancel).toHaveLength(0);
+
+  // 3) OC2 PermissionStepAbort:
+  //    - non-interrupted (user rejected without feedback) -> settles AND rethrows untouched;
+  //    - interrupted (Effect fiber interrupted by caller cancel) -> does NOT settle.
+  const stepAbortRefusal = Object.assign(new Error("OpenCode ended the current step"), {
+    name: "PermissionStepAbort",
+    original: new Error("RejectedError"),
+    interrupted: false,
+  });
+  const settledStepRefusal: Array<{ askToken?: string; message: string }> = [];
+  const thrownStepRefusal = await withBashPermissionLoop({
+    abortSignals: [abortedController.signal],
+    request: async () => required,
+    approve: async () => {
+      throw stepAbortRefusal;
+    },
+    onDenied: async (info) => {
+      settledStepRefusal.push(info);
+      return "<system-reminder>Recorded silently.</system-reminder>";
+    },
+  }).catch((error) => error);
+  expect(thrownStepRefusal).toBe(stepAbortRefusal);
+  expect(settledStepRefusal).toHaveLength(1);
+
+  const stepAbortCancel = Object.assign(new Error("OpenCode ended the current step"), {
+    name: "PermissionStepAbort",
+    original: { _tag: "Interrupt" },
+    interrupted: true,
+  });
+  const settledStepCancel: Array<{ askToken?: string; message: string }> = [];
+  const thrownStepCancel = await withBashPermissionLoop({
+    abortSignals: [cancelController.signal],
+    request: async () => required,
+    approve: async () => {
+      throw stepAbortCancel;
+    },
+    onDenied: async (info) => {
+      settledStepCancel.push(info);
+      return "<system-reminder>Should not fire.</system-reminder>";
+    },
+  }).catch((error) => error);
+  expect(thrownStepCancel).toBe(stepAbortCancel);
+  expect(settledStepCancel).toHaveLength(0);
+});

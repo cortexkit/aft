@@ -104,6 +104,7 @@ export {
   bashPermissionRetryGrants,
   groupBashPermissionAsks,
   hostWildcardMatches,
+  isPermissionCancellationError,
   REPEAT_ASK_TOKEN_FIELD,
   withBashPermissionLoop,
 } from "./bash-permissions.js";
