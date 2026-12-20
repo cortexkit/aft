@@ -21,7 +21,7 @@ worker's published snapshot; it does not enumerate processes or walk allocator
 statistics. AFT's consumer-verified wire reply is:
 
 ```json
-{"op":"memory.census","status":"ok","data":{"roots":{},"process":{}}}
+{"op":"memory.census","status":"ok","data":{"roots":{},"process":{},"owners":{"complete":false,"not_estimated":[]}}}
 ```
 
 `subc-protocol` 0.10 defines the provider at
@@ -55,11 +55,20 @@ The `data` payload is:
       "lsp_children": {"count": 0, "rss_bytes": 0}
     }
   },
+  "owners": {
+    "complete": false,
+    "not_estimated": ["allocator_bookkeeping_and_uninstrumented_owners", "route_order.body_spare_capacity_shared_bodies_and_frames_outside_route_queue"],
+    "skipped": [],
+    "route_order": {"status": "ready", "bytes_status": "partial", "estimated_bytes": 4096, "routes": 1, "queued_frames": 2, "queued_frame_bytes": 1024, "pending_terminals": 1}
+  },
   "process": {
     "phys_footprint_bytes": null,
     "rss_bytes": 0,
     "allocator_slack_bytes": 0,
     "allocator_slack_label": "address-space slack: allocator-mapped bytes minus in-use bytes; includes free pages already returned to the OS, so it is not resident memory",
+    "allocator_observation_age_ms": 12,
+    "malloc_default_zone": {"status": "unavailable", "reason": "requires_macos_default_zone", "age_ms": null},
+    "jemalloc": {"status": "measured", "accounting_source": "jemalloc", "allocated": 1024, "active": 2048, "resident": 4096, "retained": 0, "age_ms": 12},
     "sqlite_bytes": 0,
     "reusable_parser_pools": {"status": "ready", "bytes_status": "partial", "estimated_bytes": 0, "threads_with_parsers": 0, "parsers": 0},
     "shared_semantic_base_bytes": 0,
@@ -70,6 +79,7 @@ The `data` payload is:
     ],
     "total_attributed_bytes": 0,
     "unattributed_bytes": 0,
+    "unattributed_in_use_bytes": 1024,
     "last_relief_at_ms": null,
     "last_relief_source": null,
     "last_relief_allocator_accounting_bytes": 0,
@@ -240,9 +250,47 @@ inside the heap; macOS libmalloc marks pages reusable), and neither says which
 free pages are still resident, so slack can exceed RSS. The same figure appears
 as `retained_slack_bytes` in status and as `allocator_slack_bytes` (tagged
 `allocator_slack_kind: "address_space_not_resident"`) in the health rollup.
-`unattributed_bytes` is footprint minus attributed bytes, or on platforms
-without a footprint (Linux) RSS minus attributed bytes minus allocator slack;
-because slack includes pages already returned, that RSS fallback can read low.
+`unattributed_bytes` is the signed difference between the kernel footprint
+(RSS if the footprint is unavailable) and `total_attributed_bytes`. It does
+not subtract address-space slack, which is not a resident measure.
+`unattributed_in_use_bytes` is the signed difference between the allocator's
+in-use bytes and `total_attributed_bytes`. Compare it with the footprint/RSS
+residual to distinguish growing live allocations from retained pages or other
+mappings. Either residual may be negative: the estimates are not synchronized,
+and the attributed total can include memory outside the allocator being read.
+An unavailable basis yields null, not zero.
+
+On macOS, `process.malloc_default_zone` reports `blocks_in_use`, `size_in_use`
+and `size_allocated` from one `malloc_zone_statistics` call on the default zone,
+not a census of every malloc zone. On Linux, `process.jemalloc.allocated` and
+`.resident` report jemalloc `stats.allocated` and `stats.resident` from the same
+sample as `active` and `retained`. Jemalloc resident is allocator accounting,
+not kernel RSS. The in-use residual uses `size_in_use` or `allocated`, respectively.
+Each allocator row reports `status: "measured"` with `age_ms`, or
+`status: "unavailable"` with a `reason`; age is null if no sample was taken.
+The management reply reuses the health worker's observations without taking
+another allocator sample.
+
+### Diagnostic owner counters
+
+`owners` compares selected long-lived structures without identifying their
+roots, tasks, sessions, frame bodies, or call arguments. These estimates can
+overlap the attributed planes or each other: **do not sum them or add them to
+`total_attributed_bytes`**. `complete` is false and `not_estimated` names
+the omissions. A busy owner appears in `skipped`; if none of its instances
+could be sampled, its `estimated_bytes` is null. A partial estimate covers
+only sampled instances. No owner counter waits for a contended lock.
+
+| Owner | What the counters cover |
+|---|---|
+| `root_commit_cache`, `artifact_cache_key_memo` | Root histories, backing slots where exposed, and retained path, configuration and identity metadata. |
+| `bound_checkout_roots`, `project_content_storage_roots` | The root histories and retained path storage, including roots that were never bound or are no longer active. |
+| `applicability_root_metrics`, `applicability_completed_snapshots` | One metrics row per observed root; separately, bytes of completed discovery snapshots. The budget charge also includes lookup keys, cached answers, copied config and per-root scan coordination. |
+| `shell_task_records`, `shell_persisted_artifact_owners`, `shell_task_read_records` | Task records and scope memberships, active/terminal counts, and the two ownership/read caches. The estimates include lengths of owned metadata buffers but not their contents, disk data, or nested runtime state. |
+| `step_order`, `route_order` | Active and recent step maps and custody queues; the route `queued_frame_bytes` is the sum of body lengths still held in the route queue, not frames already passed to the writer or held by settlement tasks. |
+| `runner_status_sessions` | Live sessions, routes, and retained status segments including rendered bytes. |
+| `live_checkouts`, `live_checkout_engines`, `live_generations` | Live objects, including generations retained by a reader after replacement. Checkout and engine bytes reuse existing index-walk estimates; unopened or unwalked payloads are not guessed. Generation bytes count shallow storage, not shared index payloads. |
+| `detached_drop_queue` | Outstanding detached idle-release jobs and old publications held by the kept-graph worker. `oldest_age_ms` is the age since that work was handed off, and bytes are the last known checkout estimate or shallow generation estimate at handoff. Other resources released by those jobs are not estimated. |
 
 The `last_relief_*` fields separate the relief request, allocator accounting and
 observed process memory. `last_relief_at_ms` is the monotonic timestamp

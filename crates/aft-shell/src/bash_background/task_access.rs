@@ -11,9 +11,48 @@ pub(super) struct TaskReadRecord {
     metadata: PersistedTask,
 }
 
+impl TaskReadRecord {
+    pub(super) fn owner_bytes(&self) -> usize {
+        size_of::<Self>()
+            + super::census::path_heap_bytes(&self.paths)
+            + super::census::metadata_heap_bytes(&self.metadata)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_census_shell_artifact_and_read_caches_follow_removal() {
+        use super::super::census::{artifact_owners, read_records};
+        let storage = tempfile::tempdir().unwrap();
+        let registry = BgTaskRegistry::default();
+        let paths = record(&registry, storage.path(), 0);
+        assert!(registry.is_session_owned_artifact_path("session", &paths.stdout));
+        assert!(registry.task_read_record(&paths.dir).is_some());
+        let [owners, reads] = [
+            artifact_owners(&registry.inner),
+            read_records(&registry.inner),
+        ];
+        assert_eq!(owners.counts["entries"], 1);
+        assert_eq!(reads.counts["entries"], 1);
+        registry
+            .inner
+            .persisted_artifact_owners
+            .lock()
+            .unwrap()
+            .clear();
+        registry.inner.task_read_records.lock().unwrap().clear();
+        let [empty_owners, empty_reads] = [
+            artifact_owners(&registry.inner),
+            read_records(&registry.inner),
+        ];
+        assert_eq!(empty_owners.counts["entries"], 0);
+        assert_eq!(empty_reads.counts["entries"], 0);
+        assert!(empty_owners.estimated_bytes < owners.estimated_bytes);
+        assert!(empty_reads.estimated_bytes < reads.estimated_bytes);
+    }
     use crate::bash_background::persistence::{create_task_layout, write_task};
 
     fn record(registry: &BgTaskRegistry, storage: &Path, index: usize) -> TaskPaths {

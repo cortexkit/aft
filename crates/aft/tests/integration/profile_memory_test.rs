@@ -264,7 +264,22 @@ fn fake_census() -> Value {
             "allocator_slack_bytes": 8 * MIB,
             "sqlite_bytes": MIB,
             "total_attributed_bytes": 22 * MIB,
-            "unattributed_bytes": 34 * MIB,
+            "unattributed_bytes": 42 * MIB,
+            "unattributed_in_use_bytes": 10 * MIB,
+            "malloc_default_zone": {
+                "status": "measured",
+                "age_ms": 25,
+                "blocks_in_use": 640,
+                "size_in_use": 32 * MIB,
+                "size_allocated": 40 * MIB,
+            },
+        },
+        "owners": {
+            "complete": false,
+            "skipped": ["route_order"],
+            "not_estimated": ["route_order"],
+            "root_commit_cache": { "status": "ready", "estimated_bytes": 4096, "entries": 3 },
+            "route_order": { "status": "busy", "estimated_bytes": null },
         },
         "process_io": {
             "available": true,
@@ -332,7 +347,34 @@ fn profile_memory_renders_fake_management_surface_census() {
         "{stdout}"
     );
     assert!(
-        stdout.contains("total attributed: 22.0 MB; unattributed: 34.0 MB\n"),
+        stdout.contains(
+            "total attributed: 22.0 MB; unattributed: 42.0 MB; unattributed in use: 10.0 MB\n"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("malloc_default_zone: blocks_in_use=640 size_in_use=32.0 MB size_allocated=40.0 MB age=25 ms\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Owner estimates (partial; not added to attributed bytes):\n"),
+        "{stdout}"
+    );
+    let root_commit_owner = stdout
+        .lines()
+        .find(|line| line.starts_with("  root_commit_cache:"))
+        .unwrap_or_else(|| panic!("missing root_commit_cache owner: {stdout}"));
+    assert!(root_commit_owner.contains("entries=3"), "{stdout}");
+    assert!(
+        root_commit_owner.contains("estimated_bytes=4096"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("  route_order: skipped (busy)\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("  not_estimated: route_order\n"),
         "{stdout}"
     );
     assert!(

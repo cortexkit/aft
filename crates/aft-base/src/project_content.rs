@@ -4,9 +4,49 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, RwLock};
 
+use crate::memory::MemoryEstimate;
+
 fn storage_roots() -> &'static RwLock<BTreeSet<PathBuf>> {
     static ROOTS: OnceLock<RwLock<BTreeSet<PathBuf>>> = OnceLock::new();
     ROOTS.get_or_init(RwLock::default)
+}
+
+/// Estimate the history of known storage roots without resolving any paths.
+pub fn storage_roots_memory() -> MemoryEstimate {
+    measure_storage_roots(storage_roots())
+}
+
+fn measure_storage_roots(roots: &RwLock<BTreeSet<PathBuf>>) -> MemoryEstimate {
+    let Ok(roots) = roots.try_read() else {
+        return MemoryEstimate::busy();
+    };
+    let bytes = roots
+        .iter()
+        .map(|path| path.capacity() + size_of::<PathBuf>())
+        .sum::<usize>();
+    MemoryEstimate::partial(bytes as u64)
+        .count("entries", roots.len())
+        .gap("btree_nodes_and_spare_capacity")
+}
+
+#[cfg(test)]
+mod census_tests {
+    use super::*;
+
+    #[test]
+    fn owner_census_storage_roots_grow_shrink_and_skip_busy() {
+        let roots = RwLock::new(BTreeSet::new());
+        let before = measure_storage_roots(&roots);
+        let mut locked = roots.write().unwrap();
+        locked.insert(PathBuf::from("storage-root"));
+        assert_eq!(measure_storage_roots(&roots).status, "busy");
+        drop(locked);
+        let filled = measure_storage_roots(&roots);
+        assert_eq!(filled.counts["entries"], 1);
+        assert!(filled.estimated_bytes > before.estimated_bytes);
+        roots.write().unwrap().clear();
+        assert_eq!(measure_storage_roots(&roots), before);
+    }
 }
 
 /// Retain resolved storage roots even after reconfiguration: old readers and

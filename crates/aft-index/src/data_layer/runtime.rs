@@ -1875,6 +1875,7 @@ pub struct DataCheckout {
     disk_measurement: Arc<super::surfaces::DiskMeasurement>,
     /// Kept so the edit-intent listener lives as long as the checkout.
     _listener: Option<Arc<dyn WriteIntentListener>>,
+    owner: super::owner_memory::LiveOwner,
 }
 
 enum OpenMode {
@@ -2145,6 +2146,7 @@ impl DataCheckout {
             bound_once: AtomicBool::new(false),
             todos_readable: AtomicBool::new(false),
             memory_figure: std::sync::Mutex::new(None),
+            owner: super::owner_memory::CHECKOUTS.track(size_of::<Self>() as u64),
             _listener: listener,
         });
         super::bound_checkouts::note_bound(&checkout);
@@ -2874,6 +2876,11 @@ pub fn has_family_store(root: &Path, storage: &Path) -> bool {
 pub(crate) type DataFailure = super::checkout::Failure;
 
 impl DataCheckout {
+    /// Last retained-byte estimate, without a new index walk or lock acquisition.
+    pub fn cached_owner_bytes(&self) -> u64 {
+        self.owner.bytes()
+    }
+
     /// This checkout's last failed build or refresh, until one succeeds.
     #[must_use]
     #[doc(hidden)]
@@ -3135,6 +3142,10 @@ impl DataCheckout {
         #[cfg(any(test, feature = "test-support"))]
         MEMORY_FIGURE_WALKS.with(|walks| walks.set(walks.get() + 1));
         let figure = walk();
+        if figure.shared.status != "busy" {
+            self.owner
+                .set_bytes((size_of::<Self>() as u64).saturating_add(figure.retained_bytes()));
+        }
         if figure.shared.status == "busy" || !figure.shared.not_estimated.is_empty() {
             // Preserve the last good figure for health and rate-limit its next
             // attempt. An explicit census reports what this walk could read,
