@@ -217,6 +217,7 @@ async fn codemode_background_bash_handoff_leaves_pending_completion_for_owner() 
 #[tokio::test]
 async fn codemode_deferred_reply_leaves_pending_completion_for_owner() {
     let f = CompletionFixture::new();
+    f.ctx.set_harness(crate::harness::Harness::Opencode);
     let mut replies = f
         .dispatch_nested(call("inspect", json!({})), |request, _| {
             panic!("expected deferred inspect, got plain {}", request.command)
