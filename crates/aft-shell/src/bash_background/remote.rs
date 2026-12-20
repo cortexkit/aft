@@ -2128,7 +2128,7 @@ fn runon_write_refusal(command: &str, request: &RunRequest) -> Option<String> {
         .iter()
         .map(|path| crate::system_temp::resolve_with_existing_ancestors(&cwd.join(path)))
         .collect();
-    let paths = crate::bash_permissions::writes::literal_write_targets(command, cwd, &|path| {
+    let paths = crate::bash_permissions::writes::runon_targets(command, cwd, checkout, &|path| {
         runon_snapshot_directory_known(checkout, path, Path::new("git"), deadline)
     });
     let paths: Vec<_> = paths

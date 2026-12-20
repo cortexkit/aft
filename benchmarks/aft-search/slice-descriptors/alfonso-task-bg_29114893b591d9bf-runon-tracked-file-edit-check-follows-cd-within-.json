@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Shell permission change: the runon tracked-file edit check follows cd after a command that may change the checkout. No search code changes."
+}

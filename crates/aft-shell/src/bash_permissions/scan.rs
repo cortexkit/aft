@@ -623,6 +623,7 @@ fn scan_at_depth(
         walk_shell_commands_with_effects(
             source,
             cwd,
+            &[],
             &Path::is_dir,
             // With CDPATH, bash may find a relative `cd` operand in one of
             // its folders, so the directory after it is unknown.
@@ -633,7 +634,7 @@ fn scan_at_depth(
                         && path_args(&command_parts(source, node))
                             .any(|arg| searches_cdpath(&unquote(arg))))
             },
-            &mut |node, cwd| {
+            &mut |node, cwd, _| {
                 code_cwds
                     .entry(node.byte_range())
                     .and_modify(|previous| {
@@ -1626,38 +1627,55 @@ pub(crate) fn top_level_directory_targets(
     cwd: &Path,
     known_directory: &dyn Fn(&Path) -> bool,
 ) -> Vec<DirectoryTarget> {
-    walk_shell_commands(command, cwd, known_directory, &mut |_, _| {})
+    walk_shell_commands(command, cwd, &[], known_directory, &mut |_, _, _| {})
 }
 
 /// Share the runon directory-flow model with checks of individual commands.
 /// An ambiguous working directory is reported as unknown, not guessed.
 /// `on_command` gets each simple command, and each compound command (a
 /// group, subshell, loop, `if`, `case`, `[[ ]]` or declaration), with the
-/// directory it starts in.
+/// directory it starts in. When that directory is unknown, it also gets the
+/// folders the command most likely starts in, which may be empty. A `cd` the
+/// walk can't resolve, such as `cd "$X"` or `cd -`, may stay where it was or
+/// go anywhere, so its guesses are the folder it started in, the line's
+/// starting folder `cwd` and each folder in `fallbacks`. A `cd` into the
+/// temporary folder (`$TMPDIR`) leaves no guess.
 #[cfg(any(unix, test))]
 pub(super) fn walk_shell_commands(
     command: &str,
     cwd: &Path,
+    fallbacks: &[PathBuf],
     known_directory: &dyn Fn(&Path) -> bool,
-    on_command: &mut dyn FnMut(Node<'_>, Option<&Path>),
+    on_command: &mut dyn FnMut(Node<'_>, Option<&Path>, &[PathBuf]),
 ) -> Vec<DirectoryTarget> {
-    walk_shell_commands_with_effects(command, cwd, known_directory, &|_| false, on_command)
+    walk_shell_commands_with_effects(
+        command,
+        cwd,
+        fallbacks,
+        known_directory,
+        &|_| false,
+        on_command,
+    )
 }
 
 fn walk_shell_commands_with_effects(
     command: &str,
     cwd: &Path,
+    fallbacks: &[PathBuf],
     known_directory: &dyn Fn(&Path) -> bool,
     unknown_cwd_effect: &dyn Fn(Node<'_>) -> bool,
-    on_command: &mut dyn FnMut(Node<'_>, Option<&Path>),
+    on_command: &mut dyn FnMut(Node<'_>, Option<&Path>, &[PathBuf]),
 ) -> Vec<DirectoryTarget> {
     const MAX_CWD_PATHS: usize = 8;
 
     struct Targets<'a> {
         directories: Vec<DirectoryTarget>,
-        on_command: &'a mut dyn FnMut(Node<'_>, Option<&Path>),
+        on_command: &'a mut dyn FnMut(Node<'_>, Option<&Path>, &[PathBuf]),
         unknown_cwd_effect: &'a dyn Fn(Node<'_>) -> bool,
         inherited_home: Option<PathBuf>,
+        // Guessed folders for a `cd` the walk can't resolve, besides the one
+        // it starts in.
+        fallbacks: Vec<PathBuf>,
     }
     impl std::ops::Deref for Targets<'_> {
         type Target = Vec<DirectoryTarget>;
@@ -1695,12 +1713,53 @@ fn walk_shell_commands_with_effects(
         snapshot_unchanged: bool,
         // A possible failure after another command, not a missing snapshot folder.
         uncertain_cd_failure: bool,
+        // Reached only by a `cd` or `pushd` that may have failed. Guesses
+        // prefer other states: a literal `cd` most likely succeeds.
+        after_failed_cd: bool,
+    }
+    impl ShellState {
+        fn same_shell(&self, other: &Self) -> bool {
+            self.cwd == other.cwd
+                && self.options == other.options
+                && self.snapshot_unchanged == other.snapshot_unchanged
+                && self.uncertain_cd_failure == other.uncertain_cd_failure
+        }
+    }
+    /// Join two lists of guessed folders. When either side has no useful
+    /// guess, neither has the join; a list that grows past a few folders is
+    /// too vague to check paths against.
+    fn merge_guesses(
+        left: Option<Vec<PathBuf>>,
+        right: Option<Vec<PathBuf>>,
+    ) -> Option<Vec<PathBuf>> {
+        let mut merged = left?;
+        for path in right? {
+            if !merged.contains(&path) {
+                merged.push(path);
+            }
+        }
+        (merged.len() <= 2 * MAX_CWD_PATHS).then_some(merged)
+    }
+    /// The folders of `states`, leaving out those only a failed `cd` reaches
+    /// unless every state is one.
+    fn likely_folders(states: &[ShellState]) -> Vec<PathBuf> {
+        let mut likely: Vec<PathBuf> = Vec::new();
+        let all_failed = states.iter().all(|state| state.after_failed_cd);
+        for state in states {
+            if (all_failed || !state.after_failed_cd) && !likely.contains(&state.cwd) {
+                likely.push(state.cwd.clone());
+            }
+        }
+        likely
     }
     #[derive(Clone)]
     enum Paths {
         Known(Vec<ShellState>),
         // The folder is unknown, but the shell options may still be known.
-        Unknown(ShellOptions),
+        // The guesses are the folders it most likely is, for checks that
+        // would rather look at too many folders than skip a relative path;
+        // `None` when the walk has no useful guess.
+        Unknown(ShellOptions, Option<Vec<PathBuf>>),
     }
     impl Paths {
         fn empty() -> Self {
@@ -1715,6 +1774,7 @@ fn walk_shell_commands_with_effects(
                 },
                 snapshot_unchanged: true,
                 uncertain_cd_failure: false,
+                after_failed_cd: false,
             }])
         }
         fn is_empty(&self) -> bool {
@@ -1722,7 +1782,7 @@ fn walk_shell_commands_with_effects(
         }
         fn options(&self) -> ShellOptions {
             match self {
-                Self::Unknown(options) => *options,
+                Self::Unknown(options, _) => *options,
                 Self::Known(states) => states
                     .iter()
                     .map(|state| state.options)
@@ -1732,22 +1792,30 @@ fn walk_shell_commands_with_effects(
         }
         fn insert(&mut self, state: ShellState) {
             match self {
-                Self::Unknown(options) => {
+                Self::Unknown(options, guesses) => {
                     *options = options.join(state.options);
+                    *guesses = merge_guesses(guesses.take(), Some(vec![state.cwd]));
                 }
-                Self::Known(paths) if !paths.contains(&state) => {
+                Self::Known(paths) => {
+                    if let Some(existing) = paths.iter_mut().find(|path| path.same_shell(&state)) {
+                        existing.after_failed_cd &= state.after_failed_cd;
+                        return;
+                    }
                     // Too many possible shell states make the set unknown; never discard
                     // just the extra folder and keep pretending the set is complete.
                     if paths.len() >= MAX_CWD_PATHS {
                         let options = paths
                             .iter()
                             .fold(state.options, |options, path| options.join(path.options));
-                        *self = Self::Unknown(options);
+                        let guesses = paths.iter().map(|path| path.cwd.clone()).collect();
+                        *self = Self::Unknown(
+                            options,
+                            merge_guesses(Some(guesses), Some(vec![state.cwd])),
+                        );
                     } else {
                         paths.push(state);
                     }
                 }
-                _ => {}
             }
         }
         fn union(mut self, other: Self) -> Self {
@@ -1755,7 +1823,10 @@ fn walk_shell_commands_with_effects(
                 return other;
             }
             match other {
-                Self::Unknown(options) => Self::Unknown(self.options().join(options)),
+                Self::Unknown(options, guesses) => Self::Unknown(
+                    self.options().join(options),
+                    merge_guesses(self.guesses(), guesses),
+                ),
                 Self::Known(paths) => {
                     for path in paths {
                         self.insert(path);
@@ -1766,9 +1837,9 @@ fn walk_shell_commands_with_effects(
         }
         fn map_options(self, mut update: impl FnMut(&mut ShellOptions)) -> Self {
             match self {
-                Self::Unknown(mut options) => {
+                Self::Unknown(mut options, guesses) => {
                     update(&mut options);
-                    Self::Unknown(options)
+                    Self::Unknown(options, guesses)
                 }
                 Self::Known(states) => {
                     let mut result = Self::empty();
@@ -1789,7 +1860,30 @@ fn walk_shell_commands_with_effects(
         fn snapshot_unchanged(&self) -> bool {
             match self {
                 Self::Known(states) => states.iter().all(|state| state.snapshot_unchanged),
-                Self::Unknown(_) => false,
+                Self::Unknown(..) => false,
+            }
+        }
+        /// Every folder this may be: the known ones, or the guesses.
+        fn guesses(&self) -> Option<Vec<PathBuf>> {
+            match self {
+                Self::Known(states) => Some(states.iter().map(|state| state.cwd.clone()).collect()),
+                Self::Unknown(_, guesses) => guesses.clone(),
+            }
+        }
+        /// The folder a command starts in when every state agrees on it, and
+        /// otherwise the folders it most likely starts in.
+        fn command_cwd(&self) -> (Option<&Path>, Vec<PathBuf>) {
+            match self {
+                Self::Known(states) => {
+                    if let Some(first) = states
+                        .first()
+                        .filter(|first| states.iter().all(|state| state.cwd == first.cwd))
+                    {
+                        return (Some(first.cwd.as_path()), Vec::new());
+                    }
+                    (None, likely_folders(states))
+                }
+                Self::Unknown(_, guesses) => (None, guesses.clone().unwrap_or_default()),
             }
         }
         fn invalidate_snapshot(mut self) -> Self {
@@ -1851,7 +1945,7 @@ fn walk_shell_commands_with_effects(
                     .first()
                     .is_some_and(|first| states.iter().any(|state| state.cwd != first.cwd));
                 if uncertain_failure && different_folders {
-                    return Paths::Unknown(options);
+                    return Paths::Unknown(options, Some(likely_folders(states)));
                 }
                 for state in states {
                     state.uncertain_cd_failure = false;
@@ -2063,6 +2157,28 @@ fn walk_shell_commands_with_effects(
             follows_fold.then_some(next_cwd),
         ))
     }
+    /// Guesses for the folder after a `cd`, `pushd` or `popd` the walk can't
+    /// resolve, which started in one of the folders `from`: it may have
+    /// stayed there, or gone anywhere, most often to a starting folder. A
+    /// change into the temporary folder leaves the checkout, so it leaves no
+    /// folder to guess.
+    fn unresolved_guesses(
+        parts: &[Part],
+        from: Option<Vec<PathBuf>>,
+        fallbacks: &[PathBuf],
+    ) -> Option<Vec<PathBuf>> {
+        let enters_temporary_folder = parts.iter().skip(1).any(|part| {
+            let text = part.text.strip_prefix('"').unwrap_or(&part.text);
+            ["$TMPDIR", "${TMPDIR}"].iter().any(|name| {
+                text.strip_prefix(name)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '"']))
+            })
+        });
+        if enters_temporary_folder {
+            return None;
+        }
+        merge_guesses(from, Some(fallbacks.to_vec()))
+    }
     fn directory_change(
         head: &str,
         parts: &[Part],
@@ -2070,11 +2186,15 @@ fn walk_shell_commands_with_effects(
         targets: &mut Targets<'_>,
         known_directory: &dyn Fn(&Path) -> bool,
     ) -> Flow {
+        let fallbacks = targets.fallbacks.clone();
         if head == "pushd" && !followable_pushd(parts) {
             // Stack rotation or an unmodeled stack edit cannot establish a
             // successful cwd. Failure still leaves the incoming folder intact.
             return Flow {
-                success: Paths::Unknown(incoming.options()),
+                success: Paths::Unknown(
+                    incoming.options(),
+                    unresolved_guesses(parts, incoming.guesses(), &fallbacks),
+                ),
                 failure: incoming,
             };
         }
@@ -2085,7 +2205,7 @@ fn walk_shell_commands_with_effects(
             .inherited_home
             .as_deref()
             .filter(|_| incoming.options().inherited_home);
-        let mut resolve = |cwd, options: ShellOptions, snapshot_unchanged| {
+        let mut resolve = |cwd: Option<&Path>, options: ShellOptions, snapshot_unchanged| {
             let resolved = match options.physical {
                 Some(physical) => resolve_target(
                     head,
@@ -2127,16 +2247,24 @@ fn walk_shell_commands_with_effects(
                         options,
                         snapshot_unchanged,
                         uncertain_cd_failure: false,
+                        after_failed_cd: false,
                     });
                 } else {
-                    success = success.clone().union(Paths::Unknown(options));
+                    let guesses = std::iter::once(target.path.clone())
+                        .chain(target.alternate_path.clone())
+                        .collect();
+                    success = success
+                        .clone()
+                        .union(Paths::Unknown(options, Some(guesses)));
                 }
                 if !emitted.contains(&target) {
                     emitted.push(target);
                 }
                 known_success
             } else {
-                success = success.clone().union(Paths::Unknown(options));
+                let from = cwd.map(|cwd| vec![cwd.to_path_buf()]);
+                let guesses = unresolved_guesses(parts, from, &fallbacks);
+                success = success.clone().union(Paths::Unknown(options, guesses));
                 false
             }
         };
@@ -2150,13 +2278,38 @@ fn walk_shell_commands_with_effects(
                     ) {
                         let mut unchanged = state.clone();
                         unchanged.uncertain_cd_failure |= !state.snapshot_unchanged;
+                        unchanged.after_failed_cd = true;
                         failure.insert(unchanged);
                     }
                 }
             }
-            Paths::Unknown(options) => {
+            Paths::Unknown(options, guesses) => {
                 if !resolve(None, *options, false) {
                     failure = incoming.clone();
+                }
+                // A relative destination from an unknown folder is guessed
+                // from each guess of that folder. The guesses are never
+                // reported as directory targets.
+                if let Paths::Unknown(_, success_guesses @ None) = &mut success {
+                    *success_guesses = guesses
+                        .as_ref()
+                        .and_then(|guesses| {
+                            guesses
+                                .iter()
+                                .map(|guess| {
+                                    resolve_target(
+                                        head,
+                                        parts,
+                                        Some(guess),
+                                        inherited_home,
+                                        options.physical.unwrap_or(false),
+                                        false,
+                                    )
+                                    .map(|(target, next_cwd)| next_cwd.unwrap_or(target.path))
+                                })
+                                .collect::<Option<Vec<_>>>()
+                        })
+                        .or_else(|| unresolved_guesses(parts, guesses.clone(), &fallbacks));
                 }
             }
         }
@@ -2366,14 +2519,8 @@ fn walk_shell_commands_with_effects(
         ) {
             // Bash opens the redirects written after a compound command once,
             // just before it runs, so report it with the directory it starts in.
-            let cwd = match &incoming {
-                Paths::Known(states) => states
-                    .first()
-                    .filter(|first| states.iter().all(|state| state.cwd == first.cwd))
-                    .map(|state| state.cwd.as_path()),
-                Paths::Unknown(_) => None,
-            };
-            (targets.on_command)(node, cwd);
+            let (cwd, guesses) = incoming.command_cwd();
+            (targets.on_command)(node, cwd, &guesses);
         }
         match node.kind() {
             "subshell" | "command_substitution" | "process_substitution" => {
@@ -2414,11 +2561,11 @@ fn walk_shell_commands_with_effects(
                 inspect_independent_children(
                     node,
                     source,
-                    Paths::Unknown(ShellOptions::default()),
+                    Paths::Unknown(ShellOptions::default(), None),
                     targets,
                     known_directory,
                 );
-                return Flow::either(Paths::Unknown(ShellOptions::default()));
+                return Flow::either(Paths::Unknown(ShellOptions::default(), None));
             }
             "function_definition" => return Flow::success(incoming.invalidate_snapshot()),
             "if_statement" | "c_style_for_statement" | "while_statement" | "case_statement" => {
@@ -2427,11 +2574,11 @@ fn walk_shell_commands_with_effects(
                 inspect_independent_children(
                     node,
                     source,
-                    Paths::Unknown(ShellOptions::default()),
+                    Paths::Unknown(ShellOptions::default(), None),
                     targets,
                     known_directory,
                 );
-                return Flow::either(Paths::Unknown(ShellOptions::default()));
+                return Flow::either(Paths::Unknown(ShellOptions::default(), None));
             }
             "negated_command" => {
                 if let Some(body) = node.named_child(0) {
@@ -2451,18 +2598,17 @@ fn walk_shell_commands_with_effects(
                     Paths::Known(states) if states.len() == 1 => Some(states[0].cwd.as_path()),
                     _ => None,
                 };
-                (targets.on_command)(node, cwd);
+                let guesses = match (cwd, incoming.command_cwd()) {
+                    (Some(_), _) => Vec::new(),
+                    (None, (Some(cwd), _)) => vec![cwd.to_path_buf()],
+                    (None, (None, guesses)) => guesses,
+                };
+                (targets.on_command)(node, cwd, &guesses);
                 return Flow::either(incoming.invalidate_snapshot());
             }
             "command" => {
-                let cwd = match &incoming {
-                    Paths::Known(states) => states
-                        .first()
-                        .filter(|first| states.iter().all(|state| state.cwd == first.cwd))
-                        .map(|state| state.cwd.as_path()),
-                    Paths::Unknown(_) => None,
-                };
-                (targets.on_command)(node, cwd);
+                let (cwd, guesses) = incoming.command_cwd();
+                (targets.on_command)(node, cwd, &guesses);
                 let has_substitution =
                     inspect_substitutions(node, source, &incoming, targets, known_directory);
                 let incoming = if changes_home(node, source) {
@@ -2489,18 +2635,21 @@ fn walk_shell_commands_with_effects(
                     incoming.invalidate_snapshot()
                 };
                 if (targets.unknown_cwd_effect)(node) {
-                    return Flow::either(Paths::Unknown(ShellOptions::default()));
+                    return Flow::either(Paths::Unknown(ShellOptions::default(), None));
                 }
                 return match head.as_deref() {
                     Some(head @ ("cd" | "pushd")) => {
                         directory_change(head, &parts, incoming, targets, known_directory)
                     }
                     Some("popd") => Flow {
-                        success: Paths::Unknown(incoming.options()),
+                        success: Paths::Unknown(
+                            incoming.options(),
+                            unresolved_guesses(&parts, incoming.guesses(), &targets.fallbacks),
+                        ),
                         failure: incoming,
                     },
                     Some("source" | "." | "eval") | None => {
-                        Flow::either(Paths::Unknown(ShellOptions::default()))
+                        Flow::either(Paths::Unknown(ShellOptions::default(), None))
                     }
                     Some("set") => {
                         let flow = match set.unwrap().0 {
@@ -2625,6 +2774,9 @@ fn walk_shell_commands_with_effects(
         // Match local shell path interpretation. A bash request cannot
         // override HOME through its env argument.
         inherited_home: std::env::home_dir().filter(|path| path.is_absolute()),
+        fallbacks: std::iter::once(cwd.to_path_buf())
+            .chain(fallbacks.iter().cloned())
+            .collect(),
     };
     if let Some(tree) = parse_tree_best_effort(command) {
         let _ = evaluate(

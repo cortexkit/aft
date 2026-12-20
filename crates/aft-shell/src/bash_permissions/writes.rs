@@ -839,9 +839,27 @@ fn command_writes(
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn literal_write_targets(
     command: &str,
     cwd: &Path,
+    known_directory: &dyn Fn(&Path) -> bool,
+) -> Vec<LiteralWriteTarget> {
+    runon_targets(command, cwd, cwd, known_directory)
+}
+
+/// The literal write targets of a command that starts in `cwd` within the
+/// checkout `root`. This also checks commands whose folder the scan can't
+/// settle, such as those after `cd "$X"`, or after a `cd` that a command
+/// before it may have made fail. Their relative paths resolve against each
+/// folder the scan guesses: the folder before an unresolved `cd`, the
+/// starting folder and the checkout root. A guess can be wrong, so a guessed
+/// path counts only when it exists now; a guess never makes a new file a
+/// target.
+pub(crate) fn runon_targets(
+    command: &str,
+    cwd: &Path,
+    root: &Path,
     known_directory: &dyn Fn(&Path) -> bool,
 ) -> Vec<LiteralWriteTarget> {
     let mut paths: Vec<LiteralWriteTarget> = Vec::new();
@@ -855,27 +873,46 @@ pub(crate) fn literal_write_targets(
             }
         }
     };
-    walk_shell_commands(command, cwd, known_directory, &mut |node, cwd| {
-        // A compound command's redirects open once, before it runs, in the
-        // directory it starts in.
-        add(compound_writes(command, node, cwd));
-        if !matches!(node.kind(), "command" | "redirected_statement") {
-            return;
-        }
-        add(command_writes(command, node, cwd, &[]));
-        // The grammar nests what follows a heredoc opener on its line, as in
-        // `cat <<E | tee out`, under the opener, where the walk doesn't go.
-        // Those commands all run in this command's directory, and so do the
-        // compound commands among them.
-        let heredocs: Vec<_> = super::redirect_args::owned(node)
-            .into_iter()
-            .filter(|redirect| redirect.kind() == "heredoc_redirect")
-            .map(|redirect| redirect.byte_range())
-            .collect();
-        for nested in heredoc_line_commands(command, node) {
-            add(command_writes(command, nested, cwd, &heredocs));
-        }
-    });
+    walk_shell_commands(
+        command,
+        cwd,
+        &[root.to_path_buf()],
+        known_directory,
+        &mut |node, cwd, guesses| {
+            let writes = |cwd: Option<&Path>| {
+                // A compound command's redirects open once, before it runs, in the
+                // directory it starts in.
+                let mut targets = compound_writes(command, node, cwd);
+                if !matches!(node.kind(), "command" | "redirected_statement") {
+                    return targets;
+                }
+                targets.extend(command_writes(command, node, cwd, &[]));
+                // The grammar nests what follows a heredoc opener on its line, as in
+                // `cat <<E | tee out`, under the opener, where the walk doesn't go.
+                // Those commands all run in this command's directory, and so do the
+                // compound commands among them.
+                let heredocs: Vec<_> = super::redirect_args::owned(node)
+                    .into_iter()
+                    .filter(|redirect| redirect.kind() == "heredoc_redirect")
+                    .map(|redirect| redirect.byte_range())
+                    .collect();
+                for nested in heredoc_line_commands(command, node) {
+                    targets.extend(command_writes(command, nested, cwd, &heredocs));
+                }
+                targets
+            };
+            let known = writes(cwd);
+            let mut guessed = Vec::new();
+            for guess in guesses {
+                guessed.extend(writes(Some(guess)).into_iter().filter(|target| {
+                    !known.iter().any(|known| known.path == target.path)
+                        && std::fs::symlink_metadata(&target.path).is_ok()
+                }));
+            }
+            add(known);
+            add(guessed);
+        },
+    );
     if let Some(tree) = super::scan::parse_tree_best_effort(command) {
         // A function's redirects open in the directory it is called from,
         // which is the starting one only if nothing changes directory.

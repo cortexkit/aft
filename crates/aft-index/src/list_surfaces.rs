@@ -798,9 +798,9 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
     },
     ExclusionEntry {
         file: "bash_permissions/scan.rs",
-        enclosing_item: "top_level_directory_targets, MAX_CWD_PATHS, insert",
+        enclosing_item: "top_level_directory_targets, MAX_CWD_PATHS, insert, merge_guesses",
         location_or_primitive: "MAX_CWD_PATHS",
-        reason: "internal cwd analysis retains at most eight folder/mode states per exit-status branch; exceeding that bound makes the folder unknown rather than removing alternatives, and no response list is shortened",
+        reason: "internal cwd analysis retains at most eight folder/mode states per exit-status branch, and at most twice that many guessed folders when two branches join; exceeding either bound makes the folder unknown (or leaves it without guesses) rather than removing alternatives, and no response list is shortened",
     },
     ExclusionEntry {
         file: "task_watch_lines.rs",
