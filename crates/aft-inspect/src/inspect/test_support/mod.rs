@@ -12,6 +12,26 @@ use crate::lsp::manager::LspManager;
 
 use super::diagnostics_host::DiagnosticsHost;
 
+#[cfg(unix)]
+thread_local! {
+    static AFTER_TYPESCRIPT_REPLY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(unix)]
+pub(super) fn set_after_typescript_reply_for_test(action: impl FnOnce() + 'static) {
+    AFTER_TYPESCRIPT_REPLY.with(|hook| {
+        assert!(hook.replace(Some(Box::new(action))).is_none());
+    });
+}
+
+#[cfg(unix)]
+pub(super) fn after_typescript_reply_for_test() {
+    if let Some(action) = AFTER_TYPESCRIPT_REPLY.with(|hook| hook.take()) {
+        action();
+    }
+}
+
 #[derive(Default)]
 pub(super) struct DiagnosticsFixture(Arc<Mutex<LspManager>>);
 

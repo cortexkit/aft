@@ -749,6 +749,8 @@ pub(crate) fn sweep_scoped_files_in_pass(
         }
         for (file, key, request) in typescript_in_flight {
             let reply = request.wait();
+            #[cfg(all(test, unix))]
+            super::test_support::after_typescript_reply_for_test();
             let result = manager
                 .lock()
                 .finish_scoped_typescript_diagnostics(reply)

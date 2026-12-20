@@ -1,5 +1,5 @@
 use super::*;
-use crate::inspect::test_support::DiagnosticsFixture;
+use crate::inspect::test_support::{set_after_typescript_reply_for_test, DiagnosticsFixture};
 use crate::lsp::manager::{expected_server_keys_for_file, settled_lsp};
 use crate::parser::SymbolCache;
 use std::io::Write;
@@ -148,6 +148,92 @@ fn scoped_typescript_does_not_reload_unchanged_large_install() {
     );
 }
 
+#[test]
+fn scoped_typescript_is_incomplete_when_inputs_change_during_analysis() {
+    let Some(modules) =
+        pinned_ts5_modules("scoped_typescript_is_incomplete_when_inputs_change_during_analysis")
+    else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    link_sdk(&root, &modules);
+    std::fs::write(
+        root.join("tsconfig.json"),
+        r#"{"compilerOptions":{"lib":["ES2022"]},"include":["*.ts"],"watchOptions":{"excludeDirectories":["**"]}}"#,
+    )
+    .unwrap();
+    let file = root.join("index.ts");
+    std::fs::write(&file, "export const name = (req: Request) => req.name;\n").unwrap();
+    let ts = ScopedTypescript::start(&root, &file, &modules);
+    let before = ts.inspect();
+    assert_eq!(before["coverage"]["authoritative"], 1, "{before:#}");
+    assert_eq!(before["errors"], 1, "{before:#}");
+
+    // Generate the declaration after tsserver replied, before inspect accepts the report.
+    let declaration = root.join("worker-configuration.d.ts");
+    set_after_typescript_reply_for_test(move || {
+        std::fs::write(declaration, "interface Request { name: string; }\n").unwrap();
+    });
+    let changed = ts.inspect();
+    assert_eq!(
+        changed["coverage"]["authoritative"], 0,
+        "inputs changed while the report was in flight: {changed:#}"
+    );
+    assert_eq!(changed["complete"], false, "{changed:#}");
+    let after = ts.inspect();
+    assert_eq!(after["coverage"]["authoritative"], 1, "{after:#}");
+    assert_eq!(after["errors"], 0, "{after:#}");
+}
+
+#[test]
+fn scoped_typescript_remembers_two_projects_on_one_server() {
+    let Some(modules) =
+        pinned_ts5_modules("scoped_typescript_remembers_two_projects_on_one_server")
+    else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    link_sdk(&root, &modules);
+    let create_project = |name| {
+        let project = root.join(name);
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("tsconfig.json"), r#"{"include":["index.ts"]}"#).unwrap();
+        let file = project.join("index.ts");
+        std::fs::write(&file, "export const value = 42;\n").unwrap();
+        file
+    };
+    let first = create_project("first");
+    let second = create_project("second");
+    let ts = ScopedTypescript::start(&root, &first, &modules);
+    assert!(expected_server_keys_for_file(&second, &ts.snapshot.config).contains(&ts.key));
+    let second_scope = JobScope::from_roots(root.clone(), vec![second]);
+    assert_eq!(ts.inspect()["coverage"]["authoritative"], 1);
+    assert_eq!(
+        ts.inspect_scope(&second_scope)["coverage"]["authoritative"],
+        1
+    );
+    let epoch = ts.refresh_epoch();
+
+    assert_eq!(ts.inspect()["coverage"]["authoritative"], 1);
+    assert_eq!(
+        ts.inspect_scope(&second_scope)["coverage"]["authoritative"],
+        1
+    );
+    assert_eq!(
+        ts.refresh_epoch(),
+        epoch,
+        "alternating between verified projects must not reload the shared server"
+    );
+}
+
+fn link_sdk(root: &Path, modules: &Path) {
+    let install = root.join("node_modules");
+    std::fs::create_dir(&install).unwrap();
+    symlink(modules.join("typescript"), install.join("typescript")).unwrap();
+}
+
 struct ScopedTypescript {
     ctx: DiagnosticsFixture,
     key: ServerKey,
@@ -191,10 +277,14 @@ impl ScopedTypescript {
     }
 
     fn inspect(&self) -> Value {
+        self.inspect_scope(&self.scope)
+    }
+
+    fn inspect_scope(&self, scope: &JobScope) -> Value {
         run_diagnostics_category(
             &self.ctx,
             &self.snapshot,
-            &self.scope,
+            scope,
             true,
             None,
             false,
