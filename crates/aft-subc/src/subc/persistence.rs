@@ -1047,7 +1047,7 @@ mod tests {
         };
         let mut waits = DatabaseWaits::default();
         let admission = AdmissionWait::from_decoded(&decoded, "bash");
-        let old = waits.tasks.spawn(async move { decoded });
+        let old = waits.tasks.spawn(async move { (decoded, None) });
         tokio::task::yield_now().await;
         assert!(old.is_finished());
         let replacement = waits.tasks.spawn(std::future::pending());
