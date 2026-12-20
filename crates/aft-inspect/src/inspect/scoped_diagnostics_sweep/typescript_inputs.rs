@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, DirEntry, Metadata, ReadDir};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -29,6 +29,17 @@ impl Probe {
         (Instant::now() < self.deadline).then_some(())
     }
 
+    pub(super) fn remaining_time(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// Keep the operation budgets across both passes, but don't charge time
+    /// spent waiting for the server. No directory observations cross passes.
+    pub(super) fn start_recheck(&mut self, deadline: Instant, remaining_time: Duration) {
+        self.directories.clear();
+        self.deadline = deadline.min(Instant::now() + remaining_time);
+    }
+
     fn charge_metadata_op(&mut self) -> Option<()> {
         self.check_deadline()?;
         self.remaining_metadata_ops = self.remaining_metadata_ops.checked_sub(1)?;
@@ -52,30 +63,14 @@ impl Probe {
     }
 
     /// `None` means the input set was not verified, not that it was empty.
-    pub(super) fn snapshot(
-        &mut self,
-        projects: &BTreeSet<PathBuf>,
-        boundary: &Path,
-    ) -> Option<blake3::Hash> {
-        let mut directories = BTreeMap::new();
-        for project in projects {
-            if !project.starts_with(boundary) {
-                return None;
-            }
-            for ancestor in project.ancestors() {
-                self.check_deadline()?;
-                let declarations = ancestor == project;
-                directories
-                    .entry(ancestor)
-                    .and_modify(|previous| *previous |= declarations)
-                    .or_insert(declarations);
-                if ancestor == boundary {
-                    break;
-                }
-            }
+    pub(super) fn snapshot(&mut self, project: &Path, boundary: &Path) -> Option<blake3::Hash> {
+        if !project.starts_with(boundary) {
+            return None;
         }
         let mut hasher = blake3::Hasher::new();
-        for (dir, declarations) in directories {
+        for dir in project.ancestors() {
+            self.check_deadline()?;
+            let declarations = dir == project;
             let key = (dir.to_path_buf(), declarations);
             let digest = match self.directories.get(&key) {
                 Some(digest) => *digest,
@@ -87,6 +82,9 @@ impl Probe {
             };
             hash_path(&mut hasher, dir);
             hasher.update(digest.as_bytes());
+            if dir == boundary {
+                break;
+            }
         }
         self.check_deadline()?;
         Some(hasher.finalize())
@@ -198,8 +196,7 @@ mod tests {
         let scope = root.join("node_modules/@workspace");
         fs::create_dir_all(project.join("src")).unwrap();
         fs::create_dir_all(&scope).unwrap();
-        let projects = BTreeSet::from([project.clone()]);
-        let snapshot = || probe().snapshot(&projects, root).unwrap();
+        let snapshot = || probe().snapshot(&project, root).unwrap();
         let initial = snapshot();
         fs::write(project.join("src/not-top-level.d.ts"), "").unwrap();
         fs::write(root.join("not-in-project.d.ts"), "").unwrap();
@@ -226,9 +223,7 @@ mod tests {
         fs::write(root.join("tsconfig.json"), "{}").unwrap();
         let mut bounded = probe();
         bounded.remaining_metadata_ops = 2;
-        assert!(bounded
-            .snapshot(&BTreeSet::from([root.to_owned()]), root)
-            .is_none());
+        assert!(bounded.snapshot(root, root).is_none());
     }
 
     #[test]
@@ -241,9 +236,18 @@ mod tests {
         let mut bounded = probe();
         // One entry for node_modules and only one of its two children.
         bounded.remaining_entries = 2;
-        assert!(bounded
-            .snapshot(&BTreeSet::from([root.to_owned()]), root)
-            .is_none());
+        assert!(bounded.snapshot(root, root).is_none());
+    }
+
+    #[test]
+    fn recheck_does_not_restore_the_operation_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut bounded = probe();
+        bounded.remaining_metadata_ops = 2;
+        assert!(bounded.snapshot(root, root).is_some());
+        bounded.start_recheck(Instant::now() + MAX_TIME, MAX_TIME);
+        assert!(bounded.snapshot(root, root).is_none());
     }
 
     #[test]
@@ -269,12 +273,22 @@ mod tests {
                 fs::write(path.join("worker-configuration.d.ts"), "").unwrap();
                 path
             })
-            .collect::<BTreeSet<_>>();
-        let baseline = probe().snapshot(&projects, root).unwrap();
+            .collect::<Vec<_>>();
+        let snapshots = |probe: &mut Probe| {
+            projects
+                .iter()
+                .map(|project| probe.snapshot(project, root).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let baseline = snapshots(&mut probe());
         let start = Instant::now();
-        let second = probe().snapshot(&projects, root).unwrap();
+        let mut checked = probe();
+        let before = snapshots(&mut checked);
+        checked.start_recheck(Instant::now() + MAX_TIME, checked.remaining_time());
+        let after = snapshots(&mut checked);
         let elapsed = start.elapsed();
-        assert_eq!(second, baseline);
-        eprintln!("no-change TypeScript metadata probe: {elapsed:?} (20 projects, 5,000 module entries including 5 scopes)");
+        assert_eq!(before, baseline);
+        assert_eq!(after, baseline);
+        eprintln!("two-pass no-change TypeScript metadata probe: {elapsed:?} (20 projects, 5,000 module entries including 5 scopes)");
     }
 }

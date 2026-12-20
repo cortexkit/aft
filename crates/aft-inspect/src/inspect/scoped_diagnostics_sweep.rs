@@ -479,7 +479,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
     // another program, say) have not reached the servers, which would
     // otherwise be read as if they had analyzed the files as they are now.
     ctx.forward_queued_watcher_changes();
-    let failed_typescript_refreshes = if refresh_typescript_projects {
+    let typescript_refresh = if refresh_typescript_projects {
         typescript_refresh::prepare(
             &manager,
             &selected,
@@ -490,7 +490,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
             &mut sweep,
         )
     } else {
-        HashSet::new()
+        typescript_refresh::Refreshes::default()
     };
     let pyright_refresh = pyright::Refreshes::prepare(
         &manager,
@@ -499,8 +499,9 @@ pub(crate) fn sweep_scoped_files_in_pass(
         approved_folders,
         deadline,
     );
-    // Keep the original deadline in the sweep for Pyright's final input check.
-    let deadline = pyright_refresh.work_deadline(deadline);
+    // Reserve time after the last diagnostic response to check the inputs again.
+    let typescript_recheck_deadline = pyright_refresh.work_deadline(deadline);
+    let deadline = typescript_refresh.work_deadline(typescript_recheck_deadline);
     // A check an earlier request expected and that never began is asked for
     // again now, so it can run while the files are opened.
     let mut push_reports = {
@@ -552,7 +553,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
         let keys = keys
             .iter()
             .filter(|key| {
-                if pyright_refresh.failed(key) || failed_typescript_refreshes.contains(*key) {
+                if pyright_refresh.failed(key) || typescript_refresh.failed(key) {
                     return false;
                 }
                 if lsp
@@ -1038,6 +1039,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
             }
         }
     }
+    typescript_refresh.finish(&manager, &mut sweep, typescript_recheck_deadline);
     pyright_refresh.finish(&manager, &selected, &mut sweep);
     for ((file, key), result) in &mut sweep.requested_reports {
         if result.is_err() {

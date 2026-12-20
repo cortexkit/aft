@@ -3,55 +3,149 @@ use crate::lsp::typescript_diagnostics::start_semantic_request;
 use parking_lot::Mutex;
 
 const RELOAD_PROJECTS: &str = "reloadProjects";
+const MAX_REMEMBERED_PROJECTS: usize = 256;
+
+#[derive(Clone, Copy)]
+pub(crate) struct TypescriptRefreshEpoch(ServerInstanceId, u64);
+
+#[derive(Default)]
+pub(in crate::lsp) struct TypescriptProjectCache {
+    verified: HashMap<PathBuf, (blake3::Hash, u64)>,
+    verification_order: u64,
+    reloading: bool,
+}
+
+impl TypescriptProjectCache {
+    fn matches(&self, project: &Path, snapshot: Option<blake3::Hash>) -> bool {
+        snapshot.is_some() && self.verified.get(project).map(|(hash, _)| *hash) == snapshot
+    }
+
+    fn remember(&mut self, project: &Path, snapshot: Option<blake3::Hash>) {
+        let Some(snapshot) = snapshot else {
+            self.verified.remove(project);
+            return;
+        };
+        if self.verified.len() == MAX_REMEMBERED_PROJECTS && !self.verified.contains_key(project) {
+            let oldest = self
+                .verified
+                .iter()
+                .min_by_key(|(_, (_, order))| *order)
+                .unwrap()
+                .0
+                .clone();
+            self.verified.remove(&oldest);
+        }
+        self.verification_order += 1;
+        self.verified
+            .insert(project.to_path_buf(), (snapshot, self.verification_order));
+    }
+}
 
 impl LspManager {
-    pub(crate) fn refresh_typescript_projects(
+    pub(crate) fn refresh_typescript_projects<'a>(
         manager: &Mutex<Self>,
         key: &ServerKey,
-        inputs: Option<blake3::Hash>,
+        inputs: impl Iterator<Item = (&'a Path, Option<blake3::Hash>)> + Clone,
         deadline: Instant,
-    ) -> Result<(), LspError> {
+    ) -> Result<TypescriptRefreshEpoch, LspError> {
         let not_ready =
             || LspError::ServerNotReady("TypeScript project reload did not finish".into());
         let (epoch, request) = {
             let mut lsp = manager.lock();
             lsp.deliver_pending_watched_backlog();
             let client = lsp.clients.get(key).ok_or_else(not_ready)?;
-            if Instant::now() >= deadline || lsp.starting.contains_key(key) {
+            let cache = &client.typescript_scoped_inputs;
+            if Instant::now() >= deadline || lsp.starting.contains_key(key) || cache.reloading {
                 return Err(not_ready());
             }
-            if inputs.is_some() && client.typescript_scoped_inputs == inputs {
-                return Ok(());
+            if inputs
+                .clone()
+                .all(|(project, hash)| cache.matches(project, hash))
+            {
+                return Ok(TypescriptRefreshEpoch(
+                    client.instance,
+                    client.watched_epoch,
+                ));
             }
 
             lsp.invalidate_server_diagnostics(key);
             let client = lsp.clients.get_mut(key).unwrap();
-            client.typescript_scoped_inputs = None;
+            let cache = &mut client.typescript_scoped_inputs;
+            for (project, hash) in inputs {
+                if !cache.matches(project, hash) {
+                    cache.remember(project, None);
+                }
+            }
             client.watched_epoch = client.watched_epoch.wrapping_add(1);
-            let epoch = (client.instance, client.watched_epoch);
+            let epoch = TypescriptRefreshEpoch(client.instance, client.watched_epoch);
+            // tsserver's reloadProjects command takes no project selector.
             let request = start_semantic_request(client, RELOAD_PROJECTS, serde_json::json!({}))?;
+            client.typescript_scoped_inputs.reloading = true;
             (epoch, request)
         };
 
         // The semantic requests must follow the reload response, not merely
         // the command's write. Do not hold the manager lock while waiting.
-        let response = request.wait(deadline.saturating_duration_since(Instant::now()))?;
+        let response = request.wait(deadline.saturating_duration_since(Instant::now()));
+        let mut lsp = manager.lock();
+        let client = lsp
+            .clients
+            .get_mut(key)
+            .filter(|client| client.instance == epoch.0)
+            .ok_or_else(not_ready)?;
+        client.typescript_scoped_inputs.reloading = false;
+        let response = response?;
         if response["type"] != "response"
             || response["command"] != RELOAD_PROJECTS
             || response["success"] != true
+            || client.watched_epoch != epoch.1
         {
             return Err(not_ready());
         }
-        let mut lsp = manager.lock();
-        if lsp.watched_epoch(key) != Some(epoch) {
-            return Err(not_ready());
+        Ok(epoch)
+    }
+
+    pub(crate) fn finish_typescript_project_refresh<'a>(
+        &mut self,
+        key: &ServerKey,
+        epoch: TypescriptRefreshEpoch,
+        inputs: impl IntoIterator<Item = (&'a Path, Option<blake3::Hash>)>,
+    ) -> bool {
+        let Some(client) = self.clients.get_mut(key) else {
+            return false;
+        };
+        let cache = &mut client.typescript_scoped_inputs;
+        if (client.instance, client.watched_epoch) != (epoch.0, epoch.1) || cache.reloading {
+            return false;
         }
-        lsp.clients.get_mut(key).unwrap().typescript_scoped_inputs = inputs;
-        Ok(())
+        for (project, verified) in inputs {
+            cache.remember(project, verified);
+        }
+        true
     }
 
     #[cfg(all(test, unix))]
     pub(crate) fn typescript_refresh_epoch_for_test(&self, key: &ServerKey) -> Option<u64> {
         self.watched_epoch(key).map(|(_, epoch)| epoch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evicts_the_oldest_verified_project() {
+        let mut cache = TypescriptProjectCache::default();
+        let hash = Some(blake3::hash(b"verified"));
+        for i in 0..MAX_REMEMBERED_PROJECTS {
+            cache.remember(Path::new(&format!("project-{i}")), hash);
+        }
+        cache.remember(Path::new("project-0"), hash);
+        cache.remember(Path::new("new-project"), hash);
+        assert_eq!(cache.verified.len(), MAX_REMEMBERED_PROJECTS);
+        assert!(cache.matches(Path::new("project-0"), hash));
+        assert!(!cache.matches(Path::new("project-1"), hash));
+        assert!(cache.matches(Path::new("new-project"), hash));
     }
 }
