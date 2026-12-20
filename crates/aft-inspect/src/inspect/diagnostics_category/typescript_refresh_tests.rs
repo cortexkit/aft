@@ -278,6 +278,60 @@ fn scoped_typescript_does_not_reload_unchanged_large_install() {
 }
 
 #[test]
+fn scoped_typescript_keeps_authority_with_many_literal_source_files() {
+    let Some(modules) =
+        pinned_ts5_modules("scoped_typescript_keeps_authority_with_many_literal_source_files")
+    else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    link_sdk(&root, &modules);
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::create_dir(root.join("generated")).unwrap();
+    let file = root.join("src/file-0.ts");
+    let mut files = Vec::new();
+    for i in 0..600 {
+        let name = format!("src/file-{i}.ts");
+        std::fs::write(
+            root.join(&name),
+            "export const value: Env = { ready: true };\n",
+        )
+        .unwrap();
+        files.push(name);
+    }
+    let declaration = "generated/worker-configuration.d.ts";
+    std::fs::write(
+        root.join(declaration),
+        "interface Env { ready: boolean; }\n",
+    )
+    .unwrap();
+    files.push(declaration.to_owned());
+    std::fs::write(
+        root.join("tsconfig.json"),
+        serde_json::json!({ "files": files }).to_string(),
+    )
+    .unwrap();
+
+    let ts = ScopedTypescript::start(&root, &file, &modules);
+    let first = ts.inspect();
+    let epoch = ts.refresh_epoch();
+    let second = ts.inspect();
+    assert_eq!(second["coverage"]["authoritative"], 1, "{second:#}");
+    assert_eq!(second["errors"], 0, "{second:#}");
+    assert_eq!(first["coverage"]["authoritative"], 1, "{first:#}");
+    assert!(
+        epoch > 0,
+        "the already-open project must establish a baseline"
+    );
+    assert_eq!(
+        ts.refresh_epoch(),
+        epoch,
+        "an unchanged project must not reload"
+    );
+}
+
+#[test]
 fn scoped_typescript_is_incomplete_when_inputs_change_during_analysis() {
     let Some(modules) =
         pinned_ts5_modules("scoped_typescript_is_incomplete_when_inputs_change_during_analysis")
