@@ -6,15 +6,19 @@ const RELOAD_PROJECTS: &str = "reloadProjects";
 const SERVER_STATUS: &str = "status";
 const MAX_REMEMBERED_PROJECTS: usize = 256;
 
-fn reload_is_notification(kind: &ServerKind) -> bool {
-    let ServerKind::TypeScript(Some(version)) = kind else {
+fn reload_needs_status_fence(kind: &ServerKind) -> bool {
+    let ServerKind::TypeScript(version) = kind else {
         return false;
     };
-    // tsserver started acknowledging reloadProjects in TypeScript 5.6.
+    // tsserver started acknowledging reloadProjects in TypeScript 5.6. A
+    // user-configured bridge may run an older SDK without identifying it to AFT.
+    let Some(version) = version else {
+        return true;
+    };
     let mut parts = version.split('.');
     let major = parts.next().and_then(|part| part.parse::<u32>().ok());
     let minor = parts.next().and_then(|part| part.parse::<u32>().ok());
-    matches!((major, minor), (Some(0..=4), _) | (Some(5), Some(0..=5)))
+    !matches!((major, minor), (Some(6..), _) | (Some(5), Some(6..)))
 }
 
 #[derive(Clone, Copy)]
@@ -62,7 +66,7 @@ impl LspManager {
     ) -> Result<TypescriptRefreshEpoch, LspError> {
         let not_ready =
             || LspError::ServerNotReady("TypeScript project reload did not finish".into());
-        let legacy = reload_is_notification(&key.kind);
+        let fence_reload = reload_needs_status_fence(&key.kind);
         let (epoch, request) = {
             let mut lsp = manager.lock();
             lsp.deliver_pending_watched_backlog();
@@ -98,23 +102,27 @@ impl LspManager {
             client.watched_epoch = client.watched_epoch.wrapping_add(1);
             let epoch = TypescriptRefreshEpoch(client.instance, client.watched_epoch);
             // tsserver's reloadProjects command takes no project selector.
-            let request =
-                start_semantic_command(client, RELOAD_PROJECTS, serde_json::json!({}), !legacy)?;
+            let request = start_semantic_command(
+                client,
+                RELOAD_PROJECTS,
+                serde_json::json!({}),
+                !fence_reload,
+            )?;
             client.typescript_scoped_inputs.reloading = true;
             (epoch, request)
         };
 
-        // Wait without holding the manager lock. On versions without a reload
-        // reply, a status reply fences the earlier command on the same semantic
-        // server after the bridge has queued the reload.
-        let ack_command = if legacy {
+        // Wait without holding the manager lock. If the reload may not reply,
+        // wait for status on the same semantic server after the bridge queues
+        // the reload. The status reply proves the server processed it first.
+        let ack_command = if fence_reload {
             SERVER_STATUS
         } else {
             RELOAD_PROJECTS
         };
         let response = (|| {
             let queued = request.wait(deadline.saturating_duration_since(Instant::now()))?;
-            if !legacy {
+            if !fence_reload {
                 return Ok(queued);
             }
             let barrier = {
@@ -179,16 +187,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn older_typescript_needs_a_status_reply_to_fence_a_reload() {
-        for version in ["4.9.5", "5.0.4", "5.5.4"] {
+    fn older_or_unknown_typescript_needs_a_status_reply_to_fence_a_reload() {
+        assert!(reload_needs_status_fence(&ServerKind::TypeScript(None)));
+        for version in ["4.9.5", "5.0.4", "5.5.4", "5", "unknown"] {
             assert!(
-                reload_is_notification(&ServerKind::TypeScript(Some(version.into()))),
+                reload_needs_status_fence(&ServerKind::TypeScript(Some(version.into()))),
                 "{version}"
             );
         }
-        for version in ["5.6.3", "5.9.3", "unknown"] {
+        for version in ["5.6.3", "5.9.3", "6.0.2"] {
             assert!(
-                !reload_is_notification(&ServerKind::TypeScript(Some(version.into()))),
+                !reload_needs_status_fence(&ServerKind::TypeScript(Some(version.into()))),
                 "{version}"
             );
         }
