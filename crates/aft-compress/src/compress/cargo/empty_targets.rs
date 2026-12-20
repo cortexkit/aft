@@ -153,4 +153,13 @@ test result: ok. 0 passed; 0 failed; unknown ignored; 0 measured; 2 filtered out
         );
         assert!(result.contains("unknown ignored"), "{result}");
     }
+
+    #[test]
+    fn cargo_test_fold_removes_ignored_target_start() {
+        let output = "running 2 tests\ntest result: ok. 0 passed; 0 failed; 2 ignored; 1 measured; 3 filtered out; finished in 0.00s";
+        assert_eq!(
+            super::fold(output),
+            "test result: ok. 0 passed; 0 failed (1 test targets ran no tests)"
+        );
+    }
 }
