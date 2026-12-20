@@ -1,15 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, Metadata};
+use std::fs::{self, DirEntry, Metadata, ReadDir};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-const MAX_STEPS: usize = 2_000;
+const MAX_METADATA_OPS: usize = 2_000;
+const MAX_DIRECTORY_ENTRIES: usize = 50_000;
 const MAX_TIME: Duration = Duration::from_millis(50);
 
 pub(super) struct Probe {
     deadline: Instant,
-    remaining: usize,
+    remaining_metadata_ops: usize,
+    remaining_entries: usize,
     directories: HashMap<(PathBuf, bool), blake3::Hash>,
 }
 
@@ -17,17 +19,36 @@ impl Probe {
     pub(super) fn new(deadline: Instant) -> Self {
         Self {
             deadline: deadline.min(Instant::now() + MAX_TIME),
-            remaining: MAX_STEPS,
+            remaining_metadata_ops: MAX_METADATA_OPS,
+            remaining_entries: MAX_DIRECTORY_ENTRIES,
             directories: HashMap::new(),
         }
     }
 
-    fn charge(&mut self) -> Option<()> {
-        if Instant::now() >= self.deadline {
-            return None;
-        }
-        self.remaining = self.remaining.checked_sub(1)?;
+    fn check_deadline(&self) -> Option<()> {
+        (Instant::now() < self.deadline).then_some(())
+    }
+
+    fn charge_metadata_op(&mut self) -> Option<()> {
+        self.check_deadline()?;
+        self.remaining_metadata_ops = self.remaining_metadata_ops.checked_sub(1)?;
         Some(())
+    }
+
+    fn read_dir(&mut self, path: &Path) -> Option<ReadDir> {
+        self.charge_metadata_op()?;
+        fs::read_dir(path).ok()
+    }
+
+    /// Name-only entries have a separate budget so a large install does not
+    /// exhaust the allowance for opening directories and checking metadata.
+    fn next_entry(&mut self, entries: &mut ReadDir) -> Option<Option<DirEntry>> {
+        self.check_deadline()?;
+        let Some(entry) = entries.next() else {
+            return Some(None);
+        };
+        self.remaining_entries = self.remaining_entries.checked_sub(1)?;
+        Some(Some(entry.ok()?))
     }
 
     /// `None` means the input set was not verified, not that it was empty.
@@ -42,7 +63,7 @@ impl Probe {
                 return None;
             }
             for ancestor in project.ancestors() {
-                self.charge()?;
+                self.check_deadline()?;
                 let declarations = ancestor == project;
                 directories
                     .entry(ancestor)
@@ -67,21 +88,18 @@ impl Probe {
             hash_path(&mut hasher, dir);
             hasher.update(digest.as_bytes());
         }
-        (Instant::now() < self.deadline).then(|| hasher.finalize())
+        self.check_deadline()?;
+        Some(hasher.finalize())
     }
 
     fn directory(&mut self, dir: &Path, declarations: bool) -> Option<blake3::Hash> {
-        self.charge()?;
-        let mut entries = fs::read_dir(dir).ok()?;
+        let mut entries = self.read_dir(dir)?;
         let mut records = BTreeMap::new();
-        loop {
-            self.charge()?;
-            let Some(entry) = entries.next() else { break };
-            let entry = entry.ok()?;
+        while let Some(entry) = self.next_entry(&mut entries)? {
             let name = entry.file_name();
             let name = name.to_str().unwrap_or_default();
             if is_project_input(name) || (declarations && name.ends_with(".d.ts")) {
-                self.charge()?;
+                self.charge_metadata_op()?;
                 let metadata = entry.metadata().ok()?;
                 if metadata.is_symlink() {
                     return None;
@@ -106,7 +124,7 @@ impl Probe {
         dir: &Path,
         records: &mut BTreeMap<PathBuf, Metadata>,
     ) -> Option<()> {
-        self.charge()?;
+        self.charge_metadata_op()?;
         let metadata = match fs::symlink_metadata(dir) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == ErrorKind::NotFound => return Some(()),
@@ -116,16 +134,12 @@ impl Probe {
             return None;
         }
         records.insert(dir.to_path_buf(), metadata);
-        self.charge()?;
-        let mut entries = fs::read_dir(dir).ok()?;
-        loop {
-            self.charge()?;
-            let Some(entry) = entries.next() else { break };
-            let entry = entry.ok()?;
+        let mut entries = self.read_dir(dir)?;
+        while let Some(entry) = self.next_entry(&mut entries)? {
             if !entry.file_name().as_encoded_bytes().starts_with(b"@") {
                 continue;
             }
-            self.charge()?;
+            self.charge_metadata_op()?;
             let metadata = entry.metadata().ok()?;
             if metadata.is_symlink() {
                 return None;
@@ -206,12 +220,27 @@ mod tests {
     }
 
     #[test]
-    fn exhausted_budget_cannot_certify_a_partial_snapshot() {
+    fn exhausted_metadata_budget_cannot_certify_a_partial_snapshot() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         fs::write(root.join("tsconfig.json"), "{}").unwrap();
         let mut bounded = probe();
-        bounded.remaining = 2;
+        bounded.remaining_metadata_ops = 2;
+        assert!(bounded
+            .snapshot(&BTreeSet::from([root.to_owned()]), root)
+            .is_none());
+    }
+
+    #[test]
+    fn exhausted_directory_entry_budget_cannot_certify_a_partial_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let modules = root.join("node_modules");
+        fs::create_dir_all(modules.join("package-a")).unwrap();
+        fs::create_dir(modules.join("package-b")).unwrap();
+        let mut bounded = probe();
+        // One entry for node_modules and only one of its two children.
+        bounded.remaining_entries = 2;
         assert!(bounded
             .snapshot(&BTreeSet::from([root.to_owned()]), root)
             .is_none());
@@ -224,8 +253,8 @@ mod tests {
         let root = temp.path();
         let modules = root.join("node_modules");
         fs::create_dir(&modules).unwrap();
-        for i in 0..1_200 {
-            let name = if i < 80 {
+        for i in 0..5_000 {
+            let name = if i < 5 {
                 format!("@scope{i:04}")
             } else {
                 format!("package{i:04}")
@@ -246,6 +275,6 @@ mod tests {
         let second = probe().snapshot(&projects, root).unwrap();
         let elapsed = start.elapsed();
         assert_eq!(second, baseline);
-        eprintln!("no-change TypeScript metadata probe: {elapsed:?} (20 projects, 1,200 module entries including 80 scopes)");
+        eprintln!("no-change TypeScript metadata probe: {elapsed:?} (20 projects, 5,000 module entries including 5 scopes)");
     }
 }
