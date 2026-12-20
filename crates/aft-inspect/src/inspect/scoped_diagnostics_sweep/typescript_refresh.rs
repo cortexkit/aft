@@ -155,8 +155,16 @@ fn before_recheck(deadline: Instant, remaining_time: Duration) -> Instant {
 
 fn reject_reports(sweep: &mut ScopedSweep, key: &ServerKey, files: Vec<PathBuf>) {
     for file in files {
+        // A failed analysis is already incomplete. Keep its specific reason so
+        // a caller can distinguish a sync timeout from unverified project inputs.
         sweep
             .requested_reports
-            .insert((file, key.clone()), Err(no_publish_reason().into()));
+            .entry((file, key.clone()))
+            .and_modify(|report| {
+                if report.is_ok() {
+                    *report = Err(no_publish_reason().into());
+                }
+            })
+            .or_insert_with(|| Err(no_publish_reason().into()));
     }
 }

@@ -58,9 +58,15 @@ impl LspManager {
             if Instant::now() >= deadline || lsp.starting.contains_key(key) || cache.reloading {
                 return Err(not_ready());
             }
-            if inputs
-                .clone()
-                .all(|(project, hash)| cache.matches(project, hash))
+            // Before the first didOpen, tsserver has no old project graph to
+            // reload. The first open reads the inputs we just probed.
+            if !lsp
+                .documents
+                .get(key)
+                .is_some_and(DocumentStore::has_opened_document)
+                || inputs
+                    .clone()
+                    .all(|(project, hash)| cache.matches(project, hash))
             {
                 return Ok(TypescriptRefreshEpoch(
                     client.instance,
