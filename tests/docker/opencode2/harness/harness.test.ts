@@ -103,6 +103,7 @@ import {
   validateScenarioDefinition,
 } from "./scenario-loader.js";
 import { assertTurnLog } from "./turn-log.js";
+import { retireTransportForDeadWindow } from "./transport-exit.js";
 import {
   deadTransportRequestCommands,
   deadTransportStubSource,
@@ -1254,6 +1255,61 @@ describe("shared-server controls", () => {
 });
 
 describe("the transport-dead stand-in", () => {
+  test("holds the bash model response until the host observes the old bridge exit", async () => {
+    const cwd = await root();
+    const pluginLog = join(cwd, "aft-plugin.log");
+    const exitLine =
+      "[2026-01-01T00:00:00.000Z] INFO [aft-plugin] Process exited: code=null, signal=SIGKILL";
+    // An earlier bridge's exit cannot stand in for the one this turn retires.
+    await writeFile(pluginLog, `${exitLine}\n`);
+    const marker = randomUUID();
+    const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1_000)", marker]);
+    const wait = new AbortController();
+    const sleep = spyOn(Bun, "sleep").mockResolvedValue(undefined);
+    let responseSent = false;
+    const response = observeThenRespond(
+      {
+        label: "call-tool",
+        response: {
+          kind: "tool_calls",
+          calls: [{ id: "bash-call", name: "bash", arguments: { command: "true" } }],
+        },
+      },
+      {},
+      0,
+      {
+        beforeTurn: () =>
+          retireTransportForDeadWindow({
+            serverPid: process.pid,
+            configuredExecutables: [marker],
+            cwd,
+            pluginLog,
+            signal: wait.signal,
+          }),
+        afterResponse: () => {
+          responseSent = true;
+        },
+      },
+    );
+    try {
+      await child.exited;
+      expect(child.signalCode).toBe("SIGKILL");
+      // Let the mock continue if it only waited for the timer. The host's new
+      // exit record is withheld until after we check that it hasn't answered.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(responseSent).toBe(false);
+      await writeFile(pluginLog, `${exitLine}\n`, { flag: "a" });
+      await response;
+      expect(responseSent).toBe(true);
+    } finally {
+      sleep.mockRestore();
+      wait.abort();
+      child.kill();
+      await child.exited;
+      await response.catch(() => {});
+    }
+  });
+
   // A stand-in for the real `aft`: a file that, if a shell ever reads it as a
   // script, leaves a marker in its working directory. The real binary's ELF
   // header did the same thing by accident, through a `>` byte in its first
