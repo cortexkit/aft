@@ -2102,6 +2102,83 @@ error: could not compile `demo` (lib test) due to 1 previous error
         ));
     }
 
+    const CARGO_TEST_WITH_EQUAL_COUNT_CHILD: &str = concat!(
+        "     Running unittests src/lib.rs (target/debug/deps/example-123)\n",
+        "\nrunning 2 tests\n",
+        "\ntest result: ok. 2 passed; 0 failed; 0 ignored\n",
+        "     Running tests/launcher.rs (target/debug/deps/launcher-456)\n",
+        "\nrunning 1 test\n",
+        "\nrunning 1 test\n",
+    );
+
+    #[test]
+    fn cargo_test_total_covers_same_count_killed_child() {
+        let output = format!(
+            "{CARGO_TEST_WITH_EQUAL_COUNT_CHILD}\ntest result: ok. 1 passed; 0 failed; 0 ignored\n"
+        );
+        let result = compress_test(&output, Some(0));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 3 passed, 0 failed, 0 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_preserves_outer_verdict_for_same_count_reporting_child() {
+        let output = format!(
+            "{CARGO_TEST_WITH_EQUAL_COUNT_CHILD}\ntest result: ok. 0 passed; 0 failed; 1 ignored\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n"
+        );
+        let result = compress_test(&output, Some(0));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 3 passed, 0 failed, 0 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_keeps_same_count_cut_off_before_next_header() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/example-123)\n",
+            "\nrunning 1 test\n",
+            "     Running tests/launcher.rs (target/debug/deps/launcher-456)\n",
+            "\nrunning 1 test\n",
+            "\ntest result: ok. 1 passed; 0 failed; 0 ignored\n",
+        );
+        let result = compress_test(output, Some(101));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 1 passed, 0 failed, 0 ignored across 1 binary (incomplete: 1 test binary was cut off before reporting a result)"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_keeps_same_count_cut_off_across_verdicts() {
+        let output = concat!(
+            "running 1 test\n",
+            "running 2 tests\n",
+            "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+            "running 1 test\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+        );
+        let result = compress_test(output, Some(101));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 3 passed, 0 failed, 0 ignored across 2 binaries (incomplete: 1 test binary was cut off before reporting a result)"),
+            "{}",
+            result.text
+        );
+    }
+
     #[test]
     fn cargo_test_total_leaves_later_start_open_when_earlier_start_matches() {
         let output = concat!(
