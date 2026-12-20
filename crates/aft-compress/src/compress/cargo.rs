@@ -1958,24 +1958,46 @@ error: could not compile `demo` (lib test) due to 1 previous error
         );
     }
 
-    #[test]
-    fn cargo_test_total_marks_nested_test_without_a_result_as_cut_off() {
-        let output = concat!(
-            "     Running unittests src/lib.rs (target/debug/deps/aft_shell-123)\n",
-            "\nrunning 354 tests\n",
-            "\nrunning 1 test\n",
-            "test launch::tests::parent_death_before_release_kills_the_suspended_target ... ok\n",
-            "\ntest result: ok. 339 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out\n",
-            "     Running tests/probe_release_isolation.rs (target/debug/deps/probe_release_isolation-456)\n",
-            "\nrunning 2 tests\n",
-            "\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
-        );
+    const CARGO_TEST_WITH_KILLED_CHILDREN: &str = concat!(
+        "     Running unittests src/lib.rs (target/debug/deps/cerebellum-123)\n",
+        "\nrunning 3 tests\n",
+        "\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+        "     Running tests/config.rs (target/debug/deps/config-456)\n",
+        "\nrunning 2 tests\n",
+        "\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+        "     Running tests/cerebellum_linux.rs (target/debug/deps/cerebellum_linux-789)\n",
+        "\nrunning 172 tests\n",
+        "\nrunning 1 test\n",
+        "test launcher_death_before_release ... ok\n",
+        "\nrunning 1 test\n",
+        "test launcher_death_during_release ... ok\n",
+        "\nrunning 1 test\n",
+        "test launcher_death_after_release ... ok\n",
+        "\ntest result: ok. 145 passed; 0 failed; 27 ignored; 0 measured; 0 filtered out; finished in 0.42s\n",
+    );
 
-        let result = compress_test(output, Some(0));
+    #[test]
+    fn cargo_test_total_ignores_nested_starts_without_results() {
+        let result = compress_test(CARGO_TEST_WITH_KILLED_CHILDREN, Some(0));
 
         assert!(
             result.text.lines().any(|line| line
-                == "cargo test total: 341 passed, 0 failed, 15 ignored across 2 binaries (incomplete: 1 test binary was cut off before reporting a result)"),
+                == "cargo test total: 150 passed, 0 failed, 27 ignored across 3 binaries"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_keeps_real_cut_off_after_nested_starts() {
+        let output = format!(
+            "{CARGO_TEST_WITH_KILLED_CHILDREN}     Running tests/aborted.rs (target/debug/deps/aborted-012)\n\nrunning 1 test\n"
+        );
+        let result = compress_test(&output, Some(101));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 150 passed, 0 failed, 27 ignored across 3 binaries (incomplete: 1 test binary was cut off before reporting a result)"),
             "{}",
             result.text
         );
