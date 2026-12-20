@@ -107,8 +107,9 @@ impl Probe {
                 }
             }
         }
-        self.node_modules(&dir.join("node_modules"), &mut records)?;
+        let scopes = self.node_modules(&dir.join("node_modules"), &mut records)?;
         let mut hasher = blake3::Hasher::new();
+        hasher.update(scopes.as_bytes());
         for (path, metadata) in records {
             hash_path(&mut hasher, &path);
             hasher.update(&metadata.len().to_le_bytes());
@@ -121,17 +122,18 @@ impl Probe {
         &mut self,
         dir: &Path,
         records: &mut BTreeMap<PathBuf, Metadata>,
-    ) -> Option<()> {
+    ) -> Option<blake3::Hash> {
         self.charge_metadata_op()?;
         let metadata = match fs::symlink_metadata(dir) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Some(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Some(blake3::hash(b"")),
             Err(_) => return None,
         };
         if !metadata.is_dir() {
             return None;
         }
         records.insert(dir.to_path_buf(), metadata);
+        let mut scopes = BTreeMap::new();
         let mut entries = self.read_dir(dir)?;
         while let Some(entry) = self.next_entry(&mut entries)? {
             if !entry.file_name().as_encoded_bytes().starts_with(b"@") {
@@ -143,10 +145,33 @@ impl Probe {
                 return None;
             }
             if metadata.is_dir() {
-                records.insert(entry.path(), metadata);
+                let path = entry.path();
+                scopes.insert(path.clone(), self.scope_membership(&path)?);
+                records.insert(path, metadata);
             }
         }
-        Some(())
+        let mut hasher = blake3::Hasher::new();
+        for (scope, membership) in scopes {
+            hash_path(&mut hasher, &scope);
+            hasher.update(membership.as_bytes());
+        }
+        Some(hasher.finalize())
+    }
+
+    fn scope_membership(&mut self, scope: &Path) -> Option<blake3::Hash> {
+        // Windows directory enumeration can return stale attributes for the
+        // scope itself. Read its child names without following package links.
+        let mut entries = self.read_dir(scope)?;
+        let mut names = Vec::new();
+        while let Some(entry) = self.next_entry(&mut entries)? {
+            names.push(entry.file_name());
+        }
+        names.sort_unstable();
+        let mut hasher = blake3::Hasher::new();
+        for name in names {
+            hash_path(&mut hasher, Path::new(&name));
+        }
+        Some(hasher.finalize())
     }
 }
 
@@ -270,6 +295,17 @@ mod tests {
         fs::create_dir(modules.join("package-b")).unwrap();
         let mut bounded = probe();
         // One entry for node_modules and only one of its two children.
+        bounded.remaining_entries = 2;
+        assert!(bounded.snapshot(root, root).is_none());
+    }
+
+    #[test]
+    fn scoped_package_names_use_the_shared_directory_entry_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("node_modules/@workspace/package-a")).unwrap();
+        let mut bounded = probe();
+        // The root and module directory consume both entries before the scope is read.
         bounded.remaining_entries = 2;
         assert!(bounded.snapshot(root, root).is_none());
     }
