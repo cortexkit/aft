@@ -148,19 +148,7 @@ impl BgTask {
                 .then(|| self.elapsed_for_metadata(metadata).as_millis() as u64)
         });
         let (output_preview, output_truncated) = self.poll_output_preview(state, preview_bytes);
-        let (display_command, description) = {
-            // Do not wait for an output masker while holding the task's state lock.
-            let secrets = self.completion_secrets.try_lock().ok();
-            let secrets = secrets.as_deref().and_then(Option::as_ref);
-            let mask = |text: &str| super::status::display_text(metadata, secrets, text);
-            (
-                mask(&metadata.command),
-                metadata
-                    .shell_call
-                    .as_ref()
-                    .and_then(|call| mask(call.description.as_deref()?)),
-            )
-        };
+        let (display_command, description) = self.cached_display_text(state);
         BgTaskSnapshot {
             changed_files: None,
             info: BgTaskInfo {
@@ -675,6 +663,7 @@ impl BgTaskRegistry {
                 root_reclaim_group_unowned: false,
                 kill_in_flight: false,
                 buffer: BgBuffer::registered(&paths, mode.clone()),
+                display_text_cache: Default::default(),
                 terminal_output_cache: None,
                 terminal_output_revision: 0,
                 terminal_output_cache_bytes: 0,
