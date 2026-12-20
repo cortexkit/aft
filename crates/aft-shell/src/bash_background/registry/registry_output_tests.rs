@@ -875,6 +875,17 @@ fn gate_tail_agent_text_with_secrets(
     stderr: &str,
     secrets: crate::log_redact::SecretValues,
 ) -> (String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    gate_tail_agent_text_in(&dir, command, stdout, stderr, secrets)
+}
+
+fn gate_tail_agent_text_in(
+    dir: &tempfile::TempDir,
+    command: &str,
+    stdout: &str,
+    stderr: &str,
+    secrets: crate::log_redact::SecretValues,
+) -> (String, String) {
     let frames = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&frames);
     let sender: aft_base::progress_sender::ProgressSender = Arc::new(Box::new(move |frame| {
@@ -890,9 +901,7 @@ fn gate_tail_agent_text_with_secrets(
     registry.set_compressor_with_exit_code(move |command, output, exit_code| {
         crate::compress::compress_with_registry_exit_code(command, &output, exit_code, &filters)
     });
-    let dir = tempfile::tempdir().unwrap();
-    let (task_id, task) =
-        insert_terminal_piped_task(&registry, &dir, command, stdout, stderr, true);
+    let (task_id, task) = insert_terminal_piped_task(&registry, dir, command, stdout, stderr, true);
     *task.completion_secrets.lock().unwrap() = Some(secrets);
     let snapshot = registry
         .status(
@@ -996,10 +1005,18 @@ fn gate_tail_success_keeps_whole_closing_verdicts_after_many_test_results() {
          linux-preflight: all fixture-independent lanes passed; full fixtures/doctests/scripts/Postgres remain in CI/Mac gates\n",
         summary = "     Summary [ 164.065s] 219 tests run: 219 passed, 0 skipped",
     );
-    let (status, completion) = gate_tail_agent_text(
+    // Both artifact paths appear in the recovery hint. Exercise a long root
+    // even on runners whose default temporary directory has a short name.
+    let dir = tempfile::Builder::new()
+        .prefix("long-temporary-path-for-successful-completion-artifact-recovery-")
+        .tempdir()
+        .unwrap();
+    let (status, completion) = gate_tail_agent_text_in(
+        &dir,
         "bash scripts/linux-preflight.sh",
         &stdout,
         "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.29s\n",
+        Default::default(),
     );
     for (name, preview) in [("status", &status), ("completion", &completion)] {
         for line in [
@@ -1011,7 +1028,7 @@ fn gate_tail_success_keeps_whole_closing_verdicts_after_many_test_results() {
         ] {
             assert!(
                 preview.lines().any(|actual| actual == line),
-                "missing whole line {line:?} from {name}"
+                "missing whole line {line:?} from {name}:\n{preview}"
             );
         }
     }
