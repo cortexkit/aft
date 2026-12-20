@@ -1290,7 +1290,7 @@ async function waitForStatus(
   expected: string,
 ): Promise<Record<string, unknown>> {
   const started = Date.now();
-  while (Date.now() - started < 30_000) {
+  while (Date.now() - started < 20_000) {
     const response = await h.bridge.send("bash_status", { task_id: taskId });
     expect(response.success).toBe(true);
     if (response.status === expected) return response;
