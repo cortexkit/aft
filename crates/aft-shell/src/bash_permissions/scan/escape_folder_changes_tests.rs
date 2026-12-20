@@ -387,3 +387,77 @@ fn bash_escape_folder_changes_hidden_in_strings_count() {
     }
     assert!(missed.is_empty(), "{}", missed.join("\n"));
 }
+
+#[cfg(unix)]
+#[test]
+fn bash_escape_source_reads_its_operand_before_losing_the_folder() {
+    let f = fixture();
+    let setup = f.root.join("setup.sh");
+    std::fs::write(&setup, "cd \"$DIR\"\n").unwrap();
+    for head in ["source", "."] {
+        let line = format!("{head} ./setup.sh; head README.md");
+        let report = bash_report(&f, &line, false);
+        assert!(report.unplaced_relative, "{line}: {:?}", report.targets);
+        assert!(
+            names(&report.targets, &setup),
+            "{line}: {:?}",
+            report.targets
+        );
+
+        let line = format!("{head} ./setup.sh; head '{}'", f.key.display());
+        let report = bash_report(&f, &line, false);
+        assert!(!report.unplaced_relative, "{line}: {:?}", report.targets);
+        assert!(
+            names(&report.targets, &f.key),
+            "{line}: {:?}",
+            report.targets
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_escape_alias_definition_in_a_loop_loses_the_folder() {
+    let f = fixture();
+    let line = "for i in 1; do alias c='cd sub'; done\nhead README.md";
+    let report = bash_report(&f, line, false);
+    assert!(report.unplaced_relative, "{:?}", report.targets);
+    assert!(!names(&report.targets, &f.root.join("README.md")));
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_escape_computed_stack_arguments_leave_later_operands_unplaced() {
+    let f = fixture();
+    for command in [
+        r#"pushd "$DIR"; head README.md"#,
+        r#"pushd sub && popd "$INDEX"; head README.md"#,
+        r#"pushd "$DIR"; "$PROGRAM" README.md"#,
+        r#"pushd sub && popd "$INDEX"; "$PROGRAM" README.md"#,
+    ] {
+        let report = bash_report(&f, command, false);
+        assert!(report.unplaced_relative, "{command}: {:?}", report.targets);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_escape_process_launches_do_not_move_the_parent_shell() {
+    let f = fixture();
+    for command in [
+        r#"bash -c 'cd "$DIR"'; head README.md"#,
+        r#"sh -c 'cd "$DIR"'; head README.md"#,
+        r#"exec sh -c 'cd "$DIR"'; head README.md"#,
+        r#"coproc cd "$DIR"; head README.md"#,
+        r#"(source ./setup.sh); head README.md"#,
+        r#"head README.md; alias c='cd sub'"#,
+    ] {
+        let report = bash_report(&f, command, false);
+        assert!(!report.unplaced_relative, "{command}: {:?}", report.targets);
+        assert!(
+            names(&report.targets, &f.root.join("README.md")),
+            "{command}: {:?}",
+            report.targets
+        );
+    }
+}

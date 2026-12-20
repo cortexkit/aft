@@ -996,6 +996,8 @@ fn scan_at_depth(
                 let home = std::env::var_os("HOME").map(PathBuf::from);
                 if !signal_trap {
                     let outcome = super::tracked_cwd::outcome(node, &exits);
+                    let computed_stack = escape_placements.is_some()
+                        && escape_arguments::computed_stack_arguments(head, node, source);
                     tracked.change(outcome, |cwd, stack| {
                         track_cwd_change(
                             head,
@@ -1018,6 +1020,10 @@ fn scan_at_depth(
                         } else {
                             // A folder the scan can't place, such as one
                             // through `/proc/self/cwd`, is unknown.
+                            *cwd = None;
+                        }
+                        if computed_stack {
+                            stack.forget();
                             *cwd = None;
                         }
                     });
@@ -1327,11 +1333,13 @@ fn scan_at_depth(
                 }
             });
         }
-        if unreadable_code_file
-            && (matches!(decoded, "source" | "." | "builtin") || readable.unknown_cwd_effect(node))
+        if (escape_placements.is_some() && matches!(decoded, "source" | "."))
+            || (unreadable_code_file
+                && (matches!(decoded, "source" | "." | "builtin")
+                    || readable.unknown_cwd_effect(node)))
         {
-            // Sourced code may change directory. Keep the command's redirects,
-            // which were resolved before it ran, but not that base for later commands.
+            // Knowing where a sourced file lives says nothing about where it
+            // leaves the shell. Its own operands and redirects used the old cwd.
             tracked.forget();
         }
 
@@ -2516,6 +2524,7 @@ fn walk_shell_commands_with_effects(
                             | "source"
                             | "."
                             | "eval"
+                            | "alias"
                             | "set"
                             | "shopt"
                             | "builtin"
@@ -2713,7 +2722,8 @@ fn walk_shell_commands_with_effects(
                         ),
                         failure: incoming,
                     },
-                    Some("source" | "." | "eval") | None => {
+                    // Alias expansion may turn a later command into a cwd change.
+                    Some("source" | "." | "eval" | "alias") | None => {
                         Flow::either(Paths::Unknown(ShellOptions::default(), None))
                     }
                     Some("set") => {
