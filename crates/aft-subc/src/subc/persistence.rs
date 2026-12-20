@@ -334,7 +334,13 @@ impl DatabaseWaits {
         if ctx.launch_grants_materialized(&scope) {
             return Err(decoded);
         }
-        let deadline = wait_deadline(&decoded, body.get("deadline_ms").and_then(Value::as_u64));
+        // A keyed call may already have spent more than the default budget
+        // waiting for persistence. Restore grants within the same caller deadline.
+        let deadline = if tool_provider::keyed_route_frame(&decoded, routes) {
+            keyed_wait_deadline(&decoded)
+        } else {
+            wait_deadline(&decoded, body.get("deadline_ms").and_then(Value::as_u64))
+        };
         let admission = AdmissionWait::from_decoded(&decoded, name);
         let permit = self.launch_restores.clone().try_acquire_owned();
         if deadline <= Instant::now() || self.pending.len() >= MAX_WAITERS || permit.is_err() {
