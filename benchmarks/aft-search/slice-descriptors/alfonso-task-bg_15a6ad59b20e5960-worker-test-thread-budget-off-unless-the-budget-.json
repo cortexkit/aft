@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["worker-test-thread-budget"],
+  "note": "Skip worker test thread injection without a valid explicit budget; search routing and ranking are unchanged."
+}
