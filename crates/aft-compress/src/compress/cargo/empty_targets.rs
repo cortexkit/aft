@@ -92,6 +92,7 @@ mod tests {
         output.push_str("     Running tests/failure.rs (target/debug/deps/failure-123)\n\nrunning 1 test\ntest broken ... FAILED\n\nfailures:\n\n---- broken stdout ----\nthread 'broken' panicked at src/lib.rs:1:1:\nbroken\n\nfailures:\n    broken\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\nerror: test failed, to rerun pass `--test failure`\n");
         let result = CargoCompressor.compress_with_exit_code("cargo test", &output, Some(101));
         let text = &result.text;
+        println!("{text}");
         assert!(
             text.contains("test result: ok. 0 passed; 0 failed (3 test targets ran no tests)"),
             "{text}"
