@@ -223,15 +223,16 @@ fn bash_escape_recovery_never_drops_an_unplaced_relative_argument() {
 }
 
 /// The walker gives up on a loop body even without a folder change. With no
-/// change on the line it could not follow, such a command runs in the
-/// starting folder: its relative operands are checked there, not refused.
+/// change it could not follow before the body (the computed command that
+/// makes the line unreadable comes after the loop), such a command runs in
+/// the starting folder: its relative operands are checked there, not refused.
 #[cfg(unix)]
 #[test]
 fn bash_escape_recovery_checks_a_lost_loop_body_in_the_starting_folder() {
     let f = fixture();
     let report = bash_report(
         &f,
-        r#"for x in a b; do "$PROGRAM" README.md sub/key; done"#,
+        r#"for x in a b; do head README.md sub/key; done; "$PROGRAM""#,
         false,
     );
     assert!(!report.unplaced_relative, "{:?}", report.targets);
@@ -245,6 +246,70 @@ fn bash_escape_recovery_checks_a_lost_loop_body_in_the_starting_folder() {
     assert!(
         report.unplaced_relative || names(&report.targets, &f.key),
         "{:?}",
+        report.targets
+    );
+}
+
+/// Only a folder change the walker cannot follow that can run before a read
+/// makes that read's operands unplaced. A later computed command, or a
+/// function body that is only defined before the read, cannot change the folder
+/// the read runs in.
+#[cfg(unix)]
+#[test]
+fn bash_escape_unplaced_operands_need_an_unfollowed_change_before_them() {
+    let f = fixture();
+    let readme = f.root.join("README.md");
+    for command in [
+        r#"if true; then head README.md; fi; "$PROGRAM""#,
+        r#"f() { cd "$DIR"; }; if true; then head README.md; fi; f; "$PROGRAM""#,
+    ] {
+        let report = bash_report(&f, command, false);
+        assert!(!report.unplaced_relative, "{command}: {:?}", report.targets);
+        assert!(
+            names(&report.targets, &readme),
+            "{command}: {:?}",
+            report.targets
+        );
+    }
+    // The change comes first, or runs again before the read on the next
+    // pass of a loop: the read is never silently dropped.
+    for command in [
+        r#""$PROGRAM"; if true; then head README.md; fi"#,
+        r#"f() { cd "$DIR"; }; f; if true; then head README.md; fi; "$PROGRAM""#,
+        r#"for i in 1 2; do if true; then head README.md; fi; "$PROGRAM"; done"#,
+    ] {
+        let report = bash_report(&f, command, false);
+        assert!(
+            report.unplaced_relative || names(&report.targets, &readme),
+            "{command}: {:?}",
+            report.targets
+        );
+    }
+    let looped = r#"for i in 1 2; do head README.md; "$PROGRAM"; done"#;
+    assert!(bash_report(&f, looped, false).unplaced_relative, "{looped}");
+}
+
+/// Without anything unreadable on the line, the ordinary scan reads it. A
+/// call of the line's own function may move the shell anywhere, so a later
+/// relative operand is unplaced; one before the call is checked where the
+/// line starts.
+#[cfg(unix)]
+#[test]
+fn bash_escape_relative_operands_after_a_function_call_are_unplaced() {
+    let f = fixture();
+    for command in [
+        r#"f() { cd "$DIR"; }; f; cat key"#,
+        r#"f() { cd "$DIR"; }; f; head README.md"#,
+    ] {
+        let report = bash_report(&f, command, false);
+        assert!(report.unplaced_relative, "{command}: {:?}", report.targets);
+    }
+    let command = r#"f() { cd "$DIR"; }; head README.md; f"#;
+    let report = bash_report(&f, command, false);
+    assert!(!report.unplaced_relative, "{command}: {:?}", report.targets);
+    assert!(
+        names(&report.targets, &f.root.join("README.md")),
+        "{command}: {:?}",
         report.targets
     );
 }

@@ -111,6 +111,166 @@ pub(super) fn collect_command(
     });
 }
 
+/// Where the directory walker places each command of a line, for commands the
+/// escape check cannot otherwise place. Built once per scanned line.
+pub(super) struct Placements<'tree> {
+    by_range: std::collections::HashMap<std::ops::Range<usize>, Placement>,
+    /// The commands that may move the shell to a folder the walker cannot
+    /// follow. A command the walker cannot place counts as lost only when
+    /// one of these can run before it; otherwise it runs in the starting
+    /// folder, and the walker only lost track inside a loop or a branch. A
+    /// command in a function body runs where the function is called, and
+    /// the call itself counts as such a change, so the body is left out.
+    unfollowed: Vec<Node<'tree>>,
+    start: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct Placement {
+    known: Vec<PathBuf>,
+    guesses: Vec<PathBuf>,
+    unplaced: bool,
+}
+
+impl<'tree> Placements<'tree> {
+    pub(super) fn new(
+        root: Node<'tree>,
+        source: &str,
+        commands: &[Node<'tree>],
+        cwd: Option<&Path>,
+        cdpath: bool,
+    ) -> Self {
+        let head = |node: Node<'_>| {
+            node.child_by_field_name("name")
+                .and_then(|head| decode_literal_word(super::node_text(source, head)))
+        };
+        let functions = function_scope::definitions(root, source);
+        let is_function = |head: &str| functions.iter().any(|(name, _)| *name == head);
+        let mut by_range = std::collections::HashMap::<_, Placement>::new();
+        if let Some(cwd) = cwd {
+            super::walk_shell_commands_with_effects(
+                source,
+                cwd,
+                &[],
+                &Path::is_dir,
+                &|node| {
+                    head(node).is_none_or(|head| {
+                        matches!(head.as_str(), "builtin" | "command" | "trap" | "enable")
+                            || (cdpath && matches!(head.as_str(), "cd" | "pushd"))
+                            || is_function(&head)
+                    })
+                },
+                &mut |node, folder, guesses| {
+                    if node.kind() != "command" {
+                        return;
+                    }
+                    let placement = by_range.entry(node.byte_range()).or_default();
+                    let add = |into: &mut Vec<PathBuf>, folder: &Path| {
+                        if !into.iter().any(|known| known == folder) {
+                            into.push(folder.to_owned());
+                        }
+                    };
+                    match folder {
+                        Some(folder) => add(&mut placement.known, folder),
+                        None if guesses.is_empty() => placement.unplaced = true,
+                        None => {
+                            for guess in guesses {
+                                add(&mut placement.guesses, guess);
+                            }
+                        }
+                    }
+                },
+            );
+        }
+        let unfollowed = commands
+            .iter()
+            .copied()
+            .filter(|&node| {
+                !inside(node, &["function_definition"])
+                    && changes_folder_unfollowably(node, source, cdpath, &is_function)
+            })
+            .collect();
+        Self {
+            by_range,
+            unfollowed,
+            start: cwd.map(Path::to_owned),
+        }
+    }
+
+    /// Collect `node`'s arguments with `collect` in every folder the walker
+    /// names for it, and in every folder it guesses plus the starting folder,
+    /// where only paths that exist count. A command the walker cannot place
+    /// after a folder change it could not follow has no folder to read a
+    /// relative operand in: it is reported as unplaced. Without such a
+    /// change, the command runs in the starting folder.
+    pub(super) fn collect(
+        &self,
+        node: Node<'_>,
+        words: &[&str],
+        mut collect: impl FnMut(Option<&Path>),
+    ) {
+        let unplaced = Placement {
+            unplaced: true,
+            ..Placement::default()
+        };
+        let placement = self.by_range.get(&node.byte_range()).unwrap_or(&unplaced);
+        let lost = placement.unplaced
+            && self
+                .unfollowed
+                .iter()
+                .any(|&change| may_run_before(change, node));
+        for folder in &placement.known {
+            collect(Some(folder));
+        }
+        let mut possible: Vec<&Path> = placement.guesses.iter().map(PathBuf::as_path).collect();
+        if !possible.is_empty() || (placement.unplaced && !lost) {
+            possible.extend(self.start.as_deref());
+        }
+        set_only_existing(true);
+        for folder in possible {
+            collect(Some(folder));
+        }
+        set_only_existing(false);
+        if placement.unplaced {
+            // Absolute paths still resolve wherever the command runs.
+            collect(None);
+            if lost && has_relative_literal(words) {
+                CAPTURE.with_borrow_mut(|state| {
+                    if let Some(state) = state {
+                        state.unplaced_relative = true;
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Collect one command's arguments in each folder the ordinary scan says it
+/// may start in. A `None` base is a folder the scan lost; for it the
+/// walker's placement of the command decides (see [`Placements::collect`]).
+pub(super) fn collect_in_bases(
+    bases: &[Option<&Path>],
+    placements: &Placements<'_>,
+    node: Node<'_>,
+    words: &[&str],
+    mut collect: impl FnMut(Option<&Path>),
+) {
+    for &base in bases.iter().filter(|base| base.is_some()) {
+        collect(base);
+    }
+    if bases.contains(&None) {
+        placements.collect(node, words, collect);
+    }
+}
+
+fn set_only_existing(only_existing: bool) {
+    CAPTURE.with_borrow_mut(|state| {
+        if let Some(state) = state {
+            state.only_existing = only_existing;
+        }
+    });
+}
+
 pub(in crate::bash_permissions) fn collect_resolved_escape_path(path: PathBuf) {
     CAPTURE.with_borrow_mut(|state| {
         if let Some(state) = state {
@@ -156,84 +316,21 @@ pub(in crate::bash_permissions) fn collect_redirect(path: &Path, operation: Acce
 
 /// A computed command name or an unsupported option can make the permission
 /// scan unreadable without hiding the other argument words. Use only checked
-/// word boundaries. A relative argument resolves in each folder the directory
-/// walker says the command may start in. When the walker can only guess, the
-/// guessed folders and the starting folder add the paths that exist there.
-/// When it can neither name nor guess a folder and the line has a folder
-/// change it could not follow, a literal relative argument is reported as
-/// unplaced, because no check could read it. Without such a change, the
-/// command runs in the starting folder.
+/// word boundaries, and place each command's relative arguments as
+/// [`Placements::collect`] describes.
 pub(super) fn recover_unreadable_arguments<'tree>(
+    placements: &Placements<'tree>,
     root: Node<'tree>,
     source: &str,
     commands: &[Node<'tree>],
     heredoc_args: &HeredocArgs<'tree>,
-    cwd: Option<&Path>,
-    cdpath: bool,
 ) {
-    #[derive(Default)]
-    struct Placement {
-        known: Vec<PathBuf>,
-        guesses: Vec<PathBuf>,
-        unplaced: bool,
-    }
+    let functions = function_scope::definitions(root, source);
+    let is_function = |head: &str| functions.iter().any(|(name, _)| *name == head);
     let head = |node: Node<'_>| {
         node.child_by_field_name("name")
             .and_then(|head| decode_literal_word(super::node_text(source, head)))
     };
-    if commands.is_empty() {
-        return;
-    }
-    let functions = function_scope::definitions(root, source);
-    let is_function = |head: &str| functions.iter().any(|(name, _)| *name == head);
-    let mut placements = std::collections::HashMap::<_, Placement>::new();
-    if let Some(cwd) = cwd {
-        super::walk_shell_commands_with_effects(
-            source,
-            cwd,
-            &[],
-            &Path::is_dir,
-            &|node| {
-                head(node).is_none_or(|head| {
-                    matches!(head.as_str(), "builtin" | "command" | "trap" | "enable")
-                        || (cdpath && matches!(head.as_str(), "cd" | "pushd"))
-                        || is_function(&head)
-                })
-            },
-            &mut |node, folder, guesses| {
-                if node.kind() != "command" {
-                    return;
-                }
-                let placement = placements.entry(node.byte_range()).or_default();
-                let add = |into: &mut Vec<PathBuf>, folder: &Path| {
-                    if !into.iter().any(|known| known == folder) {
-                        into.push(folder.to_owned());
-                    }
-                };
-                match folder {
-                    Some(folder) => add(&mut placement.known, folder),
-                    None if guesses.is_empty() => placement.unplaced = true,
-                    None => {
-                        for guess in guesses {
-                            add(&mut placement.guesses, guess);
-                        }
-                    }
-                }
-            },
-        );
-    }
-    let unplaced = Placement {
-        unplaced: true,
-        ..Placement::default()
-    };
-    // The commands that may move the shell to a folder the walker cannot
-    // follow. Without one, a command the walker cannot place runs in the
-    // starting folder; it only lost track inside a loop or a branch.
-    let unfollowed: Vec<_> = commands
-        .iter()
-        .filter(|&&node| changes_folder_unfollowably(node, source, cdpath, &is_function))
-        .map(|node| node.byte_range())
-        .collect();
     for &node in commands {
         if head(node)
             .is_some_and(|head| super::CWD_COMMANDS.contains(&head.as_str()) && !is_function(&head))
@@ -248,30 +345,44 @@ pub(super) fn recover_unreadable_arguments<'tree>(
             .chain(heredoc_args.get(&node).into_iter().flatten().copied())
             .map(|arg| super::node_text(source, arg))
             .collect();
-        let placement = placements.get(&node.byte_range()).unwrap_or(&unplaced);
-        let lost =
-            placement.unplaced && unfollowed.iter().any(|change| *change != node.byte_range());
-        CAPTURE.with_borrow_mut(|state| {
-            let Some(state) = state else { return };
-            for folder in &placement.known {
-                state.collect(words.iter().copied(), Some(folder), None);
-            }
-            let mut possible: Vec<&Path> = placement.guesses.iter().map(PathBuf::as_path).collect();
-            if !possible.is_empty() || (placement.unplaced && !lost) {
-                possible.extend(cwd);
-            }
-            state.only_existing = true;
-            for folder in possible {
-                state.collect(words.iter().copied(), Some(folder), None);
-            }
-            state.only_existing = false;
-            if placement.unplaced {
-                // Absolute paths still resolve wherever the command runs.
-                state.collect(words.iter().copied(), None, None);
-                state.unplaced_relative |= lost && has_relative_literal(&words);
-            }
-        });
+        placements.collect(node, &words, |cwd| collect(words.iter().copied(), cwd));
     }
+}
+
+/// Whether `change` can run before `command`: it comes earlier on the line,
+/// or both sit in the same loop, whose next pass runs `change` first. A
+/// command in a function body runs wherever the function is called, so any
+/// change on the line may come first.
+fn may_run_before(change: Node<'_>, command: Node<'_>) -> bool {
+    const LOOPS: &[&str] = &["for_statement", "c_style_for_statement", "while_statement"];
+    if inside(command, &["function_definition"]) {
+        return true;
+    }
+    if change.byte_range() != command.byte_range() && change.start_byte() <= command.start_byte() {
+        return true;
+    }
+    let mut ancestor = change.parent();
+    while let Some(node) = ancestor {
+        if LOOPS.contains(&node.kind())
+            && node.start_byte() <= command.start_byte()
+            && command.end_byte() <= node.end_byte()
+        {
+            return true;
+        }
+        ancestor = node.parent();
+    }
+    false
+}
+
+fn inside(node: Node<'_>, kinds: &[&str]) -> bool {
+    let mut ancestor = node.parent();
+    while let Some(node) = ancestor {
+        if kinds.contains(&node.kind()) {
+            return true;
+        }
+        ancestor = node.parent();
+    }
+    false
 }
 
 /// Whether `node` may move the shell to a folder the directory walker cannot

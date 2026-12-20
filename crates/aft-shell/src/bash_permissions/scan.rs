@@ -537,6 +537,9 @@ fn scan_at_depth(
     if depth > super::indirect::MAX_DEPTH {
         return vec![parse_failed_ask(true)];
     }
+    // The folder the line starts in, for arguments of a command whose folder
+    // the scan loses (see `escape_arguments::Placements`).
+    let escape_start = scan_cwd.clone();
     // A line whose only parse problem is literal redirects between a heredoc
     // opener and a pipe is read from a copy with those redirects moved in
     // front of the operator, which bash runs the same way (see
@@ -586,18 +589,33 @@ fn scan_at_depth(
         local_project.is_some(),
     ) else {
         if escape_arguments::active() {
+            let placements = escape_arguments::Placements::new(
+                root,
+                source,
+                &command_nodes,
+                escape_start.as_deref(),
+                cdpath,
+            );
             escape_arguments::recover_unreadable_arguments(
+                &placements,
                 root,
                 source,
                 &command_nodes,
                 &heredoc_args,
-                scan_cwd.as_deref(),
-                cdpath,
             );
         }
         return vec![recover_permission_ask()];
     };
     let argv_permission_ask = readable.argv_needs_permission.then(recover_permission_ask);
+    let escape_placements = escape_arguments::active().then(|| {
+        escape_arguments::Placements::new(
+            root,
+            source,
+            &command_nodes,
+            escape_start.as_deref(),
+            cdpath,
+        )
+    });
     // Input redirects of a line that writes through `/dev/stdin` and its kin
     // may be written (see `descriptor_aliases`).
     let runs_code = command_nodes.iter().any(|node| {
@@ -896,13 +914,19 @@ fn scan_at_depth(
         }
 
         let Some(decoded) = readable.head(node) else {
-            if escape_arguments::active() {
-                for cwd in tracked.bases() {
-                    escape_arguments::collect(
-                        parts.iter().skip(1).map(|part| part.text.as_str()),
-                        cwd,
-                    );
-                }
+            if let Some(placements) = &escape_placements {
+                let words: Vec<_> = parts
+                    .iter()
+                    .skip(1)
+                    .map(|part| part.text.as_str())
+                    .collect();
+                escape_arguments::collect_in_bases(
+                    &tracked.bases(),
+                    placements,
+                    node,
+                    &words,
+                    |cwd| escape_arguments::collect(words.iter().copied(), cwd),
+                );
             }
             unreadable = true;
             tracked.forget();
@@ -931,12 +955,12 @@ fn scan_at_depth(
         // Whether the target paths still refer to the same places on disk
         // when this command runs.
         let settled = |targets: &[&Path]| line_order.settled(node, targets);
-        if !cwd_builtin && escape_arguments::active() {
+        if let Some(placements) = escape_placements.as_ref().filter(|_| !cwd_builtin) {
             let modeled_head = (known && !function_call && !unreadable_code_file).then_some(head);
             let words: Vec<_> = tokens[1..].iter().map(String::as_str).collect();
-            for cwd in tracked.bases() {
-                escape_arguments::collect_command(modeled_head, &words, cwd, &settled);
-            }
+            escape_arguments::collect_in_bases(&tracked.bases(), placements, node, &words, |cwd| {
+                escape_arguments::collect_command(modeled_head, &words, cwd, &settled)
+            });
         }
         #[cfg(unix)]
         if !cwd_builtin && list_arguments::active() {
