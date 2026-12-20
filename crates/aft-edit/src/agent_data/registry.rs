@@ -31,7 +31,7 @@ impl<'a> ExportPaths<'a> {
         }
     }
 
-    fn resolve(&mut self, path: &Path) -> Result<&ResolveReply, String> {
+    pub(super) fn resolve(&mut self, path: &Path) -> Result<&ResolveReply, String> {
         Ok(match self.resolved.entry(path.to_path_buf()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(self.registry.resolve(path)?),
@@ -87,7 +87,7 @@ fn safe_relative(path: &str) -> bool {
             .all(|part| matches!(part, Component::Normal(_)))
 }
 
-fn no_links(root: &Path, relative: &str) -> Result<PathBuf, PathDrop> {
+pub(super) fn no_links(root: &Path, relative: &str) -> Result<PathBuf, PathDrop> {
     if !safe_relative(relative) || !root.is_absolute() {
         return Err(PathDrop::UnsafePath);
     }
@@ -111,6 +111,16 @@ fn no_links(root: &Path, relative: &str) -> Result<PathBuf, PathDrop> {
 #[doc(hidden)]
 pub fn usable(record: &RootRecord) -> bool {
     record.root_key.is_some()
+        && record.root_key_mismatch != Some(true)
+        && matches!(
+            record.identity,
+            cortexkit_project_identity::RootIdentity::Bound
+                | cortexkit_project_identity::RootIdentity::Unbound
+        )
+}
+
+pub(super) fn usable_for_copy(record: &RootRecord) -> bool {
+    record.approval.state == cortexkit_project_identity::ApprovalState::Approved
         && record.root_key_mismatch != Some(true)
         && matches!(
             record.identity,

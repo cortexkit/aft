@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::copy_session::plan::Plan;
+use super::copy_session::paths::{CopyPath, CopyPaths};
+use super::copy_session::plan::{Plan, Projection};
 use super::participant::{ResolvedSession, SessionStores};
-use super::registry::ExportPaths;
 use super::{DropCounts, ExpectedState, GroupKey, ProjectRegistry, SessionSnapshot, SnapshotGroup};
 use crate::backup::portable::CopyBackupFence;
 use crate::backup::BackupStore;
@@ -98,29 +98,34 @@ pub(super) type HeldPaths = BTreeMap<GroupKey, BTreeSet<PathBuf>>;
 impl CopyStores<'_> {
     pub(super) fn snapshot(
         &mut self,
-        paths: &mut ExportPaths<'_>,
+        paths: &mut CopyPaths<'_>,
         drops: &mut DropCounts,
         resume: bool,
-    ) -> Result<SessionSnapshot, String> {
+    ) -> Result<Vec<SnapshotGroup<CopyPath>>, String> {
         let session = &self.from.session;
         let keys = self.source_undo.session_stack_keys(session)?;
-        let mut groups = self
-            .source_undo
-            .export_portable_undo_locked(session, keys, paths, drops)?;
+        let mut groups = self.source_undo.read_copy_undo_locked(
+            session,
+            keys,
+            |path| paths.capture(path),
+            drops,
+        )?;
         self.source_checkpoints
             .hydrate_portable_checkpoints_locked(session, false, false)?;
-        groups.extend(
-            self.source_checkpoints
-                .export_hydrated_portable_checkpoints(session, paths, drops, |path| {
-                    if resume {
-                        // The receipt supplies the original guard before publication.
-                        Ok(ExpectedState::Absent)
-                    } else {
-                        ExpectedState::capture(path)
-                    }
-                })?,
-        );
-        Ok(SessionSnapshot { groups })
+        groups.extend(self.source_checkpoints.collect_hydrated_checkpoints(
+            session,
+            |path| paths.capture(path),
+            drops,
+            |path| {
+                if resume {
+                    // The receipt supplies the original guard before publication.
+                    Ok(ExpectedState::Absent)
+                } else {
+                    ExpectedState::capture(path)
+                }
+            },
+        )?);
+        Ok(groups)
     }
 
     pub(super) fn target_can_copy(
@@ -151,10 +156,7 @@ impl CopyStores<'_> {
         }
     }
 
-    pub(super) fn publish(
-        &mut self,
-        projection: &[(SnapshotGroup, Vec<PathBuf>)],
-    ) -> Result<(), String> {
+    pub(super) fn publish(&mut self, projection: &Projection) -> Result<(), String> {
         self.target_undo.install_portable_undo_inner(
             &self.to.session,
             projection,
