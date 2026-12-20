@@ -80,6 +80,48 @@ impl MemoryEstimate {
     }
 }
 
+/// Sum independent instances of one owner without substituting zero for a
+/// skipped instance. A partial sum includes only the instances sampled.
+pub fn sum_owner_memory(samples: impl IntoIterator<Item = MemoryEstimate>) -> MemoryEstimate {
+    let mut total = MemoryEstimate::estimated(0);
+    let mut sampled = 0;
+    let mut skipped = 0;
+    for sample in samples {
+        if sample.estimated_bytes.is_some() {
+            sampled += 1;
+        } else {
+            skipped += 1;
+        }
+        if sample.bytes_status != "estimated" {
+            total.bytes_status = "partial";
+        }
+        total.estimated_bytes = total
+            .estimated_bytes
+            .zip(Some(sample.estimated_bytes.unwrap_or(0)))
+            .map(|(a, b)| a.saturating_add(b));
+        for (key, value) in sample.counts {
+            let count = total.counts.entry(key).or_default();
+            *count = count.saturating_add(value);
+        }
+        for gap in sample.not_estimated {
+            if !total.not_estimated.contains(&gap) {
+                total.not_estimated.push(gap);
+            }
+        }
+    }
+    if skipped > 0 {
+        total.not_estimated.push("skipped_instances".into());
+        if sampled == 0 {
+            total.status = "busy";
+            total.bytes_status = "not_estimated";
+            total.estimated_bytes = None;
+        }
+    }
+    total
+        .count("instances_sampled", sampled)
+        .count("instances_skipped", skipped)
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct RootMemorySnapshot {
     pub status: &'static str,
@@ -351,6 +393,9 @@ pub struct JemallocMemorySnapshot {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AllocatorMemorySnapshot {
     pub status: &'static str,
+    #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    pub blocks_in_use: Option<u64>,
     pub bytes_in_use: Option<u64>,
     pub size_allocated: Option<u64>,
     /// Address-space slack: `size_allocated - bytes_in_use`. This is NOT
@@ -372,6 +417,8 @@ impl AllocatorMemorySnapshot {
     fn measured(bytes_in_use: u64, size_allocated: u64) -> Self {
         Self {
             status: "measured",
+            #[cfg(target_os = "macos")]
+            blocks_in_use: None,
             bytes_in_use: Some(bytes_in_use),
             size_allocated: Some(size_allocated),
             retained_slack_bytes: Some(size_allocated.saturating_sub(bytes_in_use)),
@@ -387,6 +434,8 @@ impl AllocatorMemorySnapshot {
     fn not_estimated(reason: &'static str) -> Self {
         Self {
             status: "not_estimated_on_this_platform",
+            #[cfg(target_os = "macos")]
+            blocks_in_use: None,
             bytes_in_use: None,
             size_allocated: None,
             retained_slack_bytes: None,
@@ -769,15 +818,21 @@ fn nonnegative_i64_to_u64(value: i64) -> u64 {
 
 #[cfg(target_os = "macos")]
 fn allocator_memory_snapshot_impl() -> AllocatorMemorySnapshot {
+    let zone = unsafe { libc::malloc_default_zone() };
+    if zone.is_null() {
+        return AllocatorMemorySnapshot::unavailable("malloc_default_zone_unavailable");
+    }
     let mut statistics = std::mem::MaybeUninit::<libc::malloc_statistics_t>::zeroed();
     unsafe {
-        libc::malloc_zone_statistics(libc::malloc_default_zone(), statistics.as_mut_ptr());
+        libc::malloc_zone_statistics(zone, statistics.as_mut_ptr());
     }
     let statistics = unsafe { statistics.assume_init() };
-    AllocatorMemorySnapshot::measured(
+    let mut snapshot = AllocatorMemorySnapshot::measured(
         usize_to_u64(statistics.size_in_use),
         usize_to_u64(statistics.size_allocated),
-    )
+    );
+    snapshot.blocks_in_use = Some(u64::from(statistics.blocks_in_use));
+    snapshot
 }
 
 #[cfg(target_os = "linux")]
@@ -973,6 +1028,9 @@ static LAST_OBSERVED_ALLOCATOR_BYTES_IN_USE: std::sync::atomic::AtomicU64 =
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 static LAST_OBSERVED_ALLOCATOR_SIZE_ALLOCATED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(UNKNOWN_ALLOCATOR_SLACK);
+#[cfg(target_os = "macos")]
+static LAST_OBSERVED_ALLOCATOR_BLOCKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(UNKNOWN_ALLOCATOR_SLACK);
 #[cfg(target_os = "linux")]
 static LAST_OBSERVED_JEMALLOC: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(UNKNOWN_ALLOCATOR_SLACK) }; 3];
@@ -1094,7 +1152,7 @@ fn cached_allocator_not_estimated_reason() -> &'static str {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        "platform_allocator_statistics_unavailable"
+        "malloc_default_zone_unavailable"
     }
 }
 
@@ -1124,6 +1182,8 @@ pub fn cached_allocator_observation() -> Option<(AllocatorMemorySnapshot, u64)> 
                 LAST_OBSERVED_ALLOCATOR_SIZE_ALLOCATED.load(std::sync::atomic::Ordering::Acquire);
             let retained_slack =
                 LAST_OBSERVED_ALLOCATOR_SLACK_BYTES.load(std::sync::atomic::Ordering::Acquire);
+            #[cfg(target_os = "macos")]
+            let blocks = LAST_OBSERVED_ALLOCATOR_BLOCKS.load(std::sync::atomic::Ordering::Acquire);
             #[cfg(target_os = "linux")]
             let jemalloc_counters = LAST_OBSERVED_JEMALLOC
                 .each_ref()
@@ -1141,6 +1201,8 @@ pub fn cached_allocator_observation() -> Option<(AllocatorMemorySnapshot, u64)> 
                 {
                     AllocatorMemorySnapshot {
                         status: "measured",
+                        #[cfg(target_os = "macos")]
+                        blocks_in_use: (blocks != UNKNOWN_ALLOCATOR_SLACK).then_some(blocks),
                         bytes_in_use: Some(bytes_in_use),
                         size_allocated: Some(size_allocated),
                         retained_slack_bytes: Some(retained_slack),
@@ -1193,6 +1255,11 @@ fn publish_allocator_slack(snapshot: &AllocatorMemorySnapshot, sampled_at_ms: u6
     );
     LAST_OBSERVED_ALLOCATOR_SIZE_ALLOCATED.store(
         snapshot.size_allocated.unwrap_or(UNKNOWN_ALLOCATOR_SLACK),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    #[cfg(target_os = "macos")]
+    LAST_OBSERVED_ALLOCATOR_BLOCKS.store(
+        snapshot.blocks_in_use.unwrap_or(UNKNOWN_ALLOCATOR_SLACK),
         std::sync::atomic::Ordering::Relaxed,
     );
     LAST_OBSERVED_ALLOCATOR_SLACK_BYTES.store(
@@ -1847,6 +1914,8 @@ mod tests {
     fn measured_allocator(bytes_in_use: u64, size_allocated: u64) -> AllocatorMemorySnapshot {
         AllocatorMemorySnapshot {
             status: "measured",
+            #[cfg(target_os = "macos")]
+            blocks_in_use: None,
             bytes_in_use: Some(bytes_in_use),
             size_allocated: Some(size_allocated),
             retained_slack_bytes: Some(size_allocated.saturating_sub(bytes_in_use)),

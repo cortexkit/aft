@@ -536,26 +536,6 @@ impl GraphEngine {
             },
         })
     }
-
-    /// The bytes this engine holds, counted as the memory census counts an
-    /// engine's (see [`Checkout::memory`]): everything it reaches apart
-    /// from the publication it started from, which the census counts as
-    /// the checkout's.
-    fn census_bytes(&self) -> u64 {
-        use aft_store::heap::HeapBytes as _;
-        let seen = &mut aft_store::heap::Seen::new();
-        MemoryParts::default().published(&self.published, seen);
-        let (state, rest) = self.live.memory(seen);
-        let mut parts = MemoryParts::default();
-        parts.refreshed(&self.refreshed, seen);
-        let bytes = state
-            + rest
-            + self.applied.heap_bytes(seen)
-            + self.overlay.heap_bytes(seen)
-            + parts.shared
-            + parts.callgraph;
-        u64::try_from(bytes).unwrap_or(u64::MAX)
-    }
 }
 
 /// A checkout's current data: its last publication and the changes made
@@ -3356,6 +3336,7 @@ fn elapsed_ms(started: Instant) -> f64 {
 /// what each plane needs to answer from them. Immutable: its segments stay
 /// readable for as long as anything holds it.
 struct Published {
+    owner: super::owner_memory::LiveOwner,
     root: PathBuf,
     /// The family generation it was read from and its state's digest.
     identity: String,
@@ -3527,6 +3508,7 @@ impl Published {
         let path_texts = PathTextMemo::new(state.paths().len());
         graph.track_memory(Arc::clone(&memory_epoch));
         Ok(Self {
+            owner: Self::track_owner(&root, &identity, &segments, &sections),
             root,
             identity,
             state,
@@ -4903,6 +4885,7 @@ impl MemoryParts {
             dead_code,
             path_texts,
             _snapshot,
+            ..
         } = &**published;
         self.shared += aft_store::heap::COUNTS
             + std::mem::size_of::<Published>()

@@ -45,6 +45,7 @@ mod ledger_admission;
 pub(super) use ledger_admission::LedgerPrerequisites;
 mod ledger_stop;
 mod route_order;
+pub(super) use route_order::retained_memory as route_order_memory;
 mod shell_detaches;
 pub(super) mod text_overrides;
 pub(super) mod versions;
@@ -4087,7 +4088,7 @@ impl LedgerEdge {
         use crate::db::call_ledger::{self as ledger, RecordedFrame, State};
         let (sender, mut receiver) = mpsc::channel::<WriterFrame>(WRITER_QUEUE_CAPACITY);
         let edge = self.clone();
-        let order = std::sync::Arc::new(route_order::RouteOrder::default());
+        let order = route_order::RouteOrder::tracked();
         let task = tokio::spawn(async move {
             while let Some(mut outgoing) = receiver.recv().await {
                 let route = route_key(outgoing.header.channel, outgoing.header.epoch);

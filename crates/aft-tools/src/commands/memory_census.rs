@@ -5,6 +5,9 @@ use serde_json::{json, Map, Value};
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
 
+mod owners;
+pub use owners::insert_memory_owner;
+
 pub const MEMORY_CENSUS_OPERATION: &str = "memory.census";
 
 pub fn evictable_in_ms(bound_routes: usize, idle_ttl_ms: u64, age_ms: u64) -> Option<u64> {
@@ -53,25 +56,12 @@ pub fn render_memory_census_with_roots(
     let process = &snapshot.process;
     let dead_code_snapshots = crate::inspect::InspectManager::dead_code_snapshot_census();
     let slack = process.allocator.retained_slack_bytes.unwrap_or(0);
-    // Jemalloc's retained slack describes address space, not resident pages.
-    // Keep it separate from the signed difference between RSS and attribution.
-    #[cfg(target_os = "linux")]
-    let unattributed_bytes = process.unattributed_bytes;
-    // The physical footprint already excludes surrendered allocator pages.
-    #[cfg(not(target_os = "linux"))]
-    let unattributed_bytes = match (process.phys_footprint_bytes, process.rss_bytes) {
-        (Some(footprint), _) => Some(unattributed_from(
-            footprint,
-            process.total_attributed_bytes,
-            0,
-        )),
-        (None, Some(rss)) => Some(unattributed_from(
-            rss,
-            process.total_attributed_bytes,
-            slack,
-        )),
-        (None, None) => None,
-    };
+    let ages = process.allocator_observation_age_ms;
+    let [malloc_default_zone, jemalloc] = allocator_census_fields(Some(&process.allocator), ages);
+    let unattributed_in_use_bytes = process
+        .allocator
+        .bytes_in_use
+        .map(|in_use| crate::memory::signed_difference(in_use, process.total_attributed_bytes));
     let process_io = crate::process_io::ProcessIoSnapshot::capture().to_value();
     let relief = crate::memory::last_allocator_relief();
     let mut result = json!({
@@ -81,14 +71,17 @@ pub fn render_memory_census_with_roots(
             "allocator_slack_bytes": slack,
             "allocator_slack_label": crate::memory::ALLOCATOR_SLACK_LABEL,
             "allocator_slack_measured": process.allocator_slack_measured,
-            "allocator_observation_age_ms": process.allocator_observation_age_ms,
+            "allocator_observation_age_ms": ages,
+            "malloc_default_zone": malloc_default_zone,
+            "jemalloc": jemalloc,
             "sqlite_bytes": process.sqlite.memory_used_bytes,
             "reusable_parser_pools": process.reusable_parser_pools,
             // Shared semantic bases are attributed once for the whole process,
             // not on any root row; show them so the total adds up.
             "shared_semantic_base_bytes": snapshot.shared_semantic_bases.estimated_bytes.unwrap_or(0),
             "total_attributed_bytes": process.total_attributed_bytes,
-            "unattributed_bytes": unattributed_bytes,
+            "unattributed_bytes": process.unattributed_bytes,
+            "unattributed_in_use_bytes": unattributed_in_use_bytes,
             "last_relief_at_ms": relief.at_ms,
             "last_relief_source": relief.source,
             // Two figures, not one "freed" number: what the allocator's own
@@ -105,12 +98,9 @@ pub fn render_memory_census_with_roots(
             },
             "process_io": process_io.clone(),
         },
+        "owners": owners::process_owners(),
         "process_io": process_io,
     });
-    #[cfg(target_os = "linux")]
-    if let Some(stats) = &process.allocator.jemalloc {
-        result["process"]["jemalloc"] = json!(stats);
-    }
     // The data layer's block cache is shared by every checkout, so it is
     // attributed once here, never on a root row. Present only once a
     // checkout of this process has bound.
@@ -123,6 +113,50 @@ pub fn render_memory_census_with_roots(
     // serializing and allocating a second copy of every root's object.
     result["roots"] = Value::Object(roots);
     result
+}
+
+/// Both allocator rows are present even when no allocator sample is available.
+pub fn allocator_census_fields(
+    snapshot: Option<&crate::memory::AllocatorMemorySnapshot>,
+    age_ms: Option<u64>,
+) -> [Value; 2] {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let missing = || {
+        let reason = snapshot
+            .and_then(|sample| sample.not_estimated)
+            .unwrap_or("allocator_observation_unavailable");
+        json!({ "status": "unavailable", "reason": reason, "age_ms": age_ms })
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = (snapshot, age_ms);
+    let unsupported = |reason| json!({ "status": "unavailable", "reason": reason, "age_ms": null });
+
+    #[cfg(target_os = "macos")]
+    let malloc_default_zone = snapshot
+        .and_then(|sample| {
+            Some(json!({
+                "status": "measured", "age_ms": age_ms,
+                "blocks_in_use": sample.blocks_in_use?, "size_in_use": sample.bytes_in_use?,
+                "size_allocated": sample.size_allocated?,
+            }))
+        })
+        .unwrap_or_else(missing);
+    #[cfg(not(target_os = "macos"))]
+    let malloc_default_zone = unsupported("requires_macos_default_zone");
+
+    #[cfg(target_os = "linux")]
+    let jemalloc = snapshot
+        .and_then(|sample| sample.jemalloc.as_ref())
+        .map(|stats| {
+            let mut stats = json!(stats);
+            stats["status"] = json!("measured");
+            stats["age_ms"] = json!(age_ms);
+            stats
+        })
+        .unwrap_or_else(missing);
+    #[cfg(not(target_os = "linux"))]
+    let jemalloc = unsupported("requires_linux_jemalloc");
+    [malloc_default_zone, jemalloc]
 }
 
 fn render_root_row(root: &str, detail: &crate::memory::RootMemorySnapshot) -> Value {
@@ -292,16 +326,6 @@ thread_local! {
     static ROOT_ROW_RENDERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Bytes the process holds beyond the per-root attribution, floored at zero.
-/// `slack` is the retained allocator slack still counted in `held` (zero when
-/// `held` is a physical footprint, which already excludes it).
-#[cfg(any(test, not(target_os = "linux")))]
-fn unattributed_from(held: u64, attributed: u64, slack: u64) -> i64 {
-    held.saturating_sub(attributed)
-        .saturating_sub(slack)
-        .min(i64::MAX as u64) as i64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,20 +349,28 @@ mod tests {
         crate::memory_census::snapshot("ready", BTreeMap::from([("/repo".to_string(), root)]))
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn memory_retention_census_renders_signed_rss_residual() {
+    fn memory_census_renders_signed_process_and_in_use_residuals() {
         let mut snapshot = row_cache_fixture();
         snapshot.process.phys_footprint_bytes = None;
         snapshot.process.rss_bytes = Some(120);
         snapshot.process.allocator.retained_slack_bytes = Some(1_000);
+        snapshot.process.allocator.bytes_in_use = Some(100);
         for (attributed, residual) in [(70, 50), (130, -10)] {
             snapshot.process.total_attributed_bytes = attributed;
             snapshot.process.unattributed_bytes = Some(residual);
             let rendered = render_memory_census(&snapshot, None);
             assert_eq!(rendered["process"]["allocator_slack_bytes"], 1_000);
             assert_eq!(rendered["process"]["unattributed_bytes"], residual);
+            assert_eq!(
+                rendered["process"]["unattributed_in_use_bytes"],
+                residual - 20
+            );
         }
+        snapshot.process.allocator.bytes_in_use = None;
+        assert!(
+            render_memory_census(&snapshot, None)["process"]["unattributed_in_use_bytes"].is_null()
+        );
     }
 
     #[test]
@@ -605,20 +637,13 @@ mod tests {
         assert!(cache.rows.is_empty());
     }
 
-    /// macOS phys_footprint excludes MADV_FREE slack, so subtracting slack again
-    /// rendered `unattributed: -1023 MB` on the first live run (footprint 3.2 GB,
-    /// attributed 1.1 GB, slack 3.1 GB). Footprint subtracts attribution only;
-    /// the RSS fallback subtracts slack too; neither goes negative.
     #[test]
-    fn unattributed_never_double_subtracts_slack_or_goes_negative() {
-        let mb = |n: u64| n * 1024 * 1024;
-        assert_eq!(unattributed_from(mb(3221), mb(1100), 0), mb(2121) as i64);
-        assert_eq!(unattributed_from(mb(3221), mb(1100), mb(3144)), 0);
-        assert_eq!(
-            unattributed_from(mb(5000), mb(1100), mb(3144)),
-            mb(756) as i64
-        );
-        assert_eq!(unattributed_from(mb(100), mb(1100), 0), 0);
+    fn memory_census_names_unavailable_allocator_samples() {
+        for sample in allocator_census_fields(None, None) {
+            assert_eq!(sample["status"], "unavailable");
+            assert!(!sample["reason"].as_str().unwrap().is_empty());
+            assert!(sample["age_ms"].is_null());
+        }
     }
 
     #[test]
@@ -666,11 +691,27 @@ mod tests {
         {
             let stats = &response.data["process"]["jemalloc"];
             assert_eq!(stats["accounting_source"], "jemalloc");
+            assert!(stats["age_ms"].is_u64());
             let allocated = stats["allocated"].as_u64().unwrap();
             let active = stats["active"].as_u64().unwrap();
             let resident = stats["resident"].as_u64().unwrap();
             assert!(allocated > 0 && allocated <= active && active <= resident);
             assert!(stats["retained"].is_u64());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let stats = &response.data["process"]["malloc_default_zone"];
+            if stats["status"] == "measured" {
+                assert!(stats["age_ms"].is_u64());
+                assert!(stats["blocks_in_use"].as_u64().unwrap() > 0);
+                assert!(
+                    stats["size_in_use"].as_u64().unwrap()
+                        <= stats["size_allocated"].as_u64().unwrap()
+                );
+            } else {
+                assert_eq!(stats["status"], "unavailable");
+                assert_eq!(stats["reason"], "malloc_default_zone_unavailable");
+            }
         }
         assert_eq!(
             crate::memory::allocator_snapshot_calls_for_test(),

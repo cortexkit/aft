@@ -15,6 +15,10 @@ pub(super) struct CacheBudget {
 }
 
 impl CacheBudget {
+    pub(super) fn retained(&self) -> usize {
+        self.retained.load(Ordering::Relaxed)
+    }
+
     pub(super) fn limit(&self) -> usize {
         #[cfg(test)]
         let limit = self.limit_for_test.load(Ordering::Relaxed);
@@ -151,11 +155,15 @@ impl ApplicabilityCache {
 
     pub(super) fn refresh_flight_size(&self, flight: &Flight, state: &State) {
         let mut seen = Seen::new();
+        let snapshot_bytes = state
+            .snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.retained_bytes());
+        flight
+            .snapshot_bytes
+            .store(snapshot_bytes, Ordering::Relaxed);
         let bytes = flight.key_bytes
-            + state
-                .snapshot
-                .as_ref()
-                .map_or(0, |snapshot| snapshot.retained_bytes())
+            + snapshot_bytes
             + state
                 .result
                 .as_ref()
