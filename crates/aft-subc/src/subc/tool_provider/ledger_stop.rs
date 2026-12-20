@@ -63,19 +63,21 @@ impl LedgerEdge {
         }
     }
 
+    /// The flag is true only when the reply came from the stored terminal,
+    /// not when AFT constructs a new cancellation or result-not-retained reply.
     pub(super) fn finish_recorded_result(
         &self,
         request: &subc_protocol::Frame,
         key: &crate::db::call_ledger::Key,
         recorded: Option<&crate::db::call_ledger::RecordedFrame>,
-    ) -> Result<subc_protocol::Frame, SubcError> {
+    ) -> Result<(subc_protocol::Frame, bool), SubcError> {
         let stopped = self.report_wait_stop(request, LedgerStopOutcome::Settled);
         if self.finish_waiting(request) && !stopped {
-            return Self::cancelled_frame(request);
+            return Self::cancelled_frame(request).map(|frame| (frame, false));
         }
         if let Some(recorded) = recorded {
             match Self::replay(request, recorded) {
-                Ok(frame) => return Ok(frame),
+                Ok(frame) => return Ok((frame, true)),
                 Err(error) => log::warn!("call ledger replay could not rebuild terminal: {error}"),
             }
         } else {
@@ -85,6 +87,7 @@ impl LedgerEdge {
             request,
             &crate::db::call_ledger::not_retained(key, "unknown"),
         )
+        .map(|frame| (frame, false))
         .map_err(SubcError::FrameBuild)
     }
 }

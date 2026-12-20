@@ -154,6 +154,10 @@ pub struct WriterFrame {
     pub(super) bash_display_handoff: Option<super::bash::DisplayHandoff>,
     /// The drain reply ends the request, but the shell still owns the ledger outcome.
     pub(super) bash_drain_detach: bool,
+    /// An error code for logging when the response body omits it on purpose.
+    pub(super) native_error_code: Option<Box<str>>,
+    /// The replay was rebuilt from a terminal frame already stored in the ledger.
+    pub(super) retained_call_replay: bool,
     /// Keep the recipient policy after retention consumes result_projection.
     response_policy: Option<ToolResponsePolicy>,
     result_projection: Option<(ToolResponsePolicy, usize, Option<ToolCallResult>)>,
@@ -190,6 +194,8 @@ impl WriterFrame {
             held_mark: None,
             bash_display_handoff: None,
             bash_drain_detach: false,
+            native_error_code: None,
+            retained_call_replay: false,
             response_policy: None,
             result_projection: None,
             prepared_projection: None,
@@ -220,6 +226,8 @@ impl WriterFrame {
             held_mark: None,
             bash_display_handoff: None,
             bash_drain_detach: false,
+            native_error_code: None,
+            retained_call_replay: false,
             response_policy: None,
             result_projection: None,
             prepared_projection: None,
@@ -1702,6 +1710,11 @@ pub(super) fn build_tool_response_frame_with_limit(
         result
     };
     let legacy_structured = policy.trust.into();
+    let native_error_code = if !result.response.success && policy.trust == BindTrust::Untrusted {
+        result.response.data["code"].as_str().map(Box::from)
+    } else {
+        None
+    };
     if !policy.tool_result_body {
         let legacy_limit = if policy.model_only {
             MAX_FRAME_BODY_LEN as usize
@@ -1740,6 +1753,7 @@ pub(super) fn build_tool_response_frame_with_limit(
             None
         };
         let mut outgoing = WriterFrame::plain(frame);
+        outgoing.native_error_code = native_error_code;
         outgoing.response_policy = Some(policy);
         outgoing.prepared_projection = projection.map(Arc::new);
         outgoing.cancelled_calls = cancelled_calls;
@@ -1792,6 +1806,7 @@ pub(super) fn build_tool_response_frame_with_limit(
         }
     }
     let mut outgoing = WriterFrame::plain(frame);
+    outgoing.native_error_code = native_error_code;
     outgoing.cancelled_calls = cancelled_calls;
     outgoing.response_policy = Some(policy.clone());
     outgoing.result_projection = Some((policy, max_body_len, Some(source)));

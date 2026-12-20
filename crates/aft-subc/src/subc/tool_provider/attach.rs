@@ -1,5 +1,4 @@
-//! Repeats of a keyed call that is still running: they wait for its row to
-//! settle and then replay its result.
+//! Replay keyed call results, waiting on the ledger if the call is still running.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -7,6 +6,7 @@ use std::time::Duration;
 
 use crate::db::call_ledger::{self as ledger, Key, Row, State};
 use crate::path_identity::ProjectRootId;
+use crate::subc::wire::{ToolResponsePolicy, WriterFrame};
 
 /// The most repeats of one running call that may wait on it at once. Each
 /// waiting repeat reads its row on the root's CallLedger lane, which runs one
@@ -68,6 +68,29 @@ pub(super) enum AttachRead {
     Gone,
     Running,
     Settled(Box<Row>),
+}
+
+pub(super) fn replay_frame(
+    (frame, retained): (subc_protocol::Frame, bool),
+    policy: Option<ToolResponsePolicy>,
+    image_alt: Option<&str>,
+    source: Option<Vec<u8>>,
+    outcome: Option<String>,
+) -> WriterFrame {
+    let mut outgoing = if let Some(policy) = policy {
+        WriterFrame::retained_tool_response_with_source(frame, policy, image_alt, source)
+    } else {
+        WriterFrame::plain(frame)
+    };
+    outgoing.retained_call_replay = retained;
+    // The retained body may have omitted the error code. Restore it only as
+    // writer metadata, without altering the answer sent to the caller.
+    if outgoing.native_error_code.is_none() {
+        outgoing.native_error_code = outcome
+            .filter(|code| code != "ok")
+            .map(String::into_boxed_str);
+    }
+    outgoing
 }
 
 /// Reads the row admitted as `event_id`; any other row under `key` is a later
