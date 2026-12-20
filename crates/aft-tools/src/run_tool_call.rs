@@ -77,6 +77,7 @@ pub(crate) fn take_edit_target_probes_for_test() -> Vec<String> {
 #[derive(Debug)]
 pub struct PhaseTrace {
     frame_decoded: Instant,
+    frame_decoded_unix_ms: u64,
     caller: Option<ToolCallCaller>,
     arrival_order: u64,
     stop_owner: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
@@ -162,6 +163,11 @@ impl PhaseTrace {
         self.frame_decoded
     }
 
+    /// The Unix clock sample paired with the monotonic receipt time.
+    pub fn received_at_unix_ms(&self) -> u64 {
+        self.frame_decoded_unix_ms
+    }
+
     /// Return the time spent waiting for a launch restore.
     pub fn launch_restore_wait(&self) -> std::time::Duration {
         self.launch_restore_wait
@@ -173,8 +179,17 @@ impl PhaseTrace {
     }
 
     pub fn new(frame_decoded: Instant) -> Self {
+        Self::new_with_receipt_clock(
+            frame_decoded,
+            crate::bash_background::persistence::unix_millis(),
+        )
+    }
+
+    /// Construct a trace from an explicit pair of receipt clock samples.
+    pub fn new_with_receipt_clock(frame_decoded: Instant, frame_decoded_unix_ms: u64) -> Self {
         Self {
             frame_decoded,
+            frame_decoded_unix_ms,
             caller: None,
             arrival_order: 0,
             stop_owner: None,

@@ -916,14 +916,21 @@ impl DatabaseWaits {
 }
 
 fn keyed_wait_deadline(decoded: &DecodedFrame) -> Instant {
-    // Keyed reads and writes both require durable admission. Honor the
-    // caller's deadline; use the bounded default only when none is supplied.
+    // Anchor the caller's deadline at receipt so a resumed call cannot move
+    // the timeout by translating it with a fresh wall-clock sample.
     let received_at = decoded.phase_trace.received_at();
-    decoded
+    let Some(unix_ms) = decoded
         .body()
         .ok()
-        .and_then(|body| queued_call::Deadline::from_envelope(received_at, body))
-        .map_or(received_at + WAIT_BUDGET, queued_call::Deadline::at)
+        .and_then(|body| body.get("deadline_ms"))
+        .and_then(Value::as_u64)
+    else {
+        return received_at + WAIT_BUDGET;
+    };
+    let remaining = unix_ms.saturating_sub(decoded.phase_trace.received_at_unix_ms());
+    received_at
+        .checked_add(Duration::from_millis(remaining))
+        .unwrap_or(received_at)
 }
 
 fn wait_deadline(decoded: &DecodedFrame, deadline_ms: Option<u64>) -> Instant {
@@ -946,6 +953,34 @@ fn wait_deadline(decoded: &DecodedFrame, deadline_ms: Option<u64>) -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn keyed_wait_deadline_stays_anchored_at_receipt() {
+        let received_at = tokio::time::Instant::now().into_std();
+        let receipt_unix_ms = 1_000_000;
+        let budget = Duration::from_secs(2);
+        let decoded = DecodedFrame {
+            parsed_body: Default::default(),
+            confinement: None,
+            launch_restore: None,
+            codemode_policies: None,
+            frame: Frame::build(
+                FrameType::Request,
+                control_flags(),
+                41,
+                1,
+                7,
+                serde_json::to_vec(&json!({"deadline_ms": receipt_unix_ms + 2_000})).unwrap(),
+            )
+            .unwrap(),
+            phase_trace: PhaseTrace::new_with_receipt_clock(received_at, receipt_unix_ms),
+        };
+        let deadline = received_at + budget;
+        assert_eq!(keyed_wait_deadline(&decoded), deadline);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert_eq!(keyed_wait_deadline(&decoded), deadline);
+        assert!(tokio::time::Instant::from_std(deadline) < tokio::time::Instant::now());
+    }
 
     #[tokio::test]
     async fn module_drain_counts_and_answers_database_admission_waits() {

@@ -925,14 +925,13 @@ async fn keyed_read_waits_for_database_notification_before_durable_admission() {
 
 #[tokio::test(start_paused = true)]
 async fn keyed_read_database_open_budget_expires_before_admission() {
-    assert_keyed_read_database_wait_expires(None, Duration::from_secs(9), None).await;
+    assert_keyed_read_database_wait_expires(None, None).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn keyed_read_resumed_step_wait_stops_at_caller_deadline() {
     assert_keyed_read_database_wait_expires(
         Some(Duration::from_millis(1500)),
-        Duration::from_millis(500),
         Some(step_order::Resume::Allowed),
     )
     .await;
@@ -944,28 +943,32 @@ fn deadline_ms(after: Duration) -> u64 {
 
 async fn assert_keyed_read_database_wait_expires(
     caller_budget: Option<Duration>,
-    before_deadline: Duration,
     step_resume: Option<step_order::Resume>,
 ) {
     let mut call = ledger_edge_fixture("read-open-deadline");
     call.ctx.mark_database_runtime_initializing_for_test();
     let mut waits = persistence::DatabaseWaits::default();
     let mut body = keyed_read(7, &call.key.call_key).body().unwrap().clone();
+    let received_at = tokio::time::Instant::now();
+    let receipt_unix_ms = 1_000_000;
     if let Some(budget) = caller_budget {
-        body["deadline_ms"] = json!(deadline_ms(budget));
+        body["deadline_ms"] = json!(receipt_unix_ms + budget.as_millis() as u64);
     }
     let mut frame = request(7, &body);
-    frame.phase_trace = PhaseTrace::new(tokio::time::Instant::now().into_std());
+    frame.phase_trace = PhaseTrace::new_with_receipt_clock(received_at.into_std(), receipt_unix_ms);
     call.admit_with_step_and_database_wait(frame, step_resume, &mut waits);
     assert!(!waits.is_empty());
+    let deadline = received_at + caller_budget.unwrap_or(persistence::WAIT_BUDGET);
+    let timer_tick_slack = Duration::from_millis(10);
     assert!(
-        tokio::time::timeout(before_deadline, waits.next_with_step())
+        tokio::time::timeout_at(deadline - timer_tick_slack, waits.next_with_step())
             .await
             .is_err()
     );
-    let (frame, resume) = tokio::time::timeout(Duration::from_secs(2), waits.next_with_step())
-        .await
-        .expect("the read must resume when its deadline expires even if the store never opens");
+    let (frame, resume) =
+        tokio::time::timeout_at(deadline + timer_tick_slack, waits.next_with_step())
+            .await
+            .expect("the read must resume when its deadline expires even if the store never opens");
     call.admit_with_step_and_database_wait(frame, resume, &mut waits);
     assert!(waits.is_empty(), "an expired wait must not park again");
 

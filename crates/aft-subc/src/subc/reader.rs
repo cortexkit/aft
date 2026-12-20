@@ -20,7 +20,8 @@ where
             match read_frame(&mut read).await {
                 Ok(Some(frame)) => {
                     arrival_order += 1;
-                    let received_at = Instant::now();
+                    let phase_trace =
+                        PhaseTrace::new(Instant::now()).with_arrival_order(arrival_order);
                     #[cfg(any(test, feature = "test-timing-hooks"))]
                     let delay_after_ping =
                         frame.header.ty == FrameType::Ping && frame.header.corr == 124;
@@ -30,7 +31,7 @@ where
                         launch_restore: None,
                         codemode_policies: None,
                         frame,
-                        phase_trace: PhaseTrace::new(received_at).with_arrival_order(arrival_order),
+                        phase_trace,
                     };
                     if tx.send(Ok(decoded)).await.is_err() {
                         // The loop is done with the connection. Keep consuming

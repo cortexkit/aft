@@ -1626,7 +1626,8 @@ async fn grants_revived_keyed_launch_restores_after_database_wait() {
     // Model fourteen seconds already spent waiting since ingress, with time
     // remaining on the original sixty-second caller deadline.
     let received_at = Instant::now() - Duration::from_secs(14);
-    let deadline_ms = aft_engine::bash_background::persistence::unix_millis() + 46_000;
+    let receipt_unix_ms = aft_engine::bash_background::persistence::unix_millis() - 14_000;
+    let deadline_ms = receipt_unix_ms + 60_000;
     let decoded = DecodedFrame {
         parsed_body: Default::default(),
         confinement: None,
@@ -1646,7 +1647,7 @@ async fn grants_revived_keyed_launch_restores_after_database_wait() {
             .unwrap(),
         )
         .unwrap(),
-        phase_trace: PhaseTrace::new(received_at),
+        phase_trace: PhaseTrace::new_with_receipt_clock(received_at, receipt_unix_ms),
     };
     let mut waits = persistence::DatabaseWaits::default();
     assert!(waits.read_confinement(decoded, &routes, &executor).is_ok());
