@@ -2843,7 +2843,7 @@ impl LedgerEdge {
             digest,
             scope,
         };
-        let resume = prerequisites.step_resume;
+        let resume = prerequisites.ready_step();
         let gate_checked = matches!(&resume, Some(step_order::Resume::Allowed));
         let replay = match resume {
             Some(step_order::Resume::Replay(result)) => Some(*result),

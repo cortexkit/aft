@@ -115,6 +115,16 @@ fn keyed_read(corr: u64, call_key: &str) -> DecodedFrame {
     )
 }
 
+fn stepped_keyed_read(call_key: &str) -> Value {
+    use cortexkit_role_tool_provider::call::{step_body, CallStep};
+
+    step_body(
+        keyed_read(7, call_key).body().unwrap().clone(),
+        &CallStep::new("msg", 0, vec![], vec![]),
+    )
+    .unwrap()
+}
+
 fn request(corr: u64, body: &Value) -> DecodedFrame {
     DecodedFrame {
         parsed_body: Default::default(),
@@ -778,6 +788,15 @@ impl Attaching {
         frame: DecodedFrame,
         waits: &mut persistence::DatabaseWaits,
     ) {
+        self.admit_with_step_and_database_wait(frame, None, waits);
+    }
+
+    fn admit_with_step_and_database_wait(
+        &self,
+        frame: DecodedFrame,
+        step_resume: Option<step_order::Resume>,
+        waits: &mut persistence::DatabaseWaits,
+    ) {
         assert!(self
             .edge
             .defer_after_step(
@@ -787,12 +806,88 @@ impl Attaching {
                 &self.writer,
                 &self.metrics,
                 LedgerPrerequisites {
-                    step_resume: None,
+                    step_resume,
                     database_waits: Some(waits),
                 },
             )
             .is_ok());
     }
+}
+
+#[tokio::test]
+async fn keyed_read_resumed_step_waits_for_database() {
+    let mut call = ledger_edge_fixture("resumed-read-during-open");
+    let mut body = stepped_keyed_read(&call.key.call_key);
+    body["deadline_ms"] = json!(deadline_ms(Duration::from_secs(60)));
+    let mut waits = persistence::DatabaseWaits::default();
+    call.admit_with_database_wait(request(7, &body), &mut waits);
+    let resumed = tokio::time::timeout(
+        Duration::from_secs(2),
+        call.metrics.step_order.next_dispatch(),
+    )
+    .await
+    .expect("the keyed read must return from its step check");
+    assert!(matches!(resumed.resume, step_order::Resume::Allowed));
+
+    tokio::time::pause();
+    call.ctx.mark_database_runtime_initializing_for_test();
+    call.admit_with_step_and_database_wait(resumed.frame, Some(resumed.resume), &mut waits);
+    assert!(
+        !waits.is_empty(),
+        "the resumed keyed read must park while persistence opens"
+    );
+    assert!(row(&call.ctx, &call.key).is_none());
+    assert!(call.ready.try_recv().is_err());
+    assert!(call.replies.try_recv().is_err());
+    assert!(tokio::time::timeout(Duration::from_secs(14), waits.next_with_step())
+        .await
+        .is_err(), "the old three-second cap and the default ten-second budget must not shorten the caller's deadline");
+
+    call.ctx.finish_database_runtime(Ok(()));
+    let (frame, resume) = tokio::time::timeout(Duration::from_secs(2), waits.next_with_step())
+        .await
+        .expect("readiness must wake the parked step");
+    assert!(matches!(resume, Some(step_order::Resume::Allowed)));
+    call.admit_with_step_and_database_wait(frame, resume, &mut waits);
+    tokio::time::resume();
+    let admitted = tokio::time::timeout(Duration::from_secs(30), call.ready.recv())
+        .await
+        .unwrap()
+        .expect("ledger admission must not send the frame through step order again");
+    assert_eq!(admitted.frame.header.corr, 7);
+    assert_eq!(
+        row(&call.ctx, &call.key).unwrap().state,
+        State::DispatchStarted
+    );
+    assert!(call.replies.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn keyed_read_rechecks_step_probe_that_found_initializing_database() {
+    let call = ledger_edge_fixture("step-probe-during-open");
+    call.ctx.mark_database_runtime_initializing_for_test();
+    let refusal = call
+        .ctx
+        .database_runtime_refusal("step-key", "bash")
+        .unwrap();
+    let resume = step_order::Resume::Replay(Box::new(Err(refusal)));
+    let mut waits = persistence::DatabaseWaits::default();
+    let frame = request(7, &stepped_keyed_read(&call.key.call_key));
+    call.admit_with_step_and_database_wait(frame, Some(resume), &mut waits);
+    assert!(!waits.is_empty());
+
+    call.ctx.finish_database_runtime(Ok(()));
+    let (frame, resume) = tokio::time::timeout(Duration::from_secs(2), waits.next_with_step())
+        .await
+        .expect("readiness must wake the parked step probe");
+    call.admit_with_step_and_database_wait(frame, resume, &mut waits);
+    let retried = tokio::time::timeout(
+        Duration::from_secs(2),
+        call.metrics.step_order.next_dispatch(),
+    )
+    .await
+    .expect("a probe that did not reach the ledger must be retried");
+    assert!(matches!(retried.resume, step_order::Resume::Allowed));
 }
 
 #[tokio::test]
@@ -813,7 +908,7 @@ async fn keyed_read_waits_for_database_notification_before_durable_admission() {
     call.ctx.finish_database_runtime(Ok(()));
     let frame = tokio::time::timeout(Duration::from_secs(2), waits.next())
         .await
-        .expect("readiness must wake the call before the three-second budget");
+        .expect("readiness must wake the call before the default budget");
     call.admit_with_database_wait(frame, &mut waits);
     let admitted = tokio::time::timeout(Duration::from_secs(30), call.ready.recv())
         .await
@@ -830,20 +925,51 @@ async fn keyed_read_waits_for_database_notification_before_durable_admission() {
 
 #[tokio::test(start_paused = true)]
 async fn keyed_read_database_open_budget_expires_before_admission() {
+    assert_keyed_read_database_wait_expires(None, None).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn keyed_read_resumed_step_wait_stops_at_caller_deadline() {
+    assert_keyed_read_database_wait_expires(
+        Some(Duration::from_millis(1500)),
+        Some(step_order::Resume::Allowed),
+    )
+    .await;
+}
+
+fn deadline_ms(after: Duration) -> u64 {
+    (ledger::now_ms() as u64).saturating_add(after.as_millis() as u64)
+}
+
+async fn assert_keyed_read_database_wait_expires(
+    caller_budget: Option<Duration>,
+    step_resume: Option<step_order::Resume>,
+) {
     let mut call = ledger_edge_fixture("read-open-deadline");
     call.ctx.mark_database_runtime_initializing_for_test();
     let mut waits = persistence::DatabaseWaits::default();
-    let mut frame = keyed_read(7, &call.key.call_key);
-    frame.phase_trace = PhaseTrace::new(tokio::time::Instant::now().into_std());
-    call.admit_with_database_wait(frame, &mut waits);
+    let mut body = keyed_read(7, &call.key.call_key).body().unwrap().clone();
+    let received_at = tokio::time::Instant::now();
+    let receipt_unix_ms = 1_000_000;
+    if let Some(budget) = caller_budget {
+        body["deadline_ms"] = json!(receipt_unix_ms + budget.as_millis() as u64);
+    }
+    let mut frame = request(7, &body);
+    frame.phase_trace = PhaseTrace::new_with_receipt_clock(received_at.into_std(), receipt_unix_ms);
+    call.admit_with_step_and_database_wait(frame, step_resume, &mut waits);
     assert!(!waits.is_empty());
-    assert!(tokio::time::timeout(Duration::from_secs(2), waits.next())
-        .await
-        .is_err());
-    let frame = tokio::time::timeout(Duration::from_secs(2), waits.next())
-        .await
-        .expect("the read must resume after three seconds even if the store never opens");
-    call.admit_with_database_wait(frame, &mut waits);
+    let deadline = received_at + caller_budget.unwrap_or(persistence::WAIT_BUDGET);
+    let timer_tick_slack = Duration::from_millis(10);
+    assert!(
+        tokio::time::timeout_at(deadline - timer_tick_slack, waits.next_with_step())
+            .await
+            .is_err()
+    );
+    let (frame, resume) =
+        tokio::time::timeout_at(deadline + timer_tick_slack, waits.next_with_step())
+            .await
+            .expect("the read must resume when its deadline expires even if the store never opens");
+    call.admit_with_step_and_database_wait(frame, resume, &mut waits);
     assert!(waits.is_empty(), "an expired wait must not park again");
 
     let reply = next_frame(&mut call.replies).await;

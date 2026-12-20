@@ -734,7 +734,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 tokio::select! {
                     frame = reader_rx.recv() => (frame, false, false, None, None),
                     frame = run_scopes.next_ready(&mut run_ready_rx) => (frame.map(Ok), false, false, None, None),
-                    frame = database_waits.next(), if !database_waits.is_empty() => (Some(Ok(frame)), true, false, None, None),
+                    (frame, resume) = database_waits.next_with_step(), if !database_waits.is_empty() => (Some(Ok(frame)), true, false, None, resume),
                     frame = ledger_ready_rx.recv() => (frame.map(Ok), true, true, None, None),
                     (frame, view) = settings_waits.next(), if settings_waits.waiting() => (Some(Ok(frame)), false, false, Some(view), None),
                     ready = step_order.next_dispatch() => (Some(Ok(ready.frame)), false, false, None, Some(ready.resume)),

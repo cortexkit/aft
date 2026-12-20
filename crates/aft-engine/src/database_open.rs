@@ -177,12 +177,23 @@ pub enum DatabaseOpenOutcome {
 pub struct DatabaseOpenReport {
     /// Reader-floor check plus the read-only schema peek.
     pub floor_check: Duration,
+    pub floor_phases: DatabaseFloorPhases,
     /// Taking the process-shared database slot and opening SQLite (PRAGMAs,
     /// lock-contention retries and migrations included).
     pub open: Duration,
     /// The process already held a handle for this database file.
     pub reused_handle: bool,
     pub outcome: DatabaseOpenOutcome,
+}
+
+#[derive(Clone, Debug, Default)]
+#[doc(hidden)]
+pub struct DatabaseFloorPhases {
+    pub app_slot: Duration,
+    pub connection_mutex: Duration,
+    /// With no resident handle, includes opening the read-only descriptor.
+    pub schema_peek: Duration,
+    pub registry_gate: Duration,
 }
 
 /// Hand the root's staged open to the dedicated thread. Called once the bind
@@ -260,6 +271,7 @@ pub fn run_staged_open(ctx: &AppContext, runner: DatabaseOpenRunner, wait_for_in
                     });
                     DatabaseOpenReport {
                         floor_check: Duration::ZERO,
+                        floor_phases: DatabaseFloorPhases::default(),
                         open: Duration::ZERO,
                         reused_handle: false,
                         outcome: if published {
@@ -355,8 +367,20 @@ fn log_database_ready(
     } else {
         "opened"
     };
+    let floor_detail = if total >= SLOW_DATABASE_READY {
+        let floor = &report.floor_phases;
+        format!(
+            " [app slot {}ms, connection mutex {}ms, schema peek {}ms, registry gate {}ms]",
+            millis(floor.app_slot),
+            millis(floor.connection_mutex),
+            millis(floor.schema_peek),
+            millis(floor.registry_gate),
+        )
+    } else {
+        String::new()
+    };
     let detail = format!(
-        "{}ms after route bind (bind reply {}ms, queued {}ms, floor check {}ms, open {}ms; \
+        "{}ms after route bind (bind reply {}ms, queued {}ms, floor check {}ms{floor_detail}, open {}ms; \
          handle {handle}; via {})",
         millis(total),
         millis(phases.bind_reply),
