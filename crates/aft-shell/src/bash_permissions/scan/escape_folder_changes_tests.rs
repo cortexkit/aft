@@ -356,6 +356,10 @@ fn bash_escape_folder_changes_in_child_shells_stay_there() {
     for command in [
         r#"f() { cd "$DIR"; }; (f; head README.md)"#,
         r#"f() { cd "$DIR"; }; f; (head README.md)"#,
+        // A function defined outside a child shell can run inside it, after a
+        // change there.
+        r#"f() { head README.md; }; (cd "$DIR"; f)"#,
+        r#"f() { head README.md; }; echo $(cd "$DIR"; f)"#,
     ] {
         let report = bash_report(&f, command, false);
         assert!(report.unplaced_relative, "{command}: {:?}", report.targets);

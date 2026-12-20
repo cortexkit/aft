@@ -371,15 +371,17 @@ fn may_run_before(
     let holds = |outer: Node<'_>| {
         outer.start_byte() <= command.start_byte() && command.end_byte() <= outer.end_byte()
     };
+    // A function body can be called from any shell on the line, including a
+    // child shell that also changes folder, so every change may run before it.
+    if inside(command, &["function_definition"]) {
+        return true;
+    }
     let mut shell = Some(change);
     while let Some(node) = shell {
         if child_shells.contains(&node.id()) && !holds(node) {
             return false;
         }
         shell = node.parent();
-    }
-    if inside(command, &["function_definition"]) {
-        return true;
     }
     if change.byte_range() != command.byte_range() && change.start_byte() <= command.start_byte() {
         return true;
