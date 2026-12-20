@@ -15,24 +15,30 @@ const IETF_HEADINGS: [&str; 4] = [
     "Authorization Server Metadata",
 ];
 
-fn ietf_context() -> (tempfile::TempDir, AppContext) {
+fn cached_html(url: &str, html: &[u8]) -> (tempfile::TempDir, AppContext) {
     let storage = tempfile::tempdir().unwrap();
     let ctx = crate::test_context(
         Box::new(crate::parser::TreeSitterProvider::new()),
         crate::config::Config {
             storage_dir: Some(storage.path().to_path_buf()),
             url_fetch_allow_private: true,
+            // A cache miss must fail rather than contacting the origin.
+            cache_config_unknown: Some("fixture uses cached content only".into()),
             ..Default::default()
         },
     );
-    aft_net::url_fetch::fixture_cache::seed_html(&ctx.cache_dir(), IETF_URL, IETF_HTML);
+    aft_net::url_fetch::fixture_cache::seed_html(&ctx.cache_dir(), url, html);
     (storage, ctx)
 }
 
-fn zoom_headings(ctx: &AppContext, symbols: &[&str]) -> (crate::protocol::Response, String) {
+fn zoom_headings(
+    ctx: &AppContext,
+    url: &str,
+    symbols: &[&str],
+) -> (crate::protocol::Response, String) {
     let translated = crate::subc_translate::subc_translate(
         "zoom",
-        &json!({"batch": [{"target": IETF_URL, "symbols": symbols}]}),
+        &json!({"batch": [{"target": url, "symbols": symbols}]}),
         std::path::Path::new("."),
     )
     .unwrap();
@@ -47,29 +53,31 @@ fn zoom_headings(ctx: &AppContext, symbols: &[&str]) -> (crate::protocol::Respon
 
 #[test]
 fn ietf_url_heading_batch_resolves_linked_numbered_headings() {
-    let (_storage, ctx) = ietf_context();
-    let (response, text) = zoom_headings(&ctx, &IETF_HEADINGS);
+    let (_storage, ctx) = cached_html(IETF_URL, IETF_HTML);
+    let (response, text) = zoom_headings(&ctx, IETF_URL, &IETF_HEADINGS);
     eprintln!("BEGIN IETF LOOKUP\n{text}\nEND IETF LOOKUP");
-    assert!(
-        response.success && response.data["complete"] == true,
-        "{text}"
-    );
-    for (heading, numbered) in IETF_HEADINGS.into_iter().zip([
-        "3. Client Identifier URL",
-        "4. Client ID Metadata Document",
-        "6. Client Information Discovery",
-        "8. Authorization Server Metadata",
-    ]) {
-        let (_, numbered_text) = zoom_headings(&ctx, &[numbered]);
-        assert!(numbered_text.contains("[heading "), "{numbered_text}");
-        assert!(numbered_text.contains(heading), "{numbered_text}");
+    let entries = response.data["targets"].as_array().expect(&text);
+    assert_eq!(entries.len(), IETF_HEADINGS.len());
+    for ((entry, heading), section) in entries.iter().zip(IETF_HEADINGS).zip([3, 4, 6, 8]) {
+        assert_eq!(entry["name"], heading);
+        assert_eq!(entry["response"]["success"], true, "{text}");
+        assert_eq!(entry["response"]["kind"], "heading", "{text}");
+        let (numbered, numbered_text) =
+            zoom_headings(&ctx, IETF_URL, &[&format!("{section}. {heading}")]);
+        let numbered = &numbered.data["targets"][0]["response"];
+        assert_eq!(numbered["kind"], "heading", "{numbered_text}");
+        assert_eq!(numbered["range"], entry["response"]["range"]);
     }
 }
 
 #[test]
 fn ietf_url_heading_misses_share_one_visible_heading_list() {
-    let (_storage, ctx) = ietf_context();
-    let (_, text) = zoom_headings(&ctx, &["Missing first heading", "Missing second heading"]);
+    let (_storage, ctx) = cached_html(IETF_URL, IETF_HTML);
+    let (_, text) = zoom_headings(
+        &ctx,
+        IETF_URL,
+        &["Missing first heading", "Missing second heading"],
+    );
     eprintln!("BEGIN IETF MISSES\n{text}\nEND IETF MISSES");
     let list_header = "Use the same URL with one of these values for `symbols`:";
     let list_start = text.find(list_header).unwrap();
@@ -81,11 +89,30 @@ fn ietf_url_heading_misses_share_one_visible_heading_list() {
         text.contains("- 3. Client Identifier URL (lines "),
         "{text}"
     );
+    assert!(!text.contains("](#"), "{text}");
+
+    let req = serde_json::from_value(json!({
+        "id": "native", "command": "zoom", "file": IETF_URL,
+        "symbols": ["Missing first heading", "Missing second heading"],
+    }))
+    .unwrap();
+    let native = with_fixture_budget(|| crate::commands::zoom::handle_zoom(&req, &ctx));
+    let entries = native.data["symbols"]
+        .as_array()
+        .expect("native symbol batch");
+    assert!(!entries[0]["response"]["message"]
+        .as_str()
+        .unwrap()
+        .contains(list_header));
+    assert!(entries[1]["response"]["message"]
+        .as_str()
+        .unwrap()
+        .contains(list_header));
 }
 
 #[test]
 fn ietf_url_heading_outline_displays_visible_numbered_headings() {
-    let (_storage, ctx) = ietf_context();
+    let (_storage, ctx) = cached_html(IETF_URL, IETF_HTML);
     let req = serde_json::from_value(json!({
         "id": "outline", "command": "outline", "file": IETF_URL,
     }))
@@ -96,4 +123,42 @@ fn ietf_url_heading_outline_displays_visible_numbered_headings() {
     eprintln!("BEGIN IETF OUTLINE\n{text}\nEND IETF OUTLINE");
     assert!(text.contains("## 3. Client Identifier URL "), "{text}");
     assert!(!text.contains("](#"), "{text}");
+}
+
+#[test]
+fn url_heading_lookup_keeps_case_sensitive_priority_and_ambiguity() {
+    let url = "https://example.test/numbered.html";
+    let (_storage, ctx) = cached_html(
+        url,
+        br##"
+        <h2><a href="#appendix">A.2. </a><a href="#first">Repeated</a></h2><p>First body.</p>
+        <h2><a href="#section">3.1. </a><a href="#second">Repeated</a></h2><p>Second body.</p>
+        <h2><a href="#case">4.1. </a><a href="#third">repeated</a></h2><p>Third body.</p>
+    "##,
+    );
+    let (response, text) = zoom_headings(
+        &ctx,
+        url,
+        &["Repeated", "REPEATED", "A.2. Repeated", "3.1. Repeated"],
+    );
+    let responses: Vec<_> = response.data["targets"]
+        .as_array()
+        .expect(&text)
+        .iter()
+        .map(|entry| &entry["response"])
+        .collect();
+    assert_eq!(responses[0]["kind"], "ambiguous_symbol", "{text}");
+    assert_eq!(responses[0]["candidates"].as_array().unwrap().len(), 2);
+    assert_eq!(responses[1]["kind"], "ambiguous_symbol", "{text}");
+    assert_eq!(responses[1]["candidates"].as_array().unwrap().len(), 3);
+    for (response, body) in [
+        (responses[2], "First body."),
+        (responses[3], "Second body."),
+    ] {
+        assert_eq!(response["kind"], "heading", "{text}");
+        assert!(
+            response["content"].as_str().unwrap().contains(body),
+            "{text}"
+        );
+    }
 }
