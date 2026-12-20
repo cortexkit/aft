@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use cortexkit_project_identity::{EnumerateReply, Presence};
+use cortexkit_project_identity::{EnumerateReply, Presence, ResolveReply};
 use serde::{Deserialize, Serialize};
 
 use crate::agent_data::registry::{
@@ -37,20 +37,34 @@ impl LocalPath {
     }
 }
 
+fn deepest_usable_root<'a>(path: &Path, reply: &'a ResolveReply) -> Option<&'a Path> {
+    let Presence::Present(records) = &reply.root_records else {
+        return None;
+    };
+    records
+        .iter()
+        .filter(|record| usable_for_copy(record))
+        .map(|record| Path::new(&record.root))
+        .filter(|candidate| path.starts_with(candidate))
+        .max_by_key(|candidate| candidate.components().count())
+}
+
 impl CopyPath {
     pub(crate) fn restore_path(&self, registry: &dyn ProjectRegistry) -> Result<PathBuf, String> {
         match self {
             Self::Portable(path) => import_path(path, &registry.enumerate()?),
             Self::Local(path) => {
-                let reply = registry.resolve(&path.local_root)?;
+                // A parent root can stay registered after a nested directory changes owners.
+                let destination = path.path().map_err(PathDrop::reason)?;
+                let reply = registry.resolve(&destination)?;
                 if reply.gone
                     || reply.project_id != path.project_id
-                    || !matches!(&reply.root_records, Presence::Present(records) if records.iter().any(|record|
-                        Path::new(&record.root) == path.local_root && usable_for_copy(record)))
+                    || deepest_usable_root(&destination, &reply) != Some(path.local_root.as_path())
                 {
-                    return Err(PathDrop::RootUnknown.reason().into());
+                    Err(PathDrop::RootUnknown)
+                } else {
+                    Ok(destination)
                 }
-                path.path()
             }
         }
         .map_err(|drop| drop.reason().into())
@@ -88,19 +102,13 @@ impl<'a> CopyPaths<'a> {
         }) {
             // A nested project or checkout can own a path below the selected root.
             let reply = self.export.resolve(path)?;
-            if reply.gone || reply.project_id != self.project_id {
+            if reply.gone
+                || reply.project_id != self.project_id
+                || !matches!(&reply.root_records, Presence::Present(_))
+            {
                 return Ok(Err(PathDrop::MachineLocalPath));
             }
-            let Presence::Present(records) = &reply.root_records else {
-                return Ok(Err(PathDrop::MachineLocalPath));
-            };
-            let matching = records
-                .iter()
-                .filter(|record| usable_for_copy(record))
-                .map(|record| Path::new(&record.root))
-                .filter(|candidate| path.starts_with(candidate))
-                .max_by_key(|candidate| candidate.components().count());
-            if matching != Some(root) {
+            if deepest_usable_root(path, reply) != Some(root) {
                 return Ok(self.export.export(path)?.map(CopyPath::Portable));
             }
             let Some(relative) = relative.to_str() else {
