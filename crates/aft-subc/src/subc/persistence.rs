@@ -7,7 +7,6 @@ pub(super) mod timing;
 /// How long a call may wait for its root's persistence before it is admitted
 /// anyway and answered by its ordinary refusal path.
 pub(super) const WAIT_BUDGET: Duration = Duration::from_secs(10);
-const KEYED_OPEN_BUDGET: Duration = Duration::from_secs(3);
 const MAX_WAITERS: usize = 256;
 const MAX_CONFINEMENT_READS: usize = 8;
 
@@ -65,8 +64,10 @@ fn carrier_precheck_failed(identity: &RouteIdentity, body: &Value) -> bool {
                 .is_err())
 }
 
+type Ready = (DecodedFrame, Option<step_order::Resume>);
+
 pub struct DatabaseWaits {
-    tasks: tokio::task::JoinSet<DecodedFrame>,
+    tasks: tokio::task::JoinSet<Ready>,
     pending: HashMap<(RouteChannel, u64), (tokio::task::AbortHandle, AdmissionWait)>,
     confinement_reads: Arc<tokio::sync::Semaphore>,
     launch_restores: Arc<tokio::sync::Semaphore>,
@@ -187,7 +188,7 @@ impl DatabaseWaits {
                 .codemode_policies
                 .get_or_insert_with(Default::default)
                 .owners = Some(owners);
-            decoded
+            (decoded, None)
         });
         if let Some((old, _)) = self.pending.insert(key, (handle, admission)) {
             old.abort();
@@ -275,7 +276,7 @@ impl DatabaseWaits {
                 .codemode_policies
                 .get_or_insert_with(Default::default)
                 .policies = Some(read);
-            decoded
+            (decoded, None)
         });
         if let Some((old, _)) = self.pending.insert(key, (handle, admission)) {
             old.abort();
@@ -388,7 +389,7 @@ impl DatabaseWaits {
                 }
             });
             decoded.phase_trace.note_launch_restore_wait(restore_started.elapsed());
-            decoded
+            (decoded, None)
         });
         if let Some((old, _)) = self.pending.insert(key, (handle, admission)) {
             old.abort();
@@ -577,18 +578,25 @@ impl DatabaseWaits {
     pub(super) fn defer_keyed_call(
         &mut self,
         decoded: DecodedFrame,
+        step_resume: Option<step_order::Resume>,
         route: RouteChannel,
         ctx: &Arc<AppContext>,
         name: &str,
-        deadline_ms: Option<u64>,
     ) -> Result<(), DecodedFrame> {
-        let deadline = keyed_open_deadline(&decoded, wait_deadline(&decoded, deadline_ms));
+        let deadline = keyed_wait_deadline(&decoded);
         // A resumed request can still see an opening store. Do not park it
         // again once its original budget has elapsed.
         if tokio::time::Instant::from_std(deadline) <= tokio::time::Instant::now() {
             return Err(decoded);
         }
-        self.wait_with_deadline(decoded, route, ctx, name.to_owned(), deadline, true)
+        self.wait_with_deadline(
+            (decoded, step_resume),
+            route,
+            ctx,
+            name.to_owned(),
+            deadline,
+            true,
+        )
     }
 
     /// Read a scoped worker route's saved confinement on a blocking thread
@@ -676,13 +684,13 @@ impl DatabaseWaits {
             .and_then(Value::as_str)
             .unwrap_or("tool.call")
             .to_owned();
-        let deadline = wait_deadline(&decoded, body.get("deadline_ms").and_then(Value::as_u64));
-        let open_deadline = if opening && tool_provider::keyed_route_frame(&decoded, routes) {
-            keyed_open_deadline(&decoded, deadline)
+        let deadline_ms = body.get("deadline_ms").and_then(Value::as_u64);
+        let deadline = if opening && tool_provider::keyed_route_frame(&decoded, routes) {
+            keyed_wait_deadline(&decoded)
         } else {
-            deadline
+            wait_deadline(&decoded, deadline_ms)
         };
-        if open_deadline <= Instant::now() {
+        if deadline <= Instant::now() {
             decoded.confinement = Some(remote_policy::CarriedConfinement::unavailable());
             return Err(decoded);
         }
@@ -703,15 +711,15 @@ impl DatabaseWaits {
             // Read the saved policy only after the open; the ledger checks
             // database readiness separately before durable admission.
             if opening {
-                ctx.wait_for_database_open(open_deadline).await;
+                ctx.wait_for_database_open(deadline).await;
                 if ctx.database_runtime_initializing() {
                     decoded.confinement = Some(remote_policy::CarriedConfinement::unavailable());
-                    return decoded;
+                    return (decoded, None);
                 }
             }
             if deadline <= Instant::now() {
                 decoded.confinement = Some(remote_policy::CarriedConfinement::unavailable());
-                return decoded;
+                return (decoded, None);
             }
             let read = tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
@@ -737,7 +745,7 @@ impl DatabaseWaits {
             })
             .unwrap_or_else(remote_policy::CarriedConfinement::unavailable);
             decoded.confinement = Some(read);
-            decoded
+            (decoded, None)
         });
         if let Some((old, _)) = self.pending.insert(key, (handle, admission)) {
             old.abort();
@@ -772,12 +780,12 @@ impl DatabaseWaits {
             // another synchronous open wait on an executor worker.
             deadline = deadline.min(decoded.phase_trace.received_at() + Duration::from_secs(2));
         }
-        self.wait_with_deadline(decoded, route, ctx, name, deadline, any_command)
+        self.wait_with_deadline((decoded, None), route, ctx, name, deadline, any_command)
     }
 
     fn wait_with_deadline(
         &mut self,
-        mut decoded: DecodedFrame,
+        (mut decoded, step_resume): Ready,
         route: RouteChannel,
         ctx: &Arc<AppContext>,
         name: String,
@@ -821,7 +829,7 @@ impl DatabaseWaits {
                     }
                 }
             }
-            decoded
+            (decoded, step_resume)
         });
         if let Some((old, _)) = self.pending.insert(key, (handle, admission)) {
             old.abort();
@@ -829,10 +837,15 @@ impl DatabaseWaits {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn next(&mut self) -> DecodedFrame {
+        self.next_with_step().await.0
+    }
+
+    pub(super) async fn next_with_step(&mut self) -> Ready {
         loop {
             match self.tasks.join_next_with_id().await {
-                Some(Ok((id, decoded))) => {
+                Some(Ok((id, (decoded, step_resume)))) => {
                     let key = (
                         route_key(decoded.frame.header.channel, decoded.frame.header.epoch),
                         decoded.frame.header.corr,
@@ -847,7 +860,7 @@ impl DatabaseWaits {
                         continue;
                     }
                     self.pending.remove(&key);
-                    return decoded;
+                    return (decoded, step_resume);
                 }
                 Some(Err(_)) => continue,
                 None => std::future::pending::<()>().await,
@@ -896,8 +909,15 @@ impl DatabaseWaits {
     }
 }
 
-fn keyed_open_deadline(decoded: &DecodedFrame, deadline: Instant) -> Instant {
-    deadline.min(decoded.phase_trace.received_at() + KEYED_OPEN_BUDGET)
+fn keyed_wait_deadline(decoded: &DecodedFrame) -> Instant {
+    // Keyed reads and writes both require durable admission. Honor the
+    // caller's deadline; use the bounded default only when none is supplied.
+    let received_at = decoded.phase_trace.received_at();
+    decoded
+        .body()
+        .ok()
+        .and_then(|body| queued_call::Deadline::from_envelope(received_at, body))
+        .map_or(received_at + WAIT_BUDGET, queued_call::Deadline::at)
 }
 
 fn wait_deadline(decoded: &DecodedFrame, deadline_ms: Option<u64>) -> Instant {

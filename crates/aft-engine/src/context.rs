@@ -1960,36 +1960,6 @@ impl App {
         )
     }
 
-    /// Peek through the resident handle if this process already owns the file.
-    /// Opening and closing another descriptor can release SQLite's process-wide
-    /// locks. Hold the App slot through the peek so another root cannot open
-    /// the file between checking for a handle and opening a read-only one.
-    pub fn database_schema_version(
-        &self,
-        path: &Path,
-        mode: crate::db::OpenMode,
-    ) -> Result<(Option<u32>, bool), crate::db::OpenError> {
-        let key = database_path_key(path);
-        let slot = lock_database_slot(&self.db, mode)?;
-        if let Some((existing_path, shared)) = slot.as_ref() {
-            if existing_path == &key {
-                let shared = Arc::clone(shared);
-                drop(slot);
-                let mut conn = if mode == crate::db::OpenMode::SingleAttempt {
-                    shared.try_lock().map_err(|_| database_connection_busy())?
-                } else {
-                    shared
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                };
-                return crate::db::schema_version_without_wait(&mut conn)
-                    .map(|version| (Some(version), true))
-                    .map_err(Into::into);
-            }
-        }
-        Ok((crate::db::peek_schema_version(path), false))
-    }
-
     pub fn set_db(&self, conn: Arc<DbMutex>) {
         crate::db::deferred_checkpoint::register_shared(&conn);
         *self.db.lock() = Some((PathBuf::new(), conn));
