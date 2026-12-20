@@ -211,6 +211,7 @@ impl PlainToolRun {
                         &identity_for_run.session,
                         &bare_name,
                         bind_trust.allows_bash_observation()
+                            && identity_for_run.allows_inline_bg_completions()
                             && !crate::context::confinement::active(),
                         agent_visible,
                     );
@@ -1796,7 +1797,8 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                         ctx,
                                         &identity_for_run.session,
                                         &bare_name_for_run,
-                                        bind_trust.allows_bash_observation(),
+                                        bind_trust.allows_bash_observation()
+                                            && identity_for_run.allows_inline_bg_completions(),
                                     );
                                 };
                                 let result = finish_tool_call_response(
