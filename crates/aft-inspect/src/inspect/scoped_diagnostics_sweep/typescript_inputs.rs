@@ -409,6 +409,43 @@ mod tests {
         assert!(bounded.snapshot(root, root).is_none());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn resolves_project_config_against_the_real_workspace_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let real = root.join("workspace");
+        let alias = root.join("workspace-alias");
+        let project = real.join("test");
+        fs::create_dir_all(&project).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        fs::write(
+            project.join("tsconfig.json"),
+            r#"{"include":["../generated/runtime.d.mts"]}"#,
+        )
+        .unwrap();
+        let original = probe().snapshot(&project, &real).unwrap();
+        assert_eq!(
+            probe().snapshot(&alias.join("test"), &alias),
+            Some(original),
+            "a workspace alias must not make its own config look out of bounds"
+        );
+        assert_eq!(probe().snapshot(&project, &alias), Some(original));
+
+        let generated = real.join("generated");
+        fs::create_dir(&generated).unwrap();
+        fs::write(generated.join("runtime.d.mts"), "").unwrap();
+        assert_ne!(
+            probe().snapshot(&alias.join("test"), &alias).unwrap(),
+            original
+        );
+
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(outside, real.join("escape")).unwrap();
+        assert!(probe().snapshot(&alias.join("escape"), &alias).is_none());
+    }
+
     #[test]
     fn recheck_tracks_missing_literal_sources_but_not_ordinary_source_edits() {
         let temp = tempfile::tempdir().unwrap();
