@@ -9,15 +9,27 @@ use crate::agent_data::ProjectRegistry;
 use crate::checkpoint::CheckpointStore;
 
 #[derive(Debug)]
-struct Registry(RwLock<ResolveReply>);
+struct Registry {
+    project: RwLock<ResolveReply>,
+    nested: RwLock<Option<(PathBuf, ResolveReply)>>,
+}
 
 impl ProjectRegistry for Registry {
-    fn resolve(&self, _: &Path) -> Result<ResolveReply, String> {
-        Ok(self.0.read().unwrap().clone())
+    fn resolve(&self, path: &Path) -> Result<ResolveReply, String> {
+        if let Some((_, reply)) = self
+            .nested
+            .read()
+            .unwrap()
+            .as_ref()
+            .filter(|(root, _)| path.starts_with(root))
+        {
+            return Ok(reply.clone());
+        }
+        Ok(self.project.read().unwrap().clone())
     }
 
     fn enumerate(&self) -> Result<EnumerateReply, String> {
-        let reply = self.0.read().unwrap();
+        let reply = self.project.read().unwrap();
         let Presence::Present(records) = &reply.root_records else {
             return Err("test registry has no root records".into());
         };
@@ -52,10 +64,10 @@ impl Fixture {
         let base = temp.path().canonicalize().unwrap();
         let root = base.join("benchmarks");
         fs::create_dir(&root).unwrap();
-        let registry = Arc::new(Registry(RwLock::new(Self::reply(
-            &root,
-            json!([root_record(&root)]),
-        ))));
+        let registry = Arc::new(Registry {
+            project: RwLock::new(Self::reply(&root, json!([root_record(&root)]))),
+            nested: RwLock::new(None),
+        });
         let stores = NativeStores {
             storage_root: base.join("storage"),
             registry: registry.clone(),
@@ -161,9 +173,9 @@ fn copy_keyless_root_restores_history_after_same_key_was_refused() {
     let f = Fixture::new();
     let path = f.root.join("edit.txt");
     f.seed(&path);
-    f.registry.0.write().unwrap().gone = true;
+    f.registry.project.write().unwrap().gone = true;
     f.assert_refused_without_writes(&f.root);
-    f.registry.0.write().unwrap().gone = false;
+    f.registry.project.write().unwrap().gone = false;
     f.assert_copied(&f.root, &path);
 }
 
@@ -176,7 +188,7 @@ fn copy_uses_the_matching_root_in_a_mixed_project() {
         let mut keyed_record = root_record(&other);
         keyed_record["rootKey"] = json!({"kind":"label","rootKey":"checkout"});
         keyed_record["identity"] = json!("unbound");
-        *f.registry.0.write().unwrap() =
+        *f.registry.project.write().unwrap() =
             Fixture::reply(&f.root, json!([root_record(&f.root), keyed_record]));
         let root = if keyed { &other } else { &f.root };
         let folder = root.join("nested");
@@ -194,7 +206,7 @@ fn keyless_copy_exports_keyed_siblings_but_drops_other_keyless_roots() {
     let keyless = f.root.with_file_name("other-keyless");
     let mut keyed_record = root_record(&keyed);
     keyed_record["rootKey"] = json!({"kind":"label","rootKey":"checkout"});
-    *f.registry.0.write().unwrap() = Fixture::reply(
+    *f.registry.project.write().unwrap() = Fixture::reply(
         &f.root,
         json!([root_record(&f.root), keyed_record, root_record(&keyless)]),
     );
@@ -251,18 +263,18 @@ fn copy_refuses_an_outside_folder_and_unusable_root_records() {
         let mut record = root_record(&f.root);
         record["rootKey"] = json!({"kind":"label","rootKey":"checkout"});
         record[field] = value;
-        *f.registry.0.write().unwrap() = Fixture::reply(&f.root, json!([record]));
+        *f.registry.project.write().unwrap() = Fixture::reply(&f.root, json!([record]));
         f.assert_refused_without_writes(&f.root);
     }
 
     let mut reply = Fixture::reply(&f.root, json!([root_record(&f.root)]));
     reply.project_id.clear();
-    *f.registry.0.write().unwrap() = reply;
+    *f.registry.project.write().unwrap() = reply;
     f.assert_refused_without_writes(&f.root);
 
     let mut reply = Fixture::reply(&f.root, json!([]));
     reply.root_records = Presence::Missing;
-    *f.registry.0.write().unwrap() = reply;
+    *f.registry.project.write().unwrap() = reply;
     f.assert_refused_without_writes(&f.root);
 }
 
@@ -315,9 +327,11 @@ mod local_restore {
         Checkpoint,
     }
 
-    fn assert_refused(restore: Restore, change_registry: impl FnOnce(&Fixture)) {
+    fn assert_refused(restore: Restore, change_registry: impl FnOnce(&Fixture, &Path)) {
         let f = Fixture::new();
-        let path = f.root.join("edit.txt");
+        let nested = f.root.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let path = nested.join("edit.txt");
         f.seed(&path);
         assert_eq!(
             f.copy(&f.root).unwrap(),
@@ -329,8 +343,8 @@ mod local_restore {
             }
         );
 
-        let original = f.registry.0.read().unwrap().clone();
-        change_registry(&f);
+        let original = f.registry.project.read().unwrap().clone();
+        change_registry(&f, &nested);
         let restore_target = || match restore {
             Restore::Undo => f
                 .undo(Harness::Runner)
@@ -353,7 +367,8 @@ mod local_restore {
             "expected the local root rejection, got {error:?}"
         );
 
-        *f.registry.0.write().unwrap() = original;
+        *f.registry.project.write().unwrap() = original;
+        *f.registry.nested.write().unwrap() = None;
         restore_target().unwrap();
         let expected = match restore {
             Restore::Undo => b"undo baseline".as_slice(),
@@ -362,20 +377,31 @@ mod local_restore {
         assert_eq!(fs::read(&path).unwrap(), expected);
     }
 
-    fn withdraw_approval(f: &Fixture) {
-        let mut reply = f.registry.0.write().unwrap();
+    fn withdraw_approval(f: &Fixture, _: &Path) {
+        let mut reply = f.registry.project.write().unwrap();
         let Presence::Present(records) = &mut reply.root_records else {
             unreachable!("fixture supplies a root record");
         };
         records[0].approval.state = cortexkit_project_identity::ApprovalState::Unapproved;
     }
 
-    fn mark_gone(f: &Fixture) {
-        f.registry.0.write().unwrap().gone = true;
+    fn mark_gone(f: &Fixture, _: &Path) {
+        f.registry.project.write().unwrap().gone = true;
     }
 
-    fn reassign_root(f: &Fixture) {
-        f.registry.0.write().unwrap().project_id = "pj-different-owner".into();
+    fn reassign_root(f: &Fixture, _: &Path) {
+        f.registry.project.write().unwrap().project_id = "pj-different-owner".into();
+    }
+
+    fn claim_nested_for_another_project(f: &Fixture, nested: &Path) {
+        let mut reply = Fixture::reply(nested, json!([root_record(nested)]));
+        reply.project_id = "pj-nested-owner".into();
+        *f.registry.nested.write().unwrap() = Some((nested.to_path_buf(), reply));
+    }
+
+    fn register_nested_in_same_project(f: &Fixture, nested: &Path) {
+        let reply = Fixture::reply(nested, json!([root_record(&f.root), root_record(nested)]));
+        *f.registry.nested.write().unwrap() = Some((nested.to_path_buf(), reply));
     }
 
     #[test]
@@ -406,5 +432,25 @@ mod local_restore {
     #[test]
     fn checkpoint_refuses_reassigned_root() {
         assert_refused(Restore::Checkpoint, reassign_root);
+    }
+
+    #[test]
+    fn undo_refuses_nested_root_claimed_by_another_project() {
+        assert_refused(Restore::Undo, claim_nested_for_another_project);
+    }
+
+    #[test]
+    fn checkpoint_refuses_nested_root_claimed_by_another_project() {
+        assert_refused(Restore::Checkpoint, claim_nested_for_another_project);
+    }
+
+    #[test]
+    fn undo_refuses_nested_root_registered_in_same_project() {
+        assert_refused(Restore::Undo, register_nested_in_same_project);
+    }
+
+    #[test]
+    fn checkpoint_refuses_nested_root_registered_in_same_project() {
+        assert_refused(Restore::Checkpoint, register_nested_in_same_project);
     }
 }
