@@ -91,6 +91,11 @@ pub fn queue_owner_detail(holder: Uuid) -> String {
 #[cfg_attr(not(unix), allow(dead_code))]
 pub const SIGNER_REFUSAL_VECTOR: &str = r#"{"bundle_bytes":0,"job_id":"01a16152-22ae-71e6-9735-1905454c9804","outcome":{"reason":"runner_authentication_failed","type":"refused_before_start"},"queue_wait_ms":0,"ran":"none","refusal_detail":"runner_sign_unavailable","retry_after_ms":2000,"tree_hash":null,"type":"terminal","wall_ms":0,"workspace_changes":null}"#;
 
+pub const UPLOAD_CANCEL_JOB_ID: &str = "01a29138-0ede-762a-b763-75a4c630ee72";
+
+/// The terminal emitted by Remote Builds when cancellation beats its Run request.
+const UPLOAD_CANCEL_TERMINAL: &[u8] = br#"{"type":"terminal","job_id":"01a29138-0ede-762a-b763-75a4c630ee72","outcome":{"type":"cancelled"},"refusal_detail":"cancelled before the Run was sent","wall_ms":0,"queue_wait_ms":0,"bundle_bytes":0,"ran":"none","tree_hash":null,"workspace_changes":null}"#;
+
 /// [`SIGNER_REFUSAL_VECTOR`] with another refusal detail and retry hint. The
 /// runner omits the hint field (it never sends null) when it gives none.
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -116,6 +121,14 @@ pub enum AdmissionCancel {
     Confirm,
     ReceiptOnly,
     Refuse,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Clone, Copy)]
+pub enum UploadCancel {
+    LiveAndReplay,
+    ReplayOnly,
+    ReceiptOnly,
 }
 
 // Several scenarios are constructed only by Unix remote-bash tests, but
@@ -156,6 +169,7 @@ pub enum Script {
         terminal: fn() -> TerminalRecord,
         stderr: &'static str,
     },
+    UploadCancel(UploadCancel),
     CancelTerminalGap,
     CancelRefused,
     MissingTerminal,
@@ -512,6 +526,7 @@ async fn daemon_with_options(
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut producers = Vec::new();
             let mut cancelled = false;
+            let mut upload_stream = None;
             let mut competing_start = None;
             let placement_cancelled = Arc::new(tokio::sync::Notify::new());
             let mut route_epoch = 0;
@@ -531,7 +546,7 @@ async fn daemon_with_options(
                 let body: Value = serde_json::from_slice(&frame.body).unwrap_or(Value::Null);
                 server_log.lock().unwrap().push((header, body.clone()));
                 server_requests.notify_one();
-                let reply = |ty, value: Value| {
+                let raw_reply = |ty, bytes| {
                     Frame::build_with_version(
                         header.ver,
                         ty,
@@ -539,10 +554,11 @@ async fn daemon_with_options(
                         header.channel,
                         header.epoch,
                         header.corr,
-                        serde_json::to_vec(&value).unwrap(),
+                        bytes,
                     )
                     .unwrap()
                 };
+                let reply = |ty, value: Value| raw_reply(ty, serde_json::to_vec(&value).unwrap());
                 let mut replies = Vec::new();
                 match header.ty {
                 FrameType::Hello => replies.push(reply(FrameType::HelloAck, serde_json::to_value(ModuleHelloAckBody {
@@ -728,6 +744,26 @@ async fn daemon_with_options(
                                     }
                                 }));
                             }
+                        }
+                        "exec.run" if matches!(script, Script::UploadCancel(_)) => {
+                            let Script::UploadCancel(delivery) = script else { unreachable!() };
+                            assert_eq!(body["params"]["progress"], true);
+                            let progress = Progress::new(ProgressPhase::Upload, 0, None)
+                                .unwrap().with_job_id(UPLOAD_CANCEL_JOB_ID.parse().unwrap());
+                            replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Progress(progress)).unwrap()));
+                            // Hold the upload open without Accepted until exec.cancel.
+                            let terminal = matches!(delivery, UploadCancel::LiveAndReplay)
+                                .then(|| raw_reply(FrameType::StreamData, UPLOAD_CANCEL_TERMINAL.to_vec()));
+                            upload_stream = Some((terminal, raw_reply(FrameType::StreamEnd, vec![])));
+                        }
+                        "exec.attach" if matches!(script, Script::UploadCancel(_)) => {
+                            let Script::UploadCancel(delivery) = script else { unreachable!() };
+                            assert!(cancelled, "proof is available only after exec.cancel");
+                            assert_eq!(body["params"]["job_id"], UPLOAD_CANCEL_JOB_ID);
+                            if !matches!(delivery, UploadCancel::ReceiptOnly) {
+                                replies.push(raw_reply(FrameType::StreamData, UPLOAD_CANCEL_TERMINAL.to_vec()));
+                            }
+                            replies.push(raw_reply(FrameType::StreamEnd, vec![]));
                         }
                         "exec.run" | "exec.attach" if matches!(script, Script::CancelTerminalGap) => {
                             if body["method"] == "exec.run" {
@@ -1173,7 +1209,17 @@ async fn daemon_with_options(
                             }
                         },
                         "exec.cancel" if matches!(script, Script::CancelRefused | Script::GatedAdmissionBackstop { cancel: AdmissionCancel::Refuse, .. }) => replies.push(reply(FrameType::Error, json!({"code":"cancel_refused","message":"runner unavailable"}))),
-                        "exec.cancel" => {
+                         "exec.cancel" if matches!(script, Script::UploadCancel(_)) => {
+                             assert_eq!(body["params"]["job_id"], UPLOAD_CANCEL_JOB_ID);
+                             cancelled = true;
+                             if let Some((terminal, end)) = upload_stream.take() {
+                                 replies.extend(terminal);
+                                 replies.push(end);
+                             }
+                             let receipt = CancelReply::new(UPLOAD_CANCEL_JOB_ID.parse().unwrap());
+                             replies.push(reply(FrameType::Response, serde_json::to_value(receipt).unwrap()));
+                         },
+                         "exec.cancel" => {
                              if matches!(script, Script::GatedAdmissionBackstop { cancel: AdmissionCancel::Confirm, .. } | Script::WindowsCancelOriginal { .. }) {
                                  placement_cancelled.notify_one();
                             }
