@@ -305,8 +305,8 @@ impl WaitLog {
                                 bash.mode,
                                 if bash.remote { "remote" } else { "local" },
                                 bash.return_paths,
-                                entry.entry_phase.unwrap().label(),
-                                entry.tool.bash_phase().unwrap().label()
+                                entry.entry_phase.map_or("unknown", BashPhase::label),
+                                entry.tool.bash_phase().map_or("unknown", BashPhase::label)
                             );
                         }
                         if let Some(gate) = entry.gate {
