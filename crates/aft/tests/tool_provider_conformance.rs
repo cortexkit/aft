@@ -36,6 +36,8 @@ use tokio::{
 
 #[path = "helpers/aft_binary.rs"]
 mod aft_binary;
+#[path = "tool_provider_conformance/harness_matrix.rs"]
+mod harness_matrix;
 #[path = "tool_provider_conformance/legacy_catalog.rs"]
 mod legacy_catalog;
 #[path = "tool_provider_conformance/legacy_text.rs"]
@@ -43,6 +45,8 @@ mod legacy_text;
 #[cfg(all(unix, feature = "test-hooks"))]
 #[path = "tool_provider_conformance/reply_custody.rs"]
 mod reply_custody;
+#[path = "tool_provider_conformance/runner_added_legacy.rs"]
+mod runner_added_legacy;
 #[path = "tool_provider_conformance/stop_session.rs"]
 mod stop_session;
 #[path = "tool_provider_conformance/text_override.rs"]
@@ -63,18 +67,26 @@ fn legacy_fixtures() -> Value {
 
 /// PowerShell is optional and `status` is no longer an agent tool. Each
 /// remaining row is the archived starting point for the exact reply comparison.
+/// Rows for [`RUNNER_ADDED_TOOLS`] come from the fixture's separate
+/// `runner_added` section.
 fn legacy_rows_for_catalog<'a>(
     fixtures: &'a Value,
     preset: &str,
     tools: &BTreeSet<String>,
 ) -> Vec<&'a Value> {
-    let rows = fixtures["presets"][preset].as_array().unwrap();
+    let added = fixtures["runner_added"]["presets"][preset].as_array();
+    let rows: Vec<&Value> = fixtures["presets"][preset]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(added.into_iter().flatten())
+        .collect();
     let powershell = tools.contains("powershell");
     assert!(
         !powershell || rows.iter().any(|row| row["tool"] == "powershell"),
         "live {preset} catalog advertises powershell, but no pre-flip powershell baseline is available"
     );
-    rows.iter()
+    rows.into_iter()
         .filter(|row| row["tool"] != "status" && (row["tool"] != "powershell" || powershell))
         .map(|row| {
             // Windows reports a directory write as ERROR_ACCESS_DENIED rather
@@ -381,6 +393,13 @@ fn legacy_mismatch_diagnostic_names_pointer_and_bounds_both_values() {
     assert!(!diagnostic.contains(&"λ".repeat(401)));
     assert!(legacy_mismatch_diagnostic(&expected, &expected).is_none());
 }
+
+/// Tools runners serve since runner sessions stopped applying `disabled_tools`.
+/// The pre-flip oracle never recorded them: the old runner had `outline`
+/// disabled by this harness's project config and `delete` and `move` by
+/// default. Their legacy replies live in the fixture's `runner_added`
+/// section, captured by `runner_added_legacy::capture_runner_added_legacy_replies`.
+const RUNNER_ADDED_TOOLS: &[&str] = &["delete", "move", "outline"];
 
 /// Schema-valid calls that either read state or fail before mutating it.
 fn result_probes() -> Vec<CallSpec> {
@@ -812,7 +831,19 @@ fn prepare_provider_project(root: &Path) -> Result<(), HarnessError> {
         ))
     })?;
     let config = directory.join("aft.jsonc");
-    std::fs::write(&config, serde_json::to_vec(&json!({"disabled_tools": ["aft_outline"], "indexes": {"callgraph": false, "trigram": false, "semantic": false}})).unwrap()).map_err(|error| HarnessError::new(format!("writing provider config {}: {error}", config.display())))?;
+    std::fs::write(
+        &config,
+        serde_json::to_vec(
+            &json!({"indexes": {"callgraph": false, "trigram": false, "semantic": false}}),
+        )
+        .unwrap(),
+    )
+    .map_err(|error| {
+        HarnessError::new(format!(
+            "writing provider config {}: {error}",
+            config.display()
+        ))
+    })?;
     Ok(())
 }
 
@@ -941,7 +972,7 @@ fn provider_project_setup_accepts_absent_and_canonical_roots() {
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(config["disabled_tools"], json!(["aft_outline"]));
+    assert!(config.get("disabled_tools").is_none());
     assert_eq!(config["indexes"]["callgraph"], false);
     assert!(canonical.join("project").join(".cortexkit").is_dir());
 }
@@ -3709,7 +3740,6 @@ impl ToolProviderSubject for Subject {
     /// shell tool, so it declares none of them and has no mode probe.
     fn capabilities(&self) -> BTreeSet<Capability> {
         let mut declared = BTreeSet::from([
-            Capability::DisableTool,
             Capability::CallKey,
             Capability::SchemaPin,
             Capability::SystemText,
@@ -3967,7 +3997,9 @@ impl ToolProviderSubject for Subject {
         })
     }
     fn disabled_tool(&self) -> Option<String> {
-        Some("outline".into())
+        // Runner routes never apply `disabled_tools`, so this subject, which
+        // binds as a runner, has no tool it can disable.
+        None
     }
     /// A keyed `bash` call that writes `marker`. On the runner's scoped
     /// (Untrusted, elicitation-capable) routes AFT holds it behind a
@@ -4779,119 +4811,6 @@ async fn catalog_reply(route: &Route, request: Value) -> Value {
         ObservedFrame::Response(reply) => reply.clone(),
         other => panic!("catalog refused: {other:?}"),
     }
-}
-
-#[tokio::test]
-async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("state");
-    let process = Subject::head().spawn(&state).await.unwrap();
-    std::fs::create_dir_all(state.join("config/cortexkit")).unwrap();
-    std::fs::write(state.join("config/cortexkit/aft.jsonc"), serde_json::to_vec(&json!({"disabled_tools": [], "harnesses": {"runner": {"disabled_tools": ["aft_outline"]}, "opencode": {"disabled_tools": ["aft_search"]}}})).unwrap()).unwrap();
-    let p1 = state.join("project");
-    let p2 = state.join("project2");
-    std::fs::create_dir_all(p2.join(".cortexkit")).unwrap();
-    let project_config = |disabled: Vec<&str>| {
-        serde_json::to_vec(&json!({"disabled_tools": disabled, "indexes": {"callgraph": false, "trigram": false, "semantic": false}})).unwrap()
-    };
-    std::fs::write(p1.join(".cortexkit/aft.jsonc"), project_config(vec![])).unwrap();
-    std::fs::write(
-        p2.join(".cortexkit/aft.jsonc"),
-        project_config(vec!["aft_inspect"]),
-    )
-    .unwrap();
-    let fixtures: Value =
-        serde_json::from_str(include_str!("fixtures/tool_provider_catalog.json")).unwrap();
-    let platform = catalog_platform::CatalogPlatform::native();
-    let check_reply = |fixture: &str, reply: &Value| {
-        let available = reply["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tool| tool["name"] == "powershell");
-        let name = format!("{fixture}{}", if available { "_pwsh" } else { "_no_pwsh" });
-        let linux = &fixtures
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["name"] == name)
-            .unwrap()["reply"];
-        let expected = platform.expected(&name, linux);
-        assert!(
-            serde_json::to_vec(reply).unwrap() == serde_json::to_vec(&expected).unwrap(),
-            "{}/{name} full bytes differ",
-            std::env::consts::OS
-        );
-    };
-    let request = json!({"system_text":{"preset":"broca","params":{"worker":false}}});
-    let mut routes = vec![];
-    for (root, harness, fixture) in [
-        (&p1, "runner", "p1_runner"),
-        (&p1, "opencode", "p1_opencode"),
-        (&p2, "runner", "p2_runner"),
-        (&p2, "opencode", "p2_opencode"),
-    ] {
-        let route = bind_route(&process, root, harness, fixture).await.unwrap();
-        let reply = catalog_reply(&route, request.clone()).await;
-        check_reply(fixture, &reply);
-        routes.push((route, reply));
-    }
-    std::fs::write(
-        p1.join(".cortexkit/aft.jsonc"),
-        project_config(vec!["aft_zoom"]),
-    )
-    .unwrap();
-    for (route, reply) in &routes {
-        assert_eq!(&catalog_reply(route, request.clone()).await, reply);
-    }
-    for (harness, fixture) in [
-        ("runner", "p1_runner_rebound"),
-        ("opencode", "p1_opencode_rebound"),
-    ] {
-        let route = bind_route(&process, &p1, harness, fixture).await.unwrap();
-        let reply = catalog_reply(&route, request.clone()).await;
-        check_reply(fixture, &reply);
-    }
-    for (route, reply) in &routes {
-        assert_eq!(&catalog_reply(route, request.clone()).await, reply);
-    }
-    std::fs::write(p1.join(".cortexkit/aft.jsonc"), project_config(vec![])).unwrap();
-    let restored = bind_route(&process, &p1, "runner", "restored")
-        .await
-        .unwrap();
-    assert_eq!(catalog_reply(&restored, request.clone()).await, routes[0].1);
-    drop(routes);
-    drop(restored);
-    drop(process);
-    let restarted = Subject::head().restart(&state).await.unwrap();
-    std::fs::write(p1.join(".cortexkit/aft.jsonc"), project_config(vec![])).unwrap();
-    let route = bind_route(&restarted, &p1, "runner", "restart")
-        .await
-        .unwrap();
-    let reply = catalog_reply(&route, request).await;
-    check_reply("p1_runner", &reply);
-    assert!(
-        bind_route(&restarted, &p1, "not-a-harness", "unsupported-harness")
-            .await
-            .is_err()
-    );
-    // A tool-provider version AFT does not serve refuses the bind and names
-    // the versions it does serve, instead of falling back to a legacy route.
-    let refused = bind_route_declaring(
-        &restarted,
-        &p1,
-        "runner",
-        "unsupported-version",
-        Some(BTreeMap::from([("tool-provider".into(), "v2".into())])),
-    )
-    .await
-    .err()
-    .expect("an unserved tool-provider version refuses the bind")
-    .to_string();
-    assert!(
-        refused.contains("unsupported_role_version") && refused.contains("[\"v1\"]"),
-        "{refused}"
-    );
 }
 
 #[tokio::test]
