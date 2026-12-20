@@ -1000,19 +1000,27 @@ fn cargo_test_total_line(lines: &[&str], successes: &[bool]) -> Option<String> {
             None => {}
         }
     }
-    let cut_off_binaries = open_starts.len();
-
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut ignored = 0usize;
     let mut binaries = 0usize;
+    let mut cut_off_binaries = 0usize;
     let mut unparsed_binaries = 0usize;
     let mut result_binaries = std::collections::HashSet::new();
 
-    // Scan backwards so only runs with a later verdict can enclose this one.
-    // An unmatched start is not enough to prove that a verdict was nested.
+    // Scan backwards: the earliest start paired with a later verdict tells us
+    // whether a start or result is inside a finished run. Cargo runs its test
+    // binaries sequentially, so an unmatched start inside one is a helper.
+    let mut unmatched_starts = open_starts
+        .into_iter()
+        .rev()
+        .map(|(_, index, _)| index)
+        .peekable();
     let mut earliest_later_start = lines.len();
     for (index, start, counts) in verdicts.into_iter().rev() {
+        while let Some(unmatched_index) = unmatched_starts.next_if(|&start| start > index) {
+            cut_off_binaries += usize::from(unmatched_index < earliest_later_start);
+        }
         // Check pairing before nested filtering: a nested result still needs
         // its own start, even though its counts are not summed separately.
         let Some((start_index, binary)) = start else {
@@ -1041,6 +1049,9 @@ fn cargo_test_total_line(lines: &[&str], successes: &[bool]) -> Option<String> {
             _ => unparsed_binaries += 1,
         }
     }
+    cut_off_binaries += unmatched_starts
+        .filter(|&index| index < earliest_later_start)
+        .count();
 
     if binaries == 0 || binaries + cut_off_binaries < 2 {
         return None;
