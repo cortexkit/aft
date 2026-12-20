@@ -1472,9 +1472,14 @@ mod tests {
                 cap_completion_output(&input, exit_ok),
                 cap_head_tail(&input, threshold, head, tail)
             );
+            let marked_budget = if exit_ok {
+                threshold + marker.len() + 1
+            } else {
+                threshold
+            };
             assert_eq!(
                 cap_completion_output_with_marker(&input, marker, exit_ok),
-                cap_head_tail_with_marker(&input, threshold, head, tail, marker)
+                cap_head_tail_with_marker(&input, marked_budget, head, tail, marker)
             );
         }
     }
