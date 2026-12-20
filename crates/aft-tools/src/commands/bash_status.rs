@@ -383,6 +383,17 @@ pub fn handle_with_observation_only(
                         }
                     }
                 }
+                if snapshot.bash_output_list_envelope.is_some()
+                    && (data["output_page_text"].is_string()
+                        || data["stderr_page_text"].is_string())
+                {
+                    // The compressed preview counts lines from the whole task;
+                    // a page reports its own raw-byte range and continuation.
+                    let data = data.as_object_mut().expect("status snapshot is an object");
+                    data.remove("bash_output_list_envelope");
+                    data.remove("output_preview");
+                    data.remove("output_truncated");
+                }
                 pages.finish(&mut snapshot, same_session);
                 let mut response = Response::success(&req.id, data);
                 if structured_output && !in_flight {
