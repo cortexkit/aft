@@ -778,6 +778,15 @@ impl Attaching {
         frame: DecodedFrame,
         waits: &mut persistence::DatabaseWaits,
     ) {
+        self.admit_with_step_and_database_wait(frame, None, waits);
+    }
+
+    fn admit_with_step_and_database_wait(
+        &self,
+        frame: DecodedFrame,
+        step_resume: Option<step_order::Resume>,
+        waits: &mut persistence::DatabaseWaits,
+    ) {
         assert!(self
             .edge
             .defer_after_step(
@@ -787,12 +796,43 @@ impl Attaching {
                 &self.writer,
                 &self.metrics,
                 LedgerPrerequisites {
-                    step_resume: None,
+                    step_resume,
                     database_waits: Some(waits),
                 },
             )
             .is_ok());
     }
+}
+
+#[tokio::test]
+async fn keyed_read_resumed_step_waits_for_database() {
+    use cortexkit_role_tool_provider::call::{step_body, CallStep};
+
+    let mut call = ledger_edge_fixture("resumed-read-during-open");
+    let body = step_body(
+        keyed_read(7, &call.key.call_key).body().unwrap().clone(),
+        &CallStep::new("msg", 0, vec![], vec![]),
+    )
+    .unwrap();
+    let mut waits = persistence::DatabaseWaits::default();
+    call.admit_with_database_wait(request(7, &body), &mut waits);
+    let resumed = tokio::time::timeout(
+        Duration::from_secs(2),
+        call.metrics.step_order.next_dispatch(),
+    )
+    .await
+    .expect("the keyed read must return from its step check");
+    assert!(matches!(resumed.resume, step_order::Resume::Allowed));
+
+    call.ctx.mark_database_runtime_initializing_for_test();
+    call.admit_with_step_and_database_wait(resumed.frame, Some(resumed.resume), &mut waits);
+    assert!(
+        !waits.is_empty(),
+        "the resumed keyed read must park while persistence opens"
+    );
+    assert!(row(&call.ctx, &call.key).is_none());
+    assert!(call.ready.try_recv().is_err());
+    assert!(call.replies.try_recv().is_err());
 }
 
 #[tokio::test]
