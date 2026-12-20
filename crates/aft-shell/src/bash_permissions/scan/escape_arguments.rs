@@ -122,6 +122,10 @@ pub(super) struct Placements<'tree> {
     /// command in a function body runs where the function is called, and
     /// the call itself counts as such a change, so the body is left out.
     unfollowed: Vec<Node<'tree>>,
+    /// The nodes bash runs in a child process (see
+    /// `tracked_cwd::child_shells`); a folder change inside one moves only
+    /// that child.
+    child_shells: std::collections::HashSet<usize>,
     start: Option<PathBuf>,
 }
 
@@ -193,6 +197,7 @@ impl<'tree> Placements<'tree> {
         Self {
             by_range,
             unfollowed,
+            child_shells: super::super::tracked_cwd::child_shells(root),
             start: cwd.map(Path::to_owned),
         }
     }
@@ -218,7 +223,7 @@ impl<'tree> Placements<'tree> {
             && self
                 .unfollowed
                 .iter()
-                .any(|&change| may_run_before(change, node));
+                .any(|&change| may_run_before(change, node, &self.child_shells));
         for folder in &placement.known {
             collect(Some(folder));
         }
@@ -349,12 +354,30 @@ pub(super) fn recover_unreadable_arguments<'tree>(
     }
 }
 
-/// Whether `change` can run before `command`: it comes earlier on the line,
-/// or both sit in the same loop, whose next pass runs `change` first. A
-/// command in a function body runs wherever the function is called, so any
-/// change on the line may come first.
-fn may_run_before(change: Node<'_>, command: Node<'_>) -> bool {
+/// Whether `change` can run before `command` in the shell that runs
+/// `command`. A change inside a child shell (a subshell, a command or process
+/// substitution, a pipeline stage including the last one, a job started with
+/// `&`) moves only that child, so it counts only for commands inside the same
+/// child. Then: it comes earlier on the line, or both sit in the same loop,
+/// whose next pass runs `change` first. A command in a function body runs
+/// wherever the function is called, so any change in its shell may come
+/// first.
+fn may_run_before(
+    change: Node<'_>,
+    command: Node<'_>,
+    child_shells: &std::collections::HashSet<usize>,
+) -> bool {
     const LOOPS: &[&str] = &["for_statement", "c_style_for_statement", "while_statement"];
+    let holds = |outer: Node<'_>| {
+        outer.start_byte() <= command.start_byte() && command.end_byte() <= outer.end_byte()
+    };
+    let mut shell = Some(change);
+    while let Some(node) = shell {
+        if child_shells.contains(&node.id()) && !holds(node) {
+            return false;
+        }
+        shell = node.parent();
+    }
     if inside(command, &["function_definition"]) {
         return true;
     }
@@ -363,10 +386,7 @@ fn may_run_before(change: Node<'_>, command: Node<'_>) -> bool {
     }
     let mut ancestor = change.parent();
     while let Some(node) = ancestor {
-        if LOOPS.contains(&node.kind())
-            && node.start_byte() <= command.start_byte()
-            && command.end_byte() <= node.end_byte()
-        {
+        if LOOPS.contains(&node.kind()) && holds(node) {
             return true;
         }
         ancestor = node.parent();

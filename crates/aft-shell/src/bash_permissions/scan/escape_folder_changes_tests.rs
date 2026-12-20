@@ -313,3 +313,51 @@ fn bash_escape_relative_operands_after_a_function_call_are_unplaced() {
         report.targets
     );
 }
+
+/// A folder change inside a child shell moves only that child. It does not
+/// make a later command of the parent shell unplaced, but still counts for a
+/// command after it inside the same child.
+#[cfg(unix)]
+#[test]
+fn bash_escape_folder_changes_in_child_shells_stay_there() {
+    let f = fixture();
+    let readme = f.root.join("README.md");
+    for command in [
+        r#"(cd "$DIR"); for x in a b; do head README.md; cd .; done"#,
+        r#"echo $(cd "$DIR"); for x in a b; do head README.md; cd .; done"#,
+        r#"cd "$DIR" | cat; for x in a b; do head README.md; cd .; done"#,
+        // Bash runs the last pipeline stage in a child too (`lastpipe` is
+        // off when the shell is not interactive).
+        r#"true | cd "$DIR"; for x in a b; do head README.md; cd .; done"#,
+    ] {
+        let report = bash_report(&f, command, false);
+        assert!(!report.unplaced_relative, "{command}: {:?}", report.targets);
+        assert!(
+            names(&report.targets, &readme),
+            "{command}: {:?}",
+            report.targets
+        );
+    }
+    // Inside the same child, or from the parent into a later child, the
+    // change still counts. After `cd "$DIR"` the walker guesses the folders
+    // the shell may be in, so the operand is checked there; after a call of
+    // the line's own function it has no guess, so the operand is unplaced.
+    for command in [
+        r#"(cd "$DIR"; head README.md)"#,
+        r#"cd "$DIR"; (head README.md)"#,
+    ] {
+        let report = bash_report(&f, command, false);
+        assert!(
+            report.unplaced_relative || names(&report.targets, &readme),
+            "{command}: {:?}",
+            report.targets
+        );
+    }
+    for command in [
+        r#"f() { cd "$DIR"; }; (f; head README.md)"#,
+        r#"f() { cd "$DIR"; }; f; (head README.md)"#,
+    ] {
+        let report = bash_report(&f, command, false);
+        assert!(report.unplaced_relative, "{command}: {:?}", report.targets);
+    }
+}

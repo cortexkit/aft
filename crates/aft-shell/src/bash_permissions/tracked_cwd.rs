@@ -422,7 +422,7 @@ fn flatten<'tree>(node: Node<'tree>, links: &mut Vec<Link<'tree>>) {
 /// The nodes bash runs in a child process, by id: subshells, command and
 /// process substitutions, each stage of a pipeline, and each job started
 /// with `&`.
-fn child_shells(root: Node<'_>) -> HashSet<usize> {
+pub(super) fn child_shells(root: Node<'_>) -> HashSet<usize> {
     child_processes(root, true)
 }
 
