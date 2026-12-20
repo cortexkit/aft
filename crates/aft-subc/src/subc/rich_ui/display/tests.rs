@@ -11,6 +11,8 @@ mod read_side_cost;
 #[cfg(unix)]
 #[path = "tests/read_side_samples.rs"]
 mod read_side_samples;
+#[path = "tests/writer_route.rs"]
+mod writer_route;
 
 #[test]
 fn display_read_with_no_discovered_server_returns_module_warming() {

@@ -1105,12 +1105,10 @@ pub(crate) fn start(connection_file: &Path, app: &Arc<crate::context::App>, stor
 }
 
 async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Receiver<()>) {
-    use subc_client_rs::{CallOptions, CloseRouteOptions, ConsumerOptions};
-    use subc_protocol::BindIdentity;
+    use subc_client_rs::ConsumerOptions;
     let writer = SENDER.get().expect("display writer started");
     let mut consumer = None;
-    let mut presence = aft_base::protocol::catalog_presence::CatalogPresence::default();
-    let mut catalog_epoch = None;
+    let mut provider = DisplayProvider::default();
     while let Some(entry) = next_display_entry(&writer.outbox, &mut receiver).await {
         if consumer.is_none() {
             let options = ConsumerOptions {
@@ -1124,109 +1122,10 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
                 Err(_) => count(WriterConnect),
             }
         }
-        let mut retry = true;
-        if let Some(client) = consumer.as_ref() {
-            // Present display providers may still be warming. Resolve
-            // again for every attempt, even when a prior route was usable.
-            let epoch_before_list = client.current_epoch();
-            let module_id = match client.catalog_list().await {
-                Ok(mut catalog) => {
-                    let epoch = Some(client.current_epoch());
-                    if catalog_epoch != epoch {
-                        presence = Default::default();
-                        catalog_epoch = epoch;
-                    }
-                    if epoch == Some(epoch_before_list) {
-                        presence.update(&mut catalog.modules);
-                    }
-                    let display = declared_display(&catalog.modules);
-                    if display.is_none() {
-                        let present =
-                            crate::late_result_bus::display::display_claimants(&catalog.modules)
-                                .next()
-                                .is_some();
-                        count(if present {
-                            WriterAmbiguousDisplay
-                        } else {
-                            WriterNoDisplay
-                        });
-                    }
-                    display
-                }
-                Err(_) => {
-                    presence = Default::default();
-                    count(WriterCatalog);
-                    None
-                }
-            };
-            if let Some(module_id) = module_id {
-                match client
-                    .open_route(
-                        subc_protocol::RouteTarget::ToolProvider { module_id },
-                        BindIdentity::new("aft", "tool-display"),
-                        CallOptions::default(),
-                    )
-                    .await
-                {
-                    Ok(route) => {
-                        let description = client
-                            .request(
-                                &route,
-                                br#"{"name":"role.describe","arguments":{}}"#.to_vec(),
-                                CallOptions::default(),
-                            )
-                            .await;
-                        let limits = match description {
-                            Ok(bytes) => display_limits(&bytes),
-                            Err(_) => {
-                                count(WriterDescribe);
-                                None
-                            }
-                        };
-                        if let Some(limits) = limits {
-                            *writer.limits.lock() = limits.clone();
-                            // An admitted body cannot be rebuilt for a smaller store.
-                            // Lose that optional kind rather than change its first bytes.
-                            if entry.body.len() as u64 <= limits.max_bytes(&entry.kind).unwrap_or(0)
-                            {
-                                match client
-                                    .request(&route, entry.frame.clone(), CallOptions::default())
-                                    .await
-                                    .map_err(aft_base::protocol::preserve_module_call_error)
-                                {
-                                    Ok(bytes) => {
-                                        retry = retry_reply(&bytes);
-                                    }
-                                    Err(subc_client_rs::CallError::Module(error)) => {
-                                        retry = error.code == "module_warming";
-                                        count(if retry {
-                                            WriterModuleWarming
-                                        } else {
-                                            WriterModuleRefused
-                                        });
-                                    }
-                                    Err(_) => count(WriterRequest),
-                                }
-                            } else {
-                                count(WriterTooLarge);
-                                retry = false;
-                            }
-                        }
-                        if client
-                            .close_handle(&route, CloseRouteOptions::default())
-                            .await
-                            .is_err()
-                        {
-                            count(WriterCloseRoute);
-                        }
-                    }
-                    Err(error) => {
-                        count(WriterOpenRoute);
-                        diagnostics::route_open(&error);
-                    }
-                }
-            }
-        }
+        let retry = match consumer.as_ref() {
+            Some(client) => provider.send(client, &writer.limits, &entry).await,
+            None => true,
+        };
         if retry {
             writer.outbox.lock().retry(entry, Instant::now());
         } else {
@@ -1236,6 +1135,125 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
                 .reads
                 .push_finished(&entry.record_id, Instant::now());
         }
+    }
+}
+
+#[derive(Default)]
+struct DisplayProvider {
+    presence: aft_base::protocol::catalog_presence::CatalogPresence,
+    catalog_epoch: Option<u64>,
+}
+
+impl DisplayProvider {
+    async fn send(
+        &mut self,
+        client: &subc_client_rs::SubcConsumer,
+        writer_limits: &parking_lot::Mutex<cortexkit_role_tool_display::DisplayLimits>,
+        entry: &outbox::Entry,
+    ) -> bool {
+        use subc_client_rs::{CallOptions, CloseRouteOptions};
+        use subc_protocol::BindIdentity;
+        let mut retry = true;
+        // Present display providers may still be warming. Resolve
+        // again for every attempt, even when a prior route was usable.
+        let epoch_before_list = client.current_epoch();
+        let module_id = match client.catalog_list().await {
+            Ok(mut catalog) => {
+                let epoch = Some(client.current_epoch());
+                if self.catalog_epoch != epoch {
+                    self.presence = Default::default();
+                    self.catalog_epoch = epoch;
+                }
+                if epoch == Some(epoch_before_list) {
+                    self.presence.update(&mut catalog.modules);
+                }
+                let display = declared_display(&catalog.modules);
+                if display.is_none() {
+                    let present =
+                        crate::late_result_bus::display::display_claimants(&catalog.modules)
+                            .next()
+                            .is_some();
+                    count(if present {
+                        WriterAmbiguousDisplay
+                    } else {
+                        WriterNoDisplay
+                    });
+                }
+                display
+            }
+            Err(_) => {
+                self.presence = Default::default();
+                count(WriterCatalog);
+                None
+            }
+        };
+        if let Some(module_id) = module_id {
+            match client
+                .open_route(
+                    subc_protocol::RouteTarget::ToolProvider { module_id },
+                    BindIdentity::new("aft", "tool-display"),
+                    CallOptions::default(),
+                )
+                .await
+            {
+                Ok(route) => {
+                    let description = client
+                        .request(
+                            &route,
+                            br#"{"name":"role.describe","arguments":{}}"#.to_vec(),
+                            CallOptions::default(),
+                        )
+                        .await;
+                    let limits = match description {
+                        Ok(bytes) => display_limits(&bytes),
+                        Err(_) => {
+                            count(WriterDescribe);
+                            None
+                        }
+                    };
+                    if let Some(limits) = limits {
+                        *writer_limits.lock() = limits.clone();
+                        // An admitted body cannot be rebuilt for a smaller store.
+                        // Lose that optional kind rather than change its first bytes.
+                        if entry.body.len() as u64 <= limits.max_bytes(&entry.kind).unwrap_or(0) {
+                            match client
+                                .request(&route, entry.frame.clone(), CallOptions::default())
+                                .await
+                                .map_err(aft_base::protocol::preserve_module_call_error)
+                            {
+                                Ok(bytes) => {
+                                    retry = retry_reply(&bytes);
+                                }
+                                Err(subc_client_rs::CallError::Module(error)) => {
+                                    retry = error.code == "module_warming";
+                                    count(if retry {
+                                        WriterModuleWarming
+                                    } else {
+                                        WriterModuleRefused
+                                    });
+                                }
+                                Err(_) => count(WriterRequest),
+                            }
+                        } else {
+                            count(WriterTooLarge);
+                            retry = false;
+                        }
+                    }
+                    if client
+                        .close_handle(&route, CloseRouteOptions::default())
+                        .await
+                        .is_err()
+                    {
+                        count(WriterCloseRoute);
+                    }
+                }
+                Err(error) => {
+                    count(WriterOpenRoute);
+                    diagnostics::route_open(&error);
+                }
+            }
+        }
+        retry
     }
 }
 
