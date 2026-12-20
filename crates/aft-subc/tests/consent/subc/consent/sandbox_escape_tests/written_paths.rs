@@ -89,6 +89,10 @@ async fn sandbox_escape_refuses_protected_paths_written_inside_words() {
         command("(cd private; cat key)".into()),
         command("pushd private; cat key".into()),
         command(r#"cd private; python3 -c 'open("key")'"#.into()),
+        // A computed program name after a folder change that may fail: the
+        // relative operand is still checked in the folder the change names.
+        json!({ "command": r#"true; cd private; "$PROGRAM" key"#, "env": { "PROGRAM": "head" } }),
+        json!({ "command": r#"true; pushd private; "$PROGRAM" key"#, "env": { "PROGRAM": "head" } }),
     ];
     let mut mismatches = Vec::new();
     expect_code(&f, &cases, "path_access_denied", &mut mismatches);

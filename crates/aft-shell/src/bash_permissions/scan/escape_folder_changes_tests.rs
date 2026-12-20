@@ -143,3 +143,108 @@ fn bash_escape_keeps_arguments_before_a_folder_change_in_the_starting_folder() {
     let targets = bash_targets(&f, "cat key; cd sub");
     assert!(!names(&targets, &f.key), "{targets:?}");
 }
+
+#[cfg(unix)]
+fn bash_report(f: &Fixture, command: &str, cdpath: bool) -> EscapeArgumentReport {
+    use super::super::{scan_in_launch_shell, ExecutableNames, LaunchSyntax, ShellSyntax};
+    let (_, mut report) = capture_escape_argument_report(|| {
+        scan_in_launch_shell(
+            command,
+            &f.root,
+            &f.root,
+            None,
+            Some(LaunchSyntax::Posix(ShellSyntax::Bash)),
+            ExecutableNames::HOST,
+            None,
+            cdpath,
+        )
+    });
+    report.targets.append(&mut report.written);
+    report
+}
+
+/// A computed program name sends the line to the reader's recovery, which
+/// must still place a relative argument in the folders the walker says the
+/// command may run in, not drop it.
+#[cfg(unix)]
+#[test]
+fn bash_escape_recovery_resolves_relative_arguments_in_guessed_folders() {
+    let f = fixture();
+    let mut missed = Vec::new();
+    for command in [
+        r#"true; cd sub; "$PROGRAM" key"#,
+        r#"true; pushd sub; "$PROGRAM" key"#,
+    ] {
+        let report = bash_report(&f, command, false);
+        if !names(&report.targets, &f.key) {
+            missed.push(format!("{command}: {:?}", report.targets));
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "the protected file was not checked: {missed:?}"
+    );
+    // A guessed folder adds only paths that exist there.
+    let report = bash_report(&f, r#"true; cd sub; "$PROGRAM" README.md"#, false);
+    assert!(
+        !names(&report.targets, &f.root.join("sub").join("README.md")),
+        "{:?}",
+        report.targets
+    );
+    assert!(
+        names(&report.targets, &f.root.join("README.md")),
+        "{:?}",
+        report.targets
+    );
+}
+
+/// With CDPATH in play the walker cannot tell where `cd sub` goes. The
+/// relative argument is then either checked in a possible folder or reported
+/// as unplaced, never silently dropped.
+#[cfg(unix)]
+#[test]
+fn bash_escape_recovery_never_drops_an_unplaced_relative_argument() {
+    let f = fixture();
+    for command in [
+        r#"true; cd sub; "$PROGRAM" key"#,
+        r#"true; pushd sub; "$PROGRAM" key"#,
+    ] {
+        let report = bash_report(&f, command, true);
+        assert!(
+            names(&report.targets, &f.key) || report.unplaced_relative,
+            "{command}: {:?}",
+            report.targets
+        );
+    }
+    // An absolute argument is still checked, and an option is no operand.
+    let absolute = format!(r#"true; cd sub; "$PROGRAM" -n {}"#, f.key.display());
+    let report = bash_report(&f, &absolute, true);
+    assert!(names(&report.targets, &f.key), "{:?}", report.targets);
+}
+
+/// The walker gives up on a loop body even without a folder change. With no
+/// change on the line it could not follow, such a command runs in the
+/// starting folder: its relative operands are checked there, not refused.
+#[cfg(unix)]
+#[test]
+fn bash_escape_recovery_checks_a_lost_loop_body_in_the_starting_folder() {
+    let f = fixture();
+    let report = bash_report(
+        &f,
+        r#"for x in a b; do "$PROGRAM" README.md sub/key; done"#,
+        false,
+    );
+    assert!(!report.unplaced_relative, "{:?}", report.targets);
+    assert!(names(&report.targets, &f.key), "{:?}", report.targets);
+    // A folder change it could not follow leaves the operand unplaced.
+    let report = bash_report(
+        &f,
+        r#"cd "$DIR"; for x in a b; do "$PROGRAM" key; done"#,
+        false,
+    );
+    assert!(
+        report.unplaced_relative || names(&report.targets, &f.key),
+        "{:?}",
+        report.targets
+    );
+}
