@@ -379,6 +379,9 @@ mod batches;
 pub use batches::InspectDiagnosticBatches;
 use batches::{BatchFilter, CollectedBatch, ScopedBatchCoverage};
 
+#[cfg(all(test, unix))]
+mod typescript_refresh_tests;
+
 fn collect_diagnostics_category(
     ctx: &dyn DiagnosticsHost,
     snapshot: &InspectSnapshot,
@@ -570,6 +573,7 @@ fn collect_diagnostics_category(
                 |key, file| saved.get(key).is_some_and(|check| check.covers(file)),
                 deadline,
                 pass_files,
+                true,
             ))
         }
         (None, Some(deadline)) if !applicability_is_empty && !warm_files.is_empty() => {
