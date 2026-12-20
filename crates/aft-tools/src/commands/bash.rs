@@ -3048,8 +3048,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn worker_preset_bash_reads_budget_file_and_defaults_missing_or_garbage_to_four() {
-        // Defaults apply only when the child inherits no caller-selected budget.
+    fn worker_preset_bash_reads_valid_budget_and_skips_missing_or_garbage() {
+        // The budget applies only when the child inherits no caller-selected value.
         // Nextest itself sets NEXTEST_TEST_THREADS in the fixture's environment.
         let _environment = without_test_thread_environment();
         let container = tempfile::tempdir().unwrap();
@@ -3077,7 +3077,7 @@ mod tests {
                 &worker_thread_output_request("budget-missing"),
                 true
             ),
-            "4|4"
+            "unset|unset"
         );
 
         std::fs::write(&budget_path, "garbage\n").unwrap();
@@ -3088,7 +3088,7 @@ mod tests {
                 &worker_thread_output_request("budget-invalid"),
                 true
             ),
-            "4|4"
+            "unset|unset"
         );
     }
 

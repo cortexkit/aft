@@ -318,7 +318,7 @@ recommended tool surface; experimental flags gate advanced behavior, not the too
 
 Runner heads and daemon-stamped workers are offered `escape_sandbox` on macOS and Linux when their shell uses a sandbox. The tool list reflects the sandbox level when the session fetches it; a call is still refused if the sandbox has since been turned off. The plugins register their schema using the head's sandbox level; plugin-hosted subagents cannot file approval cards.
 
-Calls admitted under the `worker` catalog preset set `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` for local bash children from `../.cargo/alfonso-test-threads` (one decimal integer plus newline), defaulting to 4 when the file is missing, invalid, or above 256; valid values through 256 are preserved. Existing inherited or per-call values take precedence, and shell command prefixes still override them; head sessions and unscoped plugin worker flags receive no defaults, and exec-remote requests never carry these variables.
+For calls admitted under the `worker` catalog preset, AFT sets `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` for local bash children only when the private budget file `../.cargo/alfonso-test-threads` exists and contains a decimal integer from 1 through 256 followed by a newline. If the file is missing, unreadable, or invalid, AFT injects neither variable. Existing inherited or per-call values take precedence, and shell command prefixes still override them; head sessions and unscoped plugin worker flags receive no injected budget, and exec-remote requests never carry these variables.
 
 **Command environment:**
 
