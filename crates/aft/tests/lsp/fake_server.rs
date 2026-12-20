@@ -1217,6 +1217,14 @@ pub(crate) fn main() -> io::Result<()> {
                     }
                     let args = &params["arguments"];
                     let command = args[0].as_str().unwrap_or_default();
+                    if command == "reloadProjects" {
+                        assert_eq!(params["command"], "typescript.tsserverRequest");
+                        assert_eq!(args[2]["executionTarget"], 0);
+                        write_response(&mut writer, id, json!({
+                            "type": "response", "command": command, "success": true, "body": true
+                        }))?;
+                        continue;
+                    }
                     let mode = std::env::var("AFT_FAKE_LSP_TYPESCRIPT_SYNC").unwrap_or_default();
                     if mode == "timeout" {
                         continue;

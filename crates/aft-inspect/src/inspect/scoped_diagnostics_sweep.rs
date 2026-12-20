@@ -28,6 +28,7 @@ use crate::lsp::roots::{RootPathMode, ServerKey};
 use crate::lsp::tsconfig_membership::TsconfigMembershipCache;
 
 mod pyright;
+mod typescript_refresh;
 
 /// The maximum number of scoped files one inspect opens for analysis. Opening a document
 /// makes the server hold and analyze it, so a scope over a whole large tree
@@ -360,6 +361,7 @@ pub(crate) fn sweep_scoped_files(
         covered_by_saved_check,
         deadline,
         None,
+        false,
     )
 }
 
@@ -373,6 +375,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
     covered_by_saved_check: impl Fn(&ServerKey, &Path) -> bool,
     deadline: Instant,
     mut pass_files: Option<&mut HashSet<PathBuf>>,
+    refresh_typescript_projects: bool,
 ) -> ScopedSweep {
     let manager = ctx.lsp_manager();
     let mut sweep = ScopedSweep {
@@ -476,6 +479,19 @@ pub(crate) fn sweep_scoped_files_in_pass(
     // another program, say) have not reached the servers, which would
     // otherwise be read as if they had analyzed the files as they are now.
     ctx.forward_queued_watcher_changes();
+    let failed_typescript_refreshes = if refresh_typescript_projects {
+        typescript_refresh::prepare(
+            &manager,
+            &selected,
+            &tsconfig_membership,
+            project_root,
+            approved_folders,
+            deadline,
+            &mut sweep,
+        )
+    } else {
+        HashSet::new()
+    };
     let pyright_refresh = pyright::Refreshes::prepare(
         &manager,
         &selected,
@@ -536,7 +552,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
         let keys = keys
             .iter()
             .filter(|key| {
-                if pyright_refresh.failed(key) {
+                if pyright_refresh.failed(key) || failed_typescript_refreshes.contains(*key) {
                     return false;
                 }
                 if lsp

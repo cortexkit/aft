@@ -133,4 +133,12 @@ fn scoped_typescript_refreshes_after_install_and_type_generation() {
         after["errors"], 0,
         "stale TypeScript diagnostics: {after:#}"
     );
+
+    let reread_epoch = ctx.lsp().typescript_refresh_epoch_for_test(&key).unwrap();
+    assert_eq!(inspect()["errors"], 0);
+    assert_eq!(
+        ctx.lsp().typescript_refresh_epoch_for_test(&key),
+        Some(reread_epoch),
+        "unchanged inputs must not trigger another project reload"
+    );
 }

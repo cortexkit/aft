@@ -22,6 +22,23 @@ const COMMANDS: [&str; 3] = [
     "suggestionDiagnosticsSync",
 ];
 
+pub(super) fn start_semantic_request(
+    client: &mut LspClient,
+    command: &str,
+    arguments: serde_json::Value,
+) -> Result<PendingLspRequest, LspError> {
+    client.start_request::<ExecuteCommand>(ExecuteCommandParams {
+        command: "typescript.tsserverRequest".into(),
+        arguments: vec![
+            serde_json::json!(command),
+            arguments,
+            // These requests need the full semantic server, not the syntax server.
+            serde_json::json!({ "executionTarget": 0 }),
+        ],
+        work_done_progress_params: Default::default(),
+    })
+}
+
 #[derive(Debug)]
 pub(crate) enum CertificationFailure {
     Unsupported(String),
@@ -101,22 +118,13 @@ impl TypescriptDiagnosticsRequest {
         let requests = COMMANDS
             .into_iter()
             .map(|command| {
-                let params = ExecuteCommandParams {
-                    command: "typescript.tsserverRequest".into(),
-                    arguments: vec![
-                        serde_json::json!(command),
-                        serde_json::json!({ "file": uri.as_str(), "includeLinePosition": true }),
-                    // The TypeScript language server routes this enum value to
-                    // its semantic server, not its separate, faster syntax server.
-                        serde_json::json!({ "executionTarget": 0 }),
-                    ],
-                    work_done_progress_params: Default::default(),
-                };
                 crate::slog_info!(
                     "lsp_protocol server=typescript root={} method=workspace/executeCommand event=sent command={} file={} document_version={:?}",
                     key.root.display(), command, file.display(), version
                 );
-                (command, client.start_request::<ExecuteCommand>(params))
+                (command, start_semantic_request(client, command, serde_json::json!({
+                    "file": uri.as_str(), "includeLinePosition": true
+                })))
             })
             .collect();
         Self {

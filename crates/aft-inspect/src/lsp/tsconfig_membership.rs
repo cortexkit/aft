@@ -63,6 +63,15 @@ impl TsconfigMembershipCache {
         producer.kind.is_typescript() && self.should_skip_diagnostics(file, &producer.root)
     }
 
+    /// Return the config directory already resolved while selecting this file.
+    pub(crate) fn checked_project_directory(&self, file: &Path, root: &Path) -> Option<&Path> {
+        self.file_projects
+            .get(self.canonical_paths.get(root)?)?
+            .get(self.canonical_paths.get(file)?)?
+            .as_deref()?
+            .parent()
+    }
+
     #[doc(hidden)]
     pub fn should_skip_diagnostics(&mut self, file: &Path, workspace_root: &Path) -> bool {
         if !is_ts_js_file(file) {

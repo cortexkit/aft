@@ -1,0 +1,251 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, Metadata};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+const MAX_STEPS: usize = 2_000;
+const MAX_TIME: Duration = Duration::from_millis(50);
+
+pub(super) struct Probe {
+    deadline: Instant,
+    remaining: usize,
+    directories: HashMap<(PathBuf, bool), blake3::Hash>,
+}
+
+impl Probe {
+    pub(super) fn new(deadline: Instant) -> Self {
+        Self {
+            deadline: deadline.min(Instant::now() + MAX_TIME),
+            remaining: MAX_STEPS,
+            directories: HashMap::new(),
+        }
+    }
+
+    fn charge(&mut self) -> Option<()> {
+        if Instant::now() >= self.deadline {
+            return None;
+        }
+        self.remaining = self.remaining.checked_sub(1)?;
+        Some(())
+    }
+
+    /// `None` means the input set was not verified, not that it was empty.
+    pub(super) fn snapshot(
+        &mut self,
+        projects: &BTreeSet<PathBuf>,
+        boundary: &Path,
+    ) -> Option<blake3::Hash> {
+        let mut directories = BTreeMap::new();
+        for project in projects {
+            if !project.starts_with(boundary) {
+                return None;
+            }
+            for ancestor in project.ancestors() {
+                self.charge()?;
+                let declarations = ancestor == project;
+                directories
+                    .entry(ancestor)
+                    .and_modify(|previous| *previous |= declarations)
+                    .or_insert(declarations);
+                if ancestor == boundary {
+                    break;
+                }
+            }
+        }
+        let mut hasher = blake3::Hasher::new();
+        for (dir, declarations) in directories {
+            let key = (dir.to_path_buf(), declarations);
+            let digest = match self.directories.get(&key) {
+                Some(digest) => *digest,
+                None => {
+                    let digest = self.directory(dir, declarations)?;
+                    self.directories.insert(key, digest);
+                    digest
+                }
+            };
+            hash_path(&mut hasher, dir);
+            hasher.update(digest.as_bytes());
+        }
+        (Instant::now() < self.deadline).then(|| hasher.finalize())
+    }
+
+    fn directory(&mut self, dir: &Path, declarations: bool) -> Option<blake3::Hash> {
+        self.charge()?;
+        let mut entries = fs::read_dir(dir).ok()?;
+        let mut records = BTreeMap::new();
+        loop {
+            self.charge()?;
+            let Some(entry) = entries.next() else { break };
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let name = name.to_str().unwrap_or_default();
+            if is_project_input(name) || (declarations && name.ends_with(".d.ts")) {
+                self.charge()?;
+                let metadata = entry.metadata().ok()?;
+                if metadata.is_symlink() {
+                    return None;
+                }
+                if metadata.is_file() {
+                    records.insert(entry.path(), metadata);
+                }
+            }
+        }
+        self.node_modules(&dir.join("node_modules"), &mut records)?;
+        let mut hasher = blake3::Hasher::new();
+        for (path, metadata) in records {
+            hash_path(&mut hasher, &path);
+            hasher.update(&metadata.len().to_le_bytes());
+            hash_mtime(&mut hasher, metadata.modified().ok()?);
+        }
+        Some(hasher.finalize())
+    }
+
+    fn node_modules(
+        &mut self,
+        dir: &Path,
+        records: &mut BTreeMap<PathBuf, Metadata>,
+    ) -> Option<()> {
+        self.charge()?;
+        let metadata = match fs::symlink_metadata(dir) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Some(()),
+            Err(_) => return None,
+        };
+        if !metadata.is_dir() {
+            return None;
+        }
+        records.insert(dir.to_path_buf(), metadata);
+        self.charge()?;
+        let mut entries = fs::read_dir(dir).ok()?;
+        loop {
+            self.charge()?;
+            let Some(entry) = entries.next() else { break };
+            let entry = entry.ok()?;
+            if !entry.file_name().as_encoded_bytes().starts_with(b"@") {
+                continue;
+            }
+            self.charge()?;
+            let metadata = entry.metadata().ok()?;
+            if metadata.is_symlink() {
+                return None;
+            }
+            if metadata.is_dir() {
+                records.insert(entry.path(), metadata);
+            }
+        }
+        Some(())
+    }
+}
+
+fn is_project_input(name: &str) -> bool {
+    (name.starts_with("tsconfig") && name.ends_with(".json"))
+        || matches!(
+            name,
+            "jsconfig.json"
+                | "package.json"
+                | "bun.lock"
+                | "bun.lockb"
+                | "package-lock.json"
+                | "pnpm-lock.yaml"
+                | "yarn.lock"
+        )
+}
+
+fn hash_path(hasher: &mut blake3::Hasher, path: &Path) {
+    let path = path.as_os_str().as_encoded_bytes();
+    hasher.update(&(path.len() as u64).to_le_bytes());
+    hasher.update(path);
+}
+
+fn hash_mtime(hasher: &mut blake3::Hasher, time: SystemTime) {
+    let (sign, age) = match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(age) => (0, age),
+        Err(error) => (1, error.duration()),
+    };
+    hasher.update(&[sign]);
+    hasher.update(&age.as_secs().to_le_bytes());
+    hasher.update(&age.subsec_nanos().to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe() -> Probe {
+        Probe::new(Instant::now() + Duration::from_secs(5))
+    }
+
+    #[test]
+    fn tracks_ancestor_install_and_project_declarations_without_recursing() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let project = root.join("workers/ops");
+        let scope = root.join("node_modules/@workspace");
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::create_dir_all(&scope).unwrap();
+        let projects = BTreeSet::from([project.clone()]);
+        let snapshot = || probe().snapshot(&projects, root).unwrap();
+        let initial = snapshot();
+        fs::write(project.join("src/not-top-level.d.ts"), "").unwrap();
+        fs::write(root.join("not-in-project.d.ts"), "").unwrap();
+        assert_eq!(snapshot(), initial);
+
+        fs::create_dir(scope.join("access-auth")).unwrap();
+        let installed = snapshot();
+        assert_ne!(
+            installed, initial,
+            "adding a scoped package must change the ancestor stamp"
+        );
+
+        fs::write(project.join("worker-configuration.d.ts"), "").unwrap();
+        let generated = snapshot();
+        assert_ne!(generated, installed);
+        fs::write(root.join("bun.lockb"), "").unwrap();
+        assert_ne!(snapshot(), generated);
+    }
+
+    #[test]
+    fn exhausted_budget_cannot_certify_a_partial_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("tsconfig.json"), "{}").unwrap();
+        let mut bounded = probe();
+        bounded.remaining = 2;
+        assert!(bounded
+            .snapshot(&BTreeSet::from([root.to_owned()]), root)
+            .is_none());
+    }
+
+    #[test]
+    #[ignore = "manual no-change metadata probe measurement"]
+    fn measure_no_change_probe_on_large_install() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let modules = root.join("node_modules");
+        fs::create_dir(&modules).unwrap();
+        for i in 0..1_200 {
+            let name = if i < 80 {
+                format!("@scope{i:04}")
+            } else {
+                format!("package{i:04}")
+            };
+            fs::create_dir(modules.join(name)).unwrap();
+        }
+        let projects = (0..20)
+            .map(|i| {
+                let path = root.join(format!("worker{i:02}"));
+                fs::create_dir(&path).unwrap();
+                fs::write(path.join("tsconfig.json"), "{}").unwrap();
+                fs::write(path.join("worker-configuration.d.ts"), "").unwrap();
+                path
+            })
+            .collect::<BTreeSet<_>>();
+        let baseline = probe().snapshot(&projects, root).unwrap();
+        let start = Instant::now();
+        let second = probe().snapshot(&projects, root).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(second, baseline);
+        eprintln!("no-change TypeScript metadata probe: {elapsed:?} (20 projects, 1,200 module entries including 80 scopes)");
+    }
+}
