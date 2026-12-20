@@ -152,6 +152,7 @@ pub(super) fn recover_unreadable_arguments<'tree>(
         super::walk_shell_commands_with_effects(
             source,
             cwd,
+            &[],
             &Path::is_dir,
             &|node| {
                 head(node).is_none_or(|head| {
@@ -160,7 +161,9 @@ pub(super) fn recover_unreadable_arguments<'tree>(
                         || is_function(&head)
                 })
             },
-            &mut |node, cwd| {
+            // A command whose folder the walk can only guess keeps no base;
+            // the guesses don't name one folder the arguments are read from.
+            &mut |node, cwd, _| {
                 if node.kind() != "command" {
                     return;
                 }
