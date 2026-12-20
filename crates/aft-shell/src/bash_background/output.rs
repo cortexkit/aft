@@ -300,15 +300,31 @@ fn cap_body_pieces(
         completion_exit_ok,
     )
     .map(|pieced| (pieced, true))
-    .unwrap_or_else(|| match marker {
-        Some(marker) => {
-            cap_head_tail_with_marker_pieces(input, threshold, keep_head, keep_tail, marker)
+    .unwrap_or_else(|| {
+        let threshold = threshold + completion_recovery_overhead(marker, completion_exit_ok);
+        match marker {
+            Some(marker) => {
+                cap_head_tail_with_marker_pieces(input, threshold, keep_head, keep_tail, marker)
+            }
+            None => cap_head_tail_pieces(input, threshold, keep_head, keep_tail),
         }
-        None => cap_head_tail_pieces(input, threshold, keep_head, keep_tail),
     })
 }
 
-/// Byte threshold under which a completion preview is passed through uncapped.
+fn completion_recovery_overhead(marker: Option<&str>, completion_exit_ok: Option<bool>) -> usize {
+    // The success cap is for command output. The recovery hint is separate
+    // overhead, so the lengths of its two artifact paths cannot hide verdicts.
+    if completion_exit_ok == Some(true) {
+        marker
+            .filter(|marker| !marker.is_empty())
+            .map_or(0, |marker| marker.len() + 1)
+    } else {
+        0
+    }
+}
+
+/// Command output threshold for a completion preview, excluding the recovery
+/// hint on success.
 pub fn completion_preview_threshold(exit_ok: bool) -> usize {
     completion_caps(exit_ok).0
 }
@@ -383,7 +399,7 @@ pub(crate) fn cap_completion_output_preserving_pieces(
 #[allow(clippy::too_many_arguments)]
 fn cap_test_verdict(
     input: &str,
-    threshold: usize,
+    body_threshold: usize,
     keep_head: usize,
     keep_tail: usize,
     marker: Option<&str>,
@@ -391,6 +407,7 @@ fn cap_test_verdict(
     rescue_failures: bool,
     completion_exit_ok: Option<bool>,
 ) -> Option<PiecedText> {
+    let threshold = body_threshold + completion_recovery_overhead(marker, completion_exit_ok);
     if input.len() + marker.map_or(0, |marker| marker.len() + 1) <= threshold {
         return None;
     }
@@ -402,7 +419,7 @@ fn cap_test_verdict(
         .as_ref()
         .is_some_and(|verdict| verdict.leading_failure_end.is_none())
         && completion_exit_ok.unwrap_or(!rescue_failures);
-    let last_line_overflows = completion_preview && lines[last].len() >= threshold;
+    let last_line_overflows = completion_preview && lines[last].len() >= body_threshold;
     if !rescue_failures
         && verdict.is_none()
         && final_lines.is_empty()

@@ -841,15 +841,17 @@ fn cargo_verdict_agent_text(
         .expect("actual bash completion frame");
     assert!(snapshot.output_truncated);
     assert!(completion.output_truncated);
-    for (text, cap) in [
-        (&snapshot.output_preview, FINAL_OUTPUT_CAP_BYTES),
+    for (text, cap, hint_is_overhead) in [
+        (&snapshot.output_preview, FINAL_OUTPUT_CAP_BYTES, false),
         (
             &completion.output_preview,
             completion_preview_threshold(exit == 0),
+            exit == 0,
         ),
     ] {
+        let body = text.rsplit_once("\nshown ").unwrap().0;
         assert!(
-            text.rsplit_once("\nshown ").unwrap().0.len() <= cap,
+            preview_body_bytes(body, hint_is_overhead) <= cap,
             "ordinary verdict fits its real byte cap"
         );
     }
@@ -861,6 +863,18 @@ fn cargo_verdict_agent_text(
         normalize(snapshot.output_preview),
         normalize(completion.output_preview.clone()),
     )
+}
+
+fn preview_body_bytes(body: &str, hint_is_overhead: bool) -> usize {
+    if hint_is_overhead {
+        body.lines()
+            .filter(|line| !is_recovery_marker(line))
+            .map(|line| line.len() + 1)
+            .sum::<usize>()
+            .saturating_sub(1)
+    } else {
+        body.len()
+    }
 }
 
 fn gate_tail_agent_text(command: &str, stdout: &str, stderr: &str) -> (String, String) {
@@ -1007,33 +1021,44 @@ fn gate_tail_success_keeps_whole_closing_verdicts_after_many_test_results() {
     );
     // Both artifact paths appear in the recovery hint. Exercise a long root
     // even on runners whose default temporary directory has a short name.
-    let dir = tempfile::Builder::new()
-        .prefix("long-temporary-path-for-successful-completion-artifact-recovery-")
-        .tempdir()
-        .unwrap();
-    let (status, completion) = gate_tail_agent_text_in(
-        &dir,
-        "bash scripts/linux-preflight.sh",
-        &stdout,
-        "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.29s\n",
-        Default::default(),
-    );
-    for (name, preview) in [("status", &status), ("completion", &completion)] {
-        for line in [
-            "     Summary [ 164.065s] 219 tests run: 219 passed, 0 skipped",
-            "integration executed=220; clock proof passed",
-            "linux-preflight: all fixture-independent lanes passed; full fixtures/doctests/scripts/Postgres remain in CI/Mac gates",
-            "cargo test total: 220 passed, 0 failed, 0 ignored across 220 binaries",
-            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.29s",
-        ] {
-            assert!(
-                preview.lines().any(|actual| actual == line),
-                "missing whole line {line:?} from {name}:\n{preview}"
-            );
+    for dir in [
+        tempfile::tempdir().unwrap(),
+        tempfile::Builder::new()
+            .prefix(&"completion-artifacts-".repeat(6))
+            .tempdir()
+            .unwrap(),
+    ] {
+        let (status, completion) = gate_tail_agent_text_in(
+            &dir,
+            "bash scripts/linux-preflight.sh",
+            &stdout,
+            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.29s\n",
+            Default::default(),
+        );
+        for (name, preview) in [("status", &status), ("completion", &completion)] {
+            for line in [
+                "     Summary [ 164.065s] 219 tests run: 219 passed, 0 skipped",
+                "integration executed=220; clock proof passed",
+                "linux-preflight: all fixture-independent lanes passed; full fixtures/doctests/scripts/Postgres remain in CI/Mac gates",
+                "cargo test total: 220 passed, 0 failed, 0 ignored across 220 binaries",
+                "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.29s",
+            ] {
+                assert!(
+                    preview.lines().any(|actual| actual == line),
+                    "missing whole line {line:?} from {name}:\n{preview}"
+                );
+            }
         }
+        let hint = status.lines().find(|line| is_recovery_marker(line)).unwrap();
+        assert!(hint.starts_with("[truncated output; full output: read "));
+        assert_eq!(
+            completion.lines().filter(|line| is_recovery_marker(line)).collect::<Vec<_>>(),
+            [hint],
+            "the exact recovery hint belongs in the completion once"
+        );
+        let body = completion.rsplit_once("\nshown ").unwrap().0;
+        assert!(preview_body_bytes(body, true) <= completion_preview_threshold(true), "{body}");
     }
-    let body = completion.rsplit_once("\nshown ").map_or(completion.as_str(), |(body, _)| body);
-    assert!(body.len() <= completion_preview_threshold(true), "{body}");
 }
 
 #[test]
@@ -1099,12 +1124,12 @@ fn gate_tail_repeated_endings_do_not_expand_soft_cap() {
         .collect::<String>();
     let stderr = cargo_verdict_noise("stderr context", 2000) + "ok\n";
     let (foreground, completion) = gate_tail_agent_text("custom-command", &stdout, &stderr);
-    for (text, cap) in [
-        (foreground, FINAL_OUTPUT_CAP_BYTES),
-        (completion, completion_preview_threshold(true)),
+    for (text, cap, hint_is_overhead) in [
+        (foreground, FINAL_OUTPUT_CAP_BYTES, false),
+        (completion, completion_preview_threshold(true), true),
     ] {
         let body = text.rsplit_once("\nshown ").unwrap().0;
-        assert!(body.len() <= cap, "repeated endings exhausted the cap");
+        assert!(preview_body_bytes(body, hint_is_overhead) <= cap, "repeated endings exhausted the cap");
         assert!(body.ends_with("ok"));
     }
 }
