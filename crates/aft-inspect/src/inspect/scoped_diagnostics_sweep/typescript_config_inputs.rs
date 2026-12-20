@@ -38,12 +38,11 @@ impl Probe {
         config: &Path,
         boundary: &Path,
     ) -> Option<()> {
-        let boundary = normalize_path(boundary);
-        let (config, metadata) = self.local_file_input(hasher, config, &boundary)??;
-        let types = self.config_tree(hasher, &config, &metadata, &boundary, &mut HashSet::new())?;
+        let (config, metadata) = self.local_file_input(hasher, config, boundary)??;
+        let types = self.config_tree(hasher, &config, &metadata, boundary, &mut HashSet::new())?;
         // TypeScript resolves automatic type directives from the consuming config,
         // including types inherited from a config in a different directory.
-        self.type_inputs(hasher, types, config.parent()?, &boundary)
+        self.type_inputs(hasher, types, config.parent()?, boundary)
     }
 
     fn config_tree(

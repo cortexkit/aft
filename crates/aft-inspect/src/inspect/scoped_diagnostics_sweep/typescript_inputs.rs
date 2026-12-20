@@ -1,3 +1,4 @@
+use aft_base::path_identity::normalize_path;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, DirEntry, Metadata, ReadDir};
 use std::io::ErrorKind;
@@ -17,6 +18,7 @@ pub(super) struct Probe {
     remaining_metadata_ops: usize,
     remaining_entries: usize,
     remaining_config_bytes: usize,
+    canonical_dirs: HashMap<PathBuf, PathBuf>,
     directories: HashMap<(PathBuf, Option<PathBuf>), blake3::Hash>,
     config_inputs: config::ConfigInputs,
 }
@@ -28,6 +30,7 @@ impl Probe {
             remaining_metadata_ops: MAX_METADATA_OPS,
             remaining_entries: MAX_DIRECTORY_ENTRIES,
             remaining_config_bytes: MAX_CONFIG_BYTES,
+            canonical_dirs: HashMap::new(),
             directories: HashMap::new(),
             config_inputs: config::ConfigInputs::default(),
         }
@@ -44,6 +47,7 @@ impl Probe {
     /// Keep the operation budgets across both passes, but don't charge time
     /// spent waiting for the server. No directory observations cross passes.
     pub(super) fn start_recheck(&mut self, deadline: Instant, remaining_time: Duration) {
+        self.canonical_dirs.clear();
         self.directories.clear();
         self.config_inputs.clear_source_listings();
         self.deadline = deadline.min(Instant::now() + remaining_time);
@@ -73,13 +77,17 @@ impl Probe {
 
     /// `None` means the input set was not verified, not that it was empty.
     pub(super) fn snapshot(&mut self, project: &Path, boundary: &Path) -> Option<blake3::Hash> {
-        if !project.starts_with(boundary) {
+        // Config inputs are checked against resolved paths. Resolve both roots
+        // too so aliases such as macOS /var and /private/var cannot disagree.
+        let boundary = self.canonical_dir(boundary)?;
+        let project = self.canonical_dir(project)?;
+        if !project.starts_with(&boundary) {
             return None;
         }
         let mut hasher = blake3::Hasher::new();
         for dir in project.ancestors() {
             self.check_deadline()?;
-            let project_boundary = (dir == project).then_some(boundary);
+            let project_boundary = (dir == project.as_path()).then_some(boundary.as_path());
             let key = (dir.to_path_buf(), project_boundary.map(Path::to_path_buf));
             let digest = match self.directories.get(&key) {
                 Some(digest) => *digest,
@@ -91,12 +99,23 @@ impl Probe {
             };
             hash_path(&mut hasher, dir);
             hasher.update(digest.as_bytes());
-            if dir == boundary {
+            if dir == boundary.as_path() {
                 break;
             }
         }
         self.check_deadline()?;
         Some(hasher.finalize())
+    }
+
+    fn canonical_dir(&mut self, path: &Path) -> Option<PathBuf> {
+        if let Some(resolved) = self.canonical_dirs.get(path) {
+            return Some(resolved.clone());
+        }
+        self.charge_metadata_op()?;
+        let resolved = normalize_path(&fs::canonicalize(path).ok()?);
+        self.canonical_dirs
+            .insert(path.to_path_buf(), resolved.clone());
+        Some(resolved)
     }
 
     fn directory(&mut self, dir: &Path, project_boundary: Option<&Path>) -> Option<blake3::Hash> {
@@ -307,7 +326,7 @@ mod tests {
         let root = temp.path();
         fs::write(root.join("tsconfig.json"), "{}").unwrap();
         let mut bounded = probe();
-        bounded.remaining_metadata_ops = 2;
+        bounded.remaining_metadata_ops = 3;
         assert!(bounded.snapshot(root, root).is_none());
     }
 
@@ -340,7 +359,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let mut bounded = probe();
-        bounded.remaining_metadata_ops = 2;
+        // Resolve the shared root, list it, then check for node_modules.
+        bounded.remaining_metadata_ops = 3;
         assert!(bounded.snapshot(root, root).is_some());
         bounded.start_recheck(Instant::now() + MAX_TIME, MAX_TIME);
         assert!(bounded.snapshot(root, root).is_none());
