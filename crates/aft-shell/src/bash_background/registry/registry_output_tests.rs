@@ -980,6 +980,34 @@ fn gate_tail_fixture_keeps_verdict_through_extractors_and_caps() {
 }
 
 #[test]
+fn gate_tail_success_keeps_whole_closing_verdicts_after_many_test_results() {
+    // Nextest's success-output pass repeats libtest's result for every test.
+    let stdout = format!(
+        "     Summary [ 164.065s] 220 tests run: 220 passed, 0 skipped\n{}\
+         integration executed=220; clock proof passed\n\
+         linux-preflight: all fixture-independent lanes passed; full fixtures/doctests/scripts/Postgres remain in CI/Mac gates\n",
+        "        PASS [   0.001s] fixture::tests smoke\n  stdout ───\n\n    running 1 test\n    test smoke ... ok\n\n    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.01s\n\n".repeat(220),
+    );
+    let (_, completion) = gate_tail_agent_text(
+        "bash scripts/linux-preflight.sh",
+        &stdout,
+        "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.29s\n",
+    );
+    for line in [
+        "integration executed=220; clock proof passed",
+        "linux-preflight: all fixture-independent lanes passed; full fixtures/doctests/scripts/Postgres remain in CI/Mac gates",
+        "cargo test total: 220 passed, 0 failed, 0 ignored across 220 binaries",
+    ] {
+        assert!(
+            completion.lines().any(|actual| actual == line),
+            "missing whole line {line:?} from:\n{completion}"
+        );
+    }
+    let body = completion.rsplit_once("\nshown ").map_or(completion.as_str(), |(body, _)| body);
+    assert!(body.len() <= completion_preview_threshold(true), "{body}");
+}
+
+#[test]
 fn gate_tail_masked_completion_keeps_verdict() {
     // A credential in the output sends the completion through the masked
     // re-render, which must repair stdout's verdict like bash_status does.
