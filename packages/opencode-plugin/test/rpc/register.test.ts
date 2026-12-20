@@ -309,10 +309,16 @@ describe("registerAftRpc", () => {
       const firstCallStarted = new Promise<void>((resolve) => {
         firstCallEntered = resolve;
       });
+      let resolveReconnectInflight!: () => void;
+      let reconnectCallEntered!: () => void;
+      const reconnectCallStarted = new Promise<void>((resolve) => {
+        reconnectCallEntered = resolve;
+      });
       let connectCount = 0;
       let closedClients = 0;
       let statusRequestCount = 0;
       let failNextRequestWithSocketClosed = false;
+      let failNextStatusRead = false;
 
       const makeFakeClient = (generation: number) => {
         let nextChannel = 1;
@@ -325,6 +331,10 @@ describe("registerAftRpc", () => {
             const body = rawBody as { name?: string };
             if (body?.name === "status") {
               statusRequestCount += 1;
+              if (failNextStatusRead) {
+                failNextStatusRead = false;
+                throw new Error("transient status read failure");
+              }
               return envelope({
                 ...statusSnapshot("ses_live"),
                 cache_role: "main",
@@ -339,6 +349,12 @@ describe("registerAftRpc", () => {
               firstCallEntered();
               await new Promise<void>((resolve) => {
                 resolveInflight = resolve;
+              });
+            }
+            if (generation === 2 && body?.name === "aft_outline") {
+              reconnectCallEntered();
+              await new Promise<void>((resolve) => {
+                resolveReconnectInflight = resolve;
               });
             }
             return envelope({ success: true, text: "ok" });
@@ -440,7 +456,10 @@ describe("registerAftRpc", () => {
         expect(host.clients.tui[1]).toEqual({ name: "statusInvalidated", payload: {} });
 
         // Next call reconnects directly on the same retained facade (no getStatus() in between).
-        await retainedFacade.toolCall("ses_live", "aft_outline", {});
+        // Hold the reconnecting call in flight so we prove the transport reconnect
+        // event itself emits statusInvalidated (not the wrapped call's finally block).
+        const reconnectCall = retainedFacade.toolCall("ses_live", "aft_outline", {});
+        await reconnectCallStarted;
         await settleEmits();
         expect(connectCount).toBe(2);
         expect(host.clients.tui).toHaveLength(3);
@@ -451,9 +470,35 @@ describe("registerAftRpc", () => {
         retainedFacade.cacheStatusSnapshot(during, tokenBeforeDrop);
         expect(retainedFacade.getCachedStatus()).toBeNull();
 
-        const afterReconnect = await host.getStatus()({ sessionID: "ses_live" });
+        resolveReconnectInflight();
+        await reconnectCall;
+        await settleEmits();
+        // Completing the reconnect call must not emit a duplicate invalidation.
+        expect(host.clients.tui).toHaveLength(3);
+
+        // Scenario 3: First status read after reconnect fails while the connection
+        // stays up -> a subsequent successful tool call on the same connection
+        // emits a fresh statusInvalidated so the footer does not stay stale/hidden.
+        failNextStatusRead = true;
+        await expect(host.getStatus()({ sessionID: "ses_live" })).rejects.toThrow(
+          "transient status read failure",
+        );
         expect(statusRequestCount).toBe(2);
+        expect(host.clients.tui).toHaveLength(3);
+
+        await retainedFacade.toolCall("ses_live", "aft_zoom", {});
+        await settleEmits();
+        expect(host.clients.tui).toHaveLength(4);
+        expect(host.clients.tui[3]).toEqual({ name: "statusInvalidated", payload: {} });
+
+        const afterReconnect = await host.getStatus()({ sessionID: "ses_live" });
+        expect(statusRequestCount).toBe(3);
         expect(formatAftStatusSegment(coerceAftStatus(afterReconnect))).toBe("AFT E2 W2 | T3");
+
+        // A further successful call after status succeeded must not keep re-invalidating.
+        await retainedFacade.toolCall("ses_live", "aft_zoom", {});
+        await settleEmits();
+        expect(host.clients.tui).toHaveLength(4);
       } finally {
         unsubThrowing?.();
         await registered.dispose();
@@ -586,6 +631,7 @@ describe("registerAftRpc", () => {
       const statusEnteredFile = join(projectRoot, "status-entered");
       const readyMarker = join(projectRoot, "configure-entered");
       const bootCounterFile = join(projectRoot, "boot-count");
+      const pidFile = join(projectRoot, "child-pid");
       writeFileSync(
         scriptPath,
         `#!/usr/bin/env node
@@ -597,9 +643,13 @@ const statusGateFile = ${JSON.stringify(statusGateFile)};
 const statusEnteredFile = ${JSON.stringify(statusEnteredFile)};
 const readyMarker = ${JSON.stringify(readyMarker)};
 const bootCounterFile = ${JSON.stringify(bootCounterFile)};
+const pidFile = ${JSON.stringify(pidFile)};
 let boot = 1;
 try { boot = Number(fs.readFileSync(bootCounterFile, "utf8")) + 1; } catch {}
 fs.writeFileSync(bootCounterFile, String(boot));
+fs.writeFileSync(pidFile, String(process.pid));
+process.on("SIGTERM", () => process.exit(143));
+process.on("SIGUSR1", () => process.exit(1));
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const req = JSON.parse(line);
   if (req.command === "configure") {
@@ -753,12 +803,15 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         const ready = await host.getStatus()({ sessionID: "ses_bin" });
         expect(formatAftStatusSegment(coerceAftStatus(ready))).toBe("AFT E1 W0 | T0");
 
-        // 4. Crash -> child dies and auto-respawns an unconfigured idle child.
-        // Loss must immediately invalidate the mounted footer, AND the idle
-        // respawned child (with no configure in flight) must NOT stay stuck at
-        // "AFT starting…".
+        // 4. Crash with NO wrapped call in flight (external SIGUSR1 -> exit(1) ->
+        // auto-respawn of an unconfigured idle child). Loss must immediately
+        // invalidate the mounted footer via the transport loss event, AND the
+        // idle respawned child (with no configure in flight) must NOT stay stuck
+        // at "AFT starting…".
         const beforeCrash = host.clients.tui.length;
-        await expect(bridge.send("crash_now")).rejects.toThrow();
+        const boot1Pid = Number(require("node:fs").readFileSync(pidFile, "utf8"));
+        process.kill(boot1Pid, "SIGUSR1");
+        await waitUntil(() => host.clients.tui.length >= beforeCrash + 1);
         await settleEmits();
         expect(host.clients.tui.length).toBe(beforeCrash + 1);
         // Wait for auto-restart (100ms backoff) to spawn boot #2 without configuring it.
@@ -807,10 +860,13 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         const boot3Status = await host.getStatus()({ sessionID: "ses_late_bin" });
         expect(formatAftStatusSegment(coerceAftStatus(boot3Status))).toBe("AFT E3 W0 | T0");
 
-        // 7. Ordinary child death (caught SIGTERM exit 143, no eviction from pool)
-        // must immediately notify loss and invalidate the mounted footer.
+        // 7. Ordinary child death with NO wrapped call in flight (external
+        // SIGTERM -> caught exit 143, no eviction from pool) must immediately
+        // notify loss via the transport event and invalidate the mounted footer.
         const countBeforeDeath = host.clients.tui.length;
-        await expect(bridge.send("die_sigterm")).rejects.toThrow();
+        const boot3Pid = Number(require("node:fs").readFileSync(pidFile, "utf8"));
+        process.kill(boot3Pid, "SIGTERM");
+        await waitUntil(() => host.clients.tui.length >= countBeforeDeath + 1);
         await settleEmits();
         expect(host.clients.tui.length).toBe(countBeforeDeath + 1);
         const afterDeath = await host.getStatus()({ sessionID: "ses_bin" });
@@ -1037,6 +1093,231 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       unregister();
       await ownerRpc.dispose();
       await otherRpc.dispose();
+    }
+  });
+
+  test("server-side plugin reload with mounted footer stops lifecycle and status events on the old Location lease while keeping a second Location live", async () => {
+    const projectRootA = mkdtempSync(join(tmpdir(), "aft-reload-loc-a-"));
+    const projectRootB = mkdtempSync(join(tmpdir(), "aft-reload-loc-b-"));
+    const activationListeners = new Set<(root: string) => void>();
+    const evictionListeners = new Set<(root: string) => void>();
+    const statusListenersByRoot = new Map<
+      string,
+      Set<(snapshot: Record<string, unknown>) => void>
+    >();
+    const activeByRoot = new Map<string, AftProjectTransport>();
+
+    const makeBridgeForRoot = (root: string, errors: number) => {
+      let cached: Record<string, unknown> | null = null;
+      const listeners = new Set<(snapshot: Record<string, unknown>) => void>();
+      statusListenersByRoot.set(root, listeners);
+      const bridge: AftProjectTransport & {
+        subscribeStatus(listener: (snapshot: Record<string, unknown>) => void): () => void;
+        publish(snapshot: Record<string, unknown>): void;
+      } = {
+        getCwd: () => root,
+        getCachedStatus: () => cached,
+        cacheStatusSnapshot(snapshot: Record<string, unknown>) {
+          cached = snapshot;
+        },
+        getStartupState: () => (activeByRoot.has(root) ? "ready" : "not_started"),
+        async send(_command: string, params?: Record<string, unknown>) {
+          return {
+            ...statusSnapshot(String(params?.session_id ?? "rpc")),
+            cache_role: "main",
+            status_bar: { errors, warnings: 0, todos: 0 },
+          };
+        },
+        async toolCall() {
+          activeByRoot.set(root, bridge);
+          for (const listener of activationListeners) listener(root);
+          return { success: true, text: "ok" };
+        },
+        subscribeStatus(listener) {
+          listeners.add(listener);
+          return () => {
+            listeners.delete(listener);
+          };
+        },
+        publish(snapshot) {
+          cached = snapshot;
+          for (const listener of listeners) listener(snapshot);
+        },
+      };
+      return bridge;
+    };
+
+    const bridgeA = makeBridgeForRoot(projectRootA, 1);
+    const bridgeB = makeBridgeForRoot(projectRootB, 2);
+    const sharedPool: AftTransportPool = {
+      getBridge(root: string) {
+        return root === projectRootB ? bridgeB : bridgeA;
+      },
+      getActiveBridgeForRoot(root: string) {
+        return activeByRoot.get(root) ?? null;
+      },
+      activeBridges() {
+        return [...activeByRoot.values()];
+      },
+      async toolCall(root: string) {
+        return (root === projectRootB ? bridgeB : bridgeA).toolCall("ses", "aft_outline", {});
+      },
+      setConfigureOverride() {},
+      async reconfigure() {},
+      async replaceBinary(path: string) {
+        return path;
+      },
+      isShutdown: () => false,
+      async shutdown() {},
+      async closeSession() {},
+      subscribeBridgeActivations(listener) {
+        activationListeners.add(listener);
+        return () => {
+          activationListeners.delete(listener);
+        };
+      },
+      subscribeBridgeEvictions(listener) {
+        evictionListeners.add(listener);
+        return () => {
+          evictionListeners.delete(listener);
+        };
+      },
+    };
+
+    const createPool = async () => sharedPool;
+    const leaseOldA = await acquireBridge(
+      projectRootA,
+      { harness: "opencode", binaryPath: "/fixture/aft", poolOptions: {}, configOverrides: {} },
+      { createPool },
+    );
+    const leaseB = await acquireBridge(
+      projectRootB,
+      { harness: "opencode", binaryPath: "/fixture/aft", poolOptions: {}, configOverrides: {} },
+      { createPool },
+    );
+
+    const hostOldA = hostHarness();
+    const hostB = hostHarness();
+    const rpcOldA = await Effect.runPromise(
+      Effect.scoped(registerAftRpc(hostOldA.context, { directory: projectRootA }, leaseOldA)),
+    );
+    const rpcB = await Effect.runPromise(
+      Effect.scoped(registerAftRpc(hostB.context, { directory: projectRootB }, leaseB)),
+    );
+
+    // Track mounted-footer state for Location A across the server-side reload
+    // (initial fetch + re-fetch on statusInvalidated) and for sibling Location B.
+    const mountFooter = (host: ReturnType<typeof hostHarness>, sessionID: string) => {
+      let segment: string | null = null;
+      let cursor = 0;
+      const poll = async () => {
+        const snapshot = await host.getStatus()({ sessionID });
+        segment = formatAftStatusSegment(coerceAftStatus(snapshot));
+      };
+      const drainEvents = async () => {
+        if (host.clients.tui.length === cursor) return false;
+        const hadInvalidation = host.clients.tui
+          .slice(cursor)
+          .some((event) => event.name === "statusInvalidated");
+        cursor = host.clients.tui.length;
+        if (hadInvalidation) await poll();
+        return hadInvalidation;
+      };
+      return {
+        poll,
+        drainEvents,
+        segment: () => segment,
+      };
+    };
+
+    let leaseNewA: AftTransportPool | null = null;
+    let rpcNewA: Awaited<
+      ReturnType<typeof Effect.runPromise<Awaited<ReturnType<typeof registerAftRpc>>>>
+    > | null = null;
+    try {
+      const footerOldA = mountFooter(hostOldA, "ses_a");
+      const footerB = mountFooter(hostB, "ses_b");
+      await footerOldA.poll();
+      await footerB.poll();
+      expect(footerOldA.segment()).toBeNull();
+      expect(footerB.segment()).toBeNull();
+
+      // Activate both Locations before reload.
+      await leaseOldA.getBridge(projectRootA).toolCall("ses_a", "aft_outline", {});
+      await leaseB.getBridge(projectRootB).toolCall("ses_b", "aft_outline", {});
+      await settleEmits();
+      expect(await footerOldA.drainEvents()).toBe(true);
+      expect(await footerB.drainEvents()).toBe(true);
+      expect(footerOldA.segment()).toBe("AFT E1 W0 | T0");
+      expect(footerB.segment()).toBe("AFT E2 W0 | T0");
+
+      const oldALeaseEvents: string[] = [];
+      const unsubOldALease = leaseOldA.subscribeBridgeActivations?.((r) =>
+        oldALeaseEvents.push(`act:${r}`),
+      );
+      const unsubOldAEvict = leaseOldA.subscribeBridgeEvictions?.((r) =>
+        oldALeaseEvents.push(`evict:${r}`),
+      );
+
+      // Server-side plugin reload for Location A: dispose old RPC + release old lease,
+      // then acquire a fresh lease and re-register RPC for Location A while B stays live.
+      await rpcOldA.dispose();
+      await releaseBridge(leaseOldA);
+      const oldAEventCountAfterDispose = hostOldA.clients.tui.length;
+
+      leaseNewA = await acquireBridge(
+        projectRootA,
+        { harness: "opencode", binaryPath: "/fixture/aft", poolOptions: {}, configOverrides: {} },
+        { createPool },
+      );
+      const hostNewA = hostHarness();
+      rpcNewA = await Effect.runPromise(
+        Effect.scoped(registerAftRpc(hostNewA.context, { directory: projectRootA }, leaseNewA)),
+      );
+      const footerNewA = mountFooter(hostNewA, "ses_a");
+      await footerNewA.poll();
+      expect(footerNewA.segment()).toBe("AFT E1 W0 | T0");
+
+      // Fire lifecycle (eviction + activation) and status push events on both roots.
+      activeByRoot.delete(projectRootA);
+      for (const listener of evictionListeners) listener(projectRootA);
+      activeByRoot.set(projectRootA, bridgeA);
+      for (const listener of activationListeners) listener(projectRootA);
+      bridgeA.publish({
+        ...statusSnapshot("ses_a"),
+        cache_role: "main",
+        status_bar: { errors: 11, warnings: 0, todos: 0 },
+      });
+
+      bridgeB.publish({
+        ...statusSnapshot("ses_b"),
+        cache_role: "main",
+        status_bar: { errors: 22, warnings: 0, todos: 0 },
+      });
+      await settleEmits();
+
+      // Old Location A lease & RPC must receive zero lifecycle or status events.
+      expect(oldALeaseEvents).toEqual([]);
+      expect(hostOldA.clients.tui.length).toBe(oldAEventCountAfterDispose);
+      expect(statusListenersByRoot.get(projectRootA)?.size).toBe(1);
+
+      // Reloaded Location A and untouched Location B both stay live and update their footers.
+      expect(await footerNewA.drainEvents()).toBe(true);
+      expect(footerNewA.segment()).toBe("AFT E11 W0 | T0");
+      expect(await footerB.drainEvents()).toBe(true);
+      expect(footerB.segment()).toBe("AFT E22 W0 | T0");
+
+      unsubOldALease?.();
+      unsubOldAEvict?.();
+    } finally {
+      await rpcNewA?.dispose();
+      if (leaseNewA) await releaseBridge(leaseNewA);
+      await rpcOldA.dispose();
+      await releaseBridge(leaseOldA);
+      await rpcB.dispose();
+      await releaseBridge(leaseB);
+      rmSync(projectRootA, { recursive: true, force: true });
+      rmSync(projectRootB, { recursive: true, force: true });
     }
   });
 

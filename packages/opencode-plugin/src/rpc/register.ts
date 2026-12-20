@@ -213,6 +213,11 @@ export function registerAftRpc(
     };
     const initialBridge = pool.getActiveBridgeForRoot(root);
     let rootState: "not_started" | "starting" | "ready" = resolveRootState(initialBridge);
+    // Track whether the most recent ready-state status read failed while the
+    // connection stayed up. If so, the next successful tool/command call on the
+    // same connection re-invalidates the footer so it does not stay hidden or
+    // stuck on stale counts until an unrelated push arrives.
+    let statusReadNeedsRefresh = false;
 
     const emit = async (
       name: keyof typeof AftRpc.events,
@@ -250,13 +255,17 @@ export function registerAftRpc(
       observedBridgeUnsubscribe = bridge.subscribeStatus(publishStatus);
     };
 
-    const syncRootActivation = (activeBridge?: AftProjectTransport | null): void => {
+    const syncRootActivation = (
+      activeBridge?: AftProjectTransport | null,
+      options?: { callSucceeded?: boolean },
+    ): void => {
       if (disposed) return;
       const resolved =
         activeBridge !== undefined ? activeBridge : pool.getActiveBridgeForRoot(root);
       const nextState = resolveRootState(resolved);
       if (nextState === "not_started") {
         clearObservedBridge();
+        statusReadNeedsRefresh = false;
         if (rootState !== "not_started") {
           rootState = "not_started";
           void emit("statusInvalidated", {}).catch(() => {});
@@ -264,13 +273,20 @@ export function registerAftRpc(
         return;
       }
       observeBridge(resolved);
-      if (rootState === nextState) return;
-      rootState = nextState;
-      // When a Location transitions between `not_started`, `starting`, and
-      // `ready` (including Subc transports that do not expose `subscribeStatus`
-      // and reconnects that reuse the same facade), broadcast a Location-wide
-      // invalidation so every mounted footer/sidebar refreshes without remount.
-      void emit("statusInvalidated", {}).catch(() => {});
+      if (rootState !== nextState) {
+        rootState = nextState;
+        statusReadNeedsRefresh = false;
+        // When a Location transitions between `not_started`, `starting`, and
+        // `ready` (including Subc transports that do not expose `subscribeStatus`
+        // and reconnects that reuse the same facade), broadcast a Location-wide
+        // invalidation so every mounted footer/sidebar refreshes without remount.
+        void emit("statusInvalidated", {}).catch(() => {});
+        return;
+      }
+      if (nextState === "ready" && statusReadNeedsRefresh && options?.callSucceeded) {
+        statusReadNeedsRefresh = false;
+        void emit("statusInvalidated", {}).catch(() => {});
+      }
     };
 
     const wrapTransport = (bridge: AftProjectTransport): AftProjectTransport => {
@@ -280,19 +296,28 @@ export function registerAftRpc(
         get(target, prop, receiver) {
           if (prop === "toolCall") {
             return async (...args: Parameters<AftProjectTransport["toolCall"]>) => {
+              let succeeded = false;
               try {
-                return await target.toolCall(...args);
+                const reply = await target.toolCall(...args);
+                succeeded = matchesLocationRoot(target.getCwd()) && reply?.success !== false;
+                return reply;
               } finally {
-                syncRootActivation();
+                syncRootActivation(undefined, { callSucceeded: succeeded });
               }
             };
           }
           if (prop === "send") {
             return async (...args: Parameters<AftProjectTransport["send"]>) => {
+              let succeeded = false;
               try {
-                return await target.send(...args);
+                const reply = await target.send(...args);
+                succeeded =
+                  matchesLocationRoot(target.getCwd()) &&
+                  args[0] !== "status" &&
+                  reply?.success !== false;
+                return reply;
               } finally {
-                syncRootActivation();
+                syncRootActivation(undefined, { callSucceeded: succeeded });
               }
             };
           }
@@ -324,13 +349,37 @@ export function registerAftRpc(
           const cached = bridge.getCachedStatus();
           const cachedSessionID = cached ? sessionFromSnapshot(cached) : undefined;
           if (cached && cachedSessionID === sessionID) {
+            statusReadNeedsRefresh = false;
             return Effect.succeed({ success: true, ...cached });
           }
           const requestToken = bridge.getStatusCacheToken ? bridge.getStatusCacheToken() : bridge;
           return Effect.tryPromise({
             try: (signal) =>
               bridge.send("status", { session_id: sessionID }, { abortSignal: signal }),
-            catch: (error) => error,
+            catch: (error) => {
+              // If the status request failed (without being aborted by a newer
+              // refresh) while this exact transport generation is still active
+              // and ready, mark the footer as needing a refresh on the next
+              // successful call.
+              const isAbortError = error instanceof Error && error.name === "AbortError";
+              const currentBridge = pool.getActiveBridgeForRoot(root);
+              const currentToken = currentBridge
+                ? currentBridge.getStatusCacheToken
+                  ? currentBridge.getStatusCacheToken()
+                  : currentBridge
+                : null;
+              if (
+                !isAbortError &&
+                currentBridge !== null &&
+                currentBridge === bridge &&
+                requestToken != null &&
+                currentToken === requestToken &&
+                resolveRootState(currentBridge) === "ready"
+              ) {
+                statusReadNeedsRefresh = true;
+              }
+              return error;
+            },
           }).pipe(
             Effect.flatMap((response) => {
               const currentBridge = pool.getActiveBridgeForRoot(root);
@@ -358,7 +407,10 @@ export function registerAftRpc(
                 );
               }
               if (response.success !== false) {
+                statusReadNeedsRefresh = false;
                 currentBridge.cacheStatusSnapshot(response, requestToken);
+              } else {
+                statusReadNeedsRefresh = true;
               }
               return Effect.succeed(response);
             }),
@@ -512,11 +564,15 @@ export function registerAftRpc(
         configurable: true,
         writable: true,
         async value(...args: Parameters<NonNullable<AftTransportPool["sendForCanonicalRoot"]>>) {
+          let succeeded = false;
           try {
-            return await sendForCanonicalRoot.apply(pool, args);
+            const reply = await sendForCanonicalRoot.apply(pool, args);
+            succeeded =
+              matchesLocationRoot(args[0]) && args[1] !== "status" && reply?.success !== false;
+            return reply;
           } finally {
             observeBridge(pool.getActiveBridgeForRoot(args[0]));
-            syncRootActivation();
+            syncRootActivation(undefined, { callSucceeded: succeeded });
           }
         },
       });
@@ -525,11 +581,14 @@ export function registerAftRpc(
       configurable: true,
       writable: true,
       async value(...args: Parameters<AftTransportPool["toolCall"]>) {
+        let succeeded = false;
         try {
-          return await toolCall.apply(pool, args);
+          const reply = await toolCall.apply(pool, args);
+          succeeded = matchesLocationRoot(args[0]) && reply?.success !== false;
+          return reply;
         } finally {
           observeBridge(pool.getActiveBridgeForRoot(args[0]));
-          syncRootActivation();
+          syncRootActivation(undefined, { callSucceeded: succeeded });
         }
       },
     });
@@ -540,11 +599,14 @@ export function registerAftRpc(
         async value(
           ...args: Parameters<NonNullable<AftTransportPool["toolCallForCanonicalRoot"]>>
         ) {
+          let succeeded = false;
           try {
-            return await toolCallForCanonicalRoot.apply(pool, args);
+            const reply = await toolCallForCanonicalRoot.apply(pool, args);
+            succeeded = matchesLocationRoot(args[0]) && reply?.success !== false;
+            return reply;
           } finally {
             observeBridge(pool.getActiveBridgeForRoot(args[0]));
-            syncRootActivation();
+            syncRootActivation(undefined, { callSucceeded: succeeded });
           }
         },
       });
