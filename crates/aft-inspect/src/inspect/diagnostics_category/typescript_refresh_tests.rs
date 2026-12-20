@@ -239,9 +239,9 @@ fn scoped_typescript_handles_bom_in_owning_and_extended_configs() {
 }
 
 #[test]
-fn scoped_typescript_handles_config_whitespace_accepted_only_by_tsserver() {
+fn scoped_typescript_reuses_config_with_unicode_whitespace() {
     let Some(modules) =
-        pinned_ts5_modules("scoped_typescript_handles_config_whitespace_accepted_only_by_tsserver")
+        pinned_ts5_modules("scoped_typescript_reuses_config_with_unicode_whitespace")
     else {
         return;
     };
@@ -270,7 +270,7 @@ fn scoped_typescript_handles_config_whitespace_accepted_only_by_tsserver() {
     assert_eq!(
         ts.refresh_epoch(),
         epoch,
-        "unchanged opaque configs must not reload"
+        "Unicode whitespace should not make this config opaque"
     );
 }
 

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use serde_json::Value;
 
-use crate::jsonc::strip_jsonc;
+use crate::jsonc::strip_jsonc_with_whitespace;
 use crate::lsp::roots::{find_workspace_root_with_mode, RootPathMode, ServerKey};
 
 const TSCONFIG_JSON: &str = "tsconfig.json";
@@ -293,7 +293,7 @@ fn parse_tsconfig(tsconfig_path: &Path) -> Result<RawTsConfig, String> {
 
 pub(crate) fn parse_tsconfig_source(source: &str) -> serde_json::Result<RawTsConfig> {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let value = serde_json::from_str::<Value>(&strip_jsonc(source))?;
+    let value = serde_json::from_str::<Value>(&strip_jsonc_with_whitespace(source, ts_whitespace))?;
     Ok(RawTsConfig {
         extends: match value.get("extends") {
             Some(Value::String(single)) => vec![single.clone()],
@@ -314,6 +314,24 @@ pub(crate) fn parse_tsconfig_source(source: &str) -> serde_json::Result<RawTsCon
             .get("compilerOptions")
             .and_then(|compiler_options| string_field(compiler_options, "outDir")),
     })
+}
+
+// Match tsserver's scanner outside strings, including its line-comment endings.
+fn ts_whitespace(ch: char) -> char {
+    match ch {
+        '\r' | '\u{2028}' | '\u{2029}' => '\n',
+        '\u{b}'
+        | '\u{c}'
+        | '\u{85}'
+        | '\u{a0}'
+        | '\u{1680}'
+        | '\u{2000}'..='\u{200b}'
+        | '\u{202f}'
+        | '\u{205f}'
+        | '\u{3000}'
+        | '\u{feff}' => ' ',
+        _ => ch,
+    }
 }
 
 fn build_resolved_config(tsconfig_dir: &Path, fields: ResolvedFields) -> Option<ResolvedTsConfig> {
@@ -619,6 +637,18 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn tsconfig_whitespace_is_normalized_only_outside_strings() {
+        let config = super::parse_tsconfig_source(concat!(
+            "{ // line comment\u{2028}",
+            "\u{a0}\"files\":[\"with\u{a0}space.ts\",\u{200b}],",
+            "// line comment\u{2029}\"compilerOptions\":{\"types\":[\"./runtime.d.ts\"]},}",
+        ))
+        .unwrap();
+        assert_eq!(config.files.unwrap(), ["with\u{a0}space.ts"]);
+        assert_eq!(config.types.unwrap(), ["./runtime.d.ts"]);
     }
 
     #[test]

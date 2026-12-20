@@ -13,7 +13,7 @@ use std::time::SystemTime;
 
 #[derive(Default)]
 pub(super) struct ConfigInputs {
-    configs: HashMap<PathBuf, ParsedConfig>,
+    configs: HashMap<PathBuf, ConfigStamp>,
     source_names: HashMap<PathBuf, HashMap<PathBuf, HashSet<OsString>>>,
 }
 
@@ -24,11 +24,17 @@ impl ConfigInputs {
 }
 
 #[derive(Clone)]
-struct ParsedConfig {
+struct ConfigStamp {
     modified: SystemTime,
     len: u64,
     digest: blake3::Hash,
-    fields: Arc<RawTsConfig>,
+    fields: Option<Arc<RawTsConfig>>,
+}
+
+#[derive(Default)]
+struct ConfigTree {
+    types: Option<Vec<String>>,
+    has_opaque_config: bool,
 }
 
 impl Probe {
@@ -37,12 +43,13 @@ impl Probe {
         hasher: &mut blake3::Hasher,
         config: &Path,
         boundary: &Path,
-    ) -> Option<()> {
+    ) -> Option<bool> {
         let (config, metadata) = self.local_file_input(hasher, config, boundary)??;
-        let types = self.config_tree(hasher, &config, &metadata, boundary, &mut HashSet::new())?;
+        let inputs = self.config_tree(hasher, &config, &metadata, boundary, &mut HashSet::new())?;
         // TypeScript resolves automatic type directives from the consuming config,
         // including types inherited from a config in a different directory.
-        self.type_inputs(hasher, types, config.parent()?, boundary)
+        self.type_inputs(hasher, inputs.types, config.parent()?, boundary)?;
+        Some(inputs.has_opaque_config)
     }
 
     fn config_tree(
@@ -52,16 +59,23 @@ impl Probe {
         metadata: &Metadata,
         boundary: &Path,
         parents: &mut HashSet<PathBuf>,
-    ) -> Option<Option<Vec<String>>> {
+    ) -> Option<ConfigTree> {
         if parents.len() > MAX_EXTENDS_DEPTH || !parents.insert(config.to_path_buf()) {
             return None;
         }
-        let parsed = self.parsed_config(config, metadata)?;
-        hasher.update(parsed.digest.as_bytes());
-        let fields = &parsed.fields;
+        let stamp = self.config_stamp(config, metadata)?;
+        hasher.update(stamp.digest.as_bytes());
+        let Some(fields) = stamp.fields else {
+            // The file was read and stamped, but the set of references is unknown.
+            parents.remove(config);
+            return Some(ConfigTree {
+                types: None,
+                has_opaque_config: true,
+            });
+        };
         let origin = config.parent()?;
 
-        let mut inherited_types = None;
+        let mut inputs = ConfigTree::default();
         for parent in &fields.extends {
             self.check_deadline()?;
             let parent = parent.trim().replace('\\', "/");
@@ -72,9 +86,10 @@ impl Probe {
                 if let Some((parent, metadata)) =
                     self.local_file_input(hasher, &candidate, boundary)?
                 {
-                    let types = self.config_tree(hasher, &parent, &metadata, boundary, parents)?;
-                    if types.is_some() {
-                        inherited_types = types;
+                    let parent = self.config_tree(hasher, &parent, &metadata, boundary, parents)?;
+                    inputs.has_opaque_config |= parent.has_opaque_config;
+                    if parent.types.is_some() {
+                        inputs.types = parent.types;
                     }
                     break;
                 }
@@ -97,7 +112,8 @@ impl Probe {
             }
         }
         parents.remove(config);
-        Some(fields.types.clone().or(inherited_types))
+        inputs.types = fields.types.clone().or(inputs.types);
+        Some(inputs)
     }
 
     fn type_inputs(
@@ -228,7 +244,7 @@ impl Probe {
         Some(Some((target, metadata)))
     }
 
-    fn parsed_config(&mut self, config: &Path, metadata: &Metadata) -> Option<ParsedConfig> {
+    fn config_stamp(&mut self, config: &Path, metadata: &Metadata) -> Option<ConfigStamp> {
         let modified = metadata.modified().ok()?;
         let len = metadata.len();
         if let Some(parsed) = self.config_inputs.configs.get(config) {
@@ -238,17 +254,16 @@ impl Probe {
         }
         let source = self.read_config(config, metadata)?;
         // TypeScript can accept syntax or encodings this JSONC parser cannot.
-        // Track the raw bytes in that case, but do not infer referenced paths
-        // from the unparsed config. All other inputs are still checked.
+        // Distinguish an opaque config from one with no declared references.
         let fields = std::str::from_utf8(&source)
             .ok()
             .and_then(|text| parse_tsconfig_source(text).ok())
-            .unwrap_or_default();
-        let parsed = ParsedConfig {
+            .map(Arc::new);
+        let parsed = ConfigStamp {
             modified,
             len,
             digest: blake3::hash(&source),
-            fields: Arc::new(fields),
+            fields,
         };
         self.config_inputs
             .configs

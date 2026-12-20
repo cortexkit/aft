@@ -10,7 +10,7 @@ mod inputs;
 #[derive(Default)]
 struct Project {
     files: Vec<PathBuf>,
-    before: Option<blake3::Hash>,
+    before: Option<inputs::Snapshot>,
 }
 
 struct ServerProjects {
@@ -77,10 +77,12 @@ pub(super) fn prepare(
     };
     let work_deadline = before_recheck(deadline, remaining_time);
     for (key, server) in snapshots {
-        let inputs = server
-            .projects
-            .iter()
-            .map(|(dir, project)| (dir.as_path(), project.before));
+        let inputs = server.projects.iter().map(|(dir, project)| {
+            (
+                dir.as_path(),
+                project.before.and_then(inputs::Snapshot::reload_baseline),
+            )
+        });
         match LspManager::refresh_typescript_projects(manager, &key, inputs, work_deadline) {
             Ok(epoch) => refreshes.ready.push((key, epoch, server)),
             Err(error) => {
@@ -136,11 +138,16 @@ impl Refreshes {
             let current = manager.lock().finish_typescript_project_refresh(
                 &key,
                 epoch,
-                projects
-                    .iter()
-                    .map(|(dir, verified, _)| (dir.as_path(), *verified)),
+                projects.iter().map(|(dir, verified, _)| {
+                    (
+                        dir.as_path(),
+                        verified.and_then(inputs::Snapshot::reload_baseline),
+                    )
+                }),
             );
             for (_, verified, files) in projects {
+                // A reloaded opaque config can yield a current report even though
+                // its snapshot cannot be used to skip a future reload.
                 if !current || verified.is_none() {
                     reject_reports(sweep, &key, files);
                 }

@@ -5,10 +5,16 @@
 //! that appear immediately before `]` or `}`.
 
 pub fn strip_jsonc(source: &str) -> String {
-    strip_trailing_commas(&strip_jsonc_comments(source))
+    strip_jsonc_with_whitespace(source, std::convert::identity)
 }
 
-pub(crate) fn strip_jsonc_comments(source: &str) -> String {
+/// Map extra whitespace accepted by a JSONC dialect outside of strings.
+/// A character mapped to `\n` also ends a line comment.
+pub fn strip_jsonc_with_whitespace(source: &str, normalize: impl Fn(char) -> char) -> String {
+    strip_trailing_commas(&strip_jsonc_comments(source, normalize))
+}
+
+fn strip_jsonc_comments(source: &str, normalize: impl Fn(char) -> char) -> String {
     let mut output = String::with_capacity(source.len());
     let mut chars = source.chars().peekable();
     let mut in_string = false;
@@ -38,7 +44,7 @@ pub(crate) fn strip_jsonc_comments(source: &str) -> String {
                 Some('/') => {
                     chars.next();
                     for next in chars.by_ref() {
-                        if next == '\n' {
+                        if normalize(next) == '\n' {
                             output.push('\n');
                             break;
                         }
@@ -49,7 +55,7 @@ pub(crate) fn strip_jsonc_comments(source: &str) -> String {
                     let mut previous = '\0';
                     let mut had_newline = false;
                     for next in chars.by_ref() {
-                        if next == '\n' {
+                        if normalize(next) == '\n' {
                             output.push('\n');
                             had_newline = true;
                         }
@@ -68,7 +74,7 @@ pub(crate) fn strip_jsonc_comments(source: &str) -> String {
             continue;
         }
 
-        output.push(ch);
+        output.push(normalize(ch));
     }
 
     output
@@ -122,7 +128,9 @@ mod tests {
     use super::{strip_jsonc, strip_jsonc_comments, strip_trailing_commas};
 
     fn strip_like_before(source: &str) -> String {
-        let chars: Vec<_> = strip_jsonc_comments(source).chars().collect();
+        let chars: Vec<_> = strip_jsonc_comments(source, std::convert::identity)
+            .chars()
+            .collect();
         let mut in_string = false;
         let mut escaped = false;
         let mut output = String::new();
@@ -181,7 +189,7 @@ mod tests {
         assert_same_as_before(source);
 
         assert_eq!(
-            strip_jsonc_comments(source),
+            strip_jsonc_comments(source, std::convert::identity),
             r#"{
   "url": "https://example.com//path",
   "escaped": "\"// not a comment\"",
@@ -198,7 +206,7 @@ mod tests {
         assert_same_as_before(source);
 
         assert_eq!(
-            strip_jsonc_comments(source),
+            strip_jsonc_comments(source, std::convert::identity),
             "{\n\n\n\"enabled\": true\n}\n"
         );
     }

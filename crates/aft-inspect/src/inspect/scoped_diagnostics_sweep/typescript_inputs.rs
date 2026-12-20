@@ -13,13 +13,26 @@ const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 #[path = "typescript_config_inputs.rs"]
 mod config;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Snapshot {
+    digest: blake3::Hash,
+    has_opaque_config: bool,
+}
+
+impl Snapshot {
+    pub(super) fn reload_baseline(self) -> Option<blake3::Hash> {
+        // An unchanged config does not prove that the paths it names are unchanged.
+        (!self.has_opaque_config).then_some(self.digest)
+    }
+}
+
 pub(super) struct Probe {
     deadline: Instant,
     remaining_metadata_ops: usize,
     remaining_entries: usize,
     remaining_config_bytes: usize,
     canonical_dirs: HashMap<PathBuf, PathBuf>,
-    directories: HashMap<(PathBuf, Option<PathBuf>), blake3::Hash>,
+    directories: HashMap<(PathBuf, Option<PathBuf>), Snapshot>,
     config_inputs: config::ConfigInputs,
 }
 
@@ -80,7 +93,7 @@ impl Probe {
     }
 
     /// `None` means the input set was not verified, not that it was empty.
-    pub(super) fn snapshot(&mut self, project: &Path, boundary: &Path) -> Option<blake3::Hash> {
+    pub(super) fn snapshot(&mut self, project: &Path, boundary: &Path) -> Option<Snapshot> {
         // Config inputs are checked against resolved paths. Resolve both roots
         // too so aliases such as macOS /var and /private/var cannot disagree.
         let boundary = self.canonical_dir(boundary)?;
@@ -89,26 +102,31 @@ impl Probe {
             return None;
         }
         let mut hasher = blake3::Hasher::new();
+        let mut has_opaque_config = false;
         for dir in project.ancestors() {
             self.check_deadline()?;
             let project_boundary = (dir == project.as_path()).then_some(boundary.as_path());
             let key = (dir.to_path_buf(), project_boundary.map(Path::to_path_buf));
-            let digest = match self.directories.get(&key) {
-                Some(digest) => *digest,
+            let inputs = match self.directories.get(&key) {
+                Some(inputs) => *inputs,
                 None => {
-                    let digest = self.directory(dir, project_boundary)?;
-                    self.directories.insert(key, digest);
-                    digest
+                    let inputs = self.directory(dir, project_boundary)?;
+                    self.directories.insert(key, inputs);
+                    inputs
                 }
             };
             hash_path(&mut hasher, dir);
-            hasher.update(digest.as_bytes());
+            hasher.update(inputs.digest.as_bytes());
+            has_opaque_config |= inputs.has_opaque_config;
             if dir == boundary.as_path() {
                 break;
             }
         }
         self.check_deadline()?;
-        Some(hasher.finalize())
+        Some(Snapshot {
+            digest: hasher.finalize(),
+            has_opaque_config,
+        })
     }
 
     fn canonical_dir(&mut self, path: &Path) -> Option<PathBuf> {
@@ -122,7 +140,7 @@ impl Probe {
         Some(resolved)
     }
 
-    fn directory(&mut self, dir: &Path, project_boundary: Option<&Path>) -> Option<blake3::Hash> {
+    fn directory(&mut self, dir: &Path, project_boundary: Option<&Path>) -> Option<Snapshot> {
         let mut entries = self.read_dir(dir)?;
         let mut records = BTreeMap::new();
         while let Some(entry) = self.next_entry(&mut entries)? {
@@ -141,6 +159,7 @@ impl Probe {
         }
         let scopes = self.node_modules(&dir.join("node_modules"), &mut records)?;
         let mut hasher = blake3::Hasher::new();
+        let mut has_opaque_config = false;
         if let Some(boundary) = project_boundary {
             // tsconfig.json wins over jsconfig.json when both are present.
             if let Some(config) = ["tsconfig.json", "jsconfig.json"]
@@ -148,7 +167,7 @@ impl Probe {
                 .map(|name| dir.join(name))
                 .find(|path| records.contains_key(path))
             {
-                self.explicit_config_inputs(&mut hasher, &config, boundary)?;
+                has_opaque_config = self.explicit_config_inputs(&mut hasher, &config, boundary)?;
             }
         }
         hasher.update(scopes.as_bytes());
@@ -157,7 +176,10 @@ impl Probe {
             hasher.update(&metadata.len().to_le_bytes());
             hash_mtime(&mut hasher, metadata.modified().ok()?);
         }
-        Some(hasher.finalize())
+        Some(Snapshot {
+            digest: hasher.finalize(),
+            has_opaque_config,
+        })
     }
 
     fn node_modules(
@@ -435,6 +457,7 @@ mod tests {
         let snapshot = || probe().snapshot(root, root).unwrap();
         let initial = snapshot();
         assert_eq!(snapshot(), initial);
+        assert!(initial.reload_baseline().is_none());
         fs::write(root.join("generated/runtime.d.ts"), "").unwrap();
         assert_ne!(snapshot(), initial, "parsed paths are still tracked");
     }
