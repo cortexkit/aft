@@ -376,6 +376,9 @@ pub fn run_diagnostics_category(
 }
 
 mod batches;
+
+#[cfg(all(test, unix))]
+mod typescript_refresh_tests;
 pub use batches::InspectDiagnosticBatches;
 use batches::{BatchFilter, CollectedBatch, ScopedBatchCoverage};
 
