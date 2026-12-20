@@ -2,6 +2,8 @@
 
 pub(crate) mod plan;
 mod receipts;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

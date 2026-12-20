@@ -1,0 +1,308 @@
+use std::fs;
+use std::sync::{Arc, RwLock};
+
+use cortexkit_project_identity::{EnumerateReply, ResolveReply};
+use serde_json::{json, Value};
+
+use super::*;
+use crate::agent_data::ProjectRegistry;
+use crate::checkpoint::CheckpointStore;
+
+#[derive(Debug)]
+struct Registry(RwLock<ResolveReply>);
+
+impl ProjectRegistry for Registry {
+    fn resolve(&self, _: &Path) -> Result<ResolveReply, String> {
+        Ok(self.0.read().unwrap().clone())
+    }
+
+    fn enumerate(&self) -> Result<EnumerateReply, String> {
+        let reply = self.0.read().unwrap();
+        let Presence::Present(records) = &reply.root_records else {
+            return Err("test registry has no root records".into());
+        };
+        if records.iter().all(|record| record.root_key.is_none()) {
+            return Err("a local copy must not need portable root enumeration".into());
+        }
+        Ok(serde_json::from_value(
+            json!({"workspaces":[],"generation":1,"incarnation":"fixture",
+            "projects":[{"projectId":reply.project_id,"name":"benchmarks",
+                "roots":records.iter().map(|record| &record.root).collect::<Vec<_>>(),
+                "implicit":false,"refKind":"local","rootRecords":records}]}),
+        )
+        .unwrap())
+    }
+}
+
+fn root_record(root: &Path) -> Value {
+    json!({"root":root,"remotes":[],"identity":"bound","incarnation":null,
+        "registrationEpoch":null,"approval":{"state":"approved","journalSeq":null}})
+}
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    stores: NativeStores,
+    registry: Arc<Registry>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("benchmarks");
+        fs::create_dir(&root).unwrap();
+        let registry = Arc::new(Registry(RwLock::new(Self::reply(
+            &root,
+            json!([root_record(&root)]),
+        ))));
+        let stores = NativeStores {
+            storage_root: base.join("storage"),
+            registry: registry.clone(),
+            database: None,
+        };
+        Self {
+            _temp: temp,
+            root,
+            stores,
+            registry,
+        }
+    }
+
+    fn reply(root: &Path, records: Value) -> ResolveReply {
+        serde_json::from_value(json!({"projectId":"pj-8927c1cb18bee339","via":"root",
+            "gone":false,"generation":1,"incarnation":"fixture","canonicalRoot":root,
+            "rootRecords":records}))
+        .unwrap()
+    }
+
+    fn undo(&self, harness: Harness) -> BackupStore {
+        let mut store = BackupStore::new();
+        store.set_storage_dir_for_harness(self.stores.storage_root.clone(), harness, 0);
+        store.set_portable_registry(self.registry.clone());
+        store
+    }
+
+    fn checkpoints(&self, harness: Harness) -> CheckpointStore {
+        let mut store =
+            CheckpointStore::for_portable_history(self.stores.storage_root.clone(), &harness);
+        store.set_portable_registry(self.registry.clone());
+        store
+    }
+
+    fn seed(&self, path: &Path) {
+        fs::write(path, b"checkpoint baseline").unwrap();
+        self.checkpoints(Harness::Pi)
+            .create_for_files("source", "saved", vec![path.to_path_buf()])
+            .unwrap();
+        fs::write(path, b"undo baseline").unwrap();
+        let mut undo = self.undo(Harness::Pi);
+        assert!(undo.snapshot("source", path, "edit").unwrap().is_some());
+        fs::write(path, b"current").unwrap();
+        undo.record_post_mutation_states();
+    }
+
+    fn copy(&self, folder: &Path) -> Result<Done, Error> {
+        copy(
+            &self.stores,
+            serde_json::from_value(json!({"request_key":"copy","folder":folder,
+                "from":{"harness":"pi","session":"source"},
+                "to":{"harness":"broca","session":"target"}}))
+            .unwrap(),
+        )
+    }
+
+    fn assert_refused_without_writes(&self, folder: &Path) {
+        assert!(matches!(
+            self.copy(folder),
+            Err(Error::Invalid("Folder is not in a registered project."))
+        ));
+        let storage = &self.stores.storage_root;
+        assert!(!storage.join("runner").exists());
+        assert!(fs::read_dir(storage.join("copy-session-receipts"))
+            .unwrap()
+            .all(|entry| entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_none_or(|ext| ext != "json")));
+    }
+
+    fn assert_copied(&self, folder: &Path, path: &Path) {
+        let expected = Done {
+            undo_files: 1,
+            undo_entries: 1,
+            checkpoints: 1,
+            ..Done::default()
+        };
+        assert_eq!(self.copy(folder).unwrap(), expected);
+        assert_eq!(
+            self.copy(folder).unwrap(),
+            Done {
+                already_done: true,
+                ..expected
+            }
+        );
+        assert_eq!(fs::read(path).unwrap(), b"current");
+        self.undo(Harness::Runner)
+            .restore_latest("target", path)
+            .unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"undo baseline");
+        fs::write(path, b"current").unwrap();
+        self.checkpoints(Harness::Runner)
+            .restore("target", "saved")
+            .unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"checkpoint baseline");
+    }
+}
+
+#[test]
+fn copy_keyless_root_restores_history_after_same_key_was_refused() {
+    let f = Fixture::new();
+    let path = f.root.join("edit.txt");
+    f.seed(&path);
+    f.registry.0.write().unwrap().gone = true;
+    f.assert_refused_without_writes(&f.root);
+    f.registry.0.write().unwrap().gone = false;
+    f.assert_copied(&f.root, &path);
+}
+
+#[test]
+fn copy_uses_the_matching_root_in_a_mixed_project() {
+    for keyed in [false, true] {
+        let f = Fixture::new();
+        let other = f.root.with_file_name("keyed");
+        fs::create_dir(&other).unwrap();
+        let mut keyed_record = root_record(&other);
+        keyed_record["rootKey"] = json!({"kind":"label","rootKey":"checkout"});
+        keyed_record["identity"] = json!("unbound");
+        *f.registry.0.write().unwrap() =
+            Fixture::reply(&f.root, json!([root_record(&f.root), keyed_record]));
+        let root = if keyed { &other } else { &f.root };
+        let folder = root.join("nested");
+        fs::create_dir(&folder).unwrap();
+        let path = root.join("edit.txt");
+        f.seed(&path);
+        f.assert_copied(&folder, &path);
+    }
+}
+
+#[test]
+fn keyless_copy_exports_keyed_siblings_but_drops_other_keyless_roots() {
+    let f = Fixture::new();
+    let keyed = f.root.with_file_name("keyed");
+    let keyless = f.root.with_file_name("other-keyless");
+    let mut keyed_record = root_record(&keyed);
+    keyed_record["rootKey"] = json!({"kind":"label","rootKey":"checkout"});
+    *f.registry.0.write().unwrap() = Fixture::reply(
+        &f.root,
+        json!([root_record(&f.root), keyed_record, root_record(&keyless)]),
+    );
+
+    let mut source = f.undo(Harness::Pi);
+    for (root, op) in [
+        (&f.root, "selected"),
+        (&keyed, "keyed"),
+        (&keyless, "keyless"),
+    ] {
+        fs::create_dir_all(root).unwrap();
+        let path = root.join("edit.txt");
+        fs::write(&path, b"undo baseline").unwrap();
+        assert!(source
+            .snapshot_with_op("source", &path, "edit", Some(op))
+            .unwrap()
+            .is_some());
+        fs::write(&path, b"current").unwrap();
+        source.record_post_mutation_states();
+    }
+
+    assert_eq!(
+        f.copy(&f.root).unwrap(),
+        Done {
+            undo_files: 2,
+            undo_entries: 2,
+            dropped: DropCounts([("machine_local_path".into(), 1)].into()),
+            ..Done::default()
+        }
+    );
+    let target = f.undo(Harness::Runner);
+    for root in [&f.root, &keyed] {
+        assert_eq!(
+            target.disk_history_count("target", &root.join("edit.txt")),
+            1
+        );
+    }
+    assert_eq!(
+        target.disk_history_count("target", &keyless.join("edit.txt")),
+        0
+    );
+}
+
+#[test]
+fn copy_refuses_an_outside_folder_and_unusable_root_records() {
+    let f = Fixture::new();
+    f.assert_refused_without_writes(f.root.parent().unwrap());
+
+    for (field, value) in [
+        ("rootKeyMismatch", json!(true)),
+        ("approval", json!({"state":"unapproved","journalSeq":null})),
+        ("identity", json!("replaced")),
+    ] {
+        let mut record = root_record(&f.root);
+        record["rootKey"] = json!({"kind":"label","rootKey":"checkout"});
+        record[field] = value;
+        *f.registry.0.write().unwrap() = Fixture::reply(&f.root, json!([record]));
+        f.assert_refused_without_writes(&f.root);
+    }
+
+    let mut reply = Fixture::reply(&f.root, json!([root_record(&f.root)]));
+    reply.project_id.clear();
+    *f.registry.0.write().unwrap() = reply;
+    f.assert_refused_without_writes(&f.root);
+
+    let mut reply = Fixture::reply(&f.root, json!([]));
+    reply.root_records = Presence::Missing;
+    *f.registry.0.write().unwrap() = reply;
+    f.assert_refused_without_writes(&f.root);
+}
+
+#[test]
+fn keyless_history_remains_machine_local_for_portable_export() {
+    let f = Fixture::new();
+    f.seed(&f.root.join("edit.txt"));
+
+    let mut drops = DropCounts::default();
+    assert!(f
+        .undo(Harness::Pi)
+        .export_portable_undo("source", f.registry.as_ref(), &mut drops)
+        .unwrap()
+        .is_empty());
+    assert!(f
+        .checkpoints(Harness::Pi)
+        .export_portable_checkpoints("source", f.registry.as_ref(), &mut drops)
+        .unwrap()
+        .is_empty());
+    assert_eq!(drops.0, [("machine_local_path".into(), 2)].into());
+}
+
+#[test]
+fn keyless_copy_resumes_after_partial_publication() {
+    let f = Fixture::new();
+    let path = f.root.join("edit.txt");
+    f.seed(&path);
+    let blocker = f
+        .stores
+        .storage_root
+        .join("runner/checkpoints")
+        .join(crate::backup::hash_session("target"))
+        .join("saved");
+    fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+    fs::write(&blocker, b"blocks checkpoint publication").unwrap();
+    assert!(matches!(f.copy(&f.root), Err(Error::Unavailable(_))));
+    assert_eq!(
+        f.undo(Harness::Runner).disk_history_count("target", &path),
+        1
+    );
+    fs::remove_file(blocker).unwrap();
+    f.assert_copied(&f.root, &path);
+}
