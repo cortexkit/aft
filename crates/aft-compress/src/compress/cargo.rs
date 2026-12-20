@@ -1362,6 +1362,28 @@ mod tests {
     );
 
     #[test]
+    fn cargo_test_folds_filtered_targets_and_keeps_real_results() {
+        let empty = |name: &str, counts: &str| format!(
+            "     Running tests/{name}.rs (target/debug/deps/{name}-123)\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; {counts}; finished in 0.00s\n\n"
+        );
+        let mut output = empty("filtered_a", "0 ignored; 0 measured; 8 filtered out");
+        output.push_str(&empty("empty", "0 ignored; 0 measured; 0 filtered out"));
+        output.push_str(&empty("filtered_b", "2 ignored; 1 measured; 3 filtered out"));
+        output.push_str("     Running tests/passes.rs (target/debug/deps/passes-123)\n\nrunning 73 tests\ntest result: ok. 73 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n");
+        output.push_str("     Running tests/passes2.rs (target/debug/deps/passes2-123)\n\nrunning 38 tests\ntest result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n");
+        output.push_str("     Running tests/failure.rs (target/debug/deps/failure-123)\n\nrunning 1 test\ntest broken ... FAILED\n\nfailures:\n\n---- broken stdout ----\nthread 'broken' panicked at src/lib.rs:1:1:\nbroken\n\nfailures:\n    broken\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\nerror: test failed, to rerun pass `--test failure`\n");
+        let result = CargoCompressor.compress_with_exit_code("cargo test", &output, Some(101));
+        let text = &result.text;
+        assert!(text.contains("test result: ok. 0 passed; 0 failed (3 test targets ran no tests)"), "{text}");
+        assert!(text.contains("test result: ok. 73 passed; 0 failed"), "{text}");
+        assert!(text.contains("test result: ok. 38 passed; 0 failed"), "{text}");
+        assert!(text.contains("test result: FAILED. 0 passed; 1 failed"), "{text}");
+        assert!(text.find("test result: FAILED.") < text.find("test result: ok. 73 passed"), "{text}");
+        assert!(!text.contains("filtered_a") && !text.contains("filtered_b"), "{text}");
+        assert!(!text.contains("8 filtered out") && !text.contains("3 filtered out"), "{text}");
+    }
+
+    #[test]
     fn cargo_build_success_keeps_one_pathless_warning_and_excludes_aggregates() {
         let raw = concat!(
             "   Compiling probe-demo v0.1.0\n",
