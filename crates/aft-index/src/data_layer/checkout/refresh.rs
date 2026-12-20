@@ -73,6 +73,11 @@ impl Checkout {
         &self,
         building: Option<&mut DiskWrite<'_>>,
     ) -> Result<Option<UpdateStats>, DataError> {
+        #[cfg(test)]
+        if super::cold_build_probe::force_fallback() {
+            let guard = RefreshMemory::simulated(1, |_, _| Some(2));
+            return self.refresh_callgraph_with(building, &guard);
+        }
         self.refresh_callgraph_with(building, &RefreshMemory::start(self.family.dir()))
     }
 

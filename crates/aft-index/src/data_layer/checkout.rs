@@ -48,6 +48,8 @@ use conversion::{extract_recorded, parse_record, staged_failure, warn_conversion
 use staged_records::StagedKind;
 
 mod build_report;
+#[cfg(test)]
+mod cold_build_probe;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod composed_checks;
@@ -1396,6 +1398,8 @@ impl Checkout {
                 return Ok(report);
             }
         }
+        #[cfg(test)]
+        cold_build_probe::entered();
         let growth = ColdGrowth::start();
         if unpublished && self.planes.text {
             if !self.publish_text(&mut BuildReport::default(), attempt)? {
