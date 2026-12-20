@@ -2348,7 +2348,7 @@ mod tests {
             serde_json::json!({"path": file, "oldString": missing, "newString": replacement}),
         );
         let expected = format!(
-            " wait_ms=0 cmd=batch target=file edits=1 match_bytes={} replacement_bytes={} outcome=batch_edit_failed pre_dispatch_ms=",
+            " wait_ms=0 cmd=batch target=file edits=1 match_bytes={} replacement_bytes={} outcome=batch_edit_failed epoch=1 pre_dispatch_ms=",
             missing.len(),
             replacement.len()
         );
