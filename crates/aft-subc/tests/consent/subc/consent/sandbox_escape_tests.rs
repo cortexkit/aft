@@ -1365,6 +1365,29 @@ fn escape_preflight_reply(f: &Fixture, no_responder: bool, arguments: Value) -> 
     })
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_refuses_a_relative_argument_after_sourcing_before_the_card() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = escape_argument_fixture();
+    let command = "source ./setup.sh; head README.md";
+    let reply = escape_preflight_reply(
+        &f,
+        false,
+        json!({
+            "command": command,
+            "permissions_granted": [command],
+            "escape_sandbox": "Check the sandbox escape policy.",
+        }),
+    );
+    assert_eq!(
+        reply.data["code"], "sandbox_escape_unavailable",
+        "{reply:?}"
+    );
+    assert!(reply.data.get("sandbox_escape").is_none(), "{reply:?}");
+    assert!(f.fake.calls("consent.request").is_empty());
+}
+
 /// A command the reader cannot follow no longer refuses for that reason. A
 /// route without a shell-permission responder keeps the unreadable ask it
 /// had before, and a responder route sends the command to the card as written.

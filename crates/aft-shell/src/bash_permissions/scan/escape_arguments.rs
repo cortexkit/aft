@@ -162,6 +162,7 @@ impl<'tree> Placements<'tree> {
                         matches!(head.as_str(), "builtin" | "command" | "trap" | "enable")
                             || (cdpath && matches!(head.as_str(), "cd" | "pushd"))
                             || is_function(&head)
+                            || computed_stack_arguments(&head, node, source)
                     })
                 },
                 &mut |node, folder, guesses| {
@@ -408,10 +409,8 @@ fn inside(node: Node<'_>, kinds: &[&str]) -> bool {
 }
 
 /// Whether `node` may move the shell to a folder the directory walker cannot
-/// follow: a computed command name, `source`, `.`, `eval`, a builtin wrapper,
-/// a call of the line's own function, a `cd` or `pushd` under CDPATH, or one
-/// whose target is not literal (`cd "$DIR"`, `cd -`, `cd $TMPDIR`). A literal
-/// target, the home folder and `popd` are followed.
+/// follow, such as an alias definition, sourced code, a function call, or
+/// a directory builtin with a computed destination.
 fn changes_folder_unfollowably(
     node: Node<'_>,
     source: &str,
@@ -432,7 +431,8 @@ fn changes_folder_unfollowably(
         return true;
     }
     match head.as_str() {
-        "source" | "." | "eval" | "builtin" | "command" | "trap" | "enable" => true,
+        "source" | "." | "eval" | "alias" | "builtin" | "command" | "trap" | "enable" => true,
+        "pushd" | "popd" if computed_stack_arguments(&head, node, source) => true,
         "cd" | "pushd" => {
             cdpath
                 || redirect_args::arguments(node, source)
@@ -450,6 +450,16 @@ fn changes_folder_unfollowably(
         }
         _ => false,
     }
+}
+
+/// An expansion may give a directory stack builtin an option or index, not
+/// just a path. A guessed directory cannot stand in for the resulting cwd.
+pub(super) fn computed_stack_arguments(head: &str, node: Node<'_>, source: &str) -> bool {
+    matches!(head, "pushd" | "popd")
+        && redirect_args::arguments(node, source).is_some_and(|args| {
+            args.into_iter()
+                .any(|arg| decode_literal_word(super::node_text(source, arg)).is_none())
+        })
 }
 
 /// Whether a literal operand (not an option) is a relative path.
