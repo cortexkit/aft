@@ -6,17 +6,26 @@ use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::sync::RwLock;
 
-#[test]
-fn scoped_typescript_refreshes_after_install_and_type_generation() {
-    let Some(modules) = std::env::var_os("AFT_TEST_TS5_NODE_MODULES").map(PathBuf::from) else {
+fn pinned_ts5_modules(test: &str) -> Option<PathBuf> {
+    let modules = std::env::var_os("AFT_TEST_TS5_NODE_MODULES").map(PathBuf::from);
+    if modules.is_none() {
         assert!(
             std::env::var_os("AFT_TEST_REQUIRE_TS5").is_none(),
             "AFT_TEST_REQUIRE_TS5 is set but AFT_TEST_TS5_NODE_MODULES is missing; run scripts/install-typescript-test-servers.sh"
         );
         let _ = writeln!(
             std::io::stderr().lock(),
-            "SKIP scoped_typescript_refreshes_after_install_and_type_generation: pinned ts5/node_modules not configured"
+            "SKIP {test}: pinned ts5/node_modules not configured"
         );
+    }
+    modules
+}
+
+#[test]
+fn scoped_typescript_refreshes_after_install_and_type_generation() {
+    let Some(modules) =
+        pinned_ts5_modules("scoped_typescript_refreshes_after_install_and_type_generation")
+    else {
         return;
     };
     let temp = tempfile::tempdir().unwrap();
@@ -62,54 +71,8 @@ fn scoped_typescript_refreshes_after_install_and_type_generation() {
     )
     .unwrap();
 
-    let mut config = Config {
-        project_root: Some(root.clone()),
-        ..Config::default()
-    };
-    config
-        .disabled_lsp
-        .extend(["biome".into(), "oxlint".into()]);
-    let key = expected_server_keys_for_file(&file, &config)
-        .into_iter()
-        .find(|key| matches!(key.kind, ServerKind::TypeScript(_)))
-        .unwrap();
-    let ctx = DiagnosticsFixture::default();
-    ctx.lsp().override_binary(
-        key.kind.clone(),
-        modules.join(".bin/typescript-language-server"),
-    );
-    // A prior tool opened the document, so inspect can reuse the warm project.
-    let opened = settled_lsp(&mut ctx.lsp(), |lsp| lsp.ensure_file_open(&file, &config)).unwrap();
-    assert!(opened.server_keys.contains(&key), "{opened:?}");
-
-    let snapshot = InspectSnapshot::new(
-        root.clone(),
-        root.join(".aft"),
-        Arc::new(config),
-        Arc::new(RwLock::new(SymbolCache::new())),
-    );
-    let scope = JobScope::from_roots(root.clone(), vec![file.clone()]);
-    let inspect = || {
-        run_diagnostics_category(
-            &ctx,
-            &snapshot,
-            &scope,
-            true,
-            None,
-            false,
-            &[],
-            &[],
-            std::slice::from_ref(&key),
-            &[],
-            Some(Instant::now() + Duration::from_secs(15)),
-            Vec::new(),
-            true,
-        )
-        .payload()
-        .expect("scoped diagnostics should return a payload")
-        .clone()
-    };
-    let before = inspect();
+    let ts = ScopedTypescript::start(&root, &file, &modules);
+    let before = ts.inspect();
     assert_eq!(before["coverage"]["authoritative"], 1, "{before:#}");
     assert_eq!(before["errors"], 2, "{before:#}");
     assert!(
@@ -127,18 +90,131 @@ fn scoped_typescript_refreshes_after_install_and_type_generation() {
         "interface Request { check(auth: string): string; }\n",
     )
     .unwrap();
-    let after = inspect();
+    let after = ts.inspect();
     assert_eq!(after["coverage"]["authoritative"], 1, "{after:#}");
     assert_eq!(
         after["errors"], 0,
         "stale TypeScript diagnostics: {after:#}"
     );
 
-    let reread_epoch = ctx.lsp().typescript_refresh_epoch_for_test(&key).unwrap();
-    assert_eq!(inspect()["errors"], 0);
+    let reread_epoch = ts.refresh_epoch();
+    assert_eq!(ts.inspect()["errors"], 0);
     assert_eq!(
-        ctx.lsp().typescript_refresh_epoch_for_test(&key),
-        Some(reread_epoch),
+        ts.refresh_epoch(),
+        reread_epoch,
         "unchanged inputs must not trigger another project reload"
     );
+}
+
+#[test]
+fn scoped_typescript_does_not_reload_unchanged_large_install() {
+    let Some(modules) =
+        pinned_ts5_modules("scoped_typescript_does_not_reload_unchanged_large_install")
+    else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let install = root.join("node_modules");
+    std::fs::create_dir(&install).unwrap();
+    symlink(modules.join("typescript"), install.join("typescript")).unwrap();
+    for i in 0..4_999 {
+        let name = if i < 5 {
+            format!("@scope{i:04}")
+        } else {
+            format!("package{i:04}")
+        };
+        std::fs::create_dir(install.join(name)).unwrap();
+    }
+    std::fs::write(root.join("tsconfig.json"), r#"{"include":["index.ts"]}"#).unwrap();
+    let file = root.join("index.ts");
+    std::fs::write(&file, "export const value = 42;\n").unwrap();
+
+    let ts = ScopedTypescript::start(&root, &file, &modules);
+    let first = ts.inspect();
+    assert_eq!(first["coverage"]["authoritative"], 1, "{first:#}");
+    let epoch = ts.refresh_epoch();
+    assert!(
+        epoch > 0,
+        "the first inspect must establish a refreshed baseline"
+    );
+    let second = ts.inspect();
+    assert_eq!(second["coverage"]["authoritative"], 1, "{second:#}");
+    assert_eq!(second["errors"], 0, "{second:#}");
+    assert_eq!(
+        ts.refresh_epoch(),
+        epoch,
+        "unchanged inputs with 5,000 direct module entries must not trigger a second reload"
+    );
+}
+
+struct ScopedTypescript {
+    ctx: DiagnosticsFixture,
+    key: ServerKey,
+    snapshot: InspectSnapshot,
+    scope: JobScope,
+}
+
+impl ScopedTypescript {
+    fn start(root: &Path, file: &Path, modules: &Path) -> Self {
+        let mut config = Config {
+            project_root: Some(root.to_owned()),
+            ..Config::default()
+        };
+        config
+            .disabled_lsp
+            .extend(["biome".into(), "oxlint".into()]);
+        let key = expected_server_keys_for_file(file, &config)
+            .into_iter()
+            .find(|key| matches!(key.kind, ServerKind::TypeScript(_)))
+            .unwrap();
+        let ctx = DiagnosticsFixture::default();
+        ctx.lsp().override_binary(
+            key.kind.clone(),
+            modules.join(".bin/typescript-language-server"),
+        );
+        // Open the file first so inspect reuses the server's existing project state.
+        let opened =
+            settled_lsp(&mut ctx.lsp(), |lsp| lsp.ensure_file_open(file, &config)).unwrap();
+        assert!(opened.server_keys.contains(&key), "{opened:?}");
+        Self {
+            ctx,
+            key,
+            snapshot: InspectSnapshot::new(
+                root.to_owned(),
+                root.join(".aft"),
+                Arc::new(config),
+                Arc::new(RwLock::new(SymbolCache::new())),
+            ),
+            scope: JobScope::from_roots(root.to_owned(), vec![file.to_owned()]),
+        }
+    }
+
+    fn inspect(&self) -> Value {
+        run_diagnostics_category(
+            &self.ctx,
+            &self.snapshot,
+            &self.scope,
+            true,
+            None,
+            false,
+            &[],
+            &[],
+            std::slice::from_ref(&self.key),
+            &[],
+            Some(Instant::now() + Duration::from_secs(15)),
+            Vec::new(),
+            true,
+        )
+        .payload()
+        .expect("scoped diagnostics should return a payload")
+        .clone()
+    }
+
+    fn refresh_epoch(&self) -> u64 {
+        self.ctx
+            .lsp()
+            .typescript_refresh_epoch_for_test(&self.key)
+            .unwrap()
+    }
 }
