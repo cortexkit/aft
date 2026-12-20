@@ -10,7 +10,7 @@ use crate::lsp::roots::{find_workspace_root_with_mode, RootPathMode, ServerKey};
 
 const TSCONFIG_JSON: &str = "tsconfig.json";
 const CONFIG_MARKERS: [&str; 2] = [TSCONFIG_JSON, "jsconfig.json"];
-const MAX_EXTENDS_DEPTH: usize = 16;
+pub(crate) const MAX_EXTENDS_DEPTH: usize = 16;
 const TS_JS_EXTENSIONS: &[&str] = &[
     "ts", "tsx", "d.ts", "js", "jsx", "mjs", "cjs", "mts", "cts", "d.mts", "d.cts",
 ];
@@ -175,10 +175,11 @@ struct Field<T> {
 }
 
 #[derive(Debug, Clone, Default)]
-struct RawTsConfig {
-    extends: Vec<String>,
-    files: Option<Vec<String>>,
-    include: Option<Vec<String>>,
+pub(crate) struct RawTsConfig {
+    pub(crate) extends: Vec<String>,
+    pub(crate) files: Option<Vec<String>>,
+    pub(crate) include: Option<Vec<String>>,
+    pub(crate) types: Option<Vec<String>>,
     exclude: Option<Vec<String>>,
     out_dir: Option<String>,
 }
@@ -286,10 +287,12 @@ fn resolve_tsconfig_fields(
 fn parse_tsconfig(tsconfig_path: &Path) -> Result<RawTsConfig, String> {
     let source = fs::read_to_string(tsconfig_path)
         .map_err(|err| format!("read {}: {err}", tsconfig_path.display()))?;
-    let stripped = strip_jsonc(&source);
-    let value = serde_json::from_str::<Value>(&stripped)
-        .map_err(|err| format!("parse {}: {err}", tsconfig_path.display()))?;
+    parse_tsconfig_source(&source)
+        .map_err(|err| format!("parse {}: {err}", tsconfig_path.display()))
+}
 
+pub(crate) fn parse_tsconfig_source(source: &str) -> serde_json::Result<RawTsConfig> {
+    let value = serde_json::from_str::<Value>(&strip_jsonc(source))?;
     Ok(RawTsConfig {
         extends: match value.get("extends") {
             Some(Value::String(single)) => vec![single.clone()],
@@ -302,6 +305,9 @@ fn parse_tsconfig(tsconfig_path: &Path) -> Result<RawTsConfig, String> {
         },
         files: string_array_field(&value, "files"),
         include: string_array_field(&value, "include"),
+        types: value
+            .get("compilerOptions")
+            .and_then(|options| string_array_field(options, "types")),
         exclude: string_array_field(&value, "exclude"),
         out_dir: value
             .get("compilerOptions")
@@ -527,7 +533,7 @@ fn find_package_extends_candidate(
         .filter(|found| found.starts_with(canonical_or_normalized(node_modules)))
 }
 
-fn extends_candidates(base: &Path) -> Vec<PathBuf> {
+pub(crate) fn extends_candidates(base: &Path) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     candidates.push(base.to_path_buf());
 
@@ -566,7 +572,7 @@ fn string_array_field(value: &Value, key: &str) -> Option<Vec<String>> {
     )
 }
 
-fn has_wildcard(pattern: &str) -> bool {
+pub(crate) fn has_wildcard(pattern: &str) -> bool {
     pattern.contains('*') || pattern.contains('?')
 }
 

@@ -7,12 +7,17 @@ use std::time::{Duration, Instant, SystemTime};
 const MAX_METADATA_OPS: usize = 2_000;
 const MAX_DIRECTORY_ENTRIES: usize = 50_000;
 const MAX_TIME: Duration = Duration::from_millis(50);
+const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+
+#[path = "typescript_config_inputs.rs"]
+mod config;
 
 pub(super) struct Probe {
     deadline: Instant,
     remaining_metadata_ops: usize,
     remaining_entries: usize,
-    directories: HashMap<(PathBuf, bool), blake3::Hash>,
+    remaining_config_bytes: usize,
+    directories: HashMap<(PathBuf, Option<PathBuf>), blake3::Hash>,
 }
 
 impl Probe {
@@ -21,6 +26,7 @@ impl Probe {
             deadline: deadline.min(Instant::now() + MAX_TIME),
             remaining_metadata_ops: MAX_METADATA_OPS,
             remaining_entries: MAX_DIRECTORY_ENTRIES,
+            remaining_config_bytes: MAX_CONFIG_BYTES,
             directories: HashMap::new(),
         }
     }
@@ -70,12 +76,12 @@ impl Probe {
         let mut hasher = blake3::Hasher::new();
         for dir in project.ancestors() {
             self.check_deadline()?;
-            let declarations = dir == project;
-            let key = (dir.to_path_buf(), declarations);
+            let project_boundary = (dir == project).then_some(boundary);
+            let key = (dir.to_path_buf(), project_boundary.map(Path::to_path_buf));
             let digest = match self.directories.get(&key) {
                 Some(digest) => *digest,
                 None => {
-                    let digest = self.directory(dir, declarations)?;
+                    let digest = self.directory(dir, project_boundary)?;
                     self.directories.insert(key, digest);
                     digest
                 }
@@ -90,13 +96,13 @@ impl Probe {
         Some(hasher.finalize())
     }
 
-    fn directory(&mut self, dir: &Path, declarations: bool) -> Option<blake3::Hash> {
+    fn directory(&mut self, dir: &Path, project_boundary: Option<&Path>) -> Option<blake3::Hash> {
         let mut entries = self.read_dir(dir)?;
         let mut records = BTreeMap::new();
         while let Some(entry) = self.next_entry(&mut entries)? {
             let name = entry.file_name();
             let name = name.to_str().unwrap_or_default();
-            if is_project_input(name) || (declarations && name.ends_with(".d.ts")) {
+            if is_project_input(name) || (project_boundary.is_some() && name.ends_with(".d.ts")) {
                 self.charge_metadata_op()?;
                 let metadata = entry.metadata().ok()?;
                 if metadata.is_symlink() {
@@ -109,6 +115,16 @@ impl Probe {
         }
         let scopes = self.node_modules(&dir.join("node_modules"), &mut records)?;
         let mut hasher = blake3::Hasher::new();
+        if let Some(boundary) = project_boundary {
+            // tsconfig.json wins over jsconfig.json when both are present.
+            if let Some(config) = ["tsconfig.json", "jsconfig.json"]
+                .iter()
+                .map(|name| dir.join(name))
+                .find(|path| records.contains_key(path))
+            {
+                self.explicit_config_inputs(&mut hasher, &config, boundary)?;
+            }
+        }
         hasher.update(scopes.as_bytes());
         for (path, metadata) in records {
             hash_path(&mut hasher, &path);
@@ -316,6 +332,56 @@ mod tests {
         let root = temp.path();
         let mut bounded = probe();
         bounded.remaining_metadata_ops = 2;
+        assert!(bounded.snapshot(root, root).is_some());
+        bounded.start_recheck(Instant::now() + MAX_TIME, MAX_TIME);
+        assert!(bounded.snapshot(root, root).is_none());
+    }
+
+    #[test]
+    fn tracks_literal_include_and_files_from_a_local_extended_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let config_dir = root.join("configs");
+        let generated = root.join("generated");
+        let ignored = root.join("ignored");
+        for dir in [&config_dir, &generated, &ignored] {
+            fs::create_dir(dir).unwrap();
+        }
+        fs::write(
+            root.join("tsconfig.json"),
+            r#"{"extends":"./configs/base"}"#,
+        )
+        .unwrap();
+        let parent = config_dir.join("base.json");
+        fs::write(
+            &parent,
+            r#"{
+                "include":["../generated/runtime.d.ts","../ignored/**/*.d.ts"],
+                "files":["../generated/bindings.d.ts"]
+            }"#,
+        )
+        .unwrap();
+        let snapshot = || probe().snapshot(root, root).unwrap();
+        let initial = snapshot();
+        fs::write(ignored.join("not-walked.d.ts"), "").unwrap();
+        assert_eq!(snapshot(), initial);
+        fs::write(generated.join("runtime.d.ts"), "").unwrap();
+        let runtime = snapshot();
+        assert_ne!(runtime, initial, "literal include appeared");
+        fs::write(generated.join("bindings.d.ts"), "").unwrap();
+        let bindings = snapshot();
+        assert_ne!(bindings, runtime, "literal files entry appeared");
+        fs::write(parent, r#"{"include":["../generated/runtime.d.ts"]}"#).unwrap();
+        assert_ne!(snapshot(), bindings, "extended config changed");
+    }
+
+    #[test]
+    fn config_reads_share_the_byte_budget_across_both_passes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("tsconfig.json"), "{}").unwrap();
+        let mut bounded = probe();
+        bounded.remaining_config_bytes = 3;
         assert!(bounded.snapshot(root, root).is_some());
         bounded.start_recheck(Instant::now() + MAX_TIME, MAX_TIME);
         assert!(bounded.snapshot(root, root).is_none());
