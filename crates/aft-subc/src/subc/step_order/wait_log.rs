@@ -249,6 +249,17 @@ pub(super) struct WaitLog {
 }
 
 impl WaitLog {
+    pub(super) fn retained_bytes(&self) -> usize {
+        // The waiter holds the log inline; count only the log's owned buffers.
+        (self.earlier.indices.capacity() + self.done.indices.capacity()) * size_of::<u32>()
+            + self.blockers.capacity() * size_of::<Blocker>()
+            + self
+                .blockers
+                .iter()
+                .map(|blocker| blocker.tools.capacity() * size_of::<ObservedTool>())
+                .sum::<usize>()
+    }
+
     pub(super) fn begin(start: Instant, earlier: &[u32], done: &[u32]) -> Option<Self> {
         (cfg!(test) || log::log_enabled!(log::Level::Info)).then(|| Self {
             start,

@@ -1698,6 +1698,8 @@ fn allocator_pressure_relief_requires_every_root_to_be_idle() {
 fn pressure_relief_log_reports_before_and_after_measurements() {
     let allocator = crate::memory::AllocatorMemorySnapshot {
         status: "measured",
+        #[cfg(target_os = "macos")]
+        blocks_in_use: None,
         bytes_in_use: Some(8 * 1024 * 1024),
         size_allocated: Some(12 * 1024 * 1024),
         retained_slack_bytes: Some(4 * 1024 * 1024),

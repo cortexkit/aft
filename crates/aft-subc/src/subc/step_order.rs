@@ -15,9 +15,11 @@ use subc_protocol::{ErrorBody, Frame, FrameType};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+mod census;
 #[cfg(test)]
 mod tests;
 mod wait_log;
+pub(super) use census::retained_memory;
 pub(super) use wait_log::BashPhase;
 use wait_log::{Reason, Tool, WaitLog};
 
@@ -639,6 +641,12 @@ pub(super) enum Admission {
 }
 
 impl StepOrder {
+    pub(super) fn tracked() -> Arc<Self> {
+        let order = Arc::new(Self::default());
+        census::INSTANCES.register(&order);
+        order
+    }
+
     pub(super) fn admit(&self, frame: DecodedFrame, owner: Option<&RouteIdentity>) -> Admission {
         let Some(owner) = owner.filter(|owner| owner.role == RouteRole::ToolProviderV1) else {
             return Admission::Ready(frame);

@@ -374,6 +374,7 @@ pub struct LiveCheckout {
     calls: MethodCallInputs,
     reverse: ReverseInputs,
     pool: Arc<rayon::ThreadPool>,
+    owner: super::owner_memory::LiveOwner,
 }
 
 /// Files whose recorded checkout reads now get different answers, by the
@@ -643,6 +644,7 @@ impl LiveCheckout {
             calls,
             reverse,
             pool,
+            owner: super::owner_memory::ENGINES.track(size_of::<Self>() as u64),
         })
     }
 
@@ -673,6 +675,7 @@ impl LiveCheckout {
             calls,
             reverse,
             pool,
+            owner: super::owner_memory::ENGINES.track(size_of::<Self>() as u64),
         })
     }
 
@@ -773,6 +776,7 @@ impl LiveCheckout {
             calls,
             reverse: ReverseInputs::new(Some(stored)),
             pool: self.pool,
+            owner: self.owner,
         })
     }
 
@@ -1480,7 +1484,7 @@ impl LiveCheckout {
             resolved,
             calls,
             reverse,
-            pool: _,
+            ..
         } = self;
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         let mut timer = crate::test_allocations::profile::Timer::new();
@@ -1499,6 +1503,8 @@ impl LiveCheckout {
             + part!(resolved, "engine / resolutions")
             + part!(calls, "engine / method calls")
             + part!(reverse, "engine / reverse inputs");
+        self.owner
+            .set_bytes((size_of::<Self>() + state + rest) as u64);
         (state, rest)
     }
 
@@ -1520,7 +1526,7 @@ impl LiveCheckout {
             resolved,
             calls,
             reverse,
-            pool: _,
+            ..
         } = self;
         vec![
             ("engine_state", state.heap_bytes(seen)),

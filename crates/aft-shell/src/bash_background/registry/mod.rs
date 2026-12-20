@@ -168,9 +168,11 @@ mod terminal_preview;
 mod terminal_transition;
 use saved_delivery::list_delivery_gaps;
 use terminal_preview::append_bash_output_envelope;
+mod census;
 mod live_delivery;
 mod live_process_count;
 mod task_records;
+pub use census::registry_owner_memory;
 use live_delivery::LiveDelivery;
 pub use live_delivery::RouteDeliverySessions;
 
@@ -2138,7 +2140,7 @@ impl BgTaskRegistry {
         #[cfg(unix)]
         crate::posix_spawn::initialize();
         let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
-        Self {
+        let registry = Self {
             inner: Arc::new(RegistryInner {
                 memory_monitors: Mutex::new(HashMap::new()),
                 task_scopes: super::task_scope::TaskScopes::default(),
@@ -2241,7 +2243,9 @@ impl BgTaskRegistry {
                 cancelled_call_tasks: Mutex::new(HashMap::new()),
                 bash_env_disclosed_sessions: Mutex::new(HashSet::new()),
             }),
-        }
+        };
+        census::track(&registry.inner);
+        registry
     }
 
     pub fn set_harness(&self, harness: Harness) {

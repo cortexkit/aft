@@ -26,6 +26,54 @@ impl Deref for TaskRecords {
 }
 
 impl TaskRecords {
+    pub(super) fn owner_memory(&self) -> crate::memory::MemoryEstimate {
+        let mut bytes = self.by_id.capacity() * size_of::<(String, Arc<BgTask>)>()
+            + self.by_scope.capacity() * size_of::<(ScopeKey, HashSet<String>)>();
+        let mut terminal = 0;
+        let mut scope_members = 0;
+        let mut locked = 0;
+        for (id, task) in &self.by_id {
+            bytes += id.capacity()
+                + size_of::<BgTask>()
+                + task.task_id.capacity()
+                + task.session_id.capacity()
+                + task.project_root.capacity()
+                + task.artifact_root.capacity()
+                + super::census::path_heap_bytes(&task.paths);
+            terminal += usize::from(
+                task.terminal_published
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            );
+            if let Ok(state) = task.state.try_lock() {
+                bytes += super::census::metadata_heap_bytes(&state.metadata);
+            } else {
+                locked += 1;
+            }
+        }
+        for (scope, ids) in &self.by_scope {
+            scope_members += ids.len();
+            bytes += scope.owner.capacity()
+                + scope.scope_ref.capacity()
+                + ids.capacity() * size_of::<String>()
+                + ids.iter().map(String::capacity).sum::<usize>();
+        }
+        let mut result = crate::memory::MemoryEstimate::partial(bytes as u64)
+            .count("by_id", self.by_id.len())
+            .count("by_id_capacity", self.by_id.capacity())
+            .count("by_scope", self.by_scope.len())
+            .count("by_scope_capacity", self.by_scope.capacity())
+            .count("scope_members", scope_members)
+            .count("terminal", terminal)
+            .count("active", self.by_id.len() - terminal)
+            .gap("nested_task_metadata_shared_records_and_io_state");
+        if locked > 0 {
+            result = result
+                .count("locked_task_states", locked)
+                .gap("busy_task_states");
+        }
+        result
+    }
+
     pub(crate) fn insert(&mut self, id: String, task: Arc<BgTask>) {
         self.remove(&id);
         if let Some(key) = &task.scope_key {
@@ -100,7 +148,7 @@ mod tests {
     use subc_protocol::Principal;
 
     #[test]
-    fn scope_background_tasks_index_follows_record_membership() {
+    fn owner_census_scope_background_tasks_index_follows_record_membership() {
         let dir = tempfile::tempdir().unwrap();
         let registry = BgTaskRegistry::default();
         let selected = scoped_tasks::Selector {
@@ -136,6 +184,10 @@ mod tests {
         let other_id = "bash-0000000000000002";
         insert(selected_id, selected.owner.clone());
         insert(other_id, Principal::Direct);
+        let populated = registry.inner.tasks.lock().unwrap().owner_memory();
+        assert_eq!(populated.counts["by_id"], 2);
+        assert_eq!(populated.counts["by_scope"], 2);
+        assert_eq!(populated.counts["scope_members"], 2);
 
         // A busy task from a different owner must not affect the answer.
         let other = registry.task(other_id).unwrap();
@@ -159,6 +211,11 @@ mod tests {
         let mut records = registry.inner.tasks.lock().unwrap();
         let task = records.remove(selected_id).unwrap();
         assert_eq!(records.by_scope.len(), 1);
+        let smaller = records.owner_memory();
+        assert_eq!(smaller.counts["by_id"], 1);
+        assert_eq!(smaller.counts["by_scope"], 1);
+        assert_eq!(smaller.counts["scope_members"], 1);
+        assert!(smaller.estimated_bytes < populated.estimated_bytes);
         drop(records);
         assert!(registry
             .try_scope_background_tasks(&selected, &mut 0)

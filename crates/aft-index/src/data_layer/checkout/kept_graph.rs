@@ -244,6 +244,7 @@ impl Checkout {
         let dir = self.family.dir().to_path_buf();
         let id = self.family.id();
         let root = self.root.clone();
+        let queued = super::super::owner_memory::track_detached_drop(Some(previous.owner.bytes()));
         let task = move || {
             let result = (|| {
                 let family = Family::open(&dir, id).map_err(DataError::store)?;
@@ -271,6 +272,7 @@ impl Checkout {
             // The kept file is independent now. Reclaim the old mixed
             // segments after dropping the previous published snapshot.
             drop(previous);
+            drop(queued);
             if let Ok(family) = Family::open(&dir, id) {
                 if let Ok(Some(mut writer)) = family.try_write() {
                     let _ = writer.reclaim();

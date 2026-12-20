@@ -3,8 +3,8 @@
 //! Numbers, file names, patterns and descriptions come from the call, not
 //! from here.
 
-/// Words from the approved text, `aft-read-side-rows.md` (15 Dec 2026), and
-/// the singular counts and "+" marker Ufuk approved on 19 Dec 2026.
+/// Approved read-side wording: row and page text from `aft-read-side-rows.md`
+/// (15 Dec 2026), singular counts, the "+" marker, and collapsed summaries.
 pub(super) const APPROVED: &[(&str, &str)] = &[
     // How the call ended, as counts and states.
     ("lines", "lines"),
@@ -40,6 +40,14 @@ pub(super) const APPROVED: &[(&str, &str)] = &[
     ("read", "Read"),
     ("reading", "Reading"),
     ("file", "file"),
+    ("tried_to_read", "Tried to read"),
+    ("listed", "Listed"),
+    ("folder", "folder"),
+    ("folders", "folders"),
+    ("github_issue", "issue"),
+    ("github_issues", "issues"),
+    ("github_pull_request", "pull request"),
+    ("github_pull_requests", "pull requests"),
     ("searched", "Searched"),
     ("searching", "Searching"),
     ("waited_for", "Waited for"),
@@ -47,6 +55,7 @@ pub(super) const APPROVED: &[(&str, &str)] = &[
     ("command", "command"),
     ("commands", "commands"),
     ("stopping", "Stopping"),
+    ("tried_to_stop", "Tried to stop"),
     ("checked_on", "Checked on"),
     ("checking_on", "Checking on"),
     // Singular counts: "1 line", "1 entry", "1 match in 1 file", "1 result",

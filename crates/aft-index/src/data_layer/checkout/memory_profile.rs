@@ -1,5 +1,40 @@
 use super::*;
 
+impl GraphEngine {
+    /// What the engine holds other than the publication it started from.
+    pub(super) fn census_bytes(&self) -> u64 {
+        use aft_store::heap::HeapBytes as _;
+        let seen = &mut aft_store::heap::Seen::new();
+        MemoryParts::default().published(&self.published, seen);
+        let (state, rest) = self.live.memory(seen);
+        let mut parts = MemoryParts::default();
+        parts.refreshed(&self.refreshed, seen);
+        let bytes = state
+            + rest
+            + self.applied.heap_bytes(seen)
+            + self.overlay.heap_bytes(seen)
+            + parts.shared
+            + parts.callgraph;
+        u64::try_from(bytes).unwrap_or(u64::MAX)
+    }
+}
+
+impl Published {
+    pub(super) fn track_owner(
+        root: &PathBuf,
+        identity: &String,
+        segments: &Vec<Arc<Segment>>,
+        texts: &Vec<(usize, TextSections)>,
+    ) -> super::super::owner_memory::LiveOwner {
+        let bytes = size_of::<Self>()
+            + root.capacity()
+            + identity.capacity()
+            + segments.capacity() * size_of::<Arc<Segment>>()
+            + texts.capacity() * size_of::<(usize, TextSections)>();
+        super::super::owner_memory::GENERATIONS.track(bytes as u64)
+    }
+}
+
 impl DataLayer {
     /// A data layer whose segment reads share a cache of `cache_bytes`, and
     /// whose builds use `threads` threads.

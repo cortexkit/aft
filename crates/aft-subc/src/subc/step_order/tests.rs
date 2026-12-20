@@ -57,6 +57,98 @@ fn poll_ready(order: &StepOrder) -> Poll<u64> {
 }
 
 #[test]
+fn owner_census_step_order_counts_active_maps_and_custody_payload() {
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    let key = super::super::tool_provider::LedgerEdge::key(&owner, "target");
+    let session = SessionKey::of(&owner);
+    let step = StepKey(session.clone(), "message".into());
+    let ledger = LedgerCall {
+        key: key.clone(),
+        digest: "digest".into(),
+        scope: None,
+    };
+    let at = |corr| (route_key(1, 1), corr);
+    let now = Instant::now();
+    let mut r = order.registry.lock().unwrap();
+    r.calls.insert(
+        at(1),
+        Call {
+            step: step.clone(),
+            index: 0,
+            tool: Tool::from_body(&json!({"name": "edit"})),
+            writes: true,
+            background_shell: false,
+            handoff: Handoff::default(),
+            gate_checked: true,
+        },
+    );
+    r.unrecorded.insert(
+        at(2),
+        Unrecorded {
+            step,
+            index: 1,
+            touched: now,
+            handoff: Handoff::default(),
+            tool: Tool::default(),
+        },
+    );
+    r.waiters.insert(
+        at(3),
+        Waiter {
+            frame: frame(3, json!({"a": 1})),
+            earlier: vec![1],
+            until: now,
+            owner: owner.clone(),
+            ledger: None,
+            log: None,
+        },
+    );
+    r.checks.insert(
+        at(4),
+        KeyCheck {
+            frame: frame(4, json!({"b": 2})),
+            owner: owner.clone(),
+            ledger,
+            until: now,
+            outcome: Arc::default(),
+        },
+    );
+    let charge = WaitCharge { session, bytes: 42 };
+    r.replays.push_back(Withdrawal {
+        digest: "digest".into(),
+        request: frame(5, json!({"c": 3})),
+        charge: charge.clone(),
+    });
+    r.withdrawing
+        .insert((owner.root.clone(), key), vec![charge]);
+    let filled = census::registry_memory(&r);
+    assert!(filled.counts["frame_buffer_bytes"] >= 3 * 7);
+    let mut log = WaitLog::begin(now, &[0, 1], &[1]).unwrap();
+    log.add_blocker(0);
+    log.observe_tools(&r, &r.calls[&at(1)].step, true);
+    r.waiters.get_mut(&at(3)).unwrap().log = Some(log);
+    let with_log = census::registry_memory(&r);
+    assert!(with_log.estimated_bytes > filled.estimated_bytes);
+    assert_eq!(with_log.counts, filled.counts);
+    *r = Registry::default();
+    let empty = census::registry_memory(&r);
+    for field in [
+        "calls",
+        "unrecorded",
+        "waiters",
+        "checks",
+        "replays",
+        "withdrawing",
+    ] {
+        assert_eq!(filled.counts[field], 1, "{field}");
+        assert_eq!(empty.counts[field], 0, "{field}");
+    }
+    assert_eq!(empty.counts["frame_buffer_bytes"], 0);
+    assert!(empty.estimated_bytes < filled.estimated_bytes);
+}
+
+#[test]
 fn every_catalog_tool_has_a_step_order_classification() {
     for preset in ["head", "worker", "reader"] {
         for model in [None, Some("gpt-5.5"), Some("claude-opus-5-5")] {

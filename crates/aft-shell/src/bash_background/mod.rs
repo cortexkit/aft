@@ -80,6 +80,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub use gc_memo::{persisted_gc_health, PersistedGcFailure, PersistedGcHealth, PersistedGcSummary};
+pub use registry::registry_owner_memory;
 pub use registry::{BgCompletion, BgTaskHealthCounts, BgTaskRegistry, WatchdogPassCause};
 
 #[cfg(all(test, unix))]

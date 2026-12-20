@@ -516,6 +516,7 @@ struct Flight {
     last_used: AtomicU64,
     key_bytes: usize,
     retained_bytes: AtomicUsize,
+    snapshot_bytes: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -582,7 +583,56 @@ pub(super) fn shared() -> &'static ApplicabilityCache {
     CACHE.get_or_init(Default::default)
 }
 
+/// Separate the persistent root history from the budgeted snapshot storage.
+pub fn applicability_owner_memory() -> [aft_base::memory::MemoryEstimate; 2] {
+    shared().owner_memory()
+}
+
 impl ApplicabilityCache {
+    pub(super) fn owner_memory(&self) -> [aft_base::memory::MemoryEstimate; 2] {
+        use aft_base::memory::MemoryEstimate;
+        let metrics = self
+            .metrics
+            .try_lock()
+            .map_or_else(MemoryEstimate::busy, |metrics| {
+                let bytes = metrics.capacity() * size_of::<(PathBuf, RootMetrics)>()
+                    + metrics
+                        .iter()
+                        .map(|(root, metrics)| {
+                            root.capacity()
+                                + metrics.counters.invalidations.len() * size_of::<(&str, u64)>()
+                        })
+                        .sum::<usize>();
+                MemoryEstimate::partial(bytes as u64)
+                    .count("roots", metrics.len())
+                    .count("capacity", metrics.capacity())
+                    .gap("container_bookkeeping")
+            });
+        let bytes = self.budget.retained();
+        let mut snapshots = MemoryEstimate::partial(bytes as u64)
+            .count("budget_charge_bytes", bytes)
+            .count("budget_bytes", self.budget.limit())
+            .gap("in_flight_and_detached_snapshots");
+        if let Some(entries) = self.entries.try_lock() {
+            let (completed, bytes) =
+                entries
+                    .values()
+                    .fold((0, 0usize), |(count, total), flight| {
+                        let bytes = flight.snapshot_bytes.load(Ordering::Relaxed);
+                        (count + usize::from(bytes != 0), total.saturating_add(bytes))
+                    });
+            snapshots = snapshots
+                .count("flights", entries.len())
+                .count("completed_snapshots", completed)
+                .count("completed_snapshot_bytes", bytes);
+        } else {
+            snapshots = snapshots
+                .count("instances_skipped", 1)
+                .gap("busy_flight_counts");
+        }
+        [metrics, snapshots]
+    }
+
     pub(super) fn metrics(&self, root: &Path) -> ApplicabilityMetrics {
         self.metrics
             .lock()
@@ -1303,5 +1353,25 @@ impl ApplicabilityCache {
         for root in affected {
             self.record_invalidation(&root, cause);
         }
+    }
+}
+
+#[cfg(test)]
+mod census_tests {
+    use super::*;
+
+    #[test]
+    fn owner_census_applicability_root_history_grows_and_can_be_measured_without_waiting() {
+        let cache = ApplicabilityCache::default();
+        cache.record_invalidation(Path::new("root"), InvalidationCause::SelectionInput);
+        let filled = &cache.owner_memory()[0];
+        assert_eq!(filled.counts["roots"], 1);
+        let mut locked = cache.metrics.lock();
+        assert_eq!(cache.owner_memory()[0].status, "busy");
+        locked.clear();
+        drop(locked);
+        let empty = &cache.owner_memory()[0];
+        assert_eq!(empty.counts["roots"], 0);
+        assert!(empty.estimated_bytes < filled.estimated_bytes);
     }
 }
