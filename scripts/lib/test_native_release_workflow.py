@@ -819,6 +819,20 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         self.assertEqual(self.macos["jobs"]["build-darwin-arm64"]["permissions"], {"contents": "read", "actions": "read"})
         self.assertNotIn("permissions", self.macos["jobs"]["build-darwin-x64"])
 
+    def test_build_provenance_is_recorded_before_version_sync(self):
+        steps_by_build = {
+            name: self.jobs[name]["steps"]
+            for name in ("build-linux-arm64", "build-linux-x64", "build-win32-arm64", "build-win32-x64")
+        }
+        for arch in ("arm64", "x64"):
+            action = parser.parse_workflow(str(ROOT / f".github/actions/release-darwin-{arch}/action.yml"))
+            steps_by_build[f"build-darwin-{arch}"] = action["runs"]["steps"]
+        for name, steps in steps_by_build.items():
+            with self.subTest(build=name):
+                names = [step.get("name") for step in steps]
+                self.assertEqual(names.count("Record build provenance"), 1)
+                self.assertLess(names.index("Record build provenance"), names.index("Sync versions from tag"))
+
     def test_reusable_macos_builds_forward_the_toolchain_and_both_holds(self):
         outputs = self.macos["on"]["workflow_call"]["outputs"]
         self.assertEqual({name: output["value"] for name, output in outputs.items()}, {
