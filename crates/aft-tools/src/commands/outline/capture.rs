@@ -676,6 +676,7 @@ pub(super) fn files_analysis_skip(reason: &str) {
 
 pub(super) fn files_group(path: &Path, discovery: &OutlineFileDiscovery) {
     active(|page| {
+        page.single_dir = page.count == 1;
         page.local(page.index, path);
         page.walk(page.index, discovery);
     });
@@ -832,6 +833,7 @@ mod tests {
             let Some(Facts::Outline(facts)) = slot.take() else {
                 panic!("missing outline facts")
             };
+            assert!(facts.folder, "files mode listed a known directory");
             counts.push((facts.file_count, facts.complete));
         }
         assert_eq!(counts[0].0, 3, "{counts:?}");
