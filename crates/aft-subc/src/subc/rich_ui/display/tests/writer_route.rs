@@ -239,7 +239,12 @@ async fn reconnect_lists_the_new_catalog_before_the_next_write() {
     let mut outbox = queue(&["first", "second"], now);
     assert!(!fixture.send(&outbox.pop_due(now).unwrap()).await);
 
-    fixture.daemon.state.lock().modules = vec![provider("new-display")];
+    // The old module is still listed without its declaration. It would make
+    // the new catalog ambiguous if the old running declaration carried over.
+    fixture.daemon.state.lock().modules = vec![
+        json!({"module_id":"old-display","state":"restarting","roles":[],"control_ops":[]}),
+        provider("new-display"),
+    ];
     fixture.reconnect().await;
     assert!(!fixture.send(&outbox.pop_due(now).unwrap()).await);
     let state = fixture.daemon.state.lock();

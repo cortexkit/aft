@@ -10,12 +10,14 @@ use super::{
     records,
 };
 use crate::bash_background::frames::BashBodies;
+use aft_base::protocol::catalog_presence::CatalogPresence;
 use cortexkit_role_tool_display::{
     schema::{validate_completion, validate_record},
-    DisplayKind,
+    DisplayKind, DisplayLimits,
 };
 use serde_json::{json, Value};
-use subc_protocol::Principal;
+use subc_client_rs::{CallError, CallOptions, CloseRouteOptions, RouteHandle, SubcConsumer};
+use subc_protocol::{BindIdentity, Principal, RouteTarget};
 
 pub(crate) mod bash_tail;
 mod capture;
@@ -1140,120 +1142,157 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
 
 #[derive(Default)]
 struct DisplayProvider {
-    presence: aft_base::protocol::catalog_presence::CatalogPresence,
-    catalog_epoch: Option<u64>,
+    presence: CatalogPresence,
+    catalog_epoch: u64,
+    route: Option<DisplayRoute>,
+}
+
+struct DisplayRoute {
+    handle: RouteHandle,
+    limits: DisplayLimits,
 }
 
 impl DisplayProvider {
     async fn send(
         &mut self,
-        client: &subc_client_rs::SubcConsumer,
-        writer_limits: &parking_lot::Mutex<cortexkit_role_tool_display::DisplayLimits>,
+        client: &SubcConsumer,
+        writer_limits: &parking_lot::Mutex<DisplayLimits>,
         entry: &outbox::Entry,
     ) -> bool {
-        use subc_client_rs::{CallOptions, CloseRouteOptions};
-        use subc_protocol::BindIdentity;
-        let mut retry = true;
-        // Present display providers may still be warming. Resolve
-        // again for every attempt, even when a prior route was usable.
-        let epoch_before_list = client.current_epoch();
-        let module_id = match client.catalog_list().await {
-            Ok(mut catalog) => {
-                let epoch = Some(client.current_epoch());
-                if self.catalog_epoch != epoch {
-                    self.presence = Default::default();
-                    self.catalog_epoch = epoch;
+        let epoch = client.current_epoch();
+        if self.catalog_epoch != epoch {
+            // The old connection owns the old route. Neither its handle nor
+            // its last running declarations carry over to a reconnect.
+            self.route = None;
+            self.presence = CatalogPresence::default();
+            self.catalog_epoch = epoch;
+        }
+        let route = match self.route.take() {
+            Some(route) => route,
+            None => {
+                let Some(route) = self.resolve(client, epoch).await else {
+                    return true;
+                };
+                *writer_limits.lock() = route.limits.clone();
+                route
+            }
+        };
+
+        // An admitted body cannot be rebuilt for a smaller store.
+        // Lose that optional kind rather than change its first bytes.
+        if entry.body.len() as u64 > route.limits.max_bytes(&entry.kind).unwrap_or(0) {
+            count(WriterTooLarge);
+            self.route = Some(route);
+            return false;
+        }
+
+        let retry = match client
+            .request(&route.handle, entry.frame.clone(), CallOptions::default())
+            .await
+            .map_err(aft_base::protocol::preserve_module_call_error)
+        {
+            Ok(bytes) => match write_reply(&bytes) {
+                WriteReply::Stored => {
+                    self.route = Some(route);
+                    return false;
                 }
-                if epoch == Some(epoch_before_list) {
-                    self.presence.update(&mut catalog.modules);
-                }
-                let display = declared_display(&catalog.modules);
-                if display.is_none() {
-                    let present =
-                        crate::late_result_bus::display::display_claimants(&catalog.modules)
-                            .next()
-                            .is_some();
-                    count(if present {
-                        WriterAmbiguousDisplay
-                    } else {
-                        WriterNoDisplay
-                    });
-                }
-                display
+                WriteReply::Refused => false,
+                WriteReply::Retry => true,
+            },
+            Err(CallError::Module(error)) => {
+                let warming = error.code == "module_warming";
+                count(if warming {
+                    WriterModuleWarming
+                } else {
+                    WriterModuleRefused
+                });
+                warming
             }
             Err(_) => {
-                self.presence = Default::default();
+                count(WriterRequest);
+                true
+            }
+        };
+        close_display_route(client, &route.handle).await;
+        retry
+    }
+
+    async fn resolve(&mut self, client: &SubcConsumer, epoch: u64) -> Option<DisplayRoute> {
+        let mut catalog = match client.catalog_list().await {
+            Ok(catalog) => catalog,
+            Err(_) => {
+                self.presence = CatalogPresence::default();
                 count(WriterCatalog);
+                return None;
+            }
+        };
+        if client.current_epoch() != epoch {
+            // catalog.list can reconnect internally; its reply is not tagged
+            // with a transport epoch. Retry without projecting this snapshot.
+            return None;
+        }
+        self.presence.update(&mut catalog.modules);
+        let Some(module_id) = declared_display(&catalog.modules) else {
+            let present = crate::late_result_bus::display::display_claimants(&catalog.modules)
+                .next()
+                .is_some();
+            count(if present {
+                WriterAmbiguousDisplay
+            } else {
+                WriterNoDisplay
+            });
+            // The catalog can change while a provider starts, without a reconnect.
+            return None;
+        };
+        let handle = match client
+            .open_route(
+                RouteTarget::ToolProvider { module_id },
+                BindIdentity::new("aft", "tool-display"),
+                CallOptions::default(),
+            )
+            .await
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                count(WriterOpenRoute);
+                diagnostics::route_open(&error);
+                return None;
+            }
+        };
+        if client.current_epoch() != epoch {
+            close_display_route(client, &handle).await;
+            return None;
+        }
+        let limits = match client
+            .request(
+                &handle,
+                br#"{"name":"role.describe","arguments":{}}"#.to_vec(),
+                CallOptions::default(),
+            )
+            .await
+        {
+            Ok(bytes) => display_limits(&bytes),
+            Err(_) => {
+                count(WriterDescribe);
                 None
             }
         };
-        if let Some(module_id) = module_id {
-            match client
-                .open_route(
-                    subc_protocol::RouteTarget::ToolProvider { module_id },
-                    BindIdentity::new("aft", "tool-display"),
-                    CallOptions::default(),
-                )
-                .await
-            {
-                Ok(route) => {
-                    let description = client
-                        .request(
-                            &route,
-                            br#"{"name":"role.describe","arguments":{}}"#.to_vec(),
-                            CallOptions::default(),
-                        )
-                        .await;
-                    let limits = match description {
-                        Ok(bytes) => display_limits(&bytes),
-                        Err(_) => {
-                            count(WriterDescribe);
-                            None
-                        }
-                    };
-                    if let Some(limits) = limits {
-                        *writer_limits.lock() = limits.clone();
-                        // An admitted body cannot be rebuilt for a smaller store.
-                        // Lose that optional kind rather than change its first bytes.
-                        if entry.body.len() as u64 <= limits.max_bytes(&entry.kind).unwrap_or(0) {
-                            match client
-                                .request(&route, entry.frame.clone(), CallOptions::default())
-                                .await
-                                .map_err(aft_base::protocol::preserve_module_call_error)
-                            {
-                                Ok(bytes) => {
-                                    retry = retry_reply(&bytes);
-                                }
-                                Err(subc_client_rs::CallError::Module(error)) => {
-                                    retry = error.code == "module_warming";
-                                    count(if retry {
-                                        WriterModuleWarming
-                                    } else {
-                                        WriterModuleRefused
-                                    });
-                                }
-                                Err(_) => count(WriterRequest),
-                            }
-                        } else {
-                            count(WriterTooLarge);
-                            retry = false;
-                        }
-                    }
-                    if client
-                        .close_handle(&route, CloseRouteOptions::default())
-                        .await
-                        .is_err()
-                    {
-                        count(WriterCloseRoute);
-                    }
-                }
-                Err(error) => {
-                    count(WriterOpenRoute);
-                    diagnostics::route_open(&error);
-                }
-            }
+        if let Some(limits) = limits.filter(|_| client.current_epoch() == epoch) {
+            Some(DisplayRoute { handle, limits })
+        } else {
+            close_display_route(client, &handle).await;
+            None
         }
-        retry
+    }
+}
+
+async fn close_display_route(client: &SubcConsumer, handle: &RouteHandle) {
+    if client
+        .close_handle(handle, CloseRouteOptions::default())
+        .await
+        .is_err()
+    {
+        count(WriterCloseRoute);
     }
 }
 
@@ -1291,7 +1330,7 @@ async fn next_display_entry(
     }
 }
 
-fn display_limits(bytes: &[u8]) -> Option<cortexkit_role_tool_display::DisplayLimits> {
+fn display_limits(bytes: &[u8]) -> Option<DisplayLimits> {
     let value: Value = match serde_json::from_slice(bytes) {
         Ok(value) => value,
         Err(_) => {
@@ -1303,7 +1342,7 @@ fn display_limits(bytes: &[u8]) -> Option<cortexkit_role_tool_display::DisplayLi
         count(WriterDescriptionMissing);
         return None;
     };
-    match serde_json::from_value::<cortexkit_role_tool_display::DisplayLimits>(value.clone()) {
+    match serde_json::from_value::<DisplayLimits>(value.clone()) {
         Ok(limits) if limits.validate().is_ok() => Some(limits),
         _ => {
             count(WriterDescriptionLimits);
@@ -1312,10 +1351,17 @@ fn display_limits(bytes: &[u8]) -> Option<cortexkit_role_tool_display::DisplayLi
     }
 }
 
-fn retry_reply(bytes: &[u8]) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum WriteReply {
+    Stored,
+    Refused,
+    Retry,
+}
+
+fn write_reply(bytes: &[u8]) -> WriteReply {
     let Ok(reply) = serde_json::from_slice::<Value>(bytes) else {
         count(WriterReplyJson);
-        return true;
+        return WriteReply::Retry;
     };
     if let Some(result @ ("stored" | "already_stored")) = reply["result"].as_str() {
         count(if result == "stored" {
@@ -1323,7 +1369,7 @@ fn retry_reply(bytes: &[u8]) -> bool {
         } else {
             AlreadyStored
         });
-        return false;
+        return WriteReply::Stored;
     }
     let refused = matches!(
         reply["code"].as_str(),
@@ -1334,12 +1380,13 @@ fn retry_reply(bytes: &[u8]) -> bool {
                 | "display_too_large"
         )
     );
-    count(if refused {
-        WriterReplyRefused
+    if refused {
+        count(WriterReplyRefused);
+        WriteReply::Refused
     } else {
-        WriterReplyUnknown
-    });
-    !refused
+        count(WriterReplyUnknown);
+        WriteReply::Retry
+    }
 }
 
 pub(crate) use crate::bash_background::frames::TaskDisplay;
