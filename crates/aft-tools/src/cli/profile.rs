@@ -3253,7 +3253,7 @@ mod tests {
                 "allocator_slack_bytes": 20 * 1024 * 1024,
                 "sqlite_bytes": 5 * 1024 * 1024,
                 "total_attributed_bytes": 50 * 1024 * 1024,
-                "unattributed_bytes": 30 * 1024 * 1024,
+                "unattributed_bytes": 50 * 1024 * 1024,
             },
             "process_io": {
                 "available": true,
@@ -3265,6 +3265,9 @@ mod tests {
             "roots": {}
         });
         let rendered = render_memory_census_human(&value);
+        assert!(rendered.contains(
+            "total attributed: 50.0 MB; unattributed: 50.0 MB; unattributed in use: unavailable\n"
+        ));
         assert!(rendered.contains("address-space slack (not resident memory; includes free pages already returned to the OS): 20.0 MB\n"));
         assert!(rendered
             .contains("process io: read 1.0 GB, written 2.0 GB (logical 3.0 GB) since spawn\n"));
