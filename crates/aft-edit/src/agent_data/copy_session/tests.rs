@@ -306,3 +306,105 @@ fn keyless_copy_resumes_after_partial_publication() {
     fs::remove_file(blocker).unwrap();
     f.assert_copied(&f.root, &path);
 }
+
+mod local_restore {
+    use super::*;
+
+    enum Restore {
+        Undo,
+        Checkpoint,
+    }
+
+    fn assert_refused(restore: Restore, change_registry: impl FnOnce(&Fixture)) {
+        let f = Fixture::new();
+        let path = f.root.join("edit.txt");
+        f.seed(&path);
+        assert_eq!(
+            f.copy(&f.root).unwrap(),
+            Done {
+                undo_files: 1,
+                undo_entries: 1,
+                checkpoints: 1,
+                ..Done::default()
+            }
+        );
+
+        let original = f.registry.0.read().unwrap().clone();
+        change_registry(&f);
+        let restore_target = || match restore {
+            Restore::Undo => f
+                .undo(Harness::Runner)
+                .restore_latest("target", &path)
+                .map(|_| ()),
+            Restore::Checkpoint => f
+                .checkpoints(Harness::Runner)
+                .restore("target", "saved")
+                .map(|_| ()),
+        };
+        let result = restore_target();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"current",
+            "refused restore wrote the working file"
+        );
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, crate::error::AftError::IoError { message, .. } if message.contains("root_unknown")),
+            "expected the local root rejection, got {error:?}"
+        );
+
+        *f.registry.0.write().unwrap() = original;
+        restore_target().unwrap();
+        let expected = match restore {
+            Restore::Undo => b"undo baseline".as_slice(),
+            Restore::Checkpoint => b"checkpoint baseline".as_slice(),
+        };
+        assert_eq!(fs::read(&path).unwrap(), expected);
+    }
+
+    fn withdraw_approval(f: &Fixture) {
+        let mut reply = f.registry.0.write().unwrap();
+        let Presence::Present(records) = &mut reply.root_records else {
+            unreachable!("fixture supplies a root record");
+        };
+        records[0].approval.state = cortexkit_project_identity::ApprovalState::Unapproved;
+    }
+
+    fn mark_gone(f: &Fixture) {
+        f.registry.0.write().unwrap().gone = true;
+    }
+
+    fn reassign_root(f: &Fixture) {
+        f.registry.0.write().unwrap().project_id = "pj-different-owner".into();
+    }
+
+    #[test]
+    fn undo_refuses_withdrawn_approval() {
+        assert_refused(Restore::Undo, withdraw_approval);
+    }
+
+    #[test]
+    fn checkpoint_refuses_withdrawn_approval() {
+        assert_refused(Restore::Checkpoint, withdraw_approval);
+    }
+
+    #[test]
+    fn undo_refuses_gone_project() {
+        assert_refused(Restore::Undo, mark_gone);
+    }
+
+    #[test]
+    fn checkpoint_refuses_gone_project() {
+        assert_refused(Restore::Checkpoint, mark_gone);
+    }
+
+    #[test]
+    fn undo_refuses_reassigned_root() {
+        assert_refused(Restore::Undo, reassign_root);
+    }
+
+    #[test]
+    fn checkpoint_refuses_reassigned_root() {
+        assert_refused(Restore::Checkpoint, reassign_root);
+    }
+}
