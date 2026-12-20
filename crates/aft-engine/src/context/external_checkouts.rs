@@ -216,6 +216,10 @@ pub(super) struct ExternalCheckouts {
 type ExternalEntry = (PathBuf, bool, Arc<ExternalSearch>);
 
 impl ExternalCheckouts {
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     fn advance(&mut self, generation: u64) -> VecDeque<ExternalEntry> {
         if self.generation == generation {
             return VecDeque::new();
