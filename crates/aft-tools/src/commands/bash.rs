@@ -463,6 +463,22 @@ fn handle_with_preflight(
 
     crate::bash_background::enter_runon_phase("workdir_return_paths");
     let requested_workdir = resolve_workdir(params.workdir.as_deref(), ctx);
+    // Diagnose a missing working folder before checking where the runner's
+    // output files would be copied back.
+    if params.runon.is_some()
+        && requested_workdir
+            .metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Response::error(
+            &req.id,
+            "remote_run_refused",
+            format!(
+                "runon refused: the working folder {} doesn't exist; the command did not run",
+                requested_workdir.display()
+            ),
+        );
+    }
     // A leading cd provides a base for interpreting relative paths, but the
     // shell must perform the cd to set PWD and OLDPWD itself.
     // Bash can search CDPATH for a relative cd operand; it may come from the
