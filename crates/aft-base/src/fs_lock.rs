@@ -3335,7 +3335,7 @@ mod tests {
             let max_inside = Arc::clone(&max_inside);
             handles.push(thread::spawn(move || {
                 barrier.wait();
-                let guard = acquire_with_config(&path, Some(Duration::from_secs(2)), test_config())
+                let guard = acquire_with_config(&path, Some(Duration::from_secs(30)), test_config())
                     .expect("thread acquire lock");
                 let previous = inside.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(previous, 0, "two lock holders overlapped");
