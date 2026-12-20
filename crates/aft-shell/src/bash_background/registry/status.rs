@@ -1,6 +1,16 @@
 //! Task status, observations, and snapshots used by background task queries.
 
+use super::task_types::CachedTaskDisplayText;
 use super::*;
+
+#[cfg(test)]
+#[path = "display_text_tests.rs"]
+mod display_text_tests;
+
+#[cfg(test)]
+thread_local! {
+    static DISPLAY_REDACTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 pub(super) fn display_text(
     metadata: &PersistedTask,
@@ -12,6 +22,8 @@ pub(super) fn display_text(
     {
         return None;
     }
+    #[cfg(test)]
+    DISPLAY_REDACTIONS.with(|count| count.set(count.get() + 1));
     // Mask task-specific values before the shell-word redactor can split them
     // across a replacement. A ticket scan that exhausts its budget withholds the text.
     let text = secrets.map_or(std::borrow::Cow::Borrowed(text), |secrets| {
@@ -23,6 +35,51 @@ pub(super) fn display_text(
     )
     .ok()?;
     Some(crate::log_redact::redact_command(&text).into_owned())
+}
+
+impl BgTask {
+    pub(super) fn cached_display_text(
+        &self,
+        state: &BgTaskState,
+    ) -> (Option<String>, Option<String>) {
+        // An output masker can hold this lock. Without the current values we
+        // can't confirm that cached text covers every secret, so withhold it.
+        let Ok(secrets) = self.completion_secrets.try_lock() else {
+            return (None, None);
+        };
+        let metadata = &state.metadata;
+        if secrets.is_none() && !metadata.has_safe_completion_redaction_after_restart() {
+            return (None, None);
+        }
+
+        let generation = secrets
+            .as_ref()
+            .map(crate::log_redact::SecretValues::generation);
+        let mut cache = state.display_text_cache.borrow_mut();
+        // Command and description are fixed at launch. Only the exact values
+        // and ticket digest can change how those launch facts are redacted.
+        if let Some(entry) = cache.as_ref().filter(|entry| {
+            entry.secret_generation == generation
+                && entry.ticket_digest == metadata.completion_ticket_digest
+        }) {
+            return entry.text.clone();
+        }
+
+        let mask = |text: &str| display_text(metadata, secrets.as_ref(), text);
+        let text = (
+            mask(&metadata.command),
+            metadata
+                .shell_call
+                .as_ref()
+                .and_then(|call| mask(call.description.as_deref()?)),
+        );
+        *cache = Some(Box::new(CachedTaskDisplayText {
+            secret_generation: generation,
+            ticket_digest: metadata.completion_ticket_digest.clone(),
+            text: text.clone(),
+        }));
+        text
+    }
 }
 
 pub(super) fn terminal_db_row_snapshot(

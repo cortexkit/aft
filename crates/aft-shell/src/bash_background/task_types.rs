@@ -189,6 +189,7 @@ pub(super) struct TerminalNotification {
 pub struct BgTaskState {
     pub(super) awaited_runtime: awaited_work::Runtime,
     pub(crate) metadata: PersistedTask,
+    pub(super) display_text_cache: std::cell::RefCell<Option<Box<CachedTaskDisplayText>>>,
     /// Only the latest pre-acceptance line, never written to task metadata.
     pub(crate) remote_admission_note: Option<String>,
     /// The path stays in persisted metadata until this worker result succeeds,
@@ -251,4 +252,10 @@ pub struct BgTaskState {
     /// PTY timeout intent, a known memory stop, or a piped kill's committed
     /// outcome after observing no natural marker before the signal decision.
     pub(crate) pending_terminal_override: Option<BgTaskStatus>,
+}
+
+pub(super) struct CachedTaskDisplayText {
+    pub(super) secret_generation: Option<u64>,
+    pub(super) ticket_digest: Option<String>,
+    pub(super) text: (Option<String>, Option<String>),
 }
