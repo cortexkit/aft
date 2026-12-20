@@ -4200,7 +4200,14 @@ impl LedgerEdge {
                         if handoff {
                             receipt.answer("held", body["held"]["detail"]["task_id"].as_str())
                         } else {
-                            receipt.answer(call_log::frame_outcome(outgoing.header.ty, body), None)
+                            receipt.answer(
+                                call_log::frame_outcome(
+                                    outgoing.header.ty,
+                                    body,
+                                    outgoing.native_error_code.as_deref(),
+                                ),
+                                None,
+                            )
                         }
                     });
                     // A route's Goodbye, and frames after it, may wait behind

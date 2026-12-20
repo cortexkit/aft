@@ -143,7 +143,11 @@ impl Answer {
     }
 }
 
-pub(super) fn frame_outcome(ty: FrameType, body: &Value) -> &str {
+pub(super) fn frame_outcome<'a>(
+    ty: FrameType,
+    body: &'a Value,
+    native: Option<&'a str>,
+) -> &'a str {
     match ty {
         FrameType::StreamEnd => "ok",
         FrameType::Error => {
@@ -165,6 +169,7 @@ pub(super) fn frame_outcome(ty: FrameType, body: &Value) -> &str {
                 body["errorCode"]
                     .as_str()
                     .or_else(|| response["code"].as_str())
+                    .or(native)
                     .unwrap_or("unknown")
             }
         }

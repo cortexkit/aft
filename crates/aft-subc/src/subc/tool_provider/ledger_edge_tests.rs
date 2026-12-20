@@ -158,6 +158,8 @@ fn keyed_call_logs_admission_refusal_but_not_unkeyed_calls() {
             .unwrap()
             .block_on(async {
                 let mut call = ledger_edge_fixture("refused-read");
+                let identity = call.routes.get_mut(&route_key(42, 1)).unwrap();
+                Arc::get_mut(&mut identity.0).unwrap().trust = BindTrust::Untrusted;
                 call.ctx.clear_db();
                 let (actual, mut socket) = tokio::sync::mpsc::channel(8);
                 let (writer, proxy) =
@@ -175,7 +177,11 @@ fn keyed_call_logs_admission_refusal_but_not_unkeyed_calls() {
                     .is_ok());
                 let reply = next_frame(&mut socket).await;
                 let body: Value = serde_json::from_slice(&reply.body).unwrap();
-                assert_eq!(body["errorCode"], "database_unavailable", "{body}");
+                assert_eq!(body["isError"], true, "{body}");
+                assert!(
+                    body.get("errorCode").is_none() && body.get("structuredContent").is_none(),
+                    "{body}"
+                );
                 assert!(call.ready.try_recv().is_err());
 
                 let unkeyed = request(

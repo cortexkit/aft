@@ -83,7 +83,11 @@ impl Reply {
             } else if withdrawn {
                 "withdrawn"
             } else {
-                settlement.data["outcome"].as_str().unwrap_or("unknown")
+                settlement.data["outcome"]
+                    .as_str()
+                    .filter(|code| *code != "unknown")
+                    .or(frame.native_error_code.as_deref())
+                    .unwrap_or("unknown")
             };
             receipt.answer(outcome, None)
         });
