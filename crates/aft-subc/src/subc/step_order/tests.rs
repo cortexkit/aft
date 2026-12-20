@@ -1241,6 +1241,90 @@ async fn a_short_step_wait_emits_no_record() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn step_wait_log_records_a_shell_that_arrives_after_its_follower() {
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    queued_follower(&order, &owner);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            1,
+            "bash",
+            json!({}),
+            CallStep::new("msg", 0, vec![], vec![])
+        ),
+        Admission::Ready(_)
+    ));
+    order.shell_started(route_key(1, 1), 1, false);
+    assert!(poll_ready(&order).is_pending());
+    tokio::time::advance(Duration::from_millis(550)).await;
+    order.terminal_reply(route_key(1, 1), 1);
+    assert_eq!(poll_ready(&order), Poll::Ready(2));
+    let report = only_wait_log();
+    assert!(
+        report
+            .contains("0:bash:writes:foreground:local:return_paths=false:phase=starting->running"),
+        "{report}"
+    );
+    assert!(report.contains("release=terminal@650ms"), "{report}");
+    assert!(report.contains("arrived_at=100ms"), "{report}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn step_wait_log_records_powershell_mode_and_phase() {
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            1,
+            "powershell",
+            json!({"pty": true}),
+            CallStep::new("msg", 0, vec![], vec![])
+        ),
+        Admission::Ready(_)
+    ));
+    queued_follower(&order, &owner);
+    tokio::time::advance(Duration::from_millis(600)).await;
+    order.shell_started(route_key(1, 1), 1, true);
+    assert_eq!(poll_ready(&order), Poll::Ready(2));
+    let report = only_wait_log();
+    assert!(report.contains("0:powershell:writes:pty:local:return_paths=false:phase=starting->running:tools_cut=0:release=shell_start@600ms"), "{report}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn step_wait_log_caps_late_tools_without_counting_a_key_check_twice() {
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    queued_follower(&order, &owner);
+    for corr in [1, 3, 4] {
+        let mut keyed = body("edit", json!({}), &CallStep::new("msg", 0, vec![], vec![]));
+        keyed["call_key"] = json!(format!("key-{corr}"));
+        assert!(matches!(
+            order.admit(frame(corr, keyed), Some(&owner)),
+            Admission::Ready(_)
+        ));
+        let check = checked_edit(&order, &owner, corr);
+        order.key_checked(&check, Ok(None));
+        assert_eq!(poll_ready(&order), Poll::Ready(corr));
+    }
+    tokio::time::advance(Duration::from_millis(600)).await;
+    for corr in [1, 3, 4] {
+        order.terminal_reply(route_key(1, 1), corr);
+    }
+    assert_eq!(poll_ready(&order), Poll::Ready(2));
+    let report = only_wait_log();
+    assert_eq!(report.matches("edit:writes").count(), 2, "{report}");
+    assert!(
+        report.contains("tools_cut=1:release=terminal@600ms"),
+        "{report}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_cancelled_long_wait_logs_remote_shape_and_phase_without_arguments() {
     let order = StepOrder::default();
     wait_behind_bash(

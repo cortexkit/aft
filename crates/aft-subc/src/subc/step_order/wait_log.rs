@@ -68,7 +68,7 @@ impl Tool {
         let name = body["name"]
             .as_str()
             .and_then(crate::tool_gate::canonical_tool_name);
-        let bash = (name == Some("bash")).then(|| {
+        let bash = matches!(name, Some("bash" | "powershell")).then(|| {
             let args = &body["arguments"];
             let enabled = |key| crate::subc_translate::model_boolean(&args[key]) == Some(true);
             Bash {
@@ -145,11 +145,20 @@ impl Reason {
     }
 }
 
-struct ObservedTool {
-    tool: Tool,
-    effect: &'static str,
+struct ToolAtPosition<'a> {
+    request: Request,
+    tool: &'a Tool,
+    writes: Option<bool>,
     gate: Option<&'static str>,
-    entry_phase: Option<BashPhase>,
+}
+
+struct ObservedTool {
+    request: Request,
+    tool: Tool,
+    writes: Option<bool>,
+    gate: Option<&'static str>,
+    first_phase: Option<BashPhase>,
+    arrived: Option<Instant>,
 }
 
 pub(super) struct Blocker {
@@ -171,20 +180,35 @@ impl Blocker {
         }
     }
 
-    fn add_tool(&mut self, tool: &Tool, writes: Option<bool>, gate: Option<&'static str>) {
+    fn add_tool(
+        &mut self,
+        entry: &ToolAtPosition<'_>,
+        arrived: Option<Instant>,
+        new_request: bool,
+    ) {
+        if let Some(recorded) = self
+            .tools
+            .iter_mut()
+            .find(|old| old.request == entry.request)
+        {
+            // Preserve the entry snapshot. For a late keyed arrival, record
+            // the effect once it takes a position and the effect is known.
+            if recorded.arrived.is_some() {
+                recorded.writes = entry.writes.or(recorded.writes);
+            }
+            return;
+        }
         if self.tools.len() == 2 {
-            self.tools_cut += 1;
+            self.tools_cut += usize::from(new_request);
             return;
         }
         self.tools.push(ObservedTool {
-            tool: tool.clone(),
-            effect: match writes {
-                Some(true) => "writes",
-                Some(false) => "reads",
-                None => "unknown",
-            },
-            gate,
-            entry_phase: tool.bash_phase(),
+            request: entry.request,
+            tool: entry.tool.clone(),
+            writes: entry.writes,
+            gate: entry.gate,
+            first_phase: entry.tool.bash_phase(),
+            arrived,
         });
     }
 
@@ -251,16 +275,32 @@ impl WaitLog {
         for (request, earlier) in &registry.calls {
             if &earlier.step == step && (writes || earlier.writes) {
                 if let Some(blocker) = self.blocker_mut(earlier.index) {
-                    let gate = registry.waiters.contains_key(request).then_some("queued");
-                    blocker.add_tool(&earlier.tool, Some(earlier.writes), gate);
+                    blocker.add_tool(
+                        &ToolAtPosition {
+                            request: *request,
+                            tool: &earlier.tool,
+                            writes: Some(earlier.writes),
+                            gate: registry.waiters.contains_key(request).then_some("queued"),
+                        },
+                        None,
+                        true,
+                    );
                 }
             }
         }
         for (request, earlier) in &registry.unrecorded {
             if &earlier.step == step {
                 if let Some(blocker) = self.blocker_mut(earlier.index) {
-                    let gate = registry.checks.contains_key(request).then_some("key_check");
-                    blocker.add_tool(&earlier.tool, None, gate);
+                    blocker.add_tool(
+                        &ToolAtPosition {
+                            request: *request,
+                            tool: &earlier.tool,
+                            writes: None,
+                            gate: registry.checks.contains_key(request).then_some("key_check"),
+                        },
+                        None,
+                        true,
+                    );
                 }
             }
         }
@@ -295,23 +335,35 @@ impl WaitLog {
                     .tools
                     .iter()
                     .map(|entry| {
+                        use std::fmt::Write as _;
+                        let effect = match entry.writes {
+                            Some(true) => "writes",
+                            Some(false) => "reads",
+                            None => "unknown",
+                        };
                         let mut summary =
-                            format!("{}:{}", entry.tool.name.unwrap_or("unknown"), entry.effect);
+                            format!("{}:{effect}", entry.tool.name.unwrap_or("unknown"));
                         if let Some(bash) = &entry.tool.bash {
-                            use std::fmt::Write as _;
                             let _ = write!(
                                 summary,
                                 ":{}:{}:return_paths={}:phase={}->{}",
                                 bash.mode,
                                 if bash.remote { "remote" } else { "local" },
                                 bash.return_paths,
-                                entry.entry_phase.map_or("unknown", BashPhase::label),
+                                entry.first_phase.map_or("unknown", BashPhase::label),
                                 entry.tool.bash_phase().map_or("unknown", BashPhase::label)
                             );
                         }
                         if let Some(gate) = entry.gate {
                             summary.push_str(":gate=");
                             summary.push_str(gate);
+                        }
+                        if let Some(at) = entry.arrived {
+                            let _ = write!(
+                                summary,
+                                ":arrived_at={}ms",
+                                at.saturating_duration_since(self.start).as_millis()
+                            );
                         }
                         summary
                     })
@@ -389,6 +441,34 @@ impl Registry {
         now: Instant,
         why: Reason,
     ) {
+        self.observe_change(step, index, now, why, None);
+    }
+
+    pub(super) fn observe_arrival(
+        &mut self,
+        step: &StepKey,
+        index: u32,
+        now: Instant,
+        request: Request,
+        new_request: bool,
+    ) {
+        self.observe_change(
+            step,
+            index,
+            now,
+            Reason::ClassifiedRead,
+            Some((request, new_request)),
+        );
+    }
+
+    fn observe_change(
+        &mut self,
+        step: &StepKey,
+        index: u32,
+        now: Instant,
+        why: Reason,
+        arrival: Option<(Request, bool)>,
+    ) {
         let matches = |request: &Request| &self.calls[request].step == step;
         if !self.waiters.iter().any(|(request, waiter)| {
             matches(request)
@@ -401,6 +481,24 @@ impl Registry {
         }
         let read_ready = self.position_ready(step, index, false);
         let write_ready = self.position_ready(step, index, true);
+        let arriving_tool = arrival.and_then(|(request, new_request)| {
+            let entry = if let Some(call) = self.calls.get(&request) {
+                ToolAtPosition {
+                    request,
+                    tool: &call.tool,
+                    writes: Some(call.writes),
+                    gate: self.waiters.contains_key(&request).then_some("queued"),
+                }
+            } else {
+                ToolAtPosition {
+                    request,
+                    tool: &self.unrecorded.get(&request)?.tool,
+                    writes: None,
+                    gate: self.checks.contains_key(&request).then_some("key_check"),
+                }
+            };
+            Some((entry, new_request))
+        });
         for (request, waiter) in &mut self.waiters {
             if matches(request) {
                 if let Some(blocker) = waiter.log.as_mut().and_then(|log| log.blocker_mut(index)) {
@@ -409,6 +507,11 @@ impl Registry {
                     } else {
                         read_ready
                     };
+                    if let Some((entry, new_request)) = &arriving_tool {
+                        if blocker.cleared.is_none() || !ready {
+                            blocker.add_tool(entry, Some(now), *new_request);
+                        }
+                    }
                     blocker.changed(now, why, ready);
                 }
             }

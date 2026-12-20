@@ -502,7 +502,8 @@ impl Registry {
         self.reopen_position(&step, index);
         // Past the limit a reply settles nothing, and later calls of the step
         // wait out the bound for this position as they would without a record.
-        if self.unrecorded.len() < UNRECORDED || self.unrecorded.contains_key(&request) {
+        let new_request = !self.unrecorded.contains_key(&request);
+        if self.unrecorded.len() < UNRECORDED || !new_request {
             self.unrecorded.insert(
                 request,
                 Unrecorded {
@@ -514,7 +515,7 @@ impl Registry {
                 },
             );
         }
-        self.observe_position(&step, index, now, Reason::ClassifiedRead);
+        self.observe_arrival(&step, index, now, request, new_request);
     }
 
     /// Record that a call that never took a position settled. Other requests
@@ -749,11 +750,13 @@ impl StepOrder {
             touched: now,
         });
         active.touched = now;
-        if let Some(call) = registry.calls.get_mut(&request) {
+        let new_request = if let Some(call) = registry.calls.get_mut(&request) {
             call.gate_checked = gate;
             call.background_shell = background_shell;
+            false
         } else {
             let unrecorded = registry.unrecorded.remove(&request);
+            let new_request = unrecorded.is_none();
             // A new request withdraws any earlier settlement of its position.
             active.settled.remove(&step.index);
             let position = active.active.entry(step.index).or_default();
@@ -780,8 +783,8 @@ impl StepOrder {
                     gate_checked: gate,
                 },
             );
-        }
-        registry.observe_position(&key, step.index, now, Reason::ClassifiedRead);
+            new_request
+        };
         let admission = if ready {
             if gate {
                 registry.calls[&request].tool.phase(BashPhase::Starting);
@@ -812,6 +815,7 @@ impl StepOrder {
             );
             Admission::Wait
         };
+        registry.observe_arrival(&key, step.index, now, request, new_request);
         admission
     }
 
