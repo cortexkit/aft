@@ -459,6 +459,7 @@ fn bash_escape_places_arguments_after_pushd_to_a_home_folder() {
     let readme = project.canonicalize().unwrap().join("README.md");
     for command in [
         "pushd ~/project && head README.md",
+        r#"pushd "$HOME/project" && head README.md"#,
         r#"pushd ~/project && "$PROGRAM" README.md"#,
     ] {
         let report = bash_report(&f, command, false);

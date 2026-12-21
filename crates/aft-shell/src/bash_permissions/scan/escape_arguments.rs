@@ -162,8 +162,10 @@ impl<'tree> Placements<'tree> {
                         matches!(head.as_str(), "builtin" | "command" | "trap" | "enable")
                             || (cdpath && matches!(head.as_str(), "cd" | "pushd"))
                             || is_function(&head)
-                            || computed_stack_arguments(&head, node, source)
                     })
+                },
+                &|node| {
+                    head(node).is_some_and(|head| computed_stack_arguments(&head, node, source))
                 },
                 &mut |node, folder, guesses| {
                     if node.kind() != "command" {
@@ -452,9 +454,9 @@ fn changes_folder_unfollowably(
     }
 }
 
-/// An expansion may give a directory stack builtin an option or index, not
-/// just a path. A guessed directory cannot stand in for the resulting cwd.
-pub(super) fn computed_stack_arguments(head: &str, node: Node<'_>, source: &str) -> bool {
+/// If the walk cannot resolve an expanded stack operand, the old folder is
+/// not a useful guess: the operand might be a path, option or stack index.
+fn computed_stack_arguments(head: &str, node: Node<'_>, source: &str) -> bool {
     matches!(head, "pushd" | "popd")
         && redirect_args::arguments(node, source).is_some_and(|args| {
             args.into_iter()
