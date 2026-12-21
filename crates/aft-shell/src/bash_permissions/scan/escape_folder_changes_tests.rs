@@ -314,6 +314,23 @@ fn bash_escape_relative_operands_after_a_function_call_are_unplaced() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn bash_escape_relative_option_values_after_a_function_call_are_unplaced() {
+    let f = fixture();
+    let mut missed = Vec::new();
+    for option in ["-fkey", "--file=key", "-f key"] {
+        let command = format!(r#"f() {{ cd "$DIR"; }}; f; rg {option} /tmp/ordinary.txt"#);
+        if !bash_report(&f, &command, false).unplaced_relative {
+            missed.push(option);
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "relative option values not reported: {missed:?}"
+    );
+}
+
 /// A folder change inside a child shell moves only that child. It does not
 /// make a later command of the parent shell unplaced, but still counts for a
 /// command after it inside the same child.

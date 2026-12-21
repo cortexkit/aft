@@ -119,6 +119,20 @@ async fn sandbox_escape_refuses_relative_operands_after_an_unfollowed_folder_cha
 }
 
 #[tokio::test]
+async fn sandbox_escape_refuses_a_relative_attached_option_value_before_the_card() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = escape_argument_fixture();
+    let cases = [json!({
+        "command": r#"f() { cd "$DIR"; }; f; rg -fkey /tmp/ordinary.txt"#,
+        "env": { "DIR": "private" },
+    })];
+    let mut mismatches = Vec::new();
+    expect_code(&f, &cases, "sandbox_escape_unavailable", &mut mismatches);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    assert!(f.fake.calls("consent.request").is_empty());
+}
+
+#[tokio::test]
 async fn sandbox_escape_refuses_unplaced_function_operand_in_a_child_shell() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = escape_argument_fixture();
