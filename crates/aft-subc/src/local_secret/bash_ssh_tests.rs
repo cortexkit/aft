@@ -435,7 +435,7 @@ fn local_ssh_strict_seatbelt_call_refuses_without_a_socket_scope() {
                 4096,
             )
             .unwrap();
-        assert!(status.info.sandbox_unavailable, "{status:?}");
+        assert!(status.sandbox_unavailable, "{status:?}");
         assert!(
             !status.output_preview.contains("live-agent-connected"),
             "{status:?}"

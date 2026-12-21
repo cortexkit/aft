@@ -515,7 +515,7 @@ mod sealed_text_transport_tests {
                 let old = crate::db::open(&path).unwrap();
                 cards::record(&old, &recorded).unwrap();
             }
-            let db = Arc::new(std::sync::Mutex::new(crate::db::open(&path).unwrap()));
+            let db = Arc::new(crate::db::DbMutex::new(crate::db::open(&path).unwrap()));
             let fake = Arc::new(ScriptedWithdrawal {
                 calls: Default::default(),
                 answer: std::sync::Mutex::new(Some(answer)),

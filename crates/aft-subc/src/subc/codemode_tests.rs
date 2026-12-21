@@ -506,7 +506,7 @@ async fn dispatch_read(
     body: &Value,
     dispatch: DispatchFn,
 ) -> String {
-    let mut replies = dispatch_call(routes, route, corr, executor, body, audit_read)
+    let mut replies = dispatch_call(routes, route, corr, executor, body, dispatch)
         .await
         .plain;
     let mut reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
@@ -637,7 +637,7 @@ async fn codemode_reads_leave_background_completion_for_top_level_delivery() {
     let effective = owner(admit(&f.routes, run, Some(&body)));
     let routes = overlay(&f.routes, run, effective);
     for corr in 1..=3 {
-        let reply = dispatch_read(&routes, run, corr, &executor, &body).await;
+        let reply = dispatch_read(&routes, run, corr, &executor, &body, audit_read).await;
         assert!(
             reply.contains("read contents"),
             "read must succeed: {reply}"
@@ -653,7 +653,7 @@ async fn codemode_reads_leave_background_completion_for_top_level_delivery() {
         );
     }
 
-    let reply = dispatch_read(&f.routes, head, 4, &executor, &body).await;
+    let reply = dispatch_read(&f.routes, head, 4, &executor, &body, audit_read).await;
     let reply: Value = serde_json::from_str(&reply).unwrap();
     let completions = reply["structuredContent"]["bg_completions"]
         .as_array()
@@ -667,7 +667,7 @@ async fn codemode_reads_leave_background_completion_for_top_level_delivery() {
             [task_id]
         );
     }
-    let reply = dispatch_read(&f.routes, head, 5, &executor, &body).await;
+    let reply = dispatch_read(&f.routes, head, 5, &executor, &body, audit_read).await;
     assert!(
         reply.contains("read contents"),
         "read must succeed: {reply}"

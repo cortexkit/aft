@@ -83,8 +83,16 @@ impl CompletionFixture {
 
     async fn assert_top_level_delivery(&self) {
         let head = channel(1);
-        let read =
-            |corr| dispatch_read(&self.routes.routes, head, corr, &self.executor, &self.read);
+        let read = |corr| {
+            dispatch_read(
+                &self.routes.routes,
+                head,
+                corr,
+                &self.executor,
+                &self.read,
+                audit_read,
+            )
+        };
         let first = read(2).await;
         assert!(first.contains("owner read contents"), "{first}");
         let first: Value = serde_json::from_str(&first).unwrap();
