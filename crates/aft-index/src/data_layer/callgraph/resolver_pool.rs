@@ -8,7 +8,7 @@ const BACKGROUND_DIVISOR: usize = 4;
 const BACKGROUND_MIN: usize = 2;
 const AWAITED_DIVISOR: usize = 2;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Priority {
     Background,
     Awaited,
@@ -34,20 +34,44 @@ impl Priority {
 }
 
 #[derive(Default)]
-pub(in crate::data_layer) struct Waiters(AtomicUsize);
+pub(in crate::data_layer) struct Waiters {
+    count: AtomicUsize,
+    #[cfg(test)]
+    pool_priorities: Mutex<Vec<Priority>>,
+}
 
 impl Waiters {
     pub(in crate::data_layer) fn enter(&self) -> impl Drop + '_ {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Waiting(&self.0)
+        self.count.fetch_add(1, Ordering::Relaxed);
+        Waiting(&self.count)
     }
 
-    pub(in crate::data_layer) fn priority(&self) -> Priority {
-        if self.0.load(Ordering::Relaxed) == 0 {
+    fn priority(&self) -> Priority {
+        if self.count.load(Ordering::Relaxed) == 0 {
             Priority::Background
         } else {
             Priority::Awaited
         }
+    }
+
+    pub(in crate::data_layer) fn pool_priority(&self) -> Priority {
+        let priority = self.priority();
+        #[cfg(test)]
+        self.pool_priorities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(priority);
+        priority
+    }
+
+    #[cfg(test)]
+    pub(in crate::data_layer) fn take_pool_priorities(&self) -> Vec<Priority> {
+        std::mem::take(
+            &mut self
+                .pool_priorities
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 }
 
@@ -77,12 +101,13 @@ fn build(threads: usize, priority: Priority) -> Result<rayon::ThreadPool, Manife
 
 #[cfg(target_os = "macos")]
 fn set_thread_priority(priority: Priority) {
-    let qos = match priority {
-        Priority::Background => libc::qos_class_t::QOS_CLASS_BACKGROUND,
-        Priority::Awaited => libc::qos_class_t::QOS_CLASS_UTILITY,
-    };
-    // SAFETY: Sets QoS only on the newly started resolver worker.
-    unsafe { libc::pthread_set_qos_class_self_np(qos, 0) };
+    if matches!(priority, Priority::Background) {
+        // Utility leaves disk I/O unthrottled: a reader may start waiting on
+        // a pool that was created in the background. Awaited pools keep the
+        // scheduler's default class.
+        // SAFETY: Sets QoS only on the newly started resolver worker.
+        unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
+    }
 }
 
 #[cfg(target_os = "linux")]
