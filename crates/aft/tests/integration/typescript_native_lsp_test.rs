@@ -518,28 +518,40 @@ fn typescript_5_inspect_resolves_module_created_by_aft_write() {
 
 #[test]
 fn typescript_5_inspect_resolves_sibling_created_with_importer_edit() {
-    let Some(ts5) = installed(
-        TS5_ENV,
+    assert_sibling_resolves_after_patch(
         "typescript_5_inspect_resolves_sibling_created_with_importer_edit",
-    ) else {
+        "json-members.ts",
+    );
+}
+
+#[test]
+fn typescript_5_inspect_resolves_javascript_member_created_with_importer_edit() {
+    assert_sibling_resolves_after_patch(
+        "typescript_5_inspect_resolves_javascript_member_created_with_importer_edit",
+        "member.js",
+    );
+}
+
+fn assert_sibling_resolves_after_patch(test: &str, member: &str) {
+    let Some(ts5) = installed(TS5_ENV, test) else {
         return;
     };
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let importer = missing_sibling_project(&root, &ts5);
+    let importer = missing_sibling_project(&root, &ts5, member);
     let mut aft = spawn_configured(&root, &[ts5.join(".bin")]);
-    assert_missing_sibling(&mut aft, &importer);
+    assert_missing_sibling(&mut aft, &importer, member);
 
     let patched = aft.send(
         &json!({"id": "add-module-and-edit-importer", "command": "apply_patch", "params": {
             "validate": "off",
-            "patch_text": "*** Begin Patch\n*** Add File: src/json-members.ts\n+export const members = ['first'];\n*** Update File: src/account-state.ts\n@@\n-export const state = members;\n+export const state = members.length;\n*** End Patch"
+            "patch_text": format!("*** Begin Patch\n*** Add File: src/{member}\n+export const members = ['first'];\n*** Update File: src/account-state.ts\n@@\n-export const state = members;\n+export const state = members.length;\n*** End Patch")
         }})
         .to_string(),
     );
     assert_eq!(patched["success"], true, "{patched}");
     assert_eq!(patched["complete"], true, "{patched}");
-    assert!(root.join("src/json-members.ts").is_file());
+    assert!(root.join("src").join(member).is_file());
 
     let after = inspect_before_typescript_5_write(|| inspect_diagnostics(&mut aft, &importer));
     assert_eq!(after["complete"], true, "{after}");
@@ -551,25 +563,37 @@ fn typescript_5_inspect_resolves_sibling_created_with_importer_edit() {
 
 #[test]
 fn typescript_5_inspect_resolves_sibling_created_outside_aft() {
-    let Some(ts5) = installed(
-        TS5_ENV,
+    assert_sibling_resolves_after_watcher_event(
         "typescript_5_inspect_resolves_sibling_created_outside_aft",
-    ) else {
+        "json-members.ts",
+    );
+}
+
+#[test]
+fn typescript_5_inspect_resolves_javascript_member_created_outside_aft() {
+    assert_sibling_resolves_after_watcher_event(
+        "typescript_5_inspect_resolves_javascript_member_created_outside_aft",
+        "member.js",
+    );
+}
+
+fn assert_sibling_resolves_after_watcher_event(test: &str, member: &str) {
+    let Some(ts5) = installed(TS5_ENV, test) else {
         return;
     };
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let importer = missing_sibling_project(&root, &ts5);
+    let importer = missing_sibling_project(&root, &ts5, member);
     let mut aft = spawn_configured_with_tmp(
         &root,
         &[ts5.join(".bin")],
         &root.join(".typescript-server-tmp"),
         true,
     );
-    assert_missing_sibling(&mut aft, &importer);
+    assert_missing_sibling(&mut aft, &importer, member);
 
     write(
-        &root.join("src/json-members.ts"),
+        &root.join("src").join(member),
         "export const members = ['first'];\n",
     );
     crate::helpers::poll_inspect_for(
@@ -586,30 +610,40 @@ fn typescript_5_inspect_resolves_sibling_created_outside_aft() {
     );
 }
 
-fn missing_sibling_project(root: &Path, ts5: &Path) -> PathBuf {
+fn missing_sibling_project(root: &Path, ts5: &Path, member: &str) -> PathBuf {
     typescript_package(root, ts5);
+    let allow_js = member.ends_with(".js");
     // Disable tsserver's asynchronous watches for the new file so only the
     // completed AFT mutation or AFT's own watcher can drive project refresh.
     write(
         &root.join("tsconfig.json"),
-        r#"{"compilerOptions":{"target":"es2022","module":"esnext","moduleResolution":"bundler"},"include":["src"],"watchOptions":{"excludeDirectories":["**"],"excludeFiles":["**/json-members.ts"]}}"#,
+        &json!({
+            "compilerOptions": {
+                "target": "es2022", "module": "esnext", "moduleResolution": "bundler",
+                "allowJs": allow_js, "checkJs": allow_js
+            },
+            "include": ["src"],
+            "watchOptions": { "excludeDirectories": ["**"], "excludeFiles": [format!("**/{member}")] }
+        }).to_string(),
     );
     let importer = root.join("src/account-state.ts");
+    let (module, _) = member.rsplit_once('.').unwrap();
     write(
         &importer,
-        "import { members } from './json-members';\nexport const state = members;\nexport const control: number = 'positive control';\n",
+        &format!("import {{ members }} from './{module}';\nexport const state = members;\nexport const control: number = 'positive control';\n"),
     );
     importer
 }
 
-fn assert_missing_sibling(aft: &mut AftProcess, importer: &Path) {
+fn assert_missing_sibling(aft: &mut AftProcess, importer: &Path, member: &str) {
     let before = inspect_before_typescript_5_write(|| inspect_diagnostics(aft, importer));
     assert_eq!(before["complete"], true, "{before}");
     assert_eq!(before["summary"]["diagnostics"]["errors"], 2, "{before}");
+    let (module, _) = member.rsplit_once('.').unwrap();
     assert!(
         before["details"]["diagnostics"]
             .to_string()
-            .contains("Cannot find module './json-members'"),
+            .contains(&format!("Cannot find module './{module}'")),
         "{before}"
     );
 }
