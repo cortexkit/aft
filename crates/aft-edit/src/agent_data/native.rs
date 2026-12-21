@@ -54,21 +54,20 @@ impl NativeStores {
         if self.resolve(session)? != ns {
             return Err("history namespace changed; retry".into());
         }
-        let hash = crate::backup::hash_session(&ns.session);
-        for dir in [
-            self.storage_root
-                .join(&ns.segment)
-                .join("backups")
-                .join(&hash),
-            self.storage_root
-                .join(&ns.segment)
-                .join("checkpoints")
-                .join(&hash),
-            self.storage_root.join("backups").join(&hash),
-        ] {
-            namespace::refuse_pending_migration(&dir).map_err(|error| error.to_string())?;
-        }
         Ok((ns, agent, native))
+    }
+
+    fn legacy(&self, ns: &Namespace) -> Result<Option<Namespace>, String> {
+        if let Some(db) = self
+            .database
+            .as_ref()
+            .filter(|_| ns.segment == AGENT_SEGMENT)
+        {
+            let conn = db.lock().map_err(|error| error.to_string())?;
+            namespace::legacy_namespace(&conn, &ns.session)
+        } else {
+            Ok(None)
+        }
     }
 
     pub(super) fn resolve(&self, session: &ResolvedSession) -> Result<Namespace, String> {
@@ -113,7 +112,7 @@ impl NativeStores {
         ns: &Namespace,
         copy: bool,
     ) -> (BackupStore, CheckpointStore) {
-        let mut backups = namespace::storage_for_namespace(&self.storage_root, ns);
+        let mut backups = BackupStore::for_history_namespace(&self.storage_root, &ns.segment);
         backups.set_portable_registry(self.registry.clone());
         if let Some(database) = &self.database {
             backups.set_db_pool(database.clone());
@@ -121,7 +120,7 @@ impl NativeStores {
                 &session.project_root,
             ));
         }
-        let mut checkpoints = if copy || ns.segment == AGENT_SEGMENT {
+        let mut checkpoints = if copy || ns.segment != session.storage_harness.storage_segment() {
             CheckpointStore::for_portable_history(self.storage_root.clone(), &ns.segment)
         } else {
             let mut store = CheckpointStore::new();
@@ -153,8 +152,7 @@ impl NativeStores {
         else {
             return Ok(None);
         };
-        // A bind could have migrated a legacy session before the copy fences
-        // were acquired. Retry rather than publishing to its retired location.
+        // Check the alias again before publishing to a native location.
         if self.resolve(from)? != source || self.resolve(to)? != target {
             return Ok(None);
         }
@@ -246,15 +244,11 @@ impl CopyStores {
     }
 
     pub(super) fn publish(&mut self, projection: &Projection) -> Result<(), String> {
-        let copied_from_agent = (self.from.segment == AGENT_SEGMENT
-            && self.to.segment != AGENT_SEGMENT)
-            .then_some(self.from.session.as_str());
         self.target_undo.install_portable_undo_inner(
             &self.to.session,
             projection,
             Some(&self.undo_fence),
             true,
-            copied_from_agent,
         )?;
         // The copy receipt records which checkpoints, bytes, and restore guards
         // belong to this request. The target check verified any already published
@@ -263,7 +257,6 @@ impl CopyStores {
             &self.to.session,
             projection,
             true,
-            copied_from_agent,
         )
     }
 }
@@ -290,56 +283,62 @@ impl SessionStores for NativeStores {
         use std::io::Read;
         let mut hash = Sha256::new();
         let (ns, _agent, _native) = self.pinned(session)?;
-        let harness = self.storage_root.join(ns.segment);
-        let session_hash = crate::backup::hash_session(&ns.session);
+        let legacy = self.legacy(&ns)?;
         let mut files = Vec::new();
         let mut examined = 0usize;
         let mut size = 0u64;
-        for domain in ["backups", "checkpoints"] {
-            let root = harness.join(domain).join(&session_hash);
-            let mut directories = vec![root.clone()];
-            while let Some(dir) = directories.pop() {
-                let entries = match std::fs::read_dir(dir) {
-                    Ok(entries) => entries,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error.to_string()),
-                };
-                for item in entries {
-                    examined += 1;
-                    if examined > super::snapshot::ENTRY_LIMIT * 4 + 64 {
-                        return Err("entry_limit".into());
+        for namespace in std::iter::once(ns).chain(legacy) {
+            let session_hash = crate::backup::hash_session(&namespace.session);
+            for domain in ["backups", "checkpoints"] {
+                let root = self
+                    .storage_root
+                    .join(&namespace.segment)
+                    .join(domain)
+                    .join(&session_hash);
+                let mut directories = vec![root.clone()];
+                while let Some(dir) = directories.pop() {
+                    let entries = match std::fs::read_dir(dir) {
+                        Ok(entries) => entries,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(error.to_string()),
+                    };
+                    for item in entries {
+                        examined += 1;
+                        if examined > super::snapshot::ENTRY_LIMIT * 4 + 64 {
+                            return Err("entry_limit".into());
+                        }
+                        let item = item.map_err(|error| error.to_string())?;
+                        let kind = item.file_type().map_err(|error| error.to_string())?;
+                        if kind.is_symlink() {
+                            return Err("unsafe history storage link".into());
+                        }
+                        if kind.is_dir() {
+                            directories.push(item.path());
+                            continue;
+                        }
+                        if !kind.is_file() {
+                            return Err("unsafe history storage kind".into());
+                        }
+                        let name = item.file_name();
+                        let name = name.to_string_lossy();
+                        if name == "session.json" || name.ends_with(".lock") {
+                            continue;
+                        }
+                        size = size
+                            .checked_add(item.metadata().map_err(|error| error.to_string())?.len())
+                            .ok_or("session_limit")?;
+                        if size > super::snapshot::SESSION_LIMIT {
+                            return Err("session_limit".into());
+                        }
+                        files.push(item.path());
                     }
-                    let item = item.map_err(|error| error.to_string())?;
-                    let kind = item.file_type().map_err(|error| error.to_string())?;
-                    if kind.is_symlink() {
-                        return Err("unsafe history storage link".into());
-                    }
-                    if kind.is_dir() {
-                        directories.push(item.path());
-                        continue;
-                    }
-                    if !kind.is_file() {
-                        return Err("unsafe history storage kind".into());
-                    }
-                    let name = item.file_name();
-                    let name = name.to_string_lossy();
-                    if name == "session.json" || name.ends_with(".lock") {
-                        continue;
-                    }
-                    size = size
-                        .checked_add(item.metadata().map_err(|error| error.to_string())?.len())
-                        .ok_or("session_limit")?;
-                    if size > super::snapshot::SESSION_LIMIT {
-                        return Err("session_limit".into());
-                    }
-                    files.push(item.path());
                 }
             }
         }
         files.sort();
         for path in files {
             let relative = path
-                .strip_prefix(&harness)
+                .strip_prefix(&self.storage_root)
                 .map_err(|error| error.to_string())?;
             let name = relative.to_str().ok_or("non-UTF8 history name")?.as_bytes();
             hash.update((name.len() as u64).to_le_bytes());
@@ -380,6 +379,15 @@ impl SessionStores for NativeStores {
             &mut paths,
             drops,
         )?);
+        if let Some(legacy) = self.legacy(&ns)? {
+            let primary_names = checkpoints.held_checkpoint_paths(&ns.session)?;
+            let (mut backups, mut checkpoints) = self.stores(session, &legacy, true);
+            let mut older =
+                backups.export_portable_undo_with_paths(&legacy.session, &mut paths, drops)?;
+            older.extend(checkpoints.export_portable_checkpoints_with_paths(&legacy.session, &mut paths, drops)?
+                .into_iter().filter(|group| !matches!(group, SnapshotGroup::Checkpoint { name, .. } if primary_names.contains_key(name))));
+            return SessionSnapshot::combine_history(groups, older, drops);
+        }
         Ok(SessionSnapshot { groups })
     }
 
@@ -389,8 +397,17 @@ impl SessionStores for NativeStores {
     ) -> Result<BTreeMap<GroupKey, BTreeSet<PathBuf>>, String> {
         let (ns, _agent, _native) = self.pinned(session)?;
         let (mut backups, mut checkpoints) = self.stores(session, &ns, false);
-        let undo = backups.held_undo_paths(&ns.session)?;
-        let named = checkpoints.held_checkpoint_paths(&ns.session)?;
+        let mut undo = backups.held_undo_paths(&ns.session)?;
+        let mut named = checkpoints.held_checkpoint_paths(&ns.session)?;
+        if let Some(legacy) = self.legacy(&ns)? {
+            let (mut backups, mut checkpoints) = self.stores(session, &legacy, true);
+            for (id, paths) in backups.held_undo_paths(&legacy.session)? {
+                undo.entry(id).or_default().extend(paths);
+            }
+            for (name, paths) in checkpoints.held_checkpoint_paths(&legacy.session)? {
+                named.entry(name).or_default().extend(paths);
+            }
+        }
         Ok(held_paths(undo, named))
     }
 
@@ -410,14 +427,17 @@ impl SessionStores for NativeStores {
         if self.resolve(session)? != ns {
             return Err("history namespace changed during import; retry".into());
         }
-        backups.install_portable_undo_inner(
-            &ns.session,
-            projection,
-            Some(&undo_fence),
-            false,
-            None,
-        )?;
-        checkpoints.install_portable_checkpoints_locked(&ns.session, projection, false, None)?;
+        backups.install_portable_undo_inner(&ns.session, projection, Some(&undo_fence), false)?;
+        let legacy_names = if let Some(legacy) = self.legacy(&ns)? {
+            let mut store = self.stores(session, &legacy, true).1;
+            store.hydrate_portable_checkpoints_locked(&legacy.session, false, false)?;
+            store.hydrated_portable_checkpoint_paths(&legacy.session)
+        } else {
+            BTreeMap::new()
+        };
+        checkpoints.install_portable_checkpoints_locked(&ns.session, projection.iter().filter(|(group, _)| {
+            !matches!(group, SnapshotGroup::Checkpoint { name, .. } if legacy_names.contains_key(name))
+        }), false)?;
         Ok(())
     }
 }

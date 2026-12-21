@@ -372,18 +372,22 @@ fn copy_keyless_root_restores_history_after_same_key_was_refused() {
 }
 
 #[test]
-fn agent_history_copy_before_bind_does_not_duplicate_undo_or_checkpoint() {
-    copy_before_bind(false);
+fn agent_history_copy_before_registration_does_not_duplicate_undo_or_checkpoint() {
+    copy_before_registration(false, false);
 }
 
 #[test]
-fn agent_history_copy_before_bind_does_not_resurrect_consumed_history() {
-    copy_before_bind(true);
+fn agent_history_copy_before_registration_does_not_resurrect_consumed_history() {
+    copy_before_registration(true, false);
 }
 
-fn copy_before_bind(consumed: bool) {
-    use crate::backup::namespace::{AgentHistory, HeadRoute, Namespace};
-    use std::time::{Duration, Instant};
+#[test]
+fn agent_history_first_write_after_switch_uses_copied_native_history() {
+    copy_before_registration(false, true);
+}
+
+fn copy_before_registration(consumed: bool, first_on_target: bool) {
+    use crate::backup::namespace::{Access, AgentHistory, HeadRoute, Namespace};
 
     let mut f = Fixture::new();
     let root = &f.stores.storage_root;
@@ -407,68 +411,61 @@ fn copy_before_bind(consumed: bool) {
         epoch: 2,
     };
     let path = f.root.join("edit.txt");
-    let bind = |route| {
-        AgentHistory::register(root, &db, route, || Ok(())).unwrap();
-        AgentHistory::migrate(
-            root,
-            &db,
-            route,
-            "project",
-            Instant::now() + Duration::from_secs(10),
-            20,
-        )
-        .unwrap();
-    };
+    // Both sessions have native data from a copy made before the first write.
     {
-        bind(&old);
-        let lease = AgentHistory::enter(root, &db, &old, true).unwrap();
-        lease.run(&old.native, false, || {
-            let mut store = f.undo(Harness::Pi);
-            fs::write(&path, "zero").unwrap();
-            store
-                .snapshot_with_op("source", &path, "first", Some("first"))
-                .unwrap()
-                .unwrap();
-            fs::write(&path, "one").unwrap();
-            store.record_post_mutation_states();
-            f.checkpoints(Harness::Pi)
-                .create_for_files("source", "saved", vec![path.clone()])
-                .unwrap();
-            store
-                .snapshot_with_op("source", &path, "second", Some("second"))
-                .unwrap()
-                .unwrap();
-            fs::write(&path, "two").unwrap();
-            store.record_post_mutation_states();
-        });
+        let mut store = f.undo(Harness::Pi);
+        fs::write(&path, "zero").unwrap();
+        store
+            .snapshot_with_op("source", &path, "first", Some("first"))
+            .unwrap()
+            .unwrap();
+        fs::write(&path, "one").unwrap();
+        store.record_post_mutation_states();
+        f.checkpoints(Harness::Pi)
+            .create_for_files("source", "saved", vec![path.clone()])
+            .unwrap();
+        store
+            .snapshot_with_op("source", &path, "second", Some("second"))
+            .unwrap()
+            .unwrap();
+        fs::write(&path, "two").unwrap();
+        store.record_post_mutation_states();
     }
     let copied = f.copy(&f.root).unwrap();
     assert_eq!((copied.undo_entries, copied.checkpoints), (2, 1));
-    if consumed {
-        let lease = AgentHistory::enter(root, &db, &old, true).unwrap();
+    if !first_on_target {
+        let lease = AgentHistory::enter(root, &db, &old, Access::Write).unwrap();
         lease.run(&old.native, false, || {
-            f.undo(Harness::Pi)
-                .restore_last_operation("source")
-                .unwrap();
-            assert!(f.checkpoints(Harness::Pi).delete("source", "saved"));
+            if consumed {
+                f.undo(Harness::Pi)
+                    .restore_last_operation("source")
+                    .unwrap();
+                assert!(f.checkpoints(Harness::Pi).delete("source", "saved"));
+            }
+        });
+        let noop = copy(
+            &f.stores,
+            serde_json::from_value(json!({"request_key":"same-agent","folder": f.root,
+        "from":{"harness":"pi","session":"source"},"to":{"harness":"broca","session":"target"}}))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            noop,
+            Done {
+                already_done: true,
+                ..Done::default()
+            }
+        );
+        let read = AgentHistory::enter(root, &db, &new, Access::Read).unwrap();
+        read.run(&new.native, true, || {
+            assert_eq!(
+                f.undo(Harness::Runner).history("target", &path).len(),
+                if consumed { 1 } else { 2 }
+            );
         });
     }
-    bind(&new);
-    let noop = copy(
-        &f.stores,
-        serde_json::from_value(json!({"request_key":"same-agent","folder": f.root,
-        "from":{"harness":"pi","session":"source"},"to":{"harness":"broca","session":"target"}}))
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        noop,
-        Done {
-            already_done: true,
-            ..Done::default()
-        }
-    );
-    let lease = AgentHistory::enter(root, &db, &new, true).unwrap();
+    let lease = AgentHistory::enter(root, &db, &new, Access::Write).unwrap();
     lease.run(&new.native, false, || {
         let mut store = f.undo(Harness::Runner);
         assert_eq!(

@@ -1,4 +1,4 @@
-//! Filesystem gates shared by backup repair, GC, ordinary stacks and migration.
+//! Filesystem gates shared by backup repair, garbage collection and ordinary stacks.
 
 use super::*;
 
@@ -30,9 +30,9 @@ pub(super) fn backup_namespace_file(storage: &Path) -> std::io::Result<std::fs::
 // Admissions share the stable gate even while a file lock is busy. Repair
 // alone needs exclusivity, so unrelated sessions can keep admitting backups.
 pub(super) fn backup_namespace_admission(storage: &Path) -> std::io::Result<AdvisoryLockGuard> {
-    let file = backup_namespace_file(storage)?;
-    file.lock_shared()?;
-    Ok(AdvisoryLockGuard::from_locked_file(file))
+    backup_namespace_shared(storage, namespace_wait_deadline())?.ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "backup namespace stayed busy")
+    })
 }
 
 /// Longest any caller waits for a busy backup namespace. The wait holds the
@@ -183,17 +183,12 @@ pub(super) fn session_gc_gate(
     session_dir: &Path,
     wait: bool,
 ) -> std::io::Result<Option<AdvisoryLockGuard>> {
-    let file = open_session_gc_gate(session_dir)?;
-    if wait {
-        file.lock()?;
+    let deadline = if wait {
+        namespace_wait_deadline()
     } else {
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
-            Err(std::fs::TryLockError::Error(error)) => return Err(error),
-        }
-    }
-    Ok(Some(AdvisoryLockGuard::from_locked_file(file)))
+        Instant::now()
+    };
+    session_gc_gate_until(session_dir, deadline)
 }
 
 pub(super) fn acquire_inactive_session_leases(

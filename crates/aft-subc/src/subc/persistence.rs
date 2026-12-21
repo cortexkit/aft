@@ -33,7 +33,7 @@ pub(super) fn register_bound_scope(
                 crate::database_open::DatabaseOpenRunner::ConfigureTail,
                 true,
             );
-            match history::register(&identity, ctx, &runtime) {
+            match access_grants::register(&identity, ctx) {
                 Ok(()) => {
                     codemode_owners::save(ctx, &identity);
                     // After a restart, asks this worker left open are sent
@@ -43,7 +43,7 @@ pub(super) fn register_bound_scope(
                     }
                     Response::success("scope-bind", json!({}))
                 }
-                Err(error) => Response::error("scope-bind", "grants_unavailable", error),
+                Err(error) => Response::error("scope-bind", "grants_unavailable", error.message),
             }
         }),
     );

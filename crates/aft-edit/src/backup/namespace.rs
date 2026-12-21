@@ -1,9 +1,6 @@
 //! Storage identity for undo and named checkpoints. The route's native identity
 //! remains unchanged for tool arguments, grants, replies and task ownership.
 
-mod migration;
-mod undo;
-
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::Path;
@@ -15,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::db::{state, DbMutex};
 use crate::harness::Harness;
 
-pub(crate) use undo::store as storage_for_namespace;
+#[cfg(test)]
+mod tests;
 
 pub const AGENT_SEGMENT: &str = "agent";
 pub const STALE_WRITER: &str =
@@ -46,6 +44,14 @@ pub enum EnterError {
 pub struct AgentHistory {
     _guard: std::fs::File,
     namespace: Namespace,
+    legacy: Option<Namespace>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+    Purge,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -66,41 +72,44 @@ impl Binding {
     }
 }
 
+fn is_stale(binding: Option<&Binding>, seen_epoch: Option<u64>, route: &HeadRoute<'_>) -> bool {
+    if let Some(active) = binding.filter(|active| active.same_scope(route)) {
+        return route.epoch < active.epoch
+            || (route.epoch == active.epoch && route.native != active.native);
+    }
+    seen_epoch.is_some_and(|seen| route.epoch <= seen)
+}
+
 impl AgentHistory {
-    /// Drain admitted writes before registering a replacement. A failed
-    /// registration leaves the previous binding in charge of history.
-    pub fn register(
+    fn register_until(
         root: &Path,
         db: &DbMutex,
         route: &HeadRoute<'_>,
-        register_scope: impl FnOnce() -> Result<(), String>,
+        deadline: Instant,
     ) -> Result<(), EnterError> {
-        let _guard =
-            lock(root, route.agent, true, request_deadline()).map_err(EnterError::Unavailable)?;
-        let key = binding_key(route.agent);
+        // Drain admitted writes before changing the binding. The native lock
+        // pins alias resolution against copy and portable history operations.
+        let _agent = lock(root, route.agent, true, deadline).map_err(EnterError::Unavailable)?;
+        let _native =
+            lock_native(root, &route.native, deadline).map_err(EnterError::Unavailable)?;
         let scope = scope_key(route);
-        {
-            let conn = db
-                .lock()
-                .map_err(|error| EnterError::Unavailable(string(error)))?;
-            let current = binding(&conn, route.agent).map_err(EnterError::Unavailable)?;
-            if let Some(current) = current {
-                let stale = if current.same_scope(route) {
-                    route.epoch < current.epoch
-                } else {
-                    state::get_harness_state(&conn, AGENT_SEGMENT, &scope)
-                        .map_err(|error| EnterError::Unavailable(string(error)))?
-                        .is_some()
-                };
-                if stale {
-                    return Err(EnterError::Stale);
-                }
-            }
-        }
-        register_scope().map_err(EnterError::Unavailable)?;
         let conn = db
             .lock()
             .map_err(|error| EnterError::Unavailable(string(error)))?;
+        let current = binding(&conn, route.agent).map_err(EnterError::Unavailable)?;
+        let seen = seen_epoch(&conn, &scope).map_err(EnterError::Unavailable)?;
+        if is_stale(current.as_ref(), seen, route) {
+            return Err(EnterError::Stale);
+        }
+        let alias = bound_agent(&conn, &route.native).map_err(EnterError::Unavailable)?;
+        if alias.as_deref().is_some_and(|owner| owner != route.agent) {
+            return Err(EnterError::Unavailable(
+                "native session belongs to another agent".into(),
+            ));
+        }
+        if current.as_ref().is_some_and(|active| active.matches(route)) && alias.is_some() {
+            return Ok(());
+        }
         let value = serde_json::to_string(&Binding {
             owner: route.owner.clone(),
             scope_ref: route.scope_ref.to_owned(),
@@ -109,70 +118,81 @@ impl AgentHistory {
         })
         .map_err(|error| EnterError::Unavailable(string(error)))?;
         durable_transaction(&conn, |tx| {
+            if current.is_none() {
+                let legacy = serde_json::to_string(&route.native).map_err(string)?;
+                state::set_harness_state(
+                    tx,
+                    AGENT_SEGMENT,
+                    &legacy_key(route.agent),
+                    &legacy,
+                    now(),
+                )
+                .map_err(string)?;
+            }
             state::set_harness_state(tx, AGENT_SEGMENT, &scope, &route.epoch.to_string(), now())
                 .map_err(string)?;
-            state::set_harness_state(tx, AGENT_SEGMENT, &key, &value, now()).map_err(string)
+            state::set_harness_state(tx, AGENT_SEGMENT, &binding_key(route.agent), &value, now())
+                .map_err(string)?;
+            set_alias(tx, &route.native, route.agent)
         })
         .map_err(EnterError::Unavailable)
     }
 
     /// Keep the lease through the history operation, including post-edit
-    /// annotations; reads never register a route or start a migration.
+    /// annotations. Reads never register a route.
     pub fn enter(
         root: &Path,
         db: &DbMutex,
         route: &HeadRoute<'_>,
-        write: bool,
+        access: Access,
     ) -> Result<Self, EnterError> {
-        let guard =
-            lock(root, route.agent, write, request_deadline()).map_err(EnterError::Unavailable)?;
-        let conn = db
-            .lock()
-            .map_err(|error| EnterError::Unavailable(string(error)))?;
-        if write {
-            let active = binding(&conn, route.agent)
-                .map_err(EnterError::Unavailable)?
-                .ok_or_else(|| {
-                    EnterError::Unavailable("head history registration is not ready".into())
-                })?;
-            if !active.matches(route) {
-                return Err(EnterError::Stale);
-            }
-        }
-        let agent = Namespace::agent(route.agent);
-        let namespace = match bound_agent(&conn, &route.native).map_err(EnterError::Unavailable)? {
-            Some(owner) if owner == route.agent => agent,
-            Some(_) => {
+        let deadline = request_deadline();
+        loop {
+            let guard = lock(root, route.agent, access == Access::Purge, deadline)
+                .map_err(EnterError::Unavailable)?;
+            let conn = db
+                .lock()
+                .map_err(|error| EnterError::Unavailable(string(error)))?;
+            let current = binding(&conn, route.agent).map_err(EnterError::Unavailable)?;
+            let alias = bound_agent(&conn, &route.native).map_err(EnterError::Unavailable)?;
+            if alias.as_deref().is_some_and(|owner| owner != route.agent) {
                 return Err(EnterError::Unavailable(
                     "native session belongs to another agent".into(),
-                ))
+                ));
             }
-            None => route.native.clone(),
-        };
-        Ok(Self {
-            _guard: guard,
-            namespace,
-        })
-    }
-
-    pub fn migrate(
-        root: &Path,
-        db: &DbMutex,
-        route: &HeadRoute<'_>,
-        project_key: &str,
-        deadline: Instant,
-        max_depth: usize,
-    ) -> Result<(), EnterError> {
-        let _budget = crate::bounded_io::enter(Some(
-            crate::bounded_io::Budget::after(deadline.saturating_duration_since(Instant::now()))
-                .capped(deadline),
-        ));
-        migration::bind_before(root, db, route, project_key, deadline, max_depth)
-            .map_err(EnterError::Unavailable)
+            if access == Access::Read
+                || (alias.is_some() && current.as_ref().is_some_and(|active| active.matches(route)))
+            {
+                let legacy =
+                    legacy_namespace(&conn, route.agent).map_err(EnterError::Unavailable)?;
+                let namespace = if current.is_some() {
+                    Namespace::agent(route.agent)
+                } else {
+                    route.native.clone()
+                };
+                return Ok(Self {
+                    _guard: guard,
+                    namespace,
+                    legacy,
+                });
+            }
+            let seen = seen_epoch(&conn, &scope_key(route)).map_err(EnterError::Unavailable)?;
+            if is_stale(current.as_ref(), seen, route) {
+                return Err(EnterError::Stale);
+            }
+            drop(conn);
+            drop(guard);
+            if Instant::now() >= deadline {
+                return Err(EnterError::Unavailable(
+                    "history registration exceeded its deadline".into(),
+                ));
+            }
+            Self::register_until(root, db, route, deadline)?;
+        }
     }
 
     pub fn run<R>(&self, native: &Namespace, read_only: bool, run: impl FnOnce() -> R) -> R {
-        with_selected_request(native, &self.namespace, read_only, run)
+        with_selected_request(native, &self.namespace, self.legacy.clone(), read_only, run)
     }
 
     pub(crate) fn for_alias(root: &Path, agent: &str) -> Result<Self, String> {
@@ -180,17 +200,9 @@ impl AgentHistory {
         Ok(Self {
             _guard: guard,
             namespace: Namespace::agent(agent),
+            legacy: None,
         })
     }
-}
-
-pub(crate) fn refuse_pending_migration(dir: &Path) -> std::io::Result<()> {
-    if migration::pending(dir)? {
-        return Err(std::io::Error::other(
-            "undo namespace has an interrupted migration",
-        ));
-    }
-    Ok(())
 }
 
 pub(crate) fn lock_native(
@@ -263,6 +275,8 @@ fn durable_transaction<T>(
     let written = (|| {
         let tx = conn.unchecked_transaction().map_err(string)?;
         let value = write(&tx)?;
+        #[cfg(test)]
+        tests::before_commit();
         tx.commit().map_err(string)?;
         Ok(value)
     })();
@@ -288,6 +302,32 @@ fn binding_key(agent: &str) -> String {
     format!("undo.binding.{agent}")
 }
 
+fn legacy_key(agent: &str) -> String {
+    format!("undo.legacy.{agent}")
+}
+
+pub(crate) fn legacy_namespace(
+    conn: &Connection,
+    agent: &str,
+) -> Result<Option<Namespace>, String> {
+    state::get_harness_state(conn, AGENT_SEGMENT, &legacy_key(agent))
+        .map_err(string)?
+        .map(|value| serde_json::from_str(&value).map_err(string))
+        .transpose()
+}
+
+/// Internal history state is written only while holding the history lease.
+pub fn is_reserved_state_key(key: &str) -> bool {
+    [
+        "undo.binding.",
+        "undo.scope.",
+        "undo.alias.",
+        "undo.legacy.",
+    ]
+    .iter()
+    .any(|prefix| key.starts_with(prefix))
+}
+
 fn scope_key(route: &HeadRoute<'_>) -> String {
     let key = serde_json::json!([route.agent, route.owner, route.scope_ref]);
     format!("undo.scope.{key}")
@@ -300,8 +340,11 @@ fn binding(conn: &Connection, agent: &str) -> Result<Option<Binding>, String> {
         .transpose()
 }
 
-fn is_current(conn: &Connection, route: &HeadRoute<'_>) -> Result<bool, String> {
-    Ok(binding(conn, route.agent)?.is_some_and(|active| active.matches(route)))
+fn seen_epoch(conn: &Connection, key: &str) -> Result<Option<u64>, String> {
+    state::get_harness_state(conn, AGENT_SEGMENT, key)
+        .map_err(string)?
+        .map(|value| value.parse().map_err(string))
+        .transpose()
 }
 
 fn now() -> i64 {
@@ -330,9 +373,11 @@ impl Namespace {
     }
 }
 
+#[derive(Clone)]
 struct RequestNamespace {
     segment: String,
     session: Option<(String, String)>,
+    legacy: Option<Namespace>,
     read_only: bool,
 }
 
@@ -363,6 +408,7 @@ pub fn with_request_harness<R>(harness: &str, run: impl FnOnce() -> R) -> R {
             .map(|harness| RequestNamespace {
                 segment: harness.storage_segment(),
                 session: None,
+                legacy: None,
                 read_only: false,
             }),
         run,
@@ -372,6 +418,7 @@ pub fn with_request_harness<R>(harness: &str, run: impl FnOnce() -> R) -> R {
 fn with_selected_request<R>(
     native: &Namespace,
     selected: &Namespace,
+    legacy: Option<Namespace>,
     read_only: bool,
     run: impl FnOnce() -> R,
 ) -> R {
@@ -379,10 +426,47 @@ fn with_selected_request<R>(
         Some(RequestNamespace {
             segment: selected.segment.clone(),
             session: Some((native.session.clone(), selected.session.clone())),
+            legacy,
             read_only,
         }),
         run,
     )
+}
+
+pub(crate) fn request_legacy() -> Option<Namespace> {
+    REQUEST.with(|slot| slot.borrow().as_ref()?.legacy.clone())
+}
+
+/// Call an existing native store method with no agent translation or further fallback.
+pub(crate) fn with_legacy<R>(legacy: &Namespace, run: impl FnOnce(&str) -> R) -> R {
+    with_request(
+        Some(RequestNamespace {
+            segment: legacy.segment.clone(),
+            session: Some((legacy.session.clone(), legacy.session.clone())),
+            legacy: None,
+            read_only: request_is_read_only(),
+        }),
+        || run(&legacy.session),
+    )
+}
+
+pub(crate) fn active_session() -> Option<String> {
+    REQUEST.with(|slot| Some(slot.borrow().as_ref()?.session.as_ref()?.1.clone()))
+}
+
+pub(super) fn with_legacy_saver<R>(
+    legacy: &Namespace,
+    save: &mut super::ExternalChangeSaver<'_>,
+    run: impl FnOnce(&str, &mut super::ExternalChangeSaver<'_>) -> R,
+) -> R {
+    let active = REQUEST.with(|slot| slot.borrow().clone());
+    with_legacy(legacy, |session| {
+        // The undo consumes the old step in place, but the checkpoint it
+        // creates belongs to the current agent, like any new checkpoint.
+        run(session, &mut |paths| {
+            with_request(active.clone(), || save(paths))
+        })
+    })
 }
 
 pub(crate) fn request_is_read_only() -> bool {

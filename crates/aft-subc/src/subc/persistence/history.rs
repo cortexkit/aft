@@ -1,7 +1,6 @@
 use super::super::{access_grants, flow_read, AppContext, RawRequest, Response, RouteIdentity};
-use crate::backup::namespace::{self, AgentHistory, EnterError, HeadRoute, Namespace};
+use crate::backup::namespace::{self, Access, AgentHistory, EnterError, HeadRoute, Namespace};
 use crate::harness::Harness;
-use std::time::{Duration, Instant};
 
 fn head(identity: &RouteIdentity) -> Option<HeadRoute<'_>> {
     if flow_read::is_head_read_route(identity) {
@@ -27,43 +26,6 @@ fn head(identity: &RouteIdentity) -> Option<HeadRoute<'_>> {
         scope_ref: &stamp.scope_ref,
         epoch: stamp.scope_epoch,
     })
-}
-
-pub(in crate::subc) fn register(
-    identity: &RouteIdentity,
-    ctx: &AppContext,
-    runtime: &tokio::runtime::Handle,
-) -> Result<(), String> {
-    let register = || access_grants::register(identity, ctx).map_err(|error| error.message);
-    let Some(route) = head(identity) else {
-        return register();
-    };
-    let db = ctx.db().ok_or("missing aft.db")?;
-    AgentHistory::register(&ctx.storage_dir(), &db, &route, register)
-        .map_err(|error| format!("could not register undo history: {error:?}"))?;
-
-    // Migration has its own admission and deadline. It must not occupy the
-    // root's mutating lane or queue up unbounded blocking workers on binds.
-    static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-    if let Ok(permit) = JOBS.try_acquire() {
-        let storage = ctx.storage_dir();
-        let identity = identity.clone();
-        let max_depth = ctx.backup().lock().policy().max_depth;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        runtime.spawn_blocking(move || {
-            let _permit = permit;
-            let route = head(&identity).expect("registered head");
-            let project = crate::path_identity::project_scope_key(&identity.project_root);
-            if let Err(error) =
-                AgentHistory::migrate(&storage, &db, &route, &project, deadline, max_depth)
-            {
-                crate::slog_warn!("could not migrate undo history: {error:?}");
-            }
-        });
-    } else {
-        crate::slog_warn!("undo history migration queue is busy; retry on the next bind");
-    }
-    Ok(())
 }
 
 fn writes_history(command: &str) -> Option<bool> {
@@ -167,7 +129,15 @@ pub(in crate::subc) fn run<R>(
     let Some(route) = head(identity).filter(|_| !is_unrelated(&request.command)) else {
         return namespace::with_request_harness(&identity.harness, || dispatch(request));
     };
-    let write = writes_history(&request.command).unwrap_or(true);
+    let access = match request
+        .command
+        .strip_prefix("aft_")
+        .unwrap_or(&request.command)
+    {
+        "safety_purge" => Access::Purge,
+        command if writes_history(command) == Some(false) => Access::Read,
+        _ => Access::Write,
+    };
     if request.session() != route.native.session {
         return refuse(Response::error(
             &request.id,
@@ -178,7 +148,7 @@ pub(in crate::subc) fn run<R>(
     let lease = match ctx
         .db()
         .ok_or_else(|| EnterError::Unavailable("missing aft.db".into()))
-        .and_then(|db| AgentHistory::enter(&ctx.storage_dir(), &db, &route, write))
+        .and_then(|db| AgentHistory::enter(&ctx.storage_dir(), &db, &route, access))
     {
         Ok(lease) => lease,
         Err(EnterError::Stale) => {
@@ -197,7 +167,7 @@ pub(in crate::subc) fn run<R>(
             ));
         }
     };
-    lease.run(&route.native, !write, || dispatch(request))
+    lease.run(&route.native, access == Access::Read, || dispatch(request))
 }
 
 #[cfg(test)]
@@ -262,9 +232,28 @@ mod tests {
         };
         let old = route("pi", "old", 1u64);
         let new = route("opencode", "new", 2u64);
-        let db = ctx.db().unwrap();
-        AgentHistory::register(&storage, &db, &head(&old).unwrap(), || Ok(())).unwrap();
-        AgentHistory::register(&storage, &db, &head(&new).unwrap(), || Ok(())).unwrap();
+        let invoke_route = |route: &RouteIdentity, command| {
+            let request = serde_json::from_value(json!({
+                "id":"call", "command":command, "session_id":route.session,
+            }))
+            .unwrap();
+            run(
+                route,
+                &ctx,
+                request,
+                |request| Response::success(request.id, json!({})),
+                |refusal| refusal,
+            )
+        };
+        assert!(invoke_route(&old, "write").success);
+        assert!(invoke_route(&new, "edit_history").success);
+        assert!(invoke_route(&old, "write").success);
+        let equal = route("opencode", "another", 1u64);
+        assert_eq!(
+            invoke_route(&equal, "write").data["code"],
+            "undo_session_moved"
+        );
+        assert!(invoke_route(&new, "write").success);
         let invoke = |command| {
             let request =
                 serde_json::from_value(json!({"id":"call","command":command,"session_id":"old"}))
@@ -301,6 +290,12 @@ mod tests {
             panic!("stale nested dispatch ran")
         });
         assert_eq!(refusal.data["code"], "undo_session_moved");
+        let returned = route("pi", "old", 3u64);
+        assert!(invoke_route(&returned, "write").success);
+        assert_eq!(
+            invoke_route(&new, "undo").data["code"],
+            "undo_session_moved"
+        );
     }
 
     #[test]

@@ -75,6 +75,13 @@ pub fn handle_db_set_state(req: &RawRequest, ctx: &AppContext) -> Response {
         Ok(params) => params,
         Err(response) => return response,
     };
+    if crate::backup::namespace::is_reserved_state_key(&params.key) {
+        return Response::error(
+            &req.id,
+            "invalid_request",
+            crate::backup::namespace::HISTORY_UNAVAILABLE,
+        );
+    }
     let Some(value) = params.value else {
         return Response::error(
             &req.id,
@@ -169,6 +176,13 @@ pub fn handle_db_set_host_state(req: &RawRequest, ctx: &AppContext) -> Response 
         Ok(params) => params,
         Err(response) => return response,
     };
+    if crate::backup::namespace::is_reserved_state_key(&params.key) {
+        return Response::error(
+            &req.id,
+            "invalid_request",
+            crate::backup::namespace::HISTORY_UNAVAILABLE,
+        );
+    }
     let Some(value) = params.value else {
         return Response::error(
             &req.id,
@@ -576,6 +590,29 @@ mod tests {
 
         assert!(!response.success);
         assert_eq!(response.data["code"], "not_configured");
+    }
+
+    #[test]
+    fn db_set_state_refuses_internal_undo_keys() {
+        let ctx = test_context();
+        ctx.set_harness(Harness::Opencode);
+        for key in [
+            "undo.binding.a",
+            "undo.alias.pi:chat",
+            "undo.legacy.a",
+            "undo.scope.a",
+        ] {
+            let params = json!({"key": key, "value": "replacement"});
+            let request = state_request("db_set_state", params.clone());
+            let host_request = state_request("db_set_host_state", params);
+            for response in [
+                handle_db_set_state(&request, &ctx),
+                handle_db_set_host_state(&host_request, &ctx),
+            ] {
+                assert!(!response.success);
+                assert_eq!(response.data["code"], "invalid_request");
+            }
+        }
     }
 
     #[test]

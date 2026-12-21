@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupRow {
     pub backup_id: String,
     pub harness: String,
@@ -16,20 +16,6 @@ pub struct BackupRow {
     pub created_at: i64,
     pub is_tombstone: bool,
     pub restore_meta: Option<String>,
-}
-
-pub fn list_session_backups(
-    conn: &Connection,
-    harness: &str,
-    session_id: &str,
-) -> rusqlite::Result<Vec<BackupRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT backup_id, harness, session_id, project_key, op_id, order_blob, file_path,
-                path_hash, backup_path, kind, description, created_at, is_tombstone, restore_meta
-         FROM backups WHERE harness = ?1 AND session_id = ?2 ORDER BY order_blob, id",
-    )?;
-    let rows = stmt.query_map(params![harness, session_id], map_backup_row)?;
-    rows.collect()
 }
 
 pub fn upsert_backup(conn: &Connection, row: &BackupRow) -> rusqlite::Result<()> {

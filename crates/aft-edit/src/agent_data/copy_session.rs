@@ -195,18 +195,18 @@ fn copy_inner(
     {
         return Err(Error::Busy);
     }
-    if source == target {
-        if source.segment != crate::backup::namespace::AGENT_SEGMENT {
-            return Err(Error::Invalid(
-                "Source and target must be different sessions.",
-            ));
-        }
+    if source.segment == crate::backup::namespace::AGENT_SEGMENT {
         let done = Done {
             already_done: true,
             ..Done::default()
         };
         receipt.save_done(&done)?;
         return Ok(done);
+    }
+    if source == target {
+        return Err(Error::Invalid(
+            "Source and target must be different sessions.",
+        ));
     }
     let mut locked = stores
         .try_copy(&from, &to, source, target)

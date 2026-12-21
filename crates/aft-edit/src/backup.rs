@@ -34,6 +34,7 @@ pub mod purge;
 mod status_inventory;
 #[cfg(test)]
 mod status_inventory_tests;
+mod undo_selection;
 
 use capture_reads::read_captured_content;
 #[cfg(any(test, feature = "test-support"))]
@@ -331,7 +332,6 @@ pub struct BackupEntry {
     pub hardlink_detached: bool,
     /// Imported entries require an exact destination baseline and registry binding.
     pub imported_guard: Option<crate::agent_data::ImportedGuard>,
-    pub(crate) copied_from_agent: Option<String>,
 }
 
 /// Captures stay shared until committed. Durable stacks keep only a blob
@@ -786,9 +786,6 @@ impl TryFrom<BackupRow> for BackupEntry {
             imported_guard: restore_metadata
                 .as_ref()
                 .and_then(|metadata| metadata.imported_guard.clone()),
-            copied_from_agent: restore_metadata
-                .as_ref()
-                .and_then(|metadata| metadata.copied_from_agent.clone()),
             link_to,
             created_dirs: restore_metadata
                 .map(|metadata| metadata.created_dirs)
@@ -807,6 +804,8 @@ pub struct OperationPlan {
     pub keys: Vec<PathBuf>,
     pub tops: Vec<String>,
     pub touched: Vec<PathBuf>,
+    namespace: Option<String>,
+    session: String,
 }
 
 #[derive(Debug, Clone)]
@@ -972,7 +971,7 @@ pub struct BackupStore {
     db_mirrored_stacks: RwLock<HashMap<String, HashSet<PathBuf>>>,
     policy: BackupPolicy,
     /// In-process mutation records whose undo snapshot was intentionally skipped.
-    skipped_backups: HashMap<String, Vec<SkippedBackup>>,
+    skipped_backups: HashMap<(Option<String>, String), Vec<SkippedBackup>>,
     /// Stack entries snapshotted during the current request whose mutation has
     /// not finished yet, as (session, key, backup_id, op_id). Once the request has
     /// written, `record_post_mutation_states` stamps each with what it left.
@@ -1269,6 +1268,9 @@ impl BackupStore {
             return;
         }
 
+        if self.storage_dir.as_ref() != Some(&dir) {
+            self.skipped_backups.clear();
+        }
         self.storage_dir = Some(dir);
         self.storage_harness = harness;
         self.resident_namespace = self.effective_storage_harness();
@@ -1276,7 +1278,6 @@ impl BackupStore {
         self.entries.clear();
         self.disk_index.clear();
         self.session_meta.clear();
-        self.skipped_backups.clear();
         self.clear_db_mirror_sync();
         self.status_meta_caches.release_all();
     }
@@ -1617,7 +1618,6 @@ impl BackupStore {
             link_to: None,
             hardlink_detached: false,
             imported_guard: None,
-            copied_from_agent: None,
         };
 
         self.persist_new_entry_locked(session, &key, entry)?;
@@ -1735,156 +1735,6 @@ impl BackupStore {
         Ok(Some(id))
     }
 
-    /// Restore every top-of-stack backup entry belonging to the most recent
-    /// operation in this session.
-    pub fn restore_last_operation(&mut self, session: &str) -> Result<RestoredOperation, AftError> {
-        self.restore_last_operation_preserving(session, &mut refuse_external_change)
-    }
-
-    /// Like [`Self::restore_last_operation`]; files that changed outside AFT
-    /// are first handed to `save_external` together, so one checkpoint holds
-    /// all of them before any is overwritten.
-    pub fn restore_last_operation_preserving(
-        &mut self,
-        session: &str,
-        save_external: &mut ExternalChangeSaver<'_>,
-    ) -> Result<RestoredOperation, AftError> {
-        let session = &*request_session(session)?;
-        self.run_restore_maintenance()?;
-        let (disk_locks, plan) = self.select_last_operation_locked(session)?;
-        let restored = self.apply_planned_operation_locked(session, &plan, save_external);
-        drop(disk_locks);
-        restored
-    }
-
-    /// Choose what an operation undo would restore right now, without
-    /// restoring anything. The stack locks are held only while choosing and
-    /// are released before this returns, so the caller can authorize the plan
-    /// (which may wait for a person) without blocking other edits or undos.
-    pub fn plan_last_operation(&mut self, session: &str) -> Result<OperationPlan, AftError> {
-        let session = &*request_session(session)?;
-        self.run_restore_maintenance()?;
-        let (disk_locks, plan) = self.select_last_operation_locked(session)?;
-        drop(disk_locks);
-        Ok(plan)
-    }
-
-    /// Restore the operation `plan` describes, if it is still exactly what an
-    /// operation undo would restore: the same operation, keys, stack tops and
-    /// removed directories. Returns `Ok(None)`, having restored nothing, when
-    /// anything changed since the plan was made; the caller must authorize
-    /// the new plan before trying again.
-    pub fn restore_planned_operation(
-        &mut self,
-        session: &str,
-        plan: &OperationPlan,
-        save_external: &mut ExternalChangeSaver<'_>,
-    ) -> Result<Option<RestoredOperation>, AftError> {
-        let session = &*request_session(session)?;
-        let (disk_locks, current) = self.select_last_operation_locked(session)?;
-        if current != *plan {
-            drop(disk_locks);
-            return Ok(None);
-        }
-        let restored = self.apply_planned_operation_locked(session, &current, save_external);
-        drop(disk_locks);
-        restored.map(Some)
-    }
-
-    /// Lock the stacks of the newest operation and describe what undoing it
-    /// would touch. The returned guards keep those stacks locked.
-    fn select_last_operation_locked(
-        &mut self,
-        session: &str,
-    ) -> Result<(Vec<crate::fs_lock::LockGuard>, OperationPlan), AftError> {
-        let mut candidate_keys = self.restore_operation_candidate_keys(session)?;
-        if candidate_keys.is_empty() {
-            self.load_latest_operation_from_db_or_log(session);
-            candidate_keys = self.restore_operation_candidate_keys(session)?;
-        }
-
-        for attempt in 0..MAX_RESTORE_OPERATION_LOCK_RETRIES {
-            if candidate_keys.is_empty() {
-                return Err(AftError::NoUndoHistory {
-                    path: "operation".to_string(),
-                });
-            }
-
-            run_restore_before_lock_hook_for_tests(session, attempt);
-
-            let disk_locks = self.acquire_stack_disk_locks(session, &candidate_keys)?;
-            let locked_keys: HashSet<PathBuf> = candidate_keys.iter().cloned().collect();
-            let current_keys = self.restore_operation_candidate_keys(session)?;
-            let current_key_set: HashSet<PathBuf> = current_keys.iter().cloned().collect();
-            if !current_key_set.is_subset(&locked_keys) {
-                drop(disk_locks);
-                candidate_keys.extend(current_key_set);
-                candidate_keys.sort();
-                candidate_keys.dedup();
-                continue;
-            }
-
-            for key in &current_keys {
-                self.load_from_disk_if_needed_locked(session, key)?;
-            }
-
-            if !self.has_in_memory_entries(session) {
-                self.load_latest_operation_from_db_or_log(session);
-            }
-
-            let Some(op_id) = self.latest_operation_id_from_memory(session) else {
-                return Err(AftError::NoUndoHistory {
-                    path: "operation".to_string(),
-                });
-            };
-
-            let mut keys = self.operation_keys_for_top_op(session, &op_id);
-            if keys.is_empty() {
-                return Err(AftError::NoUndoHistory {
-                    path: "operation".to_string(),
-                });
-            }
-            if !keys.iter().all(|key| locked_keys.contains(key)) {
-                drop(disk_locks);
-                candidate_keys.extend(keys);
-                candidate_keys.sort();
-                candidate_keys.dedup();
-                continue;
-            }
-
-            keys.sort();
-            let mut touched = keys.clone();
-            let mut tops = Vec::with_capacity(keys.len());
-            for key in &keys {
-                if let Some(entry) = self
-                    .entries
-                    .get(session)
-                    .and_then(|files| files.get(key))
-                    .and_then(|stack| stack.last())
-                {
-                    tops.push(entry.backup_id.clone());
-                    if entry.kind == BackupEntryKind::Tombstone {
-                        touched.extend(entry.created_dirs.iter().cloned());
-                    }
-                }
-            }
-            return Ok((
-                disk_locks,
-                OperationPlan {
-                    op_id,
-                    keys,
-                    tops,
-                    touched,
-                },
-            ));
-        }
-
-        Err(AftError::IoError {
-            path: "operation".to_string(),
-            message: "backup stack changing under concurrent activity; retry".to_string(),
-        })
-    }
-
     /// Restore `plan`, whose stacks the caller has locked.
     fn apply_planned_operation_locked(
         &mut self,
@@ -1894,10 +1744,11 @@ impl BackupStore {
     ) -> Result<RestoredOperation, AftError> {
         let (restored, warnings, external_change_checkpoint) =
             self.apply_operation_restore_locked(session, &plan.op_id, &plan.keys, save_external)?;
-        if let Some(skips) = self.skipped_backups.get_mut(session) {
+        let skipped = self.skipped_session(session);
+        if let Some(skips) = self.skipped_backups.get_mut(&skipped) {
             skips.retain(|skip| skip.op_id.as_deref() != Some(plan.op_id.as_str()));
             if skips.is_empty() {
-                self.skipped_backups.remove(session);
+                self.skipped_backups.remove(&skipped);
             }
         }
         self.touch_session(session);
@@ -2103,7 +1954,7 @@ impl BackupStore {
 
         let mut warnings = self
             .skipped_backups
-            .get(session)
+            .get(&self.skipped_session(session))
             .into_iter()
             .flatten()
             .filter(|skip| skip.op_id.as_deref() == Some(op_id))
@@ -2191,6 +2042,23 @@ impl BackupStore {
     /// AFT last wrote it, `save_external` preserves it (as a checkpoint)
     /// before the restore, and the result names that checkpoint.
     pub fn restore_latest_detailed(
+        &mut self,
+        session: &str,
+        path: &Path,
+        save_external: &mut ExternalChangeSaver<'_>,
+    ) -> Result<RestoredLatest, AftError> {
+        let primary = self.restore_latest_in_namespace(session, path, save_external);
+        if matches!(primary, Err(AftError::NoUndoHistory { .. })) {
+            if let Some(legacy) = namespace::request_legacy() {
+                return namespace::with_legacy_saver(&legacy, save_external, |session, save| {
+                    self.restore_latest_in_namespace(session, path, save)
+                });
+            }
+        }
+        primary
+    }
+
+    fn restore_latest_in_namespace(
         &mut self,
         session: &str,
         path: &Path,
@@ -2379,6 +2247,18 @@ impl BackupStore {
 
     /// Return the backup history for `(session, path)` (oldest first).
     pub fn history(&self, session: &str, path: &Path) -> Vec<BackupEntry> {
+        let primary = self.history_in_namespace(session, path);
+        let Some(legacy) = namespace::request_legacy() else {
+            return primary;
+        };
+        // The history API returns oldest first; edit_history reverses the stack.
+        let mut history =
+            namespace::with_legacy(&legacy, |session| self.history_in_namespace(session, path));
+        history.extend(primary);
+        history
+    }
+
+    fn history_in_namespace(&self, session: &str, path: &Path) -> Vec<BackupEntry> {
         let Ok(session) = request_session(session) else {
             return Vec::new();
         };
@@ -2462,10 +2342,20 @@ impl BackupStore {
     /// Return the complete session path inventory or the discovery failure;
     /// never let an incomplete scan become an empty or partial checkpoint.
     pub fn try_tracked_files(&self, session: &str) -> Result<Vec<PathBuf>, AftError> {
+        let mut files = self.tracked_files_in_namespace(session)?;
+        if let Some(legacy) = namespace::request_legacy() {
+            files.extend(namespace::with_legacy(&legacy, |session| {
+                self.tracked_files_in_namespace(session)
+            })?);
+        }
+        Ok(files.into_iter().collect())
+    }
+
+    fn tracked_files_in_namespace(&self, session: &str) -> Result<HashSet<PathBuf>, AftError> {
         let session = &*request_session(session)?;
         let mut files = self.cached_tracked_files(session);
         files.extend(self.read_session_disk_index(session)?.into_keys());
-        Ok(files.into_iter().collect())
+        Ok(files)
     }
 
     fn cached_tracked_files(&self, session: &str) -> HashSet<PathBuf> {
@@ -2490,6 +2380,18 @@ impl BackupStore {
     /// This is intentionally read-only: it inspects DB/disk/in-memory backup metadata
     /// without popping the undo stack or writing restored file contents.
     pub fn preview_latest_path(&self, session: &str, path: &Path) -> Result<PathBuf, AftError> {
+        let primary = self.preview_path_in_namespace(session, path);
+        if matches!(primary, Err(AftError::NoUndoHistory { .. })) {
+            if let Some(legacy) = namespace::request_legacy() {
+                return namespace::with_legacy(&legacy, |session| {
+                    self.preview_path_in_namespace(session, path)
+                });
+            }
+        }
+        primary
+    }
+
+    fn preview_path_in_namespace(&self, session: &str, path: &Path) -> Result<PathBuf, AftError> {
         let session = &*request_session(session)?;
         let key = canonicalize_key(path);
         if self.latest_head_for_key(session, &key).is_some() {
@@ -2507,6 +2409,18 @@ impl BackupStore {
     /// backup metadata. It includes tombstone targets because undoing a create
     /// operation deletes those paths and therefore still requires write permission.
     pub fn preview_last_operation_paths(&self, session: &str) -> Result<Vec<PathBuf>, AftError> {
+        let primary = self.preview_operation_in_namespace(session);
+        if matches!(primary, Err(AftError::NoUndoHistory { .. })) {
+            if let Some(legacy) = namespace::request_legacy() {
+                return namespace::with_legacy(&legacy, |session| {
+                    self.preview_operation_in_namespace(session)
+                });
+            }
+        }
+        primary
+    }
+
+    fn preview_operation_in_namespace(&self, session: &str) -> Result<Vec<PathBuf>, AftError> {
         let session = &*request_session(session)?;
         let mut heads_by_path: HashMap<PathBuf, BackupEntryHead> = self
             .resident_matches_request()
@@ -2702,7 +2616,6 @@ impl BackupStore {
     fn select_resident_namespace(&mut self) {
         if !self.resident_matches_request() {
             self.release_memory();
-            self.skipped_backups.clear();
             self.resident_namespace = self.effective_storage_harness();
         }
     }
@@ -3082,6 +2995,11 @@ impl BackupStore {
             self.restore_in_memory_stack(session, key, Some(evicted));
             return Err(error);
         }
+        if !evicted_orders.is_empty() || max_depth == 0 {
+            if let Some(legacy) = namespace::request_legacy() {
+                self.evict_legacy_path(&legacy, key);
+            }
+        }
 
         if restamped_previous {
             if let Some(previous_id) = previous_id {
@@ -3168,11 +3086,15 @@ impl BackupStore {
         // any leftovers. Retry before a later snapshot or undo, not here.
         self.select_resident_namespace();
         let namespace = self.effective_storage_harness();
+        let session = namespace::active_session();
+        let matches = |segment: &Option<String>, owner: &str| {
+            *segment == namespace && session.as_deref().is_none_or(|session| session == owner)
+        };
         self.operation_paths
-            .retain(|operation, _| operation.namespace != namespace);
+            .retain(|operation, _| !matches(&operation.namespace, &operation.session));
         let pending = self
             .pending_post_states
-            .extract_if(.., |(segment, ..)| *segment == namespace)
+            .extract_if(.., |(segment, owner, ..)| matches(segment, owner))
             .collect::<Vec<_>>();
         for (_, session, key, backup_id, _) in pending {
             if let Err(error) = self.record_post_mutation_state(&session, &key, &backup_id) {
@@ -3399,10 +3321,11 @@ impl BackupStore {
         let session = &*session;
         self.select_resident_namespace();
         let namespace = self.effective_storage_harness();
-        if let Some(skips) = self.skipped_backups.get_mut(session) {
+        let skipped = self.skipped_session(session);
+        if let Some(skips) = self.skipped_backups.get_mut(&skipped) {
             skips.retain(|skip| skip.op_id.as_deref() != Some(op_id));
             if skips.is_empty() {
-                self.skipped_backups.remove(session);
+                self.skipped_backups.remove(&skipped);
             }
         }
         // Rolled-back mutations have no post-state to annotate. In particular,
@@ -3444,9 +3367,13 @@ impl BackupStore {
 
     fn retry_pending_operation_discard(&mut self, lock_wait: CleanupLockWait) {
         let namespace = self.effective_storage_harness();
+        let session = namespace::active_session();
         if let Some(position) = self.pending_discards.iter().position(|pending| {
             pending.operation.storage_dir == self.storage_dir
                 && pending.operation.namespace == namespace
+                && session
+                    .as_deref()
+                    .is_none_or(|session| pending.operation.session == session)
         }) {
             // Snapshots only try each lease once; undo can wait within the
             // cleanup budget. Neither pass walks more than one queued operation.
@@ -3550,10 +3477,11 @@ impl BackupStore {
         self.select_resident_namespace();
         let budget = BackupIoBudget::rollback_cleanup();
         let key = canonicalize_key(path);
-        if let Some(skips) = self.skipped_backups.get_mut(session) {
+        let skipped = self.skipped_session(session);
+        if let Some(skips) = self.skipped_backups.get_mut(&skipped) {
             skips.retain(|skip| skip.op_id.as_deref() != Some(op_id) || skip.path != key);
             if skips.is_empty() {
-                self.skipped_backups.remove(session);
+                self.skipped_backups.remove(&skipped);
             }
         }
         self.discard_operation_entries_for_path(
@@ -3644,6 +3572,13 @@ impl BackupStore {
             .or_default()
             .last_accessed = now;
         self.write_session_marker(session, now);
+        if let Some(legacy) = namespace::request_legacy() {
+            namespace::with_legacy(&legacy, |session| {
+                if self.session_dir(session).is_some_and(|dir| dir.is_dir()) {
+                    self.write_session_marker(session, now);
+                }
+            });
+        }
     }
 
     // ---- Internal helpers ----
@@ -3957,13 +3892,6 @@ impl BackupStore {
                         continue;
                     }
                 };
-                if namespace::refuse_pending_migration(&source).is_err()
-                    || namespace::refuse_pending_migration(&target).is_err()
-                {
-                    report.protected += 1;
-                    report.leftovers += 1;
-                    continue;
-                }
                 match acquire_inactive_session_leases(&source) {
                     Ok(Some(leases)) => drop(leases),
                     Ok(None) => {
@@ -4087,10 +4015,6 @@ impl BackupStore {
                     continue;
                 }
             };
-            if namespace::refuse_pending_migration(&session_dir).is_err() {
-                kept += 1;
-                continue;
-            }
             let stack_leases = match acquire_inactive_session_leases(&session_dir) {
                 Ok(Some(stack_leases)) => stack_leases,
                 Ok(None) => {
@@ -4458,7 +4382,7 @@ impl BackupStore {
         }
         let (_, order) = self.next_id_and_order();
         self.skipped_backups
-            .entry(session.to_string())
+            .entry(self.skipped_session(session))
             .or_default()
             .push(SkippedBackup {
                 path: canonicalize_key(path),
@@ -4474,12 +4398,9 @@ impl BackupStore {
         op_id: &str,
         path: Option<&Path>,
     ) -> Option<BackupSkippedReason> {
-        if !self.resident_matches_request() {
-            return None;
-        }
         let key = path.map(canonicalize_key);
         self.skipped_backups
-            .get(&*request_session(session).ok()?)?
+            .get(&self.skipped_session(&request_session(session).ok()?))?
             .iter()
             .rev()
             .find(|skip| {
@@ -4507,7 +4428,7 @@ impl BackupStore {
         path: Option<&Path>,
     ) -> Option<(usize, BackupSkippedReason, Option<String>)> {
         let key = path.map(canonicalize_key);
-        let skips = self.skipped_backups.get(session)?;
+        let skips = self.skipped_backups.get(&self.skipped_session(session))?;
         let (index, skip) = skips
             .iter()
             .enumerate()
@@ -4545,7 +4466,8 @@ impl BackupStore {
         let session = &*request_session(session).ok()?;
         self.select_resident_namespace();
         let (index, reason, op_id) = self.latest_skipped_candidate_for_undo(session, path)?;
-        let skips = self.skipped_backups.get_mut(session)?;
+        let skipped = self.skipped_session(session);
+        let skips = self.skipped_backups.get_mut(&skipped)?;
         if path.is_some() {
             skips.remove(index);
         } else if let Some(op_id) = op_id {
@@ -4554,9 +4476,13 @@ impl BackupStore {
             skips.remove(index);
         }
         if skips.is_empty() {
-            self.skipped_backups.remove(session);
+            self.skipped_backups.remove(&skipped);
         }
         Some(reason)
+    }
+
+    fn skipped_session(&self, session: &str) -> (Option<String>, String) {
+        (self.effective_storage_harness(), session.to_owned())
     }
 
     fn ensure_session_marker(&self, session_dir: &Path, session: &str) -> Result<(), AftError> {
@@ -4672,10 +4598,6 @@ impl BackupStore {
                 message: "rollback cleanup session lease timed out".to_string(),
             })?;
         check_rollback_cleanup_deadline(&session_dir, cleanup_deadline)?;
-        namespace::refuse_pending_migration(&session_dir).map_err(|error| AftError::IoError {
-            path: session_dir.display().to_string(),
-            message: error.to_string(),
-        })?;
         if self.session_dir(session).as_ref() != Some(&session_dir) {
             // Repair may have migrated an inactive session while we waited for
             // its gate. Resolve again instead of recreating its legacy folder.
@@ -5717,7 +5639,6 @@ struct BackupEntryDiskMetadata {
     link_to: Option<PathBuf>,
     hardlink_detached: bool,
     imported_guard: Option<crate::agent_data::ImportedGuard>,
-    copied_from_agent: Option<String>,
 }
 
 /// Refuse, by name, backup metadata (`meta.json` or the session marker) whose
@@ -5769,9 +5690,6 @@ fn restore_metadata_json(entry: &BackupEntry) -> String {
     });
     if let Some(guard) = &entry.imported_guard {
         value["imported_guard"] = serde_json::json!(guard);
-    }
-    if let Some(agent) = &entry.copied_from_agent {
-        value["copied_from_agent"] = serde_json::json!(agent);
     }
     value.to_string()
 }
@@ -5847,7 +5765,6 @@ fn restore_metadata_fields(value: &serde_json::Value) -> BackupEntryDiskMetadata
             .and_then(|value| value.as_bool())
             .unwrap_or(false),
         imported_guard: crate::agent_data::ImportedGuard::from_meta(value.get("imported_guard")),
-        copied_from_agent: meta_string(value, "copied_from_agent"),
     }
 }
 
@@ -5977,7 +5894,6 @@ fn backup_entry_from_path(
         link_to: None,
         hardlink_detached: false,
         imported_guard: None,
-        copied_from_agent: None,
     })
 }
 
@@ -6001,7 +5917,6 @@ fn metadata_only_entry(id: String, order: u128, description: &str, op_id: &str) 
         link_to: None,
         hardlink_detached: false,
         imported_guard: None,
-        copied_from_agent: None,
     }
 }
 
@@ -6029,7 +5944,6 @@ fn backup_entry_from_capture(
         link_to: None,
         hardlink_detached: false,
         imported_guard: None,
-        copied_from_agent: None,
     }
 }
 
@@ -6605,7 +6519,6 @@ fn entry_from_meta(
         imported_guard: crate::agent_data::ImportedGuard::from_meta(
             entry_meta.and_then(|meta| meta.get("imported_guard")),
         ),
-        copied_from_agent: entry_meta.and_then(|meta| meta_string(meta, "copied_from_agent")),
     }
 }
 
@@ -6715,9 +6628,6 @@ fn entry_meta_json(entry: &BackupEntry) -> serde_json::Value {
     });
     if let Some(guard) = &entry.imported_guard {
         value["imported_guard"] = serde_json::json!(guard);
-    }
-    if let Some(agent) = &entry.copied_from_agent {
-        value["copied_from_agent"] = serde_json::json!(agent);
     }
     value
 }
@@ -7928,7 +7838,6 @@ mod tests {
             link_to: None,
             hardlink_detached: false,
             imported_guard: None,
-            copied_from_agent: None,
         }
     }
 
@@ -7977,7 +7886,6 @@ mod tests {
                 link_to: entry.link_to,
                 hardlink_detached: entry.hardlink_detached,
                 imported_guard: entry.imported_guard.clone(),
-                copied_from_agent: entry.copied_from_agent.clone(),
             }
         );
     }

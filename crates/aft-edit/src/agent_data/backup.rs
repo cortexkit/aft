@@ -377,7 +377,7 @@ impl BackupStore {
         session: &str,
         groups: &[(SnapshotGroup, Vec<PathBuf>)],
     ) -> Result<(), String> {
-        self.install_portable_undo_inner(session, groups, None, false, None)
+        self.install_portable_undo_inner(session, groups, None, false)
     }
 
     pub(crate) fn install_portable_undo_inner<P: Clone + Into<CopyPath>>(
@@ -386,7 +386,6 @@ impl BackupStore {
         groups: &[(SnapshotGroup<P>, Vec<PathBuf>)],
         fence: Option<&CopyBackupFence>,
         copy: bool,
-        copied_from_agent: Option<&str>,
     ) -> Result<(), String> {
         let mut stacks: HashMap<PathBuf, Vec<BackupEntry>> = HashMap::new();
         for (group, paths) in groups {
@@ -434,7 +433,6 @@ impl BackupStore {
                         link_to: None,
                         hardlink_detached: false,
                         imported_guard: Some(guard),
-                        copied_from_agent: copied_from_agent.map(str::to_owned),
                     });
             }
         }
@@ -520,7 +518,6 @@ impl BackupStore {
             else {
                 return Ok(None);
             };
-            namespace::refuse_pending_migration(&dir).map_err(|error| error.to_string())?;
             // Ordinary operations release the gate after admission but hold
             // their stack lease until they finish. Check those leases too.
             let Some(leases) =
