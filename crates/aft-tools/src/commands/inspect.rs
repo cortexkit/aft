@@ -32,6 +32,12 @@ use crate::response_finalize::{DispatchOutcome, PendingResponse};
 #[cfg(test)]
 mod test_counters {
     pub(super) use aft_engine::test_bridge::search_misc::lsp::document::CONTENT_HASH_READS;
+
+    thread_local! {
+        pub(super) static TIER2_CACHE_READS: std::cell::RefCell<Vec<super::InspectCategory>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
+    }
 }
 const DEFAULT_TOP_K: usize = 20;
 const MAX_TOP_K: usize = 100;
@@ -727,7 +733,7 @@ fn handle_inspect_payload(
     let resolver_configs = ResolverConfigObservation::new(snapshot.project_root.clone());
     let mut rust_checks = Some(rust_checks);
     let mut retained_diagnostics = retained_diagnostics;
-    for category in InspectCategory::active().iter().copied() {
+    for category in sections.reported_categories(scope_was_provided).copied() {
         if !snapshot.config.inspect.category_enabled(category) {
             outcomes.insert(category, JobOutcome::off());
         } else if let Some(outcome) = git_withheld_dead_code(ctx, category, &snapshot.config) {
@@ -737,9 +743,7 @@ fn handle_inspect_payload(
             && !sections.includes(category)
             && !category.is_tier2()
         {
-            // Explicit scoped sections must not start unrequested producers.
-            // Legacy Tier-2 cache reads can still disclose existing results
-            // without starting a scan; checkout views would run real producers.
+            // Keep the Tier-1 not_requested status without starting a producer.
             outcomes.insert(
                 category,
                 JobOutcome::Fresh {
@@ -857,12 +861,12 @@ fn handle_inspect_payload(
     // budget asking language servers to analyze the scoped files, and the
     // other categories' scans must not find their shared deadline already
     // used up by that wait. Once they finish, diagnostics can use what remains.
-    let ordered_categories = InspectCategory::active()
-        .iter()
+    let ordered_categories = sections
+        .reported_categories(scope_was_provided)
         .filter(|category| **category != InspectCategory::Diagnostics)
         .chain(
-            InspectCategory::active()
-                .iter()
+            sections
+                .reported_categories(scope_was_provided)
                 .filter(|category| **category == InspectCategory::Diagnostics),
         );
     for category in ordered_categories {
@@ -935,6 +939,8 @@ fn handle_inspect_payload(
             } else {
                 // A read-only daemon may serve a cached aggregate only when the
                 // stat-verification path proves that artifact is still current.
+                #[cfg(test)]
+                test_counters::TIER2_CACHE_READS.with_borrow_mut(|reads| reads.push(*category));
                 manager.tier2_read_cached_readonly_with_resolver_configs(
                     snapshot.clone(),
                     *category,
@@ -1033,7 +1039,8 @@ fn handle_inspect_payload(
             }
         }
     }
-    let payloads = match fresh_payloads(&outcomes) {
+    let payloads = match fresh_payloads(&outcomes, sections.reported_categories(scope_was_provided))
+    {
         Ok(payloads) => payloads,
         Err(message) => return Response::error(&req.id, "inspect_not_fresh", message),
     };
@@ -1679,6 +1686,11 @@ fn run_blocking_inspect_body(
 ) -> Response {
     let sections = parse_sections(req.params.get("sections"))
         .expect("inspect sections were validated during preflight");
+    let reported_categories = || {
+        sections
+            .reported_categories(!scope.roots.is_empty())
+            .copied()
+    };
     let interrupted =
         |reason| build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted(reason));
     if inspect_cancellation_requested() {
@@ -1753,11 +1765,16 @@ fn run_blocking_inspect_body(
         );
     }
     if short_circuit_to_stat {
-        let terminal =
-            match verify_final_root_stats(&stat_scope, &initial_stats, &phase_log, deadline) {
-                Ok(()) => InspectTerminal::Fresh(serde_json::json!({}), sections),
-                Err(terminal) => terminal,
-            };
+        let terminal = match verify_final_root_stats(
+            &stat_scope,
+            &initial_stats,
+            &phase_log,
+            deadline,
+            reported_categories(),
+        ) {
+            Ok(()) => InspectTerminal::Fresh(serde_json::json!({}), sections),
+            Err(terminal) => terminal,
+        };
         return build_inspect_terminal(&req.id, &phase_log, terminal);
     }
 
@@ -1834,6 +1851,7 @@ fn run_blocking_inspect_body(
         &initial_stats,
         &phase_log,
         deadline,
+        reported_categories(),
     ) {
         Ok(true) => {}
         Ok(false) => {
@@ -1881,8 +1899,11 @@ fn verify_response_stats(
     initial_stats: &InspectRootStatSnapshot,
     phase_log: &InspectPhaseLog,
     deadline: InspectRequestDeadline,
+    categories: impl Iterator<Item = InspectCategory>,
 ) -> Result<bool, InspectTerminal> {
-    if let Err(terminal) = verify_final_root_stats(stat_scope, initial_stats, phase_log, deadline) {
+    if let Err(terminal) =
+        verify_final_root_stats(stat_scope, initial_stats, phase_log, deadline, categories)
+    {
         if response.success
             && matches!(
                 &terminal,
@@ -2697,6 +2718,20 @@ impl Sections {
         self.detail_categories.contains(&category)
     }
 
+    // Explicit scoped selection filters Tier-2 at both collection and reporting.
+    // Tier-1 retains its existing off and not_requested summary entries.
+    fn reported_categories(
+        &self,
+        scoped: bool,
+    ) -> impl Iterator<Item = &'static InspectCategory> + '_ {
+        InspectCategory::active().iter().filter(move |category| {
+            !scoped
+                || !category.is_tier2()
+                || self.detail_categories.is_empty()
+                || self.includes(**category)
+        })
+    }
+
     fn diagnostics_only(&self) -> bool {
         self.detail_categories.len() == 1 && self.includes(InspectCategory::Diagnostics)
     }
@@ -2894,9 +2929,10 @@ fn inspect_interrupted_response(
 
 fn fresh_payloads(
     outcomes: &BTreeMap<InspectCategory, JobOutcome>,
+    categories: impl IntoIterator<Item = &'static InspectCategory>,
 ) -> Result<BTreeMap<InspectCategory, Value>, String> {
     let mut payloads = BTreeMap::new();
-    for category in InspectCategory::active() {
+    for category in categories {
         match outcomes.get(category) {
             Some(JobOutcome::Fresh { payload }) => {
                 payloads.insert(*category, payload.clone());
@@ -3178,7 +3214,7 @@ fn build_inspect_payload_with_offset(
     let mut details = Map::new();
     let mut gaps = Vec::new();
 
-    for category in InspectCategory::active() {
+    for category in sections.reported_categories(scope.is_some()) {
         if !snapshot.config.inspect.category_enabled(*category) {
             summary.insert(
                 category.as_str().to_string(),
@@ -3401,15 +3437,19 @@ fn build_inspect_payload_with_offset(
         offset,
     );
     let scanner_state = saved_scanner_state.cloned().unwrap_or_else(|| {
-        serde_json::json!({
-            "tier2_last_run": tier2_last_run(snapshot),
+        let mut state = serde_json::json!({
+            "tier2_last_run": tier2_last_run(snapshot, sections.reported_categories(scope.is_some()).copied()),
             "tier2_trigger_reason": ctx.tier2_trigger_reason(),
             "disabled_categories": InspectCategory::disabled()
                 .iter()
                 .chain(InspectCategory::active().iter().filter(|category| !snapshot.config.inspect.category_enabled(**category)))
                 .map(|category| category.as_str())
                 .collect::<Vec<_>>(),
-        })
+        });
+        if scope.is_some() && sections.diagnostics_only() {
+            state.as_object_mut().unwrap().remove("tier2_last_run");
+        }
+        state
     });
     let mut payload = serde_json::json!({
         "summary": Value::Object(summary),
@@ -4686,15 +4726,17 @@ fn generated_top_from_payload(payload: Option<&Value>) -> Value {
         .unwrap_or_else(|| serde_json::json!([]))
 }
 
-fn tier2_last_run(snapshot: &InspectSnapshot) -> Option<i64> {
+fn tier2_last_run(
+    snapshot: &InspectSnapshot,
+    categories: impl Iterator<Item = InspectCategory>,
+) -> Option<i64> {
+    let mut tier2 = categories.filter(|category| category.is_tier2()).peekable();
+    tier2.peek()?;
     let cache =
         InspectCache::open_readonly(snapshot.inspect_dir.clone(), snapshot.project_root.clone())
             .ok()
             .flatten()?;
-    InspectCategory::active()
-        .iter()
-        .copied()
-        .filter(|category| category.is_tier2())
+    tier2
         .filter_map(|category| cache.last_full_run(category).ok().flatten())
         .max()
 }
@@ -6547,6 +6589,58 @@ mod fresh_payload_tests {
     }
 
     #[test]
+    fn scoped_named_inspect_sections_do_not_report_an_unrequested_partial_check() {
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Default::default(),
+        );
+        let mut payloads = fresh_payloads_for_all_categories();
+        payloads.insert(
+            InspectCategory::Complexity,
+            serde_json::json!({"complete": false, "count": 0, "gaps": [
+                {"kind": "analysis_incomplete", "reason": "complexity scan did not finish"}
+            ]}),
+        );
+        let roots = [PathBuf::from("/repo/src")];
+        let scope = Some((roots.as_slice(), 1, true));
+        let named =
+            parse_sections(Some(&serde_json::json!(["dead_code", "unused_exports"]))).unwrap();
+        let payload = build_inspect_payload(&snapshot(), &payloads, &named, 20, &ctx, scope);
+        assert_eq!(payload["complete"], true, "{payload:#}");
+        assert!(payload.get("gaps").is_none(), "{payload:#}");
+        assert!(
+            payload["summary"].get("complexity").is_none(),
+            "{payload:#}"
+        );
+        let text = payload["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("FRESH\n") && !text.contains("Complexity"),
+            "{text}"
+        );
+
+        for (sections, scope) in [
+            (&Sections::summary_only(), scope),
+            (&Sections::all(), scope),
+            (&named, None),
+        ] {
+            let payload = build_inspect_payload(&snapshot(), &payloads, sections, 20, &ctx, scope);
+            assert_eq!(payload["complete"], false, "{payload:#}");
+            assert_eq!(
+                payload["summary"]["complexity"]["complete"], false,
+                "{payload:#}"
+            );
+            assert_eq!(
+                payload["gaps"][0]["categories"],
+                serde_json::json!(["complexity"])
+            );
+            assert!(
+                payload["text"].as_str().unwrap().starts_with("PARTIAL:"),
+                "{payload:#}"
+            );
+        }
+    }
+
+    #[test]
     fn nonfresh_outcomes_cannot_reach_the_payload_emitter() {
         let outcomes = InspectCategory::active()
             .iter()
@@ -6563,7 +6657,7 @@ mod fresh_payload_tests {
             })
             .collect();
 
-        assert!(fresh_payloads(&outcomes).is_err());
+        assert!(fresh_payloads(&outcomes, InspectCategory::active()).is_err());
     }
 
     #[test]
@@ -6607,7 +6701,8 @@ mod fresh_payload_tests {
                 .collect();
 
             assert_eq!(
-                fresh_payloads(&outcomes).expect_err("pending metrics must fail freshness"),
+                fresh_payloads(&outcomes, InspectCategory::active())
+                    .expect_err("pending metrics must fail freshness"),
                 expected
             );
         }
@@ -7330,6 +7425,7 @@ mod inspect_freshness_progress_tests {
                 &initial,
                 &phases,
                 deadline,
+                InspectCategory::active().iter().copied(),
             )
             .unwrap_or_else(|_| panic!("verification must preserve the collected payload"));
             let response = build_inspect_terminal(
@@ -7929,6 +8025,7 @@ mod deferred_terminal_tests {
                 let response = assert_capped(ctx.clone(), &request);
                 assert_eq!(response.data["summary"]["dead_code"]["complete"], false);
                 assert!(response.data["summary"]["dead_code"].get("count").is_none());
+                assert!(response.data["summary"].get("duplicates").is_none());
                 assert_eq!(
                     response.data["summary"]["diagnostics"]["status"],
                     "not_requested"
@@ -8157,6 +8254,85 @@ mod deferred_terminal_tests {
                 "{second:#}"
             );
         }
+    }
+
+    #[test]
+    fn scoped_named_inspect_sections_only_read_requested_tier2_categories() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        std::fs::write(root.join("index.ts"), "export const value = 1;\n").unwrap();
+        let ctx = deferred_test_context(root);
+        ctx.update_config(|config| config.indexes.callgraph = false);
+        let manager = ctx.inspect_manager();
+        manager.set_automatic_tier2_refresh_allowed(false);
+        let snapshot = build_snapshot(&ctx).unwrap();
+        for category in [
+            InspectCategory::UnusedExports,
+            InspectCategory::Duplicates,
+            InspectCategory::Cycles,
+            InspectCategory::Complexity,
+        ] {
+            let outcome = manager.tier2_run_with_reuse_blocking_fresh(
+                snapshot.clone(),
+                category,
+                JobScope::for_project(snapshot.project_root.clone()),
+            );
+            assert!(matches!(outcome, JobOutcome::Fresh { .. }), "{outcome:?}");
+        }
+
+        let mut req = inspect_request("scoped-named-tier2");
+        req.params =
+            serde_json::json!({"scope": "index.ts", "sections": ["unused_exports", "cycles"]});
+        let scope = parse_scope(&req, &ctx, &snapshot.project_root).unwrap();
+        test_counters::TIER2_CACHE_READS.with_borrow_mut(Vec::clear);
+        let response = run_blocking_inspect_body(
+            &req,
+            &ctx,
+            &snapshot,
+            &scope,
+            ApplicableServerSnapshot::default(),
+            false,
+            false,
+            InspectPhaseLog::for_request(req.id.clone()),
+            InspectRequestDeadline::new(Duration::from_secs(60), Duration::from_secs(1)),
+            None,
+        );
+        assert!(response.success, "{response:?}");
+        assert_eq!(
+            test_counters::TIER2_CACHE_READS.with_borrow_mut(std::mem::take),
+            [InspectCategory::UnusedExports, InspectCategory::Cycles],
+        );
+        let payload = response.data;
+        for section in ["unused_exports", "cycles"] {
+            assert!(payload["summary"][section]["count"].is_u64(), "{payload:#}");
+        }
+        for section in ["dead_code", "duplicates", "complexity"] {
+            for shape in ["summary", "details"] {
+                assert!(payload[shape].get(section).is_none(), "{payload:#}");
+            }
+        }
+        let text = payload["text"].as_str().unwrap();
+        for label in ["Dead code", "Duplicates", "Complexity"] {
+            assert!(!text.contains(label), "{text}");
+        }
+        assert_eq!(payload["summary"]["metrics"]["status"], "not_requested");
+        let stat_phase = payload["wait_stamp"]["phases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|phase| phase["id"] == "stat_verification")
+            .unwrap();
+        assert_eq!(stat_phase["category"], "metrics");
+        assert_eq!(
+            stat_phase["also_satisfied"],
+            serde_json::json!([
+                "diagnostics",
+                "metrics",
+                "todos",
+                "unused_exports",
+                "cycles"
+            ]),
+        );
     }
 
     #[test]
