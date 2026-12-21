@@ -48,6 +48,14 @@ fn inspect_test(ctx: &AppContext) -> Value {
     )
 }
 
+fn open_test_after_startup(ctx: &AppContext, test: &Path) {
+    let ready = inspect_test(ctx);
+    assert_eq!(ready["inspect_terminal"], "fresh", "{ready:#}");
+    let config = ctx.config().clone();
+    let opened = ctx.lsp().ensure_file_open(test, &config).unwrap();
+    assert_eq!(opened.newly_opened.len(), 1);
+}
+
 fn signal_progress(ctx: &AppContext, test: &Path, event: u32, cycle: u32) {
     let config = ctx.config().clone();
     ctx.lsp()
@@ -140,9 +148,7 @@ fn scoped_swift_diagnostics_repull_after_index_ends_during_pull() {
     let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
     use_fake_sourcekit(&ctx);
 
-    let config = ctx.config().clone();
-    let opened = ctx.lsp().ensure_file_open(&test, &config).unwrap();
-    assert_eq!(opened.newly_opened.len(), 1);
+    open_test_after_startup(&ctx, &test);
     edit_dependency(&ctx, &root);
     // Keep the test document open across both inspections so the second one
     // can reuse its cached report unless the late stale reply is withdrawn.
@@ -165,10 +171,9 @@ fn swift_index_end_rejects_an_unchanged_document_pull() {
     let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
     use_fake_sourcekit(&ctx);
 
-    let config = ctx.config().clone();
-    let opened = ctx.lsp().ensure_file_open(&test, &config).unwrap();
-    assert_eq!(opened.newly_opened.len(), 1);
+    open_test_after_startup(&ctx, &test);
     edit_dependency(&ctx, &root);
+    let config = ctx.config().clone();
     let pull = || {
         // Hold the manager lock until the request finishes so its own reply
         // handler, not a maintenance drain, must see the queued index end.
@@ -186,10 +191,12 @@ fn swift_index_end_rejects_an_unchanged_document_pull() {
         }
     ));
     signal_progress(&ctx, &test, 5, 1);
-    assert!(matches!(
-        pull(),
-        PullFileOutcome::RequestFailed { reason } if reason == "document_changed_while_pulling"
-    ));
+    let crossing_reply = pull();
+    assert!(
+        matches!(&crossing_reply, PullFileOutcome::RequestFailed { reason }
+            if reason == "document_changed_while_pulling"),
+        "expected to reject the unchanged reply: {crossing_reply:?}"
+    );
     assert!(matches!(
         pull(),
         PullFileOutcome::Full {
