@@ -696,13 +696,21 @@ fn execute_mutate(
     }
 
     // Journal before any destructive write.
-    let backup_id = match journal_existing_or_skip(
-        ctx,
-        op_id,
-        &file.canonical_path,
-        file.remove_file,
-        "hashline: pre-mutation backup",
-    ) {
+    let mut journal = || {
+        journal_existing_or_skip(
+            ctx,
+            op_id,
+            &file.canonical_path,
+            file.remove_file,
+            "hashline: pre-mutation backup",
+        )
+    };
+    let journal_result = if file.remove_file {
+        journal()
+    } else {
+        crate::backup::with_expected_content(&file.final_bytes, journal)
+    };
+    let backup_id = match journal_result {
         Ok(id) => id,
         Err(_) => {
             return StepExec::Stopped {
@@ -1989,6 +1997,7 @@ mod tests {
         assert!(snapshots.lookup(&src, &snap.tag).is_err());
 
         let op_id = envelope.op_id.unwrap();
+        backups.record_post_mutation_states();
         let restored = backups.restore_last_operation(SESSION).unwrap();
         assert_eq!(restored.op_id, op_id);
         assert_eq!(fs::read(&src).unwrap(), b"move-me\n");
@@ -2115,6 +2124,7 @@ mod tests {
             assert!(result.op_id.is_none(), "{fault:?}: {:?}", result.op_id);
             assert!(backups.history(SESSION, &source).is_empty());
             assert!(backups.history(SESSION, &dest).is_empty());
+            backups.record_post_mutation_states();
             let undo = backups.restore_last_operation(SESSION).unwrap();
             assert_eq!(undo.op_id, "previous-op");
             assert_eq!(fs::read(&previous).unwrap(), b"before\n");
@@ -2633,6 +2643,7 @@ mod tests {
         assert_eq!(fs::read(&dest2).unwrap(), b"s2\n");
         assert!(!src2.exists());
         let op_id = envelope.op_id.unwrap();
+        backups.record_post_mutation_states();
         let restored = backups.restore_last_operation(SESSION).unwrap();
         assert_eq!(restored.op_id, op_id);
         assert_eq!(fs::read(&src2).unwrap(), b"s2\n");

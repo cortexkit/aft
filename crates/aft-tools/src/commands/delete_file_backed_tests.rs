@@ -257,3 +257,38 @@ fn batch_reason_drops_the_command_name_and_the_repeated_path() {
     );
     assert_eq!(batch_reason("delete failed"), "delete failed");
 }
+
+/// The daemon runs deletes through the deferred entry, not the dispatcher.
+#[test]
+fn deferred_backed_delete_records_its_result_before_returning() {
+    use crate::response_finalize::DispatchOutcome;
+    use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
+
+    let Fixture {
+        _project,
+        storage,
+        tree,
+        ctx,
+    } = Fixture::new(1);
+    ctx.backup().lock().permit_temp_path_snapshots_for_test();
+    let file = tree.path().join("leaf-0");
+    let req: RawRequest = serde_json::from_value(serde_json::json!({
+        "id": "deferred-delete", "command": "delete_file", "file": file,
+    }))
+    .unwrap();
+    let ctx = std::sync::Arc::new(ctx);
+    let outcome = handle_delete_deferred_with_restriction(&req, ctx.clone(), false);
+    let DispatchOutcome::Immediate(response) = outcome else {
+        panic!("a backed-up delete keeps the writer admission");
+    };
+    assert!(response.success, "{response:?}");
+    // A later request must not find the step unfinished: it would record a
+    // file someone recreated by then as what this delete left.
+    std::fs::write(&file, "recreated").unwrap();
+    ctx.backup().lock().record_post_mutation_states();
+    assert_eq!(
+        ctx.backup().lock().history(req.session(), &file)[0].post_state,
+        Some(crate::backup::PathFingerprint::Absent)
+    );
+    drop(storage);
+}

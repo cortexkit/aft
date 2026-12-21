@@ -43,6 +43,19 @@ pub fn is_read_only_request(request: &RawRequest) -> bool {
     )
 }
 
+/// Records, when dropped, what the mutations of the request on this thread left
+/// on disk, so a later undo can tell AFT's own result from a change made outside
+/// AFT. Hold it around every handler that can write files. A handler that panics
+/// records its result too: recording it at some later request would take
+/// content written by someone else in between for AFT's own.
+pub struct FinishUndoSteps<'a>(pub &'a AppContext);
+
+impl Drop for FinishUndoSteps<'_> {
+    fn drop(&mut self) {
+        self.0.backup().lock().record_post_mutation_states();
+    }
+}
+
 /// Finalizes a formatted tool result. It receives the agent-visible text so the finalizer can
 /// append trailing lines (the AFT status bar) that every transport then delivers unchanged.
 pub type FinalizeFn<'a> = dyn Fn(&mut Response, &mut String) + 'a;

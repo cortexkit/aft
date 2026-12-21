@@ -159,14 +159,17 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     // Phase 5: Auto-backup once before applying
-    let backup_id = match edit::auto_backup_observed(
-        ctx,
-        req.session(),
-        &path,
-        "batch: pre-batch backup",
-        Some(&op_id),
-        &observation,
-    ) {
+    let backup = crate::backup::with_expected_content(content.as_bytes(), || {
+        edit::auto_backup_observed(
+            ctx,
+            req.session(),
+            &path,
+            "batch: pre-batch backup",
+            Some(&op_id),
+            &observation,
+        )
+    });
+    let backup_id = match backup {
         Ok(id) => id,
         Err(e) => {
             return Response::error(&req.id, e.code(), e.to_string());
@@ -1224,7 +1227,8 @@ mod a03_tests {
         eprintln!("A03 handler + finalizer reads={reads}, hashes={hashes}, live fingerprint reads={live_reads}");
         assert_eq!(live_reads, 1);
         assert_eq!(reads, 3);
-        assert_eq!(hashes, 2);
+        // The backup, the content announced for the write, and the live path.
+        assert_eq!(hashes, 3);
         let history = store.history(req.session(), &path);
         assert_eq!(history.len(), 1);
         assert_eq!(

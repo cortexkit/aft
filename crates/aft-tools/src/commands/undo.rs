@@ -4,6 +4,10 @@ use crate::protocol::{RawRequest, Response};
 use std::path::{Path, PathBuf};
 
 #[cfg(test)]
+#[path = "undo_interrupted_tests.rs"]
+mod interrupted_tests;
+
+#[cfg(test)]
 mod audit_regressions {
     use super::*;
 

@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["undo-interrupted-step"],
+  "note": "Undo history bookkeeping does not change search ranking or routing."
+}
