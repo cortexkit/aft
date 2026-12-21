@@ -427,12 +427,60 @@ fn bash_escape_alias_definition_in_a_loop_loses_the_folder() {
 
 #[cfg(unix)]
 #[test]
+fn bash_escape_places_arguments_after_pushd_to_a_home_folder() {
+    const CHILD: &str = "AFT_TEST_ESCAPE_PUSHD_HOME";
+    if std::env::var_os(CHILD).is_none() {
+        // Isolate HOME without changing it for other tests in this process.
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("README.md"), "fixture").unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("{module}::bash_escape_places_arguments_after_pushd_to_a_home_folder"),
+            ])
+            .env(CHILD, "1")
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let f = fixture();
+    let project = PathBuf::from(std::env::var_os("HOME").unwrap()).join("project");
+    let readme = project.canonicalize().unwrap().join("README.md");
+    for command in [
+        "pushd ~/project && head README.md",
+        r#"pushd ~/project && "$PROGRAM" README.md"#,
+    ] {
+        let report = bash_report(&f, command, false);
+        assert!(!report.unplaced_relative, "{command}: {:?}", report.targets);
+        assert!(
+            names(&report.targets, &readme),
+            "{command}: {:?}",
+            report.targets
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn bash_escape_computed_stack_arguments_leave_later_operands_unplaced() {
     let f = fixture();
     for command in [
-        r#"pushd "$DIR"; head README.md"#,
+        r#"pushd "$X"; head README.md"#,
+        r#"pushd +$N; head README.md"#,
         r#"pushd sub && popd "$INDEX"; head README.md"#,
-        r#"pushd "$DIR"; "$PROGRAM" README.md"#,
+        r#"pushd "$X"; "$PROGRAM" README.md"#,
+        r#"pushd +$N; "$PROGRAM" README.md"#,
         r#"pushd sub && popd "$INDEX"; "$PROGRAM" README.md"#,
     ] {
         let report = bash_report(&f, command, false);
