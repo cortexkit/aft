@@ -1347,7 +1347,7 @@ fn codemode_worker_with_unreadable_saved_policy_refuses() {
         .unwrap();
     let policies = SavedPolicies::read(vec![(worker.clone(), Arc::clone(&ctx))]);
     let error = policies.get(&ctx, &worker).unwrap().unwrap_err();
-    assert_eq!(error.code, remote_policy::policy_unavailable().code);
+    assert_eq!(error.code, "confine_policy_unavailable");
 }
 
 #[test]
@@ -1357,9 +1357,9 @@ fn codemode_saved_policy_read_errors_refuse() {
         &f.routes,
         channel(9),
         Some(&call("read", json!({"path":"notes.txt"}))),
-        |_| Some(Err(remote_policy::policy_unavailable())),
+        |_| Some(Err(remote_policy::policy_unavailable_error())),
     ));
-    assert_eq!(error.code, remote_policy::policy_unavailable().code);
+    assert_eq!(error.code, "confine_policy_unavailable");
 }
 
 #[test]
