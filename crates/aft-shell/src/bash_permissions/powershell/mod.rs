@@ -2,9 +2,12 @@
 // Copyright (c) 2025 opencode. MIT License; see ../../../THIRD-PARTY-NOTICES.txt.
 
 mod aliases;
+mod array_arguments;
 mod cmdlet_table;
 mod cmdlets;
 mod effects;
+mod escape_arguments;
+mod escape_folders;
 mod heads;
 mod lex;
 mod native;
@@ -17,7 +20,10 @@ mod tests;
 
 use std::collections::HashSet;
 
+use array_arguments::{ArrayExpression, WordSyntax};
 use lex::{is_space, Source};
+
+use super::scan::escape_arguments::active;
 
 const MAX_INPUT_LENGTH: usize = 64 * 1024;
 const MAX_DEPTH: usize = 32;
@@ -55,6 +61,7 @@ pub(super) struct Command<W = String> {
     pub resource: String,
     pub words: Vec<W>,
     pub raw_words: Vec<String>,
+    argument_syntax: Vec<(usize, WordSyntax)>,
     pub word_ends: Vec<usize>,
     #[allow(dead_code)] // Retained as lexical source information, not a permission decision.
     pub statement_head: bool,
@@ -65,6 +72,20 @@ pub(super) struct Command<W = String> {
 }
 
 type ScannedCommand = Command<Vec<u16>>;
+
+pub(super) fn collect_escape_arguments(
+    command: &str,
+    cwd: &std::path::Path,
+    project_root: Option<&std::path::Path>,
+) {
+    if !active() {
+        return;
+    }
+    let Ok((commands, has_unreadable_effects)) = scan_with_effects(command) else {
+        return;
+    };
+    escape_arguments::collect(&commands, cwd, project_root, false, has_unreadable_effects);
+}
 
 impl ScannedCommand {
     pub fn into_text(self) -> Option<Command> {
@@ -78,6 +99,7 @@ impl ScannedCommand {
                 .map(|word| String::from_utf16(word).ok())
                 .collect::<Option<_>>()?,
             raw_words: self.raw_words,
+            argument_syntax: self.argument_syntax,
             word_ends: self.word_ends,
             statement_head: self.statement_head,
             invocation: self.invocation,
@@ -112,6 +134,7 @@ fn scan_with_effects(text: &str) -> Result<(Vec<ScannedCommand>, bool), Opaque> 
     let mut context = ScanContext {
         budget: MAX_INPUT_LENGTH * MAX_DEPTH,
         unreadable_effects: false,
+        escape_arguments: active(),
     };
     let result = scan_list(
         &input,
@@ -141,6 +164,7 @@ enum Clause {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Block {
     List,
+    Array,
     Expression,
     Class,
     Switch,
@@ -157,12 +181,14 @@ enum Indexable {
 struct List {
     commands: Vec<ScannedCommand>,
     end: usize,
+    array: Option<ArrayExpression>,
 }
 
 struct ScanContext {
     budget: usize,
     // Effects from expressions and directives do not appear in the command list.
     unreadable_effects: bool,
+    escape_arguments: bool,
 }
 
 struct State {
@@ -170,6 +196,8 @@ struct State {
     nested: Vec<ScannedCommand>,
     words: Vec<Vec<u16>>,
     raw_words: Vec<String>,
+    argument_syntax: Vec<(usize, WordSyntax)>,
+    word_syntax: WordSyntax,
     word_ends: Vec<usize>,
     redirects: Vec<RedirectTarget<Vec<u16>>>,
     segment: usize,
@@ -209,6 +237,8 @@ impl State {
             nested: Vec::new(),
             words: Vec::new(),
             raw_words: Vec::new(),
+            argument_syntax: Vec::new(),
+            word_syntax: WordSyntax::default(),
             word_ends: Vec::new(),
             redirects: Vec::new(),
             segment: start,
@@ -279,6 +309,7 @@ impl State {
             return Ok(());
         }
         let word = std::mem::take(&mut self.word);
+        let mut syntax = std::mem::take(&mut self.word_syntax);
         let raw = input.slice(self.word_start, end);
         // A generic token, but not a literal string, can spell --% with quotes or escapes.
         if word == [b'-' as u16, b'-' as u16, b'%' as u16]
@@ -293,12 +324,16 @@ impl State {
                 .is_some_and(|raw| raw.ends_with(',') || lex::parameter_colon(raw))
         {
             self.stop_parsing = true;
+            syntax.stop_parsing = true;
         }
         if self.redirect_target {
             self.redirects.push(RedirectTarget { word, raw });
         } else {
             if self.words.is_empty() && !self.invocation {
                 self.segment = self.word_start;
+            }
+            if !syntax.is_empty() {
+                self.argument_syntax.push((self.words.len(), syntax));
             }
             self.words.push(word);
             self.raw_words.push(raw);
@@ -336,6 +371,7 @@ impl State {
                     .to_owned(),
                 words: std::mem::take(&mut self.words),
                 raw_words: std::mem::take(&mut self.raw_words),
+                argument_syntax: std::mem::take(&mut self.argument_syntax),
                 word_ends: self
                     .word_ends
                     .drain(..)
@@ -358,6 +394,7 @@ impl State {
         self.commands.append(&mut self.nested);
         self.words.clear();
         self.raw_words.clear();
+        self.argument_syntax.clear();
         self.word_ends.clear();
         self.redirects.clear();
         self.redirect_target = false;
@@ -396,6 +433,8 @@ fn scan_list(
     let mut s = State::new(start, block);
     let mut quote = None;
     let mut standalone = false;
+    let mut array = (block == Block::Array).then(ArrayExpression::default);
+    let mut array_quote = (0, false);
     let mut index = start;
     while index < input.len() {
         let at = index;
@@ -429,6 +468,8 @@ fn scan_list(
         if let Some(q) = quote {
             if q == '"' && c == '$' {
                 context.unreadable_effects |= effects::unreadable_access(input.suffix(at + 1));
+                s.word_syntax.part.computed |= context.escape_arguments;
+                array_quote.1 = true;
             }
             let mut next_quote = at + 1;
             while skipped.contains(&next_quote) {
@@ -439,6 +480,9 @@ fn scan_list(
                 index = next_quote + 1;
             } else if c == q {
                 quote = None;
+                if let Some(array) = &mut array {
+                    array.literal(&s.word[array_quote.0..], array_quote.1);
+                }
                 if standalone {
                     s.finish_word(input, index)?;
                     s.indexable = Indexable::Closed;
@@ -474,6 +518,7 @@ fn scan_list(
             context.unreadable_effects = true;
         }
         if matches!(c, '\'' | '"') {
+            array_quote = (s.word.len(), false);
             if !s.started && s.words.is_empty() && !s.invocation {
                 s.expression = true;
             }
@@ -492,6 +537,9 @@ fn scan_list(
             continue;
         }
         if c == '`' {
+            if let Some(array) = &mut array {
+                array.unreadable = true;
+            }
             let escape = lex::escape(input, at, at_boundary || in_expression, skipped)?;
             let raw_space = is_space(next);
             if (in_expression || at_boundary) && s.started && raw_space {
@@ -563,6 +611,16 @@ fn scan_list(
                 None => input.len(),
             };
             continue;
+        }
+        if let Some(array) = &mut array {
+            match c {
+                ',' => array.comma(),
+                ';' | '\r' | '\n' => array.separator(c != ';'),
+                c if is_space(c) || close == Some(c) => {}
+                // In expression mode a bare word can invoke a command. Only
+                // quoted string expressions prove which paths the array emits.
+                _ => array.unreadable = true,
+            }
         }
         if in_expression && s.started && (c == '>' || (c == '*' && next == '>')) {
             s.finish_word(input, at)?;
@@ -694,6 +752,7 @@ fn scan_list(
             context.unreadable_effects |= effects::unreadable_write(&s.raw_words);
             s.words.clear();
             s.raw_words.clear();
+            s.argument_syntax.clear();
             s.word_ends.clear();
             s.expression = false;
             s.has_file_redirect = false;
@@ -718,6 +777,7 @@ fn scan_list(
             }
             s.nested.append(&mut commands);
             s.word = literal;
+            s.word_syntax.part.computed |= context.escape_arguments;
             s.started = true;
             index = end;
             s.finish_word(input, index)?;
@@ -728,6 +788,10 @@ fn scan_list(
         }
         if c == '$' {
             context.unreadable_effects |= effects::unreadable_access(input.suffix(at + 1));
+            s.word_syntax.part.computed |= context.escape_arguments;
+        }
+        if context.escape_arguments && at_boundary && c == '@' && !matches!(next, '(' | '{') {
+            s.word_syntax.part.splat = true;
         }
         if c == '$' && next == '{' {
             index = lex::braced_variable(input, at, skipped)?;
@@ -751,8 +815,15 @@ fn scan_list(
             }
             continue;
         }
-        let prefixed_opener =
-            (c == '$' && next == '(') || (at_boundary && c == '@' && matches!(next, '(' | '{'));
+        let array_subexpression = c == '@' && next == '(';
+        let attached_parameter = context.escape_arguments
+            && (array_subexpression || c == '(')
+            && !in_expression
+            && s.started
+            && lex::parameter_colon(&input.slice(s.word_start, at));
+        let inline_array = array_subexpression && attached_parameter;
+        let prefixed_opener = (c == '$' && next == '(')
+            || ((at_boundary || inline_array) && c == '@' && matches!(next, '(' | '{'));
         let opener = if prefixed_opener {
             Some(at + 1)
         } else if matches!(c, '(' | '{')
@@ -785,23 +856,33 @@ fn scan_list(
                         && !s.word.last().copied().is_some_and(member_operator_end))
                         || (s.indexable == Indexable::Closed && !s.started && s.has_member_access))
             });
-            let standalone_block = at_boundary || in_expression || c == '(' || open_char == '{';
+            let standalone_block =
+                at_boundary || inline_array || in_expression || c == '(' || open_char == '{';
             let block_close = match open_char {
                 '(' => ')',
                 '[' => ']',
                 _ => '}',
             };
-            let nested_block = if open_char == '[' || (c == '@' && open_char == '{') {
-                Block::Expression
-            } else if s.clause == Clause::Switch && open_char == '{' {
-                Block::Switch
-            } else if (s.clause == Clause::Class && open_char == '{')
-                || (close == Some(']') && c == '(' && s.started)
-            {
-                Block::Class
-            } else {
-                Block::List
-            };
+            let grouped_argument = c == '('
+                && (at_boundary || attached_parameter)
+                && !in_expression
+                && !s.redirect_target
+                && !s.words.is_empty()
+                && s.clause == Clause::None;
+            let nested_block =
+                if context.escape_arguments && (array_subexpression || grouped_argument) {
+                    Block::Array
+                } else if open_char == '[' || (c == '@' && open_char == '{') {
+                    Block::Expression
+                } else if s.clause == Clause::Switch && open_char == '{' {
+                    Block::Switch
+                } else if (s.clause == Clause::Class && open_char == '{')
+                    || (close == Some(']') && c == '(' && s.started)
+                {
+                    Block::Class
+                } else {
+                    Block::List
+                };
             if s.started && (matches!(c, '{' | '(') || (c == '@' && at_boundary)) {
                 s.finish_word(input, at)?;
                 if s.stop_parsing {
@@ -826,6 +907,21 @@ fn scan_list(
             s.started = true;
             index = result.end + 1;
             s.word.extend(input.units(at, index));
+            if context.escape_arguments {
+                // A grouped expression is readable only when it produces
+                // literal strings; it does not need to be an array.
+                if let Some(mut array) = result.array.filter(|array| {
+                    array_subexpression
+                        || array.has_comma
+                        || (!array.unreadable && array.values.len() == 1)
+                }) {
+                    // Indexing or accessing a member changes what the array supplies.
+                    array.unreadable |= matches!(input.at(index), '[' | '.' | '?');
+                    s.word_syntax.part.array = Some(array);
+                } else {
+                    s.word_syntax.part.computed = true;
+                }
+            }
             if let Some(member_start) = method {
                 s.finish_word(input, index)?;
                 let raw_words = vec![
@@ -839,6 +935,7 @@ fn scan_list(
                         .map(|word| word.encode_utf16().collect())
                         .collect(),
                     raw_words,
+                    argument_syntax: Vec::new(),
                     word_ends: vec![opener - member_start, index - member_start],
                     statement_head: false,
                     invocation: false,
@@ -1003,6 +1100,10 @@ fn scan_list(
         s.after = Clause::None;
         s.started = true;
         s.dangling = false;
+        if context.escape_arguments && c == ',' && !in_expression && !s.redirect_target {
+            s.word_syntax
+                .comma(input.byte_distance(s.word_start, at), s.word.len());
+        }
         s.word.push(input.unit(at));
     }
     if close.is_some_and(|close| input.at(index) != close) {
@@ -1024,5 +1125,6 @@ fn scan_list(
     Ok(List {
         commands: s.commands,
         end: index,
+        array: array.map(ArrayExpression::finish),
     })
 }
