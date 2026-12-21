@@ -198,6 +198,48 @@ fn display_read_cache_absent_or_readonly_is_memory_only_without_errors() {
 }
 
 #[test]
+fn display_read_cache_up_to_date_writable_open_does_not_wait_for_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let writer = crate::db::open(&path).unwrap();
+    let now = now_ms();
+    assert!(persist(&writer, "committed", b"stored", now).unwrap());
+
+    let tx = Transaction::new_unchecked(&writer, TransactionBehavior::Immediate).unwrap();
+    tx.execute(
+        "INSERT INTO display_records(record_id, pull_bytes, announced_at_ms) VALUES (?1, ?2, ?3)",
+        params!["uncommitted", b"hidden".as_slice(), now],
+    )
+    .unwrap();
+    let reopened =
+        crate::db::open(&path).expect("an up-to-date cache does not need the write lock");
+    assert!(!reopened.is_readonly("main").unwrap());
+    assert_eq!(totals(&reopened).unwrap(), (1, 6));
+    tx.rollback().unwrap();
+}
+
+#[test]
+fn display_read_cache_writable_open_restores_missing_triggers_with_matching_totals() {
+    let conn = database();
+    for name in [
+        "display_records_count_insert",
+        "display_records_count_delete",
+        "display_records_count_update",
+    ] {
+        conn.execute_batch(&format!("DROP TRIGGER {name}")).unwrap();
+        assert_eq!(totals(&conn).unwrap(), (0, 0));
+        install(&conn).unwrap();
+        assert!(conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = ?1)",
+                [name],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap());
+    }
+}
+
+#[test]
 fn display_read_cache_writable_open_sweeps_only_one_expired_page() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("aft.db");

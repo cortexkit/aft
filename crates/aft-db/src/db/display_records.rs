@@ -84,22 +84,52 @@ const EXPIRY: &str = "CASE WHEN wake_acked_at_ms IS NULL THEN announced_at_ms + 
 pub const AWAITED_NOTICE_PREFIX: &str = "notice:awaited:";
 
 pub(super) fn install(conn: &Connection) -> rusqlite::Result<()> {
-    // Older writers use the same table, so keep the accounting in SQLite.
-    // Reconcile on writable open to seed existing caches or repair drift.
-    // Install and reconcile together so no writer can slip between them.
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    tx.execute_batch(CACHE_DDL)?;
-    tx.execute(
-        "INSERT INTO display_record_totals (singleton, record_count, pull_bytes)
-         SELECT 1, count(*), coalesce(sum(length(pull_bytes)), 0) FROM display_records WHERE true
-         ON CONFLICT(singleton) DO UPDATE SET
-           record_count = excluded.record_count, pull_bytes = excluded.pull_bytes
-         WHERE record_count <> excluded.record_count OR pull_bytes <> excluded.pull_bytes",
-        [],
-    )?;
-    tx.commit()?;
+    if !accounting_is_current(conn)? {
+        // Install the triggers and seed or repair their totals together so no
+        // writer can slip between them.
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(CACHE_DDL)?;
+        tx.execute(
+            "INSERT INTO display_record_totals (singleton, record_count, pull_bytes)
+             SELECT 1, count(*), coalesce(sum(length(pull_bytes)), 0) FROM display_records WHERE true
+             ON CONFLICT(singleton) DO UPDATE SET
+               record_count = excluded.record_count, pull_bytes = excluded.pull_bytes
+             WHERE record_count <> excluded.record_count OR pull_bytes <> excluded.pull_bytes",
+            [],
+        )?;
+        tx.commit()?;
+    }
     sweep(conn, now_ms())?;
     Ok(())
+}
+
+fn accounting_is_current(conn: &Connection) -> rusqlite::Result<bool> {
+    // Keep the schema check and the totals comparison on one read snapshot.
+    // A routine open must not wait for a concurrent writer to finish.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+    let installed: bool = tx.query_row(
+        "SELECT count(*) = 6 FROM main.sqlite_schema WHERE
+           (type = 'table' AND name IN ('display_records', 'display_record_totals')) OR
+           (type = 'index' AND name = 'idx_display_records_expiry' AND tbl_name = 'display_records') OR
+           (type = 'trigger' AND tbl_name = 'display_records' AND name IN (
+               'display_records_count_insert', 'display_records_count_delete', 'display_records_count_update'))",
+        [],
+        |row| row.get(0),
+    )?;
+    let current = installed
+        && tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM main.display_record_totals
+                 WHERE singleton = 1 AND (record_count, pull_bytes) = (
+                     SELECT count(*), coalesce(sum(length(pull_bytes)), 0)
+                     FROM main.display_records
+                 )
+             )",
+            [],
+            |row| row.get(0),
+        )?;
+    tx.commit()?;
+    Ok(current)
 }
 
 fn totals(conn: &Connection) -> rusqlite::Result<(usize, usize)> {
