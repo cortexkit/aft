@@ -399,6 +399,16 @@ if endpoint.endswith('/rules/branches/'+urllib.parse.quote(s.get('pr_base', 'mai
     answer(s.get('branch_rules', []))
 if '/rules/branches/release%2F' in endpoint:
     answer(s.get('release_rules', []))
+if endpoint == 'repos/example/repo/pulls?state=open&per_page=100':
+    assert slurp and '--paginate' in a, a
+    if s.get('open_pulls_unavailable'): raise SystemExit('HTTP 503: open PRs unavailable')
+    pages = [[pr()]]
+    if s.get('other_open_pull_sha'):
+        other = pr()
+        other.update(number=42, head={'sha': s['other_open_pull_sha'], 'ref': 'other-branch',
+                                      'repo': {'full_name': 'another-fork/repo'}})
+        pages.append([other])
+    answer(pages)
 if '/pulls?' in endpoint:
     listed = [pr()] if s.get('exists') else []
     if s.get('abandoned') and 'state=all' in endpoint:
@@ -655,7 +665,12 @@ class FleetMergeTests(PRFixture):
             {"id": 12, "suite": 75, "conclusion": conclusion}],
             findings_run_88_fields={"pull_requests": [], "head_sha": self.git("rev-parse", "HEAD"),
                                     "head_repository": {"full_name": source_repo},
-                                    "head_branch": self.state["branch"], **run_fields})
+                                    "head_branch": self.state["branch"], "conclusion": conclusion, **run_fields})
+
+    def set_base_repo_fork_review(self, **state):
+        self.set_fork_findings("success", event="pull_request_review",
+                               head_repository={"full_name": "example/repo"})
+        self.write_state(**state)
 
     def test_findings_already_green_does_not_rerun(self):
         self.set_findings(findings_conclusion="success")
@@ -789,6 +804,31 @@ class FleetMergeTests(PRFixture):
         result = self.merge()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.merges()), 1)
+        self.assertFalse(any("/rerun" in " ".join(call["args"]) for call in self.calls()))
+
+    def test_findings_review_event_fork_base_repo_unique_sha_merges(self):
+        self.set_base_repo_fork_review(other_open_pull_sha="f" * 40)
+        result = self.merge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.merges()), 1)
+        self.assertFalse(any("/rerun" in " ".join(call["args"]) for call in self.calls()))
+
+    def test_findings_review_event_fork_base_repo_shared_sha_refuses(self):
+        self.set_base_repo_fork_review(other_open_pull_sha=self.git("rev-parse", "HEAD"))
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pull_request_review run (id 88) that can't be tied to PR #7", result.stderr)
+        self.assertIn("pull_request_target run (id 87)", result.stderr)
+        self.assertEqual(self.merges(), [])
+        self.assertFalse(any("/rerun" in " ".join(call["args"]) for call in self.calls()))
+
+    def test_findings_review_event_fork_base_repo_lookup_error_refuses(self):
+        self.set_base_repo_fork_review(open_pulls_unavailable=True)
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pull_request_review run (id 88) that can't be tied to PR #7", result.stderr)
+        self.assertIn("pull_request_target run (id 87)", result.stderr)
+        self.assertEqual(self.merges(), [])
         self.assertFalse(any("/rerun" in " ".join(call["args"]) for call in self.calls()))
 
     def test_findings_review_event_fork_unproven_refuses_with_rerun_hint(self):

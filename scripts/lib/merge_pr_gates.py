@@ -220,17 +220,37 @@ def check_pr_messages(repo, pr, head, ci_gate, merge_method):
         check_message(commit["commit"]["message"], f"commit {commit['sha']} on PR #{pr}")
 
 
-def _head_identity_matches(repo, pr, head, run):
-    # The fork-head proof already used for pull_request_target fork runs:
-    # the run must report the pinned head SHA on the PR head repository
-    # and branch. A SHA alone can be shared across forks and branches, so all
-    # three are required. pull() also ties the PR number to the pinned head.
-    pr_head = pull(repo, pr, head)["head"]
+def _head_identity_matches(repo, pr, head, run, *, allow_base_repo=False):
+    pr_data = pull(repo, pr, head)
+    pr_head = pr_data["head"]
     head_repo = (pr_head.get("repo") or {}).get("full_name")
     head_ref = pr_head.get("ref")
-    return bool(head_repo and head_ref and run.get("head_sha") == head
-                and (run.get("head_repository") or {}).get("full_name") == head_repo
-                and run.get("head_branch") == head_ref)
+    if not (head_repo and head_ref and run.get("head_sha") == head and run.get("head_branch") == head_ref):
+        return False
+    run_repo = (run.get("head_repository") or {}).get("full_name")
+    if run_repo == head_repo:
+        return True
+    if not allow_base_repo or not run_repo:
+        return False
+    pr_base = pr_data.get("base") or {}
+    return run_repo == (pr_base.get("repo") or {}).get("full_name")
+
+
+def _unique_open_pr_at_head(repo, pr_number, head):
+    # List all open PRs: GitHub's commit-to-PR endpoint can omit fork PRs,
+    # including a second PR that shares the same head.
+    matching = set()
+    try:
+        for candidate in pages(f"repos/{repo}/pulls?state=open&per_page=100"):
+            number = candidate["number"]
+            sha = candidate["head"]["sha"]
+            if candidate["state"] != "open" or type(number) is not int or number <= 0 or not OID.fullmatch(sha):
+                return False
+            if sha == head:
+                matching.add(number)
+    except (ValueError, KeyError, TypeError, OSError):
+        return False
+    return matching == {pr_number}
 
 
 def _review_rerun_target(repo, pr, head, pr_number, ordered, skip_index):
@@ -325,10 +345,9 @@ def findings_check(repo, pr, head, name, already_reran, timeout, poll):
             raise ValueError(unproven)
         links = run.get("pull_requests")
         if event == "pull_request_review":
-            # A review reply (for example to a Greptile thread) can schedule
-            # a run on the same head. Accept it only with the same fork-head
-            # proof used for pull_request_target fork runs: the pinned head
-            # SHA on the PR head repository and branch.
+            # GitHub can report the base repository for a fork review run.
+            # Without PR links, require the pinned head and branch, an expected
+            # repository, and no other open PR on that head.
             if not isinstance(links, list) or not all(isinstance(link, dict) for link in links):
                 raise ValueError(_review_unproven(repo, pr, head, name, run_id, ordered, index))
             if links:
@@ -338,7 +357,8 @@ def findings_check(repo, pr, head, name, already_reran, timeout, poll):
                     if skipped_run_id is None:
                         skipped_run_id = run_id
                     continue
-            if not _head_identity_matches(repo, pr, head, run):
+            if (not _head_identity_matches(repo, pr, head, run, allow_base_repo=not links)
+                    or (not links and not _unique_open_pr_at_head(repo, pr_number, head))):
                 raise ValueError(_review_unproven(repo, pr, head, name, run_id, ordered, index))
             if links and not any(link.get("number") == pr_number
                                  and (link.get("head") or {}).get("sha") == head
