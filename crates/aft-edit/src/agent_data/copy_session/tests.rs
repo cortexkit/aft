@@ -386,6 +386,63 @@ fn agent_history_first_write_after_switch_uses_copied_native_history() {
     copy_before_registration(false, true);
 }
 
+#[test]
+fn agent_history_export_refuses_an_oversized_legacy_namespace() {
+    use crate::agent_data::participant::SessionStores;
+    use crate::backup::namespace::{Access, AgentHistory, HeadRoute, Namespace};
+
+    let mut f = Fixture::new();
+    let path = f.root.join("saved.txt");
+    fs::write(&path, "saved").unwrap();
+    let checkpoint = f
+        .checkpoints(Harness::Pi)
+        .create_for_files("source", "saved", vec![path])
+        .unwrap();
+    let blob = fs::read_dir(checkpoint.storage_path.unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "blob"))
+        .unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(blob)
+        .unwrap()
+        .set_len(crate::agent_data::snapshot::SESSION_LIMIT + 1)
+        .unwrap();
+
+    let storage = &f.stores.storage_root;
+    let db = Arc::new(crate::db::DbMutex::new(
+        crate::db::open(&storage.join("aft.db")).unwrap(),
+    ));
+    f.stores.database = Some(db.clone());
+    let from = Session {
+        harness: "pi".into(),
+        session: "source".into(),
+    }
+    .resolve(Harness::Pi, f.root.clone());
+    assert_eq!(
+        f.stores
+            .snapshot(&from, &mut DropCounts::default())
+            .unwrap_err(),
+        "session_limit"
+    );
+
+    let route = HeadRoute {
+        native: Namespace::native(&Harness::Pi, "source"),
+        agent: "head-id",
+        owner: "owner".into(),
+        scope_ref: "scope",
+        epoch: 1,
+    };
+    drop(AgentHistory::enter(storage, &db, &route, Access::Write).unwrap());
+    assert_eq!(
+        f.stores
+            .snapshot(&from, &mut DropCounts::default())
+            .unwrap_err(),
+        "session_limit"
+    );
+}
+
 fn copy_before_registration(consumed: bool, first_on_target: bool) {
     use crate::backup::namespace::{Access, AgentHistory, HeadRoute, Namespace};
 
