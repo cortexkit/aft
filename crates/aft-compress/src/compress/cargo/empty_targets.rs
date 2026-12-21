@@ -223,7 +223,8 @@ test result: ok. 0 passed; 0 failed; unknown ignored; 0 measured; 2 filtered out
         );
         // A child that died before its result must not hide the parent's,
         // even when both ran the same number of tests.
-        let parent = shown("running 1 test");
+        let parent =
+            shown("     Running tests/child.rs (target/debug/deps/child-123)\n\nrunning 1 test");
         assert_eq!(
             super::fold(&format!("{parent}\n{empty}")),
             format!("{parent}\n\n{folded}")

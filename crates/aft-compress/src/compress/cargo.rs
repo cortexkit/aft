@@ -879,7 +879,7 @@ fn success_output_mask(lines: &[&str], failure_headers: &[bool]) -> Vec<bool> {
             // section's own result comes right after its list of passed names.
             let ends_here = trimmed.starts_with("test result:")
                 && (!in_successes || follows_success_names(&lines[..index]));
-            if failure_headers[index] || ends_here || cargo_test_binary_header(line).is_some() {
+            if failure_headers[index] || ends_here {
                 in_successes = false;
             } else if *line == "successes:" && !in_successes {
                 in_successes = lines[index + 1..]
