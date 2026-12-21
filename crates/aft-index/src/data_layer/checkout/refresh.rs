@@ -452,7 +452,7 @@ impl Checkout {
             guard.boundary()?;
             let pool = resolver_pool::engine_pool(
                 self.layer.resolver_threads(),
-                self.resolver_waiters.priority(),
+                self.resolver_waiters.pool_priority(),
             )
             .map_err(UpdateError::Resolve)?;
             note_source_work(&self.root, |work| work.resolutions += 1);

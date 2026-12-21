@@ -77,7 +77,7 @@ impl Checkout {
     pub(super) fn cold_resolver_pool(&self) -> Result<rayon::ThreadPool, DataError> {
         resolver_pool::pool(
             self.layer.resolver_threads(),
-            self.resolver_waiters.priority(),
+            self.resolver_waiters.pool_priority(),
         )
         .map_err(DataError::resolve)
     }
