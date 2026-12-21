@@ -1,4 +1,5 @@
 use super::*;
+use aft::lsp::manager::PullFileOutcome;
 use lsp_types::request::HoverRequest;
 use lsp_types::{
     FileChangeType, HoverParams, Position, TextDocumentIdentifier, TextDocumentPositionParams,
@@ -155,6 +156,46 @@ fn scoped_swift_diagnostics_repull_after_index_ends_during_pull() {
         recovered["summary"]["diagnostics"]["errors"], 0,
         "the second inspect must not reuse the stale pull: {recovered:#}"
     );
+}
+
+#[test]
+fn swift_index_end_rejects_an_unchanged_document_pull() {
+    let (_temp, root) = fixture_project();
+    let test = swift_package(&root);
+    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
+    use_fake_sourcekit(&ctx);
+
+    let config = ctx.config().clone();
+    let opened = ctx.lsp().ensure_file_open(&test, &config).unwrap();
+    assert_eq!(opened.newly_opened.len(), 1);
+    edit_dependency(&ctx, &root);
+    let pull = || {
+        // Hold the manager lock until the request finishes so its own reply
+        // handler, not a maintenance drain, must see the queued index end.
+        ctx.lsp()
+            .pull_file_diagnostics(&test, &config)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .outcome
+    };
+    assert!(matches!(
+        pull(),
+        PullFileOutcome::Full {
+            diagnostic_count: 1
+        }
+    ));
+    signal_progress(&ctx, &test, 5, 1);
+    assert!(matches!(
+        pull(),
+        PullFileOutcome::RequestFailed { reason } if reason == "document_changed_while_pulling"
+    ));
+    assert!(matches!(
+        pull(),
+        PullFileOutcome::Full {
+            diagnostic_count: 0
+        }
+    ));
 }
 
 #[test]

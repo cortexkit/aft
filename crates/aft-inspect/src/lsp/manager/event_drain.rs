@@ -321,6 +321,9 @@ impl LspManager {
                 if client.sourcekit_index.record(token, transition, order) {
                     // Reports (and their incremental result IDs) obtained
                     // during indexing must not carry over to the next sweep.
+                    // Advance the epoch as well so an in-flight reply cannot
+                    // restore the reports after they have been discarded.
+                    client.watched_epoch = client.watched_epoch.wrapping_add(1);
                     self.invalidate_server_diagnostics(&key);
                 }
             }
@@ -451,15 +454,15 @@ impl LspManager {
                     rust_status,
                 } => {
                     let client = self.clients.get_mut(&key).unwrap();
-                    if let Some(progress) = progress {
-                        if key.kind == ServerKind::SourceKit {
+                    if key.kind == ServerKind::SourceKit {
+                        // The dropped events may include an indexing completion.
+                        client.watched_epoch = client.watched_epoch.wrapping_add(1);
+                        if let Some(progress) = progress {
                             client.sourcekit_index.recover(progress);
-                        } else {
-                            client.recover_analysis_progress(
-                                progress,
-                                self.diagnostics.current_epoch(),
-                            );
                         }
+                    } else if let Some(progress) = progress {
+                        client
+                            .recover_analysis_progress(progress, self.diagnostics.current_epoch());
                     } else if key.kind == ServerKind::Rust {
                         client.lose_flycheck_progress(through);
                     }

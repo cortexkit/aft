@@ -1334,8 +1334,8 @@ pub(crate) fn main() -> io::Result<()> {
                         let (line, cycle) = request_position(&params);
                         if client_work_done_progress {
                             let token = if line == 3 { "unrelated.fixture".into() } else { format!("indexing.fixture-{cycle}") };
-                            if line == 4 {
-                                swift_index_end_on_pull = Some(token.clone());
+                            if matches!(line, 4 | 5) {
+                                swift_index_end_on_pull = Some((token.clone(), line == 5));
                             }
                             let value = if line == 2 {
                                 swift_index_updated = swift_dependency_changed;
@@ -1471,17 +1471,26 @@ pub(crate) fn main() -> io::Result<()> {
                 }
                 "textDocument/diagnostic" => {
                     if swift_index_fixture {
+                        const STALE_RESULT_ID: &str = "before-swift-index-update";
                         let items = if swift_index_updated { json!([]) } else { json!([{
                             "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 7}},
                             "severity": 1, "message": "'homeDirectory' is inaccessible due to 'private' protection level"
                         }]) };
-                        if let Some(token) = swift_index_end_on_pull.take() {
+                        let mut report = json!({"kind": "full", "items": items});
+                        if !swift_index_updated {
+                            report["resultId"] = json!(STALE_RESULT_ID);
+                        }
+                        if let Some((token, unchanged)) = swift_index_end_on_pull.take() {
+                            if unchanged {
+                                assert_eq!(params.as_ref().and_then(|p| p["previousResultId"].as_str()), Some(STALE_RESULT_ID));
+                                report = json!({"kind": "unchanged", "resultId": STALE_RESULT_ID});
+                            }
                             // This request used the old module, but indexing finishes
                             // before SourceKit sends the already-computed report.
                             swift_index_updated = swift_dependency_changed;
                             write_notification(&mut writer, &Notification::new("$/progress", Some(json!({"token": token, "value": {"kind": "end"}}))))?;
                         }
-                        write_response(&mut writer, id, json!({"kind": "full", "items": items}))?;
+                        write_response(&mut writer, id, report)?;
                         continue;
                     }
                     if std::env::var_os("AFT_FAKE_LSP_MULTIPLE_PULL").is_some() {
