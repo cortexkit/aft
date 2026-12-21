@@ -467,7 +467,7 @@ pub(super) fn here_string(
                 continue;
             }
             if c == '$' {
-                context.unreadable_effects |= effects::unreadable_access(input.suffix(at));
+                context.note_unreadable(effects::unreadable_access(input.suffix(at)));
             }
             if c == '$' && next == '{' {
                 at = braced_variable(input, index, skipped)?;

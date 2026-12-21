@@ -244,18 +244,7 @@ pub(super) fn resolve(raw: &str, word: &str, literal: bool, cwd: Option<&Path>) 
 }
 
 pub(super) fn resolve_literal(word: &str, literal: bool, cwd: Option<&Path>) -> Option<PathBuf> {
-    let drive_absolute = word.as_bytes().get(..3).is_some_and(|p| {
-        p[0].is_ascii_alphabetic() && p[1] == b':' && matches!(p[2], b'/' | b'\\')
-    });
-    if word.is_empty()
-        || word.starts_with(['~', '@'])
-        || word.contains(['\0', '|', '<', '>', '"', '*', '?'])
-        || (!literal && word.contains(['[', ']']))
-        || word[if drive_absolute { 2 } else { 0 }..].contains(':')
-        || word
-            .split(['/', '\\'])
-            .any(|segment| segment != "." && segment != ".." && segment.ends_with(['.', ' ']))
-    {
+    if !literal_operand(word, literal) {
         return None;
     }
     let path = Path::new(word);
@@ -265,4 +254,18 @@ pub(super) fn resolve_literal(word: &str, literal: bool, cwd: Option<&Path>) -> 
         cwd?.join(path)
     };
     path_resolution::resolve(&absolute, false)
+}
+
+pub(super) fn literal_operand(word: &str, literal: bool) -> bool {
+    let drive_absolute = word.as_bytes().get(..3).is_some_and(|p| {
+        p[0].is_ascii_alphabetic() && p[1] == b':' && matches!(p[2], b'/' | b'\\')
+    });
+    !(word.is_empty()
+        || word.starts_with(['~', '@'])
+        || word.contains(['\0', '|', '<', '>', '"', '*', '?'])
+        || (!literal && word.contains(['[', ']']))
+        || word[if drive_absolute { 2 } else { 0 }..].contains(':')
+        || word
+            .split(['/', '\\'])
+            .any(|segment| segment != "." && segment != ".." && segment.ends_with(['.', ' '])))
 }

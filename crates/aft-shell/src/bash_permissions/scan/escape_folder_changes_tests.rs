@@ -144,7 +144,6 @@ fn powershell_escape_places_deferred_bodies_in_call_folders() {
     for command in [
         "function f { Get-Content key }; Set-Location sub; f",
         "filter f { Get-Content key }; Set-Location sub; F",
-        "$body = { Get-Content key }; Set-Location sub; & $body",
         "Set-Location sub; & { Get-Content key }",
         "Set-Location sub; . { Get-Content key }",
         "Set-Location sub; Invoke-Command -ScriptBlock { Get-Content key }",
@@ -153,6 +152,77 @@ fn powershell_escape_places_deferred_bodies_in_call_folders() {
         assert!(names(&report.targets, &f.key), "{command}: {report:?}");
         assert!(!report.unplaced_relative, "{command}: {report:?}");
     }
+    let command = "$body = { Get-Content key }; Set-Location sub; & $body";
+    let report = powershell_report(&f, command);
+    assert!(names(&report.targets, &f.key), "{command}: {report:?}");
+}
+
+#[test]
+fn powershell_escape_function_bodies_check_each_known_folder() {
+    let f = fixture();
+    let deeper = f.root.join("sub/deeper/key");
+    std::fs::write(&deeper, "fixture").unwrap();
+    let line = "function f { Get-Content key }; Set-Location sub; f; Set-Location deeper; f";
+    let report = powershell_report(&f, line);
+    assert!(names(&report.targets, &f.key), "{report:?}");
+    assert!(names(&report.targets, &deeper), "{report:?}");
+    assert!(!report.unplaced_relative, "{report:?}");
+}
+
+#[test]
+fn powershell_escape_reports_relative_operands_after_unfollowed_changes() {
+    let f = fixture();
+    for command in [
+        "function f { Get-Content README.md }; Set-Location $dest; f",
+        "filter f { Get-Content -Path:README.md }; Push-Location $dest; f",
+        "function f { Get-Content README.md }; Push-Location sub; Pop-Location -StackName $stack; f",
+        "function f { Get-Content @('README.md', 'other.txt') }; Invoke-Expression $code; f",
+        "function f { Get-Content README.md }; . ./setup.ps1; f",
+        "function f { Get-Content README.md }; Set-Alias change Set-Location; change sub; f",
+        "function f { rg.exe --file=README.md }; sl $dest; f",
+        "function f { Write-Output ok > README.md }; sl $dest; f",
+        "Set-Location $dest; & { Get-Content README.md }",
+        "Set-Location $dest; . { Get-Content README.md }",
+        "Set-Location $dest; Invoke-Command -ScriptBlock { Get-Content README.md }",
+        "function f { Set-Location $dest }; f; Get-Content README.md",
+    ] {
+        let report = powershell_report(&f, command);
+        assert!(report.unplaced_relative, "{command}: {report:?}");
+    }
+    let script = f.root.join("setup.ps1");
+    std::fs::write(&script, "# Fixture; not executed").unwrap();
+    let command = format!(
+        ". ./setup.ps1; Get-Content -LiteralPath '{}'",
+        f.key.display()
+    );
+    let report = powershell_report(&f, &command);
+    assert!(names(&report.targets, &script), "{report:?}");
+    assert!(names(&report.targets, &f.key), "{report:?}");
+    assert!(!report.unplaced_relative, "{report:?}");
+}
+
+#[test]
+fn powershell_escape_child_location_changes_stay_in_the_child() {
+    let f = fixture();
+    for command in [
+        "powershell -c 'Set-Location $dest'; Get-Content README.md",
+        "powershell -c { Set-Location $dest }; Get-Content README.md",
+        "Start-Job { Set-Location $dest }; Get-Content README.md",
+        "function f { Get-Content README.md }; Start-Job { Set-Location $dest }; f",
+        "function f { Set-Location $dest }; Get-Content README.md; f",
+    ] {
+        let report = powershell_report(&f, command);
+        assert!(!report.unplaced_relative, "{command}: {report:?}");
+        assert!(
+            names(&report.targets, &f.root.join("README.md")),
+            "{command}: {report:?}"
+        );
+    }
+    let report = powershell_report(
+        &f,
+        "Start-Job { Set-Location $dest; Get-Content README.md }",
+    );
+    assert!(report.unplaced_relative, "{report:?}");
 }
 
 /// Bash keeps every folder a shell may be in after a change, including the

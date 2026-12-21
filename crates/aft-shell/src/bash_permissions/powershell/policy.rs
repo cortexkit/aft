@@ -25,22 +25,17 @@ pub(in crate::bash_permissions) fn permission_asks(
     legacy: bool,
     read_exemption: Option<ReadExemption<'_>>,
 ) -> Vec<PermissionAsk> {
-    let Ok((commands, has_unreadable_effects)) = scan_with_effects(source) else {
+    let Ok(scan) = scan_with_effects(source) else {
         return vec![parse_failed_ask(true)];
     };
     if escape_arguments::active() {
-        super::escape_arguments::collect(
-            &commands,
-            cwd,
-            Some(project_root),
-            legacy,
-            has_unreadable_effects,
-        );
+        super::escape_arguments::collect(&scan, cwd, Some(project_root), legacy);
     }
-    if has_unreadable_effects {
+    if scan.unreadable_effects {
         return vec![parse_failed_ask(true)];
     }
-    let Some(commands) = commands
+    let Some(commands) = scan
+        .commands
         .into_iter()
         .map(super::ScannedCommand::into_text)
         .collect::<Option<Vec<_>>>()
@@ -262,7 +257,7 @@ pub(super) fn is_static_word(raw: &str) -> bool {
     !raw.is_empty() && !raw.contains(['$', '(', ')', '{', '}', '\'', '"', '`'])
 }
 
-fn is_block(raw: &str) -> bool {
+pub(super) fn is_block(raw: &str) -> bool {
     raw.starts_with('{') && raw.ends_with('}')
 }
 

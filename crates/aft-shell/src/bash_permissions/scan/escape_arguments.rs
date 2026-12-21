@@ -243,14 +243,18 @@ impl<'tree> Placements<'tree> {
             // Absolute paths still resolve wherever the command runs.
             collect(None);
             if lost && has_relative_argument_value(words) {
-                CAPTURE.with_borrow_mut(|state| {
-                    if let Some(state) = state {
-                        state.unplaced_relative = true;
-                    }
-                });
+                mark_unplaced_relative();
             }
         }
     }
+}
+
+pub(in crate::bash_permissions) fn mark_unplaced_relative() {
+    CAPTURE.with_borrow_mut(|state| {
+        if let Some(state) = state {
+            state.unplaced_relative = true;
+        }
+    });
 }
 
 /// Collect one command's arguments in each folder the ordinary scan says it

@@ -3,14 +3,13 @@ use std::path::Path;
 
 use super::{
     array_arguments::{PartSyntax, WordSyntax},
-    escape_folders::{self, Folders},
-    heads, lex, paths, policy, ScannedCommand,
+    escape_folders, heads, lex, paths, policy, Scan, ScannedCommand,
 };
 use crate::access_policy::AccessOperation;
 use crate::bash_permissions::path_resolution;
 use crate::bash_permissions::scan::escape_arguments::{
     collect_redirect, collect_resolved_escape_path, collect_written, file_scheme, file_url_path,
-    option_key, remote_url, short_option_value_offsets,
+    mark_unplaced_relative, option_key, remote_url, short_option_value_offsets,
 };
 
 /// Collect literal argument paths. A computed or splatted argument, a method
@@ -19,37 +18,28 @@ use crate::bash_permissions::scan::escape_arguments::{
 /// A relative argument is resolved in the folder the line has reached: each
 /// literal location change is followed in order, and a folder the line may
 /// only be in (see `escape_folders`) contributes the paths that exist there.
-pub(super) fn collect(
-    commands: &[ScannedCommand],
-    cwd: &Path,
-    project_root: Option<&Path>,
-    legacy: bool,
-    has_unreadable_effects: bool,
-) {
+pub(super) fn collect(scan: &Scan, cwd: &Path, project_root: Option<&Path>, legacy: bool) {
     let normalize = |path: &Path| {
         let path = super::super::scan::resolve_on_disk(path);
         #[cfg(windows)]
         let path = crate::windows_path::normalize_windows_path(&path);
         path
     };
-    let mut folders = Folders::new(normalize(cwd), project_root.map(normalize));
-    if has_unreadable_effects {
-        // Something the reader does not model may move the line anywhere.
-        folders.change(None);
-    }
-    for command in commands {
-        if command.method {
-            continue;
-        }
-        let head = String::from_utf16_lossy(&command.words[0]);
-        collect_command(command, &head, legacy, folders.exact());
-        for guess in folders.guesses() {
-            only_existing(|| collect_command(command, &head, legacy, Some(guess)));
-        }
-        if let Some(change) = escape_folders::location_change(command, &head, legacy) {
-            folders.change(change);
-        }
-    }
+    escape_folders::walk(
+        scan,
+        normalize(cwd),
+        project_root.map(normalize),
+        legacy,
+        |command, head, folders| {
+            if command.method {
+                return;
+            }
+            collect_command(command, head, legacy, folders.exact());
+            for guess in folders.guesses() {
+                only_existing(|| collect_command(command, head, legacy, Some(guess)));
+            }
+        },
+    );
 }
 
 fn collect_command(
@@ -66,6 +56,10 @@ fn collect_command(
     let separates =
         cmdlet || matches!(kind, heads::Head::PowerShell) || heads::module_qualified(head);
     let native = matches!(kind, heads::Head::Native) && !separates;
+    if escape_folders::script_file(head) && policy::is_static_word(&command.raw_words[0]) {
+        mark_relative(head, false, relative_cwd);
+        add_path(head, false, relative_cwd);
+    }
     let empty = WordSyntax::default();
     let syntax_at = |index: usize| {
         command
@@ -128,6 +122,9 @@ fn collect_command(
         };
         let attached = file_parameter.or_else(|| option_value(raw, &word, cmdlet));
         if attached.is_none() || (!cmdlet && !native && file_parameter.is_none()) {
+            if !word.starts_with('-') || raw.starts_with(['\'', '"']) {
+                mark_relative(&word, literal_path, relative_cwd);
+            }
             add_scalar(raw, &word, literal_path, relative_cwd, native);
         } else if native {
             // Keep plausible literal paths in the check, but an attached
@@ -147,11 +144,15 @@ fn collect_command(
                     raw.strip_prefix(&word[..at])
                 };
                 if value_raw.is_some_and(policy::is_static_word) {
+                    mark_relative(&word[at..], true, relative_cwd);
                     add_path(&word[at..], true, relative_cwd);
                 }
             }
         }
         if let Some((raw, word, literal)) = attached {
+            if policy::is_static_word(raw) {
+                mark_relative(word, literal, relative_cwd);
+            }
             add_scalar(raw, word, literal, relative_cwd, native);
         }
         literal_path = cmdlet && raw.eq_ignore_ascii_case("-LiteralPath");
@@ -160,6 +161,11 @@ fn collect_command(
         if redirect.raw.eq_ignore_ascii_case("$null") {
             continue;
         }
+        if policy::is_static_word(&redirect.raw) {
+            if let Ok(word) = String::from_utf16(&redirect.word) {
+                mark_relative(&word, false, relative_cwd);
+            }
+        }
         if let Some(path) = String::from_utf16(&redirect.word)
             .ok()
             .and_then(|word| paths::resolve(&redirect.raw, &word, false, relative_cwd))
@@ -167,6 +173,12 @@ fn collect_command(
         {
             collect_redirect(&path, AccessOperation::Write);
         }
+    }
+}
+
+fn mark_relative(word: &str, literal: bool, cwd: Option<&Path>) {
+    if cwd.is_none() && paths::literal_operand(word, literal) && !Path::new(word).is_absolute() {
+        mark_unplaced_relative();
     }
 }
 
@@ -308,6 +320,7 @@ fn add_array_value(word: &[u16], parameter_word: Option<&str>, literal: bool, cw
     if value.is_empty() {
         return;
     }
+    mark_relative(value, literal, cwd);
     add_path(value, literal, cwd);
 }
 
@@ -351,8 +364,8 @@ mod tests {
             // has no argument model for, such as Invoke-WebRequest, which would
             // hide whether its file URL argument was collected.
             let (_, targets) = capture_escape_argument_targets(|| {
-                let (commands, effects) = super::super::scan_with_effects(&command).unwrap();
-                super::collect(&commands, &root, Some(&root), false, effects);
+                let scan = super::super::scan_with_effects(&command).unwrap();
+                super::collect(&scan, &root, Some(&root), false);
             });
             assert!(
                 targets

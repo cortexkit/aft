@@ -260,6 +260,11 @@ async fn sandbox_escape_refuses_powershell_function_operand_in_call_folder() {
     })];
     let mut mismatches = Vec::new();
     expect_code(&f, &cases, "path_access_denied", &mut mismatches);
+    let unplaced = [json!({
+        "command": "function f { Get-Content README.md }; Set-Location $next; f",
+        "shell": "powershell",
+    })];
+    expect_code(&f, &unplaced, "sandbox_escape_unavailable", &mut mismatches);
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     assert!(f.fake.calls("consent.request").is_empty());
 }

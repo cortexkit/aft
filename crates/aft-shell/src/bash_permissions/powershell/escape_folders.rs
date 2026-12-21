@@ -11,9 +11,224 @@
 //! folder that is not the followed one contributes only paths that exist
 //! there.
 
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use super::{heads, paths, policy, ScannedCommand};
+use super::{heads, paths, policy, Clause, Scan, ScannedCommand};
+
+#[derive(Default)]
+pub(super) enum ScopeKind {
+    #[default]
+    Root,
+    Deferred(Option<String>),
+    Child {
+        unknown_start: bool,
+    },
+}
+
+#[derive(Default)]
+pub(super) struct Scope {
+    pub(super) parent: usize,
+    pub(super) kind: ScopeKind,
+    pub(super) opaque: bool,
+}
+
+/// Braces in control flow run in the current scope. A script block is code
+/// that can be called later unless it is the literal head of `&` or `.`.
+pub(super) fn scope_kind(
+    clause: Clause,
+    invocation: bool,
+    words: &[Vec<u16>],
+) -> Option<ScopeKind> {
+    let head = || words.first().map(|head| String::from_utf16_lossy(head));
+    match clause {
+        Clause::Deferred => Some(ScopeKind::Deferred(head().map(|name| function_name(&name)))),
+        Clause::Class => Some(ScopeKind::Deferred(None)),
+        Clause::None | Clause::Member if !(invocation && words.is_empty()) => {
+            let child = head().and_then(|head| {
+                let canonical = heads::canonical(&head, true);
+                match policy::program(canonical).as_str() {
+                    "powershell" | "pwsh" => Some(false),
+                    "start-job" | "start-threadjob" => Some(true),
+                    _ => None,
+                }
+            });
+            Some(child.map_or(ScopeKind::Deferred(None), |unknown_start| {
+                ScopeKind::Child { unknown_start }
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn function_name(name: &str) -> String {
+    name.rsplit(':').next().unwrap_or(name).to_ascii_lowercase()
+}
+
+/// A separate set of locations for each runspace, gathered in source order
+/// using the same folder walker as immediate commands. Deferred bodies do not
+/// move the walker where they are defined; their callers may run anywhere the
+/// walker reached, including a folder it lost track of.
+pub(super) fn walk(
+    scan: &Scan,
+    start: PathBuf,
+    project_root: Option<PathBuf>,
+    legacy: bool,
+    mut visit: impl FnMut(&ScannedCommand, &str, &Folders),
+) {
+    let mut effects = Vec::with_capacity(scan.commands.len());
+    let mut same_runspace = vec![0; scan.scopes.len()];
+    let mut deferred = vec![false; scan.scopes.len()];
+    let mut names = HashSet::new();
+    let mut deferred_changes = vec![false; scan.scopes.len()];
+    for (index, scope) in scan.scopes.iter().enumerate().skip(1) {
+        same_runspace[index] = match scope.kind {
+            ScopeKind::Child { .. } => index,
+            _ => same_runspace[scope.parent],
+        };
+        if let ScopeKind::Deferred(name) = &scope.kind {
+            deferred[index] = true;
+            deferred_changes[same_runspace[index]] |= scope.opaque;
+            names.extend(
+                name.as_ref()
+                    .map(|name| (same_runspace[index], name.clone())),
+            );
+        }
+    }
+    for command in &scan.commands {
+        let scope = command.escape_scope;
+        let head = String::from_utf16_lossy(&command.words[0]);
+        let invokes_function = names.contains(&(same_runspace[scope], function_name(&head)));
+        let change = location_change(command, &head, legacy);
+        // A body that calls another function can also change the location.
+        if deferred[scope] && (change.is_some() || invokes_function) {
+            deferred_changes[same_runspace[scope]] = true;
+        }
+        effects.push((head, change, invokes_function));
+    }
+
+    let mut live: Vec<Option<Folders>> = vec![None; scan.scopes.len()];
+    let mut reached: Vec<Reached> = (0..scan.scopes.len()).map(|_| Reached::default()).collect();
+    let mut visited = vec![false; scan.commands.len()];
+    let root = Folders::new(start, project_root);
+    live[0] = Some(root.clone());
+    if scan.scopes[0].opaque {
+        live[0].as_mut().unwrap().change(None);
+    }
+    for place_deferred in [false, true] {
+        for (index, (command, (head, change, invokes_function))) in
+            scan.commands.iter().zip(&effects).enumerate()
+        {
+            if visited[index] {
+                continue;
+            }
+            let scope = command.escape_scope;
+            if !activate(scope, place_deferred, scan, &mut live, &reached, &root) {
+                continue;
+            }
+            let folders = live[scope].as_mut().unwrap();
+            if !place_deferred {
+                reached[scope].record(folders);
+            }
+            visit(command, head, folders);
+            visited[index] = true;
+            let runs_block = !is_child(head, legacy)
+                && command.raw_words.iter().any(|raw| policy::is_block(raw));
+            if deferred_changes[same_runspace[scope]] && (*invokes_function || runs_block) {
+                folders.change(None);
+            } else if let Some(target) = change {
+                folders.change(target.as_ref());
+            }
+        }
+        if !place_deferred {
+            // A last change in a loop or callback can precede a later call.
+            for (reached, folders) in reached.iter_mut().zip(&live) {
+                if let Some(folders) = folders {
+                    reached.record(folders);
+                }
+            }
+        }
+    }
+}
+
+fn activate(
+    index: usize,
+    place_deferred: bool,
+    scan: &Scan,
+    live: &mut [Option<Folders>],
+    reached: &[Reached],
+    root: &Folders,
+) -> bool {
+    if live[index].is_some() {
+        return true;
+    }
+    let scope = &scan.scopes[index];
+    let mut folders = match scope.kind {
+        ScopeKind::Deferred(_) if place_deferred => {
+            let mut caller = scope.parent;
+            while matches!(scan.scopes[caller].kind, ScopeKind::Deferred(_)) {
+                caller = scan.scopes[caller].parent;
+            }
+            reached[caller].as_folders(root, live[caller].as_ref())
+        }
+        ScopeKind::Child { unknown_start }
+            if activate(scope.parent, place_deferred, scan, live, reached, root) =>
+        {
+            let mut folders = live[scope.parent].as_ref().unwrap().clone();
+            if unknown_start {
+                folders.change(None);
+            }
+            folders
+        }
+        _ => return false,
+    };
+    if scope.opaque {
+        folders.change(None);
+    }
+    live[index] = Some(folders);
+    true
+}
+
+#[derive(Default)]
+struct Reached {
+    known: BTreeSet<PathBuf>,
+    first: Option<PathBuf>,
+    unknown: bool,
+}
+
+impl Reached {
+    fn record(&mut self, folders: &Folders) {
+        self.unknown |= folders.exact.is_none();
+        if self.first.is_none() {
+            self.first.clone_from(&folders.exact);
+        }
+        self.known.extend(folders.guesses.iter().cloned());
+        self.known.extend(folders.exact.iter().cloned());
+    }
+
+    fn as_folders(&self, root: &Folders, caller: Option<&Folders>) -> Folders {
+        if self.known.is_empty() {
+            let mut folders = caller.unwrap_or(root).clone();
+            if caller.is_some() && self.unknown {
+                folders.change(None);
+            }
+            return folders;
+        }
+        let mut folders = root.clone();
+        folders.exact = if self.unknown {
+            None
+        } else {
+            self.first.clone()
+        };
+        folders.guesses = self
+            .known
+            .iter()
+            .filter(|guess| Some(*guess) != folders.exact.as_ref())
+            .cloned()
+            .collect();
+        folders
+    }
+}
 
 /// The folder a literal location change names.
 pub(super) struct Target {
@@ -28,6 +243,7 @@ impl Target {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Folders {
     /// The folder the line is in when every change so far was followed.
     exact: Option<PathBuf>,
@@ -57,15 +273,18 @@ impl Folders {
 
     /// Apply a location change: `Some` for a literal folder, `None` for one
     /// the reader cannot resolve.
-    pub(super) fn change(&mut self, target: Option<Target>) {
+    fn change(&mut self, target: Option<&Target>) {
         let before = self.exact.take();
-        let mut guesses = match &target {
+        let mut guesses = match target {
             Some(target) => {
                 self.exact = before.as_deref().and_then(|from| target.resolve(from));
-                self.guesses
+                let mut guesses: Vec<_> = self
+                    .guesses
                     .iter()
                     .filter_map(|from| target.resolve(from))
-                    .collect()
+                    .collect();
+                guesses.append(&mut self.guesses);
+                guesses
             }
             None => {
                 let mut guesses = std::mem::take(&mut self.guesses);
@@ -91,6 +310,23 @@ pub(super) fn location_change(
     head: &str,
     legacy: bool,
 ) -> Option<Option<Target>> {
+    if command.method {
+        return Some(None);
+    }
+    let raw = &command.raw_words[0];
+    let canonical = heads::canonical(head, legacy);
+    let program = policy::program(canonical);
+    if script_file(head)
+        || matches!(
+            program.as_str(),
+            "invoke-expression" | "set-alias" | "new-alias"
+        )
+        || (program == "invoke-command"
+            && !command.raw_words.iter().any(|raw| policy::is_block(raw)))
+        || !policy::is_static_word(raw) && !policy::is_block(raw)
+    {
+        return Some(None);
+    }
     if paths::location_function(head) {
         return Some(head.eq_ignore_ascii_case("cd..").then(|| Target {
             raw: "..".into(),
@@ -98,8 +334,13 @@ pub(super) fn location_change(
             literal: true,
         }));
     }
-    let canonical = heads::canonical(head, legacy);
-    if !paths::changes_directory(canonical) {
+    let model = if heads::bare(head) { canonical } else { head };
+    if !paths::changes_directory(model) {
+        // A module-qualified cmdlet does not follow the bare-name binding
+        // model, but it can still change location when its module is loaded.
+        if heads::module_qualified(head) && paths::changes_directory(canonical) {
+            return Some(None);
+        }
         return None;
     }
     let follows = canonical.eq_ignore_ascii_case("set-location")
@@ -108,6 +349,19 @@ pub(super) fn location_change(
         return Some(None);
     }
     Some(literal_target(command))
+}
+
+fn is_child(head: &str, legacy: bool) -> bool {
+    matches!(
+        policy::program(heads::canonical(head, legacy)).as_str(),
+        "powershell" | "pwsh" | "start-job" | "start-threadjob"
+    )
+}
+
+pub(super) fn script_file(head: &str) -> bool {
+    Path::new(head)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ps1"))
 }
 
 /// The one literal folder operand, positional or as `-Path`/`-LiteralPath`.

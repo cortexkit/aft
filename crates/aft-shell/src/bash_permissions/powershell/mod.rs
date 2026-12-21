@@ -69,6 +69,7 @@ pub(super) struct Command<W = String> {
     pub redirects: Vec<RedirectTarget<W>>,
     pub method: bool,
     pub pipeline: PipelineInput,
+    escape_scope: usize,
 }
 
 type ScannedCommand = Command<Vec<u16>>;
@@ -81,10 +82,10 @@ pub(super) fn collect_escape_arguments(
     if !active() {
         return;
     }
-    let Ok((commands, has_unreadable_effects)) = scan_with_effects(command) else {
+    let Ok(scan) = scan_with_effects(command) else {
         return;
     };
-    escape_arguments::collect(&commands, cwd, project_root, false, has_unreadable_effects);
+    escape_arguments::collect(&scan, cwd, project_root, false);
 }
 
 impl ScannedCommand {
@@ -115,16 +116,23 @@ impl ScannedCommand {
                 .collect::<Option<_>>()?,
             method: self.method,
             pipeline: self.pipeline,
+            escape_scope: self.escape_scope,
         })
     }
 }
 
 #[cfg(test)]
 fn scan(text: &str) -> Result<Vec<ScannedCommand>, Opaque> {
-    scan_with_effects(text).map(|(commands, _)| commands)
+    scan_with_effects(text).map(|scan| scan.commands)
 }
 
-fn scan_with_effects(text: &str) -> Result<(Vec<ScannedCommand>, bool), Opaque> {
+struct Scan {
+    commands: Vec<ScannedCommand>,
+    unreadable_effects: bool,
+    scopes: Vec<escape_folders::Scope>,
+}
+
+fn scan_with_effects(text: &str) -> Result<Scan, Opaque> {
     if text.encode_utf16().count() > MAX_INPUT_LENGTH
         || text.chars().any(|c| matches!(c, '\0' | '\u{85}' | '\u{2013}'..='\u{2015}' | '\u{2018}'..='\u{201e}' | '\u{feff}'))
     {
@@ -135,6 +143,8 @@ fn scan_with_effects(text: &str) -> Result<(Vec<ScannedCommand>, bool), Opaque> 
         budget: MAX_INPUT_LENGTH * MAX_DEPTH,
         unreadable_effects: false,
         escape_arguments: active(),
+        escape_scope: 0,
+        scopes: vec![escape_folders::Scope::default()],
     };
     let result = scan_list(
         &input,
@@ -145,7 +155,11 @@ fn scan_with_effects(text: &str) -> Result<(Vec<ScannedCommand>, bool), Opaque> 
         Block::List,
         &HashSet::new(),
     )?;
-    Ok((result.commands, context.unreadable_effects))
+    Ok(Scan {
+        commands: result.commands,
+        unreadable_effects: context.unreadable_effects,
+        scopes: context.scopes,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,6 +167,7 @@ enum Clause {
     None,
     Member,
     Block,
+    Deferred,
     If,
     Try,
     Class,
@@ -189,6 +204,15 @@ struct ScanContext {
     // Effects from expressions and directives do not appear in the command list.
     unreadable_effects: bool,
     escape_arguments: bool,
+    escape_scope: usize,
+    scopes: Vec<escape_folders::Scope>,
+}
+
+impl ScanContext {
+    fn note_unreadable(&mut self, unreadable: bool) {
+        self.unreadable_effects |= unreadable;
+        self.scopes[self.escape_scope].opaque |= unreadable;
+    }
 }
 
 struct State {
@@ -354,14 +378,15 @@ impl State {
         context: &mut ScanContext,
     ) -> Result<(), Opaque> {
         self.finish_word(input, end)?;
-        context.unreadable_effects |= self.stop_parsing;
+        context.note_unreadable(self.stop_parsing);
         let plain = !self.expression && self.clause == Clause::None;
-        if self.expression && !context.unreadable_effects {
-            context.unreadable_effects = self
-                .raw_words
-                .iter()
-                .any(|raw| raw.contains("++") || raw.contains("--"))
-                && effects::unreadable_write(&self.raw_words);
+        if self.expression {
+            context.note_unreadable(
+                self.raw_words
+                    .iter()
+                    .any(|raw| raw.contains("++") || raw.contains("--"))
+                    && effects::unreadable_write(&self.raw_words),
+            );
         }
         if !self.words.is_empty() && (plain || self.has_file_redirect) {
             self.commands.push(Command {
@@ -382,6 +407,7 @@ impl State {
                 redirects: std::mem::take(&mut self.redirects),
                 method: false,
                 pipeline: self.pipeline,
+                escape_scope: context.escape_scope,
             });
         } else if (plain && self.invocation)
             || (required && self.words.is_empty() && self.nested.is_empty())
@@ -452,7 +478,7 @@ fn scan_list(
         }
         if s.stop_parsing {
             // The token is consumed by PowerShell, not passed in native argv.
-            context.unreadable_effects = true;
+            context.note_unreadable(true);
             let stop = lex::stop_parsing(input, at, skipped);
             let (start, end) = input.trim(at, stop);
             if start < end {
@@ -467,7 +493,7 @@ fn scan_list(
         }
         if let Some(q) = quote {
             if q == '"' && c == '$' {
-                context.unreadable_effects |= effects::unreadable_access(input.suffix(at + 1));
+                context.note_unreadable(effects::unreadable_access(input.suffix(at + 1)));
                 s.word_syntax.part.computed |= context.escape_arguments;
                 array_quote.1 = true;
             }
@@ -515,7 +541,7 @@ fn scan_list(
             continue;
         }
         if in_expression && at_boundary && c == '-' && effects::type_operator(input, at) {
-            context.unreadable_effects = true;
+            context.note_unreadable(true);
         }
         if matches!(c, '\'' | '"') {
             array_quote = (s.word.len(), false);
@@ -592,7 +618,7 @@ fn scan_list(
                 && lex::keyword_boundary(input.at(at + "#requires".len()))
             {
                 // A requires directive can import modules before commands run.
-                context.unreadable_effects = true;
+                context.note_unreadable(true);
             }
             if !matches!(s.clause, Clause::None | Clause::Member)
                 || s.previous_word_end() == Some(b',' as u16)
@@ -710,9 +736,11 @@ fn scan_list(
                     context.unreadable_effects |= match keyword {
                         // Definitions can replace the command that a later name resolves to.
                         "function" | "filter" | "workflow" | "configuration" => true,
-                        "using" => !effects::using_namespace(input, end),
                         _ => false,
                     };
+                    if keyword == "using" {
+                        context.note_unreadable(!effects::using_namespace(input, end));
+                    }
                     s.expression = matches!(keyword, "class" | "enum" | "break" | "continue");
                     s.clause = match keyword {
                         "using" | "break" | "continue" => Clause::Member,
@@ -723,6 +751,9 @@ fn scan_list(
                         "try" | "catch" => Clause::Try,
                         "switch" => Clause::Switch,
                         "class" | "enum" => Clause::Class,
+                        "function" | "filter" | "workflow" | "configuration" | "trap" => {
+                            Clause::Deferred
+                        }
                         _ => Clause::Block,
                     };
                     s.after = Clause::None;
@@ -749,7 +780,7 @@ fn scan_list(
             if assign {
                 s.finish_word(input, at)?;
             }
-            context.unreadable_effects |= effects::unreadable_write(&s.raw_words);
+            context.note_unreadable(effects::unreadable_write(&s.raw_words));
             s.words.clear();
             s.raw_words.clear();
             s.argument_syntax.clear();
@@ -787,7 +818,7 @@ fn scan_list(
             continue;
         }
         if c == '$' {
-            context.unreadable_effects |= effects::unreadable_access(input.suffix(at + 1));
+            context.note_unreadable(effects::unreadable_access(input.suffix(at + 1)));
             s.word_syntax.part.computed |= context.escape_arguments;
         }
         if context.escape_arguments && at_boundary && c == '@' && !matches!(next, '(' | '{') {
@@ -833,7 +864,10 @@ fn scan_list(
                     || (!s.started
                         && !s.invocation
                         && (s.words.is_empty()
-                            || matches!(s.clause, Clause::Block | Clause::Try)))))
+                            || matches!(
+                                s.clause,
+                                Clause::Block | Clause::Deferred | Clause::Try
+                            )))))
         {
             Some(at)
         } else {
@@ -846,7 +880,7 @@ fn scan_list(
             if open_char == '[' && !prior_indexable {
                 // Brackets in a type position can invoke .NET conversion or
                 // instantiate an attribute. Looking inside for commands is not enough.
-                context.unreadable_effects = true;
+                context.note_unreadable(true);
             }
             let method = s.member_chain_start.filter(|_| {
                 c == '('
@@ -894,7 +928,18 @@ fn scan_list(
             if !s.started && s.words.is_empty() && !s.invocation {
                 s.expression = true;
             }
-            let mut result = scan_list(
+            let parent_scope = context.escape_scope;
+            if context.escape_arguments && c == '{' {
+                if let Some(kind) = escape_folders::scope_kind(s.clause, s.invocation, &s.words) {
+                    context.escape_scope = context.scopes.len();
+                    context.scopes.push(escape_folders::Scope {
+                        parent: parent_scope,
+                        kind,
+                        opaque: false,
+                    });
+                }
+            }
+            let result = scan_list(
                 input,
                 opener + 1,
                 depth + 1,
@@ -902,7 +947,9 @@ fn scan_list(
                 Some(block_close),
                 nested_block,
                 skipped,
-            )?;
+            );
+            context.escape_scope = parent_scope;
+            let mut result = result?;
             s.nested.append(&mut result.commands);
             s.started = true;
             index = result.end + 1;
@@ -942,6 +989,7 @@ fn scan_list(
                     redirects: Vec::new(),
                     method: true,
                     pipeline: PipelineInput::None,
+                    escape_scope: context.escape_scope,
                 });
                 s.indexable = Indexable::Closed;
                 s.has_member_access = false;
