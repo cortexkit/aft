@@ -74,12 +74,12 @@ fn edit_dependency(ctx: &AppContext, root: &Path) {
         .expect("notify the Swift checker of a change outside the inspect scope");
 }
 
-fn assert_index_pending(reply: &Value, test: &Path) {
+fn assert_index_pending(reply: &Value) {
     assert_eq!(reply["inspect_terminal"], "partial", "{reply:#}");
     assert_eq!(reply["scope_files"], 1, "{reply:#}");
     assert_eq!(reply["complete"], false, "{reply:#}");
     assert!(reply["gaps"].as_array().unwrap().iter().any(|gap| {
-        gap["file"] == diagnostic_path(test)
+        gap["file"] == TEST_SOURCE
             && gap["cause"]["producer"] == "sourcekit-lsp"
             && gap["cause"]["reason"] == "analysis_progress_pending: the server has not completed analysis of its published reports; retry aft_inspect"
     }), "{reply:#}");
@@ -91,7 +91,7 @@ fn assert_index_pending(reply: &Value, test: &Path) {
         "{reply:#}"
     );
     assert!(
-        diagnostic_messages_for(reply, &diagnostic_path(test)).is_empty(),
+        diagnostic_messages_for(reply, TEST_SOURCE).is_empty(),
         "{reply:#}"
     );
 }
@@ -106,21 +106,20 @@ fn scoped_swift_diagnostics_wait_for_dependency_index() {
     let initial = inspect_test(&ctx);
     assert_eq!(initial["inspect_terminal"], "fresh", "{initial:#}");
     signal_progress(&ctx, &test, 1, 0);
-    assert_index_pending(&inspect_test(&ctx), &test);
     signal_progress(&ctx, &test, 2, 0);
     let indexed = inspect_test(&ctx);
     assert_eq!(indexed["inspect_terminal"], "fresh", "{indexed:#}");
     assert!(
-        diagnostic_messages_for(&indexed, &diagnostic_path(&test))
+        diagnostic_messages_for(&indexed, TEST_SOURCE)
             .iter()
             .any(|message| message == PRIVATE_ERROR),
         "{indexed:#}"
     );
 
     edit_dependency(&ctx, &root);
-    assert_index_pending(&inspect_test(&ctx), &test);
+    assert_index_pending(&inspect_test(&ctx));
     signal_progress(&ctx, &test, 1, 1);
-    assert_index_pending(&inspect_test(&ctx), &test);
+    assert_index_pending(&inspect_test(&ctx));
     signal_progress(&ctx, &test, 2, 1);
     let recovered = inspect_test(&ctx);
     assert_eq!(recovered["inspect_terminal"], "fresh", "{recovered:#}");
@@ -128,6 +127,9 @@ fn scoped_swift_diagnostics_wait_for_dependency_index() {
         recovered["summary"]["diagnostics"]["errors"], 0,
         "{recovered:#}"
     );
+
+    signal_progress(&ctx, &test, 1, 2);
+    assert_index_pending(&inspect_test(&ctx));
 }
 
 #[test]
