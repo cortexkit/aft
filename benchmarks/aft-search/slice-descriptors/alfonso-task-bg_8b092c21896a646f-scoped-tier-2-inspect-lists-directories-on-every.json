@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["scoped-inspect-entry-point-inventory"],
+  "note": "Scoped inspect reuses entry-point candidates from its project inventory. No changed path matches RANKING_FENCE_PREFIXES."
+}

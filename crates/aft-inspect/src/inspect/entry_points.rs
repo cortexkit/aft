@@ -130,10 +130,8 @@ pub(crate) fn resolve_entry_points(project_root: &Path) -> EntryPointSet {
     // (for example a private package.json or a virtual Cargo workspace). In
     // that case, keep the conventional fallback so liveness analysis never
     // starts from an empty root set solely because a manifest exists.
-    if !manifest_found || !entry_points.has_liveness_roots() {
-        collect_fallback_entry_points(&project_root, &mut entry_points);
-    }
-    collect_conventional_executable_root_entry_points(&project_root, &mut entry_points);
+    let use_fallback = !manifest_found || !entry_points.has_liveness_roots();
+    collect_implicit_entry_points(&project_root, use_fallback, &mut entry_points);
 
     entry_points
 }
@@ -154,7 +152,9 @@ pub(crate) fn collect_entry_point_manifests(project_root: &Path) -> Vec<PathBuf>
 fn collect_manifests(project_root: &Path, manifests: &mut ManifestPaths) {
     let paths = super::inventory::current(project_root)
         .map(|inventory| inventory.manifests.clone())
-        .unwrap_or_else(|| entry_point_walk_files(project_root));
+        .unwrap_or_else(|| {
+            uncached_entry_point_files_while(project_root, || true, is_entry_point_manifest)
+        });
     for path in paths {
         match path.file_name().and_then(|name| name.to_str()) {
             Some("Cargo.toml") => manifests.cargo_tomls.push(path),
@@ -171,15 +171,18 @@ fn collect_manifests(project_root: &Path, manifests: &mut ManifestPaths) {
 }
 
 fn entry_point_walk_files(project_root: &Path) -> Vec<PathBuf> {
-    uncached_entry_point_files_while(project_root, || true)
+    uncached_entry_point_files_while(project_root, || true, |_| true)
 }
 
 pub(super) fn uncached_entry_point_files_while(
     project_root: &Path,
     keep_walking: impl Fn() -> bool + Send + Sync + 'static,
+    keep_file: impl Fn(&Path) -> bool,
 ) -> Vec<PathBuf> {
     #[cfg(any(test, feature = "test-support"))]
     let _profile = super::walk_profile::Walk::start("entry_point_walk_files");
+    #[cfg(test)]
+    ENTRY_POINT_WALKS.with(|count| count.set(count.get() + 1));
     // Skip nested linked worktrees of this repository; the walk root itself
     // is always admitted (depth 0).
     let worktrees = crate::project_content::NestedWorktreeBoundary::for_root(project_root);
@@ -199,11 +202,17 @@ pub(super) fn uncached_entry_point_files_while(
             entry
                 .file_type()
                 .is_some_and(|file_type| file_type.is_file())
+                && keep_file(entry.path())
         })
         .map(|entry| entry.into_path())
         .collect::<Vec<_>>();
     files.sort();
     files
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static ENTRY_POINT_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn manifest_walk_builder(project_root: &Path) -> ignore::WalkBuilder {
@@ -713,23 +722,54 @@ fn collect_script_entry_points(
     }
 }
 
-fn collect_conventional_executable_root_entry_points(
+fn collect_implicit_entry_points(
     project_root: &Path,
+    use_fallback: bool,
     entry_points: &mut EntryPointSet,
 ) {
-    for path in entry_point_walk_files(project_root) {
-        if let Some(exports) = conventional_executable_root_exports(&path) {
-            entry_points.insert_executable_root_exports(&path, exports);
+    let inventory = super::inventory::current(project_root);
+    let walked;
+    let files = match inventory
+        .as_ref()
+        .and_then(|i| i.implicit_entry_points.as_deref())
+    {
+        Some(files) => files,
+        None => {
+            walked = uncached_entry_point_files_while(
+                project_root,
+                || true,
+                |file| {
+                    conventional_executable_root_exports(file).is_some()
+                        || (use_fallback
+                            && conventional_entry_point_kind(project_root, file).is_some())
+                },
+            );
+            &walked
+        }
+    };
+    for path in files {
+        if use_fallback {
+            if let Some(kind) = conventional_entry_point_kind(project_root, path) {
+                insert_resolved_entry_point(entry_points, path, kind);
+            }
+        }
+        if let Some(exports) = conventional_executable_root_exports(path) {
+            entry_points.insert_executable_root_exports(path, export_set(exports));
         }
     }
 }
 
-fn conventional_executable_root_exports(file: &Path) -> Option<BTreeSet<String>> {
+pub(super) fn is_implicit_entry_point(project_root: &Path, file: &Path) -> bool {
+    conventional_executable_root_exports(file).is_some()
+        || conventional_entry_point_kind(project_root, file).is_some()
+}
+
+fn conventional_executable_root_exports(file: &Path) -> Option<&'static [&'static str]> {
     if is_tool_config_file(file) {
-        return Some(export_set(TOOL_CONFIG_DEFAULT_EXPORTS));
+        return Some(TOOL_CONFIG_DEFAULT_EXPORTS);
     }
     if is_storybook_story_file(file) {
-        return Some(export_set(STORYBOOK_CSF_EXPORTS));
+        return Some(STORYBOOK_CSF_EXPORTS);
     }
     None
 }
@@ -918,18 +958,14 @@ fn is_relative_module(module_path: &str) -> bool {
         || module_path == ".."
 }
 
-fn collect_fallback_entry_points(project_root: &Path, entry_points: &mut EntryPointSet) {
-    for path in entry_point_walk_files(project_root) {
-        if let Some(kind) = conventional_entry_point_kind(project_root, &path) {
-            insert_resolved_entry_point(entry_points, &path, kind);
-        }
-    }
-}
-
 fn conventional_entry_point_kind(project_root: &Path, file: &Path) -> Option<EntryPointKind> {
     let relative = file.strip_prefix(project_root).unwrap_or(file);
-    let relative_display = relative.to_string_lossy().replace('\\', "/");
-    if relative_display.starts_with("bin/") || relative_display.contains("/bin/") {
+    if relative
+        .to_string_lossy()
+        .rsplit(['/', '\\'])
+        .skip(1)
+        .any(|component| component == "bin")
+    {
         return Some(EntryPointKind::LivenessRoot);
     }
 
