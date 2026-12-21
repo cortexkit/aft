@@ -255,6 +255,56 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
+    fn remote_admission_progress_placement_wait_ages_without_another_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let (registry, task_id, _) = fixture::persist_accepted_with_snapshot(
+            dir.path(),
+            dir.path().join("unused"),
+            "true",
+        );
+        let clock = fixture::PausedReattachClock::new(dir.path());
+        let task = registry.task(&task_id).unwrap();
+        {
+            let mut state = task.state.lock().unwrap();
+            let remote = state.metadata.remote.as_mut().unwrap();
+            remote.accepted = false;
+            remote.explicit_runon = true;
+        }
+        let mut sink = TaskSink::new(&registry, task).unwrap();
+        sink.admission_progress(
+            &Progress::new(
+                ProgressPhase::PlacementWait,
+                0,
+                Some("resuming after a Remote Builds restart".into()),
+            )
+            .unwrap(),
+        );
+        let status_note = || {
+            registry
+                .status(&task_id, "session", Some(dir.path()), None, 0)
+                .unwrap()
+                .remote_phase_note
+                .unwrap()
+        };
+        assert_eq!(
+            status_note(),
+            "The remote job is waiting for a free build host (0s so far): resuming after a Remote Builds restart."
+        );
+
+        clock.advance(Duration::from_secs(40 * 60));
+        let expected = "The remote job is waiting for a free build host (40m so far): resuming after a Remote Builds restart.";
+        assert_eq!(status_note(), expected);
+        assert_eq!(
+            registry
+                .runon_launch_state(&task_id, "session")
+                .unwrap()
+                .admission_note
+                .as_deref(),
+            Some(expected)
+        );
+    }
+
+    #[test]
     fn exec_remote_bash_queue_progress_writes_are_coalesced() {
         let dir = tempfile::tempdir().unwrap();
         let (registry, task_id, paths) = fixture::persist_accepted_with_snapshot(
