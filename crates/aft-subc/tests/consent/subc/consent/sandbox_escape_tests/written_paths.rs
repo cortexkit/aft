@@ -269,6 +269,44 @@ async fn sandbox_escape_refuses_powershell_function_operand_in_call_folder() {
     assert!(f.fake.calls("consent.request").is_empty());
 }
 
+#[tokio::test]
+async fn sandbox_escape_places_powershell_operands_before_opaque_effects() {
+    if !in_powershell_preflight_process(
+        "sandbox_escape_places_powershell_operands_before_opaque_effects",
+    ) {
+        return;
+    }
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = escape_argument_fixture();
+    for command in [
+        "Get-Content README.md; $env:MY_FLAG='1'",
+        "Get-Content README.md; $target.Location = 'public'",
+    ] {
+        let reply = escape_preflight_reply(
+            &f,
+            false,
+            json!({
+                "command": command,
+                "shell": "powershell",
+                "permissions_granted": [command],
+                "escape_sandbox": REASON,
+            }),
+        );
+        assert_eq!(
+            reply.data["code"],
+            aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE
+        );
+        assert_eq!(reply.data["sandbox_escape"]["command"], command);
+    }
+    let cases = [json!({
+        "command": "$target.Location = 'public'; Get-Content README.md",
+        "shell": "powershell",
+    })];
+    let mut mismatches = Vec::new();
+    expect_code(&f, &cases, "sandbox_escape_unavailable", &mut mismatches);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
 /// The PowerShell reader marks a colon after the drive, a quote in a native
 /// argument and every `dotnet` command as unreadable. They reach the card.
 #[tokio::test]

@@ -227,6 +227,32 @@ fn powershell_escape_child_location_changes_stay_in_the_child() {
     }
 }
 
+#[test]
+fn powershell_escape_places_operands_before_an_opaque_effect() {
+    let f = fixture();
+    for command in [
+        "Get-Content README.md; $env:MY_FLAG='1'",
+        "$env:MY_FLAG='1'; Get-Content README.md",
+        "Get-Content README.md; $target.Location = 'public'",
+    ] {
+        let report = powershell_report(&f, command);
+        assert!(!report.unplaced_relative, "{command}: {report:?}");
+        assert!(
+            names(&report.targets, &f.root.join("README.md")),
+            "{command}: {report:?}"
+        );
+    }
+    for command in [
+        "$target.Location = 'public'; Get-Content README.md",
+        "$env:MY_FLAG='1'; Set-Location $env:MY_FLAG; Get-Content README.md",
+        "while ($true) { Get-Content README.md; $target.Location = 'public' }",
+        "function f { Get-Content README.md }; f; $target.Location = 'public'",
+    ] {
+        let report = powershell_report(&f, command);
+        assert!(report.unplaced_relative, "{command}: {report:?}");
+    }
+}
+
 /// Bash keeps every folder a shell may be in after a change, including the
 /// one before a change that may fail, so only the ordering is checked here.
 #[cfg(unix)]
