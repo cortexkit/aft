@@ -1989,7 +1989,11 @@ impl LspClient {
             params,
             Some(write_budget.clone()),
         )?;
-        let result_value = request.wait_until(deadline, startup.map(Arc::as_ref))?;
+        let result_value = request.wait_until(
+            deadline,
+            startup.map(Arc::as_ref),
+            TimeoutLiveness::CheckSilence,
+        )?;
         let result: lsp_types::InitializeResult = serde_json::from_value(result_value.clone())?;
 
         // Capture diagnostic capabilities from the initialize response. We parse
@@ -3698,18 +3702,34 @@ pub(crate) struct PendingLspRequest {
     received_before_request: u64,
 }
 
+enum TimeoutLiveness {
+    CheckSilence,
+    AllowSilence,
+}
+
 impl PendingLspRequest {
     /// Wait up to `timeout` for the response. If the local deadline expires,
     /// remove the pending response handler and notify the server with
     /// `$/cancelRequest` so it can stop work.
     pub(crate) fn wait(self, timeout: Duration) -> Result<Value, LspError> {
-        self.wait_until(Instant::now() + timeout, None)
+        self.wait_until(
+            Instant::now() + timeout,
+            None,
+            TimeoutLiveness::CheckSilence,
+        )
+    }
+
+    /// Cancel at the deadline without treating a silent background task as a
+    /// failed connection. Later requests can still be sent to the server.
+    pub(crate) fn wait_for_background_work(self, deadline: Instant) -> Result<Value, LspError> {
+        self.wait_until(deadline, None, TimeoutLiveness::AllowSilence)
     }
 
     fn wait_until(
         self,
         deadline: Instant,
         startup: Option<&InitializeCancellation>,
+        liveness: TimeoutLiveness,
     ) -> Result<Value, LspError> {
         let response = loop {
             // Transport cancellation and caller abandonment both signal
@@ -3746,7 +3766,9 @@ impl PendingLspRequest {
                 self.remove_pending();
                 let notification =
                     Notification::new("$/cancelRequest", Some(json!({ "id": self.id })));
-                if !crate::executor::current_job_cancelled() {
+                if matches!(liveness, TimeoutLiveness::CheckSilence)
+                    && !crate::executor::current_job_cancelled()
+                {
                     self.writer
                         .mark_unresponsive_if_silent(self.received_before_request);
                 }

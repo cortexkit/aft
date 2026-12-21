@@ -27,9 +27,7 @@ impl SourceKitSync {
         SourceKitSyncReply {
             instance: self.instance,
             change: self.change,
-            result: self
-                .pending
-                .wait(deadline.saturating_duration_since(Instant::now())),
+            result: self.pending.wait_for_background_work(deadline),
         }
     }
 }

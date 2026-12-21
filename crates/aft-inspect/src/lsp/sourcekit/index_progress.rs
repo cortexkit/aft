@@ -117,7 +117,9 @@ impl IndexProgress {
             return Some(self.legacy_report_generation);
         }
         if self.progress.last_start == 0 {
-            return (self.latest_change == 0 || self.synchronization != Synchronization::Tried)
+            // Method-not-found does not waive the initial wait for progress
+            // after a Swift input changes.
+            return (self.latest_change == 0 || self.synchronization == Synchronization::NotTried)
                 .then_some(0);
         }
         // An older cycle's end can't cover an edit made after that cycle began.
