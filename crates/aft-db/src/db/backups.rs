@@ -28,8 +28,8 @@ pub fn list_session_backups(
                 path_hash, backup_path, kind, description, created_at, is_tombstone, restore_meta
          FROM backups WHERE harness = ?1 AND session_id = ?2 ORDER BY order_blob, id",
     )?;
-    stmt.query_map(params![harness, session_id], map_backup_row)?
-        .collect()
+    let rows = stmt.query_map(params![harness, session_id], map_backup_row)?;
+    rows.collect()
 }
 
 pub fn upsert_backup(conn: &Connection, row: &BackupRow) -> rusqlite::Result<()> {

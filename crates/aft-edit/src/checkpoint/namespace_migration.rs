@@ -8,11 +8,28 @@ pub(crate) fn session_dir(root: &Path, ns: &Namespace) -> PathBuf {
         .join(hash_session(&ns.session))
 }
 
-pub(crate) fn locked<T>(root: &Path, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn locked<T>(
+    root: &Path,
+    native: &Namespace,
+    run: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     let store = CheckpointStore::for_storage(root.to_owned());
     let _guard = store
         .acquire_mutation_lock()
         .map_err(|error| error.to_string())?;
+    let segments = BTreeSet::from([
+        native.segment.as_str(),
+        crate::backup::namespace::AGENT_SEGMENT,
+    ]);
+    let mut leases = Vec::new();
+    for segment in segments {
+        let parent = root.join(segment);
+        crate::backup::create_private_durable_dir(&parent).map_err(|error| error.to_string())?;
+        let lease = open_checkpoint_namespace_lock(&parent.join("checkpoints"))
+            .map_err(|error| error.to_string())?;
+        lease.try_lock().map_err(|error| error.to_string())?;
+        leases.push(lease);
+    }
     run()
 }
 

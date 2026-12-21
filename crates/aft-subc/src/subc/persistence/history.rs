@@ -39,6 +39,12 @@ fn enter(
     AgentHistory::enter(&ctx.storage_dir(), &db, route, &project, write)
 }
 
+pub(in crate::subc) fn observe_bind(identity: &RouteIdentity, ctx: &AppContext) {
+    if let Some(route) = head(identity) {
+        AgentHistory::observe_bind(&ctx.storage_dir(), &route);
+    }
+}
+
 pub(in crate::subc) fn bind(identity: &RouteIdentity, ctx: &AppContext) {
     if let Some(route) = head(identity) {
         if let Err(error) = enter(ctx, identity, &route, false) {
@@ -83,7 +89,7 @@ pub(in crate::subc) fn run<R>(
             return refuse(Response::error(
                 &request.id,
                 "undo_history_unavailable",
-                "Undo history is unavailable; try again.",
+                namespace::HISTORY_UNAVAILABLE,
             ));
         }
     };

@@ -1,6 +1,6 @@
 use super::{string, Namespace};
 use crate::backup::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub(crate) fn store(root: &Path, ns: &Namespace) -> BackupStore {
     let mut store = BackupStore::new();
@@ -41,7 +41,10 @@ pub(super) fn locked<T>(
         let stacks = acquire_inactive_session_leases(dir)
             .map_err(string)?
             .ok_or("backup stacks stayed busy")?;
-        held.push((gate, stacks));
+        // Keep admissions closed with the namespace and session gates, but
+        // close the files within the directory before moving it on Windows.
+        drop(stacks);
+        held.push(gate);
     }
     run()
 }
@@ -200,16 +203,14 @@ fn copied_entry(held: &[Saved], incoming: &BackupEntry) -> Result<Option<usize>,
 fn make_orders_unique(saved: &mut [Saved]) -> Result<(), String> {
     // Orders use nanoseconds followed by a counter. Distinct processes can
     // record in the same nanosecond; only disambiguate equal orders on a stack.
-    let mut used = BTreeSet::new();
     let mut previous = None;
     for item in saved {
         let mut order = item.entry.order;
         if let Some(previous) = previous {
-            while order <= previous || used.contains(&order) {
-                order = order.checked_add(1).ok_or("backup order exhausted")?;
+            if order <= previous {
+                order = previous.checked_add(1).ok_or("backup order exhausted")?;
             }
         }
-        used.insert(order);
         item.entry.order = order;
         previous = Some(order);
     }

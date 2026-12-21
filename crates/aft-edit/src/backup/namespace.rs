@@ -6,7 +6,9 @@ mod undo;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use rusqlite::Connection;
@@ -20,6 +22,10 @@ pub(crate) use undo::store as storage_for_namespace;
 pub const AGENT_SEGMENT: &str = "agent";
 pub const STALE_WRITER: &str =
     "This chat moved to another harness; undo history now lives with the current session.";
+pub const HISTORY_UNAVAILABLE: &str = "Undo history is unavailable; try again.";
+
+type Epochs = HashMap<(PathBuf, String), u64>;
+static ROUTE_EPOCHS: LazyLock<Mutex<Epochs>> = LazyLock::new(Mutex::default);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Namespace {
@@ -45,6 +51,22 @@ pub struct AgentHistory {
 }
 
 impl AgentHistory {
+    /// Record a binding immediately, without waiting for its queued storage job.
+    pub fn observe_bind(root: &Path, route: &HeadRoute<'_>) {
+        Self::newest_observed(root, route);
+    }
+
+    fn newest_observed(root: &Path, route: &HeadRoute<'_>) -> u64 {
+        let mut epochs = ROUTE_EPOCHS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let epoch = epochs
+            .entry((root.to_owned(), route.agent.to_owned()))
+            .or_default();
+        *epoch = (*epoch).max(route.epoch);
+        *epoch
+    }
+
     /// Keep the lease until every write (including undo's file restore and
     /// post-edit backup annotation) finishes. Higher epochs take the same
     /// lease before advancing the fence.
@@ -55,12 +77,16 @@ impl AgentHistory {
         project_key: &str,
         write: bool,
     ) -> Result<Self, EnterError> {
+        if write && route.epoch < Self::newest_observed(root, route) {
+            return Err(EnterError::Stale);
+        }
         let guard = Self::lock(root, route.agent).map_err(EnterError::Unavailable)?;
-        let newest = observe_epoch(db, route).map_err(EnterError::Unavailable)?;
-        migration::bind(root, db, route, project_key).map_err(EnterError::Unavailable)?;
+        let observed = Self::newest_observed(root, route);
+        let newest = observe_epoch(db, route.agent, observed).map_err(EnterError::Unavailable)?;
         if write && route.epoch < newest {
             return Err(EnterError::Stale);
         }
+        migration::bind(root, db, route, project_key).map_err(EnterError::Unavailable)?;
         Ok(guard)
     }
 
@@ -95,20 +121,20 @@ fn set_alias(conn: &Connection, native: &Namespace, agent: &str) -> Result<(), S
     state::set_harness_state(conn, AGENT_SEGMENT, &alias_key(native), agent, now()).map_err(string)
 }
 
-fn observe_epoch(db: &DbMutex, route: &HeadRoute<'_>) -> Result<u64, String> {
+fn observe_epoch(db: &DbMutex, agent: &str, observed: u64) -> Result<u64, String> {
     let conn = db.lock().map_err(string)?;
-    let key = format!("undo.epoch.{}", route.agent);
+    let key = format!("undo.epoch.{agent}");
     let newest = state::get_harness_state(&conn, AGENT_SEGMENT, &key)
         .map_err(string)?
         .map(|epoch| epoch.parse::<u64>())
         .transpose()
         .map_err(string)?;
-    if let Some(newest) = newest.filter(|epoch| *epoch >= route.epoch) {
+    if let Some(newest) = newest.filter(|epoch| *epoch >= observed) {
         return Ok(newest);
     }
-    state::set_harness_state(&conn, AGENT_SEGMENT, &key, &route.epoch.to_string(), now())
+    state::set_harness_state(&conn, AGENT_SEGMENT, &key, &observed.to_string(), now())
         .map_err(string)?;
-    Ok(route.epoch)
+    Ok(observed)
 }
 
 fn now() -> i64 {

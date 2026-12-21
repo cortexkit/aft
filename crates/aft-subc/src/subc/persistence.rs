@@ -20,6 +20,9 @@ pub(super) fn register_bound_scope(
     if identity.scope.is_none() || flow_read::is_head_read_route(identity) {
         return;
     }
+    if let Some(ctx) = executor.actor_context(&identity.root) {
+        history::observe_bind(identity, &ctx);
+    }
     let identity = identity.clone();
     let runtime = tokio::runtime::Handle::current();
     let consent_executor = Arc::clone(executor);
