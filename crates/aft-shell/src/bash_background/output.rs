@@ -1668,11 +1668,8 @@ mod tests {
             Some(101),
             &FilterRegistry::default(),
         );
-        let preview = cap_completion_output_with_marker(
-            &compressed.text,
-            "[full output: read task/stdout]",
-            false,
-        );
+        let marker = "[full output: read task/stdout]";
+        let preview = cap_completion_output_with_marker(&compressed.text, marker, false);
         assert!(preview.truncated);
         assert_eq!(preview.text.matches(" stdout ----").count(), 1);
         assert!(preview
@@ -1685,7 +1682,9 @@ mod tests {
         assert!(preview
             .text
             .contains("shared_budget_race_hover_hold_and_repeat_do_not_approve_an_extra_write"));
-        assert!(preview.text.contains(other_names.lines().last().unwrap()));
+        assert!(preview.text.lines().any(|line| line == marker));
+        assert!(preview.text.len() - marker.len() - 1 <= COMPLETION_FAILURE_PREVIEW_BYTES);
+        assert!(!preview.text.contains("...<truncated "));
         assert!(preview
             .text
             .contains("test result: FAILED. 2 passed; 46 failed; 2 ignored;"));
