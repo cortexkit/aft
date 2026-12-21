@@ -16,6 +16,7 @@ import { SocketClosedError } from "@cortexkit/subc-client";
 import { Effect } from "effect";
 import { AftRpc } from "../../src/rpc/contract.js";
 import {
+  __resetRegisteredRpcLocationsForTest,
   type AftRpcContext,
   indexProgressFromStatus,
   registerAftRpc,
@@ -168,7 +169,10 @@ async function settleEmits(): Promise<void> {
   await Promise.resolve();
 }
 
-afterEach(() => __resetRpcNotificationsForTest());
+afterEach(() => {
+  __resetRpcNotificationsForTest();
+  __resetRegisteredRpcLocationsForTest();
+});
 
 describe("registerAftRpc", () => {
   test("keeps cold status reads lazy and round-trips warm status", async () => {
@@ -328,7 +332,7 @@ describe("registerAftRpc", () => {
             return { channel: ch, epoch: ch };
           },
           async request(_route: unknown, rawBody: unknown) {
-            const body = rawBody as { name?: string };
+            const body = rawBody as { name?: string; arguments?: { session_id?: string } };
             if (body?.name === "status") {
               statusRequestCount += 1;
               if (failNextStatusRead) {
@@ -336,7 +340,7 @@ describe("registerAftRpc", () => {
                 throw new Error("transient status read failure");
               }
               return envelope({
-                ...statusSnapshot("ses_live"),
+                ...statusSnapshot(body.arguments?.session_id ?? "ses_live"),
                 cache_role: "main",
                 status_bar: { errors: generation, warnings: 2, todos: 3 },
               });
@@ -477,8 +481,11 @@ describe("registerAftRpc", () => {
         expect(host.clients.tui).toHaveLength(3);
 
         // Scenario 3: First status read after reconnect fails while the connection
-        // stays up -> a subsequent successful tool call on the same connection
-        // emits a fresh statusInvalidated so the footer does not stay stale/hidden.
+        // stays up, AND a second reader (e.g. sidebar or another session) reads
+        // status successfully before the next tool call. That sibling read must
+        // NOT cancel the footer's retry — the next successful tool call on the
+        // same connection still emits statusInvalidated so the failed footer
+        // gets fresh counts.
         failNextStatusRead = true;
         await expect(host.getStatus()({ sessionID: "ses_live" })).rejects.toThrow(
           "transient status read failure",
@@ -486,16 +493,32 @@ describe("registerAftRpc", () => {
         expect(statusRequestCount).toBe(2);
         expect(host.clients.tui).toHaveLength(3);
 
+        // Second reader (e.g. sidebar / another session) succeeds in between:
+        // first an uncached read for another session, then a cached hit for it.
+        const siblingOtherSession = await host.getStatus()({ sessionID: "ses_sidebar" });
+        expect(statusRequestCount).toBe(3);
+        expect(formatAftStatusSegment(coerceAftStatus(siblingOtherSession))).toBe("AFT E2 W2 | T3");
+        // Same-session sibling reader (e.g. sidebar in `ses_live`) also succeeds.
+        const siblingSameSession = await host.getStatus()({ sessionID: "ses_live" });
+        expect(statusRequestCount).toBe(4);
+        expect(formatAftStatusSegment(coerceAftStatus(siblingSameSession))).toBe("AFT E2 W2 | T3");
+        // Cached hit on `ses_live` must also not cancel the pending footer invalidation.
+        const siblingCached = await host.getStatus()({ sessionID: "ses_live" });
+        expect(statusRequestCount).toBe(4);
+        expect(formatAftStatusSegment(coerceAftStatus(siblingCached))).toBe("AFT E2 W2 | T3");
+        expect(host.clients.tui).toHaveLength(3);
+
+        // Next successful tool call emits statusInvalidated so the failed footer refreshes.
         await retainedFacade.toolCall("ses_live", "aft_zoom", {});
         await settleEmits();
         expect(host.clients.tui).toHaveLength(4);
         expect(host.clients.tui[3]).toEqual({ name: "statusInvalidated", payload: {} });
 
         const afterReconnect = await host.getStatus()({ sessionID: "ses_live" });
-        expect(statusRequestCount).toBe(3);
+        expect(statusRequestCount).toBe(4);
         expect(formatAftStatusSegment(coerceAftStatus(afterReconnect))).toBe("AFT E2 W2 | T3");
 
-        // A further successful call after status succeeded must not keep re-invalidating.
+        // A further successful call after the invalidation was sent must not keep re-invalidating.
         await retainedFacade.toolCall("ses_live", "aft_zoom", {});
         await settleEmits();
         expect(host.clients.tui).toHaveLength(4);
@@ -1096,7 +1119,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     }
   });
 
-  test("server-side plugin reload with mounted footer stops lifecycle and status events on the old Location lease while keeping a second Location live", async () => {
+  test("server-side plugin reload keeps the same footer mounted, clears old counts on cold replacement, restores fresh counts when it comes back, and isolates old lease from live second Location", async () => {
     const projectRootA = mkdtempSync(join(tmpdir(), "aft-reload-loc-a-"));
     const projectRootB = mkdtempSync(join(tmpdir(), "aft-reload-loc-b-"));
     const activationListeners = new Set<(root: string) => void>();
@@ -1107,13 +1130,15 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     >();
     const activeByRoot = new Map<string, AftProjectTransport>();
 
-    const makeBridgeForRoot = (root: string, errors: number) => {
+    const makeBridgeForRoot = (root: string, initialErrors: number) => {
       let cached: Record<string, unknown> | null = null;
+      let currentErrors = initialErrors;
       const listeners = new Set<(snapshot: Record<string, unknown>) => void>();
       statusListenersByRoot.set(root, listeners);
       const bridge: AftProjectTransport & {
         subscribeStatus(listener: (snapshot: Record<string, unknown>) => void): () => void;
         publish(snapshot: Record<string, unknown>): void;
+        setErrors(next: number): void;
       } = {
         getCwd: () => root,
         getCachedStatus: () => cached,
@@ -1125,10 +1150,11 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
           return {
             ...statusSnapshot(String(params?.session_id ?? "rpc")),
             cache_role: "main",
-            status_bar: { errors, warnings: 0, todos: 0 },
+            status_bar: { errors: currentErrors, warnings: 0, todos: 0 },
           };
         },
         async toolCall() {
+          cached = null;
           activeByRoot.set(root, bridge);
           for (const listener of activationListeners) listener(root);
           return { success: true, text: "ok" };
@@ -1142,6 +1168,10 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         publish(snapshot) {
           cached = snapshot;
           for (const listener of listeners) listener(snapshot);
+        },
+        setErrors(next: number) {
+          currentErrors = next;
+          cached = null;
         },
       };
       return bridge;
@@ -1184,6 +1214,104 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       },
     };
 
+    // Realistic Location RPC host: a single mounted TUI footer stays subscribed
+    // to this Location's RPC channel across a server-side plugin reload, and
+    // each `statusInvalidated` event triggers the footer's own `getStatus` fetch
+    // against whichever server registration is currently active.
+    const makeLocationHost = () => {
+      let currentGetStatus: GetStatus | undefined;
+      const subscribers = new Set<(event: RpcEvent) => void>();
+      const history: RpcEvent[] = [];
+      let registrations = 0;
+      let disposals = 0;
+      const context: AftRpcContext = {
+        rpc: {
+          register(definition, handlers) {
+            return Effect.sync(() => {
+              expect(definition).toBe(AftRpc);
+              registrations += 1;
+              let active = true;
+              const handler: GetStatus = (input, ctx) =>
+                Effect.runPromise(handlers.getStatus(input), { signal: ctx?.signal });
+              currentGetStatus = handler;
+              return {
+                events: {
+                  emit(name, payload) {
+                    return Effect.sync(() => {
+                      if (!active) return;
+                      const event = { name, payload };
+                      history.push(event);
+                      for (const subscriber of subscribers) subscriber(event);
+                    });
+                  },
+                },
+                dispose: Effect.sync(() => {
+                  active = false;
+                  disposals += 1;
+                  if (currentGetStatus === handler) currentGetStatus = undefined;
+                }),
+              };
+            });
+          },
+        },
+      };
+      return {
+        context,
+        history,
+        registrations: () => registrations,
+        disposals: () => disposals,
+        getStatus: (input: { sessionID?: string }) => {
+          if (!currentGetStatus) throw new Error("getStatus not registered");
+          return currentGetStatus(input);
+        },
+        subscribe(listener: (event: RpcEvent) => void) {
+          subscribers.add(listener);
+          return () => {
+            subscribers.delete(listener);
+          };
+        },
+      };
+    };
+
+    // Mount one persistent footer listener per Location (mirrors `useAftStatus`
+    // in `src/tui/v2.tsx`: initial fetch on mount, then automatic re-fetch on
+    // every matching `statusInvalidated` event with no manual reloads).
+    const mountPersistentFooter = (
+      host: ReturnType<typeof makeLocationHost>,
+      sessionID: string,
+    ) => {
+      let segment: string | null = null;
+      let fetches = 0;
+      let pending: Promise<void> = Promise.resolve();
+      const refresh = () => {
+        pending = pending.then(async () => {
+          fetches += 1;
+          const snapshot = await host.getStatus({ sessionID });
+          segment = formatAftStatusSegment(coerceAftStatus(snapshot));
+        });
+        return pending;
+      };
+      const unsubscribe = host.subscribe((event) => {
+        if (event.name !== "statusInvalidated") return;
+        const eventSession = event.payload.sessionID;
+        if (eventSession === undefined || eventSession === sessionID) {
+          void refresh();
+        }
+      });
+      return {
+        mount: () => refresh(),
+        settle: async () => {
+          await settleEmits();
+          await pending;
+          await settleEmits();
+          await pending;
+        },
+        segment: () => segment,
+        fetches: () => fetches,
+        unmount: () => unsubscribe(),
+      };
+    };
+
     const createPool = async () => sharedPool;
     const leaseOldA = await acquireBridge(
       projectRootA,
@@ -1196,59 +1324,35 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       { createPool },
     );
 
-    const hostOldA = hostHarness();
-    const hostB = hostHarness();
+    const hostA = makeLocationHost();
+    const hostB = makeLocationHost();
     const rpcOldA = await Effect.runPromise(
-      Effect.scoped(registerAftRpc(hostOldA.context, { directory: projectRootA }, leaseOldA)),
+      Effect.scoped(registerAftRpc(hostA.context, { directory: projectRootA }, leaseOldA)),
     );
     const rpcB = await Effect.runPromise(
       Effect.scoped(registerAftRpc(hostB.context, { directory: projectRootB }, leaseB)),
     );
 
-    // Track mounted-footer state for Location A across the server-side reload
-    // (initial fetch + re-fetch on statusInvalidated) and for sibling Location B.
-    const mountFooter = (host: ReturnType<typeof hostHarness>, sessionID: string) => {
-      let segment: string | null = null;
-      let cursor = 0;
-      const poll = async () => {
-        const snapshot = await host.getStatus()({ sessionID });
-        segment = formatAftStatusSegment(coerceAftStatus(snapshot));
-      };
-      const drainEvents = async () => {
-        if (host.clients.tui.length === cursor) return false;
-        const hadInvalidation = host.clients.tui
-          .slice(cursor)
-          .some((event) => event.name === "statusInvalidated");
-        cursor = host.clients.tui.length;
-        if (hadInvalidation) await poll();
-        return hadInvalidation;
-      };
-      return {
-        poll,
-        drainEvents,
-        segment: () => segment,
-      };
-    };
+    const footerA = mountPersistentFooter(hostA, "ses_a");
+    const footerB = mountPersistentFooter(hostB, "ses_b");
 
     let leaseNewA: AftTransportPool | null = null;
     let rpcNewA: Awaited<
       ReturnType<typeof Effect.runPromise<Awaited<ReturnType<typeof registerAftRpc>>>>
     > | null = null;
     try {
-      const footerOldA = mountFooter(hostOldA, "ses_a");
-      const footerB = mountFooter(hostB, "ses_b");
-      await footerOldA.poll();
-      await footerB.poll();
-      expect(footerOldA.segment()).toBeNull();
+      // Cold mount: both persistent footers start hidden.
+      await footerA.mount();
+      await footerB.mount();
+      expect(footerA.segment()).toBeNull();
       expect(footerB.segment()).toBeNull();
 
-      // Activate both Locations before reload.
+      // Activate both Locations before reload -> footers automatically render counts.
       await leaseOldA.getBridge(projectRootA).toolCall("ses_a", "aft_outline", {});
       await leaseB.getBridge(projectRootB).toolCall("ses_b", "aft_outline", {});
-      await settleEmits();
-      expect(await footerOldA.drainEvents()).toBe(true);
-      expect(await footerB.drainEvents()).toBe(true);
-      expect(footerOldA.segment()).toBe("AFT E1 W0 | T0");
+      await footerA.settle();
+      await footerB.settle();
+      expect(footerA.segment()).toBe("AFT E1 W0 | T0");
       expect(footerB.segment()).toBe("AFT E2 W0 | T0");
 
       const oldALeaseEvents: string[] = [];
@@ -1259,57 +1363,65 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         oldALeaseEvents.push(`evict:${r}`),
       );
 
-      // Server-side plugin reload for Location A: dispose old RPC + release old lease,
-      // then acquire a fresh lease and re-register RPC for Location A while B stays live.
+      // Server-side plugin reload for Location A while the SAME `footerA` stays mounted:
+      // dispose old RPC + release old lease, and have the replacement start COLD
+      // (bridge for root A not active yet).
       await rpcOldA.dispose();
       await releaseBridge(leaseOldA);
-      const oldAEventCountAfterDispose = hostOldA.clients.tui.length;
+      activeByRoot.delete(projectRootA);
+      bridgeA.setErrors(11);
 
       leaseNewA = await acquireBridge(
         projectRootA,
         { harness: "opencode", binaryPath: "/fixture/aft", poolOptions: {}, configOverrides: {} },
         { createPool },
       );
-      const hostNewA = hostHarness();
       rpcNewA = await Effect.runPromise(
-        Effect.scoped(registerAftRpc(hostNewA.context, { directory: projectRootA }, leaseNewA)),
+        Effect.scoped(registerAftRpc(hostA.context, { directory: projectRootA }, leaseNewA)),
       );
-      const footerNewA = mountFooter(hostNewA, "ses_a");
-      await footerNewA.poll();
-      expect(footerNewA.segment()).toBe("AFT E1 W0 | T0");
+      // Do NOT manually fetch on `footerA`: the reload registration itself must
+      // invalidate the mounted footer so it clears old counts (`E1`) -> `null`.
+      await footerA.settle();
+      expect(footerA.segment()).toBeNull();
+      // Sibling Location B stays untouched and keeps its live counts.
+      expect(footerB.segment()).toBe("AFT E2 W0 | T0");
 
-      // Fire lifecycle (eviction + activation) and status push events on both roots.
-      activeByRoot.delete(projectRootA);
-      for (const listener of evictionListeners) listener(projectRootA);
-      activeByRoot.set(projectRootA, bridgeA);
-      for (const listener of activationListeners) listener(projectRootA);
-      bridgeA.publish({
-        ...statusSnapshot("ses_a"),
-        cache_role: "main",
-        status_bar: { errors: 11, warnings: 0, todos: 0 },
-      });
-
+      // Now bring Location A back via a tool call on the new lease, and push
+      // updates on both roots. The SAME mounted `footerA` must automatically
+      // show the fresh counts (`E11`), `footerB` updates to `E22`, and the old
+      // Location A lease receives zero lifecycle or status events.
+      await leaseNewA.getBridge(projectRootA).toolCall("ses_a", "aft_outline", {});
       bridgeB.publish({
         ...statusSnapshot("ses_b"),
         cache_role: "main",
         status_bar: { errors: 22, warnings: 0, todos: 0 },
       });
-      await settleEmits();
+      await footerA.settle();
+      await footerB.settle();
 
-      // Old Location A lease & RPC must receive zero lifecycle or status events.
       expect(oldALeaseEvents).toEqual([]);
-      expect(hostOldA.clients.tui.length).toBe(oldAEventCountAfterDispose);
       expect(statusListenersByRoot.get(projectRootA)?.size).toBe(1);
-
-      // Reloaded Location A and untouched Location B both stay live and update their footers.
-      expect(await footerNewA.drainEvents()).toBe(true);
-      expect(footerNewA.segment()).toBe("AFT E11 W0 | T0");
-      expect(await footerB.drainEvents()).toBe(true);
+      expect(footerA.segment()).toBe("AFT E11 W0 | T0");
       expect(footerB.segment()).toBe("AFT E22 W0 | T0");
+
+      // Verify a subsequent eviction + re-activation on root A still never wakes
+      // the disposed old lease while continuing to drive the mounted footer.
+      activeByRoot.delete(projectRootA);
+      for (const listener of evictionListeners) listener(projectRootA);
+      await footerA.settle();
+      expect(footerA.segment()).toBeNull();
+      bridgeA.setErrors(15);
+      activeByRoot.set(projectRootA, bridgeA);
+      for (const listener of activationListeners) listener(projectRootA);
+      await footerA.settle();
+      expect(footerA.segment()).toBe("AFT E15 W0 | T0");
+      expect(oldALeaseEvents).toEqual([]);
 
       unsubOldALease?.();
       unsubOldAEvict?.();
     } finally {
+      footerA.unmount();
+      footerB.unmount();
       await rpcNewA?.dispose();
       if (leaseNewA) await releaseBridge(leaseNewA);
       await rpcOldA.dispose();

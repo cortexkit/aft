@@ -186,6 +186,23 @@ function taskSnapshot(reply: Record<string, unknown>, taskID: string, command: s
   throw new Error(`${command} did not return a task snapshot`);
 }
 
+// Track Locations that have already registered RPC in this server process.
+// On a server-side plugin reload for the same Location, a mounted TUI footer
+// keeps its existing `statusInvalidated` subscription across the swap; emitting
+// a one-shot invalidation on re-registration clears stale counts if the
+// replacement starts cold (and pulls fresh counts if it starts already warm)
+// without emitting spurious events on a cold initial boot.
+const registeredLocations = new Set<string>();
+
+/** Clear tracked registrations in tests so separate test cases sharing a path start clean. */
+export function __resetRegisteredRpcLocationsForTest(): void {
+  registeredLocations.clear();
+}
+
+function locationKey(location: AftRpcLocation): string {
+  return `${canonicalizeProjectRoot(location.directory)}\0${location.workspaceID ?? ""}`;
+}
+
 export function registerAftRpc(
   context: AftRpcContext,
   location: AftRpcLocation,
@@ -213,10 +230,12 @@ export function registerAftRpc(
     };
     const initialBridge = pool.getActiveBridgeForRoot(root);
     let rootState: "not_started" | "starting" | "ready" = resolveRootState(initialBridge);
-    // Track whether the most recent ready-state status read failed while the
-    // connection stayed up. If so, the next successful tool/command call on the
-    // same connection re-invalidates the footer so it does not stay hidden or
-    // stuck on stale counts until an unrelated push arrives.
+    // Track whether any ready-state status read failed while the connection
+    // stayed up. A subsequent successful `getStatus` from another reader
+    // (e.g. sidebar or another session) must NOT clear this flag: the failed
+    // reader itself still has no fresh counts until a Location-wide
+    // `statusInvalidated` arrives on the next successful tool/command call (or
+    // a lifecycle transition supersedes it).
     let statusReadNeedsRefresh = false;
 
     const emit = async (
@@ -349,7 +368,6 @@ export function registerAftRpc(
           const cached = bridge.getCachedStatus();
           const cachedSessionID = cached ? sessionFromSnapshot(cached) : undefined;
           if (cached && cachedSessionID === sessionID) {
-            statusReadNeedsRefresh = false;
             return Effect.succeed({ success: true, ...cached });
           }
           const requestToken = bridge.getStatusCacheToken ? bridge.getStatusCacheToken() : bridge;
@@ -357,10 +375,13 @@ export function registerAftRpc(
             try: (signal) =>
               bridge.send("status", { session_id: sessionID }, { abortSignal: signal }),
             catch: (error) => {
-              // If the status request failed (without being aborted by a newer
+              // If a status request failed (without being aborted by a newer
               // refresh) while this exact transport generation is still active
-              // and ready, mark the footer as needing a refresh on the next
-              // successful call.
+              // and ready, mark a pending refresh for the next successful tool
+              // call. Do NOT clear this on another reader's successful status
+              // read (e.g. sidebar or another session), because the failed
+              // reader itself still has no fresh counts until the next
+              // `statusInvalidated` event arrives.
               const isAbortError = error instanceof Error && error.name === "AbortError";
               const currentBridge = pool.getActiveBridgeForRoot(root);
               const currentToken = currentBridge
@@ -407,7 +428,6 @@ export function registerAftRpc(
                 );
               }
               if (response.success !== false) {
-                statusReadNeedsRefresh = false;
                 currentBridge.cacheStatusSnapshot(response, requestToken);
               } else {
                 statusReadNeedsRefresh = true;
@@ -646,6 +666,13 @@ export function registerAftRpc(
       },
     });
 
+    const locKey = locationKey(location);
+    const isReloadRegistration = registeredLocations.has(locKey);
+    registeredLocations.add(locKey);
+    if (isReloadRegistration) {
+      void emit("statusInvalidated", {}).catch(() => {});
+    }
+
     return {
       emitStatusInvalidated: (payload = {}) => emit("statusInvalidated", payload),
       emitShowStatusDialog: (payload = {}) => emit("showStatusDialog", payload),
@@ -654,6 +681,7 @@ export function registerAftRpc(
       async dispose() {
         if (disposed) return;
         disposed = true;
+        statusReadNeedsRefresh = false;
         removeNotificationSink();
         removeStatusChangeSink();
         unsubscribeActivations?.();
