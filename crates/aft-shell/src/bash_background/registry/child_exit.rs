@@ -1,6 +1,10 @@
 //! Child reaping, exit-marker finalization, and I/O handle release.
 
 use super::*;
+use crate::local_secret::scrub::PipeDrain;
+
+pub(super) const PIPE_DRAIN_EXPIRED: &str =
+    "Piped output may be incomplete: output drain deadline expired before EOF";
 
 /// Closes a finished task's pre-opened I/O handles: the pinned session, task,
 /// `io` and `control` directories plus the stdout, stderr, exit and
@@ -18,7 +22,7 @@ use super::*;
 /// path-based writes when the handles are gone.
 ///
 /// The handles are taken under the state lock and closed after it is released.
-pub(super) fn release_terminal_io_handles(task: &BgTask) -> bool {
+pub(in crate::bash_background) fn release_terminal_io_handles(task: &BgTask) -> bool {
     let (handles, runtime_released) = match task.lock_state() {
         Ok(mut state) if state.metadata.status.is_terminal() => {
             let runtime_released = matches!(
@@ -59,19 +63,23 @@ impl Drop for ReleaseIoHandlesOnExit<'_> {
     }
 }
 
-/// Reap an exited direct child handle, then clear the slot. The wrapper writes
-/// its exit marker as its final statement, so waiting after observing that
-/// marker should be brief. Waiting also makes Windows child handles on stdout
-/// and stderr close before finished-task cleanup tries to remove those files.
-/// Callers hold the task state mutex, which serializes this with `reap_child`.
+/// Reap an exited direct child. A marker can precede actual process exit, so
+/// leave a live handle for the watchdog rather than waiting under the state
+/// lock. Cleanup retains Windows output files until that handle is reaped.
 pub(super) fn reap_piped_child(child_slot: &mut Option<Child>) -> bool {
-    let Some(mut child) = child_slot.take() else {
+    let Some(child) = child_slot.as_mut() else {
         return false;
     };
     match child.try_wait() {
-        Ok(Some(_)) => true,
-        Ok(None) => child.wait().is_ok(),
-        Err(_) => false,
+        Ok(Some(_)) => {
+            *child_slot = None;
+            true
+        }
+        Ok(None) => false,
+        Err(_) => {
+            *child_slot = None;
+            false
+        }
     }
 }
 
@@ -132,8 +140,11 @@ impl BgTaskRegistry {
                         self.inner.child_polls.fetch_add(1, Ordering::Relaxed);
                         if let Ok(Some(status)) = child.try_wait() {
                             #[cfg(unix)]
-                            let sudo_refusal =
-                                crate::local_secret::sudo::finish_capture(child.id());
+                            let std::task::Poll::Ready(sudo_refusal) =
+                                crate::local_secret::sudo::poll_capture_drain(child.id())
+                            else {
+                                return;
+                            };
                             *child_slot = None;
                             #[cfg(unix)]
                             if let Some(refusal) = sudo_refusal {
@@ -357,9 +368,15 @@ impl BgTaskRegistry {
     ) -> Result<(), String> {
         // A marker only proves the leader exited. Its pipes may still carry
         // teardown output, and the final scrubber tail belongs in the reply.
-        if !self.inner.local_secret_masks.pipes_done(&task.task_id) {
-            return Ok(());
-        }
+        let pipe_gap = match self
+            .inner
+            .local_secret_masks
+            .poll_pipe_drain(&task.task_id, super::super::process::TERMINATE_GRACE)
+        {
+            PipeDrain::Pending => return Ok(()),
+            PipeDrain::Complete => None,
+            PipeDrain::Expired => Some(PIPE_DRAIN_EXPIRED),
+        };
         #[cfg(any(windows, test, feature = "test-support"))]
         let output_incomplete = match self.poll_windows_pty_output_drain(task)? {
             PtyOutputDrainPoll::Pending => return Ok(()),
@@ -368,6 +385,7 @@ impl BgTaskRegistry {
         };
         #[cfg(not(any(windows, test, feature = "test-support")))]
         let output_incomplete = self.pty_capture_gap(task);
+        let output_incomplete = pipe_gap.or(output_incomplete);
         // The PTY runtime leaves the task under the lock and is dropped after
         // it is released: dropping it closes the pseudoterminal, which on
         // Windows can wait for conhost, and that must not hold the state lock.
@@ -473,10 +491,8 @@ impl BgTaskRegistry {
             // A reader waiting out an in-flight kill can answer now.
             task.kill_settled.notify_all();
             match &mut state.runtime {
-                // Reap the exited direct child instead of dropping it, so it
-                // does not linger as a `<defunct>` zombie (issue #91). The
-                // wrapper writes the exit marker as its final act, so the
-                // child is already exiting and `wait()` returns immediately.
+                // Reap the exited child instead of dropping it and leaving a
+                // zombie. If it is still exiting, the watchdog will reap it.
                 TaskRuntime::Piped(child_slot) => {
                     if reap_piped_child(child_slot) {
                         state.child_exit_observed = true;

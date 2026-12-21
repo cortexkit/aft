@@ -35,7 +35,7 @@ pub enum ScrubError {
     Empty,
     /// Fewer than the P3 minimum.
     TooShort,
-    /// More than the local-value limit.
+    /// More than the applicable local masking limit.
     TooLong,
     /// A matcher's replacement text would spell an installed key (its own or
     /// another matcher's) in a form the scrubber recognises, so writing it
@@ -334,9 +334,21 @@ impl MatcherSet {
     /// Mask a local value, including short passwords. A placeholder that would
     /// itself reveal the value uses a safe separator instead.
     pub fn local(label: &str, value: &[u8]) -> Result<Self, ScrubError> {
+        Self::local_with_limit(label, value, crate::material::MAX_LOCAL_VALUE_LEN)
+    }
+
+    /// Mask a bounded wire representation whose encoding can be longer than
+    /// the original local value. The caller still limits the unencoded value.
+    pub fn local_with_limit(label: &str, value: &[u8], limit: usize) -> Result<Self, ScrubError> {
+        if value.is_empty() {
+            return Err(ScrubError::Empty);
+        }
+        if value.len() > limit {
+            return Err(ScrubError::TooLong);
+        }
         let mut matcher = Self {
             key: Zeroizing::new(value.to_vec()),
-            patterns: KeyPatterns::derive_local(value)?,
+            patterns: KeyPatterns::derive_nonempty(value)?,
             replacement: placeholder_for(label),
             local: true,
             local_fallback: false,

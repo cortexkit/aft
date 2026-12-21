@@ -21,7 +21,7 @@ mod wake_sessions;
 mod watch_delivery;
 use artifact_access::canonical_artifact_root;
 use child_exit::reap_piped_child;
-use child_exit::release_terminal_io_handles;
+pub(super) use child_exit::release_terminal_io_handles;
 use child_exit::terminal_metadata_from_marker;
 use child_exit::ReleaseIoHandlesOnExit;
 #[cfg(test)]
@@ -349,8 +349,9 @@ enum PtyOutputDrainPoll {
 const FIRST_GROUP_SAMPLE_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(all(test, unix))]
-static TERM_ONLY_KILL_TASKS: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
-    std::sync::OnceLock::new();
+pub(crate) static TERM_ONLY_KILL_TASKS: std::sync::OnceLock<
+    Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
 #[cfg(all(test, unix))]
 static KILL_SETTLEMENT_NOTICES: std::sync::OnceLock<
     Mutex<HashMap<String, crossbeam_channel::Sender<()>>>,

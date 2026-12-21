@@ -1,6 +1,7 @@
 //! Task termination, hard-kill deadlines, and root reclaim.
 
 use super::*;
+use crate::local_secret::scrub::PipeDrain;
 
 /// How long a reader that must answer with a settled status (`bash_status`,
 /// a second kill) waits for a kill already in flight on the same task: the
@@ -605,7 +606,15 @@ impl BgTaskRegistry {
                     if pty.output_drain.is_some() && !pty.was_killed.load(Ordering::SeqCst) && !resource_kill);
                 #[cfg(not(any(windows, test, feature = "test-support")))]
                 let needs_pty_drain = false;
-                if needs_pty_drain {
+                let needs_pipe_drain = !resource_kill
+                    && self
+                        .inner
+                        .local_secret_masks
+                        .poll_pipe_drain(&task.task_id, super::super::process::TERMINATE_GRACE)
+                        != PipeDrain::Complete;
+                if needs_pipe_drain {
+                    KillSignalPlan::DrainPipes(marker)
+                } else if needs_pty_drain {
                     #[cfg(any(windows, test, feature = "test-support"))]
                     {
                         KillSignalPlan::DrainPty
@@ -660,10 +669,9 @@ impl BgTaskRegistry {
                     match &mut state.runtime {
                         // Exit marker already present: the child finished on its
                         // own before this kill observed it. Reap it rather than
-                        // dropping the handle so it doesn't become a zombie
-                        // (issue #91). The active-kill branch below already
-                        // `wait()`s after signaling, so this is the only kill
-                        // path that needed the explicit reap.
+                        // dropping the handle so it doesn't become a zombie.
+                        // The active-kill branch reaps separately
+                        // after signaling.
                         TaskRuntime::Piped(child_slot) => {
                             if reap_piped_child(child_slot) {
                                 state.child_exit_observed = true;
@@ -781,6 +789,12 @@ impl BgTaskRegistry {
         );
         match plan {
             KillSignalPlan::Nothing => {}
+            KillSignalPlan::DrainPipes(marker) => {
+                self.inner
+                    .local_secret_masks
+                    .finish_pipe_drain(&task.task_id, super::super::process::TERMINATE_GRACE);
+                self.finalize_from_marker(&task, marker, None)?;
+            }
             #[cfg(any(windows, test, feature = "test-support"))]
             KillSignalPlan::DrainPty => {
                 #[cfg(windows)]
@@ -903,12 +917,10 @@ impl BgTaskRegistry {
                 let child_exit_observed = verified_kill::reap_within(&mut child);
                 #[cfg(unix)]
                 let sudo_refusal = child_pid.and_then(crate::local_secret::sudo::finish_capture);
-                self.inner
+                let pipe_drain = self
+                    .inner
                     .local_secret_masks
-                    .drain_pipes(&task.task_id, super::super::process::TERMINATE_GRACE);
-                while !self.inner.local_secret_masks.pipes_done(&task.task_id) {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                    .finish_pipe_drain(&task.task_id, super::super::process::TERMINATE_GRACE);
                 #[cfg(feature = "test-timing-hooks")]
                 if scope_diagnostic {
                     crate::slog_info!("scope diagnostic phase=child_reaped task={task_id} observed={child_exit_observed} natural_marker={natural_exit_before_signal:?} elapsed_ms={}", diagnostic_start.elapsed().as_millis());
@@ -957,6 +969,12 @@ impl BgTaskRegistry {
                         &scope_result,
                         coverage_note.as_deref(),
                     )
+                    .or_else(|| {
+                        (state.metadata.execution_mode.as_deref() == Some("host_sudo")
+                            && !child_exit_observed
+                            && matches!(state.runtime, TaskRuntime::Piped(Some(_))))
+                        .then(|| "Task outcome is unknown: sudo did not confirm exit.".to_owned())
+                    })
                     .filter(|_| scope_result.is_err() || natural_exit_before_signal.is_none());
                     if let Some(unconfirmed) = unconfirmed {
                         kill_state::mark_piped_kill_unconfirmed(
@@ -967,8 +985,13 @@ impl BgTaskRegistry {
                     } else if let Some(marker) =
                         natural_exit_before_signal.filter(|_| !resource_kill)
                     {
-                        state.metadata =
-                            terminal_metadata_from_marker(state.metadata.clone(), marker, None);
+                        let expired = pipe_drain == PipeDrain::Expired;
+                        state.metadata = terminal_metadata_from_marker(
+                            state.metadata.clone(),
+                            marker,
+                            expired.then(|| child_exit::PIPE_DRAIN_EXPIRED.to_owned()),
+                        );
+                        state.metadata.output_incomplete |= expired;
                     } else {
                         let marker_written = if let Some(handles) = state.io_handles.as_mut() {
                             match handles.write(TaskArtifact::Exit, b"killed") {

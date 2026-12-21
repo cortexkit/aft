@@ -117,6 +117,9 @@ impl BgTaskRegistry {
         emit_frame: bool,
         token_policy: CompletionTokenPolicy,
     ) -> Result<(), String> {
+        self.inner
+            .local_secret_masks
+            .retire_pipe_capture(&task.task_id);
         self.stop_secret_proxy(&task.task_id);
         #[cfg(target_os = "linux")]
         {

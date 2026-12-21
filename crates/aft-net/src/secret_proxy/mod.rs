@@ -297,7 +297,7 @@ impl State {
 
     fn matcher(&self, label: &str, value: &[u8]) -> Result<MatcherSet, ()> {
         if self.local.is_some() {
-            MatcherSet::local(label, value)
+            MatcherSet::local_with_limit(label, value, limits::BASIC_PAYLOAD_BYTES)
         } else {
             MatcherSet::new(label, value)
         }
@@ -324,13 +324,17 @@ impl State {
     }
 
     fn install(&self, label: &str, key: &[u8]) -> Result<(), ()> {
-        let maximum = if self.local.is_some() {
-            // Basic's payload includes the vault's at-most-128-byte username,
-            // a colon and the token, then expands all three as base64.
-            (limits::MATERIAL_BYTES + 129).div_ceil(3) * 4
-        } else {
-            limits::MATERIAL_BYTES
-        };
+        self.install_mask(label, key, limits::MATERIAL_BYTES)
+    }
+
+    fn install_basic_payload(&self, label: &str, payload: &[u8]) -> Result<(), ()> {
+        if self.local.is_none() {
+            return Err(());
+        }
+        self.install_mask(label, payload, limits::BASIC_PAYLOAD_BYTES)
+    }
+
+    fn install_mask(&self, label: &str, key: &[u8], maximum: usize) -> Result<(), ()> {
         if key.len() > maximum {
             return Err(());
         }

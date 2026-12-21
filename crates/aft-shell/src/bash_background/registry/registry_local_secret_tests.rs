@@ -80,6 +80,34 @@ fn wait_for_windows_confinement_file(
 }
 
 #[cfg(windows)]
+fn wait_for_windows_confinement_success(
+    registry: &BgTaskRegistry,
+    task_id: &str,
+    root: &Path,
+    case: &str,
+) -> BgTaskSnapshot {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // The wrapper can write its exit marker before AFT has read and masked all
+    // the output. Wait for the registry to publish the complete result.
+    loop {
+        let snapshot = registry
+            .status(task_id, "session", Some(root), Some(root), 8192)
+            .expect("confinement task is visible to status");
+        if snapshot.info.status.is_terminal() {
+            assert_eq!(snapshot.info.status, BgTaskStatus::Completed, "{case}: {snapshot:?}");
+            assert_eq!(snapshot.exit_code, Some(0), "{case}: {snapshot:?}");
+            return snapshot;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for registry completion\n{}",
+            windows_confinement_timeout_diagnostics(registry, task_id, case)
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(windows)]
 fn wait_for_windows_confinement_job_release(task: &BgTask, case: &str) {
     let job = task.local_secret_job.lock().unwrap();
     let (job, _) = task
@@ -214,10 +242,7 @@ fn local_proxy_windows_stdin_reading_cmd_receives_eof_after_release() {
         )
         .unwrap();
     let task = registry.task(&id).unwrap();
-    assert_eq!(
-        wait_for_windows_confinement_file(&task.paths.exit, &registry, &id, "stdin EOF").trim(),
-        "0"
-    );
+    wait_for_windows_confinement_success(&registry, &id, directory.path(), "stdin EOF");
     let output = std::fs::read_to_string(&task.paths.stdout).unwrap();
     assert!(output.contains("stdin-eof"), "{output}");
 }
@@ -261,12 +286,7 @@ fn local_secret_windows_piped_capture_scrubs_stdout_and_stderr() {
         )
         .unwrap();
     let task = registry.task(&id).unwrap();
-    assert_eq!(
-        wait_for_windows_confinement_file(&task.paths.exit, &registry, &id, "masked output").trim(),
-        "0"
-    );
-    let status = registry.status(&id, "session", Some(root), Some(root), 8192).unwrap();
-    assert!(status.info.status.is_terminal(), "{status:?}");
+    let status = wait_for_windows_confinement_success(&registry, &id, root, "masked output");
     let expected = secret_rules::scrub::placeholder_for(&label);
     assert_eq!(fs::read(&task.paths.stdout).unwrap(), expected);
     assert_eq!(fs::read(&task.paths.stderr).unwrap(), expected);
@@ -485,17 +505,8 @@ fn local_proxy_windows_all_tiers_receive_git_config_and_task_owned_runtime() {
         .unwrap();
         session.verify_session(pid, Program::Git).unwrap();
         fs::write(&release, "done").unwrap();
-        assert_eq!(
-            wait_for_windows_confinement_file(&task.paths.exit, &registry, &id, "git exit")
-                .trim(),
-            "0"
-        );
-        assert!(registry
-            .status(&id, "session", Some(dir.path()), Some(dir.path()), 8192)
-            .unwrap()
-            .info
-            .status
-            .is_terminal());
+        wait_for_windows_confinement_success(&registry, &id, dir.path(), "git exit");
+        wait_for_windows_confinement_job_release(&task, "git exit");
         assert!(!registry
             .inner
             .secret_proxies
@@ -503,7 +514,6 @@ fn local_proxy_windows_all_tiers_receive_git_config_and_task_owned_runtime() {
             .unwrap()
             .contains_key(&id));
         assert!(!bundle.exists());
-        wait_for_windows_confinement_job_release(&task, "git exit");
     }
 }
 
@@ -567,12 +577,7 @@ fn local_secret_off_preserves_windows_shell_launch() {
     );
     assert!(registry.local_secret_job(&task_id).is_none());
     fs::write(&release, "done").unwrap();
-    let paths = registry.task(&task_id).unwrap().paths.clone();
-    assert_eq!(
-        wait_for_windows_confinement_file(&paths.exit, &registry, &task_id, "feature off exit")
-            .trim(),
-        "0"
-    );
+    wait_for_windows_confinement_success(&registry, &task_id, dir.path(), "feature off exit");
 }
 
 #[cfg(windows)]
@@ -681,21 +686,7 @@ fn windows_confinement_first_child_inherits_call_job_for_all_supported_tiers() {
         let session = CallSession::with_job(identity, job.clone(), Program::Ssh).unwrap();
         session.verify_session(child_pid, Program::Ssh).unwrap();
         std::fs::write(&release, "done").unwrap();
-        let paths = registry.task(&task_id).unwrap().paths.clone();
-        assert_eq!(
-            wait_for_windows_confinement_file(&paths.exit, &registry, &task_id, &case).trim(),
-            "0"
-        );
-        let done = registry
-            .status(
-                &task_id,
-                "session",
-                Some(dir.path()),
-                Some(dir.path()),
-                8192,
-            )
-            .unwrap();
-        assert!(done.info.status.is_terminal(), "{done:?}");
+        wait_for_windows_confinement_success(&registry, &task_id, dir.path(), &case);
         assert!(
             !job.is_active(),
             "terminal task must revoke existing callers; {case}"
@@ -814,26 +805,7 @@ fn windows_confinement_terminal_revokes_existing_pipe_and_tcp_callers() {
     tcp_caller.recheck(&session, Program::Git).unwrap();
 
     fs::write(&release, "done").unwrap();
-    assert_eq!(
-        wait_for_windows_confinement_file(
-            &task.paths.exit,
-            &registry,
-            &task_id,
-            "terminal peer revocation"
-        )
-        .trim(),
-        "0"
-    );
-    let done = registry
-        .status(
-            &task_id,
-            "session",
-            Some(dir.path()),
-            Some(dir.path()),
-            8192,
-        )
-        .unwrap();
-    assert!(done.info.status.is_terminal(), "{done:?}");
+    wait_for_windows_confinement_success(&registry, &task_id, dir.path(), "terminal peer revocation");
     // Keep the same peer and connections alive, so refusal proves task
     // revocation rather than a dead process or a disconnected transport.
     assert!(peer.0.try_wait().unwrap().is_none());
