@@ -83,6 +83,35 @@ fn agent_history_undo_uses_agent_then_native_operation_order() {
 }
 
 #[test]
+fn agent_history_undo_protects_newer_native_edits_after_downgrade() {
+    let fixture = tempfile::tempdir().unwrap();
+    let storage = fixture.path().join("storage");
+    fs::create_dir(&storage).unwrap();
+    let db = db(&storage);
+    let route = route();
+    let session = &route.native.session;
+    let path = fixture.path().join("tracked.txt");
+    fs::write(&path, "original").unwrap();
+    let lease = AgentHistory::enter(&storage, &db, &route, Access::Write).unwrap();
+    lease.run(&route.native, false, || {
+        edit(&mut store(&storage), session, &path, "upgraded", "agent");
+    });
+    drop(lease);
+
+    // Without agent routing, the old binary writes to the native stack.
+    edit(&mut store(&storage), session, &path, "downgraded", "native");
+
+    let lease = AgentHistory::enter(&storage, &db, &route, Access::Write).unwrap();
+    lease.run(&route.native, false, || {
+        let mut store = store(&storage);
+        let error = store.restore_latest(session, &path).unwrap_err();
+        assert!(error.to_string().contains("changed outside AFT"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "native");
+        assert_eq!(store.history(session, &path).len(), 2);
+    });
+}
+
+#[test]
 fn agent_history_per_path_crosses_to_legacy_until_an_eviction() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();

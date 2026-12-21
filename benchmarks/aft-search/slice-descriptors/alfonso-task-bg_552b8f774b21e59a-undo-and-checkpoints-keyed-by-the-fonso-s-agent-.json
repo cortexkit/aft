@@ -4,5 +4,5 @@
   "kind": "harness",
   "fixtures": ["harness-goldens"],
   "slices": ["agent-undo-namespace"],
-  "note": "Scopes undo and checkpoints to the authenticated agent across harness switches; search behavior is unchanged."
+  "note": "Scopes undo and checkpoints, including code program edits, to the authenticated agent across harness switches; search behavior is unchanged."
 }

@@ -6,6 +6,13 @@ fn head(identity: &RouteIdentity) -> Option<HeadRoute<'_>> {
     if flow_read::is_head_read_route(identity) {
         return None;
     }
+    // A codemode run's stamp controls when the run ends. Attribute its
+    // edits to its owning head route rather than to that run stamp.
+    let identity = match identity.run_owner.as_deref() {
+        Some(owner) if owner.is_worker_run() => return None,
+        Some(owner) => &owner.owner_route,
+        None => identity,
+    };
     let stamp = identity.scope.as_ref()?;
     if !access_grants::alfonso(stamp) || stamp.kind != subc_protocol::scope::ScopeKind::Head {
         return None;
@@ -36,7 +43,7 @@ fn writes_history(command: &str) -> Option<bool> {
         | "inline_symbol" | "ast_replace" | "lsp_rename" | "edit" | "patch" | "delete" | "move"
         | "safety" | "ast_grep_replace" | "hashline" => Some(true),
         "undo_preview" | "edit_history" | "list_checkpoints" | "checkpoint_paths"
-        | "safety_purge_paths" => Some(false),
+        | "safety_purge_paths" | "status" => Some(false),
         _ => None,
     }
 }
@@ -64,7 +71,6 @@ fn is_unrelated(command: &str) -> bool {
             | "semantic_search"
             | "inspect"
             | "inspect_tier2_run"
-            | "status"
             | "conflicts"
             | "git_conflicts"
             | "ast_search"
@@ -254,7 +260,30 @@ mod tests {
             "undo_session_moved"
         );
         assert!(invoke_route(&new, "write").success);
-        let invoke = |command| {
+        let file = project.path().join("edit.txt");
+        std::fs::write(&file, "content").unwrap();
+        let mut checkpoints = crate::checkpoint::CheckpointStore::new();
+        checkpoints.set_storage_dir_for_harness(storage, Harness::Pi);
+        let create = serde_json::from_value(json!({
+            "id":"checkpoint", "command":"checkpoint", "session_id":"new",
+        }))
+        .unwrap();
+        assert!(
+            run(
+                &new,
+                &ctx,
+                create,
+                |request| {
+                    checkpoints
+                        .create_for_files(request.session(), "saved", vec![file])
+                        .unwrap();
+                    Response::success(request.id, json!({}))
+                },
+                |response| response,
+            )
+            .success
+        );
+        let mut invoke = |command| {
             let request =
                 serde_json::from_value(json!({"id":"call","command":command,"session_id":"old"}))
                     .unwrap();
@@ -262,7 +291,12 @@ mod tests {
                 &old,
                 &ctx,
                 request,
-                |request| Response::success(request.id, json!({})),
+                |request| {
+                    if command == "status" {
+                        assert_eq!(checkpoints.list(request.session()).unwrap().len(), 1);
+                    }
+                    Response::success(request.id, json!({}))
+                },
                 |refusal| refusal,
             )
         };
@@ -278,7 +312,7 @@ mod tests {
             assert!(!refusal.success);
             assert_eq!(refusal.data["code"], "undo_session_moved");
         }
-        for command in ["edit_history", "list_checkpoints"] {
+        for command in ["edit_history", "list_checkpoints", "status"] {
             assert!(invoke(command).success);
         }
         let request = serde_json::from_value(json!({
