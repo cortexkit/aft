@@ -147,6 +147,14 @@ pub fn copy(stores: &NativeStores, request: Request) -> Result<Done, Error> {
     let _leases = stores
         .lock_aliases(&[&source, &target])
         .map_err(Error::Unavailable)?;
+    let _native = stores
+        .lock_native_sessions(&[&from, &to])
+        .map_err(Error::Unavailable)?;
+    if stores.resolve(&from).map_err(Error::Unavailable)? != source
+        || stores.resolve(&to).map_err(Error::Unavailable)? != target
+    {
+        return Err(Error::Busy);
+    }
     if source == target {
         if source.segment != crate::backup::namespace::AGENT_SEGMENT {
             return Err(Error::Invalid(

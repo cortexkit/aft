@@ -377,7 +377,7 @@ impl BackupStore {
         session: &str,
         groups: &[(SnapshotGroup, Vec<PathBuf>)],
     ) -> Result<(), String> {
-        self.install_portable_undo_inner(session, groups, None)
+        self.install_portable_undo_inner(session, groups, None, None)
     }
 
     pub(crate) fn install_portable_undo_inner<P: Clone + Into<CopyPath>>(
@@ -385,6 +385,7 @@ impl BackupStore {
         session: &str,
         groups: &[(SnapshotGroup<P>, Vec<PathBuf>)],
         fence: Option<&CopyBackupFence>,
+        copied_from_agent: Option<&str>,
     ) -> Result<(), String> {
         let mut stacks: HashMap<PathBuf, Vec<BackupEntry>> = HashMap::new();
         for (group, paths) in groups {
@@ -432,6 +433,7 @@ impl BackupStore {
                         link_to: None,
                         hardlink_detached: false,
                         imported_guard: Some(guard),
+                        copied_from_agent: copied_from_agent.map(str::to_owned),
                     });
             }
         }
@@ -482,7 +484,7 @@ impl BackupStore {
     pub(crate) fn try_copy_backup_fence(
         &self,
         from: &str,
-        target: &Self,
+        target_store: &Self,
         to: &str,
     ) -> Result<Option<CopyBackupFence>, String> {
         let namespace = self
@@ -499,10 +501,10 @@ impl BackupStore {
         let source = self
             .session_dir(from)
             .ok_or("missing source backup store")?;
-        let target = target
+        let target = target_store
             .session_dir(to)
             .ok_or("missing target backup store")?;
-        if source == target {
+        if source == target && !std::ptr::eq(self, target_store) {
             return Err("source and target share a legacy backup store".into());
         }
         let mut fence = CopyBackupFence {
@@ -510,15 +512,14 @@ impl BackupStore {
             _sessions: Vec::new(),
             _namespace: namespace,
         };
-        let mut dirs = [source, target];
-        dirs.sort();
-        for dir in dirs {
+        for dir in BTreeSet::from([source, target]) {
             create_private_durable_dir(dir.parent().ok_or("invalid backup store")?)
                 .map_err(|error| error.to_string())?;
             let Some(gate) = session_gc_gate(&dir, false).map_err(|error| error.to_string())?
             else {
                 return Ok(None);
             };
+            namespace::refuse_pending_migration(&dir).map_err(|error| error.to_string())?;
             // Ordinary operations release the gate after admission but hold
             // their stack lease until they finish. Check those leases too.
             let Some(leases) =

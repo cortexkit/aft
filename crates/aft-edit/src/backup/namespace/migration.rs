@@ -1,4 +1,7 @@
-use super::{bound_agent, set_alias, string, undo, HeadRoute, Namespace};
+use super::{
+    bound_agent, durable_transaction, is_current, lock, set_alias, string, undo, HeadRoute,
+    Namespace,
+};
 use crate::backup::{create_private_durable_dir, hash_session};
 use crate::checkpoint::namespace_migration as checkpoints;
 use crate::db::{backups, DbMutex};
@@ -8,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::Instant;
 
 const VERSION: u32 = 1;
 
@@ -50,85 +53,145 @@ fn previous(live: &Path) -> PathBuf {
         .join(format!("previous-{hash}"))
 }
 
-pub(super) fn bind(
+pub(super) fn bind_before(
     root: &Path,
     db: &DbMutex,
     route: &HeadRoute<'_>,
     project_key: &str,
+    deadline: Instant,
+    max_depth: usize,
 ) -> Result<(), String> {
-    resume(root, db, route.agent)?;
+    check_deadline(deadline)?;
+    let staging_lock = journal(root, route.agent).with_extension("lock");
+    create_private_durable_dir(staging_lock.parent().expect("journal directory"))
+        .map_err(string)?;
+    let _job = crate::fs_lock::try_acquire_once(&staging_lock).map_err(string)?;
+    {
+        let _agent = lock(root, route.agent, true, deadline)?;
+        recover(root, db, route.agent, deadline)?;
+        check_current(db, route)?;
+    }
     if let Some(agent) = resolved(db, &route.native)? {
         return check_owner(&agent, route.agent);
     }
     let target = Namespace::agent(route.agent);
     let journal = journal(root, route.agent);
-    let source_dir = undo::directory(root, &route.native);
     let target_dir = undo::scoped_dir(root, &target);
-    with_legacy_stores(
-        root,
-        &route.native,
-        source_dir.clone(),
-        target_dir.clone(),
-        || {
-            if let Some(agent) = resolved(db, &route.native)? {
-                return check_owner(&agent, route.agent);
+    let staged_undo = staging(&target_dir);
+    let staged_checkpoints = staging(&checkpoints::session_dir(root, &target));
+    with_legacy_stores(root, &route.native, &target, deadline, |source_dir| {
+        check_deadline(deadline)?;
+        for dir in [
+            &source_dir,
+            &target_dir,
+            &checkpoints::session_dir(root, &route.native),
+            &checkpoints::session_dir(root, &target),
+        ] {
+            if pending(dir).map_err(string)? {
+                return Err("another undo migration owns this history directory".into());
             }
-            let rows = {
-                let conn = db.lock().map_err(string)?;
-                backups::list_session_backups(&conn, &route.native.segment, &route.native.session)
-                    .map_err(string)?
-            };
-            if rows.is_empty()
-                && !source_dir.try_exists().map_err(string)?
-                && !checkpoints::session_dir(root, &route.native)
-                    .try_exists()
-                    .map_err(string)?
-            {
-                let conn = db.lock().map_err(string)?;
-                return set_alias(&conn, &route.native, route.agent);
-            }
-            remove_tree(&journal)?;
-            create_private_durable_dir(&journal).map_err(string)?;
-            // Stage each store beside its final directory so publication is an
-            // atomic rename even when the stores live on different filesystems.
-            let staged_undo = staging(&target_dir);
-            let staged_checkpoints = staging(&checkpoints::session_dir(root, &target));
-            remove_tree(&staged_undo)?;
-            remove_tree(&staged_checkpoints)?;
-            let renamed = checkpoints::stage(root, &route.native, &target, &staged_checkpoints)?;
-            let target_rows = {
-                let conn = db.lock().map_err(string)?;
-                backups::list_session_backups(&conn, &target.segment, &target.session)
-                    .map_err(string)?
-            };
-            let undo = undo::stage(
-                root,
-                [&route.native, &target],
-                [rows, target_rows],
-                &staged_undo,
-                &renamed,
-                project_key,
-            )?;
-            let plan = Plan {
-                version: VERSION,
-                native: route.native.clone(),
-                agent: route.agent.to_owned(),
-                unscoped: source_dir != undo::scoped_dir(root, &route.native),
-                undo,
-                checkpoints: staged_checkpoints.is_dir(),
-                renamed,
-            };
-            let bytes = serde_json::to_vec(&plan).map_err(string)?;
-            durability::atomic_write(
-                &journal.join("plan.json"),
-                &bytes,
-                AtomicWriteDurability::FileAndDirectory,
-            )
-            .map_err(string)?;
+        }
+        if let Some(agent) = resolved(db, &route.native)? {
+            return check_owner(&agent, route.agent);
+        }
+        let rows = {
+            let conn = db.lock().map_err(string)?;
+            backups::list_session_backups(&conn, &route.native.segment, &route.native.session)
+                .map_err(string)?
+        };
+        if rows.is_empty()
+            && !source_dir.try_exists().map_err(string)?
+            && !checkpoints::session_dir(root, &route.native)
+                .try_exists()
+                .map_err(string)?
+        {
+            let _agent = lock(root, route.agent, true, Instant::now())?;
+            let _publish = undo::publish_gate(root)?;
+            check_current(db, route)?;
+            let conn = db.lock().map_err(string)?;
+            return durable_transaction(&conn, |tx| set_alias(tx, &route.native, route.agent));
+        }
+        create_private_durable_dir(&journal).map_err(string)?;
+        // Stage each store beside its final directory so publication is an
+        // atomic rename even when the stores live on different filesystems.
+        let renamed =
+            checkpoints::stage(root, &route.native, &target, &staged_checkpoints, deadline)?;
+        let target_rows = {
+            let conn = db.lock().map_err(string)?;
+            backups::list_session_backups(&conn, &target.segment, &target.session)
+                .map_err(string)?
+        };
+        let undo = undo::stage(
+            root,
+            [&route.native, &target],
+            [rows, target_rows],
+            &staged_undo,
+            &renamed,
+            project_key,
+            (deadline, max_depth),
+        )?;
+        let plan = Plan {
+            version: VERSION,
+            native: route.native.clone(),
+            agent: route.agent.to_owned(),
+            unscoped: source_dir != undo::scoped_dir(root, &route.native),
+            undo,
+            checkpoints: staged_checkpoints.is_dir(),
+            renamed,
+        };
+        check_deadline(deadline)?;
+        let _agent = lock(root, route.agent, true, Instant::now())?;
+        let publish = undo::publish_gate(root)?;
+        check_current(db, route)?;
+        let bytes = serde_json::to_vec(&plan).map_err(string)?;
+        durability::atomic_write(
+            &journal.join("plan.json"),
+            &bytes,
+            AtomicWriteDurability::FileAndDirectory,
+        )
+        .map_err(string)?;
+        let result = (|| {
+            plan.reserve(root)?;
             step("prepared")?;
-            finish(root, db, &journal, &plan)
-        },
-    )
+            publish_and_commit(root, db, &plan)
+        })();
+        drop(publish);
+        if let Err(error) = result {
+            #[cfg(test)]
+            if error.starts_with("interrupted after ") {
+                return Err(error);
+            }
+            finish_recovery(root, db, &journal, &plan)?;
+            return Err(error);
+        }
+        cleanup_committed(root, db, &journal, &plan)
+    })
+    .inspect_err(|error| {
+        // A stage without a prepared plan never became visible as live data.
+        if matches!(journal.join("plan.json").try_exists(), Ok(false)) {
+            let _ = remove_tree(&staged_undo);
+            let _ = remove_tree(&staged_checkpoints);
+            let _ = remove_tree(&journal);
+        }
+        crate::slog_warn!("could not migrate undo history: {error}");
+    })
+}
+
+pub(super) fn check_deadline(deadline: Instant) -> Result<(), String> {
+    if Instant::now() >= deadline {
+        Err("undo migration deadline reached".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn check_current(db: &DbMutex, route: &HeadRoute<'_>) -> Result<(), String> {
+    let conn = db.lock().map_err(string)?;
+    if is_current(&conn, route)? {
+        Ok(())
+    } else {
+        Err("undo migration route is no longer current".into())
+    }
 }
 
 fn check_owner(bound: &str, agent: &str) -> Result<(), String> {
@@ -144,11 +207,17 @@ fn resolved(db: &DbMutex, native: &Namespace) -> Result<Option<String>, String> 
     bound_agent(&conn, native)
 }
 
-pub(super) fn resume(root: &Path, db: &DbMutex, agent: &str) -> Result<(), String> {
+fn recover(root: &Path, db: &DbMutex, agent: &str, deadline: Instant) -> Result<(), String> {
     let journal = journal(root, agent);
+    remove_tree(&journal.with_extension("cleaned"))?;
     let bytes = match fs::read(journal.join("plan.json")) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let target = Namespace::agent(agent);
+            remove_tree(&staging(&undo::scoped_dir(root, &target)))?;
+            remove_tree(&staging(&checkpoints::session_dir(root, &target)))?;
+            return remove_journal(&journal);
+        }
         Err(error) => return Err(string(error)),
     };
     let plan: Plan = serde_json::from_slice(&bytes).map_err(string)?;
@@ -160,28 +229,22 @@ pub(super) fn resume(root: &Path, db: &DbMutex, agent: &str) -> Result<(), Strin
         return Err("unrecognized undo migration journal".into());
     }
     let target = Namespace::agent(agent);
-    with_legacy_stores(
-        root,
-        &plan.native,
-        plan.source_dir(root),
-        undo::scoped_dir(root, &target),
-        || finish(root, db, &journal, &plan),
-    )
+    with_legacy_stores(root, &plan.native, &target, deadline, |_| {
+        finish_recovery(root, db, &journal, &plan)
+    })
 }
 
 fn with_legacy_stores<T>(
     root: &Path,
     native: &Namespace,
-    source: PathBuf,
-    target: PathBuf,
-    run: impl FnOnce() -> Result<T, String>,
+    target: &Namespace,
+    deadline: Instant,
+    run: impl FnOnce(PathBuf) -> Result<T, String>,
 ) -> Result<T, String> {
-    let dir = root.join(super::AGENT_SEGMENT).join(".history-locks");
-    let key = hash_session(&format!("{}:{}", native.segment, native.session));
-    let _native =
-        crate::fs_lock::try_acquire(&dir.join(format!("native-{key}")), Duration::from_secs(5))
-            .map_err(string)?;
-    checkpoints::locked(root, native, || undo::locked(root, &[source, target], run))
+    let _native = super::lock_native(root, native, deadline)?;
+    checkpoints::locked(root, native, deadline, || {
+        undo::locked(root, native, target, deadline, run)
+    })
 }
 
 impl Plan {
@@ -193,34 +256,82 @@ impl Plan {
             undo::scoped_dir(root, &self.native)
         }
     }
+
+    fn fenced_dirs(&self, root: &Path) -> BTreeSet<PathBuf> {
+        let target = Namespace::agent(&self.agent);
+        BTreeSet::from([
+            self.source_dir(root),
+            undo::scoped_dir(root, &self.native),
+            undo::scoped_dir(root, &target),
+            checkpoints::session_dir(root, &self.native),
+            checkpoints::session_dir(root, &target),
+        ])
+    }
+
+    fn reserve(&self, root: &Path) -> Result<(), String> {
+        for dir in self.fenced_dirs(root) {
+            create_private_durable_dir(dir.parent().expect("history parent")).map_err(string)?;
+            durability::atomic_write(
+                &reservation(&dir),
+                self.agent.as_bytes(),
+                AtomicWriteDurability::FileAndDirectory,
+            )
+            .map_err(string)?;
+        }
+        Ok(())
+    }
+
+    fn release(&self, root: &Path) -> Result<(), String> {
+        for dir in self.fenced_dirs(root) {
+            let path = reservation(&dir);
+            match fs::remove_file(&path) {
+                Ok(()) => durability::sync_dir(path.parent().expect("reservation parent"))
+                    .map_err(string)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(string(error)),
+            }
+        }
+        Ok(())
+    }
 }
 
-fn finish(root: &Path, db: &DbMutex, journal: &Path, plan: &Plan) -> Result<(), String> {
+fn reservation(dir: &Path) -> PathBuf {
+    let hash = dir
+        .file_name()
+        .expect("history session hash")
+        .to_string_lossy();
+    dir.with_file_name(format!(".history-reserved-{hash}"))
+}
+
+pub(in crate::backup) fn pending(dir: &Path) -> std::io::Result<bool> {
+    reservation(dir).try_exists()
+}
+
+fn publish_and_commit(root: &Path, db: &DbMutex, plan: &Plan) -> Result<(), String> {
     let target = Namespace::agent(&plan.agent);
     let target_undo = undo::scoped_dir(root, &target);
     let target_checkpoints = checkpoints::session_dir(root, &target);
-    let bound = resolved(db, &plan.native)?;
-    if let Some(bound) = bound {
-        check_owner(&bound, &plan.agent)?;
-    } else {
-        if plan.undo.is_some() {
-            publish(
-                &undo::stage_dir(&staging(&target_undo), &target),
-                &target_undo,
-                &previous(&target_undo),
-            )?;
-        }
-        step("undo published")?;
-        if plan.checkpoints {
-            publish(
-                &staging(&target_checkpoints),
-                &target_checkpoints,
-                &previous(&target_checkpoints),
-            )?;
-        }
-        step("checkpoints published")?;
-        let conn = db.lock().map_err(string)?;
-        let tx = conn.unchecked_transaction().map_err(string)?;
+    if resolved(db, &plan.native)?.is_some() {
+        return Err("native session became bound during undo migration".into());
+    }
+    if plan.undo.is_some() {
+        publish(
+            &undo::stage_dir(&staging(&target_undo), &target),
+            &target_undo,
+            &previous(&target_undo),
+        )?;
+    }
+    step("undo published")?;
+    if plan.checkpoints {
+        publish(
+            &staging(&target_checkpoints),
+            &target_checkpoints,
+            &previous(&target_checkpoints),
+        )?;
+    }
+    step("checkpoints published")?;
+    let conn = db.lock().map_err(string)?;
+    durable_transaction(&conn, |tx| {
         if let Some(rows) = &plan.undo {
             tx.execute(
                 "DELETE FROM backups WHERE harness = ?1 AND session_id = ?2",
@@ -228,7 +339,7 @@ fn finish(root: &Path, db: &DbMutex, journal: &Path, plan: &Plan) -> Result<(), 
             )
             .map_err(string)?;
             for row in rows {
-                backups::insert_backup(&tx, row).map_err(string)?;
+                backups::insert_backup(tx, row).map_err(string)?;
             }
         }
         tx.execute(
@@ -236,17 +347,75 @@ fn finish(root: &Path, db: &DbMutex, journal: &Path, plan: &Plan) -> Result<(), 
             params![plan.native.segment, plan.native.session],
         )
         .map_err(string)?;
-        set_alias(&tx, &plan.native, &plan.agent)?;
-        tx.commit().map_err(string)?;
-        step("committed")?;
+        set_alias(tx, &plan.native, &plan.agent)?;
+        #[cfg(test)]
+        tests::observe_commit(tx)?;
+        Ok(())
+    })?;
+    step("committed")?;
+    Ok(())
+}
+
+fn finish_recovery(root: &Path, db: &DbMutex, journal: &Path, plan: &Plan) -> Result<(), String> {
+    if let Some(owner) = resolved(db, &plan.native)? {
+        check_owner(&owner, &plan.agent)?;
+        return cleanup_committed(root, db, journal, plan);
     }
-    // The alias is the commit marker. If cleanup was interrupted, only unlink
-    // the superseded source and staging trees; never publish the plan again.
-    remove_tree(&plan.source_dir(root))?;
-    remove_tree(&checkpoints::session_dir(root, &plan.native))?;
-    remove_tree(&previous(&target_undo))?;
-    remove_tree(&previous(&target_checkpoints))?;
-    remove_tree(&staging(&target_undo))?;
+    let target = Namespace::agent(&plan.agent);
+    let undo = undo::scoped_dir(root, &target);
+    let checkpoints = checkpoints::session_dir(root, &target);
+    let rolled_back = journal.join("rolled-back");
+    if !rolled_back.try_exists().map_err(string)? {
+        let _publish = undo::publish_gate(root)?;
+        if plan.undo.is_some() {
+            rollback(&undo::stage_dir(&staging(&undo), &target), &undo)?;
+        }
+        if plan.checkpoints {
+            rollback(&staging(&checkpoints), &checkpoints)?;
+        }
+        durability::atomic_write(&rolled_back, b"", AtomicWriteDurability::FileAndDirectory)
+            .map_err(string)?;
+    }
+    remove_tree(&staging(&undo))?;
+    remove_tree(&staging(&checkpoints))?;
+    plan.release(root)?;
+    remove_journal(journal)
+}
+
+fn rollback(staged: &Path, live: &Path) -> Result<(), String> {
+    let previous = previous(live);
+    // Move the uncommitted generation back to its staging path first. That
+    // path is the replay marker if a crash interrupts restoring the old one.
+    if !staged.try_exists().map_err(string)? && live.try_exists().map_err(string)? {
+        rename(live, staged)?;
+    }
+    if previous.try_exists().map_err(string)? {
+        rename(&previous, live)?;
+    }
+    Ok(())
+}
+
+fn cleanup_committed(
+    root: &Path,
+    _db: &DbMutex,
+    journal: &Path,
+    plan: &Plan,
+) -> Result<(), String> {
+    let target = Namespace::agent(&plan.agent);
+    let target_undo = undo::scoped_dir(root, &target);
+    let target_checkpoints = checkpoints::session_dir(root, &target);
+    let cleaned = journal.join("cleaned");
+    if !cleaned.try_exists().map_err(string)? {
+        remove_tree(&plan.source_dir(root))?;
+        remove_tree(&checkpoints::session_dir(root, &plan.native))?;
+        #[cfg(test)]
+        tests::simulate_power_loss_after_source_deletes(_db, plan)?;
+        remove_tree(&previous(&target_undo))?;
+        remove_tree(&previous(&target_checkpoints))?;
+        remove_tree(&staging(&target_undo))?;
+        durability::atomic_write(&cleaned, b"", AtomicWriteDurability::FileAndDirectory)
+            .map_err(string)?;
+    }
     for (old, new) in &plan.renamed {
         crate::slog_info!(
             "migrated checkpoint {:?} as {:?} from session {:?}",
@@ -255,7 +424,17 @@ fn finish(root: &Path, db: &DbMutex, journal: &Path, plan: &Plan) -> Result<(), 
             plan.native.session
         );
     }
-    remove_tree(journal)
+    plan.release(root)?;
+    remove_journal(journal)
+}
+
+fn remove_journal(journal: &Path) -> Result<(), String> {
+    if journal.try_exists().map_err(string)? {
+        let cleaned = journal.with_extension("cleaned");
+        rename(journal, &cleaned)?;
+        remove_tree(&cleaned)?;
+    }
+    Ok(())
 }
 
 fn publish(staged: &Path, live: &Path, previous: &Path) -> Result<(), String> {
@@ -272,8 +451,8 @@ fn publish(staged: &Path, live: &Path, previous: &Path) -> Result<(), String> {
             step("previous history parked")?;
         }
         rename(staged, live)?;
-    } else if !live.is_dir() {
-        return Err("prepared and published history both missing".into());
+    } else {
+        return Err("prepared history is missing".into());
     }
     // A restart can observe a rename whose directory sync did not finish.
     durability::sync_dir(parent).map_err(string)?;

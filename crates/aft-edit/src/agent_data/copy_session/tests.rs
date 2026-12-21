@@ -183,7 +183,8 @@ fn copy_keyless_root_restores_history_after_same_key_was_refused() {
 
 #[test]
 fn agent_history_copy_before_bind_does_not_duplicate_undo_or_checkpoint() {
-    use crate::backup::namespace::{with_agent_request, AgentHistory, HeadRoute, Namespace};
+    use crate::backup::namespace::{AgentHistory, HeadRoute, Namespace};
+    use std::time::{Duration, Instant};
 
     let mut f = Fixture::new();
     let root = &f.stores.storage_root;
@@ -195,17 +196,34 @@ fn agent_history_copy_before_bind_does_not_duplicate_undo_or_checkpoint() {
     let old = HeadRoute {
         native: Namespace::native(&Harness::Pi, "source"),
         agent: "head-id",
+        owner: "owner".into(),
+        scope_ref: "scope",
         epoch: 1,
     };
     let new = HeadRoute {
         native: Namespace::native(&Harness::Runner, "target"),
         agent: "head-id",
+        owner: "owner".into(),
+        scope_ref: "scope",
         epoch: 2,
     };
     let path = f.root.join("edit.txt");
+    let bind = |route| {
+        AgentHistory::register(root, &db, route, || Ok(())).unwrap();
+        AgentHistory::migrate(
+            root,
+            &db,
+            route,
+            "project",
+            Instant::now() + Duration::from_secs(10),
+            20,
+        )
+        .unwrap();
+    };
     {
-        let _lease = AgentHistory::enter(root, &db, &old, "project", true).unwrap();
-        with_agent_request(&old.native.session, old.agent, || {
+        bind(&old);
+        let lease = AgentHistory::enter(root, &db, &old, true).unwrap();
+        lease.run(&old.native, false, || {
             let mut store = f.undo(Harness::Pi);
             fs::write(&path, "zero").unwrap();
             store
@@ -227,7 +245,7 @@ fn agent_history_copy_before_bind_does_not_duplicate_undo_or_checkpoint() {
     }
     let copied = f.copy(&f.root).unwrap();
     assert_eq!((copied.undo_entries, copied.checkpoints), (2, 1));
-    drop(AgentHistory::enter(root, &db, &new, "project", true).unwrap());
+    bind(&new);
     let noop = copy(
         &f.stores,
         serde_json::from_value(json!({"request_key":"same-agent","folder": f.root,
@@ -242,8 +260,8 @@ fn agent_history_copy_before_bind_does_not_duplicate_undo_or_checkpoint() {
             ..Done::default()
         }
     );
-    let _lease = AgentHistory::enter(root, &db, &new, "project", true).unwrap();
-    with_agent_request(&new.native.session, new.agent, || {
+    let lease = AgentHistory::enter(root, &db, &new, true).unwrap();
+    lease.run(&new.native, false, || {
         let mut store = f.undo(Harness::Runner);
         assert_eq!(store.history("target", &path).len(), 2);
         assert_eq!(

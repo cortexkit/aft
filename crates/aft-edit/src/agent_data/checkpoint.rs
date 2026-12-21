@@ -292,7 +292,7 @@ impl CheckpointStore {
         let _lock = self
             .acquire_mutation_lock()
             .map_err(|error| error.to_string())?;
-        self.install_portable_checkpoints_locked(session, groups, false)
+        self.install_portable_checkpoints_locked(session, groups, false, None)
     }
 
     pub(crate) fn install_portable_checkpoints_locked<P: Clone + Into<CopyPath>>(
@@ -300,6 +300,7 @@ impl CheckpointStore {
         session: &str,
         groups: &[(SnapshotGroup<P>, Vec<PathBuf>)],
         preserve_verified: bool,
+        copied_from_agent: Option<&str>,
     ) -> Result<(), String> {
         let mut imported = HashMap::new();
         for (group, paths) in groups {
@@ -348,6 +349,7 @@ impl CheckpointStore {
                 created_at: *created_at,
                 created_order: *created_order,
                 pending_purge: Vec::new(),
+                copied_from_agent: copied_from_agent.map(str::to_owned),
             };
             if imported.insert(name.clone(), checkpoint).is_some() {
                 return Err("duplicate checkpoint".into());

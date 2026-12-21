@@ -238,12 +238,11 @@ impl PlainToolRun {
                                         if observation_only && bare_name == "bash_status" {
                                             crate::commands::bash_status::handle_with_observation_only(&request,ctx,observation_only)
                                         } else {
-                                            persistence::history::run(
+                                            persistence::history::run_dispatch(
                                                 &identity_for_run,
                                                 ctx,
                                                 request,
-                                                |request| dispatch(request, ctx),
-                                                |response| response,
+                                                dispatch,
                                             )
                                         }
                                     };

@@ -1,10 +1,56 @@
 use super::*;
-use crate::backup::namespace::{with_agent_request, AgentHistory, EnterError};
+use crate::backup::namespace::{AgentHistory, EnterError};
 use crate::checkpoint::CheckpointStore;
 use crate::harness::Harness;
 
+thread_local! {
+    static DURABLE_COMMIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn observe_commit(tx: &rusqlite::Connection) -> Result<(), String> {
+    if DURABLE_COMMIT.get().is_some() {
+        let level: i64 = tx
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .map_err(string)?;
+        DURABLE_COMMIT.set(Some(level >= 2));
+    }
+    Ok(())
+}
+
+pub(super) fn simulate_power_loss_after_source_deletes(
+    db: &DbMutex,
+    plan: &Plan,
+) -> Result<(), String> {
+    if DURABLE_COMMIT.replace(None) == Some(false) {
+        db.lock()
+            .map_err(string)?
+            .execute(
+                "DELETE FROM harness_state WHERE harness = ?1 AND key = ?2",
+                params![
+                    super::super::AGENT_SEGMENT,
+                    super::super::alias_key(&plan.native)
+                ],
+            )
+            .map_err(string)?;
+        return Err("lost migration commit after source deletion".into());
+    }
+    Ok(())
+}
+
 fn database(root: &Path) -> DbMutex {
     DbMutex::new(crate::db::open(&root.join("aft.db")).unwrap())
+}
+
+fn bind(root: &Path, db: &DbMutex, route: &HeadRoute<'_>, project: &str) -> Result<(), String> {
+    AgentHistory::register(root, db, route, || Ok(())).map_err(|error| format!("{error:?}"))?;
+    bind_before(
+        root,
+        db,
+        route,
+        project,
+        Instant::now() + std::time::Duration::from_secs(10),
+        20,
+    )
 }
 
 fn edit(root: &Path, ns: &Namespace, path: &Path, before: &str, after: &str, op: &str) {
@@ -23,6 +69,97 @@ fn checkpoint(root: &Path, ns: &Namespace, path: &Path, name: &str) {
     store
         .create_for_files(&ns.session, name, vec![path.to_owned()])
         .unwrap();
+}
+
+#[test]
+fn agent_history_source_cleanup_cannot_lose_wal_commit() {
+    let t = tempfile::tempdir().unwrap();
+    let storage = t.path().join("storage");
+    fs::create_dir(&storage).unwrap();
+    let root = storage.as_path();
+    let db = database(root);
+    let route = HeadRoute {
+        native: Namespace::native(&Harness::Pi, "native"),
+        agent: "head-id",
+        owner: "owner".into(),
+        scope_ref: "scope",
+        epoch: 1,
+    };
+    let path = t.path().join("edited.txt");
+    edit(root, &route.native, &path, "before", "after", "edit");
+    checkpoint(root, &route.native, &path, "saved");
+    DURABLE_COMMIT.set(Some(false));
+    bind(root, &db, &route, "project").unwrap();
+    assert_eq!(
+        resolved(&db, &route.native).unwrap().as_deref(),
+        Some(route.agent)
+    );
+    assert!(!undo::scoped_dir(root, &route.native).exists());
+    assert!(!journal(root, route.agent).exists());
+    let level: i64 = db
+        .lock()
+        .unwrap()
+        .pragma_query_value(None, "synchronous", |row| row.get(0))
+        .unwrap();
+    assert_eq!(level, 1);
+}
+
+#[test]
+fn agent_history_drops_db_only_rows_and_quarantines_corrupt_checkpoint() {
+    let t = tempfile::tempdir().unwrap();
+    let storage = t.path().join("storage");
+    fs::create_dir(&storage).unwrap();
+    let root = storage.as_path();
+    let db = database(root);
+    let route = HeadRoute {
+        native: Namespace::native(&Harness::Pi, "native"),
+        agent: "head-id",
+        owner: "owner".into(),
+        scope_ref: "scope",
+        epoch: 1,
+    };
+    let path = t.path().join("expired.txt");
+    let mut store = undo::store(root, &route.native);
+    store.set_db_pool(std::sync::Arc::new(database(root)));
+    store.set_db_project_key("project".into());
+    fs::write(&path, "expired").unwrap();
+    store
+        .snapshot_with_op(&route.native.session, &path, "edit", Some("edit"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        backups::list_session_backups(&db.lock().unwrap(), "pi", "native")
+            .unwrap()
+            .len(),
+        1
+    );
+    remove_tree(&undo::scoped_dir(root, &route.native)).unwrap();
+    checkpoint(root, &route.native, &path, "corrupt");
+    checkpoint(root, &route.native, &path, "valid");
+    let dir = checkpoints::session_dir(root, &route.native);
+    fs::write(dir.join("corrupt/meta.json"), b"not json").unwrap();
+    bind(root, &db, &route, "project").unwrap();
+    assert!(
+        backups::list_session_backups(&db.lock().unwrap(), "pi", "native")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        backups::list_session_backups(&db.lock().unwrap(), "agent", route.agent)
+            .unwrap()
+            .is_empty()
+    );
+    let slot = fs::read_dir(dir.with_file_name(".history-quarantine"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fs::read(slot.path().join("corrupt/meta.json")).unwrap(),
+        b"not json"
+    );
+    let target = checkpoints::session_dir(root, &Namespace::agent(route.agent));
+    assert!(target.join("valid/meta.json").is_file());
 }
 
 #[test]
@@ -45,6 +182,8 @@ fn agent_history_resumes_every_migration_step_and_keeps_undo_order() {
         let route = |native, epoch| HeadRoute {
             native,
             agent: &agent.session,
+            owner: "owner".into(),
+            scope_ref: "scope",
             epoch,
         };
         let old = route(first.clone(), 42);
@@ -52,26 +191,24 @@ fn agent_history_resumes_every_migration_step_and_keeps_undo_order() {
         let db = database(root);
         edit(root, &first, &path, "zero", "one", "first-edit");
         checkpoint(root, &first, &path, "saved");
-        drop(AgentHistory::enter(root, &db, &old, "project", true).unwrap());
+        bind(root, &db, &old, "project").unwrap();
         edit(root, &second, &path, "one", "two", "second-edit");
         checkpoint(root, &second, &path, "saved");
         INTERRUPT.set(Some(stop));
-        let result = AgentHistory::enter(root, &db, &current, "project", true);
-        assert!(
-            matches!(result, Err(EnterError::Unavailable(message)) if message == format!("interrupted after {stop}"))
-        );
+        let result = bind(root, &db, &current, "project");
+        assert!(matches!(result, Err(message) if message == format!("interrupted after {stop}")));
         assert!(undo::scoped_dir(root, &second).is_dir());
         assert!(checkpoints::session_dir(root, &second).is_dir());
         drop(db);
 
         let db = database(root);
-        drop(AgentHistory::enter(root, &db, &current, "project", true).unwrap());
-        drop(AgentHistory::enter(root, &db, &current, "project", true).unwrap());
+        bind(root, &db, &current, "project").unwrap();
+        bind(root, &db, &current, "project").unwrap();
         assert!(matches!(
-            AgentHistory::enter(root, &db, &old, "project", true),
+            AgentHistory::enter(root, &db, &old, true),
             Err(EnterError::Stale)
         ));
-        drop(AgentHistory::enter(root, &db, &old, "project", false).unwrap());
+        drop(AgentHistory::enter(root, &db, &old, false).unwrap());
         let conn = db.lock().unwrap();
         let ids = backups::list_session_backups(&conn, "agent", "agent-id")
             .unwrap()
@@ -121,19 +258,24 @@ fn agent_history_switch_uses_bound_agent_not_the_native_session_id() {
     let old = HeadRoute {
         native: Namespace::native(&Harness::Pi, "old-native"),
         agent: "head-id",
+        owner: "owner".into(),
+        scope_ref: "scope",
         epoch: 1,
     };
     let new = HeadRoute {
         native: Namespace::native(&Harness::Opencode, "new-native"),
         agent: "head-id",
+        owner: "owner".into(),
+        scope_ref: "scope",
         epoch: 2,
     };
     let mut undo = crate::backup::BackupStore::new();
     undo.set_storage_dir_for_harness(root.to_owned(), Harness::Pi, 0);
     let mut named = CheckpointStore::for_portable_history(root.to_owned(), "pi");
     {
-        let _lease = AgentHistory::enter(root, &db, &old, "project", true).unwrap();
-        with_agent_request(&old.native.session, old.agent, || {
+        bind(root, &db, &old, "project").unwrap();
+        let lease = AgentHistory::enter(root, &db, &old, true).unwrap();
+        lease.run(&old.native, false, || {
             undo.snapshot_with_op(&old.native.session, &path, "edit", Some("edit"))
                 .unwrap()
                 .unwrap();
@@ -144,11 +286,108 @@ fn agent_history_switch_uses_bound_agent_not_the_native_session_id() {
             undo.record_post_mutation_states();
         });
     }
-    let _lease = AgentHistory::enter(root, &db, &new, "project", true).unwrap();
-    with_agent_request(&new.native.session, new.agent, || {
+    bind(root, &db, &new, "project").unwrap();
+    let lease = AgentHistory::enter(root, &db, &new, true).unwrap();
+    lease.run(&new.native, false, || {
         assert_eq!(undo.history(&new.native.session, &path).len(), 1);
         assert_eq!(named.list(&new.native.session).unwrap()[0].name, "saved");
         undo.restore_last_operation(&new.native.session).unwrap();
     });
     assert_eq!(fs::read_to_string(path).unwrap(), "before");
+}
+
+#[test]
+fn agent_history_failed_migration_records_native_until_next_bind() {
+    let t = tempfile::tempdir().unwrap();
+    let storage = t.path().join("storage");
+    fs::create_dir(&storage).unwrap();
+    let root = storage.as_path();
+    let db = database(root);
+    let route = HeadRoute {
+        native: Namespace::native(&Harness::Pi, "chat"),
+        agent: "head-id",
+        owner: "owner".into(),
+        scope_ref: "scope",
+        epoch: 1,
+    };
+    let path = t.path().join("edit.txt");
+    fs::write(&path, "original").unwrap();
+    checkpoint(root, &route.native, &path, "saved");
+    let checkpoint = checkpoints::session_dir(root, &route.native).join("saved");
+    let blob = fs::read_dir(checkpoint)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| entry.file_name() != "meta.json")
+        .unwrap()
+        .path();
+    let content = fs::read(&blob).unwrap();
+    fs::remove_file(&blob).unwrap();
+    assert!(bind(root, &db, &route, "project").is_err());
+    fs::write(&blob, content).unwrap();
+    let mut store = crate::backup::BackupStore::new();
+    store.set_storage_dir_for_harness(root.to_owned(), Harness::Pi, 0);
+    let lease = AgentHistory::enter(root, &db, &route, true).unwrap();
+    lease.run(&route.native, false, || {
+        assert!(store
+            .snapshot_with_op("forged", &path, "bad", None)
+            .is_err());
+        store
+            .snapshot_with_op("chat", &path, "native edit", None)
+            .unwrap()
+            .unwrap();
+    });
+    drop(lease);
+    assert_eq!(resolved(&db, &route.native).unwrap(), None);
+    assert_eq!(
+        undo::store(root, &route.native)
+            .history("chat", &path)
+            .len(),
+        1
+    );
+    bind(root, &db, &route, "project").unwrap();
+    assert_eq!(
+        undo::store(root, &Namespace::agent(route.agent))
+            .history(route.agent, &path)
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn agent_history_fences_equal_epoch_and_does_not_compare_epochs_across_refs() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let db = database(root);
+    let route = |session, scope_ref, epoch| HeadRoute {
+        native: Namespace::native(&Harness::Pi, session),
+        agent: "head-id",
+        owner: "owner".into(),
+        scope_ref,
+        epoch,
+    };
+    let old = route("old", "scope", 99);
+    let equal = route("equal", "scope", 99);
+    let recreated = route("recreated", "new-scope", 1);
+    bind(root, &db, &old, "project").unwrap();
+    assert!(
+        AgentHistory::register(root, &db, &equal, || Err("registration failed".into())).is_err()
+    );
+    drop(AgentHistory::enter(root, &db, &old, true).unwrap());
+    bind(root, &db, &equal, "project").unwrap();
+    assert!(matches!(
+        AgentHistory::enter(root, &db, &old, true),
+        Err(EnterError::Stale)
+    ));
+    bind(root, &db, &recreated, "project").unwrap();
+    drop(db);
+    let db = database(root);
+    assert!(matches!(
+        AgentHistory::enter(root, &db, &equal, true),
+        Err(EnterError::Stale)
+    ));
+    let a = AgentHistory::enter(root, &db, &equal, false).unwrap();
+    let b = AgentHistory::enter(root, &db, &recreated, false).unwrap();
+    assert!(lock(root, recreated.agent, true, Instant::now()).is_err());
+    drop((a, b));
+    assert!(AgentHistory::enter(root, &db, &recreated, true).is_ok());
 }

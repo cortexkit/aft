@@ -20,9 +20,6 @@ pub(super) fn register_bound_scope(
     if identity.scope.is_none() || flow_read::is_head_read_route(identity) {
         return;
     }
-    if let Some(ctx) = executor.actor_context(&identity.root) {
-        history::observe_bind(identity, &ctx);
-    }
     let identity = identity.clone();
     let runtime = tokio::runtime::Handle::current();
     let consent_executor = Arc::clone(executor);
@@ -36,9 +33,8 @@ pub(super) fn register_bound_scope(
                 crate::database_open::DatabaseOpenRunner::ConfigureTail,
                 true,
             );
-            match access_grants::register(&identity, ctx) {
+            match history::register(&identity, ctx, &runtime) {
                 Ok(()) => {
-                    history::bind(&identity, ctx);
                     codemode_owners::save(ctx, &identity);
                     // After a restart, asks this worker left open are sent
                     // again under their original call keys, never withdrawn.
@@ -47,7 +43,7 @@ pub(super) fn register_bound_scope(
                     }
                     Response::success("scope-bind", json!({}))
                 }
-                Err(error) => Response::error("scope-bind", "grants_unavailable", error.message),
+                Err(error) => Response::error("scope-bind", "grants_unavailable", error),
             }
         }),
     );

@@ -575,7 +575,8 @@ pub fn purge_session_path(
     path: &Path,
     resident_db: impl FnOnce(&Path) -> Option<Arc<DbMutex>>,
 ) -> Result<PurgeReport, String> {
-    let resolved = super::namespace::request_agent_namespace(session);
+    let resolved =
+        super::namespace::request_agent_namespace(session).map_err(|error| error.to_string())?;
     let session = resolved.as_ref().map_or(session, |ns| ns.session.as_str());
     let (storage_dir, own_db) = {
         let guard = store.lock();
@@ -650,7 +651,9 @@ pub fn session_path_keys(
     path: &Path,
     resident_db: impl FnOnce(&Path) -> Option<Arc<DbMutex>>,
 ) -> Vec<PathBuf> {
-    let resolved = super::namespace::request_agent_namespace(session);
+    let Ok(resolved) = super::namespace::request_agent_namespace(session) else {
+        return Vec::new();
+    };
     let session = resolved.as_ref().map_or(session, |ns| ns.session.as_str());
     let (storage_dir, own_db) = {
         let guard = store.lock();

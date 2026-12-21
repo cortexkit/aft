@@ -11,9 +11,11 @@ pub(crate) fn session_dir(root: &Path, ns: &Namespace) -> PathBuf {
 pub(crate) fn locked<T>(
     root: &Path,
     native: &Namespace,
+    deadline: Instant,
     run: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    let store = CheckpointStore::for_storage(root.to_owned());
+    let mut store = CheckpointStore::for_storage(root.to_owned());
+    store.lock_timeout = deadline.saturating_duration_since(Instant::now());
     let _guard = store
         .acquire_mutation_lock()
         .map_err(|error| error.to_string())?;
@@ -38,31 +40,33 @@ pub(crate) fn stage(
     source: &Namespace,
     target: &Namespace,
     staged: &Path,
+    deadline: Instant,
 ) -> Result<BTreeMap<String, String>, String> {
     let source_dir = session_dir(root, source);
     let target_dir = session_dir(root, target);
     let existing = checkpoints(&target_dir, &target.session)?;
-    let incoming = checkpoints(&source_dir, &source.session)?;
+    let mut incoming = checkpoints(&source_dir, &source.session)?;
+    incoming
+        .retain(|_, checkpoint| checkpoint.copied_from_agent.as_deref() != Some(&target.session));
     let mut renamed = BTreeMap::new();
     if incoming.is_empty() {
         return Ok(renamed);
     }
     let original_names: BTreeSet<_> = incoming.keys().cloned().collect();
     for (name, checkpoint) in &existing {
-        stage_checkpoint(&target_dir, staged, name, name, &target.session, checkpoint)?;
+        check_deadline(deadline)?;
+        stage_checkpoint(
+            &target_dir,
+            staged,
+            name,
+            name,
+            &target.session,
+            checkpoint,
+            deadline,
+        )?;
     }
     for (old, checkpoint) in &incoming {
         let new = if staged.join(old).exists() {
-            if let Some(held) = existing.get(old) {
-                if same_copy(
-                    &source_dir.join(old),
-                    checkpoint,
-                    &target_dir.join(old),
-                    held,
-                )? {
-                    continue;
-                }
-            }
             (2..)
                 .map(|n| suffixed(old, n))
                 .find(|name| !original_names.contains(name) && !staged.join(name).exists())
@@ -70,13 +74,30 @@ pub(crate) fn stage(
         } else {
             old.clone()
         };
-        stage_checkpoint(&source_dir, staged, old, &new, &target.session, checkpoint)?;
+        check_deadline(deadline)?;
+        stage_checkpoint(
+            &source_dir,
+            staged,
+            old,
+            &new,
+            &target.session,
+            checkpoint,
+            deadline,
+        )?;
         if old != &new {
             renamed.insert(old.clone(), new);
         }
     }
     crate::durability::sync_dir(staged).map_err(|error| error.to_string())?;
     Ok(renamed)
+}
+
+fn check_deadline(deadline: Instant) -> Result<(), String> {
+    if Instant::now() >= deadline {
+        Err("checkpoint migration deadline reached".into())
+    } else {
+        Ok(())
+    }
 }
 
 fn suffixed(name: &str, number: u64) -> String {
@@ -99,39 +120,102 @@ fn checkpoints(dir: &Path, session: &str) -> Result<BTreeMap<String, DiskCheckpo
             dir.display()
         ));
     }
-    recover_replaced_checkpoints(dir);
+    recover_replacements(dir, session)?;
     for entry in fs::read_dir(dir).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| "invalid checkpoint name")?;
-        if !entry
-            .file_type()
-            .map_err(|error| error.to_string())?
-            .is_dir()
-            || validate_checkpoint_name(&name).is_err()
-            || !entry.path().join("meta.json").exists()
-        {
-            continue;
+        let name = entry.file_name();
+        let path = entry.path();
+        if let Some(name) = name.to_str() {
+            if let Some(meta) = checkpoint_metadata(&path, name, session)? {
+                checkpoints.insert(name.to_owned(), meta);
+                continue;
+            }
         }
-        let raw = fs::read(entry.path().join("meta.json")).map_err(|error| error.to_string())?;
-        let meta: DiskCheckpointMeta =
-            serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
-        if !matches!(
-            meta.schema_version,
-            CHECKPOINT_SCHEMA_VERSION | IMPORTED_CHECKPOINT_SCHEMA_VERSION
-        ) || meta.name != name
-            || meta.session_id != session
-        {
-            return Err(format!(
-                "cannot migrate checkpoint metadata at {}",
-                entry.path().display()
-            ));
-        }
-        checkpoints.insert(name, meta);
+        quarantine(dir, &path)?;
     }
     Ok(checkpoints)
+}
+
+fn checkpoint_metadata(
+    path: &Path,
+    name: &str,
+    session: &str,
+) -> Result<Option<DiskCheckpointMeta>, String> {
+    if validate_checkpoint_name(name).is_err() {
+        return Ok(None);
+    }
+    match fs::symlink_metadata(path) {
+        Ok(stat) if !stat.is_dir() => return Ok(None),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    }
+    let raw = match fs::read(path.join("meta.json")) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let Ok(meta) = serde_json::from_slice::<DiskCheckpointMeta>(&raw) else {
+        return Ok(None);
+    };
+    Ok((matches!(
+        meta.schema_version,
+        CHECKPOINT_SCHEMA_VERSION | IMPORTED_CHECKPOINT_SCHEMA_VERSION
+    ) && meta.name == name
+        && meta.session_id == session)
+        .then_some(meta))
+}
+
+fn recover_replacements(dir: &Path, session: &str) -> Result<(), String> {
+    for entry in fs::read_dir(dir).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name();
+        let Some(original) = name
+            .to_str()
+            .and_then(|n| n.strip_suffix(REPLACED_CHECKPOINT_SUFFIX))
+        else {
+            continue;
+        };
+        let aside = entry.path();
+        let live = dir.join(original);
+        if checkpoint_metadata(&aside, original, session)?.is_none()
+            || checkpoint_metadata(&live, original, session)?.is_some()
+        {
+            quarantine(dir, &aside)?;
+            continue;
+        }
+        match fs::symlink_metadata(&live) {
+            Ok(_) => quarantine(dir, &live)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        fs::rename(aside, live).map_err(|error| error.to_string())?;
+        crate::durability::sync_dir(dir).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn quarantine(dir: &Path, path: &Path) -> Result<(), String> {
+    let depot = dir.with_file_name(".history-quarantine");
+    crate::backup::create_private_durable_dir(&depot).map_err(|error| error.to_string())?;
+    let key = hash_session(&path.to_string_lossy());
+    for index in 0.. {
+        let slot = depot.join(format!("{key}-{index}"));
+        match fs::create_dir(&slot) {
+            Ok(()) => {
+                let dest = slot.join(path.file_name().expect("checkpoint entry"));
+                fs::rename(path, dest).map_err(|error| error.to_string())?;
+                for parent in [&slot, &depot, dir] {
+                    crate::durability::sync_dir(parent).map_err(|error| error.to_string())?;
+                }
+                crate::slog_warn!("quarantined checkpoint data at {}", path.display());
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    unreachable!()
 }
 
 fn stage_checkpoint(
@@ -141,24 +225,29 @@ fn stage_checkpoint(
     new: &str,
     session: &str,
     meta: &DiskCheckpointMeta,
+    deadline: Instant,
 ) -> Result<(), String> {
     let dest = staged.join(new);
     crate::backup::create_private_durable_dir(&dest).map_err(|error| error.to_string())?;
-    for file in meta.files.iter().chain(&meta.pending_purge) {
+    let mut copied = BTreeSet::new();
+    for (file, pending) in meta
+        .files
+        .iter()
+        .map(|file| (file, false))
+        .chain(meta.pending_purge.iter().map(|file| (file, true)))
+    {
+        check_deadline(deadline)?;
         if !is_safe_blob_name(&file.blob) {
             return Err("invalid checkpoint blob name".into());
         }
         let from = source.join(old).join(&file.blob);
         let to = dest.join(&file.blob);
-        if meta
-            .pending_purge
-            .iter()
-            .any(|entry| entry.blob == file.blob)
-            && !from.try_exists().map_err(|error| error.to_string())?
-        {
+        if pending && !from.try_exists().map_err(|error| error.to_string())? {
             continue;
         }
-        copy_blob(&from, &to).map_err(|error| error.to_string())?;
+        if copied.insert(&file.blob) {
+            copy_blob(&from, &to, deadline).map_err(|error| error.to_string())?;
+        }
     }
     // Rewrite only the identity; preserve file kinds, purge intent and any
     // import guards even when the checkpoint was saved by another harness.
@@ -170,75 +259,39 @@ fn stage_checkpoint(
     crate::durability::sync_dir(&dest).map_err(|error| error.to_string())
 }
 
-fn copy_blob(source: &Path, dest: &Path) -> io::Result<()> {
+fn copy_blob(source: &Path, dest: &Path, deadline: Instant) -> io::Result<()> {
+    use std::io::{Read, Write};
     if !fs::symlink_metadata(source)?.is_file() {
         return Err(io::Error::other("checkpoint blob must be a regular file"));
     }
     // Link immutable blobs on the same filesystem; the prepared directory is
     // published by rename. Keep the legacy name readable until SQLite commits.
     if fs::hard_link(source, dest).is_err() {
-        fs::copy(source, dest)?;
-        let src = fs::File::open(source)?;
-        let dst = fs::File::open(dest)?;
-        if blake3::Hasher::new().update_reader(src)?.finalize()
-            != blake3::Hasher::new().update_reader(&dst)?.finalize()
+        let mut src = fs::File::open(source)?;
+        let mut dst = crate::private_storage::options()
+            .write(true)
+            .read(true)
+            .create_new(true)
+            .open(dest)?;
+        let mut bytes = [0; 64 * 1024];
+        let mut expected = blake3::Hasher::new();
+        loop {
+            check_deadline(deadline).map_err(io::Error::other)?;
+            let n = src.read(&mut bytes)?;
+            if n == 0 {
+                break;
+            }
+            expected.update(&bytes[..n]);
+            dst.write_all(&bytes[..n])?;
+        }
+        if expected.finalize()
+            != blake3::Hasher::new()
+                .update_reader(fs::File::open(dest)?)?
+                .finalize()
         {
             return Err(io::Error::other("checkpoint blob copy did not verify"));
         }
         dst.sync_all()?;
     }
     Ok(())
-}
-
-fn same_copy(
-    source: &Path,
-    incoming: &DiskCheckpointMeta,
-    target: &Path,
-    existing: &DiskCheckpointMeta,
-) -> Result<bool, String> {
-    // A copy preserves creation order. Do not fold two independently made
-    // checkpoints together just because their bytes happen to match.
-    if incoming.created_order != existing.created_order
-        || incoming.files.len() != existing.files.len()
-        || !incoming.pending_purge.is_empty()
-        || !existing.pending_purge.is_empty()
-    {
-        return Ok(false);
-    }
-    let by_path: BTreeMap<_, _> = existing
-        .files
-        .iter()
-        .map(|file| (BackupStore::path_key(Path::new(&file.original_path)), file))
-        .collect();
-    for file in &incoming.files {
-        let path = BackupStore::path_key(Path::new(&file.original_path));
-        let Some(held) = by_path.get(&path) else {
-            return Ok(false);
-        };
-        if file.kind != held.kind
-            || file.mode != held.mode
-            || file.target_is_dir != held.target_is_dir
-            || blob_hash(source, &file.blob)? != blob_hash(target, &held.blob)?
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-fn blob_hash(dir: &Path, blob: &str) -> Result<blake3::Hash, String> {
-    if !is_safe_blob_name(blob) {
-        return Err("invalid checkpoint blob name".into());
-    }
-    let path = dir.join(blob);
-    if !fs::symlink_metadata(&path)
-        .map_err(|error| error.to_string())?
-        .is_file()
-    {
-        return Err("checkpoint blob must be a regular file".into());
-    }
-    blake3::Hasher::new()
-        .update_reader(fs::File::open(path).map_err(|error| error.to_string())?)
-        .map(|hash| hash.finalize())
-        .map_err(|error| error.to_string())
 }

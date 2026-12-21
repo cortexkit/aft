@@ -1,6 +1,7 @@
 use super::super::{access_grants, flow_read, AppContext, RawRequest, Response, RouteIdentity};
 use crate::backup::namespace::{self, AgentHistory, EnterError, HeadRoute, Namespace};
 use crate::harness::Harness;
+use std::time::{Duration, Instant};
 
 fn head(identity: &RouteIdentity) -> Option<HeadRoute<'_>> {
     if flow_read::is_head_read_route(identity) {
@@ -11,7 +12,7 @@ fn head(identity: &RouteIdentity) -> Option<HeadRoute<'_>> {
         return None;
     }
     let harness = identity.harness.parse::<Harness>().ok()?;
-    if matches!(harness, Harness::Mcp { .. }) {
+    if matches!(harness, Harness::Mcp { .. }) || !Namespace::is_bound_session(&identity.session) {
         return None;
     }
     let agent = stamp
@@ -22,47 +23,138 @@ fn head(identity: &RouteIdentity) -> Option<HeadRoute<'_>> {
     Some(HeadRoute {
         native: Namespace::native(&harness, &identity.session),
         agent,
+        owner: access_grants::scope_key(identity).owner,
+        scope_ref: &stamp.scope_ref,
         epoch: stamp.scope_epoch,
     })
 }
 
-fn enter(
-    ctx: &AppContext,
+pub(in crate::subc) fn register(
     identity: &RouteIdentity,
-    route: &HeadRoute<'_>,
-    write: bool,
-) -> Result<AgentHistory, EnterError> {
-    let db = ctx
-        .db()
-        .ok_or_else(|| EnterError::Unavailable("missing aft.db".into()))?;
-    let project = crate::path_identity::project_scope_key(&identity.project_root);
-    AgentHistory::enter(&ctx.storage_dir(), &db, route, &project, write)
-}
+    ctx: &AppContext,
+    runtime: &tokio::runtime::Handle,
+) -> Result<(), String> {
+    let register = || access_grants::register(identity, ctx).map_err(|error| error.message);
+    let Some(route) = head(identity) else {
+        return register();
+    };
+    let db = ctx.db().ok_or("missing aft.db")?;
+    AgentHistory::register(&ctx.storage_dir(), &db, &route, register)
+        .map_err(|error| format!("could not register undo history: {error:?}"))?;
 
-pub(in crate::subc) fn observe_bind(identity: &RouteIdentity, ctx: &AppContext) {
-    if let Some(route) = head(identity) {
-        AgentHistory::observe_bind(&ctx.storage_dir(), &route);
+    // Migration has its own admission and deadline. It must not occupy the
+    // root's mutating lane or queue up unbounded blocking workers on binds.
+    static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    if let Ok(permit) = JOBS.try_acquire() {
+        let storage = ctx.storage_dir();
+        let identity = identity.clone();
+        let max_depth = ctx.backup().lock().policy().max_depth;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        runtime.spawn_blocking(move || {
+            let _permit = permit;
+            let route = head(&identity).expect("registered head");
+            let project = crate::path_identity::project_scope_key(&identity.project_root);
+            if let Err(error) =
+                AgentHistory::migrate(&storage, &db, &route, &project, deadline, max_depth)
+            {
+                crate::slog_warn!("could not migrate undo history: {error:?}");
+            }
+        });
+    } else {
+        crate::slog_warn!("undo history migration queue is busy; retry on the next bind");
     }
-}
-
-pub(in crate::subc) fn bind(identity: &RouteIdentity, ctx: &AppContext) {
-    if let Some(route) = head(identity) {
-        if let Err(error) = enter(ctx, identity, &route, false) {
-            crate::slog_warn!("could not bind undo history: {error:?}");
-        }
-    }
+    Ok(())
 }
 
 fn writes_history(command: &str) -> Option<bool> {
-    match command {
+    match command.strip_prefix("aft_").unwrap_or(command) {
         "undo" | "checkpoint" | "restore_checkpoint" | "safety_purge" | "snapshot"
         | "apply_patch" | "hashline_edit" | "write" | "delete_file" | "move_file"
         | "edit_symbol" | "edit_match" | "batch" | "move_symbol" | "extract_function"
-        | "inline_symbol" | "ast_replace" | "lsp_rename" => Some(true),
+        | "inline_symbol" | "ast_replace" | "lsp_rename" | "edit" | "patch" | "delete" | "move"
+        | "safety" | "ast_grep_replace" | "hashline" => Some(true),
         "undo_preview" | "edit_history" | "list_checkpoints" | "checkpoint_paths"
         | "safety_purge_paths" => Some(false),
         _ => None,
     }
+}
+
+fn is_unrelated(command: &str) -> bool {
+    matches!(
+        command,
+        "bash"
+            | "powershell"
+            | "bash_kill"
+            | "bash_write"
+            | "bash_status"
+            | "bg_events"
+            | "ping"
+            | "version"
+            | "echo"
+            | "configure"
+            | "cancel_request"
+            | "read"
+            | "grep"
+            | "glob"
+            | "outline"
+            | "zoom"
+            | "search"
+            | "semantic_search"
+            | "inspect"
+            | "inspect_tier2_run"
+            | "status"
+            | "conflicts"
+            | "git_conflicts"
+            | "ast_search"
+            | "ast_grep"
+            | "callgraph"
+            | "callers"
+            | "impact"
+            | "call_tree"
+            | "trace_to"
+            | "trace_to_symbol"
+            | "trace_data"
+            | "lsp_diagnostics"
+            | "lsp_inspect"
+            | "lsp_hover"
+            | "lsp_goto_definition"
+            | "lsp_find_references"
+            | "lsp_prepare_rename"
+            | "hashline_preflight"
+            | "list_filters"
+            | "trust_filter_project"
+            | "untrust_filter_project"
+            | "db_get_state"
+            | "db_set_state"
+            | "db_get_host_state"
+            | "db_set_host_state"
+    )
+}
+
+pub(in crate::subc) fn run_dispatch(
+    identity: &RouteIdentity,
+    ctx: &AppContext,
+    request: RawRequest,
+    dispatch: &crate::run_tool_call::DispatchFn<'_>,
+) -> Response {
+    if request.command == "tool_call" {
+        return crate::commands::tool_call::handle_with_dispatch(&request, ctx, &|inner, ctx| {
+            run(
+                identity,
+                ctx,
+                inner,
+                |request| dispatch(request, ctx),
+                |response| response,
+            )
+        });
+    }
+    run(
+        identity,
+        ctx,
+        request,
+        |request| dispatch(request, ctx),
+        |response| response,
+    )
 }
 
 pub(in crate::subc) fn run<R>(
@@ -72,10 +164,22 @@ pub(in crate::subc) fn run<R>(
     dispatch: impl FnOnce(RawRequest) -> R,
     refuse: impl FnOnce(Response) -> R,
 ) -> R {
-    let Some((route, write)) = head(identity).zip(writes_history(&request.command)) else {
+    let Some(route) = head(identity).filter(|_| !is_unrelated(&request.command)) else {
         return namespace::with_request_harness(&identity.harness, || dispatch(request));
     };
-    let _lease = match enter(ctx, identity, &route, write) {
+    let write = writes_history(&request.command).unwrap_or(true);
+    if request.session() != route.native.session {
+        return refuse(Response::error(
+            &request.id,
+            "invalid_request",
+            namespace::HISTORY_UNAVAILABLE,
+        ));
+    }
+    let lease = match ctx
+        .db()
+        .ok_or_else(|| EnterError::Unavailable("missing aft.db".into()))
+        .and_then(|db| AgentHistory::enter(&ctx.storage_dir(), &db, &route, write))
+    {
         Ok(lease) => lease,
         Err(EnterError::Stale) => {
             return refuse(Response::error(
@@ -93,7 +197,7 @@ pub(in crate::subc) fn run<R>(
             ));
         }
     };
-    namespace::with_agent_request(&identity.session, route.agent, || dispatch(request))
+    lease.run(&route.native, !write, || dispatch(request))
 }
 
 #[cfg(test)]
@@ -103,6 +207,28 @@ mod tests {
     use crate::subc::{route_test_fixtures::route_identity_with_harness, BindTrust};
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn agent_history_classifies_all_advertised_mutating_tools() {
+        use subc_protocol::manifest::{ExecutionMode, ProviderRole};
+        let manifest = super::super::super::manifest::build_manifest();
+        let Some(ProviderRole::ToolProvider { tools, .. }) = manifest.provides.first() else {
+            panic!("expected ToolProvider");
+        };
+        let mut checked = 0;
+        for tool in tools
+            .iter()
+            .filter(|tool| tool.execution_mode == ExecutionMode::Mutating)
+        {
+            checked += 1;
+            assert!(
+                writes_history(&tool.name).is_some() || is_unrelated(&tool.name),
+                "classify undo history access for {}",
+                tool.name
+            );
+        }
+        assert!(checked > 0);
+    }
 
     #[test]
     fn agent_history_refuses_stale_writes_and_undo_but_admits_reads() {
@@ -136,8 +262,9 @@ mod tests {
         };
         let old = route("pi", "old", 1u64);
         let new = route("opencode", "new", 2u64);
-        bind(&old, &ctx);
-        observe_bind(&new, &ctx);
+        let db = ctx.db().unwrap();
+        AgentHistory::register(&storage, &db, &head(&old).unwrap(), || Ok(())).unwrap();
+        AgentHistory::register(&storage, &db, &head(&new).unwrap(), || Ok(())).unwrap();
         let invoke = |command| {
             let request =
                 serde_json::from_value(json!({"id":"call","command":command,"session_id":"old"}))
@@ -156,6 +283,7 @@ mod tests {
             "checkpoint",
             "restore_checkpoint",
             "safety_purge",
+            "new_unclassified_mutation",
         ] {
             let refusal = invoke(command);
             assert!(!refusal.success);
@@ -164,6 +292,15 @@ mod tests {
         for command in ["edit_history", "list_checkpoints"] {
             assert!(invoke(command).success);
         }
+        let request = serde_json::from_value(json!({
+            "id":"generic", "command":"tool_call", "session_id":"old",
+            "name":"write", "arguments":{"path":"file.txt","content":"new"}
+        }))
+        .unwrap();
+        let refusal = run_dispatch(&old, &ctx, request, &|_, _| {
+            panic!("stale nested dispatch ran")
+        });
+        assert_eq!(refusal.data["code"], "undo_session_moved");
     }
 
     #[test]
