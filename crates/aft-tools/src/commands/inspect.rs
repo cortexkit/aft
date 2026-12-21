@@ -8155,10 +8155,29 @@ mod deferred_terminal_tests {
             eprintln!("inspect profile seed completed: {category}");
         }
         let mut measurements = Vec::new();
-        for (name, scope) in [
-            ("unscoped", None),
-            ("scoped", Some(requested_scope.as_str())),
-        ] {
+        let cases = if std::env::var_os("AFT_INSPECT_WALK_PROFILE_REPEAT_SCOPED").is_some() {
+            [
+                "scoped-first",
+                "scoped-repeat-1",
+                "scoped-repeat-2",
+                "scoped-repeat-3",
+            ]
+            .into_iter()
+            .map(|name| (name, Some(requested_scope.as_str())))
+            .collect::<Vec<_>>()
+        } else {
+            vec![
+                ("unscoped", None),
+                ("scoped", Some(requested_scope.as_str())),
+            ]
+        };
+        let unix_micros = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_micros() as u64
+        };
+        for (name, scope) in cases {
             walk_profile::take();
             let req = RawRequest {
                 id: name.to_string(),
@@ -8170,6 +8189,7 @@ mod deferred_terminal_tests {
                     "scope": scope, "top_k": 100,
                 }),
             };
+            let started_unix_us = unix_micros();
             let started = Instant::now();
             let cpu = walk_profile::cpu_ms();
             let snapshot = build_snapshot(&ctx).unwrap();
@@ -8186,9 +8206,11 @@ mod deferred_terminal_tests {
                 InspectRequestDeadline::new(Duration::from_secs(900), Duration::from_secs(1)),
                 None,
             );
+            let finished_unix_us = unix_micros();
             let measurement = serde_json::json!({
                 "case": name, "ms": started.elapsed().as_secs_f64() * 1000.0,
                 "cpu_ms": walk_profile::cpu_ms() - cpu, "walks": walk_profile::take(),
+                "started_unix_us": started_unix_us, "finished_unix_us": finished_unix_us,
                 "response": response.data,
             });
             eprintln!("inspect checkout profile {}", serde_json::to_string(&serde_json::json!({
