@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["bash-completion-failed-test-verdicts"],
+  "note": "Keep aggregate verdicts and whole failure details in capped bash test completions without changing search ranking or routing."
+}

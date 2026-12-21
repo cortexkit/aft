@@ -790,6 +790,17 @@ fn cargo_verdict_agent_text(
     stderr: &str,
     exit: i32,
 ) -> (String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    cargo_verdict_agent_text_in(&dir, command, stdout, stderr, exit)
+}
+
+fn cargo_verdict_agent_text_in(
+    dir: &tempfile::TempDir,
+    command: &str,
+    stdout: &str,
+    stderr: &str,
+    exit: i32,
+) -> (String, String) {
     let frames = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&frames);
     let sender: aft_base::progress_sender::ProgressSender = Arc::new(Box::new(move |frame| {
@@ -797,7 +808,6 @@ fn cargo_verdict_agent_text(
     }));
     let registry = BgTaskRegistry::new(Arc::new(Mutex::new(Some(sender))));
     registry.record_live_delivery_session("session");
-    let dir = tempfile::tempdir().unwrap();
     let filters = crate::compress::toml_filter::FilterRegistry::default();
     registry.set_compressor_with_exit_code(move |command, output, exit_code| {
         let result = crate::compress::compress_with_registry_exit_code(
@@ -810,7 +820,7 @@ fn cargo_verdict_agent_text(
         result
     });
     let (task_id, task) =
-        insert_terminal_piped_task(&registry, &dir, command, stdout, stderr, true);
+        insert_terminal_piped_task(&registry, dir, command, stdout, stderr, true);
     {
         let mut state = task.lock_state().unwrap();
         state.metadata.exit_code = Some(i64::from(exit));
@@ -846,7 +856,7 @@ fn cargo_verdict_agent_text(
         (
             &completion.output_preview,
             completion_preview_threshold(exit == 0),
-            exit == 0,
+            true,
         ),
     ] {
         let body = text.rsplit_once("\nshown ").unwrap().0;
@@ -1392,6 +1402,43 @@ fn cargo_verdict_nextest_keeps_panic_location() {
     for text in [foreground, completion] {
         assert!(text.contains("thread 'fails' panicked at src/lib.rs:42:9:"));
     }
+}
+
+#[test]
+fn cargo_verdict_failed_nextest_keeps_whole_lines_under_pressure() {
+    let summary = "     Summary [1709.225s] 5940 tests run: 5837 passed, 103 failed, 10 skipped";
+    let error = "error: test run failed";
+    let mut stderr = String::new();
+    for case in 0..103 {
+        let name = format!("worker::checkout::tests::background_job_{case:03}_keeps_external_files");
+        let location = if case == 102 { 271 } else { 173 };
+        stderr.push_str(&format!(
+            "        FAIL [   0.004s] prefrontal-base {name}\n  stdout ───\n\n    running 1 test\n    test {name} ... FAILED\n\n    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5939 filtered out; finished in 0.01s\n\n  stderr ───\n    thread '{name}' panicked at crates\\worker\\src\\checkout.rs:{location}:9:\n    checkout did not finish\n\n"
+        ));
+    }
+    stderr.push_str(&format!("────────────\n{summary}\n{error}\nrunner finished\n"));
+    let dir = tempfile::Builder::new()
+        .prefix(&"completion-artifacts-".repeat(6))
+        .tempdir()
+        .unwrap();
+    let (_, completion) = cargo_verdict_agent_text_in(
+        &dir,
+        "cargo nextest run -p prefrontal-base --lib --test-threads 1 --no-fail-fast",
+        "wrapper finished\r\n",
+        &stderr.replace('\n', "\r\n"),
+        100,
+    );
+    for line in [summary, error, "wrapper finished", "runner finished"] {
+        assert!(completion.lines().any(|shown| shown == line), "{completion}");
+    }
+    assert!(!completion.contains("...<truncated "), "{completion}");
+    assert!(completion.contains("checkout.rs:173:9:"), "{completion}");
+    assert!(completion.contains("checkout.rs:271:9:"), "{completion}");
+    assert!(completion.lines().any(|line| {
+        stderr.lines().any(|source| source == line)
+            && (line.contains(" FAIL [") || line.ends_with(" ... FAILED"))
+    }), "{completion}");
+    assert!(completion.lines().last().unwrap().ends_with(" lines (cap)"));
 }
 
 #[test]
