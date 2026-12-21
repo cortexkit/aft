@@ -219,9 +219,9 @@ fn make_stack_keys_unique(saved: &mut [Saved]) -> Result<(), String> {
             }
         }
         item.entry.order = order;
-        // Different native stores both start at backup-0. Post-edit state is
-        // keyed by backup id, so retaining both ids would change an earlier
-        // entry's undo guard to the later edit's result.
+        // Two harness sessions can both have a backup-0. A stack records what
+        // each edit left on disk by backup id; with duplicate ids, undo can
+        // mistake an earlier edit's result for a change made outside AFT.
         while !ids.insert(item.entry.backup_id.clone()) {
             item.entry.backup_id = collision_id(&item.entry.backup_id, order);
         }
