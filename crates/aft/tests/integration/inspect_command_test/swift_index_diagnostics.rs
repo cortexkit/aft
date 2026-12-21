@@ -133,6 +133,31 @@ fn scoped_swift_diagnostics_wait_for_dependency_index() {
 }
 
 #[test]
+fn scoped_swift_diagnostics_repull_after_index_ends_during_pull() {
+    let (_temp, root) = fixture_project();
+    let test = swift_package(&root);
+    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
+    use_fake_sourcekit(&ctx);
+
+    let config = ctx.config().clone();
+    let opened = ctx.lsp().ensure_file_open(&test, &config).unwrap();
+    assert_eq!(opened.newly_opened.len(), 1);
+    edit_dependency(&ctx, &root);
+    // Keep the test document open across both inspections so the second one
+    // can reuse its cached report unless the late stale reply is withdrawn.
+    signal_progress(&ctx, &test, 4, 1);
+    assert_index_pending(&inspect_test(&ctx));
+
+    let recovered = inspect_test(&ctx);
+    assert_eq!(recovered["inspect_terminal"], "fresh", "{recovered:#}");
+    assert_eq!(recovered["complete"], true, "{recovered:#}");
+    assert_eq!(
+        recovered["summary"]["diagnostics"]["errors"], 0,
+        "the second inspect must not reuse the stale pull: {recovered:#}"
+    );
+}
+
+#[test]
 fn scoped_swift_diagnostics_without_index_progress_keep_file_freshness() {
     let (_temp, root) = fixture_project();
     let test = swift_package(&root);

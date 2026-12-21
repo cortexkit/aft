@@ -832,6 +832,7 @@ pub(crate) fn main() -> io::Result<()> {
     let mut client_work_done_progress = false;
     let mut swift_dependency_changed = false;
     let mut swift_index_updated = false;
+    let mut swift_index_end_on_pull = None;
     let mut client_disables_pull = false;
     let mut diagnostic_registered = false;
     let mut pyright_restart_progress = false;
@@ -1333,6 +1334,9 @@ pub(crate) fn main() -> io::Result<()> {
                         let (line, cycle) = request_position(&params);
                         if client_work_done_progress {
                             let token = if line == 3 { "unrelated.fixture".into() } else { format!("indexing.fixture-{cycle}") };
+                            if line == 4 {
+                                swift_index_end_on_pull = Some(token.clone());
+                            }
                             let value = if line == 2 {
                                 swift_index_updated = swift_dependency_changed;
                                 json!({"kind": "end"})
@@ -1471,6 +1475,12 @@ pub(crate) fn main() -> io::Result<()> {
                             "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 7}},
                             "severity": 1, "message": "'homeDirectory' is inaccessible due to 'private' protection level"
                         }]) };
+                        if let Some(token) = swift_index_end_on_pull.take() {
+                            // This request used the old module, but indexing finishes
+                            // before SourceKit sends the already-computed report.
+                            swift_index_updated = swift_dependency_changed;
+                            write_notification(&mut writer, &Notification::new("$/progress", Some(json!({"token": token, "value": {"kind": "end"}}))))?;
+                        }
                         write_response(&mut writer, id, json!({"kind": "full", "items": items}))?;
                         continue;
                     }
