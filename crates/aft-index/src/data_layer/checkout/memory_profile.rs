@@ -1,4 +1,5 @@
 use super::*;
+use crate::data_layer::callgraph::resolver_pool;
 
 impl GraphEngine {
     /// What the engine holds other than the publication it started from.
@@ -37,7 +38,7 @@ impl Published {
 
 impl DataLayer {
     /// A data layer whose segment reads share a cache of `cache_bytes`, and
-    /// whose builds use `threads` threads.
+    /// whose builds use at most `threads` resolver threads.
     #[must_use]
     pub fn new(cache_bytes: usize, threads: usize) -> Self {
         Self {
@@ -69,5 +70,15 @@ impl DataLayer {
         } else {
             self.threads
         }
+    }
+}
+
+impl Checkout {
+    pub(super) fn cold_resolver_pool(&self) -> Result<rayon::ThreadPool, DataError> {
+        resolver_pool::pool(
+            self.layer.resolver_threads(),
+            self.resolver_waiters.priority(),
+        )
+        .map_err(DataError::resolve)
     }
 }
