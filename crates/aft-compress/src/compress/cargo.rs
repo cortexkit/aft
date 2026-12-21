@@ -5,6 +5,7 @@ use crate::compress::generic::{floor_char_boundary, GenericCompressor};
 use crate::compress::line_cut::ensure_final_lines;
 use crate::compress::{CompressionResult, Compressor};
 
+mod empty_targets;
 mod failure_groups;
 mod failure_report;
 
@@ -31,7 +32,9 @@ impl Compressor for CargoCompressor {
         let summarize_build = subcommand.as_deref() == Some("build") && exit_code == Some(0);
         if !summarize_build {
             if let Some(raw) = short_output_passthrough(output).filter(|_| {
-                subcommand.as_deref() != Some("test") || !can_group_short_output(output)
+                subcommand.as_deref() != Some("test")
+                    || !(can_group_short_output(output)
+                        || empty_targets::has_filtered_targets(output))
             }) {
                 return raw;
             }
@@ -52,9 +55,9 @@ impl Compressor for CargoCompressor {
         output: &str,
         exit_code: Option<i64>,
     ) -> CompressionResult {
-        if let Some(raw) =
-            short_output_passthrough(output).filter(|_| !can_group_short_output(output))
-        {
+        if let Some(raw) = short_output_passthrough(output).filter(|_| {
+            !can_group_short_output(output) && !empty_targets::has_filtered_targets(output)
+        }) {
             return raw;
         }
         compress_test(output, exit_code)
@@ -538,7 +541,8 @@ fn compress_test(output: &str, exit_code: Option<i64>) -> CompressionResult {
                 &trim_trailing_lines(&result.join("\n")),
             )),
             total.as_deref(),
-        );
+        )
+        .map_text(empty_targets::fold);
     }
 
     let (failures, consumed) =
@@ -651,7 +655,7 @@ fn compress_test(output: &str, exit_code: Option<i64>) -> CompressionResult {
     if dropped > 0 {
         drops.insert(DropClass::Failure, dropped);
     }
-    let mut result = CompressionResult::with_class_drops(text, drops);
+    let mut result = CompressionResult::with_class_drops(empty_targets::fold(&text), drops);
     result.bounded_cargo_test_details = true;
     result
 }
@@ -783,10 +787,11 @@ pub(super) fn failure_summary_preserved(raw: &str, compressed: &str) -> bool {
     let mut saw_result = false;
     let compressed_lines: std::collections::HashSet<_> =
         compressed.lines().map(str::trim).collect();
+    let folded = empty_targets::folded_results(raw, compressed);
     for line in raw.lines().map(str::trim) {
         if line.starts_with("test result:") {
             saw_result = true;
-            if !compressed_lines.contains(line) {
+            if !compressed_lines.contains(line) && !folded.contains(line) {
                 return false;
             }
         }
