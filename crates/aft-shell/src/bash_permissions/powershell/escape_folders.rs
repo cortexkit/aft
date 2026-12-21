@@ -169,7 +169,16 @@ fn activate(
             while matches!(scan.scopes[caller].kind, ScopeKind::Deferred(_)) {
                 caller = scan.scopes[caller].parent;
             }
-            reached[caller].as_folders(root, live[caller].as_ref())
+            if reached[caller].known.is_empty() {
+                // A child launched from a deferred body was not walked in
+                // the first pass, so its possible call folders are incomplete.
+                activate(caller, place_deferred, scan, live, reached, root);
+                let mut folders = live[caller].as_ref().unwrap_or(root).clone();
+                folders.change(None);
+                folders
+            } else {
+                reached[caller].as_folders(root)
+            }
         }
         ScopeKind::Child { unknown_start }
             if activate(scope.parent, place_deferred, scan, live, reached, root) =>
@@ -206,14 +215,7 @@ impl Reached {
         self.known.extend(folders.exact.iter().cloned());
     }
 
-    fn as_folders(&self, root: &Folders, caller: Option<&Folders>) -> Folders {
-        if self.known.is_empty() {
-            let mut folders = caller.unwrap_or(root).clone();
-            if caller.is_some() && self.unknown {
-                folders.change(None);
-            }
-            return folders;
-        }
+    fn as_folders(&self, root: &Folders) -> Folders {
         let mut folders = root.clone();
         folders.exact = if self.unknown {
             None

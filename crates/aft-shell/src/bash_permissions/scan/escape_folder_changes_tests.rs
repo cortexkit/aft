@@ -218,11 +218,13 @@ fn powershell_escape_child_location_changes_stay_in_the_child() {
             "{command}: {report:?}"
         );
     }
-    let report = powershell_report(
-        &f,
+    for command in [
         "Start-Job { Set-Location $dest; Get-Content README.md }",
-    );
-    assert!(report.unplaced_relative, "{report:?}");
+        "function f { Start-Job { function g { Get-Content README.md }; Set-Location $dest; g } }; f",
+    ] {
+        let report = powershell_report(&f, command);
+        assert!(report.unplaced_relative, "{command}: {report:?}");
+    }
 }
 
 /// Bash keeps every folder a shell may be in after a change, including the
