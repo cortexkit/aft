@@ -55,7 +55,7 @@ impl Fixture {
             config.project_root = Some(root.as_path().into());
             config.storage_dir = Some(dir.path().join("store"));
         });
-        ctx.set_db(Arc::new(StdMutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         )));
         let executor = Arc::new(Executor::new());

@@ -127,7 +127,7 @@ pub(crate) use aft_base::jsonc_edit;
 pub(crate) use aft_base::language;
 #[cfg(test)]
 pub(crate) use aft_base::large_read_counts;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) use aft_base::launch_fds;
 pub(crate) use aft_base::list_envelope;
 pub(crate) use aft_base::log_ctx;
@@ -207,7 +207,7 @@ pub mod run_tool_call;
 pub(crate) use aft_base::shell_format;
 pub(crate) use aft_base::storage_path;
 pub(crate) use aft_base::subc_config;
-#[cfg(any(test, unix))]
+#[cfg(unix)]
 pub(crate) use aft_db::sandbox_profile;
 pub(crate) use aft_engine::local_secret;
 pub(crate) use aft_engine::runtime_drain;
@@ -254,7 +254,7 @@ pub(crate) use aft_net::url_fetch;
 pub(crate) use aft_base::windows_command;
 #[cfg(any(test, windows))]
 pub(crate) use aft_base::windows_path;
-#[cfg(any(test, unix))]
+#[cfg(unix)]
 pub(crate) use aft_github::worker_jail_canary;
 
 #[cfg(all(test, target_os = "linux"))]

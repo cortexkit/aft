@@ -1600,7 +1600,7 @@ impl SettlementGroup {
 /// Cancellation consumes an unused claim; hold expiry can return a one-time
 /// answer to its original ask so an identical retry does not need approval again.
 pub struct ClaimedAsk {
-    db: Arc<StdMutex<crate::db::TrackedConnection>>,
+    db: Arc<crate::db::DbMutex>,
     key: AskKey,
     holder: String,
     armed: AtomicBool,
@@ -1899,9 +1899,7 @@ const POISONED: &str = "aft.db mutex is poisoned";
 /// that takes the lock itself, possibly more than once.
 pub async fn with_db_handle<T: Send + 'static>(
     call: &HeldCall,
-    work: impl FnOnce(&std::sync::Mutex<crate::db::TrackedConnection>, &AppContext) -> Result<T, String>
-        + Send
-        + 'static,
+    work: impl FnOnce(&crate::db::DbMutex, &AppContext) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let Some(ctx) = call.executor.actor_context(&call.identity.root) else {
         return Err("executor actor is not registered".into());
@@ -1984,7 +1982,7 @@ fn head_policy(head: Option<&AccessPolicy>, grant: &AccessGrant) -> HeadPolicy {
 /// Resolve the worker's head policy, when `needed`, and run `check` with the
 /// database unlocked. Commit only if the stored head policy is unchanged.
 fn with_head_policy<T, R>(
-    db: &std::sync::Mutex<crate::db::TrackedConnection>,
+    db: &crate::db::DbMutex,
     ctx: &AppContext,
     identity: &RouteIdentity,
     requested: Option<&AccessGrant>,
@@ -2043,7 +2041,7 @@ pub(super) fn new_call_key() -> String {
 /// written under the lock.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare(
-    db: &std::sync::Mutex<crate::db::TrackedConnection>,
+    db: &crate::db::DbMutex,
     ctx: &AppContext,
     identity: &RouteIdentity,
     tool: &str,
@@ -3393,7 +3391,7 @@ fn presence_answer(call: &HeldCall, grant: &Permission) -> Hold {
 /// current policy, resolved on disk with the aft.db lock released.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_allow(
-    db: &std::sync::Mutex<crate::db::TrackedConnection>,
+    db: &crate::db::DbMutex,
     ctx: &AppContext,
     identity: &RouteIdentity,
     key: &AskKey,
@@ -3583,7 +3581,7 @@ pub struct ParkedAsk {
     pub call: ConsentCall,
     pub key: AskKey,
     pub file_call_key: Option<String>,
-    pub db: Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
+    pub db: Arc<crate::db::DbMutex>,
 }
 
 /// Withdraw the asks a codemode run left open, once its scope has ended.
@@ -3888,7 +3886,7 @@ pub(super) fn start_macos_permission_cleanup(app: Arc<crate::context::App>, path
 
 #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
 pub async fn withdraw_macos_permission_cards(
-    db: Arc<StdMutex<crate::db::TrackedConnection>>,
+    db: Arc<crate::db::DbMutex>,
 ) -> Result<usize, ConsentError> {
     use rusqlite::params;
     let transport =
@@ -3986,7 +3984,7 @@ pub async fn withdraw_macos_permission_cards(
 }
 
 pub async fn macos_permissions(
-    db: Arc<StdMutex<crate::db::TrackedConnection>>,
+    db: Arc<crate::db::DbMutex>,
     identity: RouteIdentity,
     observations: Vec<crate::bounded_io::PermissionObservation>,
 ) -> Result<(), ConsentError> {

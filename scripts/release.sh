@@ -385,6 +385,13 @@ echo "→ Rebuilding local binary with new version..."
 # client that held an idle socket while the server compiled other seats' crates;
 # the release link is a single crate and gains nothing from the cache.
 bash scripts/check-cmake.sh
+if [[ -z "$(git status --porcelain)" ]]; then
+  export AFT_BUILD_GIT_SHA="$(git rev-parse HEAD)"
+  unset AFT_BUILD_GIT_SHA_ABSENCE_REASON
+else
+  unset AFT_BUILD_GIT_SHA
+  export AFT_BUILD_GIT_SHA_ABSENCE_REASON=dirty_tree
+fi
 RUSTC_WRAPPER= cargo build --features wasm-grammars --release -p agent-file-tools --quiet 2>&1 || { echo "Error: Release build failed"; exit 1; }
 
 # Update versioned cache only — never write to the flat cache path because

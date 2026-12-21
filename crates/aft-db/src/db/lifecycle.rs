@@ -799,6 +799,11 @@ pub(crate) fn sqlite_open_path(path: &Path) -> std::borrow::Cow<'_, Path> {
 }
 
 impl TrackedConnection {
+    /// The store this connection was opened for.
+    pub fn store(&self) -> SqliteStore {
+        self.store
+    }
+
     pub(super) fn compression_fold_revision(&self) -> u64 {
         self.compression_fold_revision
     }
@@ -876,7 +881,7 @@ impl TrackedConnection {
     }
 
     pub fn from_connection_attributed(
-        connection: Connection,
+        mut connection: Connection,
         store: SqliteStore,
         root_id: impl Into<String>,
     ) -> rusqlite::Result<Self> {
@@ -944,6 +949,20 @@ impl TrackedConnection {
             .cast::<c_void>();
         unsafe {
             rusqlite::ffi::sqlite3_wal_hook(connection.handle(), Some(tracked_wal_hook), context);
+        }
+        if store == SqliteStore::AftDb {
+            // A guard on the shared connection that is held too long reports
+            // how much of the hold was SQL; this hook feeds it the statements.
+            connection.trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_PROFILE,
+                Some(|event: rusqlite::trace::TraceEvent<'_>| {
+                    if let rusqlite::trace::TraceEvent::Profile(statement, elapsed) = event {
+                        super::connection_mutex::note_statement(elapsed, || {
+                            super::connection_mutex::sql_excerpt(&statement.sql())
+                        });
+                    }
+                }),
+            )?;
         }
         register_open(store);
         let tracked = Self {
@@ -1506,7 +1525,7 @@ mod tests {
             conn.checkpoint_wal_as(WalCheckpointMode::Truncate, WriteDomain::AftDb)
                 .unwrap();
             let main_size = std::fs::metadata(&path).unwrap().len();
-            let pool = Arc::new(Mutex::new(conn));
+            let pool = Arc::new(crate::db::DbMutex::new(conn));
             deferred_checkpoint::register(&pool);
             let finished = test_hooks::finished(&path);
             let inline = inline_checkpoints_on_this_thread();
@@ -1574,7 +1593,7 @@ mod tests {
             .unwrap();
         let main_size = std::fs::metadata(&path).unwrap().len();
         let stats = conn.checkpoint_stats();
-        let pool = Arc::new(Mutex::new(conn));
+        let pool = Arc::new(crate::db::DbMutex::new(conn));
         deferred_checkpoint::register_shared(&pool);
         let finished = test_hooks::finished(&path);
         let gate = test_hooks::close_gate(&path);
@@ -1646,7 +1665,7 @@ mod tests {
             .unwrap();
         conn.checkpoint_wal_as(WalCheckpointMode::Truncate, WriteDomain::AftDb)
             .unwrap();
-        let pool = Arc::new(Mutex::new(conn));
+        let pool = Arc::new(crate::db::DbMutex::new(conn));
         deferred_checkpoint::register_shared(&pool);
         let finished = test_hooks::finished(&path);
         let gate = test_hooks::close_gate(&path);
@@ -1706,7 +1725,7 @@ mod tests {
             .unwrap();
         conn.checkpoint_wal_as(WalCheckpointMode::Truncate, WriteDomain::AftDb)
             .unwrap();
-        let pool = Arc::new(Mutex::new(conn));
+        let pool = Arc::new(crate::db::DbMutex::new(conn));
         deferred_checkpoint::register_shared(&pool);
         let finished = test_hooks::finished(&path);
         let gate = test_hooks::close_feedback_gate(&path);

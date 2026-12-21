@@ -101,6 +101,12 @@ pub struct RouteIdentity(
 );
 
 impl RouteIdentityData {
+    /// Code-mode results go to the program. Leave completion notices for the
+    /// owning session's top-level reply or runner notice.
+    pub(super) fn allows_inline_bg_completions(&self) -> bool {
+        self.call_mode != subc_protocol::call_mode::CallMode::Codemode
+    }
+
     pub(super) fn task_identity(&self) -> crate::bash_background::TaskIdentity {
         if let Some(identity) = self
             .run_owner

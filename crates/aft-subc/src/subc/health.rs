@@ -692,7 +692,7 @@ impl DispatchPathMetrics {
             bash_poll_touch_queued: AtomicUsize::new(0),
             deferred_bash_waits_in_flight: AtomicUsize::new(0),
             held_bash_calls: super::drain::HeldBashCalls::default(),
-            step_order: Default::default(),
+            step_order: super::step_order::StepOrder::tracked(),
             watch_yields: Default::default(),
             lifecycle_probe: StdMutex::new(None),
             reliable_push_budget_deferrals: AtomicU64::new(0),
@@ -2775,26 +2775,11 @@ impl HealthDiagnosticRollup {
             index_plane_outages: Vec::new(),
             storage_disk: Arc::default(),
             metrics,
-            memory_census: Arc::new(placeholder_memory_census()),
+            memory_census: Arc::new(super::memory_owners::placeholder_census()),
             memory_census_at_ms: None,
             memory_census_answers: 0,
         }
     }
-}
-
-/// The census served before a full snapshot exists, or when the executor could
-/// not be read without contention. Its unmeasured roots are null, but it
-/// still carries `process_io` at both census positions: that sample reads only
-/// process-wide kernel counters, so it never depends on the actor snapshot.
-/// Consumers can rely on the field; `available: false` marks a host or moment
-/// where the counters could not be read.
-fn placeholder_memory_census() -> Value {
-    let process_io = crate::process_io::ProcessIoSnapshot::capture().to_value();
-    json!({
-        "roots": Value::Null,
-        "process": { "process_io": process_io.clone() },
-        "process_io": process_io,
-    })
 }
 
 #[derive(Clone)]
@@ -2806,7 +2791,7 @@ struct PlaneTiming {
 }
 
 struct RetentionCountSample {
-    database: std::sync::Weak<std::sync::Mutex<crate::db::TrackedConnection>>,
+    database: std::sync::Weak<crate::db::DbMutex>,
     measured_at_ms: u64,
     rows: usize,
 }
@@ -2936,7 +2921,7 @@ impl HealthRollupCache {
 
     pub fn retention_count(
         &self,
-        database: Option<&Arc<std::sync::Mutex<crate::db::TrackedConnection>>>,
+        database: Option<&Arc<crate::db::DbMutex>>,
         now_ms: i64,
     ) -> (Option<usize>, Option<u64>) {
         let mut cached = self
@@ -3186,11 +3171,16 @@ impl HealthRollupCache {
                     }
                 }
             };
-            add_age(
-                census
-                    .get_mut("process")
-                    .and_then(|process| process.get_mut("allocator_observation_age_ms")),
-            );
+            if let Some(process) = census.get_mut("process") {
+                add_age(process.get_mut("allocator_observation_age_ms"));
+                for allocator in ["malloc_default_zone", "jemalloc"] {
+                    add_age(
+                        process
+                            .get_mut(allocator)
+                            .and_then(|sample| sample.get_mut("age_ms")),
+                    );
+                }
+            }
             if let Some(rows) = census.get_mut("roots").and_then(Value::as_object_mut) {
                 for row in rows.values_mut() {
                     add_age(row.get_mut("memory_measured_age_ms"));
@@ -4371,6 +4361,7 @@ pub fn build_health_diagnostic_rollup_from_actors(
             &census_snapshot,
             census_rows,
         );
+        super::memory_owners::append_route_owners(&mut memory_census["owners"]);
         memory_census["cache_roots"] = json!(cache_roots);
         memory_census["cache_unavailable"] = json!(cache_unavailable);
         if let Some(rows) = memory_census

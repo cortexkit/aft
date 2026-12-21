@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 fn ledger_ctx(dir: &tempfile::TempDir) -> Arc<crate::context::AppContext> {
     let ctx = test_support::test_ctx();
-    ctx.set_db(Arc::new(std::sync::Mutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     )));
     ctx
@@ -109,6 +109,23 @@ async fn next_frame(socket: &mut tokio::sync::mpsc::Receiver<WriterFrame>) -> Wr
 }
 
 fn keyed_read(corr: u64, call_key: &str) -> DecodedFrame {
+    request(
+        corr,
+        &json!({"name":"read", "arguments":{"filePath":"README.md"}, "call_key":call_key}),
+    )
+}
+
+fn stepped_keyed_read(call_key: &str) -> Value {
+    use cortexkit_role_tool_provider::call::{step_body, CallStep};
+
+    step_body(
+        keyed_read(7, call_key).body().unwrap().clone(),
+        &CallStep::new("msg", 0, vec![], vec![]),
+    )
+    .unwrap()
+}
+
+fn request(corr: u64, body: &Value) -> DecodedFrame {
     DecodedFrame {
         parsed_body: Default::default(),
         confinement: None,
@@ -120,14 +137,579 @@ fn keyed_read(corr: u64, call_key: &str) -> DecodedFrame {
             42,
             1,
             corr,
-            serde_json::to_vec(
-                &json!({"name":"read", "arguments":{"filePath":"README.md"}, "call_key":call_key}),
-            )
-            .unwrap(),
+            serde_json::to_vec(body).unwrap(),
         )
         .unwrap(),
         phase_trace: PhaseTrace::new(Instant::now()),
     }
+}
+
+#[test]
+fn keyed_call_logs_successful_patch() {
+    assert_patch_logs("patch-ok", "old", "ok", false);
+}
+
+#[test]
+fn keyed_call_logs_patch_context_mismatch() {
+    assert_patch_logs("patch-mismatch", "missing", "apply_patch_failed", false);
+}
+
+#[test]
+fn keyed_call_logs_late_result() {
+    assert_patch_logs("patch-late", "old", "late", true);
+}
+
+#[test]
+fn keyed_call_logs_closed_writer_durable() {
+    let key = "closed-writer-durable";
+    let logs = closed_writer_logs(key, true);
+    assert_keyed_call_logs(&logs, key, "read", "late");
+}
+
+#[test]
+fn keyed_call_logs_closed_writer_non_durable() {
+    let key = "closed-writer-non-durable";
+    let logs = closed_writer_logs(key, false);
+    assert_eq!(
+        logs.iter()
+            .filter(|line| line.contains("keyed call "))
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["INFO keyed call received carrier=direct key=closed-writer-non-durable route=42 tool=read"],
+        "no reply was sent and no result was retained"
+    );
+}
+
+fn closed_writer_logs(key: &str, durable: bool) -> Vec<String> {
+    let (_, logs) = crate::logging::capture_log_lines(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let call = admitted_call(key).await;
+                let request = keyed_read(7, key);
+                assert!(call.edge.has_waiting(&request.frame));
+                assert!(!call.edge.finish_waiting(&request.frame));
+                if !durable {
+                    call.with_conn(|conn| {
+                        conn.execute_batch(
+                            "CREATE TRIGGER refuse_settlement BEFORE UPDATE ON call_ledger
+                             BEGIN SELECT RAISE(ABORT, 'settlement fixture failure'); END;",
+                        )
+                        .unwrap();
+                    });
+                }
+
+                let (actual, socket) = tokio::sync::mpsc::channel(8);
+                let writer_refs = actual.downgrade();
+                let (writer, proxy) =
+                    call.edge
+                        .proxy(actual, call.executor.clone(), call.metrics.clone());
+                drop(socket);
+                let terminal =
+                    response(42, 1, 7, json!({"content":[{"type":"text","text":"done"}]}));
+                let expected_body = terminal.body.clone();
+                send_reliable_writer_frame(&writer, &call.metrics, terminal, "test")
+                    .await
+                    .unwrap();
+                finish_closed_writer(writer, proxy, writer_refs).await;
+                assert!(!call
+                    .edge
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .contains_key(&(route_key(42, 1), 7)));
+                let row = row(&call.ctx, &call.key).unwrap();
+                if durable {
+                    assert_eq!(row.state, State::Settled);
+                    assert_eq!(row.outcome.as_deref(), Some("ok"));
+                    assert_eq!(row.frame.unwrap().body, expected_body);
+                } else {
+                    assert_eq!(row.state, State::DispatchStarted);
+                    assert!(row.frame.is_none());
+                }
+            })
+    });
+    logs
+}
+
+async fn finish_closed_writer(
+    writer: WriterSender,
+    proxy: tokio::task::JoinHandle<()>,
+    writer_refs: tokio::sync::mpsc::WeakSender<WriterFrame>,
+) {
+    drop(writer);
+    proxy.await.unwrap();
+    // The settlement task holds its own writer sender until it has tried to
+    // forward the reply. Wait for that task before checking the captured logs.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while writer_refs.strong_count() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the settlement task must finish");
+}
+
+fn capture_ledger_logs(test: impl std::future::Future<Output = ()>) -> Vec<String> {
+    crate::logging::capture_log_lines(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(test)
+    })
+    .1
+}
+
+#[test]
+fn keyed_call_logs_retained_failed_replay() {
+    assert_failed_replay_logs("failed-replay", false, false);
+}
+
+#[test]
+fn keyed_call_logs_retained_failed_attached_replay() {
+    assert_failed_replay_logs("failed-attached-replay", true, false);
+}
+
+#[test]
+fn keyed_call_logs_closed_writer_replay() {
+    assert_failed_replay_logs("closed-replay", false, true);
+}
+
+#[test]
+fn keyed_call_logs_closed_writer_replay_after_attach() {
+    assert_failed_replay_logs("closed-attached-replay", true, true);
+}
+
+fn assert_failed_replay_logs(key: &str, attached: bool, closed_writer: bool) {
+    let logs = capture_ledger_logs(async {
+        let mut call = ledger_edge_fixture(key);
+        let route = route_key(42, 1);
+        let identity = call.routes.get_mut(&route).unwrap();
+        Arc::get_mut(&mut identity.0).unwrap().trust = BindTrust::Untrusted;
+        let arguments = json!({"path":"README.md"});
+        let digest =
+            composition_digest(&json!({"name":"read", "schema_pin":null, "arguments":arguments}))
+                .unwrap();
+        let recorded = RecordedFrame {
+            ty: FrameType::Response,
+            body: serde_json::to_vec(
+                &json!({"content":[{"type":"text","text":"read failed"}], "isError":true}),
+            )
+            .unwrap(),
+        };
+        let settle = || {
+            call.with_conn(|conn| {
+                assert!(ledger::settle(
+                    conn,
+                    &call.key,
+                    &recorded,
+                    "not_found",
+                    None,
+                    ledger::now_ms()
+                )
+                .unwrap());
+            })
+        };
+        call.with_conn(|conn| {
+            ledger::admit(conn, &call.key, &digest, None, State::DispatchStarted).unwrap();
+        });
+        let waiting = call
+            .edge
+            .attach_wait_without_poll
+            .get_or_init(Default::default);
+        if !attached {
+            settle();
+        }
+        let (actual, socket) = tokio::sync::mpsc::channel(8);
+        let writer_refs = actual.downgrade();
+        let socket = (!closed_writer).then_some(socket);
+        let (writer, proxy) = call
+            .edge
+            .proxy(actual, call.executor.clone(), call.metrics.clone());
+        let decoded = request(
+            8,
+            &json!({"name":"read", "arguments":arguments, "call_key":key}),
+        );
+        assert!(call
+            .edge
+            .defer(
+                decoded,
+                &call.routes,
+                &call.executor,
+                &writer,
+                &call.metrics
+            )
+            .is_ok());
+        if attached {
+            tokio::time::timeout(Duration::from_secs(30), waiting.notified())
+                .await
+                .expect("the repeat must attach before the row settles");
+            settle();
+        }
+        if let Some(mut socket) = socket {
+            let mut reply = next_frame(&mut socket).await;
+            assert_eq!(
+                (reply.header.corr, reply.header.ty),
+                (8, FrameType::Response)
+            );
+            reply.prepare_client_delivery().unwrap();
+            assert_eq!(
+                reply.body(),
+                recorded.body.as_slice(),
+                "the private code must not change the replay body"
+            );
+            drop(writer);
+            proxy.await.unwrap();
+            assert!(socket.recv().await.is_none());
+        } else {
+            finish_closed_writer(writer, proxy, writer_refs).await;
+            let settled = row(&call.ctx, &call.key).unwrap();
+            assert_eq!(settled.state, State::Settled);
+            assert_eq!(settled.frame.unwrap().body, recorded.body);
+        }
+    });
+    assert_keyed_call_logs(
+        &logs,
+        key,
+        "read",
+        if closed_writer { "late" } else { "not_found" },
+    );
+}
+
+#[test]
+fn keyed_call_logs_retained_running_hold_on_closed_writer() {
+    let key = "saved-running-hold";
+    assert_keyed_call_logs(&closed_handoff_logs(key, None), key, "bash", "late");
+}
+
+#[test]
+fn keyed_call_logs_retained_drain_handoff_on_closed_writer() {
+    let key = "saved-drain-handoff";
+    assert_keyed_call_logs(&closed_handoff_logs(key, Some(true)), key, "bash", "late");
+}
+
+#[test]
+fn keyed_call_logs_no_answer_for_unsaved_drain_handoff_on_closed_writer() {
+    let logs = closed_handoff_logs("unsaved-drain-handoff", Some(false));
+    assert_eq!(
+        logs.iter()
+            .filter(|line| line.contains("keyed call "))
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["INFO keyed call received carrier=direct key=unsaved-drain-handoff route=42 tool=bash"]
+    );
+}
+
+fn closed_handoff_logs(key: &str, drain_saved: Option<bool>) -> Vec<String> {
+    capture_ledger_logs(async {
+        let mut call = ledger_edge_fixture(key);
+        let route = route_key(42, 1);
+        let (actual, socket) = tokio::sync::mpsc::channel(8);
+        let writer_refs = actual.downgrade();
+        let (writer, proxy) = call
+            .edge
+            .proxy(actual, call.executor.clone(), call.metrics.clone());
+        let decoded = request(
+            7,
+            &json!({"name":"bash", "arguments":{"command":"true","description":"fixture"}, "call_key":key}),
+        );
+        assert!(call
+            .edge
+            .defer(
+                decoded,
+                &call.routes,
+                &call.executor,
+                &writer,
+                &call.metrics
+            )
+            .is_ok());
+        let admitted = tokio::time::timeout(Duration::from_secs(30), call.ready.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.frame.header.corr, 7);
+        assert!(!call.edge.finish_waiting(&admitted.frame));
+        call.with_conn(|conn| ledger::link_task(conn, &call.key, DRAIN_TASK).unwrap());
+        drop(socket);
+
+        if let Some(saved) = drain_saved {
+            if !saved {
+                call.with_conn(|conn| {
+                    conn.execute_batch(
+                        "CREATE TRIGGER refuse_detach BEFORE UPDATE OF recovered ON call_ledger
+                     BEGIN SELECT RAISE(ABORT, 'detach fixture failure'); END;",
+                    )
+                    .unwrap()
+                });
+            }
+            drain_bash(
+                &call.ctx,
+                &call.metrics,
+                &writer,
+                route,
+                call.routes[&route].clone(),
+            )
+            .await;
+        } else {
+            let frame = wire::build_held_frame(
+                PROTOCOL_VERSION,
+                route,
+                7,
+                control_flags(),
+                "running",
+                Some(json!({"task_id":DRAIN_TASK})),
+            )
+            .unwrap();
+            call.with_conn(|conn| {
+                assert!(
+                    ledger::hold_running(conn, &call.key, DRAIN_TASK, &frame.body, true).unwrap()
+                );
+            });
+            let held = WriterFrame::held(frame, "running", false);
+            send_reliable_writer_frame(&writer, &call.metrics, held, "test")
+                .await
+                .unwrap();
+        }
+        finish_closed_writer(writer, proxy, writer_refs).await;
+        call.with_conn(|conn| {
+            let recovered = conn
+                .query_row(
+                    "SELECT recovered FROM call_ledger WHERE carrier=?1 AND call_key=?2",
+                    rusqlite::params![call.key.carrier, call.key.call_key],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap();
+            assert_eq!(
+                recovered,
+                drain_saved.unwrap_or(true),
+                "the test must distinguish saved and unsaved handoffs"
+            );
+        });
+    })
+}
+
+#[test]
+fn keyed_call_logs_admission_refusal_but_not_unkeyed_calls() {
+    let (_, logs) = crate::logging::capture_log_lines(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut call = ledger_edge_fixture("refused-read");
+                let identity = call.routes.get_mut(&route_key(42, 1)).unwrap();
+                Arc::get_mut(&mut identity.0).unwrap().trust = BindTrust::Untrusted;
+                call.ctx.clear_db();
+                let (actual, mut socket) = tokio::sync::mpsc::channel(8);
+                let (writer, proxy) =
+                    call.edge
+                        .proxy(actual, call.executor.clone(), call.metrics.clone());
+                assert!(call
+                    .edge
+                    .defer(
+                        keyed_read(7, "refused-read"),
+                        &call.routes,
+                        &call.executor,
+                        &writer,
+                        &call.metrics,
+                    )
+                    .is_ok());
+                let reply = next_frame(&mut socket).await;
+                let body: Value = serde_json::from_slice(&reply.body).unwrap();
+                assert_eq!(body["isError"], true, "{body}");
+                assert!(
+                    body.get("errorCode").is_none() && body.get("structuredContent").is_none(),
+                    "{body}"
+                );
+                assert!(call.ready.try_recv().is_err());
+
+                let unkeyed = request(8, &json!({"name":"read", "arguments":{"path":"README.md"}}));
+                assert!(call
+                    .edge
+                    .defer(
+                        unkeyed,
+                        &call.routes,
+                        &call.executor,
+                        &writer,
+                        &call.metrics
+                    )
+                    .is_err());
+                send_reliable_writer_frame(
+                    &writer,
+                    &call.metrics,
+                    response(
+                        42,
+                        1,
+                        8,
+                        json!({"content":[{"type":"text","text":"unkeyed"}]}),
+                    ),
+                    "test",
+                )
+                .await
+                .unwrap();
+                assert_eq!(next_frame(&mut socket).await.header.corr, 8);
+                drop(writer);
+                proxy.await.unwrap();
+            })
+    });
+    assert_keyed_call_logs(&logs, "refused-read", "read", "database_unavailable");
+}
+
+#[test]
+fn keyed_call_logs_running_handoff_with_task_id() {
+    let (_, logs) = crate::logging::capture_log_lines(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut call = ledger_edge_fixture("handed-back");
+                let (actual, mut socket) = tokio::sync::mpsc::channel(8);
+                let (writer, proxy) =
+                    call.edge
+                        .proxy(actual, call.executor.clone(), call.metrics.clone());
+                let decoded = request(
+                    7,
+                    &json!({
+                        "name":"bash", "arguments":{"command":"true","description":"fixture"},
+                        "call_key":"handed-back"
+                    }),
+                );
+                assert!(call
+                    .edge
+                    .defer(
+                        decoded,
+                        &call.routes,
+                        &call.executor,
+                        &writer,
+                        &call.metrics
+                    )
+                    .is_ok());
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(30), call.ready.recv())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .frame
+                        .header
+                        .corr,
+                    7
+                );
+                let frame = wire::build_held_frame(
+                    PROTOCOL_VERSION,
+                    route_key(42, 1),
+                    7,
+                    control_flags(),
+                    "running",
+                    Some(json!({"task_id":"bash-0000000000000001"})),
+                )
+                .unwrap();
+                let held = WriterFrame::held(frame, "running", false);
+                send_reliable_writer_frame(&writer, &call.metrics, held, "test")
+                    .await
+                    .unwrap();
+                assert!(next_frame(&mut socket).await.held_reply);
+                drop(writer);
+                proxy.await.unwrap();
+            })
+    });
+    assert_keyed_call_logs(
+        &logs,
+        "handed-back",
+        "bash",
+        "held task=bash-0000000000000001",
+    );
+}
+
+fn assert_patch_logs(key: &str, expected_line: &str, outcome: &str, late: bool) {
+    let (_, logs) = crate::logging::capture_log_lines(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut call = ledger_edge_fixture(key);
+                let route = route_key(42, 1);
+                let identity = call.routes.get_mut(&route).unwrap();
+                Arc::get_mut(&mut identity.0).unwrap().scope = Some(
+                    serde_json::from_value(json!({
+                        "owner":{"kind":"reserved","module_id":"prefrontal-core"},
+                        "ref":"session","scope_epoch":1,"kind":"head","owner_authorized":true
+                    }))
+                    .unwrap(),
+                );
+                let path = call._dir.path().join("private-fixture.txt");
+                std::fs::write(&path, "old\n").unwrap();
+                call.ctx.update_config(|config| {
+                    config.project_root = Some(call._dir.path().into());
+                    config.storage_dir = Some(call._dir.path().join("storage"));
+                    config.format_on_edit = false;
+                });
+                let patch = format!(
+                    "*** Begin Patch\n*** Update File: {}\n@@\n-{expected_line}\n+new\n*** End Patch",
+                    path.display()
+                );
+                let (actual, mut socket) = tokio::sync::mpsc::channel(8);
+                let (writer, proxy) = call.edge.proxy(actual, call.executor.clone(), call.metrics.clone());
+                let decoded = request(7, &json!({"name":"patch", "preset":"head", "arguments":{"patchText":patch}, "call_key":key}));
+                assert!(call.edge.defer(decoded, &call.routes, &call.executor, &writer, &call.metrics).is_ok());
+                let admitted = tokio::time::timeout(Duration::from_secs(30), call.ready.recv())
+                    .await.unwrap().unwrap();
+                assert_eq!(admitted.frame.header.corr, 7);
+
+                if late {
+                    let held = consent::held_frame(PROTOCOL_VERSION, route, 7, control_flags()).unwrap();
+                    send_reliable_writer_frame(&writer, &call.metrics, held, "test").await.unwrap();
+                    assert!(next_frame(&mut socket).await.held_reply);
+                }
+
+                let req = serde_json::from_value(json!({
+                    "id":"patch-test", "command":"apply_patch", "patch_text":patch
+                })).unwrap();
+                let native = crate::commands::apply_patch::handle_apply_patch(&req, &call.ctx);
+                if expected_line == "missing" {
+                    assert!(!native.success, "{native:?}");
+                    assert_eq!(native.data["code"], "apply_patch_failed");
+                    assert_eq!(std::fs::read_to_string(path).unwrap(), "old\n");
+                } else {
+                    assert!(native.success, "{native:?}");
+                    assert_eq!(std::fs::read_to_string(path).unwrap(), "new\n");
+                }
+                let frame = build_tool_response_frame(
+                    PROTOCOL_VERSION, route, 7, control_flags(),
+                    &ToolCallResult { text: native.data["output"].as_str().unwrap().into(), response: native },
+                    BindTrust::FirstParty,
+                ).unwrap();
+                send_reliable_writer_frame(&writer, &call.metrics, frame, "test").await.unwrap();
+                if late {
+                    let settled = wait_for_settled(&call.ctx, &call.key).await;
+                    let entry: Value = serde_json::from_str(&settled.late_entry.unwrap()).unwrap();
+                    assert_eq!(entry["kind"], "result");
+                    assert_eq!(entry["call_key"], key);
+                } else {
+                    assert_eq!(next_frame(&mut socket).await.header.corr, 7);
+                }
+                drop(writer);
+                proxy.await.unwrap();
+                assert!(socket.recv().await.is_none());
+            })
+    });
+    assert_keyed_call_logs(&logs, key, "patch", outcome);
+}
+
+fn assert_keyed_call_logs(logs: &[String], key: &str, tool: &str, outcome: &str) {
+    let keyed: Vec<_> = logs
+        .iter()
+        .filter(|line| line.contains("keyed call "))
+        .collect();
+    let received =
+        format!("INFO keyed call received carrier=direct key={key} route=42 tool={tool}");
+    let answered =
+        format!("INFO keyed call answered carrier=direct key={key} route=42 outcome={outcome}");
+    assert_eq!(keyed, [&received, &answered]);
 }
 
 struct Attaching {
@@ -206,6 +788,15 @@ impl Attaching {
         frame: DecodedFrame,
         waits: &mut persistence::DatabaseWaits,
     ) {
+        self.admit_with_step_and_database_wait(frame, None, waits);
+    }
+
+    fn admit_with_step_and_database_wait(
+        &self,
+        frame: DecodedFrame,
+        step_resume: Option<step_order::Resume>,
+        waits: &mut persistence::DatabaseWaits,
+    ) {
         assert!(self
             .edge
             .defer_after_step(
@@ -215,12 +806,88 @@ impl Attaching {
                 &self.writer,
                 &self.metrics,
                 LedgerPrerequisites {
-                    step_resume: None,
+                    step_resume,
                     database_waits: Some(waits),
                 },
             )
             .is_ok());
     }
+}
+
+#[tokio::test]
+async fn keyed_read_resumed_step_waits_for_database() {
+    let mut call = ledger_edge_fixture("resumed-read-during-open");
+    let mut body = stepped_keyed_read(&call.key.call_key);
+    body["deadline_ms"] = json!(deadline_ms(Duration::from_secs(60)));
+    let mut waits = persistence::DatabaseWaits::default();
+    call.admit_with_database_wait(request(7, &body), &mut waits);
+    let resumed = tokio::time::timeout(
+        Duration::from_secs(2),
+        call.metrics.step_order.next_dispatch(),
+    )
+    .await
+    .expect("the keyed read must return from its step check");
+    assert!(matches!(resumed.resume, step_order::Resume::Allowed));
+
+    tokio::time::pause();
+    call.ctx.mark_database_runtime_initializing_for_test();
+    call.admit_with_step_and_database_wait(resumed.frame, Some(resumed.resume), &mut waits);
+    assert!(
+        !waits.is_empty(),
+        "the resumed keyed read must park while persistence opens"
+    );
+    assert!(row(&call.ctx, &call.key).is_none());
+    assert!(call.ready.try_recv().is_err());
+    assert!(call.replies.try_recv().is_err());
+    assert!(tokio::time::timeout(Duration::from_secs(14), waits.next_with_step())
+        .await
+        .is_err(), "the old three-second cap and the default ten-second budget must not shorten the caller's deadline");
+
+    call.ctx.finish_database_runtime(Ok(()));
+    let (frame, resume) = tokio::time::timeout(Duration::from_secs(2), waits.next_with_step())
+        .await
+        .expect("readiness must wake the parked step");
+    assert!(matches!(resume, Some(step_order::Resume::Allowed)));
+    call.admit_with_step_and_database_wait(frame, resume, &mut waits);
+    tokio::time::resume();
+    let admitted = tokio::time::timeout(Duration::from_secs(30), call.ready.recv())
+        .await
+        .unwrap()
+        .expect("ledger admission must not send the frame through step order again");
+    assert_eq!(admitted.frame.header.corr, 7);
+    assert_eq!(
+        row(&call.ctx, &call.key).unwrap().state,
+        State::DispatchStarted
+    );
+    assert!(call.replies.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn keyed_read_rechecks_step_probe_that_found_initializing_database() {
+    let call = ledger_edge_fixture("step-probe-during-open");
+    call.ctx.mark_database_runtime_initializing_for_test();
+    let refusal = call
+        .ctx
+        .database_runtime_refusal("step-key", "bash")
+        .unwrap();
+    let resume = step_order::Resume::Replay(Box::new(Err(refusal)));
+    let mut waits = persistence::DatabaseWaits::default();
+    let frame = request(7, &stepped_keyed_read(&call.key.call_key));
+    call.admit_with_step_and_database_wait(frame, Some(resume), &mut waits);
+    assert!(!waits.is_empty());
+
+    call.ctx.finish_database_runtime(Ok(()));
+    let (frame, resume) = tokio::time::timeout(Duration::from_secs(2), waits.next_with_step())
+        .await
+        .expect("readiness must wake the parked step probe");
+    call.admit_with_step_and_database_wait(frame, resume, &mut waits);
+    let retried = tokio::time::timeout(
+        Duration::from_secs(2),
+        call.metrics.step_order.next_dispatch(),
+    )
+    .await
+    .expect("a probe that did not reach the ledger must be retried");
+    assert!(matches!(retried.resume, step_order::Resume::Allowed));
 }
 
 #[tokio::test]
@@ -241,7 +908,7 @@ async fn keyed_read_waits_for_database_notification_before_durable_admission() {
     call.ctx.finish_database_runtime(Ok(()));
     let frame = tokio::time::timeout(Duration::from_secs(2), waits.next())
         .await
-        .expect("readiness must wake the call before the three-second budget");
+        .expect("readiness must wake the call before the default budget");
     call.admit_with_database_wait(frame, &mut waits);
     let admitted = tokio::time::timeout(Duration::from_secs(30), call.ready.recv())
         .await
@@ -258,20 +925,51 @@ async fn keyed_read_waits_for_database_notification_before_durable_admission() {
 
 #[tokio::test(start_paused = true)]
 async fn keyed_read_database_open_budget_expires_before_admission() {
+    assert_keyed_read_database_wait_expires(None, None).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn keyed_read_resumed_step_wait_stops_at_caller_deadline() {
+    assert_keyed_read_database_wait_expires(
+        Some(Duration::from_millis(1500)),
+        Some(step_order::Resume::Allowed),
+    )
+    .await;
+}
+
+fn deadline_ms(after: Duration) -> u64 {
+    (ledger::now_ms() as u64).saturating_add(after.as_millis() as u64)
+}
+
+async fn assert_keyed_read_database_wait_expires(
+    caller_budget: Option<Duration>,
+    step_resume: Option<step_order::Resume>,
+) {
     let mut call = ledger_edge_fixture("read-open-deadline");
     call.ctx.mark_database_runtime_initializing_for_test();
     let mut waits = persistence::DatabaseWaits::default();
-    let mut frame = keyed_read(7, &call.key.call_key);
-    frame.phase_trace = PhaseTrace::new(tokio::time::Instant::now().into_std());
-    call.admit_with_database_wait(frame, &mut waits);
+    let mut body = keyed_read(7, &call.key.call_key).body().unwrap().clone();
+    let received_at = tokio::time::Instant::now();
+    let receipt_unix_ms = 1_000_000;
+    if let Some(budget) = caller_budget {
+        body["deadline_ms"] = json!(receipt_unix_ms + budget.as_millis() as u64);
+    }
+    let mut frame = request(7, &body);
+    frame.phase_trace = PhaseTrace::new_with_receipt_clock(received_at.into_std(), receipt_unix_ms);
+    call.admit_with_step_and_database_wait(frame, step_resume, &mut waits);
     assert!(!waits.is_empty());
-    assert!(tokio::time::timeout(Duration::from_secs(2), waits.next())
-        .await
-        .is_err());
-    let frame = tokio::time::timeout(Duration::from_secs(2), waits.next())
-        .await
-        .expect("the read must resume after three seconds even if the store never opens");
-    call.admit_with_database_wait(frame, &mut waits);
+    let deadline = received_at + caller_budget.unwrap_or(persistence::WAIT_BUDGET);
+    let timer_tick_slack = Duration::from_millis(10);
+    assert!(
+        tokio::time::timeout_at(deadline - timer_tick_slack, waits.next_with_step())
+            .await
+            .is_err()
+    );
+    let (frame, resume) =
+        tokio::time::timeout_at(deadline + timer_tick_slack, waits.next_with_step())
+            .await
+            .expect("the read must resume when its deadline expires even if the store never opens");
+    call.admit_with_step_and_database_wait(frame, resume, &mut waits);
     assert!(waits.is_empty(), "an expired wait must not park again");
 
     let reply = next_frame(&mut call.replies).await;

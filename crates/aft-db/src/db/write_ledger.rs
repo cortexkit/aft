@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::db::TrackedConnection;
+use crate::db::DbMutex;
 
 /// How long a fold keeps retrying while another process holds the write lock
 /// on `aft.db`, before it is deferred to the next run.
@@ -30,7 +30,7 @@ pub fn folds_deferred_total() -> u64 {
 /// A fold that finds the database busy is deferred, not failed: the in-memory
 /// counters only advance their folded marks after a commit, so the next run
 /// writes everything this one could not.
-pub fn maybe_spawn_fold(db: Option<Arc<Mutex<TrackedConnection>>>) {
+pub fn maybe_spawn_fold(db: Option<Arc<DbMutex>>) {
     static IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static LAST: std::sync::OnceLock<Mutex<Option<Instant>>> = std::sync::OnceLock::new();
     use std::sync::atomic::Ordering;

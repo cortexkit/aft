@@ -166,9 +166,8 @@ export function deadTransportStubSource(bodyPath: string): string {
  *
  * So the dead state is a stand-in that accepts the bash request and then
  * dies; see DEAD_TRANSPORT_STUB_BODY for why every other request still reaches
- * the real binary. Both orderings now end in an undeterminable outcome, and
- * the refusal the rows assert is a property of the transport failure rather
- * than of the timing.
+ * the real binary. The harness must wait for the plugin to observe the old
+ * child's exit before dispatching bash, or bash can still land on that child.
  *
  * The variable therefore names a symlink: the real binary while the plugin
  * starts and registers, the stand-in for the declared window.
@@ -253,7 +252,6 @@ function isolationRootWriter(_stateRoot: string): StandInFileWriter {
   return async ({ content, executable }) =>
     executable ? cachedExecutable(content) : cachedTextFile(content);
 }
-
 
 /**
  * Point the scenario's `aft` at the real binary or at the stand-in.

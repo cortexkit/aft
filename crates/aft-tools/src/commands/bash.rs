@@ -542,6 +542,22 @@ fn handle_with_preflight(
 
     crate::bash_background::enter_runon_phase("workdir_return_paths");
     let requested_workdir = resolve_workdir(params.workdir.as_deref(), ctx);
+    // Diagnose a missing working folder before checking where the runner's
+    // output files would be copied back.
+    if params.runon.is_some()
+        && requested_workdir
+            .metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Response::error(
+            &req.id,
+            "remote_run_refused",
+            format!(
+                "runon refused: the working folder {} doesn't exist; the command did not run",
+                requested_workdir.display()
+            ),
+        );
+    }
     // A leading cd provides a base for interpreting relative paths, but the
     // shell must perform the cd to set PWD and OLDPWD itself.
     // Bash can search CDPATH for a relative cd operand; it may come from the
@@ -3598,8 +3614,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn worker_preset_bash_reads_budget_file_and_defaults_missing_or_garbage_to_four() {
-        // Defaults apply only when the child inherits no caller-selected budget.
+    fn worker_preset_bash_reads_valid_budget_and_skips_missing_or_garbage() {
+        // The budget applies only when the child inherits no caller-selected value.
         // Nextest itself sets NEXTEST_TEST_THREADS in the fixture's environment.
         let _environment = without_test_thread_environment();
         let container = tempfile::tempdir().unwrap();
@@ -3627,7 +3643,7 @@ mod tests {
                 &worker_thread_output_request("budget-missing"),
                 true
             ),
-            "4|4"
+            "unset|unset"
         );
 
         std::fs::write(&budget_path, "garbage\n").unwrap();
@@ -3638,7 +3654,7 @@ mod tests {
                 &worker_thread_output_request("budget-invalid"),
                 true
             ),
-            "4|4"
+            "unset|unset"
         );
     }
 

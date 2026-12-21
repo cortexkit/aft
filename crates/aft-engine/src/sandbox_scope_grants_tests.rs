@@ -50,7 +50,7 @@ fn granted_checkout_controls_join_relaxed_denies() {
         },
     )
     .unwrap();
-    ctx.set_db(Arc::new(std::sync::Mutex::new(conn)));
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(conn)));
     crate::access_policy::with_scope(Some(scope), || {
         let profile =
             relaxed_profile_for_test(&ctx, &home, &[root.clone()], &root, &store, &task_io, &temp)
@@ -160,7 +160,7 @@ fn worker_scope_grants_reach_both_shell_profiles_without_widening() {
         },
     )
     .unwrap();
-    ctx.set_db(Arc::new(std::sync::Mutex::new(conn)));
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(conn)));
 
     crate::access_policy::with_scope(Some(scope), || {
         let policy = ctx.access_policy("").unwrap();

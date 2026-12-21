@@ -1381,14 +1381,14 @@ mod tests {
     fn run_wal_checkpoint_edit_latency_probe(disk_writer: bool) {
         use std::io::Write;
         use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
         use std::time::Instant;
 
         let project = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
         let path = project.path().join("edited.txt");
         fs::write(&path, "value-0\n").unwrap();
-        let pool = Arc::new(Mutex::new(
+        let pool = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.path().join("aft.db")).unwrap(),
         ));
         pool.lock()

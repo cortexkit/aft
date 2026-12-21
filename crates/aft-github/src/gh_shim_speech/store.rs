@@ -15,6 +15,7 @@ use crate::gh_shim_speech::{Code, Refusal};
 use crate::db::access_grants::ScopeKey;
 use crate::db::file_identity::{self, FileIdentity};
 use crate::db::gh_speech::{self as rows, AuthorityRow, ScopeEndRow};
+use crate::db::DbMutex;
 use crate::db::TrackedConnection;
 use crate::gh_shim_speech::scope::ValidatedEnd;
 
@@ -35,7 +36,7 @@ pub(crate) enum WriteWait {
     Mint,
 }
 
-type Anchor = Mutex<TrackedConnection>;
+type Anchor = DbMutex;
 
 #[derive(Eq, Hash, PartialEq)]
 enum AnchorKey {
@@ -367,7 +368,7 @@ impl Store {
         let anchor = if let Some(anchor) = anchors.get(&key).and_then(Weak::upgrade) {
             anchor
         } else {
-            let anchor = Arc::new(Mutex::new(open()?));
+            let anchor = Arc::new(crate::db::DbMutex::new(open()?));
             anchors.insert(key, Arc::downgrade(&anchor));
             anchor
         };

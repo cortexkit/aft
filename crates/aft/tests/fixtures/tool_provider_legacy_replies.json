@@ -2344,5 +2344,217 @@
         "capture": "native Windows write to an existing directory; original-main renderer with declaration=false and authorized input hooks"
       }
     }
+  },
+  "runner_added": {
+    "source_commit": "fe240f7f4056557738afc4a9d36d9b63a798726d",
+    "source_description": "captured from the legacy rendering path (a route without the tool-result/v1 consumer declaration) of this branch's build, after runner sessions stopped applying disabled_tools; not from the live tool-result/v1 path and not from the pre-flip binary",
+    "tools": [
+      "delete",
+      "move",
+      "outline"
+    ],
+    "binary_sha256": "4dc7cb4811183fc76bc5a4ec0beb77ff5f86cf7ac189934f5d73d2b76b4386da",
+    "normalization": "only the disposable project root is replaced with {PROJECT}",
+    "presets": {
+      "head": [
+        {
+          "tool": "outline",
+          "arguments": {
+            "target": ".cortexkit/no-such.rs"
+          },
+          "reply": {
+            "content": [
+              {
+                "type": "text",
+                "text": "file not found: {PROJECT}/.cortexkit/no-such.rs"
+              }
+            ],
+            "isError": true,
+            "structuredContent": {
+              "id": "conformance-result-probe",
+              "success": false,
+              "code": "file_not_found",
+              "message": "file not found: {PROJECT}/.cortexkit/no-such.rs",
+              "text": "file not found: {PROJECT}/.cortexkit/no-such.rs"
+            }
+          },
+          "wire_body": "{\"content\":[{\"type\":\"text\",\"text\":\"file not found: {PROJECT}/.cortexkit/no-such.rs\"}],\"isError\":true,\"structuredContent\":{\"id\":\"conformance-result-probe\",\"success\":false,\"code\":\"file_not_found\",\"message\":\"file not found: {PROJECT}/.cortexkit/no-such.rs\",\"text\":\"file not found: {PROJECT}/.cortexkit/no-such.rs\"}}"
+        },
+        {
+          "tool": "delete",
+          "arguments": {
+            "files": [
+              ".cortexkit"
+            ]
+          },
+          "reply": {
+            "content": [
+              {
+                "type": "text",
+                "text": "delete failed for all 1 file(s):\n  {PROJECT}/.cortexkit: is a directory. Pass recursive: true to delete it with all contents."
+              }
+            ],
+            "isError": true,
+            "structuredContent": {
+              "id": "conformance-result-probe",
+              "success": false,
+              "code": "delete_failed",
+              "message": "delete failed for all 1 file(s):\n  {PROJECT}/.cortexkit: is a directory. Pass recursive: true to delete it with all contents.",
+              "complete": false,
+              "all_failed": true,
+              "deleted": [],
+              "skipped_files": [
+                {
+                  "file": "{PROJECT}/.cortexkit",
+                  "reason": "is a directory. Pass recursive: true to delete it with all contents.",
+                  "details": {
+                    "code": "invalid_request",
+                    "message": "delete_file: '{PROJECT}/.cortexkit' is a directory. Pass recursive: true to delete it with all contents."
+                  }
+                }
+              ],
+              "text": "delete failed for all 1 file(s):\n  {PROJECT}/.cortexkit: is a directory. Pass recursive: true to delete it with all contents."
+            }
+          },
+          "wire_body": "{\"content\":[{\"type\":\"text\",\"text\":\"delete failed for all 1 file(s):\\n  {PROJECT}/.cortexkit: is a directory. Pass recursive: true to delete it with all contents.\"}],\"isError\":true,\"structuredContent\":{\"id\":\"conformance-result-probe\",\"success\":false,\"code\":\"delete_failed\",\"message\":\"delete failed for all 1 file(s):\\n  {PROJECT}/.cortexkit: is a directory. Pass recursive: true to delete it with all contents.\",\"complete\":false,\"all_failed\":true,\"deleted\":[],\"skipped_files\":[{\"file\":\"{PROJECT}/.cortexkit\",\"reason\":\"is a directory. Pass recursive: true to delete it with all contents.\",\"details\":{\"code\":\"invalid_request\",\"message\":\"delete_file: '{PROJECT}/.cortexkit' is a directory. Pass recursive: true to delete it with all contents.\"}}],\"text\":\"delete failed for all 1 file(s):\\n  {PROJECT}/.cortexkit: is a directory. Pass recursive: true to delete it with all contents.\"}}"
+        },
+        {
+          "tool": "move",
+          "arguments": {
+            "path": ".cortexkit",
+            "destination": "tool-result-moved"
+          },
+          "reply": {
+            "content": [
+              {
+                "type": "text",
+                "text": "move_file: '{PROJECT}/.cortexkit' is a directory, not a file"
+              }
+            ],
+            "isError": true,
+            "structuredContent": {
+              "id": "conformance-result-probe",
+              "success": false,
+              "code": "invalid_request",
+              "message": "move_file: '{PROJECT}/.cortexkit' is a directory, not a file",
+              "text": "move_file: '{PROJECT}/.cortexkit' is a directory, not a file"
+            }
+          },
+          "wire_body": "{\"content\":[{\"type\":\"text\",\"text\":\"move_file: '{PROJECT}/.cortexkit' is a directory, not a file\"}],\"isError\":true,\"structuredContent\":{\"id\":\"conformance-result-probe\",\"success\":false,\"code\":\"invalid_request\",\"message\":\"move_file: '{PROJECT}/.cortexkit' is a directory, not a file\",\"text\":\"move_file: '{PROJECT}/.cortexkit' is a directory, not a file\"}}"
+        }
+      ],
+      "worker": [
+        {
+          "tool": "outline",
+          "arguments": {
+            "target": ".cortexkit/no-such.rs"
+          },
+          "reply": {
+            "content": [
+              {
+                "type": "text",
+                "text": "file not found: {PROJECT}/.cortexkit/no-such.rs"
+              }
+            ],
+            "isError": true,
+            "structuredContent": {
+              "id": "conformance-result-probe",
+              "success": false,
+              "code": "file_not_found",
+              "message": "file not found: {PROJECT}/.cortexkit/no-such.rs",
+              "text": "file not found: {PROJECT}/.cortexkit/no-such.rs"
+            }
+          },
+          "wire_body": "{\"content\":[{\"type\":\"text\",\"text\":\"file not found: {PROJECT}/.cortexkit/no-such.rs\"}],\"isError\":true,\"structuredContent\":{\"id\":\"conformance-result-probe\",\"success\":false,\"code\":\"file_not_found\",\"message\":\"file not found: {PROJECT}/.cortexkit/no-such.rs\",\"text\":\"file not found: {PROJECT}/.cortexkit/no-such.rs\"}}"
+        },
+        {
+          "tool": "delete",
+          "arguments": {
+            "files": [
+              ".cortexkit"
+            ]
+          },
+          "reply": {
+            "content": [
+              {
+                "type": "text",
+                "text": "delete failed for all 1 file(s):\n  {PROJECT}/.cortexkit: is a directory. Pass recursive: true to delete it with all contents."
+              }
+            ],
+            "isError": true,
+            "structuredContent": {
+              "id": "conformance-result-probe",
+              "success": false,
+              "code": "delete_failed",
+              "message": "delete failed for all 1 file(s):\n  {PROJECT}/.cortexkit: is a directory. Pass recursive: true to delete it with all contents.",
+              "complete": false,
+              "all_failed": true,
+              "deleted": [],
+              "skipped_files": [
+                {
+                  "file": "{PROJECT}/.cortexkit",
+                  "reason": "is a directory. Pass recursive: true to delete it with all contents.",
+                  "details": {
+                    "code": "invalid_request",
+                    "message": "delete_file: '{PROJECT}/.cortexkit' is a directory. Pass recursive: true to delete it with all contents."
+                  }
+                }
+              ],
+              "text": "delete failed for all 1 file(s):\n  {PROJECT}/.cortexkit: is a directory. Pass recursive: true to delete it with all contents."
+            }
+          },
+          "wire_body": "{\"content\":[{\"type\":\"text\",\"text\":\"delete failed for all 1 file(s):\\n  {PROJECT}/.cortexkit: is a directory. Pass recursive: true to delete it with all contents.\"}],\"isError\":true,\"structuredContent\":{\"id\":\"conformance-result-probe\",\"success\":false,\"code\":\"delete_failed\",\"message\":\"delete failed for all 1 file(s):\\n  {PROJECT}/.cortexkit: is a directory. Pass recursive: true to delete it with all contents.\",\"complete\":false,\"all_failed\":true,\"deleted\":[],\"skipped_files\":[{\"file\":\"{PROJECT}/.cortexkit\",\"reason\":\"is a directory. Pass recursive: true to delete it with all contents.\",\"details\":{\"code\":\"invalid_request\",\"message\":\"delete_file: '{PROJECT}/.cortexkit' is a directory. Pass recursive: true to delete it with all contents.\"}}],\"text\":\"delete failed for all 1 file(s):\\n  {PROJECT}/.cortexkit: is a directory. Pass recursive: true to delete it with all contents.\"}}"
+        },
+        {
+          "tool": "move",
+          "arguments": {
+            "path": ".cortexkit",
+            "destination": "tool-result-moved"
+          },
+          "reply": {
+            "content": [
+              {
+                "type": "text",
+                "text": "move_file: '{PROJECT}/.cortexkit' is a directory, not a file"
+              }
+            ],
+            "isError": true,
+            "structuredContent": {
+              "id": "conformance-result-probe",
+              "success": false,
+              "code": "invalid_request",
+              "message": "move_file: '{PROJECT}/.cortexkit' is a directory, not a file",
+              "text": "move_file: '{PROJECT}/.cortexkit' is a directory, not a file"
+            }
+          },
+          "wire_body": "{\"content\":[{\"type\":\"text\",\"text\":\"move_file: '{PROJECT}/.cortexkit' is a directory, not a file\"}],\"isError\":true,\"structuredContent\":{\"id\":\"conformance-result-probe\",\"success\":false,\"code\":\"invalid_request\",\"message\":\"move_file: '{PROJECT}/.cortexkit' is a directory, not a file\",\"text\":\"move_file: '{PROJECT}/.cortexkit' is a directory, not a file\"}}"
+        }
+      ],
+      "reader": [
+        {
+          "tool": "outline",
+          "arguments": {
+            "target": ".cortexkit/no-such.rs"
+          },
+          "reply": {
+            "content": [
+              {
+                "type": "text",
+                "text": "file not found: {PROJECT}/.cortexkit/no-such.rs"
+              }
+            ],
+            "isError": true,
+            "structuredContent": {
+              "id": "conformance-result-probe",
+              "success": false,
+              "code": "file_not_found",
+              "message": "file not found: {PROJECT}/.cortexkit/no-such.rs",
+              "text": "file not found: {PROJECT}/.cortexkit/no-such.rs"
+            }
+          },
+          "wire_body": "{\"content\":[{\"type\":\"text\",\"text\":\"file not found: {PROJECT}/.cortexkit/no-such.rs\"}],\"isError\":true,\"structuredContent\":{\"id\":\"conformance-result-probe\",\"success\":false,\"code\":\"file_not_found\",\"message\":\"file not found: {PROJECT}/.cortexkit/no-such.rs\",\"text\":\"file not found: {PROJECT}/.cortexkit/no-such.rs\"}}"
+        }
+      ]
+    }
   }
 }

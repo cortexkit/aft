@@ -493,6 +493,7 @@ impl BgTaskRegistry {
                 root_reclaim_group_unowned: false,
                 kill_in_flight: false,
                 buffer: BgBuffer::registered(&paths, BgMode::Pipes),
+                display_text_cache: Default::default(),
                 terminal_output_cache: None,
                 terminal_output_revision: 0,
                 terminal_output_cache_bytes: 0,

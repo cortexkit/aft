@@ -185,6 +185,7 @@ async fn step_order_normal_foreground_promotion_does_not_release_a_running_shell
             },
             claim,
             None,
+            true,
             false,
             received_at.into(),
             None,

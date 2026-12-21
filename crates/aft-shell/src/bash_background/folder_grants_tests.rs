@@ -139,7 +139,7 @@ fn folder_revoke_while_aft_was_down_stops_the_command_on_restore() {
     let storage = tempfile::tempdir().unwrap();
     let project = storage.path().to_path_buf();
     let session = "folder-restore";
-    let original = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
+    let original = BgTaskRegistry::new(Arc::new(std::sync::Mutex::new(None)));
     let spawn = |paths: &[&str]| {
         let _record = spawn_guard(Some(grants("worker", paths)));
         original
@@ -169,7 +169,7 @@ fn folder_revoke_while_aft_was_down_stops_the_command_on_restore() {
         &scope("worker", 3),
         &[Path::new("/kept")],
     );
-    let restarted = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
+    let restarted = BgTaskRegistry::new(Arc::new(std::sync::Mutex::new(None)));
     restarted.set_db_pool(db);
     restarted.replay_session(&project, session).unwrap();
 

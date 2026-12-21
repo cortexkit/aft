@@ -76,7 +76,7 @@ async fn scope_watch_end_kills_only_after_confirmation_and_live_rebind_kills_not
         config.project_root = Some(root.as_path().into());
         config.storage_dir = Some(dir.path().join("store"));
     });
-    let db = Arc::new(StdMutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     ));
     ctx.set_db(db.clone());
@@ -243,7 +243,7 @@ async fn startup_speech_end_failure_recovers_durable_grant_and_held_call_cleanup
     use crate::db::{access_grants as grants, call_ledger as ledger};
     use crate::subc::speech_startup;
 
-    struct RejectEnd(Arc<StdMutex<crate::db::TrackedConnection>>);
+    struct RejectEnd(Arc<crate::db::DbMutex>);
     impl Drop for RejectEnd {
         fn drop(&mut self) {
             let _ = self
@@ -260,7 +260,7 @@ async fn startup_speech_end_failure_recovers_durable_grant_and_held_call_cleanup
         config.project_root = Some(root.as_path().into());
         config.storage_dir = Some(dir.path().into());
     });
-    let db = Arc::new(StdMutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     ));
     ctx.set_db(db.clone());
@@ -413,7 +413,7 @@ async fn scope_watch_grant_and_held_mutations_update_selectors_without_census_ti
     use crate::db::{access_grants as grants, call_ledger as ledger};
     let (dir, root) = test_support::test_root("scope-watch-membership");
     let ctx = test_support::test_ctx();
-    let db = Arc::new(StdMutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     ));
     ctx.set_db(db.clone());
@@ -509,7 +509,7 @@ async fn scope_watch_shell_terminal_notification_removes_selector_without_end_pr
         config.project_root = Some(root.as_path().into());
         config.storage_dir = Some(dir.path().join("store"));
     });
-    ctx.set_db(Arc::new(StdMutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     )));
     let executor = Arc::new(Executor::new());
@@ -582,7 +582,7 @@ async fn scope_watch_handoff_case(evict_completed: bool) {
         config.project_root = Some(root.as_path().into());
         config.storage_dir = Some(dir.path().join("store"));
     });
-    let db = Arc::new(StdMutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     ));
     ctx.set_db(db.clone());

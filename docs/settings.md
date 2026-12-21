@@ -220,9 +220,9 @@ Values: `allow`, `ask`. This setting must be at the top level of the user settin
 
 ## approvals.card_check
 
-**Approval card check.** Choose whether to require an identity check when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`.
+**Verify it's you for approvals.** Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`.
 
-Values: `tap`, `tap_and_check`. This setting must be at the top level of the user settings file.
+Values: `tap` (Tap to approve), `tap_and_check` (Verify it's you to approve). This setting must be at the top level of the user settings file.
 
 ## bash
 

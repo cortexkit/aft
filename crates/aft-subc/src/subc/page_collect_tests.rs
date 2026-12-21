@@ -612,7 +612,7 @@ fn parity_fixture(route: ParityRoute) -> ParityFixture {
     // Saved grant scopes and approval modes live in the context's database.
     let storage = ctx.storage_dir();
     std::fs::create_dir_all(&storage).unwrap();
-    ctx.set_db(Arc::new(std::sync::Mutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&storage.join("aft.db")).unwrap(),
     )));
     std::fs::write(root.join("ok.txt"), "ok").unwrap();

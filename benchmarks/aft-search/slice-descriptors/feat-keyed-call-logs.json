@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Daemon edge logging: one INFO line when a keyed tool call arrives and one when it is answered. No search code changes."
+}

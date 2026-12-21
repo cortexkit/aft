@@ -1,7 +1,10 @@
 //! Same-machine history copy for a trusted management caller.
 
+pub(crate) mod paths;
 pub(crate) mod plan;
 mod receipts;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -9,10 +12,11 @@ use std::path::{Path, PathBuf};
 use cortexkit_project_identity::Presence;
 use serde::{Deserialize, Serialize};
 
+use self::paths::CopyPaths;
 use super::native::NativeStores;
 use super::participant::ResolvedSession;
-use super::registry::{self, ExportPaths};
-use super::{DropCounts, SnapshotGroup};
+use super::registry;
+use super::{DropCounts, SessionSnapshot, SnapshotGroup};
 use crate::backup::BackupStore;
 use crate::harness::Harness;
 
@@ -114,20 +118,22 @@ pub fn copy(stores: &NativeStores, request: Request) -> Result<Done, Error> {
         .registry
         .resolve(&folder)
         .map_err(Error::Unavailable)?;
-    let root = match project.root_records {
+    let root = match &project.root_records {
         Presence::Present(records) if !project.gone && !project.project_id.is_empty() => records
             .iter()
-            .filter(|record| registry::usable(record))
-            .map(|record| Path::new(&record.root))
-            .filter(|root| folder.starts_with(root))
-            .max_by_key(|root| root.components().count())
-            .map(Path::to_path_buf),
+            .filter(|record| registry::usable_for_copy(record))
+            .map(|record| (Path::new(&record.root), record.root_key.is_none()))
+            .filter(|(root, _)| {
+                folder.starts_with(root) && root.canonicalize().is_ok_and(|path| path == *root)
+            })
+            .max_by_key(|(root, _)| root.components().count()),
         _ => None,
     }
     .ok_or(Error::Invalid("Folder is not in a registered project."))?;
 
-    let from = request.from.resolve(from_harness, root.clone());
-    let to = request.to.resolve(to_harness, root);
+    let (root, keyless) = root;
+    let from = request.from.resolve(from_harness, root.to_path_buf());
+    let to = request.to.resolve(to_harness, root.to_path_buf());
     let mut locked = stores
         .try_copy(&from, &to)
         .map_err(Error::Unavailable)?
@@ -140,20 +146,23 @@ pub fn copy(stores: &NativeStores, request: Request) -> Result<Done, Error> {
     }
 
     let mut drops = DropCounts::default();
-    let mut paths = ExportPaths::for_project(stores.registry.as_ref(), &project.project_id);
-    let snapshot = locked
+    let local = receipt.plan.as_ref().map_or(keyless, |plan| plan.local);
+    let mut paths = CopyPaths::new(
+        stores.registry.as_ref(),
+        &project.project_id,
+        local.then_some(root),
+    );
+    let groups = locked
         .snapshot(&mut paths, &mut drops, receipt.plan.is_some())
         .map_err(Error::Unavailable)?;
     let projection = match &receipt.plan {
         Some(plan) => {
             drops = plan.dropped.clone();
-            plan.resume(snapshot.groups, stores.registry.as_ref())
+            plan.resume(groups, &mut paths)
                 .map_err(Error::Unavailable)?
                 .ok_or(Error::TargetNotEmpty)?
         }
-        None if snapshot.groups.is_empty() => Vec::new(),
-        None => snapshot
-            .project(stores.registry.as_ref(), &mut drops)
+        None => SessionSnapshot::project_groups(&groups, &mut drops, |path| paths.project(path))
             .map_err(Error::Unavailable)?,
     };
 
@@ -174,8 +183,8 @@ pub fn copy(stores: &NativeStores, request: Request) -> Result<Done, Error> {
     done.undo_files = undo_files.len();
     if !projection.is_empty() {
         if receipt.plan.is_none() {
-            let plan =
-                plan::Plan::new(&projection, done.dropped.clone()).map_err(Error::Unavailable)?;
+            let plan = plan::Plan::new(&projection, done.dropped.clone(), local)
+                .map_err(Error::Unavailable)?;
             receipt.save_pending(&plan)?;
         }
         locked.publish(&projection).map_err(Error::Unavailable)?;

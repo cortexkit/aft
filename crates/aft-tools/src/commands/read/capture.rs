@@ -575,6 +575,15 @@ mod tests {
         };
         let slot = capture::Slot::new(1024);
         let _guard = capture::enter(Some(slot.clone()));
+        // Without a call budget the read takes the default 5 s I/O budget and
+        // waits for GitHub only until 1 s before it ends. A slow hosted runner
+        // can spend most of that on setup before the in-process fixture
+        // answers, and the read then replies `github_read_pending`. This test
+        // checks what the capture keeps, not the wait, so give the call a
+        // budget long enough that the read waits for the fixture's answer.
+        let _budget = crate::bounded_io::enter(Some(crate::bounded_io::Budget::after(
+            std::time::Duration::from_secs(60),
+        )));
         let response = super::super::handle_read(&req, &ctx);
         super::super::GITHUB_READ_ENGINES
             .lock()

@@ -230,7 +230,7 @@ fn cap_final_output_at_threshold(
         marker,
         final_lines,
         failed,
-        false,
+        None,
     );
     pieced.into_capped(truncated)
 }
@@ -244,7 +244,7 @@ fn cap_preserving_pieces(
     marker: Option<&str>,
     final_lines: &[String],
     rescue_failures: bool,
-    completion_preview: bool,
+    completion_exit_ok: Option<bool>,
 ) -> (PiecedText, bool) {
     let header = super::escape_output::header_len(input.as_bytes());
     if header != 0 && header < threshold {
@@ -260,7 +260,7 @@ fn cap_preserving_pieces(
             marker,
             final_lines,
             rescue_failures,
-            completion_preview,
+            completion_exit_ok,
         );
         let mut result = PiecedText::whole(&input[..header]);
         result.append(body.through(&rest));
@@ -274,7 +274,7 @@ fn cap_preserving_pieces(
         marker,
         final_lines,
         rescue_failures,
-        completion_preview,
+        completion_exit_ok,
     )
 }
 
@@ -287,7 +287,7 @@ fn cap_body_pieces(
     marker: Option<&str>,
     final_lines: &[String],
     rescue_failures: bool,
-    completion_preview: bool,
+    completion_exit_ok: Option<bool>,
 ) -> (PiecedText, bool) {
     cap_test_verdict(
         input,
@@ -297,18 +297,34 @@ fn cap_body_pieces(
         marker,
         final_lines,
         rescue_failures,
-        completion_preview,
+        completion_exit_ok,
     )
     .map(|pieced| (pieced, true))
-    .unwrap_or_else(|| match marker {
-        Some(marker) => {
-            cap_head_tail_with_marker_pieces(input, threshold, keep_head, keep_tail, marker)
+    .unwrap_or_else(|| {
+        let threshold = threshold + completion_recovery_overhead(marker, completion_exit_ok);
+        match marker {
+            Some(marker) => {
+                cap_head_tail_with_marker_pieces(input, threshold, keep_head, keep_tail, marker)
+            }
+            None => cap_head_tail_pieces(input, threshold, keep_head, keep_tail),
         }
-        None => cap_head_tail_pieces(input, threshold, keep_head, keep_tail),
     })
 }
 
-/// Byte threshold under which a completion preview is passed through uncapped.
+fn completion_recovery_overhead(marker: Option<&str>, completion_exit_ok: Option<bool>) -> usize {
+    // The success cap is for command output. The recovery hint is separate
+    // overhead, so the lengths of its two artifact paths cannot hide verdicts.
+    if completion_exit_ok == Some(true) {
+        marker
+            .filter(|marker| !marker.is_empty())
+            .map_or(0, |marker| marker.len() + 1)
+    } else {
+        0
+    }
+}
+
+/// Command output threshold for a completion preview, excluding the recovery
+/// hint on success.
 pub fn completion_preview_threshold(exit_ok: bool) -> usize {
     completion_caps(exit_ok).0
 }
@@ -368,7 +384,7 @@ pub(crate) fn cap_completion_output_preserving_pieces(
         marker,
         final_lines,
         false,
-        true,
+        Some(exit_ok),
     )
 }
 
@@ -377,27 +393,33 @@ pub(crate) fn cap_completion_output_preserving_pieces(
 /// to stderr; concatenating those streams puts the results in the *middle*.
 /// A chronological byte cut can therefore hide every failure in a failed run.
 ///
-/// Status previews keep even required lines within the byte budget. Completion
-/// previews keep the existing policy: explicit verdicts and stream endings take
-/// precedence, but an oversized ordinary last line goes through the head/tail cut.
+/// Status previews keep even required lines within the byte budget. Failure
+/// completions can exceed it to keep failure details. An oversized ordinary
+/// final line in a completion still goes through the head/tail cut.
 #[allow(clippy::too_many_arguments)]
 fn cap_test_verdict(
     input: &str,
-    threshold: usize,
+    body_threshold: usize,
     keep_head: usize,
     keep_tail: usize,
     marker: Option<&str>,
     final_lines: &[String],
     rescue_failures: bool,
-    completion_preview: bool,
+    completion_exit_ok: Option<bool>,
 ) -> Option<PiecedText> {
+    let threshold = body_threshold + completion_recovery_overhead(marker, completion_exit_ok);
     if input.len() + marker.map_or(0, |marker| marker.len() + 1) <= threshold {
         return None;
     }
     let lines: Vec<&str> = input.trim_end().lines().collect();
     let verdict = crate::compress::cargo::test_verdict(&lines);
     let last = lines.len().checked_sub(1)?;
-    let last_line_overflows = completion_preview && lines[last].len() >= threshold;
+    let completion_preview = completion_exit_ok.is_some();
+    let successful_test = verdict
+        .as_ref()
+        .is_some_and(|verdict| verdict.leading_failure_end.is_none())
+        && completion_exit_ok.unwrap_or(!rescue_failures);
+    let last_line_overflows = completion_preview && lines[last].len() >= body_threshold;
     if !rescue_failures
         && verdict.is_none()
         && final_lines.is_empty()
@@ -417,6 +439,7 @@ fn cap_test_verdict(
             empty[index] = true;
         }
     }
+    let mut closing_lines = vec![last];
     for final_line in final_lines {
         let Some(index) = lines.iter().rposition(|line| *line == final_line) else {
             continue;
@@ -427,6 +450,7 @@ fn cap_test_verdict(
         // not make every earlier "ok" mandatory and defeat the byte budget.
         if !empty[index] {
             required[index] = true;
+            closing_lines.push(index);
         }
     }
     // Like the compressor line cut, always retain the command's last line,
@@ -462,6 +486,20 @@ fn cap_test_verdict(
     if empty_count > 0 {
         required_bytes += empty_summary.len() + 1;
     }
+    let chosen = (successful_test && required_bytes - 1 > essentials_budget).then(|| {
+        let empty_bytes = if empty_count > 0 {
+            empty_summary.len() + 1
+        } else {
+            0
+        };
+        select_successful_test_lines(
+            &lines,
+            &required,
+            &empty,
+            &closing_lines,
+            (essentials_budget + 1).saturating_sub(empty_bytes),
+        )
+    });
     keep_panic_messages(
         &lines,
         &mut required,
@@ -475,11 +513,14 @@ fn cap_test_verdict(
     let mut counted_empty = false;
     for (index, line) in lines.iter().enumerate() {
         let line_range = offset_in(input, line)..offset_in(input, line) + line.len();
-        if required[index] || empty[index] {
+        let keep = chosen
+            .as_ref()
+            .map_or(required[index], |chosen| chosen[index]);
+        if keep || empty[index] {
             if empty[index] && counted_empty {
                 continue;
             }
-            if required[index] {
+            if keep {
                 essentials.push((Some(line_range.start), *line));
                 if leading_failure_end.is_some_and(|end| index <= end) {
                     leading_count += 1;
@@ -488,7 +529,7 @@ fn cap_test_verdict(
                 essentials.push((None, empty_summary.as_str()));
                 counted_empty = true;
             }
-        } else {
+        } else if !required[index] {
             if context_lines > 0 {
                 context.insert("\n");
             }
@@ -496,7 +537,7 @@ fn cap_test_verdict(
             context.copy(input, line_range);
         }
     }
-    let budget = if completion_preview {
+    let budget = if completion_preview && chosen.is_none() {
         usize::MAX
     } else {
         essentials_budget
@@ -585,6 +626,53 @@ fn cap_test_verdict(
         output.append(capped);
         Some(output)
     }
+}
+
+// Nextest can print an individual libtest verdict for every successful test.
+// Test output can also contain expected panics. Spend bytes on the aggregate
+// verdicts and command endings before keeping individual test details.
+fn select_successful_test_lines(
+    lines: &[&str],
+    required: &[bool],
+    empty: &[bool],
+    closing_lines: &[usize],
+    mut room: usize,
+) -> Vec<bool> {
+    let mut keep = Vec::with_capacity(lines.len());
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        let important = required[index]
+            && (closing_lines.contains(&index)
+                || trimmed.starts_with("cargo test total:")
+                || trimmed.starts_with("Summary ["));
+        keep.push(important);
+        if important {
+            room = room.saturating_sub(line.len() + 1);
+        }
+    }
+    let mut keep_if_fits = |index: usize| {
+        if !keep[index] {
+            if let Some(left) = room.checked_sub(lines[index].len() + 1) {
+                keep[index] = true;
+                room = left;
+            }
+        }
+    };
+    // A wrapper may print a second verdict just before its final line.
+    for &index in closing_lines {
+        if let Some(previous) = lines[..index]
+            .iter()
+            .rposition(|line| !line.trim().is_empty())
+        {
+            if !empty[previous] {
+                keep_if_fits(previous);
+            }
+        }
+    }
+    for index in (0..required.len()).rev().filter(|&index| required[index]) {
+        keep_if_fits(index);
+    }
+    keep
 }
 
 // The test verdict already protects each selected panic location. Preserve
@@ -1384,9 +1472,14 @@ mod tests {
                 cap_completion_output(&input, exit_ok),
                 cap_head_tail(&input, threshold, head, tail)
             );
+            let marked_budget = if exit_ok {
+                threshold + marker.len() + 1
+            } else {
+                threshold
+            };
             assert_eq!(
                 cap_completion_output_with_marker(&input, marker, exit_ok),
-                cap_head_tail_with_marker(&input, threshold, head, tail, marker)
+                cap_head_tail_with_marker(&input, marked_budget, head, tail, marker)
             );
         }
     }

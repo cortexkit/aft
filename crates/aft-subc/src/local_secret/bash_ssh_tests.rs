@@ -399,7 +399,7 @@ fn local_ssh_bash_wiring_lists_signs_isolates_and_cleans_up() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn local_ssh_strict_seatbelt_call_has_a_live_socket() {
+fn local_ssh_strict_seatbelt_call_refuses_without_a_socket_scope() {
     let root = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
     let launcher = cortexkit_test_support::cargo_profile_dir_of(&std::env::current_exe().unwrap())
@@ -420,24 +420,34 @@ fn local_ssh_strict_seatbelt_call_has_a_live_socket() {
     .unwrap();
     let response =
         crate::subc::with_secret_identity_for_test(root.path(), stamp, || handle(&request, &ctx));
-    assert!(response.success, "{:?}", response.data);
-    let task = response.data["task_id"].as_str().unwrap();
-    await_terminal(&ctx, root.path(), task);
-    let storage = crate::bash_background::task_storage_dir(&ctx);
-    let output = ctx
-        .bash_background()
-        .status(
-            task,
-            "sandbox-spawn-test",
-            Some(root.path()),
-            Some(&storage),
-            4096,
-        )
-        .unwrap()
-        .output_preview;
-    // ssh-add reaches the socket, but AFT allows only the checked ssh executable
-    // to list identities. A connection failure would instead return exit code 2.
-    assert!(output.contains("live-agent-connected"), "{output}");
+    // The launcher must refuse before running the probe: the shared Seatbelt
+    // renderer cannot scope the nested per-call agent sockets yet.
+    if let Some(task) = response.data["task_id"].as_str() {
+        await_terminal(&ctx, root.path(), task);
+        let storage = crate::bash_background::task_storage_dir(&ctx);
+        let status = ctx
+            .bash_background()
+            .status(
+                task,
+                "sandbox-spawn-test",
+                Some(root.path()),
+                Some(&storage),
+                4096,
+            )
+            .unwrap();
+        assert!(status.info.sandbox_unavailable, "{status:?}");
+        assert!(
+            !status.output_preview.contains("live-agent-connected"),
+            "{status:?}"
+        );
+    } else {
+        assert!(!response.success, "{:?}", response.data);
+        assert_eq!(
+            response.data["code"], "sandbox_unavailable",
+            "{:?}",
+            response.data
+        );
+    }
 }
 
 fn spawn_test_context(project_root: &Path, storage_dir: &Path) -> AppContext {

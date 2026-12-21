@@ -98,6 +98,7 @@ pub use host::*;
 mod build_slots;
 #[cfg(unix)]
 mod native_launch;
+pub mod native_profile;
 #[cfg(unix)]
 use crate::bash_background::profile_steps::{enter_profile_step, ProfileStep};
 
@@ -4748,7 +4749,6 @@ pub(crate) fn create_task_temp_dir(task_bundle_dir: &Path) -> Result<PathBuf, St
 }
 
 /// Host-owned namespace for command-private scratch and broker endpoints.
-
 #[cfg(unix)]
 pub fn managed_task_temp_root() -> &'static Path {
     task_temp::root()

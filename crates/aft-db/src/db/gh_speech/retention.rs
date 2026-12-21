@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, TransactionBehavior};
 
-use crate::db::{MaintenanceWriteError, TrackedConnection};
+use crate::db::{DbMutex, MaintenanceWriteError};
 
 /// How long a revoked authority is kept after its revocation was recorded.
 /// A revoked row authorizes nothing; the day is a margin that keeps recent rows
@@ -119,7 +119,7 @@ static PROGRESS: Mutex<Option<ConnectionProgress>> = Mutex::new(None);
 /// no later connection can be allocated at the same address and be mistaken
 /// for it.
 pub(crate) struct ConnectionProgress {
-    owner: Weak<Mutex<TrackedConnection>>,
+    owner: Weak<DbMutex>,
     progress: Progress,
 }
 
@@ -127,7 +127,7 @@ pub(crate) struct ConnectionProgress {
 /// full pass) when `slot` belongs to another connection or is empty.
 pub(crate) fn progress_for<'a>(
     slot: &'a mut Option<ConnectionProgress>,
-    db: &Arc<Mutex<TrackedConnection>>,
+    db: &Arc<DbMutex>,
 ) -> &'a mut Progress {
     let same = slot
         .as_ref()
@@ -369,7 +369,7 @@ fn contention(error: MaintenanceWriteError) -> Result<&'static str, String> {
 /// for the connection get it between batches. `cursor` moves only when a
 /// batch commits.
 fn run_batches<C>(
-    db: &Mutex<TrackedConnection>,
+    db: &DbMutex,
     cursor: &mut C,
     budget: Duration,
     mut batch: impl FnMut(&mut Connection, &C) -> rusqlite::Result<Batched<C>>,
@@ -425,7 +425,7 @@ fn run_batches<C>(
 /// deleted (not in phase `revoked`) cannot fill every batch. It returns to the
 /// start once a batch finds fewer candidates than its limit.
 pub(crate) fn sweep(
-    db: &Mutex<TrackedConnection>,
+    db: &DbMutex,
     cursor: &mut String,
     now_ms: i64,
     budget: Duration,
@@ -450,7 +450,7 @@ pub(crate) fn sweep(
 /// Walk the revocations recorded after rowid `through` (see
 /// [`delete_recent_batch`]), moving `through` past each one examined.
 pub(crate) fn sweep_recent(
-    db: &Mutex<TrackedConnection>,
+    db: &DbMutex,
     through: &mut i64,
     now_ms: i64,
     budget: Duration,
@@ -467,7 +467,7 @@ pub(crate) fn sweep_recent(
 /// One tick: a full pass until one has ended in this process, then walks of
 /// the revocations recorded since.
 pub(crate) fn tick(
-    db: &Mutex<TrackedConnection>,
+    db: &DbMutex,
     progress: &mut Progress,
     now_ms: i64,
     budget: Duration,
@@ -504,7 +504,7 @@ pub(crate) fn tick(
 /// with incremental auto-vacuum can return free pages to the file system a
 /// bounded number at a time; any other mode keeps them for reuse by later
 /// writes, and this does nothing.
-fn incremental_vacuum(db: &Mutex<TrackedConnection>, pages: i64) -> Result<Option<i64>, String> {
+fn incremental_vacuum(db: &DbMutex, pages: i64) -> Result<Option<i64>, String> {
     let outcome = crate::db::maintenance_write(db, BUSY_WAIT, |conn| {
         // 2 is INCREMENTAL; 0 (NONE) and 1 (FULL) need nothing here.
         let mode: i64 = conn.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
@@ -532,7 +532,7 @@ fn incremental_vacuum(db: &Mutex<TrackedConnection>, pages: i64) -> Result<Optio
 }
 
 /// The retention tick's entry point: one bounded tick, logged.
-pub(crate) fn run_tick(db: &Arc<Mutex<TrackedConnection>>, now_ms: i64) {
+pub(crate) fn run_tick(db: &Arc<DbMutex>, now_ms: i64) {
     let mut slot = PROGRESS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

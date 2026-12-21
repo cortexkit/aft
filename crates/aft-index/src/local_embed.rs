@@ -33,14 +33,43 @@ use ort::session::Session;
 use ort::value::Tensor;
 use tokenizers::Tokenizer;
 
+use crate::search_state::rerank::onnx::{
+    pinned_files, pinned_snapshot_dir, verify_pinned_files, AllowedModel, PinnedFile,
+};
 use crate::semantic_index::{format_embedding_init_error, pre_validate_onnx_runtime};
 use crate::slog_info;
 
-/// HuggingFace repo fastembed used for all-MiniLM-L6-v2; we reuse the same repo
-/// and on-disk cache layout so already-downloaded models are picked up offline.
-const MINILM_REPO: &str = "Qdrant/all-MiniLM-L6-v2-onnx";
-const MINILM_MODEL_FILE: &str = "model.onnx";
-const MINILM_TOKENIZER_FILE: &str = "tokenizer.json";
+/// The all-MiniLM-L6-v2 files, from the Hugging Face repo fastembed used, kept
+/// in the same on-disk cache layout so already-downloaded models are picked up
+/// offline. Pinned to one commit with each file's sha256, as the rerankers are,
+/// so a moved `main` branch can never change the model behind persisted
+/// vectors. Only a snapshot whose files all match is loaded.
+///
+/// The commit is the one fastembed caches hold, not the repo's current `main`.
+/// Later commits on `main` changed `tokenizer.json` (truncation 256 and
+/// batch-longest padding instead of truncation 128 and fixed 128-token
+/// padding; `model.onnx` is unchanged). AFT keeps the tokenizer's padding, so
+/// moving to them would change the vectors existing indexes were built with;
+/// that needs a reindex decision first.
+///
+/// The model hash is the Hugging Face API's LFS sha256 at the commit
+/// (`/api/models/<repo>/revision/<commit>?blobs=true`); both hashes were
+/// cross-checked against downloads at the commit and against a fastembed
+/// cache.
+pub(crate) const MINILM: AllowedModel = AllowedModel {
+    name: "all-MiniLM-L6-v2",
+    repo: "Qdrant/all-MiniLM-L6-v2-onnx",
+    commit: "5f1b8cd78bc4fb444dd171e59b18f3a3af89a079",
+    model_file: PinnedFile {
+        path: "model.onnx",
+        sha256: "bbd7b466f6d58e646fdc2bd5fd67b2f5e93c0b687011bd4548c420f7bd46f0c5",
+    },
+    extra_files: &[],
+    tokenizer_file: PinnedFile {
+        path: "tokenizer.json",
+        sha256: "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0",
+    },
+};
 /// fastembed forces truncation to min(512, model_max_length=512). Existing
 /// indexes were built at 512, so we MUST match it — the tokenizer.json itself
 /// ships max_length=128, which would silently shorten long inputs and break
@@ -734,21 +763,40 @@ fn mask_at(mask: &ndarray::Array2<i64>, row: usize, col: usize) -> i64 {
     mask[[row, col]]
 }
 
-/// Resolve the MiniLM model.onnx + tokenizer.json, reusing an existing local
-/// download when present (offline-safe) and falling back to an hf-hub fetch.
+/// Resolve the MiniLM model.onnx + tokenizer.json: the pinned snapshot already
+/// in the cache when both files match their pinned hashes (offline-safe),
+/// otherwise an hf-hub fetch of the pinned commit.
 fn resolve_model_files(cache_dir: Option<&Path>) -> Result<(PathBuf, PathBuf), String> {
     let cache_dir = match cache_dir {
         Some(path) => path.to_path_buf(),
         None => embedding_cache_dir()?,
     };
+    provision_pinned_files(&MINILM, &cache_dir, None)
+}
 
-    if let Some(found) = scan_local_snapshot(&cache_dir) {
-        return Ok(found);
+/// Use the cached snapshot of `pin` when every file verifies; otherwise
+/// download the pinned commit and verify it. A cached file that fails its hash
+/// is deleted before the download, and a downloaded one that fails it is
+/// deleted and refused. `endpoint` replaces the Hugging Face address; only
+/// tests set it, to serve the files from a local server.
+fn provision_pinned_files(
+    pin: &AllowedModel,
+    cache_dir: &Path,
+    endpoint: Option<String>,
+) -> Result<(PathBuf, PathBuf), String> {
+    let snapshot = pinned_snapshot_dir(cache_dir, pin);
+    let local = (
+        snapshot.join(pin.model_file.path),
+        snapshot.join(pin.tokenizer_file.path),
+    );
+    // Every cached file that fails its hash is deleted by the check, even when
+    // another file is missing, so one download pass refetches them all.
+    if verify_pinned_files(&snapshot, pin).is_ok() {
+        return Ok(local);
     }
-
-    // Not cached locally — download via hf-hub into the same cache layout so a
-    // subsequent run finds it through the local scan above.
-    download_via_hf_hub(&cache_dir)
+    download_via_hf_hub(pin, cache_dir, endpoint)?;
+    verify_pinned_files(&snapshot, pin)?;
+    Ok(local)
 }
 
 /// fastembed read `FASTEMBED_CACHE_DIR`; the bridge/warmup set it to
@@ -788,57 +836,43 @@ fn embedding_cache_dir_from(
         .map(|home| home.join(".cache").join("fastembed"))
 }
 
-/// hf-hub stores repos at `<cache>/models--<org>--<repo>/snapshots/<rev>/`.
-/// Find the newest snapshot that has both required files.
-fn scan_local_snapshot(cache_dir: &std::path::Path) -> Option<(PathBuf, PathBuf)> {
-    let repo_dir = cache_dir.join("models--Qdrant--all-MiniLM-L6-v2-onnx");
-    let snapshots = repo_dir.join("snapshots");
-    let mut candidates: Vec<PathBuf> = std::fs::read_dir(&snapshots)
-        .ok()?
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
-        .collect();
-    // Newest snapshot first (by modified time) so a refreshed revision wins.
-    candidates.sort_by_key(|p| {
-        std::fs::metadata(p)
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::UNIX_EPOCH)
-    });
-    candidates.reverse();
-    for snap in candidates {
-        let model = snap.join(MINILM_MODEL_FILE);
-        let tokenizer = snap.join(MINILM_TOKENIZER_FILE);
-        if model.is_file() && tokenizer.is_file() {
-            return Some((model, tokenizer));
-        }
-    }
-    None
-}
-
-fn download_via_hf_hub(cache_dir: &std::path::Path) -> Result<(PathBuf, PathBuf), String> {
+/// Download every file of `pin` at its pinned commit into the hf-hub cache
+/// layout under `cache_dir`, where `provision_pinned_files` finds it next time.
+fn download_via_hf_hub(
+    pin: &AllowedModel,
+    cache_dir: &Path,
+    endpoint: Option<String>,
+) -> Result<(), String> {
     run_hf_download(async {
         // hf-hub creates missing folders with a recursive mkdir. Re-prove the
         // cache root right before the hand-off so a vanished cache volume refuses
         // the download instead of letting it land on the main disk.
         aft_db::root_cache::prepare_third_party_cache_dir(cache_dir)?;
         slog_info!(
-            "downloading all-MiniLM-L6-v2 ({}) to {}",
-            MINILM_REPO,
+            "downloading {} ({}@{}) to {}",
+            pin.name,
+            pin.repo,
+            pin.commit,
             cache_dir.display()
         );
-        let api = hf_download_builder(cache_dir)
+        let mut builder = hf_download_builder(cache_dir);
+        if let Some(endpoint) = endpoint {
+            builder = builder.with_endpoint(endpoint);
+        }
+        let api = builder
             .build()
             .map_err(|e| format!("failed to init hf-hub api: {e}"))?;
-        let repo = api.model(MINILM_REPO.to_string());
-        let model = repo
-            .get(MINILM_MODEL_FILE)
-            .await
-            .map_err(|e| format!("failed to download {MINILM_MODEL_FILE}: {e}"))?;
-        let tokenizer = repo
-            .get(MINILM_TOKENIZER_FILE)
-            .await
-            .map_err(|e| format!("failed to download {MINILM_TOKENIZER_FILE}: {e}"))?;
-        Ok((model, tokenizer))
+        let repo = api.repo(hf_hub::Repo::with_revision(
+            pin.repo.to_string(),
+            hf_hub::RepoType::Model,
+            pin.commit.to_string(),
+        ));
+        for file in pinned_files(pin) {
+            repo.get(file.path)
+                .await
+                .map_err(|e| format!("failed to download {}: {e}", file.path))?;
+        }
+        Ok(())
     })
 }
 
@@ -939,10 +973,10 @@ mod tests {
                 .with_endpoint("https://127.0.0.1:0".into())
                 .build()
                 .unwrap();
-            let repo = api.model(super::MINILM_REPO.into());
+            let repo = api.model(super::MINILM.repo.into());
             let error = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                repo.get(super::MINILM_MODEL_FILE),
+                repo.get(super::MINILM.model_file.path),
             )
             .await
             .expect("loopback connection should fail promptly")
@@ -995,19 +1029,223 @@ mod tests {
             "the download recreated folders on the replacement volume"
         );
         assert!(!storage.join("semantic").exists());
+    }
 
-        // A complete cached snapshot still wins over a fetch:
-        // the download path would reject this cache root, as checked above.
-        let snapshot = models.join("models--Qdrant--all-MiniLM-L6-v2-onnx/snapshots/old-revision");
-        std::fs::create_dir_all(&snapshot).unwrap();
-        let model = snapshot.join(super::MINILM_MODEL_FILE);
-        let tokenizer = snapshot.join(super::MINILM_TOKENIZER_FILE);
-        std::fs::write(&model, b"cached model").unwrap();
-        std::fs::write(&tokenizer, b"cached tokenizer").unwrap();
-        assert_eq!(
-            super::resolve_model_files(Some(&models)),
-            Ok((model, tokenizer))
+    /// Cached files are used only from the pinned commit and only when their
+    /// hashes match, so arbitrary bytes never stand in for the model. Each
+    /// refusal falls through to the download, which goes to an address that
+    /// refuses connections, so the test never reaches the network.
+    #[test]
+    fn cached_files_are_used_only_from_the_pinned_commit_with_matching_hashes() {
+        let cache = tempfile::tempdir().unwrap();
+        let repo_dir = cache
+            .path()
+            .join("models--Qdrant--all-MiniLM-L6-v2-onnx/snapshots");
+        for revision in ["old-revision", super::MINILM.commit] {
+            let snapshot = repo_dir.join(revision);
+            std::fs::create_dir_all(&snapshot).unwrap();
+            std::fs::write(snapshot.join("model.onnx"), b"cached model").unwrap();
+            std::fs::write(snapshot.join("tokenizer.json"), b"cached tokenizer").unwrap();
+
+            let result = super::provision_pinned_files(
+                &super::MINILM,
+                cache.path(),
+                Some("http://127.0.0.1:1".into()),
+            );
+
+            assert!(result.is_err(), "{revision}: {result:?}");
+        }
+        let pinned = repo_dir.join(super::MINILM.commit);
+        assert!(
+            !pinned.join("model.onnx").exists(),
+            "the mismatching pinned model was not deleted"
         );
+        assert!(repo_dir.join("old-revision/model.onnx").exists());
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> &'static str {
+        use sha2::{Digest, Sha256};
+        let hex: String = Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Box::leak(hex.into_boxed_str())
+    }
+
+    /// Serve `files` the way the Hugging Face resolve endpoint answers hf-hub:
+    /// a ranged GET answered with the commit and etag headers and the requested
+    /// bytes. Returns the endpoint and the name of every file requested.
+    fn serve_pinned_files(
+        commit: &'static str,
+        files: Vec<(&'static str, Vec<u8>)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or_default();
+                let found = files
+                    .iter()
+                    .find(|(name, _)| path.ends_with(&format!("/resolve/{commit}/{name}")));
+                let Some((name, content)) = found else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    );
+                    continue;
+                };
+                seen.lock().unwrap().push(name.to_string());
+                let range = head
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("range: bytes=")
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| format!("0-{}", content.len() - 1));
+                let (start, stop) = range.trim().split_once('-').unwrap();
+                let start: usize = start.parse().unwrap();
+                let stop = stop.parse::<usize>().unwrap().min(content.len() - 1);
+                let body = &content[start..=stop];
+                let response = format!(
+                    "HTTP/1.1 206 Partial Content\r\nx-repo-commit: {commit}\r\netag: \"{}\"\r\ncontent-range: bytes {start}-{stop}/{}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    sha256_hex(content),
+                    content.len(),
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+        (endpoint, requests)
+    }
+
+    /// A fixture pin served by a local endpoint, with `cached` written into its
+    /// snapshot folder before the first provision.
+    struct PinnedFixture {
+        pin: super::AllowedModel,
+        model: Vec<u8>,
+        tokenizer: Vec<u8>,
+        endpoint: String,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        cache: tempfile::TempDir,
+        snapshot: std::path::PathBuf,
+    }
+
+    fn pinned_fixture(cached: &[(&str, &[u8])]) -> PinnedFixture {
+        let model = b"pinned model bytes".to_vec();
+        let tokenizer = b"{\"pinned\": \"tokenizer\"}".to_vec();
+        let pin = super::AllowedModel {
+            name: "fixture-embedder",
+            repo: "fixture/embedder-onnx",
+            commit: "0123456789abcdef0123456789abcdef01234567",
+            model_file: super::PinnedFile {
+                path: "model.onnx",
+                sha256: sha256_hex(&model),
+            },
+            extra_files: &[],
+            tokenizer_file: super::PinnedFile {
+                path: "tokenizer.json",
+                sha256: sha256_hex(&tokenizer),
+            },
+        };
+        let (endpoint, requests) = serve_pinned_files(
+            pin.commit,
+            vec![
+                ("model.onnx", model.clone()),
+                ("tokenizer.json", tokenizer.clone()),
+            ],
+        );
+        let cache = tempfile::tempdir().unwrap();
+        let snapshot = super::pinned_snapshot_dir(cache.path(), &pin);
+        std::fs::create_dir_all(&snapshot).unwrap();
+        for (name, bytes) in cached {
+            std::fs::write(snapshot.join(name), bytes).unwrap();
+        }
+        PinnedFixture {
+            pin,
+            model,
+            tokenizer,
+            endpoint,
+            requests,
+            cache,
+            snapshot,
+        }
+    }
+
+    impl PinnedFixture {
+        fn provision(&self) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+            super::provision_pinned_files(&self.pin, self.cache.path(), Some(self.endpoint.clone()))
+        }
+
+        /// One provision call must leave both files verified, refetching
+        /// `refetched`; a second call then serves the cache without a request.
+        fn assert_repaired_in_one_call(&self, refetched: &[&str]) {
+            let (model_path, tokenizer_path) = self.provision().unwrap();
+
+            assert_eq!(model_path, self.snapshot.join("model.onnx"));
+            assert_eq!(tokenizer_path, self.snapshot.join("tokenizer.json"));
+            assert_eq!(std::fs::read(&model_path).unwrap(), self.model);
+            assert_eq!(std::fs::read(&tokenizer_path).unwrap(), self.tokenizer);
+            for name in refetched {
+                assert!(
+                    self.requests
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|seen| seen == name),
+                    "{name} was not fetched again"
+                );
+            }
+
+            let fetched = self.requests.lock().unwrap().len();
+            assert_eq!(self.provision(), Ok((model_path, tokenizer_path)));
+            assert_eq!(
+                self.requests.lock().unwrap().len(),
+                fetched,
+                "a verified cache must not be downloaded again"
+            );
+        }
+    }
+
+    /// A cached file that fails its pinned hash is deleted and downloaded again
+    /// from the pinned commit; the verified snapshot then serves offline.
+    #[test]
+    fn tampered_cached_model_file_is_deleted_and_fetched_again() {
+        let tokenizer = b"{\"pinned\": \"tokenizer\"}";
+        pinned_fixture(&[
+            ("model.onnx", b"tampered model"),
+            ("tokenizer.json", tokenizer),
+        ])
+        .assert_repaired_in_one_call(&["model.onnx"]);
+    }
+
+    /// hf-hub reuses any file still in the snapshot, so every corrupt file must
+    /// be deleted before the download, not only the first one found.
+    #[test]
+    fn both_corrupt_cached_files_are_repaired_in_one_provision() {
+        pinned_fixture(&[
+            ("model.onnx", b"tampered model"),
+            ("tokenizer.json", b"tampered tokenizer"),
+        ])
+        .assert_repaired_in_one_call(&["model.onnx", "tokenizer.json"]);
+    }
+
+    /// A missing file must not stop the check from deleting a corrupt
+    /// companion that the download would otherwise reuse.
+    #[test]
+    fn missing_model_with_corrupt_tokenizer_is_repaired_in_one_provision() {
+        pinned_fixture(&[("tokenizer.json", b"tampered tokenizer")])
+            .assert_repaired_in_one_call(&["model.onnx", "tokenizer.json"]);
     }
 
     /// The same refusal on a real second filesystem: the cache folder on the
@@ -1135,7 +1373,7 @@ mod tests {
         };
         assert!(aft_db::root_cache::prepare_cache_root_for_test(&mut config).is_none());
         let models = config.semantic.local_cache_dir.clone().unwrap();
-        let snapshot = models.join("models--Qdrant--all-MiniLM-L6-v2-onnx/snapshots/fixture");
+        let snapshot = super::pinned_snapshot_dir(&models, &super::MINILM);
         std::fs::create_dir_all(&snapshot).unwrap();
         std::fs::copy(model, snapshot.join("model.onnx")).unwrap();
         std::fs::copy(tokenizer, snapshot.join("tokenizer.json")).unwrap();

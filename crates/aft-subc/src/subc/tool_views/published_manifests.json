@@ -4568,7 +4568,7 @@
         "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const title = (view.completion.description ?? view.record.description) ?? (view.completion.taskId ?? view.record.taskId) ?? input.taskId ?? \"\"\n\nexport const result = (view.completion.killResult ?? view.record.killResult)\n\nexport const ended = result == \"stopped\" ? \"Stopped\" : result == \"already_finished\" ? \"Already finished\" : (view.completion.state ?? view.record.state) != null ? \"Not stopped\" : null\n\nexport const warn = false\n\n<CardHeader title={title} />\n\n{failure != null ? <ToolText text={failure} tone=\"danger\" />\n : ended != null ? <ToolText text={ended} tone={warn ? \"danger\" : \"muted\"} />\n : null}\n\n{(view.output ?? \"\") != \"\" ? <CodeBlock codeString={view.output} /> : null}\n"
       }
     },
-    "template_revision": 1,
+    "template_revision": 2,
     "tool": {
       "name": "bash_kill",
       "input_schema": {
@@ -4588,7 +4588,23 @@
     },
     "summary": [
       {
+        "when": {
+          "field": "killResult",
+          "is": "stopped"
+        },
         "verb": "Stopped",
+        "now": "Stopping",
+        "one": "command",
+        "many": "commands",
+        "same": "taskId",
+        "kind": "command",
+        "what": {
+          "field": "description",
+          "form": "text"
+        }
+      },
+      {
+        "verb": "Tried to stop",
         "now": "Stopping",
         "one": "command",
         "many": "commands",
@@ -5280,7 +5296,7 @@
         "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const listed = First(input.target)\n\nexport const named = IsError(listed) ? input.target ?? \"\" : listed ?? \"\"\n\nexport const web = StartsWith(named, \"http://\") || StartsWith(named, \"https://\")\n\nexport const path = (view.completion.path ?? view.record.path)\n\nexport const title = path != null ? FileName(path) : web ? named : FileName(named)\n\nexport const second = path != null ? Folder(path) : web ? null : Folder(named)\n\nexport const symbols = (view.completion.symbolCount ?? view.record.symbolCount)\n\nexport const files = (view.completion.fileCount ?? view.record.fileCount)\n\nexport const lower = (view.completion.coverage ?? view.record.coverage) == \"incomplete\"\n\nexport const folder = input.files == true || (view.completion.folder ?? view.record.folder) == true || (files != null && files > 1)\n\nexport const fileCount = FormatNumber(files ?? 0, 0, true) + (lower ? \"+\" : \"\") + \" \" + (files == 1 && !lower ? \"file\" : \"files\")\n\nexport const symbolCount = FormatNumber(symbols ?? 0, 0, true) + (lower ? \"+\" : \"\") + \" \" + (symbols == 1 && !lower ? \"symbol\" : \"symbols\")\n\nexport const ended = folder ? (files != null ? fileCount : null) : symbols != null ? symbolCount : null\n\nexport const warn = false\n\n<CardHeader title={title} subtitle={second} />\n\n{failure != null ? <ToolText text={failure} tone=\"danger\" />\n : ended != null ? <ToolText text={ended} tone={warn ? \"danger\" : \"muted\"} />\n : null}\n\n{(view.output ?? \"\") != \"\" ? <CodeBlock codeString={view.output} /> : null}\n"
       }
     },
-    "template_revision": 1,
+    "template_revision": 2,
     "tool": {
       "name": "outline",
       "input_schema": {
@@ -5318,7 +5334,42 @@
     },
     "summary": [
       {
+        "when": {
+          "field": "folder",
+          "is": true
+        },
+        "verb": "Listed",
+        "now": "Reading",
+        "one": "folder",
+        "many": "folders",
+        "same": "path",
+        "kind": "read",
+        "what": {
+          "field": "path",
+          "form": "file_name"
+        }
+      },
+      {
+        "when": {
+          "field": "coverage",
+          "is": [
+            "complete",
+            "incomplete"
+          ]
+        },
         "verb": "Read",
+        "now": "Reading",
+        "one": "file",
+        "many": "files",
+        "same": "path",
+        "kind": "read",
+        "what": {
+          "field": "path",
+          "form": "file_name"
+        }
+      },
+      {
+        "verb": "Tried to read",
         "now": "Reading",
         "one": "file",
         "many": "files",
@@ -5370,7 +5421,7 @@
         "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const listed = First(input.target)\n\nexport const named = IsError(listed) ? input.target ?? \"\" : listed ?? \"\"\n\nexport const web = StartsWith(named, \"http://\") || StartsWith(named, \"https://\")\n\nexport const path = (view.completion.path ?? view.record.path)\n\nexport const title = path != null ? FileName(path) : web ? named : FileName(named)\n\nexport const second = path != null ? Folder(path) : web ? null : Folder(named)\n\nexport const symbols = (view.completion.symbolCount ?? view.record.symbolCount)\n\nexport const files = (view.completion.fileCount ?? view.record.fileCount)\n\nexport const lower = (view.completion.coverage ?? view.record.coverage) == \"incomplete\"\n\nexport const folder = input.files == true || (view.completion.folder ?? view.record.folder) == true || (files != null && files > 1)\n\nexport const fileCount = FormatNumber(files ?? 0, 0, true) + (lower ? \"+\" : \"\") + \" \" + (files == 1 && !lower ? \"file\" : \"files\")\n\nexport const symbolCount = FormatNumber(symbols ?? 0, 0, true) + (lower ? \"+\" : \"\") + \" \" + (symbols == 1 && !lower ? \"symbol\" : \"symbols\")\n\nexport const ended = folder ? (files != null ? fileCount : null) : symbols != null ? symbolCount : null\n\nexport const warn = false\n\n<CardHeader title={title} subtitle={second} />\n\n{failure != null ? <ToolText text={failure} tone=\"danger\" />\n : ended != null ? <ToolText text={ended} tone={warn ? \"danger\" : \"muted\"} />\n : null}\n\n{(view.output ?? \"\") != \"\" ? <CodeBlock codeString={view.output} /> : null}\n"
       }
     },
-    "template_revision": 1,
+    "template_revision": 2,
     "tool": {
       "name": "outline",
       "input_schema": {
@@ -5412,7 +5463,42 @@
     },
     "summary": [
       {
+        "when": {
+          "field": "folder",
+          "is": true
+        },
+        "verb": "Listed",
+        "now": "Reading",
+        "one": "folder",
+        "many": "folders",
+        "same": "path",
+        "kind": "read",
+        "what": {
+          "field": "path",
+          "form": "file_name"
+        }
+      },
+      {
+        "when": {
+          "field": "coverage",
+          "is": [
+            "complete",
+            "incomplete"
+          ]
+        },
         "verb": "Read",
+        "now": "Reading",
+        "one": "file",
+        "many": "files",
+        "same": "path",
+        "kind": "read",
+        "what": {
+          "field": "path",
+          "form": "file_name"
+        }
+      },
+      {
+        "verb": "Tried to read",
         "now": "Reading",
         "one": "file",
         "many": "files",
@@ -5537,7 +5623,7 @@
         "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const kind = (view.completion.readKind ?? view.record.readKind)\n\nexport const github = kind == \"github_issue\" || kind == \"github_pull_request\"\n\nexport const path = (view.completion.path ?? view.record.path) ?? input.path ?? \"\"\n\nexport const issueNumber = (view.completion.number ?? view.record.number)\n\nexport const title = github && issueNumber != null ? (kind == \"github_issue\" ? \"Issue #\" : \"Pull request #\") + Text(issueNumber) : FileName(path)\n\nexport const second = github ? (view.completion.repository ?? view.record.repository) : Folder(path)\n\nexport const total = (view.completion.totalLines ?? view.record.totalLines)\n\nexport const shownFirst = (view.completion.shownStart ?? view.record.shownStart)\n\nexport const shownLast = (view.completion.shownEnd ?? view.record.shownEnd)\n\nexport const askedFirst = (view.completion.askedStart ?? view.record.askedStart)\n\nexport const part = shownFirst != null && shownLast != null && (askedFirst != null || shownFirst > 1 || (total != null && shownLast < total))\n\nexport const lineRange = shownFirst == shownLast ? \"line\" + \" \" + FormatNumber(shownFirst ?? 0, 0, true) : \"lines\" + \" \" + FormatNumber(shownFirst ?? 0, 0, true) + \"–\" + FormatNumber(shownLast ?? 0, 0, true)\n\nexport const lineCount = total != null ? FormatNumber(total, 0, true) + \" \" + (total == 1 ? \"line\" : \"lines\") : null\n\nexport const width = (view.completion.widthPx ?? view.record.widthPx)\n\nexport const height = (view.completion.heightPx ?? view.record.heightPx)\n\nexport const size = width != null && height != null ? Text(width) + \"×\" + Text(height) : null\n\nexport const entriesExact = (view.completion.totalEntries ?? view.record.totalEntries)\n\nexport const entries = entriesExact ?? (view.completion.totalEntriesLowerBound ?? view.record.totalEntriesLowerBound)\n\nexport const entryCount = entries != null ? FormatNumber(entries, 0, true) + (entriesExact == null ? \"+\" : \"\") + \" \" + (entries == 1 && entriesExact != null ? \"entry\" : \"entries\") : null\n\nexport const comments = (view.completion.commentCount ?? view.record.commentCount)\n\nexport const commentCount = comments != null ? FormatNumber(comments, 0, true) + \" \" + (comments == 1 ? \"comment\" : \"comments\") : null\n\nexport const ended = kind == \"text\" ? (part ? lineRange : lineCount) : kind == \"picture\" ? size : kind == \"folder\" ? entryCount : github ? commentCount : null\n\nexport const warn = false\n\n<CardHeader title={title} subtitle={second} />\n\n{failure != null ? <ToolText text={failure} tone=\"danger\" />\n : ended != null ? <ToolText text={ended} tone={warn ? \"danger\" : \"muted\"} />\n : null}\n\n{(view.output ?? \"\") != \"\" ? <CodeBlock codeString={view.output} /> : null}\n"
       }
     },
-    "template_revision": 1,
+    "template_revision": 2,
     "tool": {
       "name": "read",
       "input_schema": {
@@ -5585,7 +5671,75 @@
     },
     "summary": [
       {
+        "when": {
+          "field": "readKind",
+          "is": "folder"
+        },
+        "verb": "Listed",
+        "now": "Reading",
+        "one": "folder",
+        "many": "folders",
+        "same": "path",
+        "kind": "read",
+        "what": {
+          "field": "path",
+          "form": "file_name"
+        }
+      },
+      {
+        "when": {
+          "field": "readKind",
+          "is": "github_issue"
+        },
         "verb": "Read",
+        "now": "Reading",
+        "one": "issue",
+        "many": "issues",
+        "same": "path",
+        "kind": "read",
+        "what": {
+          "field": "path",
+          "form": "file_name"
+        }
+      },
+      {
+        "when": {
+          "field": "readKind",
+          "is": "github_pull_request"
+        },
+        "verb": "Read",
+        "now": "Reading",
+        "one": "pull request",
+        "many": "pull requests",
+        "same": "path",
+        "kind": "read",
+        "what": {
+          "field": "path",
+          "form": "file_name"
+        }
+      },
+      {
+        "when": {
+          "field": "readKind",
+          "is": [
+            "text",
+            "picture",
+            "binary"
+          ]
+        },
+        "verb": "Read",
+        "now": "Reading",
+        "one": "file",
+        "many": "files",
+        "same": "path",
+        "kind": "read",
+        "what": {
+          "field": "path",
+          "form": "file_name"
+        }
+      },
+      {
+        "verb": "Tried to read",
         "now": "Reading",
         "one": "file",
         "many": "files",
@@ -5651,7 +5805,7 @@
         "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const kind = (view.completion.readKind ?? view.record.readKind)\n\nexport const github = kind == \"github_issue\" || kind == \"github_pull_request\"\n\nexport const path = (view.completion.path ?? view.record.path) ?? input.path ?? \"\"\n\nexport const issueNumber = (view.completion.number ?? view.record.number)\n\nexport const title = github && issueNumber != null ? (kind == \"github_issue\" ? \"Issue #\" : \"Pull request #\") + Text(issueNumber) : FileName(path)\n\nexport const second = github ? (view.completion.repository ?? view.record.repository) : Folder(path)\n\nexport const total = (view.completion.totalLines ?? view.record.totalLines)\n\nexport const shownFirst = (view.completion.shownStart ?? view.record.shownStart)\n\nexport const shownLast = (view.completion.shownEnd ?? view.record.shownEnd)\n\nexport const askedFirst = (view.completion.askedStart ?? view.record.askedStart)\n\nexport const part = shownFirst != null && shownLast != null && (askedFirst != null || shownFirst > 1 || (total != null && shownLast < total))\n\nexport const lineRange = shownFirst == shownLast ? \"line\" + \" \" + FormatNumber(shownFirst ?? 0, 0, true) : \"lines\" + \" \" + FormatNumber(shownFirst ?? 0, 0, true) + \"–\" + FormatNumber(shownLast ?? 0, 0, true)\n\nexport const lineCount = total != null ? FormatNumber(total, 0, true) + \" \" + (total == 1 ? \"line\" : \"lines\") : null\n\nexport const width = (view.completion.widthPx ?? view.record.widthPx)\n\nexport const height = (view.completion.heightPx ?? view.record.heightPx)\n\nexport const size = width != null && height != null ? Text(width) + \"×\" + Text(height) : null\n\nexport const entriesExact = (view.completion.totalEntries ?? view.record.totalEntries)\n\nexport const entries = entriesExact ?? (view.completion.totalEntriesLowerBound ?? view.record.totalEntriesLowerBound)\n\nexport const entryCount = entries != null ? FormatNumber(entries, 0, true) + (entriesExact == null ? \"+\" : \"\") + \" \" + (entries == 1 && entriesExact != null ? \"entry\" : \"entries\") : null\n\nexport const comments = (view.completion.commentCount ?? view.record.commentCount)\n\nexport const commentCount = comments != null ? FormatNumber(comments, 0, true) + \" \" + (comments == 1 ? \"comment\" : \"comments\") : null\n\nexport const ended = kind == \"text\" ? (part ? lineRange : lineCount) : kind == \"picture\" ? size : kind == \"folder\" ? entryCount : github ? commentCount : null\n\nexport const warn = false\n\n<CardHeader title={title} subtitle={second} />\n\n{failure != null ? <ToolText text={failure} tone=\"danger\" />\n : ended != null ? <ToolText text={ended} tone={warn ? \"danger\" : \"muted\"} />\n : null}\n\n{(view.output ?? \"\") != \"\" ? <CodeBlock codeString={view.output} /> : null}\n"
       }
     },
-    "template_revision": 1,
+    "template_revision": 2,
     "tool": {
       "name": "read",
       "input_schema": {
@@ -5695,7 +5849,75 @@
     },
     "summary": [
       {
+        "when": {
+          "field": "readKind",
+          "is": "folder"
+        },
+        "verb": "Listed",
+        "now": "Reading",
+        "one": "folder",
+        "many": "folders",
+        "same": "path",
+        "kind": "read",
+        "what": {
+          "field": "path",
+          "form": "file_name"
+        }
+      },
+      {
+        "when": {
+          "field": "readKind",
+          "is": "github_issue"
+        },
         "verb": "Read",
+        "now": "Reading",
+        "one": "issue",
+        "many": "issues",
+        "same": "path",
+        "kind": "read",
+        "what": {
+          "field": "path",
+          "form": "file_name"
+        }
+      },
+      {
+        "when": {
+          "field": "readKind",
+          "is": "github_pull_request"
+        },
+        "verb": "Read",
+        "now": "Reading",
+        "one": "pull request",
+        "many": "pull requests",
+        "same": "path",
+        "kind": "read",
+        "what": {
+          "field": "path",
+          "form": "file_name"
+        }
+      },
+      {
+        "when": {
+          "field": "readKind",
+          "is": [
+            "text",
+            "picture",
+            "binary"
+          ]
+        },
+        "verb": "Read",
+        "now": "Reading",
+        "one": "file",
+        "many": "files",
+        "same": "path",
+        "kind": "read",
+        "what": {
+          "field": "path",
+          "form": "file_name"
+        }
+      },
+      {
+        "verb": "Tried to read",
         "now": "Reading",
         "one": "file",
         "many": "files",
@@ -5904,7 +6126,7 @@
         "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const names = (view.completion.symbols ?? view.record.symbols)\n\nexport const listedName = First(names)\n\nexport const recordName = IsError(listedName) ? names : listedName\n\nexport const asked = First(input.batch)\n\nexport const askedSymbols = asked.symbols\n\nexport const askedListed = First(askedSymbols)\n\nexport const askedName = IsError(askedListed) ? askedSymbols : askedListed\n\nexport const count = (view.completion.symbolCount ?? view.record.symbolCount)\n\nexport const others = count != null && count > 1 ? count - 1 : 0\n\nexport const path = (view.completion.path ?? view.record.path) ?? asked.target\n\nexport const firstName = recordName ?? askedName\n\nexport const title = firstName != null ? firstName + (others > 0 ? \" \" + \"and\" + \" \" + Text(others) + \" \" + \"more\" : \"\") : path != null ? FileName(path) : \"\"\n\nexport const second = path != null ? FileName(path) : null\n\nexport const ended = count != null ? FormatNumber(count, 0, true) + \" \" + (count == 1 ? \"symbol\" : \"symbols\") : null\n\nexport const warn = false\n\n<CardHeader title={title} subtitle={second} />\n\n{failure != null ? <ToolText text={failure} tone=\"danger\" />\n : ended != null ? <ToolText text={ended} tone={warn ? \"danger\" : \"muted\"} />\n : null}\n\n{(view.output ?? \"\") != \"\" ? <CodeBlock codeString={view.output} /> : null}\n"
       }
     },
-    "template_revision": 1,
+    "template_revision": 2,
     "tool": {
       "name": "zoom",
       "input_schema": {
@@ -5962,7 +6184,26 @@
     },
     "summary": [
       {
+        "when": {
+          "field": "coverage",
+          "is": [
+            "complete",
+            "incomplete"
+          ]
+        },
         "verb": "Read",
+        "now": "Reading",
+        "one": "file",
+        "many": "files",
+        "same": "path",
+        "kind": "read",
+        "what": {
+          "field": "path",
+          "form": "file_name"
+        }
+      },
+      {
+        "verb": "Tried to read",
         "now": "Reading",
         "one": "file",
         "many": "files",
@@ -6013,7 +6254,7 @@
         "source": "export const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.reason ?? view.record.reason ?? \"\"\n\nexport const failed = outcome == \"error\" || (outcome == null && view.call.isError == true)\n\nexport const denied = reason == \"consent\" || Contains(reason, \"denied\") || Contains(reason, \"outside\") || Contains(reason, \"not_allowed\") || Contains(reason, \"declined\")\n\nexport const failure = failed ? (denied ? \"Not allowed\" : (Contains(reason, \"not_found\") ? \"Not found\" : \"Failed\")) : null\n\nexport const names = (view.completion.symbols ?? view.record.symbols)\n\nexport const listedName = First(names)\n\nexport const recordName = IsError(listedName) ? names : listedName\n\nexport const asked = First(input.batch)\n\nexport const askedSymbols = asked.symbols\n\nexport const askedListed = First(askedSymbols)\n\nexport const askedName = IsError(askedListed) ? askedSymbols : askedListed\n\nexport const count = (view.completion.symbolCount ?? view.record.symbolCount)\n\nexport const others = count != null && count > 1 ? count - 1 : 0\n\nexport const path = (view.completion.path ?? view.record.path) ?? asked.target\n\nexport const firstName = recordName ?? askedName\n\nexport const title = firstName != null ? firstName + (others > 0 ? \" \" + \"and\" + \" \" + Text(others) + \" \" + \"more\" : \"\") : path != null ? FileName(path) : \"\"\n\nexport const second = path != null ? FileName(path) : null\n\nexport const ended = count != null ? FormatNumber(count, 0, true) + \" \" + (count == 1 ? \"symbol\" : \"symbols\") : null\n\nexport const warn = false\n\n<CardHeader title={title} subtitle={second} />\n\n{failure != null ? <ToolText text={failure} tone=\"danger\" />\n : ended != null ? <ToolText text={ended} tone={warn ? \"danger\" : \"muted\"} />\n : null}\n\n{(view.output ?? \"\") != \"\" ? <CodeBlock codeString={view.output} /> : null}\n"
       }
     },
-    "template_revision": 1,
+    "template_revision": 2,
     "tool": {
       "name": "zoom",
       "input_schema": {
@@ -6075,7 +6316,26 @@
     },
     "summary": [
       {
+        "when": {
+          "field": "coverage",
+          "is": [
+            "complete",
+            "incomplete"
+          ]
+        },
         "verb": "Read",
+        "now": "Reading",
+        "one": "file",
+        "many": "files",
+        "same": "path",
+        "kind": "read",
+        "what": {
+          "field": "path",
+          "form": "file_name"
+        }
+      },
+      {
+        "verb": "Tried to read",
         "now": "Reading",
         "one": "file",
         "many": "files",

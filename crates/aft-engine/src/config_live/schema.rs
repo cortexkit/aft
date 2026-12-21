@@ -7,6 +7,7 @@ mod defaults;
 mod harness;
 mod layers;
 mod levels;
+mod page;
 mod safety;
 mod titles;
 
@@ -32,6 +33,23 @@ const PLUGIN_ONLY_KEYS: &[&str] = &[
     "bash.detach_on_user_message",
     "subc.client_reaper",
 ];
+
+// The Settings page serves the stack, so it also hides these settings that
+// only plugins act on: `subc` holds the connection file that only plugins
+// read, every stack session runs as one harness so per-app overrides never
+// apply there, and the persona alone picks a stack session's tools.
+const STACK_HIDDEN_SETTINGS: &[&str] = &["subc", "harnesses", "disabled_tools"];
+
+/// Hide settings the stack never reads. The daemon still validates their values,
+/// so a settings file shared with the plugins keeps loading.
+fn hide_plugin_settings(fields: &mut Value) {
+    for path in PLUGIN_ONLY_KEYS.iter().chain(STACK_HIDDEN_SETTINGS) {
+        let pointer = format!("/{}", path.replace('.', "/properties/"));
+        if let Some(node) = fields.pointer_mut(&pointer) {
+            node["x-ck-hidden"] = json!(true);
+        }
+    }
+}
 
 /// Generate the declaration without registering it or reading a settings file.
 pub fn settings_declaration() -> Value {
@@ -71,8 +89,11 @@ pub fn settings_declaration() -> Value {
         }
     });
     declare(&mut schema, "", Some(&defaults::values()), "", false);
+    describe_for_page(&mut schema["properties"]);
     annotate_string_choices(&mut schema);
-    annotate_backend_choices(&mut schema["properties"]);
+    annotate_nested_choices(&mut schema["properties"]);
+    // Levels skip hidden settings, so hide them first.
+    hide_plugin_settings(&mut schema["properties"]);
     levels::annotate(&mut schema);
     // The editor schema's public URL means nothing to Subconscious, which
     // refuses `$id` in a declaration.
@@ -81,7 +102,25 @@ pub fn settings_declaration() -> Value {
         .expect("settings schema")
         .remove("$id");
     setup_sections(&mut schema["properties"]);
+    order_page(&mut schema["properties"]);
     schema
+}
+
+/// Replace the editor text of the settings the page describes in its own words.
+/// This runs after `declare`, so children that have no description of their
+/// own keep the text they took from their group.
+fn describe_for_page(fields: &mut Value) {
+    for (path, text) in page::DESCRIPTIONS {
+        let mut description = (*text).to_owned();
+        if layers::next_session(path) {
+            description.push(' ');
+            description.push_str(layers::NEXT_SESSION);
+        }
+        fields
+            .pointer_mut(&page::pointer(path))
+            .unwrap_or_else(|| panic!("described setting {path}"))["description"] =
+            json!(description);
+    }
 }
 
 fn annotate_cache_dir(cache_dir: &mut Value) {
@@ -129,6 +168,8 @@ fn annotate_string_choices(schema: &mut Value) {
     for (name, consts) in [
         ("edit_mode", &["default", "hashline"][..]),
         ("configure_warnings_delivery", &["toast", "log", "chat"][..]),
+        ("validate_on_edit", &["syntax", "full"][..]),
+        ("memory", &["lean", "balanced"][..]),
     ] {
         let title_key = |value: &str| format!("{name}: {value}");
         let branches = Value::Array(
@@ -148,38 +189,46 @@ fn annotate_string_choices(schema: &mut Value) {
             .expect("string choice setting");
         top.insert("oneOf".into(), branches.clone());
         top.remove("enum");
-        let harness = &mut schema["properties"]["harnesses"]["patternProperties"][MAP_KEY]
-            ["properties"][name];
-        if let Some(harness) = harness.as_object_mut() {
+        // Indexing would insert a null for a setting the harness map leaves out.
+        let harness = schema
+            .pointer_mut(&format!(
+                "/properties/harnesses/patternProperties/{MAP_KEY}/properties/{name}"
+            ))
+            .and_then(Value::as_object_mut);
+        if let Some(harness) = harness {
             harness.insert("oneOf".into(), branches);
             harness.remove("enum");
         }
     }
 }
 
-fn annotate_backend_choices(fields: &mut Value) {
-    // Also names the worker escape route's choices, which share the shape.
-    for (path, pointer) in [
-        ("semantic.backend", "/semantic/properties/backend"),
-        (
-            "search.rerank.backend",
-            "/search/properties/rerank/properties/backend",
-        ),
-        (
-            "sandbox.worker_escape_route",
-            "/sandbox/properties/worker_escape_route",
-        ),
+fn annotate_nested_choices(fields: &mut Value) {
+    // Names the string choices of settings inside groups with the same shape,
+    // keeping the values in the order the editor schema lists them.
+    for path in [
+        "semantic.backend",
+        "search.rerank.backend",
+        "sandbox.worker_escape_route",
+        "file_access.outside_project",
+        "sandbox.profile.worker",
+        "sandbox.profile.head",
+        "sandbox.escape",
+        "approvals.card_check",
+        "bash.changed_files",
+        "bash.project_filters",
+        "shell.env_provider.kind",
+        "lsp.python",
     ] {
         let node = fields
-            .pointer_mut(pointer)
+            .pointer_mut(&page::pointer(path))
             .and_then(Value::as_object_mut)
-            .expect("backend setting");
+            .expect("string choice setting");
         let Some(Value::Array(values)) = node.remove("enum") else {
             panic!("expected string choices for {path}");
         };
         let branches = values.into_iter().map(|value| {
-            let value = value.as_str().expect("string backend choice");
-            let title = titles::title(&format!("{path}: {value}")).expect("backend choice title");
+            let value = value.as_str().expect("string choice");
+            let title = titles::title(&format!("{path}: {value}")).expect("string choice title");
             let mut branch = json!({"const": value, "title": title});
             if value == "synapse" {
                 branch["x-ck-requires"] = json!(["local-embed-rerank/v1"]);
@@ -204,6 +253,23 @@ fn setup_sections(fields: &mut Value) {
     ] {
         fields[feature]["x-ck-setup"] =
             json!({"feature": feature, "order": order, "recommended": recommended});
+    }
+}
+
+/// Place each visible top-level setting on the page, and name the two sections
+/// that gather loose settings. The page orders a section by its members' lowest
+/// number.
+fn order_page(fields: &mut Value) {
+    for (step, (members, section)) in page::ORDER.iter().enumerate() {
+        for (offset, name) in members.iter().enumerate() {
+            let node = fields
+                .get_mut(*name)
+                .unwrap_or_else(|| panic!("ordered setting {name}"));
+            node["x-ck-order"] = json!((step + 1) * 10 + offset);
+            if let Some(section) = section {
+                node["x-ck-section"] = json!(section);
+            }
+        }
     }
 }
 

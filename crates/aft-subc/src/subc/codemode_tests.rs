@@ -9,6 +9,8 @@ use subc_protocol::scope::ScopeStamp;
 
 const OWNER: &str = "prefrontal";
 
+#[path = "codemode_completion_tests.rs"]
+mod completions;
 #[path = "codemode_restart_tests.rs"]
 mod restart;
 
@@ -504,6 +506,32 @@ async fn dispatch_read(
     body: &Value,
     dispatch: DispatchFn,
 ) -> String {
+    let mut replies = dispatch_call(routes, route, corr, executor, body, audit_read)
+        .await
+        .plain;
+    let mut reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
+        .await
+        .expect("the read terminates")
+        .expect("writer stays open");
+    reply.project_tool_result().unwrap();
+    String::from_utf8_lossy(&reply.body).into_owned()
+}
+
+struct CallReplies {
+    plain: mpsc::Receiver<WriterFrame>,
+    bash: mpsc::Receiver<bash::BashDeferredCompletion>,
+    deferred: mpsc::UnboundedReceiver<PendingSubcResponse>,
+    metrics: Arc<DispatchPathMetrics>,
+}
+
+async fn dispatch_call(
+    routes: &HashMap<RouteChannel, RouteIdentity>,
+    route: RouteChannel,
+    corr: u64,
+    executor: &Arc<Executor>,
+    body: &Value,
+    dispatch: DispatchFn,
+) -> CallReplies {
     let frame = Frame::build(
         FrameType::Request,
         control_flags(),
@@ -513,10 +541,11 @@ async fn dispatch_read(
         serde_json::to_vec(body).unwrap(),
     )
     .unwrap();
-    let (writer, mut replies) = mpsc::channel(8);
-    let (bash_tx, _bash_rx) = mpsc::channel(8);
+    let (writer, plain) = mpsc::channel(8);
+    let (bash_tx, bash) = mpsc::channel(8);
     let (touch_tx, _touch_rx) = mpsc::channel(8);
-    let (entries, _deferred_rx) = mpsc::unbounded_channel();
+    let (entries, deferred) = mpsc::unbounded_channel();
+    let metrics = Arc::new(DispatchPathMetrics::new());
     let deferred_tx = DeferredResponseSender {
         entries,
         wake: crate::pending_response::DeferredResponseWake::default(),
@@ -538,7 +567,7 @@ async fn dispatch_read(
         &PersistentCancelSignal::new(),
         &bash_tx,
         &touch_tx,
-        &Arc::new(DispatchPathMetrics::new()),
+        &metrics,
         &mut HashMap::new(),
         &mut HashMap::new(),
         &mut 1,
@@ -555,11 +584,96 @@ async fn dispatch_read(
     )
     .await
     .unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
-        .await
-        .expect("the read terminates")
-        .expect("writer stays open");
-    String::from_utf8_lossy(&reply.body).into_owned()
+    CallReplies {
+        plain,
+        bash,
+        deferred,
+        metrics,
+    }
+}
+
+#[tokio::test]
+async fn codemode_reads_leave_background_completion_for_top_level_delivery() {
+    use crate::bash_background::persistence::{create_task_layout, write_task_at, PersistedTask};
+    use crate::bash_background::{task_identity_scope, BgTaskStatus};
+
+    let f = linked_fixture();
+    let head = channel(1);
+    let run = channel(9);
+    let identity = f.routes[&head].task_identity();
+    let session = &identity.session;
+    let root = f.head_root.as_path();
+    let ctx = crate::subc::test_support::test_ctx();
+    ctx.update_config(|config| config.project_root = Some(root.to_path_buf()));
+    let executor = Arc::new(Executor::new());
+    assert!(executor.register_actor(f.head_root.clone(), ctx.clone()));
+
+    let task_id = "bash-0123456789abcdef";
+    let storage = root.join("task-storage");
+    let task = create_task_layout(&storage, session, task_id).unwrap();
+    let mut metadata = PersistedTask::starting(
+        task_id.into(),
+        session.clone(),
+        "echo background-output".into(),
+        root.into(),
+        Some(root.into()),
+        None,
+        true,
+        false,
+    );
+    metadata.harness = Some(identity.harness.clone());
+    metadata.launching_identity = Some(identity.clone());
+    metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
+    write_task_at(&task, &metadata).unwrap();
+    std::fs::write(&task.paths.stdout, "background-output\n").unwrap();
+    std::fs::write(&task.paths.stderr, "").unwrap();
+    std::fs::write(&task.paths.exit, "0\n").unwrap();
+    let registry = ctx.bash_background();
+    registry.replay_session(&storage, session).unwrap();
+
+    let path = root.join("notes.txt");
+    std::fs::write(&path, "read contents\n").unwrap();
+    let body = call("read", json!({"path": path}));
+    let effective = owner(admit(&f.routes, run, Some(&body)));
+    let routes = overlay(&f.routes, run, effective);
+    for corr in 1..=3 {
+        let reply = dispatch_read(&routes, run, corr, &executor, &body).await;
+        assert!(
+            reply.contains("read contents"),
+            "read must succeed: {reply}"
+        );
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let structured = reply["structuredContent"]
+            .as_object()
+            .expect("code-mode receives structured results");
+        assert!(
+            !structured.contains_key("bg_completions"),
+            "nested read {corr} carried a background completion: {}",
+            structured["bg_completions"][0]["task_id"]
+        );
+    }
+
+    let reply = dispatch_read(&f.routes, head, 4, &executor, &body).await;
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    let completions = reply["structuredContent"]["bg_completions"]
+        .as_array()
+        .expect("the owning session should receive its pending completion");
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0]["task_id"], task_id);
+    {
+        let _identity = task_identity_scope(Some(identity.clone()));
+        assert_eq!(
+            registry.ack_completions_for_session(Some(session), &[task_id.into()]),
+            [task_id]
+        );
+    }
+    let reply = dispatch_read(&f.routes, head, 5, &executor, &body).await;
+    assert!(
+        reply.contains("read contents"),
+        "read must succeed: {reply}"
+    );
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert!(reply["structuredContent"].get("bg_completions").is_none());
 }
 
 #[test]
@@ -1077,7 +1191,7 @@ fn saved_policy_fixture() -> (Fixture, tempfile::TempDir, Arc<AppContext>) {
             ..Default::default()
         },
     );
-    ctx.set_db(Arc::new(std::sync::Mutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&storage.path().join("aft.db")).unwrap(),
     )));
     (f, storage, Arc::new(ctx))

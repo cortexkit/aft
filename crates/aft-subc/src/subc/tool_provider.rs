@@ -36,6 +36,7 @@ pub(super) use catalog_contract::{
     describe_with_overrides, supports_reply_custody, validate_catalog_request,
     validate_catalog_request_with_default,
 };
+mod call_log;
 mod catalog_guides;
 mod offered_schemas;
 use offered_schemas::offered_tools;
@@ -47,6 +48,9 @@ mod ledger_admission;
 pub(super) use ledger_admission::LedgerPrerequisites;
 mod ledger_stop;
 mod route_order;
+mod runner_edit_mode;
+pub(super) use route_order::retained_memory as route_order_memory;
+pub(super) use runner_edit_mode::{head_catalog_key, record_runner_head_edit_mode};
 mod shell_detaches;
 pub(super) mod text_overrides;
 pub(super) mod versions;
@@ -2014,6 +2018,7 @@ const YIELD_ADMISSION_WAIT: Duration = Duration::from_secs(1);
 
 pub struct LedgerEdge {
     calls: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), LedgerCall>>,
+    call_log: call_log::CallLog,
     received: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), ReceivedCall>>,
     waiting: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), LedgerWait>>,
     authorizing: std::sync::Mutex<std::collections::HashSet<super::ReverseCorrKey>>,
@@ -2561,6 +2566,7 @@ impl LedgerEdge {
         (
             std::sync::Arc::new(Self {
                 calls: Default::default(),
+                call_log: Default::default(),
                 received: Default::default(),
                 waiting: Default::default(),
                 recent_sweeps: Default::default(),
@@ -2714,6 +2720,7 @@ impl LedgerEdge {
         writer: &super::WriterSender,
         metrics: &std::sync::Arc<super::DispatchPathMetrics>,
     ) -> Result<(), super::DecodedFrame> {
+        self.log_received(&decoded, routes);
         self.defer_after_step(
             decoded,
             routes,
@@ -2884,7 +2891,7 @@ impl LedgerEdge {
             digest,
             scope,
         };
-        let resume = prerequisites.step_resume;
+        let resume = prerequisites.ready_step();
         let gate_checked = matches!(&resume, Some(step_order::Resume::Allowed));
         let replay = match resume {
             Some(step_order::Resume::Replay(result)) => Some(*result),
@@ -3031,7 +3038,10 @@ impl LedgerEdge {
                     };
                     if !admitted {
                         if let Some(new) = undispatched {
-                            new.settle();
+                            new.settle(
+                                edge.call_log
+                                    .take_disconnected(route, decoded.frame.header.corr),
+                            );
                         }
                         return;
                     }
@@ -3124,7 +3134,7 @@ impl LedgerEdge {
                             _ = cancel.cancelled(), if !cancelled_before_read => continue,
                         }
                         let read = row_rx.await.unwrap_or(attach::AttachRead::Unavailable);
-                        let (frame, source) = match read {
+                        let (frame, source, outcome) = match read {
                             attach::AttachRead::Running => {
                                 // Only an identity-matching running row read after the
                                 // stop token proves the repeat attachment can be stopped.
@@ -3195,7 +3205,7 @@ impl LedgerEdge {
                                 } else {
                                     edge.finish_replay(&decoded.frame, &recorded)
                                 };
-                                (frame, None)
+                                (frame.map(|frame| (frame, false)), None, None)
                             }
                             attach::AttachRead::Settled(row) => (
                                 edge.finish_recorded_result(
@@ -3204,22 +3214,20 @@ impl LedgerEdge {
                                     row.frame.as_ref(),
                                 ),
                                 row.tool_result_source,
+                                row.outcome,
                             ),
                         };
                         if let Ok(frame) = frame {
                             let _ = send_reliable_writer_frame(
                                 &writer,
                                 &metrics,
-                                if carrier {
-                                    WriterFrame::plain(frame)
-                                } else {
-                                    WriterFrame::retained_tool_response_with_source(
-                                        frame,
-                                        identity.reply_policy(),
-                                        call.arguments.get("path").and_then(Value::as_str),
-                                        source,
-                                    )
-                                },
+                                attach::replay_frame(
+                                    frame,
+                                    (!carrier).then(|| identity.reply_policy()),
+                                    call.arguments.get("path").and_then(Value::as_str),
+                                    source,
+                                    outcome,
+                                ),
                                 "attached ledger result",
                             )
                             .await;
@@ -3248,16 +3256,13 @@ impl LedgerEdge {
                         let _ = send_reliable_writer_frame(
                             &writer,
                             &metrics,
-                            if carrier {
-                                WriterFrame::plain(frame)
-                            } else {
-                                WriterFrame::retained_tool_response_with_source(
-                                    frame,
-                                    identity.reply_policy(),
-                                    call.arguments.get("path").and_then(Value::as_str),
-                                    row.tool_result_source,
-                                )
-                            },
+                            attach::replay_frame(
+                                frame,
+                                (!carrier).then(|| identity.reply_policy()),
+                                call.arguments.get("path").and_then(Value::as_str),
+                                row.tool_result_source,
+                                row.outcome,
+                            ),
                             "ledger replay",
                         )
                         .await;
@@ -3787,6 +3792,7 @@ impl LedgerEdge {
         super::rich_ui::display::person_answered(key);
         super::rich_ui::display::reply(key, false, true, Some("cancelled"));
         for (route, corr) in requests {
+            self.call_log.withdraw_settled(route, corr, reason);
             match subc_protocol::Frame::build(
                 subc_protocol::FrameType::Cancel,
                 super::control_flags(),
@@ -3917,6 +3923,7 @@ impl LedgerEdge {
     /// were never dispatched are settled `not_started`, as module drain does,
     /// so they are not later reported as having run with an unknown outcome.
     pub(super) fn close(&self) {
+        self.call_log.disconnect();
         self.received.lock().unwrap().clear();
         for (key, mut wait) in self.waiting.lock().unwrap().drain() {
             self.retire_wait(key, &mut wait);
@@ -4131,9 +4138,10 @@ impl LedgerEdge {
     ) -> (super::WriterSender, tokio::task::JoinHandle<()>) {
         use super::*;
         use crate::db::call_ledger::{self as ledger, RecordedFrame, State};
+        use route_order::Reply;
         let (sender, mut receiver) = mpsc::channel::<WriterFrame>(WRITER_QUEUE_CAPACITY);
         let edge = self.clone();
-        let order = std::sync::Arc::new(route_order::RouteOrder::default());
+        let order = route_order::RouteOrder::tracked();
         let task = tokio::spawn(async move {
             while let Some(mut outgoing) = receiver.recv().await {
                 let route = route_key(outgoing.header.channel, outgoing.header.epoch);
@@ -4171,16 +4179,31 @@ impl LedgerEdge {
                             Lane::Mutating,
                             "ledger-detach".into(),
                             Box::new(move |ctx| {
-                                detach_shell_row(ctx, &key);
-                                Response::success("ledger-detach", json!({}))
+                                let (saved, task) = detach_shell_row(ctx, &key);
+                                Response::success(
+                                    "ledger-detach",
+                                    json!({"saved": saved, "task": task}),
+                                )
                             }),
                         );
+                        let receipt = edge.call_log.take(route, corr);
                         let (actual, order) = (actual.clone(), order.clone());
                         tokio::spawn(async move {
-                            let _ = await_executor_response(rx, "ledger-detach".into()).await;
-                            order
-                                .complete(ticket, (!already_detached).then_some(outgoing), &actual)
-                                .await;
+                            let detached =
+                                await_executor_response(rx, "ledger-detach".into()).await;
+                            let saved = detached.data["saved"] == true;
+                            let answer = receipt.map(|receipt| {
+                                receipt.answer("held", detached.data["task"].as_str())
+                            });
+                            let reply = if already_detached {
+                                if let Some(answer) = answer.filter(|_| saved) {
+                                    answer.log();
+                                }
+                                None
+                            } else {
+                                Some(Reply::new(outgoing, answer, saved))
+                            };
+                            order.complete(ticket, reply, &actual).await;
                         });
                         continue;
                     }
@@ -4188,8 +4211,16 @@ impl LedgerEdge {
                 // Each body is parsed at most once, and only when needed.
                 let mut parsed = None;
                 let hold = held_mark(&outgoing, &mut parsed);
+                let handoff = hold.as_ref().is_some_and(|hold| hold.reason == "running");
+                // Producers send marked running holds only after saving them.
+                let saved_handoff = handoff && outgoing.held_mark.is_some();
+                let receipt = if terminal && (hold.is_none() || handoff) {
+                    edge.call_log.take(route, corr)
+                } else {
+                    None
+                };
                 if terminal && hold.is_none() && !outgoing.held_reply {
-                    metrics.step_order.terminal_reply(route, corr);
+                    metrics.step_order.reply(route, corr, outgoing.header.ty);
                 }
                 let call = match &hold {
                     Some(hold) => {
@@ -4215,12 +4246,29 @@ impl LedgerEdge {
                     None => None,
                 };
                 let Some(mut call) = call else {
+                    let answer = receipt.map(|receipt| {
+                        let body = proxy_body(&mut parsed, &outgoing.body);
+                        if handoff {
+                            receipt.answer("held", body["held"]["detail"]["task_id"].as_str())
+                        } else {
+                            receipt.answer(
+                                call_log::frame_outcome(
+                                    outgoing.header.ty,
+                                    body,
+                                    outgoing.native_error_code.as_deref(),
+                                ),
+                                None,
+                            )
+                        }
+                    });
                     // A route's Goodbye, and frames after it, may wait behind
                     // the route's terminals that are still settling.
-                    let Some(outgoing) = order.admit(route, outgoing) else {
+                    let durable = saved_handoff || outgoing.retained_call_replay;
+                    let Some(reply) = order.admit(route, Reply::new(outgoing, answer, durable))
+                    else {
                         continue;
                     };
-                    if actual.send(outgoing).await.is_err() {
+                    if !reply.send(&actual).await {
                         break;
                     }
                     continue;
@@ -4237,6 +4285,7 @@ impl LedgerEdge {
                 );
                 let actual = actual.clone();
                 let detached = call.detached;
+                let withdrawn = call.withdrawn == Some("withdrawn");
                 // Save the complete tool-result data before projecting the
                 // outgoing frame for a detached held call's terminal body.
                 let (mut tool_body_for_job, projection_error) =
@@ -4366,7 +4415,7 @@ impl LedgerEdge {
                                         },
                                     ),
                                 }
-                                Response::success("ledger-settle", json!({}))
+                                Response::success("ledger-settle", json!({"outcome": outcome}))
                             }),
                         )
                     };
@@ -4383,21 +4432,12 @@ impl LedgerEdge {
                         None => rx.expect("an attached settlement was already submitted"),
                     };
                     let settled = await_executor_response(rx, "ledger-settle".into()).await;
-                    if !settled.success {
-                        log::warn!(
-                            "call ledger settlement failed channel={} epoch={} corr={}: {}",
-                            outgoing.header.channel,
-                            outgoing.header.epoch,
-                            outgoing.header.corr,
-                            settled.data
-                        );
-                        outgoing.frame = uncertain_settlement_frame(&outgoing);
-                    }
-                    if let Some(ticket) = ticket {
-                        let reply = (!custody
+                    let live = ticket.is_some()
+                        && !custody
                             .as_ref()
-                            .is_some_and(RouteIdentity::custody_route_closed))
-                        .then_some(outgoing);
+                            .is_some_and(RouteIdentity::custody_route_closed);
+                    let reply = Reply::settled(outgoing, receipt, settled, withdrawn, live);
+                    if let Some(ticket) = ticket {
                         order.complete(ticket, reply, &actual).await;
                     }
                 });
@@ -4421,24 +4461,32 @@ fn publish_call_display(
     }
 }
 
-fn detach_shell_row(ctx: &crate::context::AppContext, key: &crate::db::call_ledger::Key) {
-    let task = ctx.db().and_then(|db| {
+fn detach_shell_row(
+    ctx: &crate::context::AppContext,
+    key: &crate::db::call_ledger::Key,
+) -> (bool, Option<String>) {
+    let (saved, task) = ctx.db().and_then(|db| {
         let conn = db.lock().ok()?;
         // recovered=1 makes terminal task writes record the call's result
         // instead of waiting for an attached reply. A detach needs that same
         // behavior as restart recovery, since the command keeps running.
-        if let Err(error) = conn.execute("UPDATE call_ledger SET recovered=1 WHERE carrier=?1 AND call_key=?2 AND state='DispatchStarted'", rusqlite::params![key.carrier, key.call_key]) {
-            log::warn!("call ledger detach failed: {error}");
-            return None;
-        }
-        crate::db::call_ledger::get(&conn, key).ok().flatten()?.task_id
-    });
-    if let Some(task) = task {
+        let saved = match conn.execute("UPDATE call_ledger SET recovered=1 WHERE carrier=?1 AND call_key=?2 AND state='DispatchStarted'", rusqlite::params![key.carrier, key.call_key]) {
+            Ok(rows) => rows > 0,
+            Err(error) => {
+                log::warn!("call ledger detach failed: {error}");
+                return None;
+            }
+        };
+        let task = crate::db::call_ledger::get(&conn, key).ok().flatten().and_then(|row| row.task_id);
+        Some((saved, task))
+    }).unwrap_or_default();
+    if let Some(task) = task.as_deref() {
         ctx.bash_background()
             .capture_display_reply(&json!({"task_id":task,"status":"running"}));
         super::rich_ui::display::reply(key, true, false, Some("running"));
-        ctx.bash_background().settle_detached_call(&task);
+        ctx.bash_background().settle_detached_call(task);
     }
+    (saved, task)
 }
 
 pub(super) const AUTHORIZATION_FAILURE_MESSAGE: &str =
@@ -4912,80 +4960,6 @@ pub(super) fn route_head_call_name(
         .and_then(|pin| versions::rename_pin(pin, &call.name, catalog_name));
     call.name = catalog_name.into();
     renamed_pin.and_then(|pin| call.schema_pin.replace(pin))
-}
-
-/// The key a runner head's catalog records its edit mode under: the bind
-/// identity, scope and preset key of the other per-preset catalog params (see
-/// `remote_policy::session_preset_key`), with the `head` preset. A call from a
-/// route with a run owner (a codemode program's call) is made with that
-/// owner's catalog, so it uses the owner route's key. `None` for a route that
-/// can hold no record: one that is not a v1 route, or has no scope or no
-/// authenticated principal.
-pub(super) fn head_catalog_key(
-    identity: &super::RouteIdentity,
-) -> Option<crate::db::rich_ui::PresetKey> {
-    let identity = identity
-        .run_owner
-        .as_ref()
-        .map_or(identity, |owner| &owner.owner_route);
-    if identity.role != RouteRole::ToolProviderV1 {
-        return None;
-    }
-    super::remote_policy::session_preset_key(identity, CatalogPreset::Head.name())
-}
-
-/// Record the edit mode a runner head's catalog was rendered for under the
-/// route's [`head_catalog_key`], and install the session's hashline binding to
-/// match, so its `read` mints the tags its hashline `edit` addresses.
-///
-/// The head keeps this catalog across AFT restarts, route closes and rebinds,
-/// so the record in aft.db, not this process, is what its later calls are
-/// decoded by (see `run_tool_call::resolve_head_edit_mode`). A catalog that is
-/// no longer hashline (a model without `edit`, a disabled `read`, a changed
-/// setting) turns off the binding an earlier hashline catalog installed; a
-/// binding that came from elsewhere is left as it is. An error means the
-/// record could not be written, and the catalog must not be acknowledged.
-pub(super) fn record_runner_head_edit_mode(
-    ctx: &crate::context::AppContext,
-    identity: &super::RouteIdentity,
-    registration: RegistrationRequest,
-) -> Result<(), ErrorBody> {
-    let hashline = registration.effective();
-    // Without a key or a database there is nothing to record, and
-    // `remote_policy::catalog_inner` renders such a catalog without the
-    // hashline arm, so it matches the standard grammar its calls get.
-    let (Some(key), Some(db)) = (head_catalog_key(identity), ctx.db()) else {
-        return Ok(());
-    };
-    let unavailable = || {
-        ErrorBody::new(
-            "database_unavailable",
-            "catalog edit mode persistence unavailable",
-        )
-    };
-    let prior = {
-        let conn = db.lock().map_err(|_| unavailable())?;
-        let prior =
-            crate::db::catalog_edit_modes::lookup(&conn, &key).map_err(|_| unavailable())?;
-        crate::db::catalog_edit_modes::record(
-            &conn,
-            &key,
-            hashline,
-            crate::bash_background::persistence::unix_millis() as i64,
-        )
-        .map_err(|_| unavailable())?;
-        prior
-    };
-    // Registering can wait for the session's in-flight edits to finish, so it
-    // runs after the database lock is released.
-    if hashline || prior == Some(true) {
-        ctx.hashline_bindings().register(
-            crate::run_tool_call::hashline_binding_root(ctx, &identity.project_root),
-            identity.session.clone(),
-            registration,
-        );
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -9832,7 +9806,7 @@ pub(in crate::subc) mod route_tests {
         for memoized in [false, true] {
             let (dir, root) = test_support::test_root("carried-policy-ledger-wait");
             let ctx = test_support::test_ctx();
-            ctx.set_db(Arc::new(std::sync::Mutex::new(
+            ctx.set_db(Arc::new(crate::db::DbMutex::new(
                 crate::db::open(&dir.path().join("aft.db")).unwrap(),
             )));
             let mut older = test_support::route_identity(&root, "worker");
@@ -10016,7 +9990,7 @@ pub(in crate::subc) mod route_tests {
         ctx.bash_background()
             .set_harness(crate::harness::Harness::Runner);
         ctx.bash_background()
-            .set_db_pool(Arc::new(std::sync::Mutex::new(
+            .set_db_pool(Arc::new(crate::db::DbMutex::new(
                 crate::db::open(&root.join("storage/aft.db")).unwrap(),
             )));
         ctx
@@ -10789,7 +10763,7 @@ pub(in crate::subc) mod route_tests {
             Box::new(crate::parser::TreeSitterProvider::new()),
             config,
         ));
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.join("aft.db")).unwrap(),
         )));
         ctx
@@ -11154,7 +11128,7 @@ pub(in crate::subc) mod route_tests {
     ) -> Option<WriterFrame> {
         let (dir, root) = test_support::test_root("custody-ops");
         let ctx = test_support::test_ctx();
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         )));
         let mut identity = test_support::route_identity(&root, "session");
@@ -11263,7 +11237,7 @@ pub(in crate::subc) mod route_tests {
         for principal in ["reserved:broca", "reserved:thalamus-harness"] {
             for tool_result_body in [false, true] {
                 let (dir, root) = test_support::test_root("runner-late-results");
-                let db = Arc::new(std::sync::Mutex::new(
+                let db = Arc::new(crate::db::DbMutex::new(
                     crate::db::open(&dir.path().join("aft.db")).unwrap(),
                 ));
                 let result = ToolCallResult {
@@ -11504,7 +11478,7 @@ pub(in crate::subc) mod route_tests {
                 ..Default::default()
             },
         ));
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.path().join("aft.db")).unwrap(),
         )));
         let identity = RouteIdentity::new(Arc::new(RouteIdentityData {
@@ -12428,7 +12402,7 @@ mod ledger_terminal_tests {
         use crate::db::call_ledger::{self as ledger, State};
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::subc::test_support::test_ctx();
-        let db = std::sync::Arc::new(std::sync::Mutex::new(
+        let db = std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         ctx.set_db(db.clone());
@@ -12687,7 +12661,7 @@ mod ledger_terminal_tests {
         use crate::db::call_ledger::{self as ledger, State};
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::subc::test_support::test_ctx();
-        let db = std::sync::Arc::new(std::sync::Mutex::new(
+        let db = std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         ctx.set_db(db.clone());
@@ -12746,7 +12720,7 @@ mod ledger_terminal_tests {
         use crate::subc::*;
         let (_dir, root) = test_support::test_root("held-copy-work");
         let ctx = test_support::test_ctx();
-        ctx.set_db(std::sync::Arc::new(std::sync::Mutex::new(
+        ctx.set_db(std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&_dir.path().join("aft.db")).unwrap(),
         )));
         let executor = std::sync::Arc::new(crate::context::Executor::new());
@@ -12814,7 +12788,7 @@ mod ledger_terminal_tests {
         let (_dir, root) = test_support::test_root("keyed-copy-work");
         let ctx = test_support::test_ctx();
         let path = _dir.path().join("aft.db");
-        ctx.set_db(std::sync::Arc::new(std::sync::Mutex::new(
+        ctx.set_db(std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&path).unwrap(),
         )));
         let executor = std::sync::Arc::new(crate::context::Executor::new());
@@ -13022,7 +12996,7 @@ mod ledger_terminal_tests {
         use crate::subc::*;
         let (dir, root) = test_support::test_root("yield-during-admission");
         let ctx = test_support::test_ctx();
-        ctx.set_db(std::sync::Arc::new(std::sync::Mutex::new(
+        ctx.set_db(std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         )));
         let executor = std::sync::Arc::new(crate::context::Executor::new());
@@ -13244,7 +13218,7 @@ mod ledger_terminal_tests {
         use crate::subc::*;
         let (_dir, root) = test_support::test_root("drained-ledger-admission");
         let ctx = test_support::test_ctx();
-        ctx.set_db(std::sync::Arc::new(std::sync::Mutex::new(
+        ctx.set_db(std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&_dir.path().join("aft.db")).unwrap(),
         )));
         assert!(ctx.db().is_some());
@@ -13403,9 +13377,10 @@ mod ledger_terminal_tests {
                 custody_identity: None,
             },
         );
-        let frame = edge
+        let (frame, retained) = edge
             .finish_recorded_result(&request(), &key(), None)
             .unwrap();
+        assert!(!retained);
         assert!(edge.waiting.lock().unwrap().is_empty());
         assert_eq!(frame.header.corr, 7);
         assert_eq!(frame.header.ty, FrameType::Error);
@@ -13454,7 +13429,7 @@ mod settlement_failure_tests {
         if case != "missing-actor" {
             let ctx = test_support::test_ctx();
             if case != "missing-db" {
-                let db = Arc::new(std::sync::Mutex::new(
+                let db = Arc::new(crate::db::DbMutex::new(
                     crate::db::open(&_dir.path().join("aft.db")).unwrap(),
                 ));
                 {
@@ -13740,7 +13715,7 @@ mod authorization_failure_tests {
             call_key: "authorization".into(),
         };
         if case != "missing-db" {
-            let db = Arc::new(std::sync::Mutex::new(
+            let db = Arc::new(crate::db::DbMutex::new(
                 crate::db::open(&_dir.path().join("aft.db")).unwrap(),
             ));
             {

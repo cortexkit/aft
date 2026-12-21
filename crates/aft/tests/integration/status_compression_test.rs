@@ -24,10 +24,10 @@ fn capture_status_sql(event: rusqlite::trace::TraceEvent<'_>) {
         .push(sql.to_string());
 }
 
-fn context_with_db(project_root: &Path, harness: Harness) -> (AppContext, Arc<Mutex<Connection>>) {
+fn context_with_db(project_root: &Path, harness: Harness) -> (AppContext, Arc<aft::db::DbMutex>) {
     let mut conn = Connection::open_in_memory(SqliteStore::AftDb).expect("open test DB");
     aft::db::run_migrations(&mut conn).expect("migrate test DB");
-    let shared = Arc::new(Mutex::new(conn));
+    let shared = Arc::new(aft::db::DbMutex::new(conn));
     let ctx = context_without_db(project_root, harness);
     ctx.set_db(shared.clone());
     (ctx, shared)
@@ -47,7 +47,7 @@ fn context_without_db(project_root: &Path, harness: Harness) -> AppContext {
 }
 
 fn insert_event(
-    conn: &Arc<Mutex<Connection>>,
+    conn: &Arc<aft::db::DbMutex>,
     harness: Harness,
     project_root: &Path,
     session_id: &str,
@@ -281,7 +281,7 @@ fn status_compression_cache_refreshes_after_second_connection_insert() {
     let project = tempdir().expect("project dir");
     let storage = tempdir().expect("storage dir");
     let db_path = storage.path().join("aft.db");
-    let primary = Arc::new(Mutex::new(
+    let primary = Arc::new(aft::db::DbMutex::new(
         aft::db::open(&db_path).expect("open primary DB"),
     ));
     let ctx = context_without_db(project.path(), Harness::Opencode);
@@ -290,7 +290,7 @@ fn status_compression_cache_refreshes_after_second_connection_insert() {
     let initial = ctx.build_status_snapshot_for_session("session-a");
     assert_eq!(initial["compression"]["project"]["events"], 0);
 
-    let external = Arc::new(Mutex::new(
+    let external = Arc::new(aft::db::DbMutex::new(
         aft::db::open(&db_path).expect("open external DB connection"),
     ));
     insert_event(

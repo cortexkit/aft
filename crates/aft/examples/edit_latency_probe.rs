@@ -25,7 +25,7 @@
 
 use aft::backup::latency::{self, Part, PartTimes};
 use aft::backup::BackupStore;
-use aft::db::TrackedConnection;
+use aft::db::DbMutex;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -94,7 +94,7 @@ fn corpus(limit: usize) -> Vec<PathBuf> {
         .collect()
 }
 
-fn open_pool(db_path: &Path, wal_pages: Option<i64>) -> Arc<Mutex<TrackedConnection>> {
+fn open_pool(db_path: &Path, wal_pages: Option<i64>) -> Arc<DbMutex> {
     let conn = aft::db::open(db_path).expect("open aft.db");
     if let Some(pages) = wal_pages {
         conn.set_wal_autocheckpoint(pages).expect("wal pages");
@@ -104,13 +104,13 @@ fn open_pool(db_path: &Path, wal_pages: Option<i64>) -> Arc<Mutex<TrackedConnect
          CREATE TABLE IF NOT EXISTS probe_tasks (id INTEGER PRIMARY KEY, state TEXT NOT NULL, output BLOB);",
     )
     .expect("probe tables");
-    Arc::new(Mutex::new(conn))
+    Arc::new(aft::db::DbMutex::new(conn))
 }
 
 /// Writers that share the daemon's connection: a call-ledger-like insert of a
 /// 2 KiB row every 2 ms and a bash-task-like row update every 10 ms.
 fn spawn_shared_writers(
-    pool: &Arc<Mutex<TrackedConnection>>,
+    pool: &Arc<DbMutex>,
     stop: &Arc<AtomicBool>,
 ) -> Vec<std::thread::JoinHandle<()>> {
     let ledger = {

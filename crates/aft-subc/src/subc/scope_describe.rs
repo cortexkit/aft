@@ -1276,7 +1276,7 @@ mod tests {
         use tool_provider::{LedgerEdge, RouteRole};
         let (dir, root) = test_support::test_root("scope-end-after-admission");
         let ctx = test_support::test_ctx();
-        let db = Arc::new(StdMutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         ctx.set_db(db.clone());
@@ -1467,7 +1467,7 @@ mod tests {
             config.project_root = Some(root.as_path().into());
             config.storage_dir = Some(dir.path().join("store"));
         });
-        let db = Arc::new(StdMutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         ctx.set_db(db.clone());
@@ -1553,7 +1553,7 @@ mod tests {
             Box::new(crate::parser::TreeSitterProvider::new()),
             config.clone(),
         ));
-        ctx.set_db(Arc::new(StdMutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&ctx.storage_dir().join("aft.db")).unwrap(),
         )));
         let stamp: ScopeStamp = serde_json::from_value(json!({

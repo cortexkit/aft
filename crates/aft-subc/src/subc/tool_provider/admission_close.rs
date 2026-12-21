@@ -1,23 +1,23 @@
-use std::sync::{atomic::Ordering, Arc, Mutex};
+use std::sync::{atomic::Ordering, Arc};
 
-use super::{LedgerEdge, LedgerWait};
-use crate::db::{call_ledger as ledger, TrackedConnection};
+use super::{call_log::Receipt, LedgerEdge, LedgerWait};
+use crate::db::{call_ledger as ledger, DbMutex};
 use crate::subc::{DispatchPathMetrics, RouteChannel, SubcError, WriterSender};
 
 pub(super) struct Undispatched {
-    pub(super) db: Arc<Mutex<TrackedConnection>>,
+    pub(super) db: Arc<DbMutex>,
     pub(super) key: ledger::Key,
     pub(super) event_id: String,
 }
 
 impl Undispatched {
-    pub(super) fn settle(self) {
+    pub(super) fn settle(self, receipt: Option<Receipt>) {
         tokio::task::spawn_blocking(move || {
-            let result = (|| -> rusqlite::Result<()> {
+            let result = (|| -> rusqlite::Result<bool> {
                 let conn = self.db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
                 if !ledger::get(&conn, &self.key)?.is_some_and(|row| row.event_id == self.event_id)
                 {
-                    return Ok(());
+                    return Ok(false);
                 }
                 ledger::settle(
                     &conn,
@@ -26,11 +26,16 @@ impl Undispatched {
                     "not_started",
                     Some("cancelled"),
                     ledger::now_ms(),
-                )?;
-                Ok(())
+                )
             })();
-            if let Err(error) = result {
-                log::warn!("call ledger pre-dispatch settlement failed: {error}");
+            match result {
+                Ok(true) => {
+                    if let Some(receipt) = receipt {
+                        receipt.answer("late", None).log();
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => log::warn!("call ledger pre-dispatch settlement failed: {error}"),
             }
         });
     }
@@ -46,7 +51,7 @@ impl LedgerEdge {
         wait.cancel.cancel();
         if let Some(new) = wait.undispatched.take() {
             self.calls.lock().unwrap().remove(&key);
-            new.settle();
+            new.settle(self.call_log.take_disconnected(key.0, key.1));
         }
         true
     }

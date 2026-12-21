@@ -353,7 +353,7 @@ fn shells_v1_production_task_store_writers_are_generation_tracked() {
 /// file and directory opens, and wall time that one collection cost.
 fn measured(
     executor: &Executor,
-    db: &std::sync::Mutex<crate::db::TrackedConnection>,
+    db: &crate::db::DbMutex,
     facts: DbFacts,
 ) -> (Collected, u64, usize, Duration) {
     use aft_engine::test_bridge::bash_remote::work_counts;

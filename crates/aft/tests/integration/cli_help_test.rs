@@ -574,7 +574,20 @@ fn offline_manifest_matches_the_base_registration_manifest() {
         "{:?}",
         invocation.output.stderr
     );
-    let actual: serde_json::Value = serde_json::from_slice(&invocation.output.stdout).unwrap();
+    let mut actual: serde_json::Value = serde_json::from_slice(&invocation.output.stdout).unwrap();
+    let provenance = actual
+        .as_object_mut()
+        .unwrap()
+        .remove("provenance")
+        .unwrap();
+    let sha = provenance.get("build_git_sha").and_then(|v| v.as_str());
+    let reason = provenance
+        .get("build_git_sha_absence_reason")
+        .and_then(|v| v.as_str());
+    assert!(
+        matches!((sha, reason), (Some(sha), None) if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+            || matches!((sha, reason), (None, Some(reason)) if !reason.is_empty())
+    );
     let expected = serde_json::to_value(aft::subc::manifest::build_manifest()).unwrap();
     assert_eq!(actual, expected);
     assert_no_startup_files(&invocation);

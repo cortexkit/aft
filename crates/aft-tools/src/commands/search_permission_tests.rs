@@ -12,7 +12,7 @@ fn external_search_uses_the_callers_saved_worker_grants() {
     use crate::access_policy::{AccessGrant, AccessOperation, AskRoute, GrantKind};
     use crate::db::access_grants::{self, ScopeKey};
     use crate::db::remote_exec::PolicyKey;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     let temp = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(temp.path()).unwrap();
@@ -41,7 +41,7 @@ fn external_search_uses_the_callers_saved_worker_grants() {
     });
     aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&indexed);
 
-    caller.set_db(Arc::new(Mutex::new(
+    caller.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&storage.join("aft.db")).unwrap(),
     )));
     let launch = PolicyKey {

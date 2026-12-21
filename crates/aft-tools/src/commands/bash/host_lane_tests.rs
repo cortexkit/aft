@@ -1,7 +1,7 @@
 use super::*;
 use aft_engine::config_live::{finish_configure, stage_configure_sources, ConfigSources, TierSource};
 use crate::db::{access_grant_rows::{GrantHolder, Revoke}, access_grants::ScopeKey, program_grants::{self, NewGrant}};
-use std::{fs, sync::{Arc, Mutex}, time::Instant};
+use std::{fs, sync::{Arc}, time::Instant};
 
 mod arguments {
     include!("host_lane_tests/arguments.rs");
@@ -31,7 +31,7 @@ fn context(root: &Path, storage: &Path) -> AppContext {
         approved_user: None,
     });
     finish_configure(&ctx, true);
-    ctx.set_db(Arc::new(Mutex::new(crate::db::open(&storage.join("aft.db")).unwrap())));
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(crate::db::open(&storage.join("aft.db")).unwrap())));
     ctx
 }
 

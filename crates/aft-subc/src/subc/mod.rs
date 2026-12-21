@@ -117,6 +117,7 @@ mod gh_shim_session;
 use gh_shim_session::speech_launch_seed;
 mod health;
 mod installed_routes;
+mod memory_owners;
 #[cfg(test)]
 use installed_routes::{insert_route_channel, remove_root_channel};
 use installed_routes::{

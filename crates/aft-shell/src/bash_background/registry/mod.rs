@@ -106,7 +106,7 @@ pub(crate) mod root_reclaim_fixture;
 #[path = "../root_reclaim_tests.rs"]
 pub(crate) mod root_reclaim_tests;
 
-use crate::db::TrackedConnection;
+use crate::db::DbMutex;
 use serde::Serialize;
 
 use crate::bash_permissions::PermissionAsk;
@@ -173,9 +173,11 @@ use secret_custody::SecretLaunchGuard;
 #[cfg(test)]
 use secret_custody::AFTER_PROXY_REGISTRATION;
 use terminal_preview::append_bash_output_envelope;
+mod census;
 mod live_delivery;
 mod live_process_count;
 mod task_records;
+pub use census::registry_owner_memory;
 use live_delivery::LiveDelivery;
 pub use live_delivery::RouteDeliverySessions;
 
@@ -1330,7 +1332,7 @@ pub(crate) struct RegistryInner {
     /// uncompressed.
     pub(crate) compressor:
         Mutex<Option<Arc<dyn Fn(&str, String, Option<i64>) -> CompressionResult + Send + Sync>>>,
-    pub(crate) db_pool: RwLock<Option<Arc<Mutex<TrackedConnection>>>>,
+    pub(crate) db_pool: RwLock<Option<Arc<DbMutex>>>,
     runner_completion_delivery_cutover: std::sync::OnceLock<u64>,
     speech_db_path: RwLock<Option<PathBuf>>,
     /// Ids of tasks whose aft.db row write found no handle attached. A
@@ -2154,7 +2156,7 @@ impl BgTaskRegistry {
         #[cfg(unix)]
         crate::posix_spawn::initialize();
         let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
-        Self {
+        let registry = Self {
             inner: Arc::new(RegistryInner {
                 local_secret_masks: masks,
                 local_secret_scrubbing: AtomicBool::new(false),
@@ -2257,7 +2259,9 @@ impl BgTaskRegistry {
                 cancelled_call_tasks: Mutex::new(HashMap::new()),
                 bash_env_disclosed_sessions: Mutex::new(HashSet::new()),
             }),
-        }
+        };
+        census::track(&registry.inner);
+        registry
     }
 
     pub fn set_harness(&self, harness: Harness) {

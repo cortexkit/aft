@@ -2,6 +2,7 @@ use super::fixture::*;
 use super::seams::*;
 use super::*;
 use crate::bash_background::persistence::{read_task, write_task};
+use crate::db::DbMutex;
 use crate::exec_remote::wire_fixture::{daemon, id, Script};
 #[path = "remote_tests/admission.rs"]
 mod admission;
@@ -2533,9 +2534,8 @@ async fn restart_uses_persisted_seq_without_duplicates_or_gaps(keyed: bool) {
     let daemon = daemon(Script::Restart, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let original = registry();
-    let db = Arc::new(Mutex::new(
-        crate::db::open(&dir.path().join("aft.db")).unwrap(),
-    ));
+    let conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
+    let db = Arc::new(DbMutex::new(conn));
     original.set_harness(crate::harness::Harness::Runner);
     original.set_db_pool(db.clone());
     let layout = allocate_task_layout(dir.path(), "session").unwrap();
@@ -4268,9 +4268,8 @@ async fn exec_remote_bash_double_restart_starts_local_fallback_once() {
     let (original, task_id, paths) =
         persist_accepted_with_snapshot(dir.path(), daemon.connection.clone(), &command);
     let stale = crate::bash_background::persistence::read_task(&paths.json).unwrap();
-    let db = Arc::new(Mutex::new(
-        crate::db::open(&dir.path().join("aft.db")).unwrap(),
-    ));
+    let conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
+    let db = Arc::new(DbMutex::new(conn));
     crate::db::bash_tasks::upsert_bash_task(
         &db.lock().unwrap(),
         &stale.to_bash_task_row("runner", &paths).unwrap(),
@@ -8383,7 +8382,7 @@ async fn runon_return_paths_restart_before_the_manifest_replays_chunks_and_place
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     let original = registry();
-    let db = Arc::new(Mutex::new(crate::db::open(&root.join("aft.db")).unwrap()));
+    let db = Arc::new(DbMutex::new(crate::db::open(&root.join("aft.db")).unwrap()));
     original.set_harness(crate::harness::Harness::Runner);
     original.set_db_pool(db.clone());
     let layout = allocate_task_layout(&root, "session").unwrap();
@@ -8604,7 +8603,7 @@ async fn runon_return_paths_restart_during_gap_recovery_rewinds_to_the_first_chu
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     let original = registry();
-    let db = Arc::new(Mutex::new(crate::db::open(&root.join("aft.db")).unwrap()));
+    let db = Arc::new(DbMutex::new(crate::db::open(&root.join("aft.db")).unwrap()));
     original.set_harness(crate::harness::Harness::Runner);
     original.set_db_pool(db.clone());
     let layout = allocate_task_layout(&root, "session").unwrap();

@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Settings page declaration (hidden plugin-only settings, page text, choice names, order and sections), runner sessions no longer applying disabled_tools, and the Verify it's you wording. No search ranking or routing changes."
+}
