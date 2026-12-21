@@ -301,7 +301,8 @@ fn cap_body_pieces(
     )
     .map(|pieced| (pieced, true))
     .unwrap_or_else(|| {
-        let threshold = threshold + completion_recovery_overhead(marker, completion_exit_ok);
+        let threshold =
+            threshold + completion_recovery_overhead(marker, completion_exit_ok == Some(true));
         match marker {
             Some(marker) => {
                 cap_head_tail_with_marker_pieces(input, threshold, keep_head, keep_tail, marker)
@@ -311,10 +312,10 @@ fn cap_body_pieces(
     })
 }
 
-fn completion_recovery_overhead(marker: Option<&str>, completion_exit_ok: Option<bool>) -> usize {
-    // The success cap is for command output. The recovery hint is separate
-    // overhead, so the lengths of its two artifact paths cannot hide verdicts.
-    if completion_exit_ok == Some(true) {
+fn completion_recovery_overhead(marker: Option<&str>, hint_is_overhead: bool) -> usize {
+    // On success or when a test run fails, artifact paths are metadata and
+    // must not take bytes away from the test verdicts.
+    if hint_is_overhead {
         marker
             .filter(|marker| !marker.is_empty())
             .map_or(0, |marker| marker.len() + 1)
@@ -324,7 +325,7 @@ fn completion_recovery_overhead(marker: Option<&str>, completion_exit_ok: Option
 }
 
 /// Command output threshold for a completion preview, excluding the recovery
-/// hint on success.
+/// hint on success and for failed test runs.
 pub fn completion_preview_threshold(exit_ok: bool) -> usize {
     completion_caps(exit_ok).0
 }
@@ -406,7 +407,8 @@ fn cap_test_verdict(
     rescue_failures: bool,
     completion_exit_ok: Option<bool>,
 ) -> Option<PiecedText> {
-    let threshold = body_threshold + completion_recovery_overhead(marker, completion_exit_ok);
+    let mut threshold =
+        body_threshold + completion_recovery_overhead(marker, completion_exit_ok == Some(true));
     if input.len() + marker.map_or(0, |marker| marker.len() + 1) <= threshold {
         return None;
     }
@@ -419,6 +421,14 @@ fn cap_test_verdict(
         .is_some_and(|verdict| verdict.leading_failure_end.is_none())
         && completion_exit_ok.unwrap_or(!rescue_failures);
     let failed_test = verdict.is_some() && !completion_exit_ok.unwrap_or(!rescue_failures);
+    if failed_test && completion_preview {
+        threshold += completion_recovery_overhead(marker, true);
+        if let Some(marker) = marker.filter(|marker| !marker.is_empty()) {
+            if input.len() <= body_threshold {
+                return Some(append_marker_line(input, marker));
+            }
+        }
+    }
     let last_line_overflows = completion_preview && lines[last].len() >= body_threshold;
     if !rescue_failures
         && verdict.is_none()
@@ -1762,5 +1772,27 @@ mod tests {
             assert!(preview.text.contains(panic), "{}", preview.text);
             assert!(preview.text.len() <= budget);
         }
+    }
+
+    #[test]
+    fn failed_test_preview_does_not_spend_its_body_budget_on_recovery_paths() {
+        let short_hint = "[full output: read task/stdout]";
+        let deep_path = "long-directory/".repeat(200);
+        let long_hint =
+            format!("[full output: read \"{deep_path}stdout\" and read \"{deep_path}stderr\"]");
+        let summary = "     Summary [ 20.000s] 101 tests run: 1 passed, 100 failed, 0 skipped";
+        let mut input = (0..100)
+            .map(|case| format!("test long_module_name::case_{case} ... FAILED\n"))
+            .collect::<String>();
+        input.push_str(&format!("{summary}\nerror: test run failed\n"));
+        let short = cap_completion_output_with_marker(&input, short_hint, false);
+        let long = cap_completion_output_with_marker(&input, &long_hint, false);
+        assert!(long.truncated);
+        assert!(long.text.lines().any(|line| line == long_hint));
+        assert!(long.text.len() - long_hint.len() - 1 <= COMPLETION_FAILURE_PREVIEW_BYTES);
+        assert_eq!(long.text.replace(&long_hint, short_hint), short.text);
+        assert!(long
+            .text
+            .ends_with(&format!("{summary}\nerror: test run failed")));
     }
 }

@@ -856,7 +856,7 @@ fn cargo_verdict_agent_text_in(
         (
             &completion.output_preview,
             completion_preview_threshold(exit == 0),
-            exit == 0,
+            true,
         ),
     ] {
         let body = text.rsplit_once("\nshown ").unwrap().0;
