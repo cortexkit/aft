@@ -1,7 +1,7 @@
 {
   "fixtures": ["harness-goldens"],
   "kind": "harness",
-  "note": "Scoped Swift diagnostics track SourceKit-LSP indexing progress and discard pulls that cross index completion; no changed path matches RANKING_FENCE_PREFIXES.",
+  "note": "Scoped Swift diagnostics track SourceKit-LSP indexing progress and request explicit synchronization after a Swift input changes. No changed path matches RANKING_FENCE_PREFIXES.",
   "slice_class": "non_ranking",
   "targeted_mechanism": "none"
 }

@@ -2937,6 +2937,10 @@ impl LspClient {
         self.start_request_value(R::METHOD, params)
     }
 
+    pub(super) fn observed_wire_order(&self) -> u64 {
+        self.writer.observed_order()
+    }
+
     fn start_request_value<P>(
         &mut self,
         method: &'static str,

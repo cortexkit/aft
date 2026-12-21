@@ -1,0 +1,135 @@
+use super::*;
+use crate::lsp::client::PendingLspRequest;
+
+enum SynchronizeIndex {}
+
+impl lsp_types::request::Request for SynchronizeIndex {
+    type Params = serde_json::Value;
+    type Result = ();
+
+    const METHOD: &'static str = "workspace/synchronize";
+}
+
+pub(crate) struct SourceKitSync {
+    instance: ServerInstanceId,
+    change: u64,
+    pending: PendingLspRequest,
+}
+
+pub(crate) struct SourceKitSyncReply {
+    instance: ServerInstanceId,
+    change: u64,
+    result: Result<serde_json::Value, LspError>,
+}
+
+impl SourceKitSync {
+    pub(crate) fn wait(self, deadline: Instant) -> SourceKitSyncReply {
+        SourceKitSyncReply {
+            instance: self.instance,
+            change: self.change,
+            result: self
+                .pending
+                .wait(deadline.saturating_duration_since(Instant::now())),
+        }
+    }
+}
+
+impl LspManager {
+    pub(crate) fn begin_sourcekit_sync(&mut self, key: &ServerKey) -> Option<SourceKitSync> {
+        let client = self.clients.get_mut(key)?;
+        let change = client.sourcekit_index.begin_synchronization()?;
+        // index=true also waits for build-server updates, without using the
+        // separate experimental buildServerUpdates parameter.
+        match client.start_request::<SynchronizeIndex>(serde_json::json!({"index": true})) {
+            Ok(pending) => Some(SourceKitSync {
+                instance: client.instance,
+                change,
+                pending,
+            }),
+            Err(_) => {
+                client.sourcekit_index.end_synchronization(change);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn finish_sourcekit_sync(&mut self, key: &ServerKey, reply: SourceKitSyncReply) {
+        self.deliver_pending_watched_backlog();
+        self.drain_events();
+        let Some(client) = self
+            .clients
+            .get_mut(key)
+            .filter(|client| client.instance == reply.instance && !client.watched_stale())
+        else {
+            return;
+        };
+        client.sourcekit_index.end_synchronization(reply.change);
+        match reply.result {
+            Err(LspError::ServerError { code: -32601, .. }) => {
+                client.sourcekit_index.synchronization_unsupported();
+            }
+            Ok(serde_json::Value::Null) => {
+                let order = client.observed_wire_order();
+                if client
+                    .sourcekit_index
+                    .finish_synchronization(reply.change, order)
+                {
+                    // A reply to a pull sent before synchronization cannot
+                    // bring back diagnostics from the old dependency module.
+                    client.watched_epoch = client.watched_epoch.wrapping_add(1);
+                    self.invalidate_server_diagnostics(key);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn refresh_synchronized_sourcekit_document(
+        &mut self,
+        key: &ServerKey,
+        file: &Path,
+    ) -> Result<(), LspError> {
+        if key.kind != ServerKind::SourceKit {
+            return Ok(());
+        }
+        let Some(floor) = self
+            .clients
+            .get(key)
+            .and_then(|client| client.sourcekit_index.synchronized_floor())
+        else {
+            return Ok(());
+        };
+        let needs_reopen = self
+            .documents
+            .get(key)
+            .and_then(|store| store.entry(file))
+            .is_some_and(|entry| entry.sync_order.is_none_or(|order| order <= floor));
+        if needs_reopen {
+            // In push mode SourceKit need not publish again for an already
+            // open document. Keep it open after asking for a fresh report.
+            let keys = std::slice::from_ref(key);
+            self.close_inspect_documents(file, keys)?;
+            self.diagnostics.clear_for_server_file(key, file);
+            self.open_document_for_servers(file, keys)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sourcekit_legacy_wait(&self, key: &ServerKey) -> Option<(ServerInstanceId, u64)> {
+        let client = self.clients.get(key)?;
+        Some((
+            client.instance,
+            client.sourcekit_index.legacy_wait_generation()?,
+        ))
+    }
+
+    pub(crate) fn allow_sourcekit_legacy_report(
+        &mut self,
+        key: &ServerKey,
+        stamp: (ServerInstanceId, u64),
+    ) -> bool {
+        self.clients.get_mut(key).is_some_and(|client| {
+            client.instance == stamp.0 && client.sourcekit_index.allow_legacy_report(stamp.1)
+        })
+    }
+}

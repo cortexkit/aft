@@ -507,6 +507,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
     // Reserve time after the last diagnostic response to check the inputs again.
     let typescript_recheck_deadline = pyright_refresh.work_deadline(deadline);
     let deadline = typescript_refresh.work_deadline(typescript_recheck_deadline);
+    sourcekit::IndexCertificates::synchronize(ctx, &selected, deadline);
     // A check an earlier request expected and that never began is asked for
     // again now, so it can run while the files are opened.
     let (mut push_reports, sourcekit) = {
@@ -565,8 +566,11 @@ pub(crate) fn sweep_scoped_files_in_pass(
                     return false;
                 }
                 if lsp
-                    .resync_drifted_document(file, std::slice::from_ref(*key))
+                    .refresh_synchronized_sourcekit_document(key, file)
                     .is_ok()
+                    && lsp
+                        .resync_drifted_document(file, std::slice::from_ref(*key))
+                        .is_ok()
                 {
                     true
                 } else {

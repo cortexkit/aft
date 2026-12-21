@@ -9,6 +9,18 @@ use crate::lsp::position::uri_to_path;
 pub(in crate::lsp) struct IndexProgress {
     progress: AnalysisProgressShadow,
     latest_change: u64,
+    synchronization: Synchronization,
+    synchronizing: Option<u64>,
+    synchronized: Option<(u64, u64)>,
+    legacy_report_generation: u64,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Synchronization {
+    #[default]
+    NotTried,
+    Tried,
+    Unsupported,
 }
 
 impl IndexProgress {
@@ -35,14 +47,81 @@ impl IndexProgress {
         self.latest_change = order;
     }
 
+    pub(in crate::lsp) fn begin_synchronization(&mut self) -> Option<u64> {
+        if self.latest_change == 0
+            || self.synchronization == Synchronization::Unsupported
+            || self.synchronizing == Some(self.latest_change)
+            || self.synchronized_floor().is_some()
+            || self.certificate().is_some_and(|order| order != 0)
+        {
+            return None;
+        }
+        self.synchronization = Synchronization::Tried;
+        self.synchronizing = Some(self.latest_change);
+        Some(self.latest_change)
+    }
+
+    pub(in crate::lsp) fn end_synchronization(&mut self, change: u64) {
+        if self.synchronizing == Some(change) {
+            self.synchronizing = None;
+        }
+    }
+
+    pub(in crate::lsp) fn synchronization_unsupported(&mut self) {
+        self.synchronization = Synchronization::Unsupported;
+    }
+
+    pub(in crate::lsp) fn finish_synchronization(&mut self, change: u64, order: u64) -> bool {
+        if self.latest_change != change || self.synchronized_floor().is_some() {
+            return false;
+        }
+        self.synchronized = Some((change, order));
+        true
+    }
+
+    pub(in crate::lsp) fn synchronized_floor(&self) -> Option<u64> {
+        self.synchronized
+            .filter(|(change, _)| *change == self.latest_change)
+            .map(|(_, order)| order)
+    }
+
+    pub(in crate::lsp) fn legacy_wait_generation(&self) -> Option<u64> {
+        (self.synchronization == Synchronization::Unsupported
+            && self.certificate().is_none()
+            && !self.progress.tokens.running()
+            && self.progress.last_transition < self.latest_change)
+            .then_some(self.latest_change)
+    }
+
+    pub(in crate::lsp) fn allow_legacy_report(&mut self, change: u64) -> bool {
+        if self.legacy_wait_generation() != Some(change) {
+            return false;
+        }
+        self.legacy_report_generation = change;
+        true
+    }
+
     pub(in crate::lsp) fn certificate(&self) -> Option<u64> {
-        // Older SourceKit versions need not emit indexing progress at all.
+        if self.progress.tokens.running() {
+            return None;
+        }
+        if let Some(order) = self.synchronized_floor() {
+            return Some(order.max(self.progress.last_completion));
+        }
+        // A server without the synchronization request may also produce no
+        // incremental progress. Preserve legacy diagnostics after the wait.
+        if self.legacy_report_generation != 0
+            && self.legacy_report_generation == self.latest_change
+            && self.progress.last_transition < self.latest_change
+        {
+            return Some(self.legacy_report_generation);
+        }
         if self.progress.last_start == 0 {
-            return Some(0);
+            return (self.latest_change == 0 || self.synchronization != Synchronization::Tried)
+                .then_some(0);
         }
         // An older cycle's end can't cover an edit made after that cycle began.
-        (!self.progress.tokens.running()
-            && self.progress.completed_cycle_start > self.latest_change)
+        (self.progress.completed_cycle_start > self.latest_change)
             .then_some(self.progress.last_completion)
     }
 }
@@ -88,5 +167,46 @@ mod tests {
         assert_eq!(index.certificate(), None);
         assert!(index.record(&token, End, 6));
         assert_eq!(index.certificate(), Some(6));
+    }
+
+    #[test]
+    fn sourcekit_synchronization_covers_only_the_input_seen_before_the_request() {
+        let mut index = IndexProgress::default();
+        index.note_change(4);
+        assert_eq!(index.begin_synchronization(), Some(4));
+        assert_eq!(index.begin_synchronization(), None);
+        assert_eq!(index.certificate(), None);
+        index.note_change(6);
+        index.end_synchronization(4);
+        assert!(!index.finish_synchronization(4, 8));
+        assert_eq!(index.certificate(), None);
+
+        assert_eq!(index.begin_synchronization(), Some(6));
+        index.end_synchronization(6);
+        assert!(index.finish_synchronization(6, 9));
+        assert_eq!(index.certificate(), Some(9));
+    }
+
+    #[test]
+    fn sourcekit_legacy_reports_wait_for_progress_once_it_begins() {
+        use Transition::*;
+        let token = Value::String("indexing.fixture".into());
+        let mut index = IndexProgress::default();
+        index.record(&token, Begin, 1);
+        index.record(&token, End, 2);
+        index.note_change(3);
+        assert_eq!(index.begin_synchronization(), Some(3));
+        index.end_synchronization(3);
+        index.synchronization_unsupported();
+        assert_eq!(index.legacy_wait_generation(), Some(3));
+        assert!(index.allow_legacy_report(3));
+        assert_eq!(index.certificate(), Some(3));
+        assert_eq!(index.begin_synchronization(), None);
+
+        index.record(&token, Begin, 4);
+        assert_eq!(index.certificate(), None);
+        assert!(!index.allow_legacy_report(3));
+        index.record(&token, End, 5);
+        assert_eq!(index.certificate(), Some(5));
     }
 }

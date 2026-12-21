@@ -72,11 +72,11 @@ fn signal_progress(ctx: &AppContext, test: &Path, event: u32, cycle: u32) {
 }
 
 fn edit_dependency(ctx: &AppContext, root: &Path) {
-    let dependency = write_file(
-        root,
-        "Sources/Library/Library.swift",
-        "func homeDirectory() -> String { \"/home\" }\n",
-    );
+    change_dependency(ctx, root, "func homeDirectory() -> String { \"/home\" }\n");
+}
+
+fn change_dependency(ctx: &AppContext, root: &Path, text: &str) {
+    let dependency = write_file(root, "Sources/Library/Library.swift", text);
     let config = ctx.config().clone();
     ctx.lsp()
         .notify_files_watched_changed(&[(dependency, FileChangeType::CHANGED)], &config)
@@ -211,6 +211,8 @@ fn scoped_swift_diagnostics_without_index_progress_keep_file_freshness() {
     let test = swift_package(&root);
     let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
     use_fake_sourcekit(&ctx);
+    ctx.lsp()
+        .set_extra_env("AFT_FAKE_LSP_SWIFT_SYNCHRONIZE", "unsupported");
 
     let initial = inspect_test(&ctx);
     assert_eq!(initial["inspect_terminal"], "fresh", "{initial:#}");
@@ -221,23 +223,22 @@ fn scoped_swift_diagnostics_without_index_progress_keep_file_freshness() {
     assert_eq!(reply["complete"], true, "{reply:#}");
 }
 
-#[test]
-fn scoped_swift_diagnostics_synchronize_after_silent_index_update() {
-    let (_temp, root) = fixture_project();
-    let test = swift_package(&root);
-    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
+fn open_indexed_sourcekit(ctx: &AppContext, test: &Path, mode: &str) {
     {
         let mut lsp = ctx.lsp();
         lsp.override_binary(ServerKind::SourceKit, fake_server_path());
         lsp.set_extra_env("AFT_FAKE_LSP_SWIFT_INDEX", "1");
-        lsp.set_extra_env("AFT_FAKE_LSP_SWIFT_SYNCHRONIZE", "1");
+        lsp.set_extra_env("AFT_FAKE_LSP_SWIFT_SYNCHRONIZE", mode);
+        if mode == "unsupported" {
+            lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
+        }
     }
 
-    let initial = inspect_test(&ctx);
+    let initial = inspect_test(ctx);
     assert_eq!(initial["inspect_terminal"], "fresh", "{initial:#}");
-    signal_progress(&ctx, &test, 1, 0);
-    signal_progress(&ctx, &test, 2, 0);
-    let indexed = inspect_test(&ctx);
+    signal_progress(ctx, test, 1, 0);
+    signal_progress(ctx, test, 2, 0);
+    let indexed = inspect_test(ctx);
     assert_eq!(indexed["inspect_terminal"], "fresh", "{indexed:#}");
     assert!(
         diagnostic_messages_for(&indexed, TEST_SOURCE)
@@ -248,9 +249,71 @@ fn scoped_swift_diagnostics_synchronize_after_silent_index_update() {
 
     // An already-open document won't get another push until it is reopened.
     let config = ctx.config().clone();
-    ctx.lsp().ensure_file_open(&test, &config).unwrap();
+    assert_eq!(
+        ctx.lsp()
+            .ensure_file_open(test, &config)
+            .unwrap()
+            .newly_opened
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn scoped_swift_diagnostics_synchronize_after_silent_index_update() {
+    let (_temp, root) = fixture_project();
+    let test = swift_package(&root);
+    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
+    open_indexed_sourcekit(&ctx, &test, "ready");
     edit_dependency(&ctx, &root);
     let reply = inspect_test(&ctx);
     assert_eq!(reply["inspect_terminal"], "fresh", "{reply:#}");
     assert_eq!(reply["summary"]["diagnostics"]["errors"], 0, "{reply:#}");
+}
+
+#[test]
+fn scoped_swift_diagnostics_unsupported_synchronize_falls_back_after_wait() {
+    let (_temp, root) = fixture_project();
+    let test = swift_package(&root);
+    let ctx = configured_context_with_diagnostics_timeout(&root, 1_500);
+    open_indexed_sourcekit(&ctx, &test, "unsupported");
+
+    edit_dependency(&ctx, &root);
+    let reply = inspect_test(&ctx);
+    assert_eq!(reply["inspect_terminal"], "fresh", "{reply:#}");
+    assert!(
+        diagnostic_messages_for(&reply, TEST_SOURCE)
+            .iter()
+            .any(|message| message == PRIVATE_ERROR),
+        "{reply:#}"
+    );
+
+    // A second edit must not probe the unsupported method again.
+    change_dependency(
+        &ctx,
+        &root,
+        "func homeDirectory() -> String { \"/other\" }\n",
+    );
+    let reply = inspect_test(&ctx);
+    assert_eq!(reply["inspect_terminal"], "fresh", "{reply:#}");
+}
+
+#[test]
+fn scoped_swift_diagnostics_synchronize_timeout_does_not_prevent_later_recovery() {
+    let (_temp, root) = fixture_project();
+    let test = swift_package(&root);
+    let ctx = configured_context_with_diagnostics_timeout(&root, 1_500);
+    open_indexed_sourcekit(&ctx, &test, "silent_once");
+
+    edit_dependency(&ctx, &root);
+    let started = std::time::Instant::now();
+    assert_index_pending(&inspect_test(&ctx));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+    let recovered = inspect_test(&ctx);
+    assert_eq!(recovered["inspect_terminal"], "fresh", "{recovered:#}");
+    assert_eq!(
+        recovered["summary"]["diagnostics"]["errors"], 0,
+        "{recovered:#}"
+    );
 }

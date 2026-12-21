@@ -829,7 +829,9 @@ pub(crate) fn main() -> io::Result<()> {
     let mut held_hover = None;
     let mut client_dynamic_pull = false;
     let swift_index_fixture = std::env::var_os("AFT_FAKE_LSP_SWIFT_INDEX").is_some();
-    let swift_synchronize = std::env::var_os("AFT_FAKE_LSP_SWIFT_SYNCHRONIZE").is_some();
+    let swift_synchronize = std::env::var("AFT_FAKE_LSP_SWIFT_SYNCHRONIZE").ok();
+    let swift_push_fixture = matches!(swift_synchronize.as_deref(), Some("ready" | "silent_once"));
+    let mut swift_synchronize_requests = 0;
     let mut client_work_done_progress = false;
     let mut swift_dependency_changed = false;
     let mut swift_index_updated = false;
@@ -1471,13 +1473,30 @@ pub(crate) fn main() -> io::Result<()> {
                     }
                 }
                 "workspace/synchronize" if swift_index_fixture => {
-                    if swift_synchronize {
-                        assert_eq!(params.as_ref().and_then(|params| params["index"].as_bool()), Some(true));
-                        swift_index_updated = swift_dependency_changed;
-                        write_response(&mut writer, id, Value::Null)?;
-                    } else {
-                        write_json_message(&mut writer, &json!({"jsonrpc": "2.0", "id": id,
-                            "error": {"code": -32601, "message": "method not found"}}))?;
+                    swift_synchronize_requests += 1;
+                    match swift_synchronize.as_deref() {
+                        Some("unsupported") => {
+                            assert_eq!(swift_synchronize_requests, 1, "cache method-not-found for this process");
+                            write_json_message(&mut writer, &json!({"jsonrpc": "2.0", "id": id,
+                                "error": {"code": -32601, "message": "method not found"}}))?;
+                        }
+                        Some("silent_once") if swift_synchronize_requests == 1 => {
+                            // The process remains responsive even though this
+                            // request never completes.
+                            write_notification(&mut writer, &Notification::new("window/logMessage",
+                                Some(json!({"type": 4, "message": "waiting for the index"}))))?;
+                        }
+                        Some("ready" | "silent_once") => {
+                            assert_eq!(params.as_ref().and_then(|params| params["index"].as_bool()), Some(true));
+                            swift_index_updated = swift_dependency_changed;
+                            write_response(&mut writer, id, Value::Null)?;
+                        }
+                        _ => {
+                            // Existing progress fixtures must use the index
+                            // events, not assume a failed request means unsupported.
+                            write_json_message(&mut writer, &json!({"jsonrpc": "2.0", "id": id,
+                                "error": {"code": -32000, "message": "index synchronization unavailable"}}))?;
+                        }
                     }
                 }
                 "textDocument/diagnostic" => {
@@ -2033,7 +2052,7 @@ pub(crate) fn main() -> io::Result<()> {
                 }
                 "textDocument/didOpen" => {
                     if swift_index_fixture {
-                        if swift_synchronize {
+                        if swift_push_fixture {
                             // SourceKit can finish an incremental update without
                             // another progress cycle. It publishes only on reopen.
                             let items = if swift_index_updated { json!([]) } else { json!([{

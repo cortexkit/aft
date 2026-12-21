@@ -2,35 +2,107 @@ use super::*;
 use crate::lsp::client::ServerInstanceId;
 use crate::lsp::manager::LspManager;
 
-pub(super) struct IndexCertificates(HashMap<ServerKey, Option<(ServerInstanceId, Option<u64>)>>);
+pub(super) struct IndexCertificates {
+    before: HashMap<ServerKey, Option<(ServerInstanceId, Option<u64>)>>,
+    legacy_waits: HashMap<ServerKey, (ServerInstanceId, u64)>,
+}
 
 impl IndexCertificates {
+    pub(super) fn synchronize(
+        ctx: &dyn DiagnosticsHost,
+        selected: &[(PathBuf, Vec<ServerKey>)],
+        deadline: Instant,
+    ) {
+        let keys: HashSet<_> = selected
+            .iter()
+            .flat_map(|(_, keys)| keys)
+            .filter(|key| key.kind == ServerKind::SourceKit)
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let manager = ctx.lsp_manager();
+        let started: Vec<_> = {
+            let mut lsp = manager.lock();
+            lsp.deliver_pending_watched_backlog();
+            lsp.drain_events();
+            keys.into_iter()
+                .filter_map(|key| {
+                    (Instant::now() < deadline && !cancellation_requested())
+                        .then(|| lsp.begin_sourcekit_sync(key).map(|request| (key, request)))
+                        .flatten()
+                })
+                .collect()
+        };
+        for (key, started) in started {
+            let reply = started.wait(deadline);
+            ctx.forward_queued_watcher_changes();
+            manager.lock().finish_sourcekit_sync(key, reply);
+        }
+    }
+
     pub(super) fn capture(lsp: &LspManager, involved: &HashSet<ServerKey>) -> Self {
-        Self(
+        let keys = || {
             involved
                 .iter()
                 .filter(|key| key.kind == ServerKind::SourceKit)
+        };
+        Self {
+            before: keys()
                 .map(|key| (key.clone(), lsp.sourcekit_index_certificate(key)))
                 .collect(),
-        )
+            legacy_waits: keys()
+                .filter_map(|key| {
+                    lsp.sourcekit_legacy_wait(key)
+                        .map(|stamp| (key.clone(), stamp))
+                })
+                .collect(),
+        }
     }
 
     pub(super) fn finish(
-        self,
+        mut self,
         ctx: &dyn DiagnosticsHost,
         selected: &[(PathBuf, Vec<ServerKey>)],
         sweep: &mut ScopedSweep,
     ) {
-        if self.0.is_empty() {
+        if self.before.is_empty() {
             return;
         }
-        ctx.forward_queued_watcher_changes();
         let manager = ctx.lsp_manager();
-        let mut lsp = manager.lock();
-        lsp.deliver_pending_watched_backlog();
-        lsp.drain_events();
+        let deadline = sweep.deadline.unwrap_or_else(Instant::now);
+        let lsp = loop {
+            ctx.forward_queued_watcher_changes();
+            let mut lsp = manager.lock();
+            lsp.deliver_pending_watched_backlog();
+            lsp.drain_events();
+            if cancellation_requested() {
+                break lsp;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                for (key, stamp) in self.legacy_waits {
+                    if lsp.allow_sourcekit_legacy_report(&key, stamp) {
+                        self.before
+                            .insert(key.clone(), lsp.sourcekit_index_certificate(&key));
+                    }
+                }
+                break lsp;
+            }
+            if !self
+                .legacy_waits
+                .iter()
+                .any(|(key, stamp)| lsp.sourcekit_legacy_wait(key) == Some(*stamp))
+            {
+                break lsp;
+            }
+            // A legacy server can still give us a real index completion. Only
+            // continue with its ordinary diagnostics if no cycle followed the edit.
+            drop(lsp);
+            std::thread::sleep(POLL_INTERVAL.min(remaining));
+        };
         let stale: HashSet<_> = self
-            .0
+            .before
             .into_iter()
             .filter_map(|(key, before)| {
                 let after = lsp.sourcekit_index_certificate(&key)?;
