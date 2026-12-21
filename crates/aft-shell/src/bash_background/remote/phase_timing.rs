@@ -4,7 +4,11 @@ use crate::bash_background::persistence::{unix_millis, PersistedTask};
 #[cfg(unix)]
 use crate::exec_remote::types::Progress;
 use crate::exec_remote::types::ProgressPhase;
+#[cfg(unix)]
+use crate::lsp::manager::format_retry_delay;
 use crate::protocol::BashRemoteTiming;
+#[cfg(not(unix))]
+use aft_inspect::lsp::manager::format_retry_delay;
 use std::path::Path;
 use std::time::Duration;
 
@@ -144,8 +148,7 @@ impl RemoteAdmissionProgress {
             _ => unreachable!("only admission phases have a progress note"),
         };
         let elapsed_ms = elapsed_at(self.elapsed_ms, self.received_at_ms, now_ms);
-        let elapsed =
-            aft_inspect::lsp::manager::format_retry_delay(Duration::from_millis(elapsed_ms));
+        let elapsed = format_retry_delay(Duration::from_millis(elapsed_ms));
         if self.detail.is_empty() {
             format!("The remote job is {step} ({elapsed} so far).")
         } else {
