@@ -23,7 +23,13 @@ pub struct NativeStores {
 
 impl NativeStores {
     pub(super) fn resolve(&self, session: &ResolvedSession) -> Result<Namespace, String> {
-        let native = Namespace::native(&session.storage_harness, &session.session);
+        self.resolve_native(Namespace::native(
+            &session.storage_harness,
+            &session.session,
+        ))
+    }
+
+    pub(super) fn resolve_native(&self, native: Namespace) -> Result<Namespace, String> {
         let Some(db) = &self.database else {
             return Ok(native);
         };

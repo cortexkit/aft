@@ -1,6 +1,6 @@
 use super::{string, Namespace};
 use crate::backup::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn store(root: &Path, ns: &Namespace) -> BackupStore {
     let mut store = BackupStore::new();
@@ -156,7 +156,7 @@ pub(super) fn stage(
     let mut rows = Vec::new();
     for (path, mut saved) in merged {
         saved.sort_by_key(|item| item.entry.order);
-        make_orders_unique(&mut saved)?;
+        make_stack_keys_unique(&mut saved)?;
         let (entries, projects): (Vec<_>, Vec<_>) = saved
             .into_iter()
             .map(|saved| (saved.entry, saved.project))
@@ -187,7 +187,9 @@ pub(super) fn stage(
 fn copied_entry(held: &[Saved], incoming: &BackupEntry) -> Result<Option<usize>, String> {
     for (position, saved) in held.iter().enumerate() {
         let entry = &saved.entry;
-        if entry.backup_id == incoming.backup_id
+        if (entry.backup_id == incoming.backup_id
+            || entry.backup_id == collision_id(&incoming.backup_id, entry.order)
+            || incoming.backup_id == collision_id(&entry.backup_id, incoming.order))
             && entry.order == incoming.order
             && entry.kind == incoming.kind
             && (incoming.imported_guard.is_some() || entry.imported_guard.is_some())
@@ -200,10 +202,15 @@ fn copied_entry(held: &[Saved], incoming: &BackupEntry) -> Result<Option<usize>,
     Ok(None)
 }
 
-fn make_orders_unique(saved: &mut [Saved]) -> Result<(), String> {
+fn collision_id(id: &str, order: u128) -> String {
+    format!("merged-{}-{order}", hash_session(id))
+}
+
+fn make_stack_keys_unique(saved: &mut [Saved]) -> Result<(), String> {
     // Orders use nanoseconds followed by a counter. Distinct processes can
     // record in the same nanosecond; only disambiguate equal orders on a stack.
     let mut previous = None;
+    let mut ids = BTreeSet::new();
     for item in saved {
         let mut order = item.entry.order;
         if let Some(previous) = previous {
@@ -212,6 +219,12 @@ fn make_orders_unique(saved: &mut [Saved]) -> Result<(), String> {
             }
         }
         item.entry.order = order;
+        // Different native stores both start at backup-0. Post-edit state is
+        // keyed by backup id, so retaining both ids would change an earlier
+        // entry's undo guard to the later edit's result.
+        while !ids.insert(item.entry.backup_id.clone()) {
+            item.entry.backup_id = collision_id(&item.entry.backup_id, order);
+        }
         previous = Some(order);
     }
     Ok(())

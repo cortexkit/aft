@@ -102,6 +102,20 @@ pub fn copy(stores: &NativeStores, request: Request) -> Result<Done, Error> {
     }
     let from_harness = request.from.storage_harness()?;
     let to_harness = request.to.storage_harness()?;
+    if from_harness == to_harness && request.from.session == request.to.session {
+        let native =
+            crate::backup::namespace::Namespace::native(&from_harness, &request.from.session);
+        if stores
+            .resolve_native(native)
+            .map_err(Error::Unavailable)?
+            .segment
+            != crate::backup::namespace::AGENT_SEGMENT
+        {
+            return Err(Error::Invalid(
+                "Source and target must be different sessions.",
+            ));
+        }
+    }
     let folder = folder
         .canonicalize()
         .map_err(|_| Error::Invalid("Folder does not exist."))?;
