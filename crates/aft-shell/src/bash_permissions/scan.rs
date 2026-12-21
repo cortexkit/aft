@@ -675,6 +675,7 @@ fn scan_at_depth(
                         && path_args(&command_parts(source, node))
                             .any(|arg| searches_cdpath(&unquote(arg))))
             },
+            &|_| false,
             &mut |node, cwd, _| {
                 code_cwds
                     .entry(node.byte_range())
@@ -996,8 +997,11 @@ fn scan_at_depth(
                 let home = std::env::var_os("HOME").map(PathBuf::from);
                 if !signal_trap {
                     let outcome = super::tracked_cwd::outcome(node, &exits);
+                    // The same scalar-word check used by `cd` lets the
+                    // tracker keep a resolved tilde or quoted HOME/PWD path.
                     let computed_stack = escape_placements.is_some()
-                        && escape_arguments::computed_stack_arguments(head, node, source);
+                        && head == "pushd"
+                        && cd_words(&parts).is_none();
                     tracked.change(outcome, |cwd, stack| {
                         track_cwd_change(
                             head,
@@ -1727,6 +1731,7 @@ pub(super) fn walk_shell_commands(
         fallbacks,
         known_directory,
         &|_| false,
+        &|_| false,
         on_command,
     )
 }
@@ -1737,6 +1742,7 @@ fn walk_shell_commands_with_effects(
     fallbacks: &[PathBuf],
     known_directory: &dyn Fn(&Path) -> bool,
     unknown_cwd_effect: &dyn Fn(Node<'_>) -> bool,
+    discard_guesses: &dyn Fn(Node<'_>) -> bool,
     on_command: &mut dyn FnMut(Node<'_>, Option<&Path>, &[PathBuf]),
 ) -> Vec<DirectoryTarget> {
     const MAX_CWD_PATHS: usize = 8;
@@ -1745,6 +1751,7 @@ fn walk_shell_commands_with_effects(
         directories: Vec<DirectoryTarget>,
         on_command: &'a mut dyn FnMut(Node<'_>, Option<&Path>, &[PathBuf]),
         unknown_cwd_effect: &'a dyn Fn(Node<'_>) -> bool,
+        discard_guesses: &'a dyn Fn(Node<'_>) -> bool,
         inherited_home: Option<PathBuf>,
         // Guessed folders for a `cd` the walk can't resolve, besides the one
         // it starts in.
@@ -2711,7 +2718,7 @@ fn walk_shell_commands_with_effects(
                 if (targets.unknown_cwd_effect)(node) {
                     return Flow::either(Paths::Unknown(ShellOptions::default(), None));
                 }
-                return match head.as_deref() {
+                let mut flow = match head.as_deref() {
                     Some(head @ ("cd" | "pushd")) => {
                         directory_change(head, &parts, incoming, targets, known_directory)
                     }
@@ -2763,6 +2770,14 @@ fn walk_shell_commands_with_effects(
                     }
                     _ => Flow::either(incoming),
                 };
+                // A caller can require a resolved destination rather than a
+                // guess. Keep the destinations the walk actually resolved.
+                if let Paths::Unknown(_, guesses) = &mut flow.success {
+                    if (targets.discard_guesses)(node) {
+                        *guesses = None;
+                    }
+                }
+                return flow;
             }
             _ => {}
         }
@@ -2846,6 +2861,7 @@ fn walk_shell_commands_with_effects(
         directories: Vec::new(),
         on_command,
         unknown_cwd_effect,
+        discard_guesses,
         // Match local shell path interpretation. A bash request cannot
         // override HOME through its env argument.
         inherited_home: std::env::home_dir().filter(|path| path.is_absolute()),
@@ -3344,7 +3360,7 @@ fn track_cwd_change(
     scan_cwd: &mut Option<PathBuf>,
     directory_stack: &mut super::tracked_cwd::DirStack,
 ) {
-    let target = |cwd: &Option<PathBuf>| {
+    let target = |cwd: &Option<PathBuf>, options_ended| {
         let cwd = cwd.as_deref();
         path_args(parts)
             .next()
@@ -3356,6 +3372,7 @@ fn track_cwd_change(
                     .ok()
                     .filter(|text| !text.contains(['*', '?', '['])),
             })
+            .filter(|text| pushd_directory_word(text, options_ended))
             .and_then(|text| cd_text_destination(&text, cwd, false, settled))
     };
     match head {
@@ -3406,7 +3423,7 @@ fn track_cwd_change(
             let next = if rotates {
                 None
             } else {
-                target(scan_cwd).filter(|path| path.is_dir())
+                target(scan_cwd, options_ended).filter(|path| path.is_dir())
             };
             if next.is_none() {
                 // Rotation reorders the stack rather than pushing the old cwd.
