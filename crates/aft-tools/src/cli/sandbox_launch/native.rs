@@ -34,7 +34,10 @@ pub(super) fn launch(
     args: &LaunchArgs,
     profile: &SandboxProfile,
 ) -> Result<(), SandboxLaunchError> {
-    let translated = native_profile::native_profile(profile, NativeBackend::current())
+    let backend = NativeBackend::current();
+    let translated = native_profile::native_profile(profile, backend)
+        .map_err(SandboxLaunchError::unavailable)?;
+    let rules = native_profile::local_secret_rules(profile, backend)
         .map_err(SandboxLaunchError::unavailable)?;
     let keep = PASSED_DESCRIPTORS
         .into_iter()
@@ -47,7 +50,7 @@ pub(super) fn launch(
         .filter(|&fd| fd >= 3 && descriptor_open(fd))
         .into_iter()
         .collect::<Vec<_>>();
-    let profile_fd = stage_profile(&translated).map_err(|error| {
+    let profile_fd = stage_profile(&translated, rules.as_ref()).map_err(|error| {
         SandboxLaunchError::unavailable(format!("cannot stage the sandbox profile: {error}"))
     })?;
     let mut argv: Vec<OsString> = vec!["--profile-fd".into(), profile_fd.to_string().into()];
@@ -133,11 +136,17 @@ fn descriptor_open(fd: RawFd) -> bool {
 
 /// Hand the translated profile to the shared launcher through an anonymous
 /// file, so it never appears in a process listing or on a stable path.
-fn stage_profile(profile: &native::SandboxProfile) -> std::io::Result<RawFd> {
+fn stage_profile(
+    profile: &native::SandboxProfile,
+    rules: Option<&native::SandboxOptionalRules>,
+) -> std::io::Result<RawFd> {
     use std::io::{Seek, Write};
     use std::os::fd::IntoRawFd;
     let mut file = anonymous_file()?;
-    serde_json::to_writer(&mut file, profile)?;
+    match rules {
+        Some(rules) => serde_json::to_writer(&mut file, &rules.with_profile(profile))?,
+        None => serde_json::to_writer(&mut file, profile)?,
+    }
     file.flush()?;
     file.rewind()?;
     Ok(file.into_raw_fd())
