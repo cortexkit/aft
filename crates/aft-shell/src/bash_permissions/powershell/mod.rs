@@ -70,8 +70,6 @@ pub(super) struct Command<W = String> {
     pub method: bool,
     pub pipeline: PipelineInput,
     escape_scope: usize,
-    source_end: usize,
-    repeat_from: Option<usize>,
 }
 
 type ScannedCommand = Command<Vec<u16>>;
@@ -119,8 +117,6 @@ impl ScannedCommand {
             method: self.method,
             pipeline: self.pipeline,
             escape_scope: self.escape_scope,
-            source_end: self.source_end,
-            repeat_from: self.repeat_from,
         })
     }
 }
@@ -148,7 +144,6 @@ fn scan_with_effects(text: &str) -> Result<Scan, Opaque> {
         unreadable_effects: false,
         escape_arguments: active(),
         escape_scope: 0,
-        repeat_from: None,
         scopes: vec![escape_folders::Scope::default()],
     };
     let result = scan_list(
@@ -173,7 +168,6 @@ enum Clause {
     Member,
     Block,
     Deferred,
-    Loop,
     If,
     Try,
     Class,
@@ -211,28 +205,21 @@ struct ScanContext {
     unreadable_effects: bool,
     escape_arguments: bool,
     escape_scope: usize,
-    repeat_from: Option<usize>,
     scopes: Vec<escape_folders::Scope>,
 }
 
 impl ScanContext {
-    fn note_unreadable(&mut self, unreadable: bool, at: usize) {
+    fn note_unreadable(&mut self, unreadable: bool) {
         self.unreadable_effects |= unreadable;
-        if unreadable {
-            self.note_location_effect(at);
-        }
-    }
-
-    fn note_location_effect(&mut self, at: usize) {
         if self.escape_arguments {
-            self.scopes[self.escape_scope].note_effect(self.repeat_from.unwrap_or(at));
+            self.scopes[self.escape_scope].opaque |= unreadable;
         }
     }
 
-    fn note_write(&mut self, words: &[String], at: usize) {
+    fn note_write(&mut self, words: &[String]) {
         self.unreadable_effects |= effects::unreadable_write(words);
-        if self.escape_arguments && effects::unreadable_location_write(words) {
-            self.note_location_effect(at);
+        if self.escape_arguments {
+            self.scopes[self.escape_scope].opaque |= effects::unreadable_location_write(words);
         }
     }
 }
@@ -268,7 +255,6 @@ struct State {
     pipeline: PipelineInput,
     initial_expression: bool,
     initial_clause: Clause,
-    repeat_from: Option<usize>,
 }
 
 impl State {
@@ -309,7 +295,6 @@ impl State {
             pipeline: PipelineInput::None,
             initial_expression,
             initial_clause,
-            repeat_from: None,
         }
     }
 
@@ -402,7 +387,7 @@ impl State {
         context: &mut ScanContext,
     ) -> Result<(), Opaque> {
         self.finish_word(input, end)?;
-        context.note_unreadable(self.stop_parsing, end + 1);
+        context.note_unreadable(self.stop_parsing);
         let plain = !self.expression && self.clause == Clause::None;
         if self.expression
             && self
@@ -410,7 +395,7 @@ impl State {
                 .iter()
                 .any(|raw| raw.contains("++") || raw.contains("--"))
         {
-            context.note_write(&self.raw_words, end);
+            context.note_write(&self.raw_words);
         }
         if !self.words.is_empty() && (plain || self.has_file_redirect) {
             self.commands.push(Command {
@@ -432,8 +417,6 @@ impl State {
                 method: false,
                 pipeline: self.pipeline,
                 escape_scope: context.escape_scope,
-                source_end: end,
-                repeat_from: context.repeat_from,
             });
         } else if (plain && self.invocation)
             || (required && self.words.is_empty() && self.nested.is_empty())
@@ -457,7 +440,6 @@ impl State {
         self.after = Clause::None;
         self.reset_member();
         self.stop_parsing = false;
-        self.repeat_from = None;
         Ok(())
     }
 }
@@ -506,7 +488,7 @@ fn scan_list(
         if s.stop_parsing {
             // The token is consumed by PowerShell, not passed in native argv.
             let stop = lex::stop_parsing(input, at, skipped);
-            context.note_unreadable(true, stop + 1);
+            context.note_unreadable(true);
             let (start, end) = input.trim(at, stop);
             if start < end {
                 s.word_start = start;
@@ -520,7 +502,7 @@ fn scan_list(
         }
         if let Some(q) = quote {
             if q == '"' && c == '$' {
-                context.note_unreadable(effects::unreadable_access(input.suffix(at + 1)), at);
+                context.note_unreadable(effects::unreadable_access(input.suffix(at + 1)));
                 s.word_syntax.part.computed |= context.escape_arguments;
                 array_quote.1 = true;
             }
@@ -568,7 +550,7 @@ fn scan_list(
             continue;
         }
         if in_expression && at_boundary && c == '-' && effects::type_operator(input, at) {
-            context.note_unreadable(true, at);
+            context.note_unreadable(true);
         }
         if matches!(c, '\'' | '"') {
             array_quote = (s.word.len(), false);
@@ -645,7 +627,7 @@ fn scan_list(
                 && lex::keyword_boundary(input.at(at + "#requires".len()))
             {
                 // A requires directive can import modules before commands run.
-                context.note_unreadable(true, 0);
+                context.note_unreadable(true);
             }
             if !matches!(s.clause, Clause::None | Clause::Member)
                 || s.previous_word_end() == Some(b',' as u16)
@@ -766,12 +748,7 @@ fn scan_list(
                         _ => false,
                     };
                     if keyword == "using" {
-                        context.note_unreadable(!effects::using_namespace(input, end), 0);
-                    }
-                    if matches!(keyword, "for" | "foreach" | "while" | "do")
-                        && s.after != Clause::Do
-                    {
-                        s.repeat_from = Some(at);
+                        context.note_unreadable(!effects::using_namespace(input, end));
                     }
                     s.expression = matches!(keyword, "class" | "enum" | "break" | "continue");
                     s.clause = match keyword {
@@ -779,7 +756,6 @@ fn scan_list(
                         "param" | "until" => Clause::Paren,
                         "while" if s.after == Clause::Do => Clause::Paren,
                         "do" => Clause::Do,
-                        "for" | "foreach" | "while" => Clause::Loop,
                         "if" | "elseif" => Clause::If,
                         "try" | "catch" => Clause::Try,
                         "switch" => Clause::Switch,
@@ -813,7 +789,7 @@ fn scan_list(
             if assign {
                 s.finish_word(input, at)?;
             }
-            context.note_write(&s.raw_words, at);
+            context.note_write(&s.raw_words);
             s.words.clear();
             s.raw_words.clear();
             s.argument_syntax.clear();
@@ -851,7 +827,7 @@ fn scan_list(
             continue;
         }
         if c == '$' {
-            context.note_unreadable(effects::unreadable_access(input.suffix(at + 1)), at);
+            context.note_unreadable(effects::unreadable_access(input.suffix(at + 1)));
             s.word_syntax.part.computed |= context.escape_arguments;
         }
         if context.escape_arguments && at_boundary && c == '@' && !matches!(next, '(' | '{') {
@@ -899,7 +875,7 @@ fn scan_list(
                         && (s.words.is_empty()
                             || matches!(
                                 s.clause,
-                                Clause::Block | Clause::Deferred | Clause::Loop | Clause::Try
+                                Clause::Block | Clause::Deferred | Clause::Try
                             )))))
         {
             Some(at)
@@ -913,7 +889,7 @@ fn scan_list(
             if open_char == '[' && !prior_indexable {
                 // Brackets in a type position can invoke .NET conversion or
                 // instantiate an attribute. Looking inside for commands is not enough.
-                context.note_unreadable(true, at);
+                context.note_unreadable(true);
             }
             let method = s.member_chain_start.filter(|_| {
                 c == '('
@@ -962,17 +938,14 @@ fn scan_list(
                 s.expression = true;
             }
             let parent_scope = context.escape_scope;
-            let parent_repeat = context.repeat_from;
-            context.repeat_from = parent_repeat.or(s.repeat_from);
             if context.escape_arguments && c == '{' {
                 if let Some(kind) = escape_folders::scope_kind(s.clause, s.invocation, &s.words) {
                     context.escape_scope = context.scopes.len();
                     context.scopes.push(escape_folders::Scope {
                         parent: parent_scope,
                         kind,
-                        first_opaque: None,
+                        opaque: false,
                     });
-                    context.repeat_from = None;
                 }
             }
             let result = scan_list(
@@ -985,7 +958,6 @@ fn scan_list(
                 skipped,
             );
             context.escape_scope = parent_scope;
-            context.repeat_from = parent_repeat;
             let mut result = result?;
             s.nested.append(&mut result.commands);
             s.started = true;
@@ -1007,7 +979,6 @@ fn scan_list(
                 }
             }
             if let Some(member_start) = method {
-                context.note_location_effect(index);
                 s.finish_word(input, index)?;
                 let raw_words = vec![
                     input.slice(member_start, opener),
@@ -1028,8 +999,6 @@ fn scan_list(
                     method: true,
                     pipeline: PipelineInput::None,
                     escape_scope: context.escape_scope,
-                    source_end: index,
-                    repeat_from: context.repeat_from,
                 });
                 s.indexable = Indexable::Closed;
                 s.has_member_access = false;
@@ -1058,12 +1027,8 @@ fn scan_list(
                     Clause::None
                 };
                 s.clause = Clause::Member;
-                let repeat_from = s.repeat_from;
                 s.finish_command(input, index, false, context)?;
                 s.after = completed;
-                if completed == Clause::Do {
-                    s.repeat_from = repeat_from;
-                }
             }
             continue;
         }

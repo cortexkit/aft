@@ -5,11 +5,10 @@
 //! `Push-Location`, `pushd`, `cd..`) is followed in order, so a later relative
 //! argument resolves in the folder it names. A change can fail, and the
 //! scanner flattens nested commands, so the folder before a change stays
-//! possible. After a change the reader cannot resolve (a variable, an
-//! expression, `Pop-Location`), the line may be anywhere; the folders before
-//! it, the starting folder and the project root stay possible. A possible
-//! folder that is not the followed one contributes only paths that exist
-//! there.
+//! possible. An unfollowable change makes the whole runspace's relative
+//! operands unplaced: repeated and deferred commands can run in a different
+//! order than the scanner lists them. The walker still checks existing paths
+//! in possible folders, including the starting folder and project root.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -30,17 +29,8 @@ pub(super) enum ScopeKind {
 pub(super) struct Scope {
     pub(super) parent: usize,
     pub(super) kind: ScopeKind,
-    pub(super) first_opaque: Option<usize>,
-}
-
-impl Scope {
-    pub(super) fn note_effect(&mut self, at: usize) {
-        earliest(&mut self.first_opaque, at);
-    }
-}
-
-fn earliest(position: &mut Option<usize>, at: usize) {
-    *position = Some(position.map_or(at, |prior| prior.min(at)));
+    /// An effect whose impact on the working folder is not modeled.
+    pub(super) opaque: bool,
 }
 
 /// Braces in control flow run in the current scope. A script block is code
@@ -91,14 +81,16 @@ pub(super) fn walk(
     let mut deferred = vec![false; scan.scopes.len()];
     let mut names = HashSet::new();
     let mut deferred_changes = vec![false; scan.scopes.len()];
-    for (index, scope) in scan.scopes.iter().enumerate().skip(1) {
+    let mut opaque_runspace = vec![false; scan.scopes.len()];
+    for (index, scope) in scan.scopes.iter().enumerate() {
         same_runspace[index] = match scope.kind {
-            ScopeKind::Child { .. } => index,
-            _ => same_runspace[scope.parent],
+            ScopeKind::Root | ScopeKind::Child { .. } => index,
+            ScopeKind::Deferred(_) => same_runspace[scope.parent],
         };
+        opaque_runspace[same_runspace[index]] |= scope.opaque;
         if let ScopeKind::Deferred(name) = &scope.kind {
             deferred[index] = true;
-            deferred_changes[same_runspace[index]] |= scope.first_opaque.is_some();
+            deferred_changes[same_runspace[index]] |= scope.opaque;
             names.extend(
                 name.as_ref()
                     .map(|name| (same_runspace[index], name.clone())),
@@ -117,30 +109,27 @@ pub(super) fn walk(
         effects.push((head, change, invokes_function));
     }
 
-    // Applying a change after visiting its arguments is enough for ordinary
-    // command lists. The source position handles effects in an enclosing
-    // command's arguments, which the lexer lists after the enclosing command.
-    let mut first_opaque: Vec<_> = scan.scopes.iter().map(|scope| scope.first_opaque).collect();
-    for (command, (head, change, invokes_function)) in scan.commands.iter().zip(&mut effects) {
-        let scope = command.escape_scope;
+    for (command, (head, change, invokes_function)) in scan.commands.iter().zip(&effects) {
+        let runspace = same_runspace[command.escape_scope];
         let runs_block =
             !is_child(head, legacy) && command.raw_words.iter().any(|raw| policy::is_block(raw));
-        if deferred_changes[same_runspace[scope]] && (*invokes_function || runs_block) {
-            *change = Some(None);
-        }
-        if matches!(change, Some(None)) {
-            // A change can precede itself on another pass of a loop, but its
-            // own arguments normally run before its location effect.
-            let at = command.repeat_from.unwrap_or(command.source_end + 1);
-            earliest(&mut first_opaque[scope], at);
-        }
+        opaque_runspace[runspace] |= matches!(change, Some(None))
+            || (deferred_changes[runspace] && (*invokes_function || runs_block));
     }
+    let opaque: Vec<_> = same_runspace
+        .iter()
+        .map(|&runspace| opaque_runspace[runspace])
+        .collect();
 
     let mut live: Vec<Option<Folders>> = vec![None; scan.scopes.len()];
     let mut reached: Vec<Reached> = (0..scan.scopes.len()).map(|_| Reached::default()).collect();
     let mut visited = vec![false; scan.commands.len()];
     let root = Folders::new(start, project_root);
-    live[0] = Some(root.clone());
+    let mut initial = root.clone();
+    if opaque[0] {
+        initial.change(None);
+    }
+    live[0] = Some(initial);
     for place_deferred in [false, true] {
         for (index, (command, (head, change, _))) in scan.commands.iter().zip(&effects).enumerate()
         {
@@ -148,34 +137,31 @@ pub(super) fn walk(
                 continue;
             }
             let scope = command.escape_scope;
-            if !activate(scope, place_deferred, scan, &mut live, &reached, &root) {
+            if !activate(
+                scope,
+                place_deferred,
+                scan,
+                &mut live,
+                &reached,
+                &root,
+                &opaque,
+            ) {
                 continue;
             }
             let folders = live[scope].as_mut().unwrap();
-            if first_opaque[scope].is_some_and(|at| at <= command.source_end)
-                && folders.exact().is_some()
-            {
-                folders.change(None);
-            }
             if !place_deferred {
                 reached[scope].record(folders);
             }
             visit(command, head, folders);
             visited[index] = true;
-            if let Some(target) = change {
-                folders.change(target.as_ref());
+            if let Some(Some(target)) = change {
+                folders.change(Some(target));
             }
         }
         if !place_deferred {
             // A last change in a loop or callback can precede a later call.
-            for ((reached, folders), opaque) in reached.iter_mut().zip(&mut live).zip(&first_opaque)
-            {
+            for (reached, folders) in reached.iter_mut().zip(&live) {
                 if let Some(folders) = folders {
-                    // A deferred call may happen after a lexical effect not
-                    // followed by another command in the flattened list.
-                    if opaque.is_some() && folders.exact().is_some() {
-                        folders.change(None);
-                    }
                     reached.record(folders);
                 }
             }
@@ -190,12 +176,13 @@ fn activate(
     live: &mut [Option<Folders>],
     reached: &[Reached],
     root: &Folders,
+    opaque: &[bool],
 ) -> bool {
     if live[index].is_some() {
         return true;
     }
     let scope = &scan.scopes[index];
-    let folders = match scope.kind {
+    let mut folders = match scope.kind {
         ScopeKind::Deferred(_) if place_deferred => {
             let mut caller = scope.parent;
             while matches!(scan.scopes[caller].kind, ScopeKind::Deferred(_)) {
@@ -204,7 +191,7 @@ fn activate(
             if reached[caller].known.is_empty() {
                 // A child launched from a deferred body was not walked in
                 // the first pass, so its possible call folders are incomplete.
-                activate(caller, place_deferred, scan, live, reached, root);
+                activate(caller, place_deferred, scan, live, reached, root, opaque);
                 let mut folders = live[caller].as_ref().unwrap_or(root).clone();
                 folders.change(None);
                 folders
@@ -213,7 +200,15 @@ fn activate(
             }
         }
         ScopeKind::Child { unknown_start }
-            if activate(scope.parent, place_deferred, scan, live, reached, root) =>
+            if activate(
+                scope.parent,
+                place_deferred,
+                scan,
+                live,
+                reached,
+                root,
+                opaque,
+            ) =>
         {
             let mut folders = live[scope.parent].as_ref().unwrap().clone();
             if unknown_start {
@@ -223,6 +218,9 @@ fn activate(
         }
         _ => return false,
     };
+    if opaque[index] && folders.exact().is_some() {
+        folders.change(None);
+    }
     live[index] = Some(folders);
     true
 }

@@ -290,9 +290,9 @@ async fn sandbox_escape_refuses_powershell_switch_operand_with_unknown_folder() 
 }
 
 #[tokio::test]
-async fn sandbox_escape_places_powershell_operands_before_opaque_effects() {
+async fn sandbox_escape_distinguishes_powershell_environment_writes_from_location_effects() {
     if !in_powershell_preflight_process(
-        "sandbox_escape_places_powershell_operands_before_opaque_effects",
+        "sandbox_escape_distinguishes_powershell_environment_writes_from_location_effects",
     ) {
         return;
     }
@@ -300,7 +300,7 @@ async fn sandbox_escape_places_powershell_operands_before_opaque_effects() {
     let f = escape_argument_fixture();
     for command in [
         "Get-Content README.md; $env:MY_FLAG='1'",
-        "Get-Content README.md; $target.Location = 'public'",
+        "$env:MY_FLAG='1'; Get-Content README.md",
     ] {
         let reply = escape_preflight_reply(
             &f,
@@ -318,10 +318,12 @@ async fn sandbox_escape_places_powershell_operands_before_opaque_effects() {
         );
         assert_eq!(reply.data["sandbox_escape"]["command"], command);
     }
-    let cases = [json!({
-        "command": "$target.Location = 'public'; Get-Content README.md",
-        "shell": "powershell",
-    })];
+    let cases = [
+        "Get-Content README.md; Set-Location $x",
+        "Get-Content README.md; $target.Location = 'public'",
+        "$target.Location = 'public'; Get-Content README.md",
+    ]
+    .map(|command| json!({ "command": command, "shell": "powershell" }));
     let mut mismatches = Vec::new();
     expect_code(&f, &cases, "sandbox_escape_unavailable", &mut mismatches);
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));

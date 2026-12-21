@@ -198,6 +198,15 @@ fn powershell_escape_reports_relative_operands_after_unfollowed_changes() {
     let report = powershell_report(&f, &command);
     assert!(names(&report.targets, &script), "{report:?}");
     assert!(names(&report.targets, &f.key), "{report:?}");
+    assert!(report.unplaced_relative, "{report:?}");
+    let command = format!(
+        ". '{}'; Get-Content -LiteralPath '{}'",
+        script.display(),
+        f.key.display()
+    );
+    let report = powershell_report(&f, &command);
+    assert!(names(&report.targets, &script), "{report:?}");
+    assert!(names(&report.targets, &f.key), "{report:?}");
     assert!(!report.unplaced_relative, "{report:?}");
 }
 
@@ -209,7 +218,6 @@ fn powershell_escape_child_location_changes_stay_in_the_child() {
         "powershell -c { Set-Location $dest }; Get-Content README.md",
         "Start-Job { Set-Location $dest }; Get-Content README.md",
         "function f { Get-Content README.md }; Start-Job { Set-Location $dest }; f",
-        "function f { Set-Location $dest }; Get-Content README.md; f",
     ] {
         let report = powershell_report(&f, command);
         assert!(!report.unplaced_relative, "{command}: {report:?}");
@@ -228,14 +236,11 @@ fn powershell_escape_child_location_changes_stay_in_the_child() {
 }
 
 #[test]
-fn powershell_escape_places_operands_before_an_opaque_effect() {
+fn powershell_escape_ordinary_environment_writes_do_not_lose_the_folder() {
     let f = fixture();
     for command in [
         "Get-Content README.md; $env:MY_FLAG='1'",
         "$env:MY_FLAG='1'; Get-Content README.md",
-        "Get-Content README.md; $target.Location = 'public'",
-        "Get-Content README.md; while ($true) { $target.Location = 'public' }",
-        "Get-Content README.md; $env:PSModulePath = $next",
     ] {
         let report = powershell_report(&f, command);
         assert!(!report.unplaced_relative, "{command}: {report:?}");
@@ -244,14 +249,27 @@ fn powershell_escape_places_operands_before_an_opaque_effect() {
             "{command}: {report:?}"
         );
     }
+}
+
+#[test]
+fn powershell_escape_opaque_effects_lose_the_folder_in_the_same_runspace() {
+    let f = fixture();
     for command in [
+        "Get-Content README.md; Set-Location $x",
+        "Get-Content README.md; $target.Location = 'public'",
         "$target.Location = 'public'; Get-Content README.md",
+        "Get-Content README.md; while ($true) { $target.Location = 'public' }",
         "$env:MY_FLAG='1'; Set-Location $env:MY_FLAG; Get-Content README.md",
         "$env:PSModulePath = $next; Get-Content README.md",
+        "Get-Content README.md; $env:PATH = $next",
+        "Get-Content README.md; $env:PATHEXT = $next",
         "Get-Content README.md $(Set-Location $dest)",
+        "switch (1,2) { default { Get-Content key; $ExecutionContext.SessionState.Path.SetLocation($env:DIR) } }",
         "while ($true) { Get-Content README.md; $target.Location = 'public' }",
         "do { Get-Content README.md; Invoke-Expression $code } while ($true)",
         "function f { Get-Content README.md }; f; $target.Location = 'public'",
+        "function f { Set-Location $dest }; Get-Content README.md; f",
+        "function f { Set-Location $dest }; Get-Content README.md",
     ] {
         let report = powershell_report(&f, command);
         assert!(report.unplaced_relative, "{command}: {report:?}");
