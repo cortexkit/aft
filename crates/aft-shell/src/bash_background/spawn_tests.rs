@@ -1093,6 +1093,87 @@ fn local_secret_scrub_spawn_off_and_empty_masks_preserve_bytes() {
 }
 
 #[test]
+fn local_secret_scrub_natural_exit_drains_inherited_pipes_without_changing_exit_status() {
+    struct Sleeper(i32);
+    impl Drop for Sleeper {
+        fn drop(&mut self) {
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
+    }
+
+    let wait = |condition: &mut dyn FnMut() -> bool, message: &str| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !condition() {
+            assert!(Instant::now() < deadline, "{message}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let command = "(while [ ! -f release ]; do sleep 0.01; done; printf 'drain-password' >&2; exec sleep 30) & echo $! > child; echo done; exit 7";
+    for enabled in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let registry = BgTaskRegistry::default();
+        registry.set_local_secret_scrubbing(enabled);
+        if enabled {
+            let scope = serde_json::from_value(serde_json::json!({
+                "owner":{"kind":"reserved","module_id":"prefrontal-core"},
+                "ref":"drain-head","scope_epoch":1,"kind":"head","owner_authorized":true
+            }))
+            .unwrap();
+            registry
+                .register_local_secret_mask(
+                    "spawn-contract",
+                    &scope,
+                    "0123456789abcdef0123456789abcdef",
+                    b"drain-password",
+                )
+                .unwrap();
+        }
+        let id = spawn(&registry, root.path(), command, true);
+        let task = registry.task(&id).unwrap();
+        wait(
+            &mut || fs::metadata(&task.paths.exit).is_ok_and(|m| m.len() > 0),
+            "shell never wrote its exit marker",
+        );
+        let child = Sleeper(
+            fs::read_to_string(root.path().join("child"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap(),
+        );
+        registry.poll_task(&task).unwrap();
+        fs::write(root.path().join("release"), b"").unwrap();
+        wait(
+            &mut || {
+                registry.poll_task(&task).unwrap();
+                registry.is_task_terminal(&id)
+            },
+            "a descendant holding the pipe delayed the shell's terminal result",
+        );
+        let status = registry
+            .status(
+                &id,
+                "spawn-contract",
+                Some(root.path()),
+                Some(root.path()),
+                8192,
+            )
+            .unwrap();
+        assert_eq!(status.info.status, BgTaskStatus::Failed);
+        assert_eq!(status.exit_code, Some(7));
+        assert_eq!(fs::read(&task.paths.stdout).unwrap(), b"done\n");
+        if enabled {
+            assert_eq!(
+                fs::read(&task.paths.stderr).unwrap(),
+                b"{{ck-secret:local-0123456789abcdef0123456789abcdef}}"
+            );
+        }
+        drop(child);
+        registry.shutdown();
+    }
+}
+
+#[test]
 fn local_secret_scrub_exhausted_separators_withhold_streams_and_render_notice() {
     let root = tempfile::tempdir().unwrap();
     let registry = BgTaskRegistry::default();

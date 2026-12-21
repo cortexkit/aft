@@ -1362,6 +1362,93 @@ mod tests {
     }
 
     #[test]
+    fn sudo_stop_returns_unconfirmed_when_the_child_keeps_capture_open() {
+        use crate::bash_background::{registry::TERM_ONLY_KILL_TASKS, BgTaskStatus, HardKill};
+        use std::{
+            os::unix::fs::PermissionsExt,
+            time::{Duration, Instant},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("sudo");
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\ntrap '' TERM\n: > ready\nexec /bin/sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let argv = fake_argv();
+        let text = crate::local_secret::statement::quote_argv(&argv).unwrap();
+        let (launch, _, _owner) = handoff(b"never-prompted", argv);
+        let registry = launch.registry.clone();
+        let observer: Arc<dyn ProcessObserver> =
+            Arc::new(FakeObserver(Mutex::new(Some(observation()))));
+        let id = execution::with_test_process(executable, observer, || {
+            with_handoff(launch, || {
+                registry.spawn(
+                    crate::sandbox_spawn::SpawnPlan::Unsandboxed,
+                    &text,
+                    "fake-session".into(),
+                    root.path().into(),
+                    Default::default(),
+                    HardKill::After(Duration::from_secs(60)),
+                    None,
+                    root.path().into(),
+                    1,
+                    true,
+                    false,
+                    Some(root.path().into()),
+                )
+            })
+        })
+        .unwrap()
+        .unwrap();
+        let pid = registry
+            .status(
+                &id,
+                "fake-session",
+                Some(root.path()),
+                Some(root.path()),
+                8192,
+            )
+            .unwrap()
+            .child_pid
+            .unwrap() as i32;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !root.path().join("ready").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "fake sudo did not install its TERM disposition"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Model a command for which the registry cannot escalate past TERM.
+        TERM_ONLY_KILL_TASKS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(id.clone());
+        let (sent, received) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = sent.send(registry.kill(&id, "fake-session"));
+        });
+        let result = received.recv_timeout(Duration::from_secs(12));
+        let was_alive = unsafe { libc::kill(pid, 0) } == 0;
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        worker.join().unwrap();
+        let stop = result
+            .expect("capture waited for EOF from a still-running sudo child")
+            .unwrap();
+        assert!(
+            was_alive,
+            "the fixture must still hold stderr open when stop returns"
+        );
+        assert_eq!(stop.info.status, BgTaskStatus::FateUnknown);
+        assert_eq!(stop.exit_code, None);
+        assert_eq!(execution::take_writes(pid as u32), 0);
+    }
+
+    #[test]
     fn wrong_password_notice_uses_the_table_on_foreground_status_and_completion() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();

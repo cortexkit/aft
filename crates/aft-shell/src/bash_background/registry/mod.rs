@@ -349,8 +349,9 @@ enum PtyOutputDrainPoll {
 const FIRST_GROUP_SAMPLE_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(all(test, unix))]
-static TERM_ONLY_KILL_TASKS: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
-    std::sync::OnceLock::new();
+pub(crate) static TERM_ONLY_KILL_TASKS: std::sync::OnceLock<
+    Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
 #[cfg(all(test, unix))]
 static KILL_SETTLEMENT_NOTICES: std::sync::OnceLock<
     Mutex<HashMap<String, crossbeam_channel::Sender<()>>>,

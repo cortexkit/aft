@@ -495,6 +495,35 @@ fn local_proxy_public_forwarding_and_peer_fences() {
 }
 
 #[test]
+fn local_proxy_masks_basic_payload_for_the_largest_token_and_rejects_one_more_byte() {
+    let proxy = SecretProxy::start_local(config(), LocalDelivery::new(None)).unwrap();
+    assert!(proxy.state.install("git", &vec![b'x'; 4097]).is_err());
+
+    for (username, encoded_len) in [(b"git".as_slice(), 5468), (&[b'a'; 128], 5636)] {
+        let token = vec![b'x'; 4096];
+        let credential = crate::local_secret::custody::Credential {
+            username: Zeroizing::new(username.to_vec()),
+            password: crate::secret::vault::Material::new(token.clone()),
+        };
+        let header = crate::local_secret::git_proxy::basic(&credential);
+        let payload = &header[6..];
+        assert_eq!(payload.len(), encoded_len);
+        let mut live_scrubber = proxy.state.scrubber().unwrap();
+        proxy.state.install("git", &token).unwrap();
+        proxy
+            .state
+            .install("git", payload)
+            .expect("Basic payload must be maskable");
+        proxy.state.refresh(&mut live_scrubber).unwrap();
+        let mut output = live_scrubber.push(&header[..2000]);
+        output.extend(live_scrubber.push(&header[2000..]));
+        output.extend(live_scrubber.finish());
+        assert_eq!(output, b"Basic {{ck-secret:git}}");
+    }
+    assert!(proxy.state.install("git", &vec![b'x'; 5637]).is_err());
+}
+
+#[test]
 fn local_proxy_mode_does_not_relax_placeholder_rules() {
     let mut cfg = config();
     assert!(matches!(
