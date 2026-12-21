@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::agent_data::ProjectRegistry;
+use crate::backup::BackupEntryKind;
 use crate::checkpoint::CheckpointStore;
 
 #[derive(Debug)]
@@ -114,6 +115,28 @@ impl Fixture {
         undo.record_post_mutation_states();
     }
 
+    fn seed_tombstone(&self, undo: &mut BackupStore, name: &str) -> PathBuf {
+        let path = self.root.join(name);
+        assert!(undo
+            .snapshot_op_tombstone("source", name, &path, "create")
+            .unwrap()
+            .is_some());
+        fs::write(&path, b"created file").unwrap();
+        undo.record_post_mutation_states();
+        path
+    }
+
+    fn seed_deleted_directory(&self, undo: &mut BackupStore, name: &str) {
+        let path = self.root.join(name);
+        fs::create_dir(&path).unwrap();
+        assert!(undo
+            .snapshot_directory_with_op("source", &path, "delete", name)
+            .unwrap()
+            .is_some());
+        fs::remove_dir(&path).unwrap();
+        undo.record_post_mutation_states();
+    }
+
     fn copy(&self, folder: &Path) -> Result<Done, Error> {
         copy(
             &self.stores,
@@ -166,6 +189,173 @@ impl Fixture {
             .unwrap();
         assert_eq!(fs::read(path).unwrap(), b"checkpoint baseline");
     }
+}
+
+#[test]
+fn copy_session_logs_one_completion_for_refusal_success_and_replay() {
+    use aft_base::logging::capture_log_lines;
+
+    let f = Fixture::new();
+    f.seed(&f.root.join("edit.txt"));
+    let mut undo = f.undo(Harness::Pi);
+    f.seed_tombstone(&mut undo, "created.txt");
+    f.seed_deleted_directory(&mut undo, "deleted-dir");
+
+    let ((), lines) = capture_log_lines(|| {
+        assert!(matches!(
+            f.copy(Path::new("relative")),
+            Err(Error::Invalid(_))
+        ));
+        assert!(!f.copy(&f.root).unwrap().already_done);
+        assert!(f.copy(&f.root).unwrap().already_done);
+    });
+    let completions: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains("agent_data copy_session done"))
+        .collect();
+    assert_eq!(completions.len(), 3, "{lines:?}");
+    let prefix = concat!(
+        "INFO agent_data copy_session done source_harness=\"pi\" source_session=\"source\" ",
+        "dest_harness=\"broca\" dest_session=\"target\" "
+    );
+    for (line, backups, tombstones, checkpoints, skipped, outcome) in [
+        (completions[0], 0, 0, 0, 0, "refused:invalid_params"),
+        (completions[1], 1, 1, 1, 1, "ok"),
+        (completions[2], 0, 0, 0, 0, "ok"),
+    ] {
+        let counts = format!(
+            "{prefix}backups_copied={backups} tombstones={tombstones} directories=0 \
+             checkpoints_copied={checkpoints} skipped={skipped} duration_ms="
+        );
+        let duration = line
+            .strip_prefix(&counts)
+            .unwrap_or_else(|| panic!("{line}"));
+        let (duration, actual_outcome) = duration.split_once(" outcome=").unwrap();
+        assert!(duration.parse::<u128>().is_ok(), "{line}");
+        assert_eq!(actual_outcome, outcome);
+    }
+}
+
+/// Run with `cargo test -p aft-edit --lib copy_session_timing -- --ignored --nocapture`.
+/// Set `AFT_COPY_SESSION_BACKUPS` to override the default 500 content rows.
+#[test]
+#[ignore = "manual session-copy timing rehearsal"]
+fn copy_session_timing() {
+    const FILES: usize = 300;
+    const TOMBSTONES: usize = 40;
+    const DIRECTORIES: usize = 15;
+    const CHECKPOINTS: usize = 3;
+
+    let backups = std::env::var("AFT_COPY_SESSION_BACKUPS").map_or(500, |value| {
+        value
+            .parse::<usize>()
+            .expect("AFT_COPY_SESSION_BACKUPS must be a positive integer")
+    });
+    assert!(
+        (1..=crate::agent_data::snapshot::ENTRY_LIMIT - TOMBSTONES - DIRECTORIES)
+            .contains(&backups),
+        "content rows plus tombstone and directory rows must fit the copy entry limit"
+    );
+
+    let f = Fixture::new();
+    let mut undo = f.undo(Harness::Pi);
+    let files: Vec<_> = (0..FILES.min(backups))
+        .map(|index| f.root.join(format!("edit-{index}.txt")))
+        .collect();
+    let policy = undo.policy();
+    undo.set_policy(crate::backup::BackupPolicy {
+        max_depth: policy.max_depth.max(backups.div_ceil(files.len())),
+        ..policy
+    });
+    let content = |file, version| format!("content-{file}-{version}");
+    for (file, path) in files.iter().enumerate() {
+        fs::write(path, content(file, 0)).unwrap();
+        for version in 1..=(backups - file).div_ceil(files.len()) {
+            assert!(undo.snapshot("source", path, "edit").unwrap().is_some());
+            fs::write(path, content(file, version)).unwrap();
+            undo.record_post_mutation_states();
+        }
+    }
+    let tombstones: Vec<_> = (0..TOMBSTONES)
+        .map(|i| f.seed_tombstone(&mut undo, &format!("created-{i}.txt")))
+        .collect();
+    for i in 0..DIRECTORIES {
+        f.seed_deleted_directory(&mut undo, &format!("deleted-dir-{i}"));
+    }
+    let mut checkpoints = Vec::new();
+    let mut source_checkpoints = f.checkpoints(Harness::Pi);
+    for i in 0..CHECKPOINTS {
+        let name = format!("saved-{i}");
+        let path = f.root.join(format!("{name}.txt"));
+        fs::write(&path, &name).unwrap();
+        source_checkpoints
+            .create_for_files("source", &name, vec![path.clone()])
+            .unwrap();
+        fs::write(&path, b"current").unwrap();
+        checkpoints.push((name, path));
+    }
+
+    let start = Instant::now();
+    let done = f.copy(&f.root).unwrap();
+    let elapsed = start.elapsed();
+
+    assert_eq!(
+        done,
+        Done {
+            undo_files: files.len() + TOMBSTONES,
+            undo_entries: backups + TOMBSTONES,
+            checkpoints: CHECKPOINTS,
+            dropped: DropCounts([("unsupported_kind".into(), DIRECTORIES as u64)].into()),
+            already_done: false,
+        }
+    );
+    let target = f.undo(Harness::Runner);
+    let target_paths: BTreeSet<_> = target
+        .try_tracked_files("target")
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        target_paths,
+        files
+            .iter()
+            .chain(&tombstones)
+            .map(|path| BackupStore::path_key(path))
+            .collect()
+    );
+    for (file, path) in files.iter().enumerate() {
+        let entries = target.history("target", path);
+        assert_eq!(
+            entries.len(),
+            (backups - file).div_ceil(files.len()),
+            "{path:?}"
+        );
+        for (version, row) in entries.iter().enumerate() {
+            assert_eq!(row.kind, BackupEntryKind::Content);
+            assert_eq!(row.content().unwrap(), content(file, version));
+        }
+    }
+    for path in &tombstones {
+        let entries = target.history("target", path);
+        assert_eq!(entries.len(), 1, "{path:?}");
+        assert_eq!(entries[0].kind, BackupEntryKind::Tombstone);
+    }
+    let mut target_checkpoints = f.checkpoints(Harness::Runner);
+    assert_eq!(
+        target_checkpoints.list("target").unwrap().len(),
+        CHECKPOINTS
+    );
+    for (name, path) in checkpoints {
+        let restored = target_checkpoints.restore("target", &name).unwrap();
+        assert_eq!(restored.paths, [path.clone()]);
+        assert_eq!(fs::read_to_string(path).unwrap(), name);
+    }
+    println!(
+        "copy_session_timing: backups={backups} files={} tombstones={TOMBSTONES} \
+         directories_skipped={DIRECTORIES} checkpoints={CHECKPOINTS} duration_ms={:.3}",
+        files.len(),
+        elapsed.as_secs_f64() * 1_000.0
+    );
 }
 
 #[test]
