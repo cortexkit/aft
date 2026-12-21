@@ -201,14 +201,10 @@ fn agent_history_registration_crash_leaves_native_state() {
     let route = route();
     let mut store = store(&storage);
     edit(&mut store, &route.native.session, &path, "native", "one");
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let test = format!("{module}::agent_history_registration_crash_leaves_native_state");
     let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            concat!(
-                module_path!(),
-                "::agent_history_registration_crash_leaves_native_state"
-            ),
-        ])
+        .args(["--exact", &test])
         .env(CHILD_ROOT, &storage)
         .status()
         .unwrap();

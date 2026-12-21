@@ -183,6 +183,16 @@ fn copy_inner(
     let from = request.from.resolve(from_harness, root.to_path_buf());
     let to = request.to.resolve(to_harness, root.to_path_buf());
     let source = stores.resolve(&from).map_err(Error::Unavailable)?;
+    // Registration never removes the link from the source session to its
+    // agent, even after a switch. A no-op needs no lease on that history.
+    if source.segment == crate::backup::namespace::AGENT_SEGMENT {
+        let done = Done {
+            already_done: true,
+            ..Done::default()
+        };
+        receipt.save_done(&done)?;
+        return Ok(done);
+    }
     let target = stores.resolve(&to).map_err(Error::Unavailable)?;
     let _leases = stores
         .lock_aliases(&[&source, &target])
@@ -194,14 +204,6 @@ fn copy_inner(
         || stores.resolve(&to).map_err(Error::Unavailable)? != target
     {
         return Err(Error::Busy);
-    }
-    if source.segment == crate::backup::namespace::AGENT_SEGMENT {
-        let done = Done {
-            already_done: true,
-            ..Done::default()
-        };
-        receipt.save_done(&done)?;
-        return Ok(done);
     }
     if source == target {
         return Err(Error::Invalid(
