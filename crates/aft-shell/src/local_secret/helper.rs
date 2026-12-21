@@ -643,18 +643,38 @@ mod sync_windows_tests {
         };
         let mut release = String::new();
         std::io::stdin().read_line(&mut release).unwrap();
+        assert_eq!(release, "start\n");
         let mut pipe = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(endpoint)
             .unwrap();
+        if std::env::var_os("AFT_SYNC_PIPE_OUTSIDE_JOB").is_some() {
+            let result = pipe.write_all(b"ping").and_then(|()| pipe.read(&mut [0]));
+            match result {
+                Ok(0) => {}
+                Err(error)
+                    if matches!(
+                        error.raw_os_error().map(|code| code as u32),
+                        Some(
+                            windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE
+                                | windows_sys::Win32::Foundation::ERROR_NO_DATA
+                                | windows_sys::Win32::Foundation::ERROR_PIPE_NOT_CONNECTED
+                        )
+                    ) => {}
+                other => panic!("a helper replied to a process outside its call Job: {other:?}"),
+            }
+            return;
+        }
         pipe.write_all(b"ping").unwrap();
         if std::env::var_os("AFT_SYNC_PIPE_NO_READ").is_some() {
             std::thread::sleep(Duration::from_secs(2));
         } else {
             if std::env::var_os("AFT_SYNC_PIPE_LATE_READ").is_some() {
                 // Hold the read until the test says the handler has returned.
+                release.clear();
                 std::io::stdin().read_line(&mut release).unwrap();
+                assert_eq!(release, "read\n");
             }
             let mut response = [0; 4];
             pipe.read_exact(&mut response).unwrap();
@@ -765,6 +785,102 @@ mod sync_windows_tests {
     #[test]
     fn sync_pipe_deadline_releases_the_guard_for_a_nonreading_peer() {
         exercise(true, false);
+    }
+
+    #[test]
+    fn named_pipe_refuses_a_live_helper_outside_the_call_job() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let deliveries = calls.clone();
+        let listener = Listener::bind(
+            Path::new(""),
+            Program::Ssh,
+            Arc::new(|_, _| Ok(())),
+            Arc::new(move |mut connection| {
+                deliveries.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    let mut request = [0; 4];
+                    connection.read_exact(&mut request).await?;
+                    assert_eq!(&request, b"ping");
+                    connection.send(b"pong").await
+                })
+            }),
+        )
+        .unwrap();
+        let endpoint = listener.endpoint().to_owned();
+        let job = Arc::new(super::super::windows_job::WindowsJob::new().unwrap());
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "local_secret::helper::sync_windows_tests::peer",
+                "--nocapture",
+            ])
+            .env("AFT_SYNC_PIPE_PEER", &endpoint)
+            .stdin(Stdio::piped());
+        let mut outsider = command
+            .env("AFT_SYNC_PIPE_OUTSIDE_JOB", "1")
+            .spawn()
+            .unwrap();
+        let mut leader = command
+            .env_remove("AFT_SYNC_PIPE_OUTSIDE_JOB")
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED)
+            .spawn()
+            .unwrap();
+        job.assign_and_resume(&mut leader).unwrap();
+        let identity = ProcessIdentity::of_spawned(&leader, Program::Ssh).unwrap();
+        listener
+            .arm(CallSession::with_job(identity, job, Program::Ssh).unwrap())
+            .unwrap();
+
+        // The same image gets a reply only after Windows proves Job membership.
+        // Keep the leader alive on stdin while the outsider makes its request.
+        outsider
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"start\n")
+            .unwrap();
+        let outside_status = wait_for_peer(&mut outsider);
+        assert!(leader.try_wait().unwrap().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        leader.stdin.take().unwrap().write_all(b"start\n").unwrap();
+        let inside_status = wait_for_peer(&mut leader);
+        assert!(outside_status.success(), "{outside_status}");
+        assert!(inside_status.success(), "{inside_status}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        listener.revoke();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&endpoint)
+            {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                state => assert!(
+                    Instant::now() < deadline,
+                    "helper pipe was not removed: {state:?}"
+                ),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_for_peer(child: &mut std::process::Child) -> std::process::ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("named-pipe client timed out");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 

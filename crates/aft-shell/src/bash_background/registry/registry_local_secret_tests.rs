@@ -222,6 +222,57 @@ fn local_proxy_windows_stdin_reading_cmd_receives_eof_after_release() {
     assert!(output.contains("stdin-eof"), "{output}");
 }
 
+#[cfg(windows)]
+#[test]
+fn local_secret_windows_piped_capture_scrubs_stdout_and_stderr() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let registry = BgTaskRegistry::default();
+    registry.set_local_secret_scrubbing(true);
+    let call = local_proxy_test_call();
+    let secret = b"windows-output-mask-4581";
+    fs::write(root.join("fixture"), secret).unwrap();
+    let label = registry
+        .register_local_secret_mask(
+            "session",
+            call.scopes.lifetime.stamp(),
+            "0123456789abcdef0123456789abcdef",
+            secret,
+        )
+        .unwrap();
+    let _call = super::super::secrets::local_call_scope(Some(call));
+    let id = registry
+        .spawn_with_shell_in_slot_typed(
+            SpawnPlan::Unsandboxed,
+            "$value = Get-Content -LiteralPath 'fixture' -Raw; [Console]::Out.Write($value); [Console]::Error.Write($value)",
+            super::super::BashShell::Powershell,
+            "pwsh.exe".into(),
+            "session".into(),
+            root.into(),
+            HashMap::new(),
+            super::super::HardKill::After(Duration::from_secs(30)),
+            None,
+            root.into(),
+            super::super::TaskSlot::Foreground,
+            false,
+            false,
+            Some(root.into()),
+            false,
+        )
+        .unwrap();
+    let task = registry.task(&id).unwrap();
+    assert_eq!(
+        wait_for_windows_confinement_file(&task.paths.exit, &registry, &id, "masked output").trim(),
+        "0"
+    );
+    let status = registry.status(&id, "session", Some(root), Some(root), 8192).unwrap();
+    assert!(status.info.status.is_terminal(), "{status:?}");
+    let expected = secret_rules::scrub::placeholder_for(&label);
+    assert_eq!(fs::read(&task.paths.stdout).unwrap(), expected);
+    assert_eq!(fs::read(&task.paths.stderr).unwrap(), expected);
+    assert!(!status.output_preview.contains(std::str::from_utf8(secret).unwrap()));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn local_proxy_failed_pty_setup_rolls_back_registered_resources() {
