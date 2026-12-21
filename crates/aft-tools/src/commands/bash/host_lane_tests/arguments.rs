@@ -308,8 +308,7 @@ fn saved_arguments_check_read_deny_despite_host_granted_patterns() {
     let paths = fixture_programs(&base, &project, &ctx, &["cat", "head"]);
     let denied = project.join("blocked.txt");
     fs::write(&denied, "test fixture").unwrap();
-    ctx.update_config(|cfg| cfg.sandbox.read_deny = vec![denied]);
-    let mut unexpected = Vec::new();
+    let mut requests = Vec::new();
     for (program, args) in paths.iter().zip(["blocked.txt", "-c 100 blocked.txt"]) {
         let mut req = request(&format!("'{}' {args}", program.display()));
         req.params["params"]["permissions_requested"] = json!(true);
@@ -325,7 +324,16 @@ fn saved_arguments_check_read_deny_despite_host_granted_patterns() {
                     .is_some_and(|pattern| pattern.ends_with(" *"))
             })
             .unwrap_or_else(|| panic!("{:?}", first.data));
-        req.params["params"]["permissions_granted"] = json!([always]);
+        requests.push((program, req, json!([always])));
+    }
+    ctx.update_config(|cfg| cfg.sandbox.read_deny = vec![denied]);
+    let mut unexpected = Vec::new();
+    for (program, mut req, granted) in requests {
+        // A protected path is refused before any permission ask. A host
+        // pattern approved before the file became protected cannot override it.
+        let first = launch(&req, &ctx);
+        assert_eq!(first.data["code"], "path_access_denied", "{program:?}");
+        req.params["params"]["permissions_granted"] = granted;
         let response = launch_and_settle(&ctx, &req);
         if response.data["code"] != "path_access_denied" {
             unexpected.push((program, response.data["code"].clone()));

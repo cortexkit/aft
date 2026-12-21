@@ -51,7 +51,6 @@ mod outside_access_tests;
 mod parse_coverage;
 mod path_lookup;
 mod path_resolution;
-#[cfg(any(windows, test, feature = "test-support"))]
 mod powershell;
 mod readability;
 #[cfg(test)]

@@ -31,11 +31,18 @@ pub fn capture_omitted_targets<T>(scan: impl FnOnce() -> T) -> (T, OmittedTarget
     (result, OMITTED_TARGETS.replace(None).unwrap_or_default())
 }
 
+pub(super) mod escape_arguments;
 #[cfg(unix)]
 mod list_arguments;
 mod operands;
+mod written_paths;
+pub use escape_arguments::{
+    capture_escape_argument_check, capture_escape_argument_report, capture_escape_argument_targets,
+    EscapeArgumentReport,
+};
 #[cfg(unix)]
 pub use list_arguments::capture_list_argument_targets;
+pub use written_paths::{assigned_credential_env_name, written_path_targets};
 pub(super) mod recursive_operands;
 mod unreadable_paths;
 use operands::{copy_path, copy_tar_reader, file_operands, symbolic_link_path};
@@ -52,7 +59,6 @@ pub const UNKNOWN_CWD_PERMISSION_REASON: &str =
     "Working directory is unknown; approve this exact command.";
 /// Native file commands whose path arguments are only read. A command that
 /// can modify, move or delete its arguments never gets a read exemption.
-#[cfg(any(windows, test, feature = "test-support"))]
 pub(super) const READ_ONLY_FILE_COMMANDS: &[&str] = &["cat"];
 
 /// Decides whether reading one resolved out-of-root path needs no
@@ -176,10 +182,7 @@ pub fn scan_with_cwd_for_session_and_launch_env(
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum LaunchSyntax {
     Posix(ShellSyntax),
-    #[cfg(any(windows, test, feature = "test-support"))]
-    PowerShell {
-        legacy: bool,
-    },
+    PowerShell { legacy: bool },
 }
 
 /// Select the grammar, and keep path resolution in the same interpreter for
@@ -270,9 +273,9 @@ pub(super) fn scan_in_launch_shell(
     cdpath: bool,
 ) -> Vec<PermissionAsk> {
     let syntax = match syntax {
+        // The CMD fallback has no argument reader.
         None => return vec![parse_failed_ask(true)],
         Some(LaunchSyntax::Posix(syntax)) => syntax,
-        #[cfg(any(windows, test, feature = "test-support"))]
         Some(LaunchSyntax::PowerShell { legacy }) => {
             return super::powershell::policy::permission_asks(
                 command,
@@ -293,6 +296,12 @@ pub(super) fn scan_in_launch_shell(
         launch_names,
         cdpath,
     )
+}
+
+/// Collect protected-path candidates from explicitly selected PowerShell, not
+/// from the platform's default shell. The caller still owns its ordinary asks.
+pub fn collect_powershell_escape_arguments(command: &str, cwd: &Path, project_root: Option<&Path>) {
+    super::powershell::collect_escape_arguments(command, cwd, project_root);
 }
 
 #[cfg(feature = "test-support")]
@@ -528,6 +537,9 @@ fn scan_at_depth(
     if depth > super::indirect::MAX_DEPTH {
         return vec![parse_failed_ask(true)];
     }
+    // The folder the line starts in, for arguments of a command whose folder
+    // the scan loses (see `escape_arguments::Placements`).
+    let escape_start = scan_cwd.clone();
     // A line whose only parse problem is literal redirects between a heredoc
     // opener and a pipe is read from a copy with those redirects moved in
     // front of the operator, which bash runs the same way (see
@@ -546,15 +558,7 @@ fn scan_at_depth(
     if !super::readability::trusted_boundaries(root, source, syntax) {
         return vec![parse_failed_ask(true)];
     }
-    let Some(readable) = super::readability::check(
-        root,
-        source,
-        input_tail,
-        syntax,
-        names,
-        launch_names,
-        local_project.is_some(),
-    ) else {
+    let recover_permission_ask = || {
         let mut ask = parse_failed_ask(true);
         if let Some(project_root) = local_project {
             ask.targets = unreadable_paths::Recovery {
@@ -573,8 +577,45 @@ fn scan_at_depth(
                 trust_directory_vars,
             );
         }
-        return vec![ask];
+        ask
     };
+    let Some(readable) = super::readability::check(
+        root,
+        source,
+        input_tail,
+        syntax,
+        names,
+        launch_names,
+        local_project.is_some(),
+    ) else {
+        if escape_arguments::active() {
+            let placements = escape_arguments::Placements::new(
+                root,
+                source,
+                &command_nodes,
+                escape_start.as_deref(),
+                cdpath,
+            );
+            escape_arguments::recover_unreadable_arguments(
+                &placements,
+                root,
+                source,
+                &command_nodes,
+                &heredoc_args,
+            );
+        }
+        return vec![recover_permission_ask()];
+    };
+    let argv_permission_ask = readable.argv_needs_permission.then(recover_permission_ask);
+    let escape_placements = escape_arguments::active().then(|| {
+        escape_arguments::Placements::new(
+            root,
+            source,
+            &command_nodes,
+            escape_start.as_deref(),
+            cdpath,
+        )
+    });
     // Input redirects of a line that writes through `/dev/stdin` and its kin
     // may be written (see `descriptor_aliases`).
     let runs_code = command_nodes.iter().any(|node| {
@@ -634,6 +675,7 @@ fn scan_at_depth(
                         && path_args(&command_parts(source, node))
                             .any(|arg| searches_cdpath(&unquote(arg))))
             },
+            &|_| false,
             &mut |node, cwd, _| {
                 code_cwds
                     .entry(node.byte_range())
@@ -873,6 +915,20 @@ fn scan_at_depth(
         }
 
         let Some(decoded) = readable.head(node) else {
+            if let Some(placements) = &escape_placements {
+                let words: Vec<_> = parts
+                    .iter()
+                    .skip(1)
+                    .map(|part| part.text.as_str())
+                    .collect();
+                escape_arguments::collect_in_bases(
+                    &tracked.bases(),
+                    placements,
+                    node,
+                    &words,
+                    |cwd| escape_arguments::collect(words.iter().copied(), cwd),
+                );
+            }
             unreadable = true;
             tracked.forget();
             continue;
@@ -897,6 +953,16 @@ fn scan_at_depth(
         let function_call = functions.contains(decoded);
         let cwd_builtin = CWD_COMMANDS.contains(&decoded) && !function_call;
         let known = known_program(node, decoded);
+        // Whether the target paths still refer to the same places on disk
+        // when this command runs.
+        let settled = |targets: &[&Path]| line_order.settled(node, targets);
+        if let Some(placements) = escape_placements.as_ref().filter(|_| !cwd_builtin) {
+            let modeled_head = (known && !function_call && !unreadable_code_file).then_some(head);
+            let words: Vec<_> = tokens[1..].iter().map(String::as_str).collect();
+            escape_arguments::collect_in_bases(&tracked.bases(), placements, node, &words, |cwd| {
+                escape_arguments::collect_command(modeled_head, &words, cwd, &settled)
+            });
+        }
         #[cfg(unix)]
         if !cwd_builtin && list_arguments::active() {
             for cwd in tracked.bases() {
@@ -914,9 +980,6 @@ fn scan_at_depth(
             let named = if known { head } else { "" };
             changed_by_previous = changed_names(named, &parts, &tracked.bases());
         }
-        // Whether a place, in its spellings, is on disk when this command
-        // runs as it is now.
-        let settled = |targets: &[&Path]| line_order.settled(node, targets);
         if cwd_builtin {
             if let Some(project_root) = local_project {
                 for cwd in tracked.bases() {
@@ -934,6 +997,11 @@ fn scan_at_depth(
                 let home = std::env::var_os("HOME").map(PathBuf::from);
                 if !signal_trap {
                     let outcome = super::tracked_cwd::outcome(node, &exits);
+                    // The same scalar-word check used by `cd` lets the
+                    // tracker keep a resolved tilde or quoted HOME/PWD path.
+                    let computed_stack = escape_placements.is_some()
+                        && head == "pushd"
+                        && cd_words(&parts).is_none();
                     tracked.change(outcome, |cwd, stack| {
                         track_cwd_change(
                             head,
@@ -956,6 +1024,10 @@ fn scan_at_depth(
                         } else {
                             // A folder the scan can't place, such as one
                             // through `/proc/self/cwd`, is unknown.
+                            *cwd = None;
+                        }
+                        if computed_stack {
+                            stack.forget();
                             *cwd = None;
                         }
                     });
@@ -1265,11 +1337,13 @@ fn scan_at_depth(
                 }
             });
         }
-        if unreadable_code_file
-            && (matches!(decoded, "source" | "." | "builtin") || readable.unknown_cwd_effect(node))
+        if (escape_placements.is_some() && matches!(decoded, "source" | "."))
+            || (unreadable_code_file
+                && (matches!(decoded, "source" | "." | "builtin")
+                    || readable.unknown_cwd_effect(node)))
         {
-            // Sourced code may change directory. Keep the command's redirects,
-            // which were resolved before it ran, but not that base for later commands.
+            // Knowing where a sourced file lives says nothing about where it
+            // leaves the shell. Its own operands and redirects used the old cwd.
             tracked.forget();
         }
 
@@ -1527,6 +1601,9 @@ fn scan_at_depth(
             targets: Vec::new(),
         });
     }
+    if let Some(ask) = argv_permission_ask {
+        return vec![ask];
+    }
     if unreadable || copy_budget_exhausted {
         let mut ask = parse_failed_ask(true);
         ask.copy_budget_only = !unreadable;
@@ -1654,6 +1731,7 @@ pub(super) fn walk_shell_commands(
         fallbacks,
         known_directory,
         &|_| false,
+        &|_| false,
         on_command,
     )
 }
@@ -1664,6 +1742,7 @@ fn walk_shell_commands_with_effects(
     fallbacks: &[PathBuf],
     known_directory: &dyn Fn(&Path) -> bool,
     unknown_cwd_effect: &dyn Fn(Node<'_>) -> bool,
+    discard_guesses: &dyn Fn(Node<'_>) -> bool,
     on_command: &mut dyn FnMut(Node<'_>, Option<&Path>, &[PathBuf]),
 ) -> Vec<DirectoryTarget> {
     const MAX_CWD_PATHS: usize = 8;
@@ -1672,6 +1751,7 @@ fn walk_shell_commands_with_effects(
         directories: Vec<DirectoryTarget>,
         on_command: &'a mut dyn FnMut(Node<'_>, Option<&Path>, &[PathBuf]),
         unknown_cwd_effect: &'a dyn Fn(Node<'_>) -> bool,
+        discard_guesses: &'a dyn Fn(Node<'_>) -> bool,
         inherited_home: Option<PathBuf>,
         // Guessed folders for a `cd` the walk can't resolve, besides the one
         // it starts in.
@@ -2451,6 +2531,7 @@ fn walk_shell_commands_with_effects(
                             | "source"
                             | "."
                             | "eval"
+                            | "alias"
                             | "set"
                             | "shopt"
                             | "builtin"
@@ -2637,7 +2718,7 @@ fn walk_shell_commands_with_effects(
                 if (targets.unknown_cwd_effect)(node) {
                     return Flow::either(Paths::Unknown(ShellOptions::default(), None));
                 }
-                return match head.as_deref() {
+                let mut flow = match head.as_deref() {
                     Some(head @ ("cd" | "pushd")) => {
                         directory_change(head, &parts, incoming, targets, known_directory)
                     }
@@ -2648,7 +2729,8 @@ fn walk_shell_commands_with_effects(
                         ),
                         failure: incoming,
                     },
-                    Some("source" | "." | "eval") | None => {
+                    // Alias expansion may turn a later command into a cwd change.
+                    Some("source" | "." | "eval" | "alias") | None => {
                         Flow::either(Paths::Unknown(ShellOptions::default(), None))
                     }
                     Some("set") => {
@@ -2688,6 +2770,14 @@ fn walk_shell_commands_with_effects(
                     }
                     _ => Flow::either(incoming),
                 };
+                // A caller can require a resolved destination rather than a
+                // guess. Keep the destinations the walk actually resolved.
+                if let Paths::Unknown(_, guesses) = &mut flow.success {
+                    if (targets.discard_guesses)(node) {
+                        *guesses = None;
+                    }
+                }
+                return flow;
             }
             _ => {}
         }
@@ -2771,6 +2861,7 @@ fn walk_shell_commands_with_effects(
         directories: Vec::new(),
         on_command,
         unknown_cwd_effect,
+        discard_guesses,
         // Match local shell path interpretation. A bash request cannot
         // override HOME through its env argument.
         inherited_home: std::env::home_dir().filter(|path| path.is_absolute()),
@@ -3009,14 +3100,9 @@ fn push_redirect_target(
             input_only,
             descriptor,
         } => {
-            push_external_path(
-                asks,
-                seen,
-                project_root,
-                &path,
-                redirect_operation(reads_only(input_only, descriptor)),
-                read_exemption,
-            );
+            let operation = redirect_operation(reads_only(input_only, descriptor));
+            escape_arguments::collect_redirect(&path, operation);
+            push_external_path(asks, seen, project_root, &path, operation, read_exemption);
         }
         RedirectTarget::RelativeToUnknown => *unknown_cwd = true,
         // A target the scan can't spell out (`echo hi > "$FOO/bar"`) may be
@@ -3274,7 +3360,7 @@ fn track_cwd_change(
     scan_cwd: &mut Option<PathBuf>,
     directory_stack: &mut super::tracked_cwd::DirStack,
 ) {
-    let target = |cwd: &Option<PathBuf>| {
+    let target = |cwd: &Option<PathBuf>, options_ended| {
         let cwd = cwd.as_deref();
         path_args(parts)
             .next()
@@ -3286,6 +3372,7 @@ fn track_cwd_change(
                     .ok()
                     .filter(|text| !text.contains(['*', '?', '['])),
             })
+            .filter(|text| pushd_directory_word(text, options_ended))
             .and_then(|text| cd_text_destination(&text, cwd, false, settled))
     };
     match head {
@@ -3336,7 +3423,7 @@ fn track_cwd_change(
             let next = if rotates {
                 None
             } else {
-                target(scan_cwd).filter(|path| path.is_dir())
+                target(scan_cwd, options_ended).filter(|path| path.is_dir())
             };
             if next.is_none() {
                 // Rotation reorders the stack rather than pushing the old cwd.
@@ -4456,6 +4543,128 @@ mod tests {
             with_launch_shell(false, |syntax| syntax),
             Some(LaunchSyntax::Posix(ShellSyntax::Bash))
         );
+    }
+
+    #[test]
+    fn mxc_escape_argument_capture_keeps_ordinary_powershell_asks() {
+        let _host = crate::windows_shell::mxc::test_host::with_old_git_and_pwsh();
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let notes = root.join("notes.txt");
+        std::fs::write(&notes, "fixture").unwrap();
+        let scan = || {
+            with_launch_shell(true, |syntax| {
+                scan_in_launch_shell(
+                    "gc notes.txt",
+                    &root,
+                    &root,
+                    None,
+                    syntax,
+                    ExecutableNames::HOST,
+                    None,
+                    false,
+                )
+            })
+        };
+        let (asks, targets) = capture_escape_argument_targets(scan);
+        assert!(asks.iter().any(|ask| ask
+            .always
+            .iter()
+            .any(|pattern| pattern.eq_ignore_ascii_case("get-content *"))));
+        assert!(targets.iter().any(|target| target.path == notes));
+    }
+
+    #[test]
+    fn powershell_escape_collects_native_attached_short_option_values() {
+        use crate::bash_permissions::path_resolution::same_path;
+
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("private")).unwrap();
+        let denied = root.join("private/key");
+        let allowed = root.join("patterns.txt");
+        for path in [&denied, &allowed] {
+            std::fs::write(path, "fixture").unwrap();
+        }
+        for (command, expected) in [
+            ("rg -fprivate/key README.md", &denied),
+            ("rg -ofprivate/key README.md", &denied),
+            ("rg -fpatterns.txt README.md", &allowed),
+        ] {
+            let (_, targets) = capture_escape_argument_targets(|| {
+                collect_powershell_escape_arguments(command, &root, Some(&root));
+            });
+            assert!(
+                targets
+                    .iter()
+                    .any(|target| same_path(&target.path, expected)),
+                "{command}: {targets:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_escape_collects_absolute_and_relative_literal_arguments() {
+        use crate::windows_path::normalize_windows_path;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let project = tempfile::tempdir().unwrap();
+        let root = normalize_windows_path(&project.path().canonicalize().unwrap());
+        let denied = root.join("Private").join("protected fixture.txt");
+        std::fs::create_dir(denied.parent().unwrap()).unwrap();
+        std::fs::write(&denied, "fixture").unwrap();
+        let mut paths = vec![
+            denied.to_str().unwrap().to_lowercase(),
+            r"private\PROTECTED FIXTURE.txt".into(),
+        ];
+        let input: Vec<u16> = denied.as_os_str().encode_wide().chain(Some(0)).collect();
+        let size = unsafe { GetShortPathNameW(input.as_ptr(), std::ptr::null_mut(), 0) };
+        assert_ne!(size, 0, "{}", std::io::Error::last_os_error());
+        let mut output = vec![0; size as usize];
+        let written = unsafe { GetShortPathNameW(input.as_ptr(), output.as_mut_ptr(), size) };
+        assert!(written > 0 && written < size);
+        let alias = std::ffi::OsString::from_wide(&output[..written as usize]);
+        let alias = alias.into_string().unwrap();
+        if alias.eq_ignore_ascii_case(denied.to_str().unwrap()) {
+            assert!(std::env::var_os("AFT_TEST_REQUIRE_WINDOWS_SHORT_PATH").is_none());
+            eprintln!("skipped 8.3 spelling: the temp volume did not provide an alias");
+        } else {
+            paths.push(alias);
+        }
+        for path in paths {
+            let (_, bash_targets) = capture_escape_argument_targets(|| {
+                scan_in_launch_shell(
+                    &format!(r#""$PROGRAM" '{path}'"#),
+                    &root,
+                    &root,
+                    None,
+                    Some(LaunchSyntax::Posix(ShellSyntax::Bash)),
+                    ExecutableNames::WINDOWS,
+                    None,
+                    false,
+                )
+            });
+            let (_, pwsh_targets) = capture_escape_argument_targets(|| {
+                collect_powershell_escape_arguments(
+                    &format!("& $env:PROGRAM '{path}'"),
+                    &root,
+                    Some(&root),
+                );
+            });
+            for targets in [&bash_targets, &pwsh_targets] {
+                assert!(
+                    targets.iter().any(|target| {
+                        crate::bash_permissions::path_resolution::same_path(
+                            &normalize_windows_path(&target.path),
+                            &denied,
+                        )
+                    }),
+                    "{path}: {targets:?}"
+                );
+            }
+        }
     }
 
     fn directory_paths(command: &str, cwd: &Path) -> Vec<PathBuf> {

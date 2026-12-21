@@ -169,7 +169,7 @@ fn rsync(words: &[&str], scan: OutputScan) -> Vec<FolderWord> {
                     trust_directory_vars,
                 },
             ) => reading
-                .rsync_last_operand
+                .last_operand
                 .filter(|_| reading.operands.len() > 1)
                 .is_some_and(|index| known_local_expansion(words[index], trust_directory_vars)),
         };
