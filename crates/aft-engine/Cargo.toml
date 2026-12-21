@@ -232,6 +232,8 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+# Core 0.24.99, the installer floor, checks declarations with this version.
+subc-config-core-floor = { package = "subc-config", version = "=0.1.24" }
 # ECMA-style look-around for validating JSON Schema patterns in tests.
 fancy-regex = "0.14"
 aft-base = { path = "../aft-base", version = "0.74.0", features = ["test-support"] }

@@ -57,7 +57,7 @@ pub(crate) fn user_only(path: &str) -> bool {
     )
 }
 
-pub(super) fn set(node: &mut Map<String, Value>, path: &str) {
+pub(super) fn set(node: &mut Map<String, Value>, path: &str, harness: bool) {
     node.insert(
         "x-ck-layers".into(),
         if user_only(path) {
@@ -85,6 +85,16 @@ pub(super) fn set(node: &mut Map<String, Value>, path: &str) {
         "inspect.diagnostics_timeout_ms" => ("raise_only", None),
         // `person` is the stricter choice: a project may move to it, never away.
         "sandbox.worker_escape_route" => ("raise_only", Some(json!(["head", "person"]))),
+        // Keep the orderings on the user settings, but not on their harness overrides.
+        "sandbox.escape" if !harness => ("raise_only", Some(json!(["allow", "ask"]))),
+        "file_access.outside_project" if !harness => {
+            ("raise_only", Some(json!(["allow", "ask", "refuse"])))
+        }
+        "approvals.card_check" if !harness => ("raise_only", Some(json!(["tap", "tap_and_check"]))),
+        "github.shim" if !harness => ("raise_only", Some(json!([false, true]))),
+        "bash.project_filters" if !harness => {
+            ("raise_only", Some(json!(["always", "trusted_only"])))
+        }
         path if path.starts_with("inspect.categories.") => {
             ("lower_only", Some(json!([false, true])))
         }
