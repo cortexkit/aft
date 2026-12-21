@@ -6,11 +6,18 @@ use std::fs;
 
 thread_local! {
     static CRASH_BEFORE_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BEFORE_REGISTER: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 pub(super) fn before_commit() {
     if CRASH_BEFORE_COMMIT.get() {
         std::process::exit(42);
+    }
+}
+
+pub(super) fn before_register() {
+    if let Some(run) = BEFORE_REGISTER.with(|slot| slot.borrow_mut().take()) {
+        run();
     }
 }
 
@@ -208,6 +215,107 @@ fn agent_history_different_edits_share_the_lease() {
             "one",
         )
     });
+}
+
+#[test]
+fn agent_history_parallel_registration_rechecks_the_shared_binding() {
+    let root = tempfile::tempdir().unwrap();
+    let db = db(root.path());
+    let route = route();
+    let (observed, waiting) = std::sync::mpsc::channel();
+    let (resume, continuation) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let loser = scope.spawn(|| {
+            BEFORE_REGISTER.set(Some(Box::new(move || {
+                observed.send(()).unwrap();
+                continuation.recv_timeout(Duration::from_secs(10)).unwrap();
+            })));
+            AgentHistory::enter(root.path(), &db, &route, Access::Write).map(drop)
+        });
+        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        let _winner = AgentHistory::enter(root.path(), &db, &route, Access::Write).unwrap();
+        resume.send(()).unwrap();
+        assert!(
+            loser.join().unwrap().is_ok(),
+            "matching writer must share the lease"
+        );
+    });
+}
+
+#[test]
+fn agent_history_wait_keeps_reply_margin_and_caps_long_requests() {
+    for (duration, expected) in [(1, 500), (30, 5000)] {
+        let budget = crate::bounded_io::Budget::after(Duration::from_secs(duration));
+        let latest = Instant::now() + Duration::from_millis(expected);
+        crate::bounded_io::with_budget(Some(budget), || {
+            assert!(request_deadline() <= latest + Duration::from_millis(10));
+        });
+    }
+}
+
+#[test]
+fn agent_history_switch_waits_for_an_admitted_old_writer_to_drain() {
+    let root = tempfile::tempdir().unwrap();
+    let db = db(root.path());
+    let old = route();
+    let next = HeadRoute {
+        native: Namespace::native(&Harness::Opencode, "next"),
+        epoch: 2,
+        ..old.clone()
+    };
+    let held = AgentHistory::enter(root.path(), &db, &old, Access::Write).unwrap();
+    let budget = crate::bounded_io::Budget::after(Duration::from_millis(500));
+    let blocked = crate::bounded_io::with_budget(Some(budget), || {
+        AgentHistory::enter(root.path(), &db, &next, Access::Write)
+    });
+    assert!(matches!(blocked, Err(EnterError::Unavailable(_))));
+    assert!(binding(&db.lock().unwrap(), old.agent)
+        .unwrap()
+        .unwrap()
+        .matches(&old));
+    drop(held);
+    assert!(AgentHistory::enter(root.path(), &db, &next, Access::Write).is_ok());
+    assert!(matches!(
+        AgentHistory::enter(root.path(), &db, &old, Access::Write),
+        Err(EnterError::Stale)
+    ));
+}
+
+#[test]
+fn agent_history_operator_purge_resolves_session_and_harness_filters() {
+    use crate::backup::purge::{purge_backups, PurgeRequest};
+
+    for session in [None, Some("chat-pi".to_owned())] {
+        let fixture = tempfile::tempdir().unwrap();
+        let storage = fixture.path().join("storage");
+        fs::create_dir(&storage).unwrap();
+        let db = std::sync::Arc::new(db(&storage));
+        let route = route();
+        let path = fixture.path().join("tracked.txt");
+        fs::write(&path, "original").unwrap();
+        let mut store = store(&storage);
+        let lease = AgentHistory::enter(&storage, &db, &route, Access::Write).unwrap();
+        lease.run(&route.native, false, || {
+            edit(&mut store, &route.native.session, &path, "edit", "new")
+        });
+        drop(lease);
+        let report = purge_backups(
+            &PurgeRequest {
+                storage_dir: storage.clone(),
+                path: Some(path.clone()),
+                harness: Some("pi".into()),
+                session,
+                dry_run: false,
+            },
+            Some(db.clone()),
+            &[],
+        );
+        assert!(report.is_complete(), "{report:?}");
+        let read = AgentHistory::enter(&storage, &db, &route, Access::Read).unwrap();
+        read.run(&route.native, true, || {
+            assert!(store.history(&route.native.session, &path).is_empty())
+        });
+    }
 }
 
 #[test]

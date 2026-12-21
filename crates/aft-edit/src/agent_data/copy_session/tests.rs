@@ -372,6 +372,78 @@ fn copy_keyless_root_restores_history_after_same_key_was_refused() {
 }
 
 #[test]
+fn agent_history_copy_only_noops_for_the_same_registered_agent() {
+    use crate::backup::namespace::{Access, AgentHistory, HeadRoute, Namespace};
+
+    for (source, target) in [
+        (Some("a"), None),
+        (None, Some("a")),
+        (Some("a"), Some("b")),
+        (Some("a"), Some("a")),
+    ] {
+        let mut f = Fixture::new();
+        let root = &f.stores.storage_root;
+        fs::create_dir(root).unwrap();
+        let db = Arc::new(crate::db::DbMutex::new(
+            crate::db::open(&root.join("aft.db")).unwrap(),
+        ));
+        f.stores.database = Some(db.clone());
+        for (agent, harness, session, epoch) in [
+            (source, Harness::Pi, "source", 1),
+            (target, Harness::Runner, "target", 2),
+        ] {
+            if let Some(agent) = agent {
+                let route = HeadRoute {
+                    native: Namespace::native(&harness, session),
+                    agent,
+                    owner: "owner".into(),
+                    scope_ref: "scope",
+                    epoch,
+                };
+                drop(AgentHistory::enter(root, &db, &route, Access::Write).unwrap());
+            }
+        }
+        let done = f.copy(&f.root);
+        if source == target {
+            assert!(done.unwrap().already_done);
+        } else {
+            assert!(done.is_err(), "{source:?} -> {target:?}: {done:?}");
+        }
+    }
+}
+
+#[test]
+fn agent_history_portable_inventory_shares_the_agent_lease() {
+    use crate::agent_data::participant::SessionStores;
+    use crate::backup::namespace::{Access, AgentHistory, HeadRoute, Namespace};
+    let mut f = Fixture::new();
+    let storage = &f.stores.storage_root;
+    fs::create_dir(storage).unwrap();
+    let db = Arc::new(crate::db::DbMutex::new(
+        crate::db::open(&storage.join("aft.db")).unwrap(),
+    ));
+    f.stores.database = Some(db.clone());
+    let route = HeadRoute {
+        native: Namespace::native(&Harness::Pi, "source"),
+        agent: "head",
+        owner: "owner".into(),
+        scope_ref: "scope",
+        epoch: 1,
+    };
+    let _held = AgentHistory::enter(storage, &db, &route, Access::Write).unwrap();
+    let from = Session {
+        harness: "pi".into(),
+        session: "source".into(),
+    }
+    .resolve(Harness::Pi, f.root.clone());
+    f.stores.generation(&from).unwrap();
+    f.stores
+        .snapshot(&from, &mut DropCounts::default())
+        .unwrap();
+    f.stores.held_paths(&from).unwrap();
+}
+
+#[test]
 fn copy_uses_the_matching_root_in_a_mixed_project() {
     for keyed in [false, true] {
         let f = Fixture::new();

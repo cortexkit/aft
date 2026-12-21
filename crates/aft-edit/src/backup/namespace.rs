@@ -167,6 +167,8 @@ impl AgentHistory {
                     "history registration exceeded its deadline".into(),
                 ));
             }
+            #[cfg(test)]
+            tests::before_register();
             Self::register_until(root, db, route, deadline)?;
         }
     }
