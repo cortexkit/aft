@@ -8099,7 +8099,9 @@ mod deferred_terminal_tests {
         let root = project.path();
         std::fs::write(root.join("index.ts"), "export const value = 1;\n").unwrap();
         std::fs::write(root.join("tsconfig.json"), r#"{"extends":"./settings"}"#).unwrap();
-        let dependency = root.join("settings.json");
+        // An extensionless config is not an inspect source. Editing it must
+        // invalidate the resolver fingerprint rather than source freshness.
+        let dependency = root.join("settings");
         std::fs::write(&dependency, "{}").unwrap();
         let ctx = deferred_test_context(root);
         ctx.update_config(|config| config.indexes.callgraph = false);
