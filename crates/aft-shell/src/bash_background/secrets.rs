@@ -244,24 +244,30 @@ fn resolve_remote_https(
         }
     }
     let prefix = git.path().parent()?.parent()?;
-    [
-        "libexec/git-core",
-        "lib/git-core",
-        "mingw64/libexec/git-core",
-        "mingw32/libexec/git-core",
-    ]
-    .into_iter()
-    .find_map(|directory| {
-        trusted_binary::verify_path_for_plan(
-            &prefix.join(directory).join(helper_name),
-            uid,
-            plan,
-            Program::Git,
-        )
-        .ok()
-    })
-    .map(|helper| (git, helper))
+    GIT_HELPER_DIRECTORIES
+        .into_iter()
+        .find_map(|directory| {
+            trusted_binary::verify_path_for_plan(
+                &prefix.join(directory).join(helper_name),
+                uid,
+                plan,
+                Program::Git,
+            )
+            .ok()
+        })
+        .map(|helper| (git, helper))
 }
+
+/// Where Git keeps its remote helpers below its installation folder. Git for
+/// Windows uses one toolchain folder per architecture: `clangarm64` on ARM64,
+/// `mingw64` or `mingw32` on x86.
+const GIT_HELPER_DIRECTORIES: [&str; 5] = [
+    "libexec/git-core",
+    "lib/git-core",
+    "clangarm64/libexec/git-core",
+    "mingw64/libexec/git-core",
+    "mingw32/libexec/git-core",
+];
 
 fn git_trust_plan(plan: &SpawnPlan) -> SpawnPlan {
     #[cfg(unix)]
