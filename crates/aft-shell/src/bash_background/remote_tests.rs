@@ -84,38 +84,6 @@ fn exec_remote_bash_oom_optional_measurements_and_unknown_cause() {
 }
 
 #[test]
-fn remote_admission_progress_lines_are_exact_and_detail_is_plain_text() {
-    use exec::types::{Progress, ProgressPhase};
-    for (phase, elapsed, without, with) in [
-        (ProgressPhase::Upload, 14_000,
-         "The remote job is uploading its files (14s so far).",
-         "The remote job is uploading its files (14s so far): <room> & **capacity**."),
-        (ProgressPhase::PlacementWait, 130_000,
-         "The remote job is waiting for a free build host (2m 10s so far).",
-         "The remote job is waiting for a free build host (2m 10s so far): <room> & **capacity**."),
-        (ProgressPhase::Connect, 3_000,
-         "The remote job is connecting to its build host (3s so far).",
-         "The remote job is connecting to its build host (3s so far): <room> & **capacity**."),
-    ] {
-        for detail in [None, Some(String::new()), Some(" \u{2003}  ".into())] {
-            assert_eq!(admission_progress_line(&Progress::new(phase.clone(), elapsed, detail).unwrap()).as_deref(), Some(without));
-        }
-        assert_eq!(admission_progress_line(&Progress::new(phase, elapsed, Some("<room> & **capacity**".into())).unwrap()).as_deref(), Some(with));
-    }
-    assert_eq!(
-        admission_progress_line(
-            &Progress::new(
-                ProgressPhase::Unknown("future_phase".into()),
-                40_000,
-                Some("unrecognized".into())
-            )
-            .unwrap()
-        ),
-        None
-    );
-}
-
-#[test]
 fn remote_admission_progress_detail_is_normalized_redacted_and_character_bounded() {
     use exec::types::{Progress, ProgressPhase};
     let token = format!("ghp_{}", "a".repeat(36));
@@ -190,6 +158,7 @@ async fn remote_admission_progress_is_latest_only_ephemeral_and_changes_no_timer
         });
         registry.persist_task(&paths, &state.metadata).unwrap();
     }
+    let _clock = PausedReattachClock::new(dir.path());
     let mut sink = TaskSink::new(&registry, task.clone()).unwrap();
     let metadata = task.state.lock().unwrap().metadata.clone();
     let saved = fs::read(&paths.json).unwrap();
@@ -211,7 +180,12 @@ async fn remote_admission_progress_is_latest_only_ephemeral_and_changes_no_timer
     );
     let previous_phase_note = task.snapshot(0).remote_phase_note;
     consumer.consume(unknown.clone(), &mut sink).unwrap();
-    assert!(task.state.lock().unwrap().remote_admission_note.is_none());
+    assert!(task
+        .state
+        .lock()
+        .unwrap()
+        .remote_admission_progress
+        .is_none());
     assert_eq!(task.snapshot(0).remote_phase_note, previous_phase_note);
     for elapsed in 0..10_000 {
         let bytes = serde_json::to_vec(&StreamRecord::Progress(
@@ -222,7 +196,8 @@ async fn remote_admission_progress_is_latest_only_ephemeral_and_changes_no_timer
         recovery.observe(&StreamProgress::AdmissionProgress);
         assert!(consumer.resume_point().is_none());
         let state = task.state.lock().unwrap();
-        assert!(state.remote_admission_note.as_ref().unwrap().len() < 100);
+        let note = state.remote_admission_progress.as_ref().unwrap();
+        assert!(note.render(admission_now_ms(Some(dir.path()))).len() < 100);
     }
     consumer.consume(unknown, &mut sink).unwrap();
     let latest = "The remote job is uploading its files (10s so far): latest.";
@@ -274,7 +249,12 @@ async fn remote_admission_progress_is_latest_only_ephemeral_and_changes_no_timer
         serde_json::to_value(&task.state.lock().unwrap().metadata).unwrap(),
         accepted
     );
-    assert!(task.state.lock().unwrap().remote_admission_note.is_none());
+    assert!(task
+        .state
+        .lock()
+        .unwrap()
+        .remote_admission_progress
+        .is_none());
     assert!(registry
         .runon_launch_state(&task_id, "session")
         .unwrap()
@@ -287,7 +267,12 @@ async fn remote_admission_progress_is_latest_only_ephemeral_and_changes_no_timer
         .contains("so far"));
     // A sink reused by an attach also refuses late display updates.
     sink.admission_progress(&Progress::new(ProgressPhase::Connect, 3_000, None).unwrap());
-    assert!(task.state.lock().unwrap().remote_admission_note.is_none());
+    assert!(task
+        .state
+        .lock()
+        .unwrap()
+        .remote_admission_progress
+        .is_none());
 }
 
 fn shorten_reattach_budget(root: &Path) {
@@ -768,6 +753,7 @@ fn remote_execution_header_without_a_job_id_keeps_its_existing_text() {
         env_not_forwarded: None,
         queue_position: None,
         queue_wait_ms: None,
+        queue_wait_received_at_ms: None,
         output_received: false,
         retry: None,
         output_incomplete: None,
@@ -2054,8 +2040,9 @@ async fn remote_cancel_placement_without_job_id_expires_with_truthful_warning() 
             .state
             .lock()
             .unwrap()
-            .remote_admission_note
-            .clone()
+            .remote_admission_progress
+            .as_ref()
+            .map(|_| ())
     })
     .await;
     let (pending, _) = timed_kill(&registry, &task_id, Some(Duration::from_millis(250))).await;
@@ -2599,6 +2586,7 @@ async fn restart_uses_persisted_seq_without_duplicates_or_gaps(keyed: bool) {
         env_not_forwarded: None,
         queue_position: None,
         queue_wait_ms: None,
+        queue_wait_received_at_ms: None,
         output_received: false,
         retry: None,
         output_incomplete: None,
@@ -4939,6 +4927,7 @@ fn remote_phase_comes_from_runner_evidence() {
         env_not_forwarded: None,
         queue_position: None,
         queue_wait_ms: None,
+        queue_wait_received_at_ms: None,
         output_received: false,
         retry: None,
         output_incomplete: None,
@@ -4961,7 +4950,10 @@ fn remote_phase_comes_from_runner_evidence() {
     remote.queue_wait_ms = Some(42_000);
     assert_eq!(
         RemotePhase::of(&remote),
-        RemotePhase::QueueWait { elapsed_ms: 42_000 }
+        RemotePhase::QueueWait {
+            elapsed_ms: 42_000,
+            received_at_ms: None,
+        }
     );
     remote.queue_wait_ms = None;
     remote.accepted = true;
@@ -5321,6 +5313,7 @@ async fn reattach_limit_counts_from_a_late_draining_resubmission() {
         env_not_forwarded: None,
         queue_position: None,
         queue_wait_ms: None,
+        queue_wait_received_at_ms: None,
         output_received: false,
         retry: Some(DrainingRetry {
             request_digest: "digest".into(),
@@ -7472,7 +7465,7 @@ async fn runon_preaccepted_separate_interruptions_each_get_a_recovery_window() {
         "the recovered stream must report placement progress",
         || {
             let state = task.state.lock().unwrap();
-            state.remote_admission_note.is_some().then_some(())
+            state.remote_admission_progress.is_some().then_some(())
         },
     )
     .await;
@@ -8436,6 +8429,7 @@ async fn runon_return_paths_restart_before_the_manifest_replays_chunks_and_place
         env_not_forwarded: None,
         queue_position: None,
         queue_wait_ms: None,
+        queue_wait_received_at_ms: None,
         output_received: false,
         retry: None,
         output_incomplete: None,

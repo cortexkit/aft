@@ -255,8 +255,15 @@ impl BgTaskRegistry {
 
     pub fn runon_launch_state(&self, task_id: &str, session: &str) -> Option<RunonLaunchState> {
         let task = self.task_for_session(task_id, session)?;
-        let launch = task.runon_launch_state.lock().ok()?.clone();
-        launch
+        let launch = task.runon_launch_state.lock().ok()?.clone()?;
+        Some(RunonLaunchState {
+            accepted: launch.accepted,
+            progress: launch.progress,
+            admission_note: launch.admission_progress.as_ref().map(|progress| {
+                progress.render(remote::admission_now_ms(Some(&task.project_root)))
+            }),
+            terminal: launch.terminal,
+        })
     }
 
     pub fn drain_reply_cache(&self, task_id: &str, session: &str) -> BashDrainReplyCache {

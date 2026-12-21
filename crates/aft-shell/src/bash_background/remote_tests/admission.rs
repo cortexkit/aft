@@ -3,6 +3,38 @@ use crate::exec_remote::wire_fixture::daemon_with_capabilities;
 use futures_util::FutureExt;
 
 #[test]
+fn remote_admission_progress_lines_are_exact_and_detail_is_plain_text() {
+    use exec::types::{Progress, ProgressPhase};
+    for (phase, elapsed, without, with) in [
+        (ProgressPhase::Upload, 14_000,
+         "The remote job is uploading its files (14s so far).",
+         "The remote job is uploading its files (14s so far): <room> & **capacity**."),
+        (ProgressPhase::PlacementWait, 130_000,
+         "The remote job is waiting for a free build host (2m 10s so far).",
+         "The remote job is waiting for a free build host (2m 10s so far): <room> & **capacity**."),
+        (ProgressPhase::Connect, 3_000,
+         "The remote job is connecting to its build host (3s so far).",
+         "The remote job is connecting to its build host (3s so far): <room> & **capacity**."),
+    ] {
+        for detail in [None, Some(String::new()), Some(" \u{2003}  ".into())] {
+            assert_eq!(admission_progress_line(&Progress::new(phase.clone(), elapsed, detail).unwrap()).as_deref(), Some(without));
+        }
+        assert_eq!(admission_progress_line(&Progress::new(phase, elapsed, Some("<room> & **capacity**".into())).unwrap()).as_deref(), Some(with));
+    }
+    assert_eq!(
+        admission_progress_line(
+            &Progress::new(
+                ProgressPhase::Unknown("future_phase".into()),
+                40_000,
+                Some("unrecognized".into())
+            )
+            .unwrap()
+        ),
+        None
+    );
+}
+
+#[test]
 fn remote_connection_refusal_log_includes_masked_agent_reason() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, task_id, _) =

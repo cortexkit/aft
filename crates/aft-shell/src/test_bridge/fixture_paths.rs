@@ -77,6 +77,7 @@ pub mod bash_background {
         pub mod remote {
             use super::super::super::super::BgTask;
             use crate::bash_background::persistence::PersistedTask;
+            pub use crate::bash_background::registry::remote::fixture::PausedReattachClock;
             pub use crate::bash_background::registry::remote::remote_types::TaskSink;
             use crate::bash_background::registry::{self, remote as engine};
             use crate::exec_remote::{
