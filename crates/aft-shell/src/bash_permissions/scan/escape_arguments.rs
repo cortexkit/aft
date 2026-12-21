@@ -126,7 +126,19 @@ pub(super) struct Placements<'tree> {
     /// `tracked_cwd::child_shells`); a folder change inside one moves only
     /// that child.
     child_shells: std::collections::HashSet<usize>,
+    repeated: std::collections::HashMap<usize, RepeatedPlacements>,
     start: Option<PathBuf>,
+}
+
+enum RepeatedChange {
+    Absolute(PathBuf),
+    Unfollowable,
+}
+
+#[derive(Default)]
+struct RepeatedPlacements {
+    opaque: bool,
+    absolute: std::collections::BTreeSet<PathBuf>,
 }
 
 #[derive(Default)]
@@ -197,10 +209,30 @@ impl<'tree> Placements<'tree> {
                     && changes_folder_unfollowably(node, source, cdpath, &is_function)
             })
             .collect();
+        let child_shells = super::super::tracked_cwd::child_shells(root);
+        let mut repeated = std::collections::HashMap::<_, RepeatedPlacements>::new();
+        for (scope, change) in commands.iter().filter_map(|&node| {
+            let head = head(node)?;
+            if is_function(&head) {
+                return None;
+            }
+            let scope = repeating_shell(root, node, &child_shells)?;
+            let change = repeated_directory_change(node, source, &head)?;
+            Some((scope, change))
+        }) {
+            let placement = repeated.entry(scope.id()).or_default();
+            match change {
+                RepeatedChange::Absolute(folder) => {
+                    placement.absolute.insert(folder);
+                }
+                RepeatedChange::Unfollowable => placement.opaque = true,
+            }
+        }
         Self {
             by_range,
             unfollowed,
-            child_shells: super::super::tracked_cwd::child_shells(root),
+            child_shells,
+            repeated,
             start: cwd.map(Path::to_owned),
         }
     }
@@ -246,6 +278,34 @@ impl<'tree> Placements<'tree> {
                 mark_unplaced_relative();
             }
         }
+        self.collect_repeated(node, words, collect);
+    }
+
+    fn collect_repeated(
+        &self,
+        node: Node<'_>,
+        words: &[&str],
+        mut collect: impl FnMut(Option<&Path>),
+    ) {
+        if self.repeated.is_empty() {
+            return;
+        }
+        let mut opaque = false;
+        set_only_existing(true);
+        let mut scope = Some(node);
+        while let Some(current) = scope {
+            if let Some(placement) = self.repeated.get(&current.id()) {
+                opaque |= placement.opaque;
+                for folder in &placement.absolute {
+                    collect(Some(folder));
+                }
+            }
+            scope = current.parent();
+        }
+        set_only_existing(false);
+        if opaque && has_relative_argument_value(words) {
+            mark_unplaced_relative();
+        }
     }
 }
 
@@ -272,6 +332,8 @@ pub(super) fn collect_in_bases(
     }
     if bases.contains(&None) {
         placements.collect(node, words, collect);
+    } else {
+        placements.collect_repeated(node, words, collect);
     }
 }
 
@@ -361,6 +423,68 @@ pub(super) fn recover_unreadable_arguments<'tree>(
     }
 }
 
+/// A fresh child on each iteration does not accumulate the parent's changes.
+/// Only count repetition inside the shell that actually performs the change.
+fn repeating_shell<'tree>(
+    root: Node<'tree>,
+    mut node: Node<'tree>,
+    child_shells: &std::collections::HashSet<usize>,
+) -> Option<Node<'tree>> {
+    let mut repeats = false;
+    while !child_shells.contains(&node.id()) {
+        let Some(parent) = node.parent() else {
+            return repeats.then_some(root);
+        };
+        repeats |= super::super::tracked_cwd::is_loop(parent)
+            || (parent.kind() == "function_definition"
+                && parent.child_by_field_name("body") == Some(node));
+        node = parent;
+    }
+    repeats.then_some(node)
+}
+
+fn repeated_directory_change(node: Node<'_>, source: &str, head: &str) -> Option<RepeatedChange> {
+    if !matches!(head, "cd" | "pushd" | "popd" | "command" | "builtin") {
+        return None;
+    }
+    let parts = super::command_parts(source, node);
+    let mut parts = parts.as_slice();
+    let mut name = head.to_owned();
+    while matches!(name.as_str(), "command" | "builtin") {
+        parts = parts.get(1..)?;
+        name = decode_literal_word(&parts.first()?.text)?;
+    }
+    let mut physical = false;
+    let literal = match name.as_str() {
+        "cd" => super::cd_words(parts).and_then(|words| {
+            physical = super::cd_physical(&words);
+            match super::cd_operands(&words) {
+                [super::CdWord::Literal(word), ..] => Some(word.clone()),
+                _ => None,
+            }
+        }),
+        "pushd" => match parts.get(1..)? {
+            [path] => decode_literal_word(&path.text)
+                .filter(|word| super::pushd_directory_word(word, false)),
+            [end, path] if decode_literal_word(&end.text).as_deref() == Some("--") => {
+                decode_literal_word(&path.text)
+                    .filter(|word| super::pushd_directory_word(word, true))
+            }
+            _ => None,
+        },
+        "popd" => None,
+        _ => return None,
+    };
+    if literal.as_deref() == Some(".") {
+        return None;
+    }
+    Some(
+        literal
+            .and_then(|word| super::cd_text_destination(&word, None, physical, &|_| false))
+            .map_or(RepeatedChange::Unfollowable, RepeatedChange::Absolute),
+    )
+}
+
 /// Whether `change` can run before `command` in the shell that runs
 /// `command`. A change inside a child shell (a subshell, a command or process
 /// substitution, a pipeline stage including the last one, a job started with
@@ -374,7 +498,6 @@ fn may_run_before(
     command: Node<'_>,
     child_shells: &std::collections::HashSet<usize>,
 ) -> bool {
-    const LOOPS: &[&str] = &["for_statement", "c_style_for_statement", "while_statement"];
     let holds = |outer: Node<'_>| {
         outer.start_byte() <= command.start_byte() && command.end_byte() <= outer.end_byte()
     };
@@ -395,7 +518,7 @@ fn may_run_before(
     }
     let mut ancestor = change.parent();
     while let Some(node) = ancestor {
-        if LOOPS.contains(&node.kind()) && holds(node) {
+        if super::super::tracked_cwd::is_loop(node) && holds(node) {
             return true;
         }
         ancestor = node.parent();

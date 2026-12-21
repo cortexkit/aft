@@ -318,25 +318,71 @@ fn bash_report_from(f: &Fixture, cwd: &Path, command: &str, cdpath: bool) -> Esc
 fn powershell_escape_refuses_multi_step_relative_loop_changes() {
     let f = fixture();
     let cwd = f.root.join("sub/deeper");
-    let report = powershell_report_from(
-        &f,
-        &cwd,
+    for command in [
         "foreach ($i in 1..3) { Get-Content key; Set-Location .. }",
-    );
-    assert!(report.unplaced_relative, "{report:?}");
+        "for ($i=0; $i -lt 3; $i++) { Get-Content key; Push-Location .. }",
+        "while ($true) { Get-Content key; Set-Location .. }",
+        "do { Get-Content key } until ($(Set-Location ..))",
+        "switch (1,2,3) { default { Get-Content key; cd.. } }",
+        "function f { Get-Content key; Set-Location .. }; f; f; f",
+        "filter f { Get-Content key; Set-Location .. }; f; f; f",
+        "Invoke-Command -ScriptBlock { Get-Content key; Set-Location .. }",
+    ] {
+        let report = powershell_report_from(&f, &cwd, command);
+        assert!(report.unplaced_relative, "{command}: {report:?}");
+    }
+}
+
+#[test]
+fn powershell_escape_checks_absolute_folders_on_later_passes() {
+    let f = fixture();
+    let cwd = f.root.join("sub/deeper");
+    let destination = f.key.parent().unwrap().display();
+    for command in [
+        format!("foreach ($i in 1..3) {{ Get-Content key; Set-Location '{destination}' }}"),
+        format!("function f {{ Get-Content key; Set-Location '{destination}' }}; f; f; f"),
+    ] {
+        let report = powershell_report_from(&f, &cwd, &command);
+        assert!(names(&report.targets, &f.key), "{command}: {report:?}");
+        assert!(!report.unplaced_relative, "{command}: {report:?}");
+    }
 }
 
 #[cfg(unix)]
 #[test]
 fn bash_escape_refuses_multi_step_relative_loop_changes() {
     let f = fixture();
-    let report = bash_report_from(
-        &f,
-        &f.root.join("sub/deeper"),
+    let cwd = f.root.join("sub/deeper");
+    for command in [
         "for i in 1 2 3; do cat key; cd ..; done",
-        false,
-    );
-    assert!(report.unplaced_relative, "{report:?}");
+        "while true; do cat key; cd ..; done",
+        "until false; do cat key; pushd ..; done",
+        "for ((i=0; i<3; i++)); do cat key; command cd ..; done",
+        "for i in 1 2 3; do cat key; popd; done",
+    ] {
+        let report = bash_report_from(&f, &cwd, command, false);
+        assert!(report.unplaced_relative, "{command}: {report:?}");
+    }
+    let child = "(for i in 1 2 3; do cd ..; done); cat README.md";
+    let report = bash_report(&f, child, false);
+    assert!(!report.unplaced_relative, "{child}: {report:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_escape_checks_absolute_folders_on_later_passes() {
+    let f = fixture();
+    let cwd = f.root.join("sub/deeper");
+    let destination = f.key.parent().unwrap().display();
+    for command in [
+        format!("for i in 1 2 3; do cat key; cd '{destination}'; done"),
+        format!("while true; do cat key; cd '{destination}'; done"),
+        format!("until false; do cat key; cd '{destination}'; done"),
+    ] {
+        let report = bash_report_from(&f, &cwd, &command, false);
+        assert!(names(&report.targets, &f.key), "{command}: {report:?}");
+        assert!(!report.unplaced_relative, "{command}: {report:?}");
+    }
 }
 
 #[cfg(unix)]

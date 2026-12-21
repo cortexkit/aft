@@ -70,6 +70,7 @@ pub(super) struct Command<W = String> {
     pub method: bool,
     pub pipeline: PipelineInput,
     escape_scope: usize,
+    repeatable: bool,
 }
 
 type ScannedCommand = Command<Vec<u16>>;
@@ -117,6 +118,7 @@ impl ScannedCommand {
             method: self.method,
             pipeline: self.pipeline,
             escape_scope: self.escape_scope,
+            repeatable: self.repeatable,
         })
     }
 }
@@ -144,6 +146,7 @@ fn scan_with_effects(text: &str) -> Result<Scan, Opaque> {
         unreadable_effects: false,
         escape_arguments: active(),
         escape_scope: 0,
+        repeatable: false,
         scopes: vec![escape_folders::Scope::default()],
     };
     let result = scan_list(
@@ -168,6 +171,8 @@ enum Clause {
     Member,
     Block,
     Deferred,
+    Repeat,
+    RepeatParen,
     If,
     Try,
     Class,
@@ -205,6 +210,7 @@ struct ScanContext {
     unreadable_effects: bool,
     escape_arguments: bool,
     escape_scope: usize,
+    repeatable: bool,
     scopes: Vec<escape_folders::Scope>,
 }
 
@@ -417,6 +423,7 @@ impl State {
                 method: false,
                 pipeline: self.pipeline,
                 escape_scope: context.escape_scope,
+                repeatable: context.repeatable,
             });
         } else if (plain && self.invocation)
             || (required && self.words.is_empty() && self.nested.is_empty())
@@ -753,9 +760,11 @@ fn scan_list(
                     s.expression = matches!(keyword, "class" | "enum" | "break" | "continue");
                     s.clause = match keyword {
                         "using" | "break" | "continue" => Clause::Member,
-                        "param" | "until" => Clause::Paren,
-                        "while" if s.after == Clause::Do => Clause::Paren,
+                        "param" => Clause::Paren,
+                        "until" => Clause::RepeatParen,
+                        "while" if s.after == Clause::Do => Clause::RepeatParen,
                         "do" => Clause::Do,
+                        "for" | "foreach" | "while" | "process" => Clause::Repeat,
                         "if" | "elseif" => Clause::If,
                         "try" | "catch" => Clause::Try,
                         "switch" => Clause::Switch,
@@ -875,7 +884,7 @@ fn scan_list(
                         && (s.words.is_empty()
                             || matches!(
                                 s.clause,
-                                Clause::Block | Clause::Deferred | Clause::Try
+                                Clause::Block | Clause::Deferred | Clause::Repeat | Clause::Try
                             )))))
         {
             Some(at)
@@ -938,8 +947,16 @@ fn scan_list(
                 s.expression = true;
             }
             let parent_scope = context.escape_scope;
+            let parent_repeatable = context.repeatable;
+            context.repeatable |= match s.clause {
+                Clause::Repeat | Clause::RepeatParen | Clause::Do => true,
+                Clause::Switch => c == '{',
+                _ => false,
+            };
             if context.escape_arguments && c == '{' {
                 if let Some(kind) = escape_folders::scope_kind(s.clause, s.invocation, &s.words) {
+                    // A child launch starts afresh even when the caller loops.
+                    context.repeatable = matches!(kind, escape_folders::ScopeKind::Deferred);
                     context.escape_scope = context.scopes.len();
                     context.scopes.push(escape_folders::Scope {
                         parent: parent_scope,
@@ -958,6 +975,7 @@ fn scan_list(
                 skipped,
             );
             context.escape_scope = parent_scope;
+            context.repeatable = parent_repeatable;
             let mut result = result?;
             s.nested.append(&mut result.commands);
             s.started = true;
@@ -999,6 +1017,7 @@ fn scan_list(
                     method: true,
                     pipeline: PipelineInput::None,
                     escape_scope: context.escape_scope,
+                    repeatable: context.repeatable,
                 });
                 s.indexable = Indexable::Closed;
                 s.has_member_access = false;
@@ -1018,8 +1037,9 @@ fn scan_list(
                 }
                 s.has_member_access = dynamic_member_opener;
             }
-            if (s.clause == Clause::Paren && c == '(')
-                || (!matches!(s.clause, Clause::None | Clause::Paren) && c == '{')
+            if (matches!(s.clause, Clause::Paren | Clause::RepeatParen) && c == '(')
+                || (!matches!(s.clause, Clause::None | Clause::Paren | Clause::RepeatParen)
+                    && c == '{')
             {
                 let completed = if matches!(s.clause, Clause::Do | Clause::If | Clause::Try) {
                     s.clause

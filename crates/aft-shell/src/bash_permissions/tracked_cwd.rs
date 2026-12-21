@@ -480,7 +480,7 @@ fn child_processes(root: Node<'_>, waited: bool) -> HashSet<usize> {
 }
 
 /// Whether `node` is a loop whose body bash may run more than once.
-fn is_loop(node: Node<'_>) -> bool {
+pub(super) fn is_loop(node: Node<'_>) -> bool {
     matches!(
         node.kind(),
         "for_statement" | "c_style_for_statement" | "while_statement"
