@@ -11,6 +11,19 @@ import sys
 DLL_NAME = re.compile(r"^[ \t]*Name:[ \t]+([^\r\n]+?\.dll)[ \t]*$", re.IGNORECASE | re.MULTILINE)
 
 
+# Visual C++ runtime DLLs that a clean Windows install doesn't carry. The
+# Universal CRT (ucrtbase.dll, api-ms-win-crt-*) ships with Windows 10+;
+# its debug build (ucrtbased.dll) does not.
+VC_RUNTIME = re.compile(
+    r"^(vcruntime\d+(_\d+)?|msvcp\d+(_\w+)?|msvcr\d+|concrt\d+|vcomp\d+|vccorlib\d+|ucrtbased)\.dll$",
+    re.IGNORECASE,
+)
+
+
+def is_vc_runtime(name: str) -> bool:
+    return bool(VC_RUNTIME.match(name))
+
+
 def check(binary: Path, readobj: Path) -> bool:
     try:
         imports = subprocess.check_output([readobj, "--coff-imports", binary], text=True)
@@ -25,7 +38,7 @@ def check(binary: Path, readobj: Path) -> bool:
 
     # llvm-readobj reports names from both the ordinary and delay-load tables.
     print(f"{binary}: DLL imports: {', '.join(dlls)}", flush=True)
-    offenders = [name for name in dlls if name.lower().startswith(("vcruntime", "msvcp"))]
+    offenders = [name for name in dlls if is_vc_runtime(name)]
     if offenders:
         print(f"{binary}: imports the Visual C++ Redistributable: {', '.join(offenders)}", file=sys.stderr)
         return False
