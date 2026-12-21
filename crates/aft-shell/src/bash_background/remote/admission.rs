@@ -112,6 +112,44 @@ pub(super) const ADMISSION_UNCONFIRMED_NOTE: &str =
 /// are no longer admitted that way.
 const QUEUE_WAIT_LIMIT_CAP_S: u64 = 21_600;
 
+/// Windows has one build machine and its queue often takes several hours.
+const WINDOWS_DEFAULT_QUEUE_WAIT_S: u64 = 14_400;
+
+/// Bound the default queue wait without duplicating the runner's routing decisions.
+pub(super) fn recovery_queue_wait_allowance(run_timeout: Duration) -> Duration {
+    RUNNER_QUEUE_WAIT_LIMIT.max(run_timeout)
+}
+
+/// Persisted tasks do not distinguish default from explicit timeouts, so allow
+/// the Windows default even when an explicit timeout may have set a lower limit.
+pub(super) fn task_recovery_queue_wait_allowance(
+    metadata: &PersistedTask,
+    run_timeout: Duration,
+) -> Duration {
+    let allowance = recovery_queue_wait_allowance(run_timeout);
+    if metadata
+        .remote
+        .as_ref()
+        .is_some_and(|remote| remote.requested_platform == Some(Platform::Windows))
+    {
+        allowance.max(Duration::from_secs(WINDOWS_DEFAULT_QUEUE_WAIT_S))
+    } else {
+        allowance
+    }
+}
+
+pub(super) fn request_queue_wait_limit_s(
+    hard_kill: super::super::super::HardKill,
+    platform: Option<Platform>,
+    timeout_seconds: u64,
+) -> Option<u64> {
+    match hard_kill {
+        super::super::super::HardKill::After(_) => Some(queue_wait_limit_s(timeout_seconds)),
+        _ if platform == Some(Platform::Windows) => Some(WINDOWS_DEFAULT_QUEUE_WAIT_S),
+        _ => None,
+    }
+}
+
 /// A short runtime should still get the usual chance to find an available
 /// runner. Longer calls wait at most six hours.
 pub(super) fn queue_wait_limit_s(timeout_seconds: u64) -> u64 {
