@@ -844,11 +844,14 @@ async fn keyed_read_resumed_step_waits_for_database() {
         .is_err(), "the old three-second cap and the default ten-second budget must not shorten the caller's deadline");
 
     call.ctx.finish_database_runtime(Ok(()));
-    let (frame, resume) = tokio::time::timeout(Duration::from_secs(2), waits.next_with_step())
+    let ready = tokio::time::timeout(Duration::from_secs(2), waits.next_with_step())
         .await
         .expect("readiness must wake the parked step");
-    assert!(matches!(resume, Some(step_order::Resume::Allowed)));
-    call.admit_with_step_and_database_wait(frame, resume, &mut waits);
+    assert!(matches!(
+        ready.step_resume,
+        Some(step_order::Resume::Allowed)
+    ));
+    call.admit_with_step_and_database_wait(ready.frame, ready.step_resume, &mut waits);
     tokio::time::resume();
     let admitted = tokio::time::timeout(Duration::from_secs(30), call.ready.recv())
         .await
@@ -877,10 +880,10 @@ async fn keyed_read_rechecks_step_probe_that_found_initializing_database() {
     assert!(!waits.is_empty());
 
     call.ctx.finish_database_runtime(Ok(()));
-    let (frame, resume) = tokio::time::timeout(Duration::from_secs(2), waits.next_with_step())
+    let ready = tokio::time::timeout(Duration::from_secs(2), waits.next_with_step())
         .await
         .expect("readiness must wake the parked step probe");
-    call.admit_with_step_and_database_wait(frame, resume, &mut waits);
+    call.admit_with_step_and_database_wait(ready.frame, ready.step_resume, &mut waits);
     let retried = tokio::time::timeout(
         Duration::from_secs(2),
         call.metrics.step_order.next_dispatch(),
@@ -965,11 +968,10 @@ async fn assert_keyed_read_database_wait_expires(
             .await
             .is_err()
     );
-    let (frame, resume) =
-        tokio::time::timeout_at(deadline + timer_tick_slack, waits.next_with_step())
-            .await
-            .expect("the read must resume when its deadline expires even if the store never opens");
-    call.admit_with_step_and_database_wait(frame, resume, &mut waits);
+    let ready = tokio::time::timeout_at(deadline + timer_tick_slack, waits.next_with_step())
+        .await
+        .expect("the read must resume when its deadline expires even if the store never opens");
+    call.admit_with_step_and_database_wait(ready.frame, ready.step_resume, &mut waits);
     assert!(waits.is_empty(), "an expired wait must not park again");
 
     let reply = next_frame(&mut call.replies).await;

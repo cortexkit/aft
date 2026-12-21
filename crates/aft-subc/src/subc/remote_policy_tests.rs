@@ -727,7 +727,7 @@ async fn failed_policy_store_frame_read_fails_closed_after_off_loop_wait() {
     // refusal must not hide a blocking read that incorrectly returned false.
     assert_eq!(
         decoded.confinement.as_ref().map(|read| &read.read),
-        Some(&Err(policy_unavailable()))
+        Some(&Err(policy_unavailable_error()))
     );
     assert_eq!(
         admit_confined_on_frame_loop(&ctx, &route, "read", decoded.confinement.as_ref())
@@ -769,7 +769,7 @@ async fn opening_policy_store_past_wait_budget_fails_closed() {
         .await
         .unwrap();
     holder.join().unwrap();
-    assert_eq!(read, Err(policy_unavailable()));
+    assert_eq!(read, Err(policy_unavailable_error()));
 
     let decoded = waits
         .read_confinement(expired, &routes, &executor)
@@ -777,7 +777,7 @@ async fn opening_policy_store_past_wait_budget_fails_closed() {
         .expect("the opening wait already exhausted the read budget");
     assert_eq!(
         decoded.confinement.as_ref().map(|read| &read.read),
-        Some(&Err(policy_unavailable()))
+        Some(&Err(policy_unavailable_error()))
     );
     assert_eq!(
         admit_confined_on_frame_loop(&ctx, &route, "grep", decoded.confinement.as_ref())

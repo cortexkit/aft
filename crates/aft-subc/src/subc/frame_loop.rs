@@ -734,7 +734,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 tokio::select! {
                     frame = reader_rx.recv() => (frame, false, false, None, None),
                     frame = run_scopes.next_ready(&mut run_ready_rx) => (frame.map(Ok), false, false, None, None),
-                    (frame, resume) = database_waits.next_with_step(), if !database_waits.is_empty() => (Some(Ok(frame)), true, false, None, resume),
+                    ready = database_waits.next_with_step(), if !database_waits.is_empty() => (Some(Ok(ready.frame)), true, ready.ledger_waited, None, ready.step_resume),
                     frame = ledger_ready_rx.recv() => (frame.map(Ok), true, true, None, None),
                     (frame, view) = settings_waits.next(), if settings_waits.waiting() => (Some(Ok(frame)), false, false, Some(view), None),
                     ready = step_order.next_dispatch() => (Some(Ok(ready.frame)), false, false, None, Some(ready.resume)),
@@ -1203,17 +1203,14 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                 Err(decoded) => decoded,
                             }
                         } else {decoded};
-                        let parsed_body = decoded.parsed_body.into_inner();
-                        let confinement = decoded.confinement;
-                        let frame = decoded.frame;
-                        let phase_trace = decoded.phase_trace;
-                        if ledger_waited && !ledger_edge.has_waiting(&frame) {
+                        if ledger_waited && !ledger_edge.has_waiting(&decoded.frame) {
                             continue;
                         }
-                        if ledger_waited && ledger_edge.is_withdrawn(&frame) {
+                        if ledger_waited && ledger_edge.is_withdrawn(&decoded.frame) {
+                            let frame = &decoded.frame;
                             // tool.withdraw settled this held call before its
                             // question was filed: end it without asking.
-                            ledger_edge.finish_waiting(&frame);
+                            ledger_edge.finish_waiting(frame);
                             match ledger_edge.withdrawn_frame(route, frame.header.corr,
                                 frame.header.ver, frame.header.flags) {
                                  Some(Ok(withdrawn)) if routes.contains_key(&route) => {
@@ -1227,6 +1224,19 @@ pub(super) async fn run_module_loop_with_task_scopes(
                             }
                             continue;
                         }
+                        let decoded = if ledger_waited {
+                            match (routes_for_call.get(&route), ledger_edge.waiting_cancel_signal(&decoded.frame)) {
+                                (Some(identity), Some(cancel)) => match database_waits.refresh_ledger_confinement(decoded, identity, &executor, cancel) {
+                                    Ok(()) => continue,
+                                    Err(decoded) => decoded,
+                                },
+                                _ => decoded,
+                            }
+                        } else { decoded };
+                        let parsed_body = decoded.parsed_body.into_inner();
+                        let confinement = decoded.confinement;
+                        let frame = decoded.frame;
+                        let phase_trace = decoded.phase_trace;
                         if ledger_waited && ledger_edge.finish_waiting(&frame) {
                             let cancelled = match build_error_frame(frame.header.ver,
                                 route.channel, route.epoch, frame.header.corr,
