@@ -1,8 +1,9 @@
 //! Logical undo-store access; never copy the path-hashed storage directories.
 
 use super::*;
+use crate::agent_data::copy_session::paths::CopyPath;
 use crate::agent_data::copy_session::plan::UndoRecord;
-use crate::agent_data::registry::ExportPaths;
+use crate::agent_data::registry::{ExportPaths, PathDrop};
 use crate::agent_data::{
     DropCounts, ExpectedState, FileRecord, ImportedGuard, ProjectRegistry, SnapshotGroup,
 };
@@ -42,18 +43,18 @@ impl BackupStore {
             .map_err(|error| error.to_string())?;
         let owned = self.read_portable_undo_locked(session, keys)?;
         drop(locks);
-        Self::export_owned_undo(owned, registry, drops)
+        Self::export_owned_undo(owned, |path| registry.export(path), drops)
     }
 
-    pub(crate) fn export_portable_undo_locked(
+    pub(crate) fn read_copy_undo_locked(
         &mut self,
         session: &str,
         keys: Vec<PathBuf>,
-        registry: &mut ExportPaths<'_>,
+        capture_path: impl FnMut(&Path) -> Result<Result<CopyPath, PathDrop>, String>,
         drops: &mut DropCounts,
-    ) -> Result<Vec<SnapshotGroup>, String> {
+    ) -> Result<Vec<SnapshotGroup<CopyPath>>, String> {
         let owned = self.read_portable_undo_locked(session, keys)?;
-        Self::export_owned_undo(owned, registry, drops)
+        Self::export_owned_undo(owned, capture_path, drops)
     }
 
     fn read_portable_undo_locked(
@@ -99,11 +100,11 @@ impl BackupStore {
         Ok(groups)
     }
 
-    fn export_owned_undo(
+    fn export_owned_undo<P>(
         groups: OwnedUndo,
-        registry: &mut ExportPaths<'_>,
+        mut capture_path: impl FnMut(&Path) -> Result<Result<P, PathDrop>, String>,
         drops: &mut DropCounts,
-    ) -> Result<Vec<SnapshotGroup>, String> {
+    ) -> Result<Vec<SnapshotGroup<P>>, String> {
         let mut portable = Vec::new();
         for (id, entries) in groups {
             let count = entries.len() as u64;
@@ -126,7 +127,7 @@ impl BackupStore {
                         break;
                     }
                 };
-                let key = match registry.export(&path)? {
+                let key = match capture_path(&path)? {
                     Ok(key) => key,
                     Err(drop) => {
                         reason = Some(drop.reason());
@@ -254,7 +255,7 @@ impl BackupStore {
                     timestamp: entry.timestamp,
                     mode: entry.mode,
                     before: before.as_deref(),
-                    portable_path: &guard.path,
+                    history_path: &guard.path,
                     expected: &guard.expected,
                 }
                 .digest()?;
@@ -379,10 +380,10 @@ impl BackupStore {
         self.install_portable_undo_inner(session, groups, None)
     }
 
-    pub(crate) fn install_portable_undo_inner(
+    pub(crate) fn install_portable_undo_inner<P: Clone + Into<CopyPath>>(
         &mut self,
         session: &str,
-        groups: &[(SnapshotGroup, Vec<PathBuf>)],
+        groups: &[(SnapshotGroup<P>, Vec<PathBuf>)],
         fence: Option<&CopyBackupFence>,
     ) -> Result<(), String> {
         let mut stacks: HashMap<PathBuf, Vec<BackupEntry>> = HashMap::new();
@@ -396,7 +397,7 @@ impl BackupStore {
             for (file, path) in files.iter().zip(paths) {
                 refuse_storage_path(path).map_err(|error| error.to_string())?;
                 let guard = ImportedGuard {
-                    path: file.path.clone(),
+                    path: file.path.clone().into(),
                     expected: file.expected.clone(),
                 };
                 let post_state = match &file.expected {

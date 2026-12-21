@@ -65,7 +65,7 @@ pub(super) fn set(node: &mut Map<String, Value>, path: &str) {
         }
         "approvals.card_check" => {
             let tap = "AFT's approval cards need a tap";
-            let tap_and_check = "Cards need a tap and a check that it's you";
+            let tap_and_check = "Cards need you to verify it's you";
             (
                 Some(json!(["tap", "tap_and_check"])),
                 [

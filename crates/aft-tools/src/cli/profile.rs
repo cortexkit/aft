@@ -2838,11 +2838,45 @@ pub fn render_memory_census_human(value: &serde_json::Value) -> String {
     .unwrap();
     writeln!(
         &mut output,
-        "total attributed: {} MB; unattributed: {} MB",
+        "total attributed: {} MB; unattributed: {}; unattributed in use: {}",
         mb(process["total_attributed_bytes"].as_u64().unwrap_or(0)),
-        mb_signed(process["unattributed_bytes"].as_i64().unwrap_or(0))
+        census_signed_bytes(&process["unattributed_bytes"]),
+        census_signed_bytes(&process["unattributed_in_use_bytes"]),
     )
     .unwrap();
+    for (allocator, fields) in [
+        (
+            "malloc_default_zone",
+            &[
+                ("blocks_in_use", false),
+                ("size_in_use", true),
+                ("size_allocated", true),
+            ][..],
+        ),
+        ("jemalloc", &[("allocated", true), ("resident", true)][..]),
+    ] {
+        let Some(sample) = process.get(allocator) else {
+            continue;
+        };
+        write!(&mut output, "{allocator}:").unwrap();
+        if let Some(reason) = sample["reason"].as_str() {
+            write!(&mut output, " unavailable ({reason})").unwrap();
+        }
+        for &(name, is_bytes) in fields {
+            if let Some(value) = sample[name].as_u64() {
+                let display = if is_bytes {
+                    format!("{} MB", mb(value))
+                } else {
+                    value.to_string()
+                };
+                write!(&mut output, " {name}={display}").unwrap();
+            }
+        }
+        if let Some(age) = sample["age_ms"].as_u64() {
+            write!(&mut output, " age={age} ms").unwrap();
+        }
+        writeln!(&mut output).unwrap();
+    }
     if let Some(io) = value
         .get("process_io")
         .or_else(|| value.get("process").and_then(|p| p.get("process_io")))
@@ -2870,6 +2904,41 @@ pub fn render_memory_census_human(value: &serde_json::Value) -> String {
             .unwrap();
         } else {
             writeln!(&mut output, "process io: unavailable").unwrap();
+        }
+    }
+    if let Some(owners) = value["owners"].as_object() {
+        writeln!(
+            &mut output,
+            "\nOwner estimates (partial; not added to attributed bytes):"
+        )
+        .unwrap();
+        for (name, sample) in owners {
+            let Some(sample) = sample.as_object() else {
+                continue;
+            };
+            write!(&mut output, "  {name}:").unwrap();
+            if sample.get("status").and_then(serde_json::Value::as_str) == Some("busy") {
+                writeln!(&mut output, " skipped (busy)").unwrap();
+                continue;
+            }
+            for (field, value) in sample {
+                if let Some(value) = value.as_u64() {
+                    // Report exact small counters rather than rounding metadata to 0.0 MB.
+                    write!(&mut output, " {field}={value}").unwrap();
+                }
+            }
+            writeln!(&mut output).unwrap();
+        }
+        for field in ["skipped", "not_estimated"] {
+            if let Some(items) = owners.get(field).and_then(serde_json::Value::as_array) {
+                if !items.is_empty() {
+                    let items = items
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .collect::<Vec<_>>();
+                    writeln!(&mut output, "  {field}: {}", items.join(", ")).unwrap();
+                }
+            }
         }
     }
     writeln!(&mut output, "\nroot (short: basename, worktree pool ids kept) | bound | idle | search semantic symbols callgraph inspect | attributed | evictable | evicts in | lsp").unwrap();
@@ -2923,6 +2992,13 @@ fn gb(bytes: u64) -> String {
 }
 fn mb_signed(bytes: i64) -> String {
     format!("{:.1}", bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn census_signed_bytes(value: &serde_json::Value) -> String {
+    value.as_i64().map_or_else(
+        || "unavailable".into(),
+        |bytes| format!("{} MB", mb_signed(bytes)),
+    )
 }
 
 fn print_human(report: &ProfileReport) {
@@ -3177,7 +3253,7 @@ mod tests {
                 "allocator_slack_bytes": 20 * 1024 * 1024,
                 "sqlite_bytes": 5 * 1024 * 1024,
                 "total_attributed_bytes": 50 * 1024 * 1024,
-                "unattributed_bytes": 30 * 1024 * 1024,
+                "unattributed_bytes": 50 * 1024 * 1024,
             },
             "process_io": {
                 "available": true,
@@ -3189,9 +3265,35 @@ mod tests {
             "roots": {}
         });
         let rendered = render_memory_census_human(&value);
+        assert!(rendered.contains(
+            "total attributed: 50.0 MB; unattributed: 50.0 MB; unattributed in use: unavailable\n"
+        ));
         assert!(rendered.contains("address-space slack (not resident memory; includes free pages already returned to the OS): 20.0 MB\n"));
         assert!(rendered
             .contains("process io: read 1.0 GB, written 2.0 GB (logical 3.0 GB) since spawn\n"));
+    }
+
+    #[test]
+    fn render_memory_census_human_includes_allocator_and_owner_samples() {
+        let value = serde_json::json!({
+            "process": {
+                "unattributed_in_use_bytes": -1048576,
+                "malloc_default_zone": {"status": "unavailable", "reason": "unsupported", "age_ms": null},
+                "jemalloc": {"status": "measured", "allocated": 1048576, "resident": 2097152, "age_ms": 4},
+            },
+            "owners": {
+                "complete": false, "not_estimated": ["step_order"], "skipped": ["step_order"],
+                "step_order": {"status": "busy", "estimated_bytes": null},
+                "route_order": {"status": "ready", "queued_frame_bytes": 32},
+            },
+        });
+        let rendered = render_memory_census_human(&value);
+        assert!(rendered.contains("unattributed in use: -1.0 MB"));
+        assert!(rendered.contains("malloc_default_zone: unavailable (unsupported)"));
+        assert!(rendered.contains("jemalloc: allocated=1.0 MB resident=2.0 MB age=4 ms"));
+        assert!(rendered.contains("step_order: skipped (busy)"));
+        assert!(rendered.contains("route_order: queued_frame_bytes=32"));
+        assert!(rendered.contains("not_estimated: step_order"));
     }
 
     #[test]

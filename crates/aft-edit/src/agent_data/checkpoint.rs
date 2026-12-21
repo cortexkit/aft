@@ -1,8 +1,9 @@
 //! Checkpoints carry their historical bytes and a separate cut-time baseline.
 
 use super::*;
+use crate::agent_data::copy_session::paths::CopyPath;
 use crate::agent_data::copy_session::plan::{checkpoint_file_id, CheckpointPlan};
-use crate::agent_data::registry::ExportPaths;
+use crate::agent_data::registry::{ExportPaths, PathDrop};
 use crate::agent_data::{
     DropCounts, ExpectedState, FileRecord, ImportedGuard, ProjectRegistry, SnapshotGroup,
 };
@@ -195,16 +196,21 @@ impl CheckpointStore {
         drops: &mut DropCounts,
     ) -> Result<Vec<SnapshotGroup>, String> {
         self.hydrate_bounded(session)?;
-        self.export_hydrated_portable_checkpoints(session, registry, drops, ExpectedState::capture)
+        self.collect_hydrated_checkpoints(
+            session,
+            |path| registry.export(path),
+            drops,
+            ExpectedState::capture,
+        )
     }
 
-    pub(crate) fn export_hydrated_portable_checkpoints(
+    pub(crate) fn collect_hydrated_checkpoints<P>(
         &self,
         session: &str,
-        registry: &mut ExportPaths<'_>,
+        mut capture_path: impl FnMut(&Path) -> Result<Result<P, PathDrop>, String>,
         drops: &mut DropCounts,
         capture_guard: impl Fn(&Path) -> Result<ExpectedState, String>,
-    ) -> Result<Vec<SnapshotGroup>, String> {
+    ) -> Result<Vec<SnapshotGroup<P>>, String> {
         let mut groups = Vec::new();
         let mut bytes = 0u64;
         let mut entries = 0usize;
@@ -241,7 +247,7 @@ impl CheckpointStore {
                             break;
                         }
                     };
-                    let key = match registry.export(path)? {
+                    let key = match capture_path(path)? {
                         Ok(key) => key,
                         Err(drop) => {
                             reason = Some(drop.reason());
@@ -288,10 +294,10 @@ impl CheckpointStore {
         self.install_portable_checkpoints_locked(session, groups, false)
     }
 
-    pub(crate) fn install_portable_checkpoints_locked(
+    pub(crate) fn install_portable_checkpoints_locked<P: Clone + Into<CopyPath>>(
         &mut self,
         session: &str,
-        groups: &[(SnapshotGroup, Vec<PathBuf>)],
+        groups: &[(SnapshotGroup<P>, Vec<PathBuf>)],
         preserve_verified: bool,
     ) -> Result<(), String> {
         let mut imported = HashMap::new();
@@ -329,7 +335,7 @@ impl CheckpointStore {
                 imported_guards.insert(
                     path.clone(),
                     ImportedGuard {
-                        path: file.path.clone(),
+                        path: file.path.clone().into(),
                         expected: file.expected.clone(),
                     },
                 );

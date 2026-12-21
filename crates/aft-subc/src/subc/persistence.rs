@@ -7,7 +7,6 @@ pub(super) mod timing;
 /// How long a call may wait for its root's persistence before it is admitted
 /// anyway and answered by its ordinary refusal path.
 pub(super) const WAIT_BUDGET: Duration = Duration::from_secs(10);
-const KEYED_OPEN_BUDGET: Duration = Duration::from_secs(3);
 const MAX_WAITERS: usize = 256;
 const MAX_CONFINEMENT_READS: usize = 8;
 
@@ -65,8 +64,10 @@ fn carrier_precheck_failed(identity: &RouteIdentity, body: &Value) -> bool {
                 .is_err())
 }
 
+type Ready = (DecodedFrame, Option<step_order::Resume>);
+
 pub struct DatabaseWaits {
-    tasks: tokio::task::JoinSet<DecodedFrame>,
+    tasks: tokio::task::JoinSet<Ready>,
     pending: HashMap<(RouteChannel, u64), (tokio::task::AbortHandle, AdmissionWait)>,
     confinement_reads: Arc<tokio::sync::Semaphore>,
     launch_restores: Arc<tokio::sync::Semaphore>,
@@ -187,7 +188,7 @@ impl DatabaseWaits {
                 .codemode_policies
                 .get_or_insert_with(Default::default)
                 .owners = Some(owners);
-            decoded
+            (decoded, None)
         });
         if let Some((old, _)) = self.pending.insert(key, (handle, admission)) {
             old.abort();
@@ -275,7 +276,7 @@ impl DatabaseWaits {
                 .codemode_policies
                 .get_or_insert_with(Default::default)
                 .policies = Some(read);
-            decoded
+            (decoded, None)
         });
         if let Some((old, _)) = self.pending.insert(key, (handle, admission)) {
             old.abort();
@@ -333,7 +334,13 @@ impl DatabaseWaits {
         if ctx.launch_grants_materialized(&scope) {
             return Err(decoded);
         }
-        let deadline = wait_deadline(&decoded, body.get("deadline_ms").and_then(Value::as_u64));
+        // A keyed call may already have spent more than the default budget
+        // waiting for persistence. Restore grants within the same caller deadline.
+        let deadline = if tool_provider::keyed_route_frame(&decoded, routes) {
+            keyed_wait_deadline(&decoded)
+        } else {
+            wait_deadline(&decoded, body.get("deadline_ms").and_then(Value::as_u64))
+        };
         let admission = AdmissionWait::from_decoded(&decoded, name);
         let permit = self.launch_restores.clone().try_acquire_owned();
         if deadline <= Instant::now() || self.pending.len() >= MAX_WAITERS || permit.is_err() {
@@ -388,7 +395,7 @@ impl DatabaseWaits {
                 }
             });
             decoded.phase_trace.note_launch_restore_wait(restore_started.elapsed());
-            decoded
+            (decoded, None)
         });
         if let Some((old, _)) = self.pending.insert(key, (handle, admission)) {
             old.abort();
@@ -577,18 +584,25 @@ impl DatabaseWaits {
     pub(super) fn defer_keyed_call(
         &mut self,
         decoded: DecodedFrame,
+        step_resume: Option<step_order::Resume>,
         route: RouteChannel,
         ctx: &Arc<AppContext>,
         name: &str,
-        deadline_ms: Option<u64>,
     ) -> Result<(), DecodedFrame> {
-        let deadline = keyed_open_deadline(&decoded, wait_deadline(&decoded, deadline_ms));
+        let deadline = keyed_wait_deadline(&decoded);
         // A resumed request can still see an opening store. Do not park it
         // again once its original budget has elapsed.
         if tokio::time::Instant::from_std(deadline) <= tokio::time::Instant::now() {
             return Err(decoded);
         }
-        self.wait_with_deadline(decoded, route, ctx, name.to_owned(), deadline, true)
+        self.wait_with_deadline(
+            (decoded, step_resume),
+            route,
+            ctx,
+            name.to_owned(),
+            deadline,
+            true,
+        )
     }
 
     /// Read a scoped worker route's saved confinement on a blocking thread
@@ -676,13 +690,13 @@ impl DatabaseWaits {
             .and_then(Value::as_str)
             .unwrap_or("tool.call")
             .to_owned();
-        let deadline = wait_deadline(&decoded, body.get("deadline_ms").and_then(Value::as_u64));
-        let open_deadline = if opening && tool_provider::keyed_route_frame(&decoded, routes) {
-            keyed_open_deadline(&decoded, deadline)
+        let deadline_ms = body.get("deadline_ms").and_then(Value::as_u64);
+        let deadline = if opening && tool_provider::keyed_route_frame(&decoded, routes) {
+            keyed_wait_deadline(&decoded)
         } else {
-            deadline
+            wait_deadline(&decoded, deadline_ms)
         };
-        if open_deadline <= Instant::now() {
+        if deadline <= Instant::now() {
             decoded.confinement = Some(remote_policy::CarriedConfinement::unavailable());
             return Err(decoded);
         }
@@ -703,15 +717,15 @@ impl DatabaseWaits {
             // Read the saved policy only after the open; the ledger checks
             // database readiness separately before durable admission.
             if opening {
-                ctx.wait_for_database_open(open_deadline).await;
+                ctx.wait_for_database_open(deadline).await;
                 if ctx.database_runtime_initializing() {
                     decoded.confinement = Some(remote_policy::CarriedConfinement::unavailable());
-                    return decoded;
+                    return (decoded, None);
                 }
             }
             if deadline <= Instant::now() {
                 decoded.confinement = Some(remote_policy::CarriedConfinement::unavailable());
-                return decoded;
+                return (decoded, None);
             }
             let read = tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
@@ -737,7 +751,7 @@ impl DatabaseWaits {
             })
             .unwrap_or_else(remote_policy::CarriedConfinement::unavailable);
             decoded.confinement = Some(read);
-            decoded
+            (decoded, None)
         });
         if let Some((old, _)) = self.pending.insert(key, (handle, admission)) {
             old.abort();
@@ -772,12 +786,12 @@ impl DatabaseWaits {
             // another synchronous open wait on an executor worker.
             deadline = deadline.min(decoded.phase_trace.received_at() + Duration::from_secs(2));
         }
-        self.wait_with_deadline(decoded, route, ctx, name, deadline, any_command)
+        self.wait_with_deadline((decoded, None), route, ctx, name, deadline, any_command)
     }
 
     fn wait_with_deadline(
         &mut self,
-        mut decoded: DecodedFrame,
+        (mut decoded, step_resume): Ready,
         route: RouteChannel,
         ctx: &Arc<AppContext>,
         name: String,
@@ -821,7 +835,7 @@ impl DatabaseWaits {
                     }
                 }
             }
-            decoded
+            (decoded, step_resume)
         });
         if let Some((old, _)) = self.pending.insert(key, (handle, admission)) {
             old.abort();
@@ -829,10 +843,15 @@ impl DatabaseWaits {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn next(&mut self) -> DecodedFrame {
+        self.next_with_step().await.0
+    }
+
+    pub(super) async fn next_with_step(&mut self) -> Ready {
         loop {
             match self.tasks.join_next_with_id().await {
-                Some(Ok((id, decoded))) => {
+                Some(Ok((id, (decoded, step_resume)))) => {
                     let key = (
                         route_key(decoded.frame.header.channel, decoded.frame.header.epoch),
                         decoded.frame.header.corr,
@@ -847,7 +866,7 @@ impl DatabaseWaits {
                         continue;
                     }
                     self.pending.remove(&key);
-                    return decoded;
+                    return (decoded, step_resume);
                 }
                 Some(Err(_)) => continue,
                 None => std::future::pending::<()>().await,
@@ -896,8 +915,22 @@ impl DatabaseWaits {
     }
 }
 
-fn keyed_open_deadline(decoded: &DecodedFrame, deadline: Instant) -> Instant {
-    deadline.min(decoded.phase_trace.received_at() + KEYED_OPEN_BUDGET)
+fn keyed_wait_deadline(decoded: &DecodedFrame) -> Instant {
+    // Anchor the caller's deadline at receipt so a resumed call cannot move
+    // the timeout by translating it with a fresh wall-clock sample.
+    let received_at = decoded.phase_trace.received_at();
+    let Some(unix_ms) = decoded
+        .body()
+        .ok()
+        .and_then(|body| body.get("deadline_ms"))
+        .and_then(Value::as_u64)
+    else {
+        return received_at + WAIT_BUDGET;
+    };
+    let remaining = unix_ms.saturating_sub(decoded.phase_trace.received_at_unix_ms());
+    received_at
+        .checked_add(Duration::from_millis(remaining))
+        .unwrap_or(received_at)
 }
 
 fn wait_deadline(decoded: &DecodedFrame, deadline_ms: Option<u64>) -> Instant {
@@ -920,6 +953,34 @@ fn wait_deadline(decoded: &DecodedFrame, deadline_ms: Option<u64>) -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn keyed_wait_deadline_stays_anchored_at_receipt() {
+        let received_at = tokio::time::Instant::now().into_std();
+        let receipt_unix_ms = 1_000_000;
+        let budget = Duration::from_secs(2);
+        let decoded = DecodedFrame {
+            parsed_body: Default::default(),
+            confinement: None,
+            launch_restore: None,
+            codemode_policies: None,
+            frame: Frame::build(
+                FrameType::Request,
+                control_flags(),
+                41,
+                1,
+                7,
+                serde_json::to_vec(&json!({"deadline_ms": receipt_unix_ms + 2_000})).unwrap(),
+            )
+            .unwrap(),
+            phase_trace: PhaseTrace::new_with_receipt_clock(received_at, receipt_unix_ms),
+        };
+        let deadline = received_at + budget;
+        assert_eq!(keyed_wait_deadline(&decoded), deadline);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert_eq!(keyed_wait_deadline(&decoded), deadline);
+        assert!(tokio::time::Instant::from_std(deadline) < tokio::time::Instant::now());
+    }
 
     #[tokio::test]
     async fn module_drain_counts_and_answers_database_admission_waits() {
@@ -1027,7 +1088,7 @@ mod tests {
         };
         let mut waits = DatabaseWaits::default();
         let admission = AdmissionWait::from_decoded(&decoded, "bash");
-        let old = waits.tasks.spawn(async move { decoded });
+        let old = waits.tasks.spawn(async move { (decoded, None) });
         tokio::task::yield_now().await;
         assert!(old.is_finished());
         let replacement = waits.tasks.spawn(std::future::pending());
@@ -1663,7 +1724,7 @@ mod tests {
             "read",
             "held-confinement",
             root.as_path(),
-            43,
+            (43, 1),
             2,
             phases,
             crate::logging::ToolCallCaller::Agent,

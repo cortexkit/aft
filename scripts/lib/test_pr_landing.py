@@ -132,6 +132,17 @@ if a[:2] == ['run', 'view']:
     answer({'jobs': [] if queue and s.get('queue_missing') else [{'name': 'Landing policy', 'status': 'completed',
                       'conclusion': 'failure' if s.get('failed_required') or (queue and s.get('queue_red')) else 'success'}]})
 if not a or a[0] != 'api': raise SystemExit('unhandled fake gh: '+str(a))
+if a[1].startswith('search/issues?'):
+    params = urllib.parse.parse_qs(a[1].split('?', 1)[1])
+    assert params == {'q': [f'{head()} repo:{repo} is:pr'], 'per_page': ['100']}, a
+    assert '--paginate' in a and '--slurp' in a, a
+    if s.get('commit_search_unavailable'): raise SystemExit('HTTP 503: PR search unavailable')
+    search_pages = s.get('commit_search_pages', [[(7, 'open')]])
+    total = sum(map(len, search_pages))
+    answer([{'total_count': total, 'incomplete_results': s.get('commit_search_incomplete', False),
+             'items': [{'number': number, 'state': state,
+                        'pull_request': {'url': f'https://api.github.com/repos/{repo}/pulls/{number}'}}
+                       for number, state in page]} for page in search_pages])
 endpoint = next((x for x in a[1:] if x.startswith('repos/')), '')
 if endpoint:
     assert endpoint == f'repos/{repo}' or endpoint.startswith(f'repos/{repo}/'), a
@@ -399,6 +410,16 @@ if endpoint.endswith('/rules/branches/'+urllib.parse.quote(s.get('pr_base', 'mai
     answer(s.get('branch_rules', []))
 if '/rules/branches/release%2F' in endpoint:
     answer(s.get('release_rules', []))
+if endpoint == 'repos/example/repo/pulls?state=open&per_page=100':
+    assert slurp and '--paginate' in a, a
+    if s.get('open_pulls_unavailable'): raise SystemExit('HTTP 503: open PRs unavailable')
+    pages = [[pr()]]
+    if s.get('other_open_pull_sha'):
+        other = pr()
+        other.update(number=42, head={'sha': s['other_open_pull_sha'], 'ref': 'other-branch',
+                                      'repo': {'full_name': 'another-fork/repo'}})
+        pages.append([other])
+    answer(pages)
 if '/pulls?' in endpoint:
     listed = [pr()] if s.get('exists') else []
     if s.get('abandoned') and 'state=all' in endpoint:
@@ -655,7 +676,12 @@ class FleetMergeTests(PRFixture):
             {"id": 12, "suite": 75, "conclusion": conclusion}],
             findings_run_88_fields={"pull_requests": [], "head_sha": self.git("rev-parse", "HEAD"),
                                     "head_repository": {"full_name": source_repo},
-                                    "head_branch": self.state["branch"], **run_fields})
+                                    "head_branch": self.state["branch"], "conclusion": conclusion, **run_fields})
+
+    def set_base_repo_fork_review(self, **state):
+        self.set_fork_findings("success", event="pull_request_review",
+                               head_repository={"full_name": "example/repo"})
+        self.write_state(**state)
 
     def test_findings_already_green_does_not_rerun(self):
         self.set_findings(findings_conclusion="success")
@@ -789,6 +815,60 @@ class FleetMergeTests(PRFixture):
         result = self.merge()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.merges()), 1)
+        self.assertFalse(any("/rerun" in " ".join(call["args"]) for call in self.calls()))
+
+    def test_findings_review_event_fork_base_repo_unique_sha_merges(self):
+        self.set_base_repo_fork_review(other_open_pull_sha="f" * 40)
+        result = self.merge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.merges()), 1)
+        self.assertFalse(any("/rerun" in " ".join(call["args"]) for call in self.calls()))
+
+    def test_findings_review_event_fork_base_repo_closed_pr_sharing_sha_refuses(self):
+        self.set_base_repo_fork_review(commit_search_pages=[[(7, "open")], [(42, "closed")]])
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pull_request_review run (id 88) that can't be tied to PR #7", result.stderr)
+        self.assertIn("pull_request_target run (id 87)", result.stderr)
+        self.assertEqual(self.merges(), [])
+        self.assertFalse(any("/rerun" in " ".join(call["args"]) for call in self.calls()))
+
+    def test_findings_review_event_fork_base_repo_empty_search_refuses_with_retry(self):
+        self.set_base_repo_fork_review(commit_search_pages=[[]])
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("search returned no pull requests; retry in a few minutes", result.stderr)
+        self.assertEqual(self.merges(), [])
+        self.assertFalse(any("/rerun" in " ".join(call["args"]) for call in self.calls()))
+
+    def test_findings_review_event_fork_base_repo_search_error_refuses_with_retry(self):
+        for unavailable in (True, False):
+            with self.subTest(unavailable=unavailable):
+                self.set_base_repo_fork_review(commit_search_unavailable=unavailable,
+                                               commit_search_incomplete=not unavailable)
+                result = self.merge()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("GitHub pull request search for commit", result.stderr)
+                self.assertIn("retry in a few minutes", result.stderr)
+                self.assertEqual(self.merges(), [])
+                self.assertFalse(any("/rerun" in " ".join(call["args"]) for call in self.calls()))
+
+    def test_findings_review_event_fork_base_repo_shared_sha_refuses(self):
+        self.set_base_repo_fork_review(other_open_pull_sha=self.git("rev-parse", "HEAD"))
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pull_request_review run (id 88) that can't be tied to PR #7", result.stderr)
+        self.assertIn("pull_request_target run (id 87)", result.stderr)
+        self.assertEqual(self.merges(), [])
+        self.assertFalse(any("/rerun" in " ".join(call["args"]) for call in self.calls()))
+
+    def test_findings_review_event_fork_base_repo_lookup_error_refuses(self):
+        self.set_base_repo_fork_review(open_pulls_unavailable=True)
+        result = self.merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pull_request_review run (id 88) that can't be tied to PR #7", result.stderr)
+        self.assertIn("pull_request_target run (id 87)", result.stderr)
+        self.assertEqual(self.merges(), [])
         self.assertFalse(any("/rerun" in " ".join(call["args"]) for call in self.calls()))
 
     def test_findings_review_event_fork_unproven_refuses_with_rerun_hint(self):

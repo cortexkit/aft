@@ -47,7 +47,11 @@ use build_report::{BuildCause, ColdBuildLog};
 use conversion::{extract_recorded, parse_record, staged_failure, warn_conversion_failure};
 use staged_records::StagedKind;
 
+mod build_admission;
+pub(super) use build_admission::COLD_BUILD_CAP;
 mod build_report;
+#[cfg(test)]
+mod cold_build_probe;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod composed_checks;
@@ -535,26 +539,6 @@ impl GraphEngine {
                 dead_code: DeadCodeMemo::new(Arc::clone(&to.dead_code.memory_epoch)),
             },
         })
-    }
-
-    /// The bytes this engine holds, counted as the memory census counts an
-    /// engine's (see [`Checkout::memory`]): everything it reaches apart
-    /// from the publication it started from, which the census counts as
-    /// the checkout's.
-    fn census_bytes(&self) -> u64 {
-        use aft_store::heap::HeapBytes as _;
-        let seen = &mut aft_store::heap::Seen::new();
-        MemoryParts::default().published(&self.published, seen);
-        let (state, rest) = self.live.memory(seen);
-        let mut parts = MemoryParts::default();
-        parts.refreshed(&self.refreshed, seen);
-        let bytes = state
-            + rest
-            + self.applied.heap_bytes(seen)
-            + self.overlay.heap_bytes(seen)
-            + parts.shared
-            + parts.callgraph;
-        u64::try_from(bytes).unwrap_or(u64::MAX)
     }
 }
 
@@ -1313,31 +1297,6 @@ impl Checkout {
         self.build_reserved_as(measure, reservation, BuildCause::Build)
     }
 
-    fn build_reserved_as(
-        &self,
-        measure: bool,
-        reservation: BuildReservation,
-        cause: BuildCause,
-    ) -> Result<BuildReport, DataError> {
-        // A refresh already inside the engine finishes first. The reservation
-        // blocks new refreshes, so no decoded engine overlaps the cold scan.
-        let result = self.disk_write_attempt(WriteClass::Large, |attempt| {
-            if attempt.adopt_installed()? && !self.needs_build() {
-                return Ok(BuildReport {
-                    superseded: true,
-                    ..BuildReport::default()
-                });
-            }
-            self.clear_engine_for_build();
-            let _alloc_label =
-                crate::alloc_trace::scope(crate::alloc_trace::Label::INDEX_BUILD, Some(&self.root));
-            self.build_inner(measure, cause, attempt)
-        });
-        drop(reservation);
-        self.note_outcome("build", &result);
-        result
-    }
-
     fn clear_engine_for_build(&self) {
         let mut engine = self
             .engine
@@ -1396,6 +1355,8 @@ impl Checkout {
                 return Ok(report);
             }
         }
+        #[cfg(test)]
+        cold_build_probe::entered();
         let growth = ColdGrowth::start();
         if unpublished && self.planes.text {
             if !self.publish_text(&mut BuildReport::default(), attempt)? {
@@ -3356,6 +3317,7 @@ fn elapsed_ms(started: Instant) -> f64 {
 /// what each plane needs to answer from them. Immutable: its segments stay
 /// readable for as long as anything holds it.
 struct Published {
+    owner: super::owner_memory::LiveOwner,
     root: PathBuf,
     /// The family generation it was read from and its state's digest.
     identity: String,
@@ -3527,6 +3489,7 @@ impl Published {
         let path_texts = PathTextMemo::new(state.paths().len());
         graph.track_memory(Arc::clone(&memory_epoch));
         Ok(Self {
+            owner: Self::track_owner(&root, &identity, &segments, &sections),
             root,
             identity,
             state,
@@ -4903,6 +4866,7 @@ impl MemoryParts {
             dead_code,
             path_texts,
             _snapshot,
+            ..
         } = &**published;
         self.shared += aft_store::heap::COUNTS
             + std::mem::size_of::<Published>()

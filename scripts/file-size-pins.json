@@ -1,14 +1,14 @@
 {
   "crates/aft-shell/src/bash_background/remote_tests.rs": {
-    "lines": 8930,
+    "lines": 8924,
     "reason": "Split remote execution tests by scenario pending; AFT crate split lane."
   },
   "crates/aft/tests/integration/subc_bridge_test.rs": {
-    "lines": 15159,
+    "lines": 14959,
     "reason": "Split bridge integration tests by tool family pending; AFT crate split lane."
   },
   "crates/aft-engine/src/context.rs": {
-    "lines": 9518,
+    "lines": 9488,
     "reason": "Split workspace context responsibilities pending; AFT crate split lane."
   },
   "crates/aft-inspect/src/lsp/manager.rs": {
@@ -48,11 +48,11 @@
     "reason": "Split backup storage and recovery pending; AFT crate split lane."
   },
   "crates/aft-index/src/data_layer/checkout.rs": {
-    "lines": 5640,
+    "lines": 5604,
     "reason": "Split checkout lifecycle and storage pending; AFT crate split lane."
   },
   "crates/aft-shell/src/bash_background/remote.rs": {
-    "lines": 5311,
+    "lines": 5254,
     "reason": "Split remote job transport and lifecycle pending; AFT crate split lane."
   },
   "crates/aft-parse/src/callgraph_store/mod.rs": {

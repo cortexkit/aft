@@ -273,6 +273,7 @@ fn write_layout<S: Serializer>(layout: &Option<Layout>, ser: S) -> Result<S::Ok,
 pub struct CacheValidator {
     paths: CachePaths,
     digests: Arc<DigestCache>,
+    smoke_timeout: Duration,
 }
 
 impl CacheValidator {
@@ -280,6 +281,7 @@ impl CacheValidator {
         Self {
             paths,
             digests: Arc::new(DigestCache::default()),
+            smoke_timeout: SMOKE_TIMEOUT,
         }
     }
 
@@ -491,7 +493,10 @@ impl CacheValidator {
                 .as_ref()
                 .is_some_and(|smoke| smoke.binary_sha256 == sha256);
         if !certified {
-            let Some(verdict) = smoke_github_binary(github, &binary, &cancelled).await? else {
+            let Some(verdict) =
+                smoke_github_binary_with_timeout(github, &binary, &cancelled, self.smoke_timeout)
+                    .await?
+            else {
                 return reject("cached binary failed runtime smoke check");
             };
             match self.hash(lock, binary, cancelled.clone()).await {
@@ -605,8 +610,17 @@ pub async fn smoke_github_binary(
     binary: &Path,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<Option<SmokeVerdict>> {
+    smoke_github_binary_with_timeout(spec, binary, cancelled, SMOKE_TIMEOUT).await
+}
+
+async fn smoke_github_binary_with_timeout(
+    spec: GithubSpec,
+    binary: &Path,
+    cancelled: impl Fn() -> bool,
+    timeout: Duration,
+) -> io::Result<Option<SmokeVerdict>> {
     check_cancel(&cancelled)?;
-    let deadline = time::sleep(SMOKE_TIMEOUT);
+    let deadline = time::sleep(timeout);
     tokio::pin!(deadline);
     let path = binary.to_owned();
     let spawn = tokio::task::spawn_blocking(move || {
@@ -659,3 +673,7 @@ pub async fn smoke_github_binary(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "validate_tests.rs"]
+mod tests;

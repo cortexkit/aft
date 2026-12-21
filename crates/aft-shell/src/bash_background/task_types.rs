@@ -74,7 +74,7 @@ pub struct BgTask {
     /// Launch-only projection, published while state is locked but read without
     /// that lock. Reply deadlines must not confuse a queued state read with a
     /// runner that has not accepted the job.
-    pub(super) runon_launch_state: Mutex<Option<RunonLaunchState>>,
+    pub(super) runon_launch_state: Mutex<Option<CachedRunonLaunchState>>,
     /// A remote worker thread is running for this task. At most one may run
     /// per task: `start_remote_worker` claims this flag before spawning one,
     /// and the worker clears it as its last step.
@@ -189,8 +189,9 @@ pub(super) struct TerminalNotification {
 pub struct BgTaskState {
     pub(super) awaited_runtime: awaited_work::Runtime,
     pub(crate) metadata: PersistedTask,
-    /// Only the latest pre-acceptance line, never written to task metadata.
-    pub(crate) remote_admission_note: Option<String>,
+    pub(super) display_text_cache: std::cell::RefCell<Option<Box<CachedTaskDisplayText>>>,
+    /// Latest pre-acceptance progress. Only queue timing is saved in metadata.
+    pub(crate) remote_admission_progress: Option<remote::RemoteAdmissionProgress>,
     /// The path stays in persisted metadata until this worker result succeeds,
     /// so a crash or a full queue leaves enough information for the stale sweep.
     pub(super) temp_cleanup: Option<crossbeam_channel::Receiver<std::io::Result<()>>>,
@@ -251,4 +252,10 @@ pub struct BgTaskState {
     /// PTY timeout intent, a known memory stop, or a piped kill's committed
     /// outcome after observing no natural marker before the signal decision.
     pub(crate) pending_terminal_override: Option<BgTaskStatus>,
+}
+
+pub(super) struct CachedTaskDisplayText {
+    pub(super) secret_generation: Option<u64>,
+    pub(super) ticket_digest: Option<String>,
+    pub(super) text: (Option<String>, Option<String>),
 }

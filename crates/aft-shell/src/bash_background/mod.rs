@@ -80,6 +80,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub use gc_memo::{persisted_gc_health, PersistedGcFailure, PersistedGcHealth, PersistedGcSummary};
+pub use registry::registry_owner_memory;
 pub use registry::{BgCompletion, BgTaskHealthCounts, BgTaskRegistry, WatchdogPassCause};
 
 #[cfg(all(test, unix))]
@@ -100,6 +101,7 @@ pub struct SpawnReceipt {
     state: std::sync::Mutex<SpawnReceiptState>,
     deadline: std::time::Instant,
     reply_clock: crate::blocking_wait::ReplyBudget,
+    log_route: Option<(u16, u32, u64)>,
     startup_steps: std::sync::Mutex<StartupSteps>,
     // Sample successful profile helper spawns without taking either receipt lock.
     #[cfg(unix)]
@@ -326,6 +328,13 @@ impl SpawnReceipt {
         self
     }
 
+    /// Correlate the local spawn log with the provider's tool call, not its arguments.
+    #[doc(hidden)]
+    pub fn with_log_route(mut self, channel: u16, epoch: u32, corr: u64) -> Self {
+        self.log_route = Some((channel, epoch, corr));
+        self
+    }
+
     #[doc(hidden)]
     pub fn bind_changed_files_deadline(
         &self,
@@ -354,6 +363,7 @@ impl SpawnReceipt {
             changed_files_deadline: std::sync::OnceLock::new(),
             deadline,
             reply_clock: crate::blocking_wait::ReplyBudget::new(startup_started_at, None),
+            log_route: None,
             startup_steps: std::sync::Mutex::new(StartupSteps::new(startup_started_at)),
             #[cfg(unix)]
             profile_git_helpers: std::sync::atomic::AtomicUsize::new(0),
@@ -538,6 +548,11 @@ pub fn with_spawn_receipt<T>(receipt: std::sync::Arc<SpawnReceipt>, run: impl Fn
     let _restore = Restore(previous);
     run()
 }
+
+fn spawn_log_route() -> Option<(u16, u32, u64)> {
+    CURRENT_SPAWN_RECEIPT.with(|slot| slot.borrow().as_ref()?.log_route)
+}
+
 #[doc(hidden)]
 pub fn changed_files_deadline_for_spawn() -> Option<crate::bash_changed_files::SharedCallDeadline> {
     CURRENT_SPAWN_RECEIPT.with(|slot| {

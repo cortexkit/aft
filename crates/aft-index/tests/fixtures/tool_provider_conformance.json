@@ -56,8 +56,6 @@
       "catalog_schema_digest_stable",
       "catalog_digest_only",
       "catalog_unknown_preset_refused",
-      "catalog_disabled_tool_absent",
-      "call_disabled_tool_refused_by_name",
       "terminal_frame_on_success",
       "terminal_frame_on_refusal",
       "terminal_frame_on_cancel",
@@ -84,13 +82,14 @@
       "crash_after_prepared_not_started",
       "crash_after_authorized_not_started",
       "tool_result_v1_valid",
-      "system_text_preset_optional_served"
+      "system_text_preset_optional_served",
+      "catalog_disabled_tool_absent",
+      "call_disabled_tool_refused_by_name"
     ],
     "inapplicable_cases": [
       "system_text_default_served"
     ],
     "capabilities": [
-      "disable_tool",
       "cancellation",
       "call_key",
       "schema_pin",
@@ -163,8 +162,6 @@
             "catalog_schema_digest_stable",
             "catalog_digest_only",
             "catalog_unknown_preset_refused",
-            "catalog_disabled_tool_absent",
-            "call_disabled_tool_refused_by_name",
             "terminal_frame_on_success",
             "call_step_accepted",
             "terminal_frame_on_refusal",
@@ -231,7 +228,9 @@
             "user_commands_flow_refused",
             "user_commands_accepted_late",
             "tool_result_held_reply_route_gating",
-            "system_text_preset_optional_served"
+            "system_text_preset_optional_served",
+            "catalog_disabled_tool_absent",
+            "call_disabled_tool_refused_by_name"
           ],
           "inapplicable_cases": [
             "system_text_default_served"
@@ -242,7 +241,6 @@
             "reply_custody_held_fixture",
             "reply_custody_pure_fixture",
             "reply_custody_refusal_fixture",
-            "disable_tool",
             "legacy_reply",
             "cancellation",
             "call_key",
@@ -287,8 +285,6 @@
             "catalog_schema_digest_stable",
             "catalog_digest_only",
             "catalog_unknown_preset_refused",
-            "catalog_disabled_tool_absent",
-            "call_disabled_tool_refused_by_name",
             "terminal_frame_on_success",
             "call_step_accepted",
             "terminal_frame_on_refusal",
@@ -355,7 +351,9 @@
             "late_results_ack",
             "crash_after_prepared_not_started",
             "crash_after_authorized_not_started",
-            "system_text_preset_optional_served"
+            "system_text_preset_optional_served",
+            "catalog_disabled_tool_absent",
+            "call_disabled_tool_refused_by_name"
           ],
           "inapplicable_cases": [
             "system_text_default_served"
@@ -366,7 +364,6 @@
             "reply_custody_held_fixture",
             "reply_custody_pure_fixture",
             "reply_custody_refusal_fixture",
-            "disable_tool",
             "legacy_reply",
             "cancellation",
             "call_key",
@@ -412,8 +409,6 @@
             "catalog_schema_digest_stable",
             "catalog_digest_only",
             "catalog_unknown_preset_refused",
-            "catalog_disabled_tool_absent",
-            "call_disabled_tool_refused_by_name",
             "terminal_frame_on_success",
             "call_step_accepted",
             "terminal_frame_on_refusal",
@@ -464,7 +459,9 @@
             "user_commands_flow_refused",
             "user_commands_accepted_late",
             "tool_result_held_reply_route_gating",
-            "system_text_preset_optional_served"
+            "system_text_preset_optional_served",
+            "catalog_disabled_tool_absent",
+            "call_disabled_tool_refused_by_name"
           ],
           "inapplicable_cases": [
             "held_release_accepted_single_result",
@@ -491,7 +488,6 @@
             "reply_custody_held_fixture",
             "reply_custody_pure_fixture",
             "reply_custody_refusal_fixture",
-            "disable_tool",
             "legacy_reply",
             "cancellation",
             "call_key",
@@ -536,8 +532,6 @@
             "catalog_schema_digest_stable",
             "catalog_digest_only",
             "catalog_unknown_preset_refused",
-            "catalog_disabled_tool_absent",
-            "call_disabled_tool_refused_by_name",
             "terminal_frame_on_success",
             "call_step_accepted",
             "terminal_frame_on_refusal",
@@ -588,7 +582,9 @@
             "late_results_ack",
             "crash_after_prepared_not_started",
             "crash_after_authorized_not_started",
-            "system_text_preset_optional_served"
+            "system_text_preset_optional_served",
+            "catalog_disabled_tool_absent",
+            "call_disabled_tool_refused_by_name"
           ],
           "inapplicable_cases": [
             "held_release_accepted_single_result",
@@ -615,7 +611,6 @@
             "reply_custody_held_fixture",
             "reply_custody_pure_fixture",
             "reply_custody_refusal_fixture",
-            "disable_tool",
             "legacy_reply",
             "cancellation",
             "call_key",
@@ -661,8 +656,6 @@
             "catalog_schema_digest_stable",
             "catalog_digest_only",
             "catalog_unknown_preset_refused",
-            "catalog_disabled_tool_absent",
-            "call_disabled_tool_refused_by_name",
             "terminal_frame_on_success",
             "call_step_accepted",
             "terminal_frame_on_refusal",
@@ -713,7 +706,9 @@
             "crash_after_prepared_not_started",
             "crash_after_authorized_not_started",
             "call_mode_matches_catalog",
-            "system_text_preset_optional_served"
+            "system_text_preset_optional_served",
+            "catalog_disabled_tool_absent",
+            "call_disabled_tool_refused_by_name"
           ],
           "inapplicable_cases": [
             "held_release_accepted_single_result",
@@ -740,7 +735,6 @@
             "reply_custody_held_fixture",
             "reply_custody_pure_fixture",
             "reply_custody_refusal_fixture",
-            "disable_tool",
             "legacy_reply",
             "call_key",
             "schema_pin",
@@ -778,8 +772,6 @@
             "catalog_schema_digest_stable",
             "catalog_digest_only",
             "catalog_unknown_preset_refused",
-            "catalog_disabled_tool_absent",
-            "call_disabled_tool_refused_by_name",
             "terminal_frame_on_success",
             "call_step_accepted",
             "terminal_frame_on_refusal",
@@ -830,7 +822,9 @@
             "crash_after_prepared_not_started",
             "crash_after_authorized_not_started",
             "call_mode_matches_catalog",
-            "system_text_preset_optional_served"
+            "system_text_preset_optional_served",
+            "catalog_disabled_tool_absent",
+            "call_disabled_tool_refused_by_name"
           ],
           "inapplicable_cases": [
             "held_release_accepted_single_result",
@@ -857,7 +851,6 @@
             "reply_custody_held_fixture",
             "reply_custody_pure_fixture",
             "reply_custody_refusal_fixture",
-            "disable_tool",
             "legacy_reply",
             "call_key",
             "schema_pin",

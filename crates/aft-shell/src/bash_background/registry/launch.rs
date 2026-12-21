@@ -79,8 +79,12 @@ pub(super) fn log_bash_spawn(task_id: &str, pid: u32, session: &str, root: &Path
             other => other,
         })
         .collect();
+    let route = super::super::spawn_log_route()
+        .map_or_else(String::new, |(channel, epoch, corr)| {
+            format!(" channel={channel} epoch={epoch} corr={corr}")
+        });
     let line = format!(
-        "bash spawned task={task_id} pid={pid} session={session} root={} cmd={command}",
+        "bash spawned task={task_id} pid={pid} session={session}{route} root={} cmd={command}",
         root.display()
     );
     crate::slog_info!("{line}");
@@ -748,7 +752,7 @@ impl BgTaskRegistry {
             remote_worker_running: AtomicBool::new(false),
             terminal_render: Mutex::new(()),
             state: Mutex::new(BgTaskState {
-                remote_admission_note: None,
+                remote_admission_progress: None,
                 temp_cleanup: None,
                 temp_cleanup_retry: Default::default(),
                 removed_temp_dir: None,
@@ -764,6 +768,7 @@ impl BgTaskRegistry {
                 root_reclaim_group_unowned: false,
                 kill_in_flight: false,
                 buffer: BgBuffer::registered(&paths, BgMode::Pipes),
+                display_text_cache: Default::default(),
                 terminal_output_cache: None,
                 terminal_output_revision: 0,
                 terminal_output_cache_bytes: 0,
@@ -1304,7 +1309,7 @@ impl BgTaskRegistry {
             remote_worker_running: AtomicBool::new(false),
             terminal_render: Mutex::new(()),
             state: Mutex::new(BgTaskState {
-                remote_admission_note: None,
+                remote_admission_progress: None,
                 temp_cleanup: None,
                 temp_cleanup_retry: Default::default(),
                 removed_temp_dir: None,
@@ -1320,6 +1325,7 @@ impl BgTaskRegistry {
                 root_reclaim_group_unowned: false,
                 kill_in_flight: false,
                 buffer: BgBuffer::registered(&paths, BgMode::Pty),
+                display_text_cache: Default::default(),
                 terminal_output_cache: None,
                 terminal_output_revision: 0,
                 terminal_output_cache_bytes: 0,

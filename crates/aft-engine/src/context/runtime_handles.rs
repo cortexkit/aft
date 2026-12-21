@@ -135,6 +135,14 @@ impl AppContext {
         }
         semantic_index.take();
         backup.release_memory();
+        let has_batch = embedding_model.is_some()
+            || refresh_events.is_some()
+            || refresh_requests.is_some()
+            || refresh_worker.is_some()
+            || data_checkout.is_some()
+            || !data_external.is_empty()
+            || !side_callgraphs.is_empty()
+            || data_children.has_slots();
         let released = (
             embedding_model.take(),
             refresh_events.take(),
@@ -159,9 +167,23 @@ impl AppContext {
             side_callgraphs,
         ));
         // Checkout, native session and worker teardown may block the frame loop.
+        let queued = aft_index::data_layer::owner_memory::track_detached_drop(
+            released
+                .4
+                .as_ref()
+                .map(|checkout| checkout.cached_owner_bytes()),
+        );
         let _ = std::thread::Builder::new()
             .name("aft-embedding-release".into())
-            .spawn(move || drop(released));
+            .spawn(move || {
+                drop(released);
+                drop(queued);
+                if has_batch {
+                    crate::memory::request_checkout_allocator_relief(
+                        crate::memory::CheckoutReliefSource::CheckoutTeardown,
+                    );
+                }
+            });
         drop((semantic_index, backup));
         self.inspect_manager.evict_idle_caches();
         self.reset_symbol_cache();

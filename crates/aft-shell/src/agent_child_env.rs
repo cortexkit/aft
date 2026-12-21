@@ -37,7 +37,6 @@ pub(crate) use host_path::ManagedPathEntry;
 
 pub const GIT_HOOKS_DIR_NAME: &str = "git-hooks";
 const ALFONSO_TEST_THREADS_FILE: &str = "alfonso-test-threads";
-const DEFAULT_WORKER_TEST_THREADS: u32 = 4;
 const MAX_WORKER_TEST_THREADS: u32 = 256;
 const NEXT_TEST_THREADS_ENV: &str = "NEXTEST_TEST_THREADS";
 const RUST_TEST_THREADS_ENV: &str = "RUST_TEST_THREADS";
@@ -100,8 +99,6 @@ const SUBC_IDENTITY_ENV_KEYS: [&str; 3] = [
 ];
 
 static WORKER_TEST_THREAD_LOGGED_WORKTREES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-static WORKER_TEST_THREAD_OVERSIZE_LOGGED_WORKTREES: OnceLock<Mutex<HashSet<PathBuf>>> =
-    OnceLock::new();
 
 #[derive(Debug, PartialEq, Eq)]
 enum WorkerTestThreadBudgetIssue {
@@ -131,10 +128,14 @@ fn inject_worker_test_threads_with(
         return;
     }
 
-    let (threads, issue) = worker_test_thread_budget(project_root);
-    if let Some(issue) = issue {
-        log_worker_test_thread_fallback_once(project_root, issue);
-    }
+    let threads = match worker_test_thread_budget(project_root) {
+        Ok(Some(threads)) => threads,
+        Ok(None) => return,
+        Err(issue) => {
+            log_worker_test_thread_skipped_once(project_root, issue);
+            return;
+        }
+    };
     let threads = threads.to_string();
     for name in missing {
         environment.insert(name.to_string(), threads.clone());
@@ -172,106 +173,89 @@ fn worker_test_thread_budget_path(project_root: &Path) -> Option<PathBuf> {
 
 /// Reject oversized budgets instead of letting a corrupt file overwhelm the
 /// shared machine; valid values are always between one and 256 threads.
-fn worker_test_thread_budget(project_root: &Path) -> (u32, Option<WorkerTestThreadBudgetIssue>) {
+fn worker_test_thread_budget(
+    project_root: &Path,
+) -> Result<Option<u32>, WorkerTestThreadBudgetIssue> {
     let Some(path) = worker_test_thread_budget_path(project_root) else {
-        return (
-            DEFAULT_WORKER_TEST_THREADS,
-            Some(WorkerTestThreadBudgetIssue::Invalid(
-                "worktree has no parent directory",
-            )),
-        );
+        return Err(WorkerTestThreadBudgetIssue::Invalid(
+            "worktree has no parent directory",
+        ));
     };
     let contents = match fs::read(&path) {
         Ok(contents) => contents,
-        Err(_) => {
-            return (
-                DEFAULT_WORKER_TEST_THREADS,
-                Some(WorkerTestThreadBudgetIssue::Invalid(
-                    "budget file is absent or unreadable",
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                _ => Err(WorkerTestThreadBudgetIssue::Invalid(
+                    "budget file is unreadable",
                 )),
-            )
+            };
+        }
+        Err(_) => {
+            return Err(WorkerTestThreadBudgetIssue::Invalid(
+                "budget file is unreadable",
+            ))
         }
     };
     let Ok(contents) = std::str::from_utf8(&contents) else {
-        return (
-            DEFAULT_WORKER_TEST_THREADS,
-            Some(WorkerTestThreadBudgetIssue::Invalid(
-                "budget file is not valid UTF-8",
-            )),
-        );
+        return Err(WorkerTestThreadBudgetIssue::Invalid(
+            "budget file is not valid UTF-8",
+        ));
     };
     let Some(digits) = contents.strip_suffix('\n') else {
-        return (
-            DEFAULT_WORKER_TEST_THREADS,
-            Some(WorkerTestThreadBudgetIssue::Invalid(
-                "budget file must contain a decimal integer and newline",
-            )),
-        );
+        return Err(WorkerTestThreadBudgetIssue::Invalid(
+            "budget file must contain a decimal integer and newline",
+        ));
     };
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return (
-            DEFAULT_WORKER_TEST_THREADS,
-            Some(WorkerTestThreadBudgetIssue::Invalid(
-                "budget file does not contain a positive decimal integer",
-            )),
-        );
+        return Err(WorkerTestThreadBudgetIssue::Invalid(
+            "budget file does not contain a positive decimal integer",
+        ));
     }
     let significant = digits.trim_start_matches('0');
     if significant.is_empty() {
-        return (
-            DEFAULT_WORKER_TEST_THREADS,
-            Some(WorkerTestThreadBudgetIssue::Invalid(
-                "budget file does not contain a positive decimal integer",
-            )),
-        );
+        return Err(WorkerTestThreadBudgetIssue::Invalid(
+            "budget file does not contain a positive decimal integer",
+        ));
     }
     if significant.len() > 3 || (significant.len() == 3 && significant > "256") {
-        return (
-            DEFAULT_WORKER_TEST_THREADS,
-            Some(WorkerTestThreadBudgetIssue::Oversized(digits.to_string())),
-        );
+        return Err(WorkerTestThreadBudgetIssue::Oversized(digits.to_string()));
     }
-    match significant.parse::<u32>() {
-        Ok(threads) => (threads, None),
-        Err(_) => (
-            DEFAULT_WORKER_TEST_THREADS,
-            Some(WorkerTestThreadBudgetIssue::Invalid(
-                "budget file does not contain a positive decimal integer",
-            )),
-        ),
-    }
+    significant.parse::<u32>().map(Some).map_err(|_| {
+        WorkerTestThreadBudgetIssue::Invalid(
+            "budget file does not contain a positive decimal integer",
+        )
+    })
 }
 
-fn log_worker_test_thread_fallback_once(worktree: &Path, issue: WorkerTestThreadBudgetIssue) {
-    match issue {
+fn log_worker_test_thread_skipped_once(worktree: &Path, issue: WorkerTestThreadBudgetIssue) {
+    with_worker_test_thread_log_once(worktree, || match issue {
         WorkerTestThreadBudgetIssue::Invalid(reason) => {
-            let logged = WORKER_TEST_THREAD_LOGGED_WORKTREES.get_or_init(Default::default);
-            let Ok(mut logged) = logged.lock() else {
-                return;
-            };
-            if logged.insert(worktree.to_path_buf()) {
-                log::debug!(
-                    "using {DEFAULT_WORKER_TEST_THREADS} test threads for worker bash in {}: {reason}",
-                    worktree.display()
-                );
-            }
+            log::debug!(
+                "skipping worker test thread budget for {}: {reason}",
+                worktree.display()
+            );
         }
         WorkerTestThreadBudgetIssue::Oversized(value) => {
-            let logged = WORKER_TEST_THREAD_OVERSIZE_LOGGED_WORKTREES.get_or_init(Default::default);
-            let Ok(mut logged) = logged.lock() else {
-                return;
-            };
-            if logged.insert(worktree.to_path_buf()) {
-                let path = worker_test_thread_budget_path(worktree)
-                    .unwrap_or_else(|| PathBuf::from(ALFONSO_TEST_THREADS_FILE));
-                log::warn!(
-                    "worker test thread budget file {} contains value {}; using {DEFAULT_WORKER_TEST_THREADS} threads for {} because budgets above {MAX_WORKER_TEST_THREADS} are invalid",
+            let path = worker_test_thread_budget_path(worktree)
+                .unwrap_or_else(|| PathBuf::from(ALFONSO_TEST_THREADS_FILE));
+            log::warn!(
+                    "worker test thread budget file {} contains value {}; skipping budget for {} because budgets above {MAX_WORKER_TEST_THREADS} are invalid",
                     path.display(),
                     value,
                     worktree.display()
                 );
-            }
         }
+    });
+}
+
+fn with_worker_test_thread_log_once(worktree: &Path, log: impl FnOnce()) {
+    let logged = WORKER_TEST_THREAD_LOGGED_WORKTREES.get_or_init(Default::default);
+    let Ok(mut logged) = logged.lock() else {
+        return;
+    };
+    if logged.insert(worktree.to_path_buf()) {
+        log();
     }
 }
 
@@ -2471,12 +2455,20 @@ mod tests {
     }
 
     #[test]
-    fn worker_thread_budget_defaults_invalid_and_oversized_files() {
+    fn worker_thread_budget_skips_absent_invalid_and_oversized_files() {
         let container = tempfile::tempdir().unwrap();
         let root = container.path().join("worktree");
         fs::create_dir(&root).unwrap();
 
-        assert_eq!(worker_test_thread_budget(&root).0, 4);
+        assert_eq!(worker_test_thread_budget(&root), Ok(None));
+        let mut environment = HashMap::new();
+        inject_worker_test_threads_with(&root, &mut environment, |_| false);
+        assert!(environment.is_empty());
+        assert!(!WORKER_TEST_THREAD_LOGGED_WORKTREES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .contains(&root));
         for contents in [
             b"\n".as_slice(),
             b"garbage\n",
@@ -2486,25 +2478,42 @@ mod tests {
             b"\xff\n",
         ] {
             test_thread_file(&root, Some(contents));
-            assert_eq!(worker_test_thread_budget(&root).0, 4, "{contents:?}");
+            assert!(
+                matches!(
+                    worker_test_thread_budget(&root),
+                    Err(WorkerTestThreadBudgetIssue::Invalid(_))
+                ),
+                "{contents:?}"
+            );
+            inject_worker_test_threads_with(&root, &mut environment, |_| false);
+            assert!(environment.is_empty());
         }
+        assert!(WORKER_TEST_THREAD_LOGGED_WORKTREES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .contains(&root));
+        let mut extra_logs = 0;
+        with_worker_test_thread_log_once(&root, || extra_logs += 1);
+        assert_eq!(extra_logs, 0);
         test_thread_file(&root, Some(b"9\n"));
-        assert_eq!(worker_test_thread_budget(&root), (9, None));
+        assert_eq!(worker_test_thread_budget(&root), Ok(Some(9)));
+        inject_worker_test_threads_with(&root, &mut environment, |_| false);
+        assert_eq!(environment[NEXT_TEST_THREADS_ENV], "9");
+        assert_eq!(environment[RUST_TEST_THREADS_ENV], "9");
         test_thread_file(&root, Some(b"256\n"));
-        assert_eq!(worker_test_thread_budget(&root), (256, None));
+        assert_eq!(worker_test_thread_budget(&root), Ok(Some(256)));
         test_thread_file(&root, Some(b"257\n"));
         assert_eq!(
             worker_test_thread_budget(&root),
-            (
-                DEFAULT_WORKER_TEST_THREADS,
-                Some(WorkerTestThreadBudgetIssue::Oversized("257".into()))
-            )
+            Err(WorkerTestThreadBudgetIssue::Oversized("257".into()))
         );
         test_thread_file(&root, Some(b"999999999999999999999999999999999\n"));
-        assert_eq!(
-            worker_test_thread_budget(&root).0,
-            DEFAULT_WORKER_TEST_THREADS
-        );
+        assert!(matches!(
+            worker_test_thread_budget(&root),
+            Err(WorkerTestThreadBudgetIssue::Oversized(_))
+        ));
 
         let path = root
             .parent()
@@ -2513,14 +2522,46 @@ mod tests {
             .join(ALFONSO_TEST_THREADS_FILE);
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
-        assert_eq!(
-            worker_test_thread_budget(&root).0,
-            DEFAULT_WORKER_TEST_THREADS
-        );
+        assert!(matches!(
+            worker_test_thread_budget(&root),
+            Err(WorkerTestThreadBudgetIssue::Invalid(_))
+        ));
     }
 
     #[test]
-    fn worker_thread_defaults_preserve_inherited_and_call_environment_values() {
+    fn worker_thread_oversized_budget_logs_once_without_injection() {
+        let container = tempfile::tempdir().unwrap();
+        let root = container.path().join("worktree");
+        fs::create_dir(&root).unwrap();
+        test_thread_file(&root, Some(b"257\n"));
+        let mut environment = HashMap::new();
+        for _ in 0..2 {
+            inject_worker_test_threads_with(&root, &mut environment, |_| false);
+            assert!(environment.is_empty());
+        }
+        let mut extra_logs = 0;
+        with_worker_test_thread_log_once(&root, || extra_logs += 1);
+        assert_eq!(extra_logs, 0);
+        assert!(WORKER_TEST_THREAD_LOGGED_WORKTREES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .contains(&root));
+    }
+
+    #[test]
+    fn worker_thread_log_once_is_shared_between_issue_kinds() {
+        let container = tempfile::tempdir().unwrap();
+        let root = container.path().join("worktree");
+        let mut logs = 0;
+        with_worker_test_thread_log_once(&root, || logs += 1);
+        with_worker_test_thread_log_once(&root, || logs += 1);
+        assert_eq!(logs, 1);
+    }
+
+    #[test]
+    fn worker_thread_budget_preserves_inherited_and_call_environment_values() {
         let container = tempfile::tempdir().unwrap();
         let root = container.path().join("worktree");
         fs::create_dir(&root).unwrap();
@@ -2697,6 +2738,7 @@ mod tests {
         let registry_sources = registry_sources!(
             "artifact_access.rs",
             "cancelled_notices.rs",
+            "census.rs",
             "child_exit.rs",
             "completion.rs",
             "completion_listener.rs",

@@ -9,7 +9,7 @@ use super::LedgerEdge;
 use crate::context::AppContext;
 use crate::db::call_ledger::{self as ledger, Admission, State};
 use crate::protocol::Response;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,17 @@ pub(in crate::subc) struct LedgerPrerequisites<'a> {
 }
 
 impl LedgerPrerequisites<'_> {
+    pub(super) fn ready_step(self) -> Option<Resume> {
+        match self.step_resume {
+            // A probe that ran during initialization never reached the ledger.
+            // Once persistence is ready, check again before entering step order.
+            Some(Resume::Replay(result)) if matches!(&*result, Err(error) if error.data["code"] == "database_initializing") => {
+                Some(Resume::Retry)
+            }
+            resume => resume,
+        }
+    }
+
     pub(super) fn defer_open(
         &mut self,
         decoded: DecodedFrame,
@@ -32,21 +43,17 @@ impl LedgerPrerequisites<'_> {
         name: &str,
         refusal: &Response,
     ) -> Result<(), DecodedFrame> {
-        // A resumed step can carry the result of a ledger check for an
-        // existing call. Keep that result with the step instead of parking
-        // a bare request frame.
-        let Some(waits) = self.database_waits.as_deref_mut().filter(|_| {
-            refusal.data["code"] == "database_initializing" && self.step_resume.is_none()
-        }) else {
+        let Some(waits) = self
+            .database_waits
+            .as_deref_mut()
+            .filter(|_| refusal.data["code"] == "database_initializing")
+        else {
             return Err(decoded);
         };
         let route = route_key(decoded.frame.header.channel, decoded.frame.header.epoch);
-        let deadline_ms = decoded
-            .body()
-            .ok()
-            .and_then(|body| body.get("deadline_ms"))
-            .and_then(Value::as_u64);
-        waits.defer_keyed_call(decoded, route, ctx, name, deadline_ms)
+        // A completed probe can name an existing execution. Keep that probe
+        // with the frame so readiness cannot turn a replay into a new call.
+        waits.defer_keyed_call(decoded, self.step_resume.take(), route, ctx, name)
     }
 }
 

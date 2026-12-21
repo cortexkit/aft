@@ -11,6 +11,8 @@ mod read_side_cost;
 #[cfg(unix)]
 #[path = "tests/read_side_samples.rs"]
 mod read_side_samples;
+#[path = "tests/writer_route.rs"]
+mod writer_route;
 
 #[test]
 fn display_read_with_no_discovered_server_returns_module_warming() {
@@ -881,20 +883,27 @@ fn exact_file_producer_matches_frozen_example_before_the_canonical_limit() {
 
 #[test]
 fn retries_stop_on_real_divergence_and_success_but_not_ack_loss() {
-    assert!(!retry_reply(br#"{"result":"stored"}"#));
-    assert!(!retry_reply(br#"{"result":"already_stored"}"#));
+    assert_eq!(write_reply(br#"{"result":"stored"}"#), WriteReply::Stored);
+    assert_eq!(
+        write_reply(br#"{"result":"already_stored"}"#),
+        WriteReply::Stored
+    );
     for code in [
         "display_write_conflict",
         "display_too_large",
         "display_writer_unverified",
         "invalid_params",
     ] {
-        assert!(!retry_reply(
-            &serde_json::to_vec(&json!({"code":code})).unwrap()
-        ));
+        assert_eq!(
+            write_reply(&serde_json::to_vec(&json!({"code":code})).unwrap()),
+            WriteReply::Refused
+        );
     }
-    assert!(retry_reply(br#"{"code":"module_warming"}"#));
-    assert!(retry_reply(b"lost ack"));
+    assert_eq!(
+        write_reply(br#"{"code":"module_warming"}"#),
+        WriteReply::Retry
+    );
+    assert_eq!(write_reply(b"lost ack"), WriteReply::Retry);
 }
 
 #[test]

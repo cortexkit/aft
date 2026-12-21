@@ -385,8 +385,9 @@ pub(super) struct Reading {
     pub(super) auxiliary_outputs: Vec<(&'static str, Option<String>)>,
     /// The operands; `None` for a word with an expansion.
     pub(super) operands: Vec<Option<String>>,
-    /// Where rsync's final operand was written, even if it has an expansion.
-    pub(super) rsync_last_operand: Option<usize>,
+    /// Word positions in argv, before options and their values were removed.
+    pub(super) last_operand: Option<usize>,
+    pub(super) folder_word: Option<usize>,
 }
 
 impl Reading {
@@ -406,6 +407,10 @@ impl Reading {
             Some(folder) => Some((folder, &self.operands)),
             None => self.operands.split_last(),
         }
+    }
+
+    pub(super) fn destination_word(&self) -> Option<usize> {
+        self.folder_word.or(self.last_operand)
     }
 }
 
@@ -467,9 +472,7 @@ fn read(
             Some(text) if !ended && text.starts_with('-') && text != "-" => text,
             _ => {
                 reading.operands.push(word.clone());
-                if rsync {
-                    reading.rsync_last_operand = Some(index);
-                }
+                reading.last_operand = Some(index);
                 ended |= !permute;
                 continue;
             }
@@ -487,15 +490,21 @@ fn read(
                 None => (name, None),
             };
             let (full, arg) = long(spec, name)?;
+            let mut value_word = index;
             let given = match (arg, value) {
                 (No, Some(_)) => return None,
                 (No, None) => None,
                 (Optional, value) => value.map(|value| Some(value.to_owned())),
                 (Required, Some(value)) => Some(Some(value.to_owned())),
-                (Required, None) => Some(words.next()?.1.clone()),
+                (Required, None) => {
+                    let (index, word) = words.next()?;
+                    value_word = index;
+                    Some(word.clone())
+                }
             };
             if full == "target-directory" && !bsd {
                 reading.folder = given;
+                reading.folder_word = Some(value_word);
             } else if full == "link-dest" {
                 reading.link_destinations.extend(given);
             } else if matches!(
@@ -514,16 +523,18 @@ fn read(
             reading.options.push(format!("--{full}"));
             continue;
         }
-        for (index, flag) in text.char_indices().skip(1) {
+        for (offset, flag) in text.char_indices().skip(1) {
             if values.contains(flag) || target == Some(flag) {
-                let rest = &text[index + flag.len_utf8()..];
-                let value = if rest.is_empty() {
-                    words.next()?.1.clone()
+                let rest = &text[offset + flag.len_utf8()..];
+                let (value_word, value) = if rest.is_empty() {
+                    let (index, word) = words.next()?;
+                    (index, word.clone())
                 } else {
-                    Some(rest.to_owned())
+                    (index, Some(rest.to_owned()))
                 };
                 if target == Some(flag) {
                     reading.folder = Some(value);
+                    reading.folder_word = Some(value_word);
                 } else if rsync && flag == 'T' {
                     reading.auxiliary_outputs.push(("temp-dir", value));
                 }

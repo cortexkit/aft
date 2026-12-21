@@ -180,6 +180,10 @@ impl DocumentStore {
         self.entries.contains_key(path)
     }
 
+    pub(super) fn has_opened_document(&self) -> bool {
+        !self.entries.is_empty() || self.reopen_version_floor > FIRST_VERSION
+    }
+
     /// Open a document, recording its on-disk metadata/hash. The initial version
     /// starts at one and advances past every closed document's last version.
     /// If metadata cannot be read, the

@@ -236,20 +236,15 @@ fn operands<'a>(binding: &'a Binding<'_>) -> Option<Operands<'a>> {
     Some(args)
 }
 
-fn resolve(raw: &str, word: &str, literal: bool, cwd: Option<&Path>) -> Option<PathBuf> {
-    let drive_absolute = word.as_bytes().get(..3).is_some_and(|p| {
-        p[0].is_ascii_alphabetic() && p[1] == b':' && matches!(p[2], b'/' | b'\\')
-    });
-    if !is_static_word(raw)
-        || word.is_empty()
-        || word.starts_with(['~', '@'])
-        || word.contains(['\0', '|', '<', '>', '"', '*', '?'])
-        || (!literal && word.contains(['[', ']']))
-        || word[if drive_absolute { 2 } else { 0 }..].contains(':')
-        || word
-            .split(['/', '\\'])
-            .any(|segment| segment != "." && segment != ".." && segment.ends_with(['.', ' ']))
-    {
+pub(super) fn resolve(raw: &str, word: &str, literal: bool, cwd: Option<&Path>) -> Option<PathBuf> {
+    if !is_static_word(raw) {
+        return None;
+    }
+    resolve_literal(word, literal, cwd)
+}
+
+pub(super) fn resolve_literal(word: &str, literal: bool, cwd: Option<&Path>) -> Option<PathBuf> {
+    if !literal_operand(word, literal) {
         return None;
     }
     let path = Path::new(word);
@@ -259,4 +254,18 @@ fn resolve(raw: &str, word: &str, literal: bool, cwd: Option<&Path>) -> Option<P
         cwd?.join(path)
     };
     path_resolution::resolve(&absolute, false)
+}
+
+pub(super) fn literal_operand(word: &str, literal: bool) -> bool {
+    let drive_absolute = word.as_bytes().get(..3).is_some_and(|p| {
+        p[0].is_ascii_alphabetic() && p[1] == b':' && matches!(p[2], b'/' | b'\\')
+    });
+    !(word.is_empty()
+        || word.starts_with(['~', '@'])
+        || word.contains(['\0', '|', '<', '>', '"', '*', '?'])
+        || (!literal && word.contains(['[', ']']))
+        || word[if drive_absolute { 2 } else { 0 }..].contains(':')
+        || word
+            .split(['/', '\\'])
+            .any(|segment| segment != "." && segment != ".." && segment.ends_with(['.', ' '])))
 }

@@ -447,7 +447,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
         reasons: &[ReasonEntry {
             reason: Reason::Cap,
             kind: ReasonKind::Selecting,
-            predicate_name: "cap_lines, compress_json, finish, middle_truncate, append_hunk, cap_git_lines, compress_add, compress_blame, compress_diff, flush_status_entries, looks_like_golangci_json, finish_folded, first_error_lines, truncate_line, parse_tree, compress_tsc, frozen_compress_tsc, compressor_line_dropping, render_cut, cap_lines_head_tail, cap_text_head_tail, apply_plain_cap_streaming, test_verdict, cap_test_verdict, cap_required_lines, bounded_failure_sections, cap_git_blob_prefix",
+            predicate_name: "cap_lines, compress_json, finish, middle_truncate, append_hunk, cap_git_lines, compress_add, compress_blame, compress_diff, flush_status_entries, looks_like_golangci_json, finish_folded, first_error_lines, truncate_line, parse_tree, compress_tsc, frozen_compress_tsc, compressor_line_dropping, render_cut, cap_lines_head_tail, cap_text_head_tail, apply_plain_cap_streaming, test_verdict, cap_test_verdict, reserve_closings, cap_required_lines, select_successful_test_lines, select_failed_test_lines, bounded_failure_sections, cap_git_blob_prefix",
         }],
     },
     SurfaceEntry { requires: None, command: "bash", mode: "changed_files", list_id: "bash.changed_files", unit: Unit::Files, narrow: &[], reasons: &[ReasonEntry { reason: Reason::Cap, kind: ReasonKind::Selecting, predicate_name: "render" }, ReasonEntry { reason: Reason::TimeLimit, kind: ReasonKind::Bounding, predicate_name: "render" }] },
@@ -798,9 +798,9 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
     },
     ExclusionEntry {
         file: "bash_permissions/scan.rs",
-        enclosing_item: "top_level_directory_targets, MAX_CWD_PATHS, insert",
+        enclosing_item: "top_level_directory_targets, MAX_CWD_PATHS, insert, merge_guesses",
         location_or_primitive: "MAX_CWD_PATHS",
-        reason: "internal cwd analysis retains at most eight folder/mode states per exit-status branch; exceeding that bound makes the folder unknown rather than removing alternatives, and no response list is shortened",
+        reason: "internal cwd analysis retains at most eight folder/mode states per exit-status branch, and at most twice that many guessed folders when two branches join; exceeding either bound makes the folder unknown (or leaves it without guesses) rather than removing alternatives, and no response list is shortened",
     },
     ExclusionEntry {
         file: "task_watch_lines.rs",
@@ -819,12 +819,6 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         enclosing_item: "prepare_client_delivery, build_legacy_tool_response_frame",
         location_or_primitive: "CLIENT_REPLY_BODY_LIMIT",
         reason: "bounds encoded reply bytes, not a particular result list; oversized replies keep existing status and recovery fields in a transport fallback",
-    },
-    ExclusionEntry {
-        file: "cli/sandbox_launch/landlock_backend.rs",
-        enclosing_item: "session_task_read_paths",
-        location_or_primitive: "tasks.truncate(MAX_SESSION_READ_TASKS)",
-        reason: "internal Landlock read-grant snapshot; tasks beyond the 500-entry budget stay unreadable without a broader grant, not an agent-visible list",
     },
     ExclusionEntry {
         file: "gh_shim.rs",

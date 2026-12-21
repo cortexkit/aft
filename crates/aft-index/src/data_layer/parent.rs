@@ -59,6 +59,11 @@ pub struct ChildCheckoutRelease<'a>(parking_lot::MutexGuard<'a, Children>);
 
 impl ChildCheckoutRelease<'_> {
     #[doc(hidden)]
+    pub fn has_slots(&self) -> bool {
+        !self.0.slots.is_empty()
+    }
+
+    #[doc(hidden)]
     pub fn take(mut self) -> impl Send + 'static + use<> {
         std::mem::take(&mut self.0.slots)
     }

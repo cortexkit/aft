@@ -4121,7 +4121,7 @@ pub(crate) fn open_database_runtime(
     mode: crate::db::OpenMode,
     epoch: u64,
 ) -> crate::database_open::DatabaseOpenReport {
-    use crate::database_open::{DatabaseOpenOutcome, DatabaseOpenReport};
+    use crate::database_open::{DatabaseFloorPhases, DatabaseOpenOutcome, DatabaseOpenReport};
 
     #[cfg(any(test, feature = "test-support"))]
     ctx.note_database_open_attempt_for_test();
@@ -4168,10 +4168,14 @@ pub(crate) fn open_database_runtime(
     // storage root's reader floor is above this build) is refused by name
     // before a read-write connection, PRAGMA or migration touches it.
     let floor_started = Instant::now();
-    let schema = ctx.app().database_schema_version(&db_path, mode);
+    let mut floor_phases = DatabaseFloorPhases::default();
+    let schema = ctx
+        .app()
+        .database_schema_version_timed(&db_path, mode, &mut floor_phases);
     // A busy resident handle is not evidence that its schema became readable.
     // Retain any recorded refusal until a successful version read revalidates
     // it; in particular never peek through a second fd to bypass contention.
+    let gate_started = Instant::now();
     let gate = match &schema {
         Ok((version, _)) => crate::persisted_format::gate(
             crate::persisted_format::PersistedStore::AftDb,
@@ -4181,6 +4185,7 @@ pub(crate) fn open_database_runtime(
         ),
         Err(_) => Ok(()),
     };
+    floor_phases.registry_gate = gate_started.elapsed();
     let floor_check = floor_started.elapsed();
     if let Err(refusal) = gate {
         let published = ctx.publish_database_open(epoch, |slot| {
@@ -4196,6 +4201,7 @@ pub(crate) fn open_database_runtime(
         }
         return DatabaseOpenReport {
             floor_check,
+            floor_phases,
             open: Duration::ZERO,
             reused_handle: false,
             outcome: if published {
@@ -4255,6 +4261,7 @@ pub(crate) fn open_database_runtime(
     };
     DatabaseOpenReport {
         floor_check,
+        floor_phases,
         open,
         reused_handle,
         outcome: if published {

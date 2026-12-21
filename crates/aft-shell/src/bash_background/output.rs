@@ -230,7 +230,7 @@ fn cap_final_output_at_threshold(
         marker,
         final_lines,
         failed,
-        false,
+        None,
     );
     pieced.into_capped(truncated)
 }
@@ -244,7 +244,7 @@ fn cap_preserving_pieces(
     marker: Option<&str>,
     final_lines: &[String],
     rescue_failures: bool,
-    completion_preview: bool,
+    completion_exit_ok: Option<bool>,
 ) -> (PiecedText, bool) {
     let header = super::escape_output::header_len(input.as_bytes());
     if header != 0 && header < threshold {
@@ -260,7 +260,7 @@ fn cap_preserving_pieces(
             marker,
             final_lines,
             rescue_failures,
-            completion_preview,
+            completion_exit_ok,
         );
         let mut result = PiecedText::whole(&input[..header]);
         result.append(body.through(&rest));
@@ -274,7 +274,7 @@ fn cap_preserving_pieces(
         marker,
         final_lines,
         rescue_failures,
-        completion_preview,
+        completion_exit_ok,
     )
 }
 
@@ -287,7 +287,7 @@ fn cap_body_pieces(
     marker: Option<&str>,
     final_lines: &[String],
     rescue_failures: bool,
-    completion_preview: bool,
+    completion_exit_ok: Option<bool>,
 ) -> (PiecedText, bool) {
     cap_test_verdict(
         input,
@@ -297,18 +297,35 @@ fn cap_body_pieces(
         marker,
         final_lines,
         rescue_failures,
-        completion_preview,
+        completion_exit_ok,
     )
     .map(|pieced| (pieced, true))
-    .unwrap_or_else(|| match marker {
-        Some(marker) => {
-            cap_head_tail_with_marker_pieces(input, threshold, keep_head, keep_tail, marker)
+    .unwrap_or_else(|| {
+        let threshold =
+            threshold + completion_recovery_overhead(marker, completion_exit_ok == Some(true));
+        match marker {
+            Some(marker) => {
+                cap_head_tail_with_marker_pieces(input, threshold, keep_head, keep_tail, marker)
+            }
+            None => cap_head_tail_pieces(input, threshold, keep_head, keep_tail),
         }
-        None => cap_head_tail_pieces(input, threshold, keep_head, keep_tail),
     })
 }
 
-/// Byte threshold under which a completion preview is passed through uncapped.
+fn completion_recovery_overhead(marker: Option<&str>, hint_is_overhead: bool) -> usize {
+    // On success or when a test run fails, artifact paths are metadata and
+    // must not take bytes away from the test verdicts.
+    if hint_is_overhead {
+        marker
+            .filter(|marker| !marker.is_empty())
+            .map_or(0, |marker| marker.len() + 1)
+    } else {
+        0
+    }
+}
+
+/// Command output threshold for a completion preview, excluding the recovery
+/// hint on success and for failed test runs.
 pub fn completion_preview_threshold(exit_ok: bool) -> usize {
     completion_caps(exit_ok).0
 }
@@ -368,7 +385,7 @@ pub(crate) fn cap_completion_output_preserving_pieces(
         marker,
         final_lines,
         false,
-        true,
+        Some(exit_ok),
     )
 }
 
@@ -377,27 +394,42 @@ pub(crate) fn cap_completion_output_preserving_pieces(
 /// to stderr; concatenating those streams puts the results in the *middle*.
 /// A chronological byte cut can therefore hide every failure in a failed run.
 ///
-/// Status previews keep even required lines within the byte budget. Completion
-/// previews keep the existing policy: explicit verdicts and stream endings take
-/// precedence, but an oversized ordinary last line goes through the head/tail cut.
+/// Keep test verdicts within the byte budget, dropping extra failure details
+/// rather than cutting the lines the agent needs to read.
 #[allow(clippy::too_many_arguments)]
 fn cap_test_verdict(
     input: &str,
-    threshold: usize,
+    body_threshold: usize,
     keep_head: usize,
     keep_tail: usize,
     marker: Option<&str>,
     final_lines: &[String],
     rescue_failures: bool,
-    completion_preview: bool,
+    completion_exit_ok: Option<bool>,
 ) -> Option<PiecedText> {
+    let mut threshold =
+        body_threshold + completion_recovery_overhead(marker, completion_exit_ok == Some(true));
     if input.len() + marker.map_or(0, |marker| marker.len() + 1) <= threshold {
         return None;
     }
     let lines: Vec<&str> = input.trim_end().lines().collect();
     let verdict = crate::compress::cargo::test_verdict(&lines);
     let last = lines.len().checked_sub(1)?;
-    let last_line_overflows = completion_preview && lines[last].len() >= threshold;
+    let completion_preview = completion_exit_ok.is_some();
+    let successful_test = verdict
+        .as_ref()
+        .is_some_and(|verdict| verdict.leading_failure_end.is_none())
+        && completion_exit_ok.unwrap_or(!rescue_failures);
+    let failed_test = verdict.is_some() && !completion_exit_ok.unwrap_or(!rescue_failures);
+    if failed_test && completion_preview {
+        threshold += completion_recovery_overhead(marker, true);
+        if let Some(marker) = marker.filter(|marker| !marker.is_empty()) {
+            if input.len() <= body_threshold {
+                return Some(append_marker_line(input, marker));
+            }
+        }
+    }
+    let last_line_overflows = completion_preview && lines[last].len() >= body_threshold;
     if !rescue_failures
         && verdict.is_none()
         && final_lines.is_empty()
@@ -408,26 +440,50 @@ fn cap_test_verdict(
     let mut required = vec![false; lines.len()];
     let mut empty = vec![false; lines.len()];
     let mut leading_failure_end = None;
-    if let Some(verdict) = verdict {
+    if let Some(verdict) = &verdict {
         leading_failure_end = verdict.leading_failure_end;
-        for index in verdict.required {
+        for &index in &verdict.required {
             required[index] = true;
         }
-        for index in verdict.empty_results {
+        for &index in &verdict.empty_results {
             empty[index] = true;
         }
+        if let Some(index) = verdict.final_error.filter(|_| failed_test) {
+            required[index] = true;
+        }
     }
+    let mut closing_lines = vec![last];
     for final_line in final_lines {
-        let Some(index) = lines.iter().rposition(|line| *line == final_line) else {
+        let Some(index) = lines
+            .iter()
+            .rposition(|line| *line == final_line)
+            .or_else(|| {
+                if successful_test || failed_test {
+                    lines
+                        .iter()
+                        .rposition(|line| is_closing_line_fragment(line, final_line))
+                } else {
+                    None
+                }
+            })
+        else {
             continue;
         };
         // Empty test targets already have an equivalent counted summary.
         // Do not turn the last empty target of stdout into a duplicate total.
         // Only the latest occurrence needs protection: a repeated "ok" must
         // not make every earlier "ok" mandatory and defeat the byte budget.
-        if !empty[index] {
+        if !empty[index] && !closing_lines.contains(&index) {
             required[index] = true;
+            closing_lines.push(index);
         }
+    }
+    if let Some(index) = verdict
+        .as_ref()
+        .and_then(|verdict| verdict.final_error)
+        .filter(|index| failed_test && !closing_lines.contains(index))
+    {
+        closing_lines.push(index);
     }
     // Like the compressor line cut, always retain the command's last line,
     // including a wrapper's verdict after the runner's own summary.
@@ -444,24 +500,42 @@ fn cap_test_verdict(
             *is_empty = false;
         }
     }
+    let empty_summary = format!("test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out ({empty_count} empty test targets)");
+    let empty_bytes = if empty_count > 0 {
+        empty_summary.len() + 1
+    } else {
+        0
+    };
+    required_bytes += empty_bytes;
     let marker = marker
         .filter(|marker| !marker.is_empty())
         .unwrap_or("[truncated output; full output unavailable]");
+    let minimum_body = if successful_test || failed_test {
+        (REQUIRED_LINE_MIN_BYTES + 1) * closing_lines.len() + empty_bytes
+    } else {
+        REQUIRED_LINE_MIN_BYTES
+    };
     let marker = if completion_preview {
         marker
     } else {
         &marker[..floor_char_boundary(
             marker,
-            threshold
-                .saturating_sub(REQUIRED_LINE_MIN_BYTES + 2)
-                .min(marker.len()),
+            threshold.saturating_sub(minimum_body + 2).min(marker.len()),
         )]
     };
     let essentials_budget = threshold.saturating_sub(marker.len() + 2);
-    let empty_summary = format!("test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out ({empty_count} empty test targets)");
-    if empty_count > 0 {
-        required_bytes += empty_summary.len() + 1;
-    }
+    let crowded_failure = failed_test && required_bytes - 1 > essentials_budget;
+    let chosen =
+        ((successful_test || failed_test) && required_bytes - 1 > essentials_budget).then(|| {
+            let room = (essentials_budget + 1).saturating_sub(empty_bytes);
+            let selection =
+                TestLineSelection::reserve_closings(&lines, &required, &closing_lines, room);
+            if crowded_failure {
+                select_failed_test_lines(&lines, verdict.as_ref().unwrap(), selection)
+            } else {
+                select_successful_test_lines(&lines, &required, &empty, &closing_lines, selection)
+            }
+        });
     keep_panic_messages(
         &lines,
         &mut required,
@@ -475,20 +549,24 @@ fn cap_test_verdict(
     let mut counted_empty = false;
     for (index, line) in lines.iter().enumerate() {
         let line_range = offset_in(input, line)..offset_in(input, line) + line.len();
-        if required[index] || empty[index] {
+        let limit = chosen.as_ref().map_or_else(
+            || required[index].then_some(line.len()),
+            |chosen| chosen.limits[index],
+        );
+        if limit.is_some() || empty[index] {
             if empty[index] && counted_empty {
                 continue;
             }
-            if required[index] {
-                essentials.push((Some(line_range.start), *line));
+            if let Some(limit) = limit {
+                essentials.push((Some(line_range.start), *line, limit));
                 if leading_failure_end.is_some_and(|end| index <= end) {
                     leading_count += 1;
                 }
             } else {
-                essentials.push((None, empty_summary.as_str()));
+                essentials.push((None, empty_summary.as_str(), empty_summary.len()));
                 counted_empty = true;
             }
-        } else {
+        } else if !required[index] && !crowded_failure {
             if context_lines > 0 {
                 context.insert("\n");
             }
@@ -496,7 +574,7 @@ fn cap_test_verdict(
             context.copy(input, line_range);
         }
     }
-    let budget = if completion_preview {
+    let budget = if completion_preview && chosen.is_none() && !failed_test {
         usize::MAX
     } else {
         essentials_budget
@@ -504,12 +582,16 @@ fn cap_test_verdict(
     // Keep the failure block first in the preview, but budget the closing
     // verdicts first so a long failure list cannot crowd out the totals.
     let (leading, essentials) = essentials.split_at(leading_count);
-    let leading_reserve = if !leading.is_empty() && budget > 2 * REQUIRED_LINE_MIN_BYTES {
+    let leading_reserve = if failed_test {
+        // The whole-line selection already budgeted these bytes. Reserving
+        // an arbitrary minimum here can cut a line that fit the selection.
+        leading.iter().map(|(_, _, limit)| limit + 1).sum()
+    } else if !leading.is_empty() && budget > 2 * REQUIRED_LINE_MIN_BYTES {
         REQUIRED_LINE_MIN_BYTES + 1
     } else {
         0
     };
-    let essentials = cap_required_lines(input, essentials, budget - leading_reserve);
+    let essentials = cap_required_lines(input, essentials, budget.saturating_sub(leading_reserve));
     let ending_bytes = essentials.text.len() + usize::from(!essentials.text.is_empty());
     let leading = cap_leading_required_lines(input, leading, budget.saturating_sub(ending_bytes));
     let leading_bytes = leading.text.len() + usize::from(!leading.text.is_empty());
@@ -571,7 +653,9 @@ fn cap_test_verdict(
     }
     let mut capped = capped.through(&context);
     capped.truncate(capped.text.trim_end().len());
-    capped.insert("\n");
+    if !rescued.text.is_empty() || !essentials.text.is_empty() {
+        capped.insert("\n");
+    }
     if !rescued.text.is_empty() {
         capped.append(rescued.through(&context));
         capped.insert("\n");
@@ -585,6 +669,176 @@ fn cap_test_verdict(
         output.append(capped);
         Some(output)
     }
+}
+
+// The terminal cache may already have cut a stream ending. Match the retained
+// bytes and the omitted byte count so the completion cap still protects it.
+fn is_closing_line_fragment(line: &str, original: &str) -> bool {
+    let Some((head, rest)) = line.split_once("...<truncated ") else {
+        return false;
+    };
+    let Some((omitted, tail)) = rest.split_once(" bytes>...") else {
+        return false;
+    };
+    original
+        .strip_prefix(head)
+        .and_then(|middle| middle.strip_suffix(tail))
+        .is_some_and(|middle| omitted.parse::<usize>() == Ok(middle.len()))
+}
+
+struct TestLineSelection {
+    limits: Vec<Option<usize>>,
+    room: usize,
+}
+
+impl TestLineSelection {
+    fn reserve_closings(lines: &[&str], required: &[bool], closing: &[usize], room: usize) -> Self {
+        let mut selection = Self {
+            limits: vec![None; lines.len()],
+            room,
+        };
+        let fragment_bytes = (room / closing.len())
+            .saturating_sub(1)
+            .min(2 * REQUIRED_LINE_MIN_BYTES);
+        let floor_bytes = |index: usize| lines[index].len().min(fragment_bytes) + 1;
+        let mut floor: usize = closing.iter().copied().map(floor_bytes).sum();
+        let last_total = |prefix| {
+            lines
+                .iter()
+                .enumerate()
+                .rfind(|(index, line)| required[*index] && line.trim_start().starts_with(prefix))
+                .map(|(index, _)| index)
+        };
+        let totals = [last_total("Summary ["), last_total("cargo test total:")];
+        let result = totals
+            .iter()
+            .all(Option::is_none)
+            .then(|| last_total("test result:"))
+            .flatten();
+        // Keep space for the latest aggregate of each kind when a closing
+        // line is long enough to compete with it.
+        let primary_totals = totals
+            .into_iter()
+            .flatten()
+            .chain(result)
+            .filter(|index| !closing.contains(index));
+        let aggregate_bytes: usize = primary_totals
+            .clone()
+            .map(|index| lines[index].len() + 1)
+            .sum();
+        let mut available = room - aggregate_bytes.min(room.saturating_sub(floor));
+        for &index in closing {
+            let fragment = floor_bytes(index);
+            floor -= fragment;
+            let whole = lines[index].len() + 1;
+            let bytes = if whole <= available.saturating_sub(floor) {
+                whole
+            } else {
+                fragment
+            };
+            if let Some(left) = available.checked_sub(bytes) {
+                selection.limits[index] = Some(bytes - 1);
+                selection.room -= bytes;
+                available = left;
+            }
+        }
+        for index in primary_totals {
+            selection.keep_whole(index, lines[index]);
+        }
+        selection
+    }
+
+    fn keep_whole(&mut self, index: usize, line: &str) {
+        if self.limits[index].is_none() {
+            if let Some(left) = self.room.checked_sub(line.len() + 1) {
+                self.limits[index] = Some(line.len());
+                self.room = left;
+            }
+        }
+    }
+}
+
+fn select_failed_test_lines(
+    lines: &[&str],
+    verdict: &crate::compress::cargo::TestVerdict,
+    mut selection: TestLineSelection,
+) -> TestLineSelection {
+    let mut keep_if_fits = |index| selection.keep_whole(index, lines[index]);
+    let mut nextest_summary = false;
+    for &index in verdict.required.iter().rev() {
+        let line = lines[index].trim_start();
+        if line.starts_with("Summary [") || line.starts_with("cargo test total:") {
+            nextest_summary |= line.starts_with("Summary [");
+            keep_if_fits(index);
+        }
+    }
+    // Nextest's captured libtest verdicts each describe only one test;
+    // when the overall Summary is present they are not aggregate verdicts.
+    if !nextest_summary {
+        for &index in &verdict.required {
+            if lines[index]
+                .trim_start()
+                .starts_with("test result: FAILED.")
+            {
+                keep_if_fits(index);
+            }
+        }
+    }
+    if let Some(&first) = verdict.failure_names.first() {
+        keep_if_fits(first);
+    }
+    for &index in &verdict.panic_locations {
+        keep_if_fits(index);
+    }
+    for &index in &verdict.failure_details {
+        keep_if_fits(index);
+    }
+    if let Some(&last) = verdict.failure_names.last() {
+        keep_if_fits(last);
+    }
+    for &index in &verdict.failure_names {
+        keep_if_fits(index);
+    }
+    for &index in verdict.required.iter().rev() {
+        keep_if_fits(index);
+    }
+    selection
+}
+
+// Nextest can print an individual libtest verdict for every successful test.
+// Test output can also contain expected panics. Spend bytes on the aggregate
+// verdicts and command endings before keeping individual test details.
+fn select_successful_test_lines(
+    lines: &[&str],
+    required: &[bool],
+    empty: &[bool],
+    closing_lines: &[usize],
+    mut selection: TestLineSelection,
+) -> TestLineSelection {
+    for (index, line) in lines.iter().enumerate().rev() {
+        let trimmed = line.trim_start();
+        if required[index]
+            && (trimmed.starts_with("cargo test total:") || trimmed.starts_with("Summary ["))
+        {
+            selection.keep_whole(index, line);
+        }
+    }
+    let mut keep_if_fits = |index| selection.keep_whole(index, lines[index]);
+    // A wrapper may print a second verdict just before its final line.
+    for &index in closing_lines {
+        if let Some(previous) = lines[..index]
+            .iter()
+            .rposition(|line| !line.trim().is_empty())
+        {
+            if !empty[previous] {
+                keep_if_fits(previous);
+            }
+        }
+    }
+    for index in (0..required.len()).rev().filter(|&index| required[index]) {
+        keep_if_fits(index);
+    }
+    selection
 }
 
 // The test verdict already protects each selected panic location. Preserve
@@ -614,7 +868,7 @@ const REQUIRED_LINE_MIN_BYTES: usize = 64;
 
 fn cap_leading_required_lines(
     input: &str,
-    lines: &[(Option<usize>, &str)],
+    lines: &[(Option<usize>, &str, usize)],
     budget: usize,
 ) -> PiecedText {
     let Some((first, rest)) = lines.split_first() else {
@@ -622,7 +876,7 @@ fn cap_leading_required_lines(
     };
     // Keep the first failure even when the shared cap must drop older lines.
     // An unusually long first line should leave room for the block's verdict.
-    let verdict_reserve = rest.last().map_or(0, |(_, line)| line.len() + 1);
+    let verdict_reserve = rest.last().map_or(0, |(_, _, limit)| limit + 1);
     let first_budget = budget
         .saturating_sub(verdict_reserve)
         .max(budget.min(REQUIRED_LINE_MIN_BYTES));
@@ -638,10 +892,14 @@ fn cap_leading_required_lines(
     leading
 }
 
-fn cap_required_lines(input: &str, lines: &[(Option<usize>, &str)], budget: usize) -> PiecedText {
+fn cap_required_lines(
+    input: &str,
+    lines: &[(Option<usize>, &str, usize)],
+    budget: usize,
+) -> PiecedText {
     let total = lines
         .iter()
-        .map(|(_, line)| line.len() + 1)
+        .map(|(_, _, limit)| limit + 1)
         .sum::<usize>()
         .saturating_sub(1);
     let (lines, per_line) = if total <= budget {
@@ -654,7 +912,7 @@ fn cap_required_lines(input: &str, lines: &[(Option<usize>, &str)], budget: usiz
             .len()
             .saturating_sub((budget + 1) / (REQUIRED_LINE_MIN_BYTES + 1));
         let lines = &lines[first..];
-        let mut lengths: Vec<_> = lines.iter().map(|(_, line)| line.len()).collect();
+        let mut lengths: Vec<_> = lines.iter().map(|&(_, _, limit)| limit).collect();
         lengths.sort_unstable();
         let mut room = budget.saturating_sub(lines.len().saturating_sub(1));
         let mut per_line = 0;
@@ -669,7 +927,7 @@ fn cap_required_lines(input: &str, lines: &[(Option<usize>, &str)], budget: usiz
     };
 
     let mut output = PiecedText::default();
-    for (index, &(start, line)) in lines.iter().enumerate() {
+    for (index, &(start, line, limit)) in lines.iter().enumerate() {
         if index > 0 {
             output.insert("\n");
         }
@@ -677,13 +935,14 @@ fn cap_required_lines(input: &str, lines: &[(Option<usize>, &str)], budget: usiz
             Some(start) => output.copy(input, start + range.start..start + range.end),
             None => output.insert(&line[range]),
         };
-        if line.len() <= per_line {
+        let limit = limit.min(per_line);
+        if line.len() <= limit {
             append(&mut output, 0..line.len());
         } else {
             // Keep the cut marker inline so one input line still counts as one
             // displayed line in the bash output.
             let marker_len = "...<truncated  bytes>...".len() + line.len().ilog10() as usize + 1;
-            let room = per_line - marker_len;
+            let room = limit.saturating_sub(marker_len);
             let head = floor_char_boundary(line, room / 3);
             let tail = ceil_char_boundary(line, line.len() - (room - head));
             append(&mut output, 0..head);
@@ -1384,9 +1643,14 @@ mod tests {
                 cap_completion_output(&input, exit_ok),
                 cap_head_tail(&input, threshold, head, tail)
             );
+            let marked_budget = if exit_ok {
+                threshold + marker.len() + 1
+            } else {
+                threshold
+            };
             assert_eq!(
                 cap_completion_output_with_marker(&input, marker, exit_ok),
-                cap_head_tail_with_marker(&input, threshold, head, tail, marker)
+                cap_head_tail_with_marker(&input, marked_budget, head, tail, marker)
             );
         }
     }
@@ -1496,11 +1760,8 @@ mod tests {
             Some(101),
             &FilterRegistry::default(),
         );
-        let preview = cap_completion_output_with_marker(
-            &compressed.text,
-            "[full output: read task/stdout]",
-            false,
-        );
+        let marker = "[full output: read task/stdout]";
+        let preview = cap_completion_output_with_marker(&compressed.text, marker, false);
         assert!(preview.truncated);
         assert_eq!(preview.text.matches(" stdout ----").count(), 1);
         assert!(preview
@@ -1513,7 +1774,9 @@ mod tests {
         assert!(preview
             .text
             .contains("shared_budget_race_hover_hold_and_repeat_do_not_approve_an_extra_write"));
-        assert!(preview.text.contains(other_names.lines().last().unwrap()));
+        assert!(preview.text.lines().any(|line| line == marker));
+        assert!(preview.text.len() - marker.len() - 1 <= COMPLETION_FAILURE_PREVIEW_BYTES);
+        assert!(!preview.text.contains("...<truncated "));
         assert!(preview
             .text
             .contains("test result: FAILED. 2 passed; 46 failed; 2 ignored;"));
@@ -1545,33 +1808,36 @@ mod tests {
 
         let final_preview = cap_final_output_preserving(&input, None, &[], true);
         assert!(final_preview.text.len() <= FINAL_OUTPUT_BODY_CAP_BYTES);
-        assert!(final_preview.text.contains("...<truncated "));
-        for preview in [final_preview, cap_completion_output(&input, false)] {
+        let completion_preview = cap_completion_output(&input, false);
+        assert!(completion_preview.text.len() <= COMPLETION_FAILURE_PREVIEW_BYTES);
+        for preview in [final_preview, completion_preview] {
             assert!(preview.truncated);
+            assert!(!preview.text.contains("...<truncated "));
             assert!(preview.text.ends_with(&format!("{total}\n{wrapper}")));
             assert_eq!(preview.text.lines().next(), Some(first));
         }
     }
 
     #[test]
-    fn cargo_verdict_names_outgrow_soft_cap_but_panic_locations_are_bounded() {
+    fn cargo_verdict_selects_whole_names_and_locations_within_failure_cap() {
         let mut input = String::new();
         for index in 0..300 {
             input.push_str(&format!("test long_module_name::case_{index} ... FAILED\nthread 'case_{index}' panicked at src/lib.rs:{index}:1:\n{}", "backtrace\n".repeat(20)));
         }
         input.push_str("test result: FAILED. 0 passed; 300 failed\nwrapper verdict\n");
         let capped = cap_completion_output(&input, false);
-        for index in 0..300 {
-            assert!(capped
-                .text
-                .contains(&format!("test long_module_name::case_{index} ... FAILED")));
-        }
+        assert!(capped.truncated);
+        assert!(capped.text.len() <= COMPLETION_FAILURE_PREVIEW_BYTES);
+        assert!(!capped.text.contains("...<truncated "));
+        assert!(capped
+            .text
+            .contains("test long_module_name::case_0 ... FAILED"));
+        assert!(capped.text.matches(" ... FAILED").count() < 300);
         assert!(capped
             .text
             .contains("test result: FAILED. 0 passed; 300 failed"));
         assert!(capped.text.ends_with("wrapper verdict"));
-        assert_eq!(capped.text.matches("panicked at").count(), 20);
-        assert!(capped.text.len() > COMPLETION_FAILURE_PREVIEW_BYTES);
+        assert!(capped.text.matches("panicked at").count() >= 2);
     }
 
     #[test]
@@ -1597,5 +1863,132 @@ mod tests {
             assert!(preview.text.contains(panic), "{}", preview.text);
             assert!(preview.text.len() <= budget);
         }
+    }
+
+    #[test]
+    fn failed_test_preview_does_not_spend_its_body_budget_on_recovery_paths() {
+        let short_hint = "[full output: read task/stdout]";
+        let deep_path = "long-directory/".repeat(200);
+        let long_hint =
+            format!("[full output: read \"{deep_path}stdout\" and read \"{deep_path}stderr\"]");
+        let summary = "     Summary [ 20.000s] 101 tests run: 1 passed, 100 failed, 0 skipped";
+        let mut input = (0..100)
+            .map(|case| format!("test long_module_name::case_{case} ... FAILED\n"))
+            .collect::<String>();
+        input.push_str(&format!("{summary}\nerror: test run failed\n"));
+        let short = cap_completion_output_with_marker(&input, short_hint, false);
+        let long = cap_completion_output_with_marker(&input, &long_hint, false);
+        assert!(long.truncated);
+        assert!(long.text.lines().any(|line| line == long_hint));
+        assert!(long.text.len() - long_hint.len() - 1 <= COMPLETION_FAILURE_PREVIEW_BYTES);
+        assert_eq!(long.text.replace(&long_hint, short_hint), short.text);
+        assert!(long
+            .text
+            .ends_with(&format!("{summary}\nerror: test run failed")));
+    }
+
+    #[test]
+    fn failed_test_preview_keeps_an_oversized_closing_line_as_a_fragment() {
+        let summary = "     Summary [ 20.000s] 101 tests run: 1 passed, 100 failed, 0 skipped";
+        let wrapper = format!("wrapper verdict: {} failed", "🦀".repeat(800));
+        let failures = (0..100)
+            .map(|case| format!("        FAIL [   0.001s] fixture::tests case_{case}\n"))
+            .collect::<String>();
+        for (input, closing) in [
+            (
+                format!("{failures}{summary}\nerror: test run failed\n{wrapper}\n"),
+                &[][..],
+            ),
+            (
+                format!("{wrapper}\n{failures}{summary}\nerror: test run failed\n"),
+                std::slice::from_ref(&wrapper),
+            ),
+        ] {
+            let capped = cap_completion_output_preserving(&input, None, false, closing);
+            assert!(capped.truncated);
+            assert!(capped.text.len() <= COMPLETION_FAILURE_PREVIEW_BYTES);
+            assert!(
+                capped.text.lines().any(|line| {
+                    line.starts_with("wrapper verdict: ")
+                        && line.contains("...<truncated ")
+                        && line.ends_with(" failed")
+                }),
+                "{}",
+                capped.text
+            );
+            for line in [
+                summary,
+                "error: test run failed",
+                "        FAIL [   0.001s] fixture::tests case_0",
+            ] {
+                assert!(
+                    capped.text.lines().any(|shown| shown == line),
+                    "{}",
+                    capped.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn failed_test_preview_keeps_a_closing_fragment_from_the_terminal_cache() {
+        let stdout = format!(
+            "stdout verdict: {} stdout-end",
+            "🦀".repeat(FINAL_OUTPUT_CAP_BYTES)
+        );
+        let summary = "     Summary [ 20.000s] 101 tests run: 1 passed, 100 failed, 0 skipped";
+        let failures = (0..100)
+            .map(|case| format!("        FAIL [   0.001s] fixture::tests case_{case}\n"))
+            .collect::<String>();
+        let input = format!("{stdout}\n{failures}{summary}\nerror: test run failed\n");
+        let closing = std::slice::from_ref(&stdout);
+        let cached = cap_final_output_preserving(&input, None, closing, true);
+        let fragment = cached
+            .text
+            .lines()
+            .find(|line| line.starts_with("stdout verdict: "))
+            .unwrap();
+        assert!(fragment.contains("...<truncated ") && fragment.ends_with(" stdout-end"));
+        let capped = cap_completion_output_preserving(&cached.text, None, false, closing);
+        assert!(capped.text.len() <= COMPLETION_FAILURE_PREVIEW_BYTES);
+        assert!(capped.text.lines().any(|line| line == fragment));
+        assert!(capped.text.lines().any(|line| line == summary));
+    }
+
+    #[test]
+    fn successful_test_preview_keeps_both_closing_lines_before_aggregate_rows() {
+        let stdout = format!("stdout verdict: {} stdout-end", "🦀".repeat(800));
+        let stderr = format!("stderr verdict: {} stderr-end", "é".repeat(1600));
+        let summaries = (0..12)
+            .map(|count| {
+                format!("     Summary [   0.001s] {count} tests run: {count} passed, 0 skipped\n")
+            })
+            .collect::<String>();
+        let input = format!("{stdout}\n{summaries}{stderr}\n");
+        let capped = cap_completion_output_preserving(&input, None, true, &[stdout, stderr]);
+        assert!(capped.truncated);
+        assert!(capped.text.len() <= COMPLETION_SUCCESS_PREVIEW_BYTES);
+        for (start, end) in [
+            ("stdout verdict: ", " stdout-end"),
+            ("stderr verdict: ", " stderr-end"),
+        ] {
+            assert!(
+                capped.text.lines().any(|line| {
+                    line.starts_with(start)
+                        && line.contains("...<truncated ")
+                        && line.ends_with(end)
+                }),
+                "{}",
+                capped.text
+            );
+        }
+        assert!(
+            capped
+                .text
+                .lines()
+                .any(|line| line == summaries.lines().last().unwrap()),
+            "{}",
+            capped.text
+        );
     }
 }

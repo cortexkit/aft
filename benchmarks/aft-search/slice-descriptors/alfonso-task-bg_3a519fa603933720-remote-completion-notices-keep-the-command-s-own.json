@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["bash-completion-closing-verdicts"],
+  "note": "Keep closing verdicts readable in successful bash completion previews without changing search routing or ranking."
+}

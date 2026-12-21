@@ -184,7 +184,9 @@ pub(super) fn collect(
                 }
                 if let Some(destination) = destination.as_deref().filter(|path| !remote(path)) {
                     let target = literal_path_target(destination, cwd);
-                    if !copy_landing::rsync(&reading, sources, destination, &target, cwd, settled) {
+                    if !copy_landing::rsync(&reading, sources, destination, &target, cwd, settled)
+                        .is_some_and(copy_landing::Landing::record)
+                    {
                         report(target, Write, false, budget)?;
                     }
                 }
@@ -211,7 +213,9 @@ pub(super) fn collect(
             }
             if let Some(destination) = destination.filter(|word| local(word)) {
                 let target = path_arg_target(destination, cwd);
-                if !copy_landing::scp(&sources, destination, &target, cwd, settled) {
+                if !copy_landing::scp(&sources, destination, &target, cwd, settled)
+                    .is_some_and(copy_landing::Landing::record)
+                {
                     report(target, Write, false, budget)?;
                 }
             }

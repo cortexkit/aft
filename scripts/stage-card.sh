@@ -59,6 +59,8 @@ source "$REPO_ROOT/scripts/lib/ck-aft-grammar-smoke.sh"
 source "$REPO_ROOT/scripts/lib/storage-floor-check.sh"
 # shellcheck source=lib/card-source-gate.sh
 source "$REPO_ROOT/scripts/lib/card-source-gate.sh"
+# shellcheck source=lib/card-declaration.sh
+source "$REPO_ROOT/scripts/lib/card-declaration.sh"
 
 STAGING="${CK_STAGING_DIR:-$HOME/.local/share/cortexkit/staging}"
 DEPLOY="${CK_DEPLOY_PATH:-$HOME/.local/share/cortexkit/bin/ck-aft}"
@@ -94,6 +96,7 @@ fi
 BUILD_START="$(date +%s)"
 if [ "$SKIP_BUILD" -eq 0 ]; then
   export AFT_BUILD_GIT_SHA="$(git rev-parse HEAD)"
+  unset AFT_BUILD_GIT_SHA_ABSENCE_REASON
   echo "==> cargo build --features wasm-grammars --release -p agent-file-tools (sha $SHA)"
   cargo build --features wasm-grammars --release -p agent-file-tools --bin aft
 fi
@@ -227,6 +230,12 @@ if ! ck_aft_check_storage_floor "$TMP" "$STORAGE_ROOT"; then
   rm -f "$TMP"
   exit 2
 fi
+CARD_REVISION="$(ck_aft_card_revision "$TMP")"
+if [ "$SKIP_BUILD" -eq 0 ] && [ "$CARD_REVISION" != "$AFT_BUILD_GIT_SHA" ]; then
+  rm -f "$TMP"
+  echo "stage-card: built card does not report the expected source revision" >&2
+  exit 2
+fi
 HASH="$(shasum -a 256 "$TMP" | awk '{print $1}')"
 CARD="ck-aft.${HASH:0:16}"
 mv "$TMP" "$STAGING/$CARD"
@@ -243,12 +252,12 @@ fi
 # Owner declaration of the current card, so the placement gate reads it as
 # declared rather than inferring the newest card from mtimes. One shasum-shaped
 # line plus a UTC stamp; the gate treats it as inert if absent.
-CURRENT_LINE="$(printf '%s  %s  %s' "$HASH" "$CARD" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")"
+CURRENT_STAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 if [ "$KEEP_CURRENT" -eq 1 ]; then
   echo "==> ck-aft.current left as: $(cat "$STAGING/ck-aft.current" 2>/dev/null || echo '(absent)')"
-  echo "    to declare this card later: printf '%s\\n' '$CURRENT_LINE' > '$STAGING/ck-aft.current'"
+  echo "    to declare this card later, rerun staging without --keep-current"
 else
-  printf '%s\n' "$CURRENT_LINE" > "$STAGING/ck-aft.current"
+  ck_aft_declare_card "$STAGING" "$CARD" "$HASH" "$CARD_REVISION" "$CURRENT_STAMP"
 fi
 
 VERSION_BINARY="$(mktemp "$STAGING/ckdev-aft.version.XXXXXX")"

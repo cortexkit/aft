@@ -46,7 +46,6 @@ pub(super) async fn run_module_loop_with_task_scopes(
     let hello = settings::negotiate(
         &mut read,
         &mut write,
-        user_config_path.as_deref(),
         manage_settings,
         using_registration,
         shared_app.grant_revoke_gate(),
@@ -153,7 +152,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
         settings::initialize_storage(shared_app.clone(), storage_dir);
         crate::engram_catalog::refresh_catalog(storage_dir);
         if !gated {
-            settings::legacy_catalog(&control, user_config_path.as_deref());
+            settings::legacy_catalog(&control);
         }
         settings::initialize_task_cleanup(ctx, storage_dir);
     }
@@ -735,7 +734,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 tokio::select! {
                     frame = reader_rx.recv() => (frame, false, false, None, None),
                     frame = run_scopes.next_ready(&mut run_ready_rx) => (frame.map(Ok), false, false, None, None),
-                    frame = database_waits.next(), if !database_waits.is_empty() => (Some(Ok(frame)), true, false, None, None),
+                    (frame, resume) = database_waits.next_with_step(), if !database_waits.is_empty() => (Some(Ok(frame)), true, false, None, resume),
                     frame = ledger_ready_rx.recv() => (frame.map(Ok), true, true, None, None),
                     (frame, view) = settings_waits.next(), if settings_waits.waiting() => (Some(Ok(frame)), false, false, Some(view), None),
                     ready = step_order.next_dispatch() => (Some(Ok(ready.frame)), false, false, None, Some(ready.resume)),
@@ -807,6 +806,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 }
 
                 if step_resume.is_none() && !database_waited && !ledger_waited && frame.frame.header.ty == FrameType::Request && frame.frame.header.channel != 0 {
+                    ledger_edge.log_received(&frame, &routes);
                     dispatch_path_metrics.tool_received_decoded(&frame);
                 }
                 let DecodedFrame { frame, phase_trace, parsed_body, confinement, launch_restore, codemode_policies } = frame;

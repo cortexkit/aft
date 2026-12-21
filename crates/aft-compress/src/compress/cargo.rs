@@ -970,28 +970,36 @@ fn libtest_result_count(counts: &[Option<usize>; 4]) -> Option<usize> {
 
 fn cargo_test_total_line(lines: &[&str], successes: &[bool]) -> Option<String> {
     let mut open_starts = Vec::new();
+    let mut latest_match_in_group = std::collections::HashMap::new();
     let mut verdicts = Vec::new();
     let mut current_binary = None;
+    let mut start_group = 0usize;
     for (index, line) in lines.iter().enumerate() {
         if successes[index] {
             continue;
         }
         if let Some(binary) = cargo_test_binary_header(line) {
             current_binary = Some(binary);
+            start_group += 1;
         }
         match LibtestEvent::parse(line) {
             Some(LibtestEvent::Start(count)) => {
-                open_starts.push((count, index, current_binary));
+                open_starts.push((count, index, current_binary, start_group));
             }
             Some(LibtestEvent::Result(counts)) => {
                 let start = libtest_result_count(&counts).and_then(|reported| {
                     let at = open_starts
                         .iter()
-                        .rposition(|&(count, _, _)| count == reported)?;
-                    let (_, index, binary) = open_starts.remove(at);
+                        .rposition(|&(count, ..)| count == reported)?;
+                    let (_, index, binary, group) = open_starts.remove(at);
+                    let latest = latest_match_in_group
+                        .entry((reported, group))
+                        .or_insert(index);
+                    *latest = (*latest).max(index);
                     Some((index, binary))
                 });
                 verdicts.push((index, start, counts));
+                start_group += 1;
                 // A later libtest start without a new Cargo header may be a
                 // quiet binary, or a launcher whose status arrives late. Do
                 // not attribute it to the previous binary by default.
@@ -1000,19 +1008,38 @@ fn cargo_test_total_line(lines: &[&str], successes: &[bool]) -> Option<String> {
             None => {}
         }
     }
-    let cut_off_binaries = open_starts.len();
-
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut ignored = 0usize;
     let mut binaries = 0usize;
+    let mut cut_off_binaries = 0usize;
     let mut unparsed_binaries = 0usize;
     let mut result_binaries = std::collections::HashSet::new();
 
-    // Scan backwards so only runs with a later verdict can enclose this one.
-    // An unmatched start is not enough to prove that a verdict was nested.
+    // A verdict may pair with a killed helper's start rather than its parent's
+    // start. Only treat the earlier same-count start as covered if both share a
+    // Cargo binary header and no verdict separates them. Headerless starts may
+    // be separate binaries.
+    let mut unmatched_starts = open_starts
+        .into_iter()
+        .rev()
+        .filter_map(|(count, index, binary, group)| {
+            let covered = binary.is_some()
+                && latest_match_in_group
+                    .get(&(count, group))
+                    .is_some_and(|&matched_index| matched_index > index);
+            (!covered).then_some(index)
+        })
+        .peekable();
+
+    // Scan backwards: the earliest start paired with a later verdict tells us
+    // whether a start or result is inside a finished run. Cargo runs its test
+    // binaries sequentially, so an unmatched start inside one is a helper.
     let mut earliest_later_start = lines.len();
     for (index, start, counts) in verdicts.into_iter().rev() {
+        while let Some(unmatched_index) = unmatched_starts.next_if(|&start| start > index) {
+            cut_off_binaries += usize::from(unmatched_index < earliest_later_start);
+        }
         // Check pairing before nested filtering: a nested result still needs
         // its own start, even though its counts are not summed separately.
         let Some((start_index, binary)) = start else {
@@ -1041,6 +1068,9 @@ fn cargo_test_total_line(lines: &[&str], successes: &[bool]) -> Option<String> {
             _ => unparsed_binaries += 1,
         }
     }
+    cut_off_binaries += unmatched_starts
+        .filter(|&index| index < earliest_later_start)
+        .count();
 
     if binaries == 0 || binaries + cut_off_binaries < 2 {
         return None;
@@ -1087,13 +1117,14 @@ fn trim_trailing_lines(input: &str) -> String {
         .join("\n")
 }
 
-/// Lines a byte-capped bash reply must retain even when stderr follows the
-/// test results. Names and totals are never capped; priority protection covers
-/// the first twenty distinct panic locations so backtraces cannot consume the
-/// reply. Already bounded panic sections also retain their message lines.
+/// Lines to prefer over ordinary context in a byte-capped bash reply.
 pub struct TestVerdict {
     pub required: Vec<usize>,
     pub empty_results: Vec<usize>,
+    pub failure_names: Vec<usize>,
+    pub panic_locations: Vec<usize>,
+    pub failure_details: Vec<usize>,
+    pub final_error: Option<usize>,
     /// Inclusive end of a failure summary already placed before other output.
     pub leading_failure_end: Option<usize>,
 }
@@ -1109,6 +1140,9 @@ pub fn test_verdict(lines: &[&str]) -> Option<TestVerdict> {
 
     let mut required = Vec::new();
     let mut empty_results = Vec::new();
+    let mut failure_names = Vec::new();
+    let mut panic_locations = Vec::new();
+    let mut final_error = None;
     let mut names = std::collections::HashMap::<_, [usize; 3]>::new();
     let mut locations = HashSet::new();
     let failure_headers = failure_list_headers(lines);
@@ -1135,9 +1169,17 @@ pub fn test_verdict(lines: &[&str]) -> Option<TestVerdict> {
             counts[kind] += 1;
             counts[kind] > previous
         });
-        let is_panic = (trimmed.starts_with("thread '") && trimmed.contains("panicked at"))
-            || (index > 0 && lines[index - 1].trim_end().ends_with("panicked at"));
-        let is_location = is_panic && locations.len() < 20 && locations.insert(trimmed);
+        if is_name {
+            failure_names.push(index);
+        }
+        let is_location = locations.len() < FAILURE_DETAIL_LINES
+            && panic_site(lines, index).is_some_and(|site| locations.insert(site));
+        if is_location {
+            panic_locations.push(index);
+        }
+        if is_error_diagnostic(line) {
+            final_error = Some(index);
+        }
         if trimmed.starts_with(
             "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
         ) {
@@ -1152,8 +1194,10 @@ pub fn test_verdict(lines: &[&str]) -> Option<TestVerdict> {
             required.push(index);
         }
     }
-    if let Some(bounded) = bounded_failure_verdict_lines(lines, &failure_headers, &successes) {
-        required.extend(bounded);
+    let failure_details =
+        bounded_failure_verdict_lines(lines, &failure_headers, &successes).unwrap_or_default();
+    if !failure_details.is_empty() {
+        required.extend(&failure_details);
         required.sort_unstable();
         required.dedup();
     }
@@ -1184,8 +1228,24 @@ pub fn test_verdict(lines: &[&str]) -> Option<TestVerdict> {
     Some(TestVerdict {
         required,
         empty_results,
+        failure_names,
+        panic_locations,
+        failure_details,
+        final_error,
         leading_failure_end,
     })
+}
+
+fn panic_site<'a>(lines: &[&'a str], index: usize) -> Option<&'a str> {
+    let line = lines[index].trim();
+    if line.starts_with("thread '") {
+        let (_, site) = line.rsplit_once(" panicked at ")?;
+        // Older Rust versions put the quoted message before the location.
+        return Some(site.rsplit_once("', ").map_or(site, |(_, site)| site));
+    }
+    // A panic header may end before the location, which is on the next line.
+    let previous = lines.get(index.checked_sub(1)?)?.trim();
+    (previous.starts_with("thread '") && previous.ends_with(" panicked at")).then_some(line)
 }
 
 fn bounded_failure_verdict_lines(
@@ -1958,24 +2018,46 @@ error: could not compile `demo` (lib test) due to 1 previous error
         );
     }
 
-    #[test]
-    fn cargo_test_total_marks_nested_test_without_a_result_as_cut_off() {
-        let output = concat!(
-            "     Running unittests src/lib.rs (target/debug/deps/aft_shell-123)\n",
-            "\nrunning 354 tests\n",
-            "\nrunning 1 test\n",
-            "test launch::tests::parent_death_before_release_kills_the_suspended_target ... ok\n",
-            "\ntest result: ok. 339 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out\n",
-            "     Running tests/probe_release_isolation.rs (target/debug/deps/probe_release_isolation-456)\n",
-            "\nrunning 2 tests\n",
-            "\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
-        );
+    const CARGO_TEST_WITH_KILLED_CHILDREN: &str = concat!(
+        "     Running unittests src/lib.rs (target/debug/deps/cerebellum-123)\n",
+        "\nrunning 3 tests\n",
+        "\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+        "     Running tests/config.rs (target/debug/deps/config-456)\n",
+        "\nrunning 2 tests\n",
+        "\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+        "     Running tests/cerebellum_linux.rs (target/debug/deps/cerebellum_linux-789)\n",
+        "\nrunning 172 tests\n",
+        "\nrunning 1 test\n",
+        "test launcher_death_before_release ... ok\n",
+        "\nrunning 1 test\n",
+        "test launcher_death_during_release ... ok\n",
+        "\nrunning 1 test\n",
+        "test launcher_death_after_release ... ok\n",
+        "\ntest result: ok. 145 passed; 0 failed; 27 ignored; 0 measured; 0 filtered out; finished in 0.42s\n",
+    );
 
-        let result = compress_test(output, Some(0));
+    #[test]
+    fn cargo_test_total_ignores_nested_starts_without_results() {
+        let result = compress_test(CARGO_TEST_WITH_KILLED_CHILDREN, Some(0));
 
         assert!(
             result.text.lines().any(|line| line
-                == "cargo test total: 341 passed, 0 failed, 15 ignored across 2 binaries (incomplete: 1 test binary was cut off before reporting a result)"),
+                == "cargo test total: 150 passed, 0 failed, 27 ignored across 3 binaries"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_keeps_real_cut_off_after_nested_starts() {
+        let output = format!(
+            "{CARGO_TEST_WITH_KILLED_CHILDREN}     Running tests/aborted.rs (target/debug/deps/aborted-012)\n\nrunning 1 test\n"
+        );
+        let result = compress_test(&output, Some(101));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 150 passed, 0 failed, 27 ignored across 3 binaries (incomplete: 1 test binary was cut off before reporting a result)"),
             "{}",
             result.text
         );
@@ -2067,6 +2149,108 @@ error: could not compile `demo` (lib test) due to 1 previous error
         assert!(compress_test(output, Some(0)).text.lines().any(
             |line| line == "cargo test total: 1 passed, 0 failed, 1 ignored across 2 binaries"
         ));
+    }
+
+    const CARGO_TEST_WITH_EQUAL_COUNT_CHILD: &str = concat!(
+        "     Running unittests src/lib.rs (target/debug/deps/example-123)\n",
+        "\nrunning 2 tests\n",
+        "\ntest result: ok. 2 passed; 0 failed; 0 ignored\n",
+        "     Running tests/launcher.rs (target/debug/deps/launcher-456)\n",
+        "\nrunning 1 test\n",
+        "\nrunning 1 test\n",
+    );
+
+    #[test]
+    fn cargo_test_total_covers_same_count_killed_child() {
+        let output = format!(
+            "{CARGO_TEST_WITH_EQUAL_COUNT_CHILD}\ntest result: ok. 1 passed; 0 failed; 0 ignored\n"
+        );
+        let result = compress_test(&output, Some(0));
+
+        assert!(
+            result
+                .text
+                .lines()
+                .any(|line| line
+                    == "cargo test total: 3 passed, 0 failed, 0 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_preserves_outer_verdict_for_same_count_reporting_child() {
+        let output = format!(
+            "{CARGO_TEST_WITH_EQUAL_COUNT_CHILD}\ntest result: ok. 0 passed; 0 failed; 1 ignored\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n"
+        );
+        let result = compress_test(&output, Some(0));
+
+        assert!(
+            result
+                .text
+                .lines()
+                .any(|line| line
+                    == "cargo test total: 3 passed, 0 failed, 0 ignored across 2 binaries"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_keeps_same_count_cut_off_before_next_header() {
+        let output = concat!(
+            "     Running unittests src/lib.rs (target/debug/deps/example-123)\n",
+            "\nrunning 1 test\n",
+            "     Running tests/launcher.rs (target/debug/deps/launcher-456)\n",
+            "\nrunning 1 test\n",
+            "\ntest result: ok. 1 passed; 0 failed; 0 ignored\n",
+        );
+        let result = compress_test(output, Some(101));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 1 passed, 0 failed, 0 ignored across 1 binary (incomplete: 1 test binary was cut off before reporting a result)"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_keeps_same_count_cut_off_without_headers() {
+        let output = concat!(
+            "running 2 tests\n",
+            "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+            "running 1 test\n",
+            "running 1 test\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+        );
+        let result = compress_test(output, Some(101));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 3 passed, 0 failed, 0 ignored across 2 binaries (incomplete: 1 test binary was cut off before reporting a result)"),
+            "{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn cargo_test_total_keeps_same_count_cut_off_across_verdicts() {
+        let output = concat!(
+            "running 1 test\n",
+            "running 2 tests\n",
+            "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+            "running 1 test\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+        );
+        let result = compress_test(output, Some(101));
+
+        assert!(
+            result.text.lines().any(|line| line
+                == "cargo test total: 3 passed, 0 failed, 0 ignored across 2 binaries (incomplete: 1 test binary was cut off before reporting a result)"),
+            "{}",
+            result.text
+        );
     }
 
     #[test]

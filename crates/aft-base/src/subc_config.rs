@@ -252,21 +252,6 @@ pub fn read_local_cortexkit_config_tiers_for_harness(
     read_tiers_from(user_config_path, &path)
 }
 
-/// The `disabled_tools` list the module-wide subc catalog is filtered by,
-/// read once when the module connects. Only the user file applies: the catalog
-/// is shared by every route, so project files and per-harness overrides (which
-/// differ per route) cannot shape it. A config the resolver rejects yields the
-/// default list, the same one a missing file gives.
-pub fn catalog_disabled_tools(user_config_path: Option<&Path>) -> Vec<String> {
-    match catalog_user_config(user_config_path) {
-        Ok(config) => config.disabled_tools,
-        Err(reason) => {
-            log::warn!("subc catalog: user config rejected ({reason}); filtering by the default disabled_tools");
-            crate::config::Config::default().disabled_tools
-        }
-    }
-}
-
 /// Read process-wide catalog settings from the user's file when the daemon does not supply managed settings.
 pub fn catalog_user_config(
     user_config_path: Option<&Path>,

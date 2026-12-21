@@ -87,7 +87,7 @@ jobs:
           export AFT_TEST_BWRAP_AFT="${CARGO_TARGET_DIR:-$PWD/target}/debug/aft"
           test -x "$AFT_TEST_BWRAP_AFT"
           run_test() { bash crates/aft/tests/sandbox_acceptance/ci-test.sh "$@"; }
-          run_test cargo test -p aft-tools --features test-timing-hooks --lib -- bwrap_roles bwrap_core bwrap_failures --nocapture
+          run_test cargo test -p aft-tools --features test-timing-hooks --lib -- bwrap_roles bwrap_core bwrap_failures bwrap_symlink bwrap_linked bwrap_credentials_mode --nocapture
           run_test cargo test -p aft-shell --features test-hooks --lib -- bwrap_composition --nocapture
           # Expand the cgroup path within the new scope, not in this shell.
           # shellcheck disable=SC2016
