@@ -153,16 +153,22 @@ impl Listener {
             logs: Arc::new(Mutex::new(Vec::new())),
         });
         let worker = shared.clone();
+        #[cfg(windows)]
+        let worker_endpoint = endpoint.clone();
         drop(_entered);
         if let Err(error) = std::thread::Builder::new()
             .name("aft-secret-listener".into())
             .spawn(move || {
+                #[cfg(unix)]
+                let serve = serve(server, worker.clone(), handler);
+                #[cfg(windows)]
+                let serve = serve(server, worker.clone(), handler, worker_endpoint);
                 #[cfg(test)]
                 crate::logging::capture_log_lines_into(worker.logs.clone(), || {
-                    runtime.block_on(serve(server, worker.clone(), handler))
+                    runtime.block_on(serve)
                 });
                 #[cfg(not(test))]
-                runtime.block_on(serve(server, worker.clone(), handler));
+                runtime.block_on(serve);
                 worker.revoke();
             })
         {
@@ -386,8 +392,13 @@ type Server = Stream;
 
 #[cfg(windows)]
 fn pipe(endpoint: &Path) -> io::Result<Server> {
-    use std::os::windows::io::IntoRawHandle;
     let pipe = super::windows_job::create_helper_pipe(endpoint.as_os_str())?;
+    pipe_from_handle(pipe)
+}
+
+#[cfg(windows)]
+fn pipe_from_handle(pipe: std::os::windows::io::OwnedHandle) -> io::Result<Server> {
+    use std::os::windows::io::IntoRawHandle;
     // The confinement module creates a user-only, overlapped named pipe.
     unsafe { Server::from_raw_handle(pipe.into_raw_handle()) }
 }
@@ -433,8 +444,7 @@ async fn serve(server: Server, shared: Arc<Shared>, handler: Handler) {
 }
 
 #[cfg(windows)]
-async fn serve(server: Server, shared: Arc<Shared>, handler: Handler) {
-    let server = Arc::new(server);
+async fn serve(mut server: Server, shared: Arc<Shared>, handler: Handler, endpoint: PathBuf) {
     let mut stop = shared.stop.subscribe();
     let mut timer = tokio::time::interval(Duration::from_millis(25));
     loop {
@@ -443,16 +453,21 @@ async fn serve(server: Server, shared: Arc<Shared>, handler: Handler) {
             _ = stop.changed() => break,
             _ = timer.tick() => if !shared.leader_live() { break; },
             connected = server.connect() => if connected.is_err() { break; } else {
+                // Never reuse an overlapped handle: a read or error from its
+                // previous peer can still be queued. Keep at least one instance
+                // open while installing the next listener under the same name.
+                let Some(next) = next_pipe(&endpoint, &shared, &mut stop).await else { break; };
+                let connected = Arc::new(std::mem::replace(&mut server, next));
                 let verified = {
                     let gate = shared.gate.lock().unwrap_or_else(|error| error.into_inner());
                     gate.session.as_ref().ok_or_else(|| unverified(shared.program)).and_then(|session| {
-                        let caller = session.verify_pipe(server.as_ref(), shared.program)?;
+                        let caller = session.verify_pipe(connected.as_ref(), shared.program)?;
                         shared.check(&gate, &caller)?;
                         Ok(caller)
                     })
                 };
                 if let Ok(caller) = verified {
-                    let connection = Connection { stream: server.clone(), shared: shared.clone(), caller, stop: shared.stop.subscribe(), closed: false };
+                    let connection = Connection { stream: connected.clone(), shared: shared.clone(), caller, stop: shared.stop.subscribe(), closed: false };
                     let future = handler(connection);
                     tokio::pin!(future);
                     loop {
@@ -466,18 +481,54 @@ async fn serve(server: Server, shared: Arc<Shared>, handler: Handler) {
                             }
                         }
                     }
-                    if !wait_for_client_close(&server, &mut stop).await { return; }
+                    if !wait_for_client_close(&connected, &mut stop).await { return; }
                 } else if let Err(refusal) = verified { audit(shared.program, refusal); }
-                if server.disconnect().is_err() { break; }
+                // Disconnect now so a canceled overlapped operation cannot
+                // keep the refused peer waiting for Tokio to drop the handle.
+                let _ = connected.disconnect();
             }
         }
     }
     shared.revoke();
 }
 
+#[cfg(windows)]
+async fn next_pipe(
+    endpoint: &Path,
+    shared: &Shared,
+    stop: &mut watch::Receiver<bool>,
+) -> Option<Server> {
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+    let deadline = tokio::time::Instant::now() + SYNC_SEND_TIMEOUT;
+    loop {
+        if *stop.borrow() || !shared.leader_live() {
+            return None;
+        }
+        match super::windows_job::create_next_helper_pipe(endpoint.as_os_str())
+            .and_then(pipe_from_handle)
+        {
+            Ok(pipe) => return Some(pipe),
+            // Mio may retain a closed instance until its cancellation completes.
+            Err(error)
+                if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::select! {
+                    _ = stop.changed() => return None,
+                    _ = tokio::time::sleep(Duration::from_millis(5)) => {},
+                }
+            }
+            Err(error) => {
+                crate::slog_debug!("local secret helper could not create the next pipe: {error}");
+                return None;
+            }
+        }
+    }
+}
+
 /// Disconnecting a named pipe discards reply bytes the client has not read yet,
-/// so a slow client would lose an answer the handler already wrote. Before the
-/// pipe is reused, wait for the client to close its end, discarding anything it
+/// so a slow client would lose an answer the handler already wrote. Before
+/// disconnecting, wait for the client to close its end, discarding anything it
 /// still sends, for at most the delivery deadline. Returns false when the
 /// listener is stopping.
 #[cfg(windows)]
@@ -650,7 +701,7 @@ mod sync_windows_tests {
             .open(endpoint)
             .unwrap();
         if std::env::var_os("AFT_SYNC_PIPE_OUTSIDE_JOB").is_some() {
-            let result = pipe.write_all(b"ping").and_then(|()| pipe.read(&mut [0]));
+            let result = pipe.write_all(b"deny").and_then(|()| pipe.read(&mut [0]));
             match result {
                 Ok(0) => {}
                 Err(error)
@@ -843,12 +894,25 @@ mod sync_windows_tests {
             .unwrap();
         let outside_status = wait_for_peer(&mut outsider);
         assert!(leader.try_wait().unwrap().is_none());
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "outsider invoked the handler"
+        );
         leader.stdin.take().unwrap().write_all(b"start\n").unwrap();
         let inside_status = wait_for_peer(&mut leader);
-        assert!(outside_status.success(), "{outside_status}");
-        assert!(inside_status.success(), "{inside_status}");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(outside_status.success(), "outside Job: {outside_status}");
+        assert!(
+            inside_status.success(),
+            "inside Job: {inside_status}; handler calls: {}; diagnostics: {:?}",
+            calls.load(Ordering::SeqCst),
+            listener.shared.logs.lock().unwrap()
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "verified peer must invoke the handler once"
+        );
 
         listener.revoke();
         let deadline = Instant::now() + Duration::from_secs(5);

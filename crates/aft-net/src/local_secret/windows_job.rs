@@ -197,6 +197,18 @@ pub fn user_token() -> io::Result<OwnedHandle> {
 /// The handle is overlapped so a listener can adopt it into its async runtime.
 #[cfg(windows)]
 pub fn create_helper_pipe(name: &OsStr) -> io::Result<OwnedHandle> {
+    create_helper_pipe_instance(name, true)
+}
+
+/// Open the next instance while the listener still owns a connected instance
+/// of the same pipe. It has the same access-control list as the first.
+#[cfg(windows)]
+pub fn create_next_helper_pipe(name: &OsStr) -> io::Result<OwnedHandle> {
+    create_helper_pipe_instance(name, false)
+}
+
+#[cfg(windows)]
+fn create_helper_pipe_instance(name: &OsStr, first: bool) -> io::Result<OwnedHandle> {
     use windows_sys::Win32::{
         Foundation::LocalFree,
         Security::Authorization::{
@@ -268,12 +280,19 @@ pub fn create_helper_pipe(name: &OsStr) -> io::Result<OwnedHandle> {
         bInheritHandle: 0,
     };
     let name = name.encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let open_mode = PIPE_ACCESS_DUPLEX
+        | FILE_FLAG_OVERLAPPED
+        | if first {
+            FILE_FLAG_FIRST_PIPE_INSTANCE
+        } else {
+            0
+        };
     let raw = unsafe {
         CreateNamedPipeW(
             name.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1,
+            2,
             4096,
             4096,
             0,
@@ -401,6 +420,13 @@ mod windows_confinement {
         };
         let name = format!(r"\\.\pipe\aft-confinement-acl-{}", std::process::id());
         let pipe = create_helper_pipe(OsStr::new(&name)).unwrap();
+        assert_eq!(
+            create_helper_pipe(OsStr::new(&name))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32),
+            "the first-instance check must reject a name already in use"
+        );
         let mut descriptor = std::ptr::null_mut();
         let mut acl = std::ptr::null_mut();
         assert_eq!(
