@@ -49,11 +49,15 @@ fn bash_targets(f: &Fixture, command: &str) -> Vec<AccessGrant> {
 }
 
 fn powershell_targets(f: &Fixture, command: &str) -> Vec<AccessGrant> {
-    let (_, mut targets, written) = capture_escape_argument_check(|| {
+    powershell_report(f, command).targets
+}
+
+fn powershell_report(f: &Fixture, command: &str) -> EscapeArgumentReport {
+    let (_, mut report) = capture_escape_argument_report(|| {
         collect_powershell_escape_arguments(command, &f.root, Some(&f.root))
     });
-    targets.extend(written);
-    targets
+    report.targets.append(&mut report.written);
+    report
 }
 
 #[cfg(unix)]
@@ -131,6 +135,23 @@ fn powershell_escape_guessed_folders_add_only_existing_paths() {
         if command.starts_with("Get-Content key") {
             assert!(!names(&targets, &f.key), "{command}: {targets:?}");
         }
+    }
+}
+
+#[test]
+fn powershell_escape_places_deferred_bodies_in_call_folders() {
+    let f = fixture();
+    for command in [
+        "function f { Get-Content key }; Set-Location sub; f",
+        "filter f { Get-Content key }; Set-Location sub; F",
+        "$body = { Get-Content key }; Set-Location sub; & $body",
+        "Set-Location sub; & { Get-Content key }",
+        "Set-Location sub; . { Get-Content key }",
+        "Set-Location sub; Invoke-Command -ScriptBlock { Get-Content key }",
+    ] {
+        let report = powershell_report(&f, command);
+        assert!(names(&report.targets, &f.key), "{command}: {report:?}");
+        assert!(!report.unplaced_relative, "{command}: {report:?}");
     }
 }
 

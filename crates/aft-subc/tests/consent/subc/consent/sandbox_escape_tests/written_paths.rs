@@ -210,10 +210,7 @@ async fn sandbox_escape_sends_commands_it_cannot_fully_read_to_the_card() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
-/// The PowerShell reader marks a colon after the drive, a quote in a native
-/// argument and every `dotnet` command as unreadable. They reach the card.
-#[tokio::test]
-async fn sandbox_escape_sends_unreadable_powershell_to_the_card() {
+fn in_powershell_preflight_process(test: &str) -> bool {
     use std::{os::unix::fs::PermissionsExt, process::Command};
 
     // The test only reaches preflight; it needs a discoverable pwsh, not a
@@ -230,7 +227,7 @@ async fn sandbox_escape_sends_unreadable_powershell_to_the_card() {
         )
         .unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
-            .arg("sandbox_escape_sends_unreadable_powershell_to_the_card")
+            .arg(test)
             .env(CHILD, "1")
             .env("PATH", path)
             .output()
@@ -241,6 +238,37 @@ async fn sandbox_escape_sends_unreadable_powershell_to_the_card() {
             "{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        return false;
+    }
+    true
+}
+
+#[tokio::test]
+async fn sandbox_escape_refuses_powershell_function_operand_in_call_folder() {
+    if !in_powershell_preflight_process(
+        "sandbox_escape_refuses_powershell_function_operand_in_call_folder",
+    ) {
+        return;
+    }
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = escape_argument_fixture();
+    let root = f.ctx.config().project_root.clone().unwrap();
+    std::fs::create_dir(root.join("public")).unwrap();
+    let cases = [json!({
+        "command": "function f { Get-Content ../private/key }; Set-Location public; f",
+        "shell": "powershell",
+    })];
+    let mut mismatches = Vec::new();
+    expect_code(&f, &cases, "path_access_denied", &mut mismatches);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    assert!(f.fake.calls("consent.request").is_empty());
+}
+
+/// The PowerShell reader marks a colon after the drive, a quote in a native
+/// argument and every `dotnet` command as unreadable. They reach the card.
+#[tokio::test]
+async fn sandbox_escape_sends_unreadable_powershell_to_the_card() {
+    if !in_powershell_preflight_process("sandbox_escape_sends_unreadable_powershell_to_the_card") {
         return;
     }
 
