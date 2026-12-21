@@ -3464,7 +3464,7 @@ fn normalize_qualified_heading_base(symbol: &Symbol) -> String {
 /// Compare full labels before dropping section numbers or explicit ids, which
 /// can distinguish headings with the same title.
 fn heading_identity_is_full_name(symbol: &Symbol, query: &str) -> bool {
-    let matches = |label: &str| label == query || heading_label_text(label) == query;
+    let matches = |label: &str| label == query || visible_heading_label(label) == query;
     matches(&symbol.name)
         || (!symbol.scope_chain.is_empty() && matches(&qualified_heading_name(symbol)))
 }
@@ -3523,12 +3523,9 @@ fn heading_identity_has_slug(symbol: &Symbol, query_slug: &str) -> bool {
         || slugify_heading_label(&normalize_qualified_heading_base(symbol)) == query_slug
 }
 
-/// URL outlines and retry selectors keep the section number as displayed.
+/// A heading as a reader sees it: links keep only their text and escaped
+/// punctuation loses its backslash. Section numbers stay.
 pub(super) fn visible_heading_label(input: &str) -> String {
-    heading_label_text(input)
-}
-
-fn heading_label_text(input: &str) -> String {
     let delinked = strip_markdown_links(input);
     let mut chars = delinked.chars().peekable();
     let mut visible = String::with_capacity(delinked.len());
@@ -3543,7 +3540,7 @@ fn heading_label_text(input: &str) -> String {
 }
 
 fn normalize_heading_label(input: &str) -> String {
-    let mut value = collapse_heading_whitespace(&heading_label_text(input));
+    let mut value = collapse_heading_whitespace(&visible_heading_label(input));
 
     // A label can contain both a document prefix and a decorative symbol cluster.
     // Repeat the small cleanup sequence so either order is handled consistently.
