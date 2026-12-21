@@ -270,6 +270,26 @@ async fn sandbox_escape_refuses_powershell_function_operand_in_call_folder() {
 }
 
 #[tokio::test]
+async fn sandbox_escape_refuses_powershell_switch_operand_with_unknown_folder() {
+    if !in_powershell_preflight_process(
+        "sandbox_escape_refuses_powershell_switch_operand_with_unknown_folder",
+    ) {
+        return;
+    }
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = escape_argument_fixture();
+    let cases = [json!({
+        "command": "switch (1,2) { default { Get-Content key; $ExecutionContext.SessionState.Path.SetLocation($env:DIR) } }",
+        "shell": "powershell",
+        "env": { "DIR": "private" },
+    })];
+    let mut mismatches = Vec::new();
+    expect_code(&f, &cases, "sandbox_escape_unavailable", &mut mismatches);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    assert!(f.fake.calls("consent.request").is_empty());
+}
+
+#[tokio::test]
 async fn sandbox_escape_places_powershell_operands_before_opaque_effects() {
     if !in_powershell_preflight_process(
         "sandbox_escape_places_powershell_operands_before_opaque_effects",
