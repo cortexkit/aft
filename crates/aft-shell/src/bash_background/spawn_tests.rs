@@ -1087,6 +1087,10 @@ fn local_secret_scrub_spawn_off_and_empty_masks_preserve_bytes() {
             let task = registry.task(&id).unwrap();
             assert_eq!(fs::read(&task.paths.stdout).unwrap(), b"plain\0\xff\r\n");
             assert_eq!(fs::read(&task.paths.stderr).unwrap(), b"error\0\xff\r\n");
+            assert!(
+                !task.snapshot(0).output_incomplete,
+                "normal EOF is complete"
+            );
         }
         registry.shutdown();
     }
@@ -1167,6 +1171,19 @@ fn local_secret_scrub_natural_exit_drains_inherited_pipes_without_changing_exit_
             .unwrap();
         assert_eq!(status.info.status, BgTaskStatus::Failed);
         assert_eq!(status.exit_code, Some(7));
+        assert_eq!(status.output_incomplete, enabled);
+        assert_eq!(
+            status.info.status_reason.as_deref(),
+            enabled.then_some(
+                "Piped output may be incomplete: output drain deadline expired before EOF"
+            )
+        );
+        assert_eq!(
+            super::super::persistence::read_task(&task.paths.json)
+                .unwrap()
+                .output_incomplete,
+            enabled
+        );
         assert_eq!(fs::read(&task.paths.stdout).unwrap(), b"done\n");
         if enabled {
             assert_eq!(
