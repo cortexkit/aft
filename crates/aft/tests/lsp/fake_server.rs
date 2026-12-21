@@ -829,6 +829,7 @@ pub(crate) fn main() -> io::Result<()> {
     let mut held_hover = None;
     let mut client_dynamic_pull = false;
     let swift_index_fixture = std::env::var_os("AFT_FAKE_LSP_SWIFT_INDEX").is_some();
+    let swift_synchronize = std::env::var_os("AFT_FAKE_LSP_SWIFT_SYNCHRONIZE").is_some();
     let mut client_work_done_progress = false;
     let mut swift_dependency_changed = false;
     let mut swift_index_updated = false;
@@ -1469,6 +1470,16 @@ pub(crate) fn main() -> io::Result<()> {
                         write_response(&mut writer, id, Value::Null)?;
                     }
                 }
+                "workspace/synchronize" if swift_index_fixture => {
+                    if swift_synchronize {
+                        assert_eq!(params.as_ref().and_then(|params| params["index"].as_bool()), Some(true));
+                        swift_index_updated = swift_dependency_changed;
+                        write_response(&mut writer, id, Value::Null)?;
+                    } else {
+                        write_json_message(&mut writer, &json!({"jsonrpc": "2.0", "id": id,
+                            "error": {"code": -32601, "message": "method not found"}}))?;
+                    }
+                }
                 "textDocument/diagnostic" => {
                     if swift_index_fixture {
                         const STALE_RESULT_ID: &str = "before-swift-index-update";
@@ -2021,9 +2032,18 @@ pub(crate) fn main() -> io::Result<()> {
                     )?;
                 }
                 "textDocument/didOpen" => {
-                    // This fixture answers only pulls. A push for the open
-                    // document would let scoped inspect skip the request.
                     if swift_index_fixture {
+                        if swift_synchronize {
+                            // SourceKit can finish an incremental update without
+                            // another progress cycle. It publishes only on reopen.
+                            let items = if swift_index_updated { json!([]) } else { json!([{
+                                "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 7}},
+                                "severity": 1, "message": "'homeDirectory' is inaccessible due to 'private' protection level"
+                            }]) };
+                            write_publish_diagnostics(&mut writer, document_uri(&params), items)?;
+                        }
+                        // The pull fixture must not publish here: a push would
+                        // let scoped inspect skip the pull under test.
                         continue;
                     }
                     let uri = document_uri(&params);

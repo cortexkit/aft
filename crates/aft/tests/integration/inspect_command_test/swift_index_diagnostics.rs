@@ -220,3 +220,37 @@ fn scoped_swift_diagnostics_without_index_progress_keep_file_freshness() {
     assert_eq!(reply["inspect_terminal"], "fresh", "{reply:#}");
     assert_eq!(reply["complete"], true, "{reply:#}");
 }
+
+#[test]
+fn scoped_swift_diagnostics_synchronize_after_silent_index_update() {
+    let (_temp, root) = fixture_project();
+    let test = swift_package(&root);
+    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
+    {
+        let mut lsp = ctx.lsp();
+        lsp.override_binary(ServerKind::SourceKit, fake_server_path());
+        lsp.set_extra_env("AFT_FAKE_LSP_SWIFT_INDEX", "1");
+        lsp.set_extra_env("AFT_FAKE_LSP_SWIFT_SYNCHRONIZE", "1");
+    }
+
+    let initial = inspect_test(&ctx);
+    assert_eq!(initial["inspect_terminal"], "fresh", "{initial:#}");
+    signal_progress(&ctx, &test, 1, 0);
+    signal_progress(&ctx, &test, 2, 0);
+    let indexed = inspect_test(&ctx);
+    assert_eq!(indexed["inspect_terminal"], "fresh", "{indexed:#}");
+    assert!(
+        diagnostic_messages_for(&indexed, TEST_SOURCE)
+            .iter()
+            .any(|message| message == PRIVATE_ERROR),
+        "{indexed:#}"
+    );
+
+    // An already-open document won't get another push until it is reopened.
+    let config = ctx.config().clone();
+    ctx.lsp().ensure_file_open(&test, &config).unwrap();
+    edit_dependency(&ctx, &root);
+    let reply = inspect_test(&ctx);
+    assert_eq!(reply["inspect_terminal"], "fresh", "{reply:#}");
+    assert_eq!(reply["summary"]["diagnostics"]["errors"], 0, "{reply:#}");
+}
