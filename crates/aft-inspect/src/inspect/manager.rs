@@ -10,8 +10,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::cache::{
-    InspectCache, InspectCacheError, InspectCacheRead, InspectDbTimings, Tier2ContributionUpdates,
-    WRITER_RETRY_BACKOFF,
+    InspectCache, InspectCacheError, InspectCacheRead, InspectDbTimings, ResolverConfigObservation,
+    Tier2ContributionUpdates, WRITER_RETRY_BACKOFF,
 };
 use super::dispatch::{default_worker, DeadlineWorker, InspectDispatcher, InspectWorker};
 use super::freshness::{verify_contribution_file, ContributionFreshness};
@@ -2292,7 +2292,13 @@ impl InspectManager {
             Ok(cache) => cache,
             Err(message) => return JobOutcome::Failed { message },
         };
-        self.tier2_read_cached_from_cache(&snapshot, category, &caller_scope, cache.as_ref())
+        self.tier2_read_cached_from_cache(
+            &snapshot,
+            category,
+            &caller_scope,
+            cache.as_ref(),
+            |key| cache.get_aggregated_for_config(key, snapshot.config.as_ref()),
+        )
     }
 
     pub fn tier2_read_cached_readonly(
@@ -2300,6 +2306,22 @@ impl InspectManager {
         snapshot: InspectSnapshot,
         category: InspectCategory,
         caller_scope: JobScope,
+    ) -> JobOutcome {
+        let resolver_configs = ResolverConfigObservation::new(snapshot.project_root.clone());
+        self.tier2_read_cached_readonly_with_resolver_configs(
+            snapshot,
+            category,
+            caller_scope,
+            &resolver_configs,
+        )
+    }
+
+    pub fn tier2_read_cached_readonly_with_resolver_configs(
+        &self,
+        snapshot: InspectSnapshot,
+        category: InspectCategory,
+        caller_scope: JobScope,
+        resolver_configs: &ResolverConfigObservation,
     ) -> JobOutcome {
         if inspect_category_is_off(&snapshot.config.inspect, category) {
             return JobOutcome::off();
@@ -2330,7 +2352,13 @@ impl InspectManager {
                 }
             }
         };
-        self.tier2_read_cached_from_cache(&snapshot, category, &caller_scope, &cache)
+        self.tier2_read_cached_from_cache(&snapshot, category, &caller_scope, &cache, |key| {
+            cache.get_aggregated_with_resolver_configs(
+                key,
+                snapshot.config.as_ref(),
+                resolver_configs,
+            )
+        })
     }
 
     fn tier2_read_cached_from_cache(
@@ -2339,6 +2367,7 @@ impl InspectManager {
         category: InspectCategory,
         caller_scope: &JobScope,
         cache: &(impl InspectCacheRead + ?Sized),
+        get_aggregate: impl FnOnce(&JobKey) -> Result<Option<Value>, InspectCacheError>,
     ) -> JobOutcome {
         let key = JobKey::for_project_category(category);
         let in_flight = self
@@ -2346,7 +2375,7 @@ impl InspectManager {
             .lock()
             .map(|guard| guard.contains_key(&key))
             .unwrap_or(false);
-        match cache.get_aggregated_for_config(&key, snapshot.config.as_ref()) {
+        match get_aggregate(&key) {
             Ok(Some(payload)) => {
                 match self.tier2_cached_aggregate_is_fresh(snapshot, category, cache) {
                     Ok(true) => filter_outcome_for_scope_with_contributions(

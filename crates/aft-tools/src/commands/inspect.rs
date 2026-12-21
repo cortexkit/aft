@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 use crate::alert_state::AcceptedDiagnosticSnapshot;
 use crate::config::Config;
 use crate::context::AppContext;
+use crate::inspect::cache::ResolverConfigObservation;
 use crate::inspect::diagnostics_category::{
     indexing_wait_reason, inspect_request_timeout, run_diagnostics_category, scope_walk_gap,
     scoped_coverage_candidates, start_inspect_rust_checks, InspectProducerWaitGap,
@@ -723,6 +724,7 @@ fn handle_inspect_payload(
         )
     });
     let mut outcomes = BTreeMap::new();
+    let resolver_configs = ResolverConfigObservation::new(snapshot.project_root.clone());
     let mut rust_checks = Some(rust_checks);
     let mut retained_diagnostics = retained_diagnostics;
     for category in InspectCategory::active().iter().copied() {
@@ -933,7 +935,12 @@ fn handle_inspect_payload(
             } else {
                 // A read-only daemon may serve a cached aggregate only when the
                 // stat-verification path proves that artifact is still current.
-                manager.tier2_read_cached_readonly(snapshot.clone(), *category, scope.clone())
+                manager.tier2_read_cached_readonly_with_resolver_configs(
+                    snapshot.clone(),
+                    *category,
+                    scope.clone(),
+                    &resolver_configs,
+                )
             }
         } else if let Some(deadline) = blocking_tier1_deadline {
             manager.submit_category_until(snapshot.clone(), *category, scope.clone(), deadline)
@@ -8081,6 +8088,72 @@ mod deferred_terminal_tests {
             )
             .unwrap();
             drop(ctx);
+        }
+    }
+
+    #[test]
+    fn scoped_inspect_observes_resolver_configs_once_per_request() {
+        use crate::inspect::cache::resolver_config_walk_count_for_test;
+
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        std::fs::write(root.join("index.ts"), "export const value = 1;\n").unwrap();
+        std::fs::write(root.join("tsconfig.json"), r#"{"extends":"./settings"}"#).unwrap();
+        let dependency = root.join("settings.json");
+        std::fs::write(&dependency, "{}").unwrap();
+        let ctx = deferred_test_context(root);
+        ctx.update_config(|config| config.indexes.callgraph = false);
+        let manager = ctx.inspect_manager();
+        manager.set_automatic_tier2_refresh_allowed(false);
+        let snapshot = build_snapshot(&ctx).unwrap();
+        let seeded = [InspectCategory::UnusedExports, InspectCategory::Cycles];
+        for category in seeded {
+            let outcome = manager.tier2_run_with_reuse_blocking_fresh(
+                snapshot.clone(),
+                category,
+                JobScope::for_project(snapshot.project_root.clone()),
+            );
+            assert!(matches!(outcome, JobOutcome::Fresh { .. }), "{outcome:?}");
+        }
+
+        let run = |id: &str| {
+            let mut req = inspect_request(id);
+            req.params =
+                serde_json::json!({"scope": "index.ts", "sections": ["unused_exports", "cycles"]});
+            let scope = parse_scope(&req, &ctx, &snapshot.project_root).unwrap();
+            let before = resolver_config_walk_count_for_test();
+            let response = run_blocking_inspect_body(
+                &req,
+                &ctx,
+                &snapshot,
+                &scope,
+                ApplicableServerSnapshot::default(),
+                false,
+                false,
+                InspectPhaseLog::for_request(id.to_owned()),
+                InspectRequestDeadline::new(Duration::from_secs(60), Duration::from_secs(1)),
+                None,
+            );
+            assert!(response.success, "{response:?}");
+            assert_eq!(resolver_config_walk_count_for_test() - before, 1, "{id}");
+            response.data
+        };
+
+        let first = run("inspect-before-resolver-edit");
+        for category in seeded {
+            assert!(
+                first["summary"][category.as_str()]["count"].is_u64(),
+                "{first:#}"
+            );
+        }
+        std::fs::write(&dependency, r#"{"compilerOptions":{"target":"ES2022"}}"#).unwrap();
+        let second = run("inspect-after-resolver-edit");
+        for category in seeded {
+            assert_eq!(
+                second["summary"][category.as_str()]["not_computed"],
+                true,
+                "{second:#}"
+            );
         }
     }
 

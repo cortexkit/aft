@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
@@ -992,6 +993,15 @@ impl InspectCache {
         key: &JobKey,
         config: Option<&Config>,
     ) -> Result<Option<Arc<serde_json::Value>>, InspectCacheError> {
+        self.get_aggregated_shared_with_resolver_configs(key, config, None)
+    }
+
+    fn get_aggregated_shared_with_resolver_configs(
+        &self,
+        key: &JobKey,
+        config: Option<&Config>,
+        resolver_configs: Option<&ResolverConfigObservation>,
+    ) -> Result<Option<Arc<serde_json::Value>>, InspectCacheError> {
         self.refresh_read_marker()?;
         if !key.category.is_tier2() {
             return Ok(self
@@ -1015,6 +1025,7 @@ impl InspectCache {
             &self.project_key,
             &self.project_root,
             config,
+            resolver_configs,
         )?;
 
         let had_entry = {
@@ -1137,6 +1148,7 @@ impl InspectCache {
             &self.project_key,
             &self.project_root,
             config,
+            None,
         )?;
         let aggregate_blob = serde_json::to_vec(&aggregate)?;
         tx.execute(
@@ -1258,6 +1270,7 @@ impl InspectCache {
             &self.project_key,
             &self.project_root,
             config,
+            None,
         )?;
         tx.commit()?;
         sample_committed_writes(&conn);
@@ -1642,6 +1655,7 @@ impl InspectCache {
             &self.project_key,
             &self.project_root,
             config,
+            None,
         )
     }
 
@@ -1664,6 +1678,7 @@ impl InspectCache {
             &self.project_root,
             Some(config),
             version,
+            None,
         )
     }
 
@@ -1747,6 +1762,17 @@ impl ReadonlyInspectCache {
         config: &Config,
     ) -> Result<Option<serde_json::Value>, InspectCacheError> {
         self.inner.get_aggregated_for_config(key, config)
+    }
+
+    pub(super) fn get_aggregated_with_resolver_configs(
+        &self,
+        key: &JobKey,
+        config: &Config,
+        resolver_configs: &ResolverConfigObservation,
+    ) -> Result<Option<serde_json::Value>, InspectCacheError> {
+        self.inner
+            .get_aggregated_shared_with_resolver_configs(key, Some(config), Some(resolver_configs))
+            .map(|payload| payload.map(Arc::unwrap_or_clone))
     }
 
     pub fn latest_aggregate_any_hash(
@@ -2473,6 +2499,7 @@ fn contribution_set_hash_with_conn(
     project_key: &str,
     project_root: &Path,
     config: Option<&Config>,
+    resolver_configs: Option<&ResolverConfigObservation>,
 ) -> Result<String, InspectCacheError> {
     contribution_set_hash_with_version(
         conn,
@@ -2481,6 +2508,7 @@ fn contribution_set_hash_with_conn(
         project_root,
         config,
         TIER2_CONTRIBUTION_CACHE_VERSION,
+        resolver_configs,
     )
 }
 
@@ -2491,6 +2519,7 @@ fn contribution_set_hash_with_version(
     project_root: &Path,
     config: Option<&Config>,
     cache_version: u32,
+    resolver_configs: Option<&ResolverConfigObservation>,
 ) -> Result<String, InspectCacheError> {
     let mut stmt = conn.prepare(
         "SELECT file_path, file_hash FROM tier2_contributions \
@@ -2516,7 +2545,7 @@ fn contribution_set_hash_with_version(
         category,
         InspectCategory::DeadCode | InspectCategory::UnusedExports | InspectCategory::Cycles
     ) {
-        update_resolver_config_fingerprint_hash(&mut hasher, project_root)?;
+        update_resolver_config_fingerprint_hash(&mut hasher, project_root, resolver_configs)?;
     }
     update_inspect_config_fingerprint_hash(&mut hasher, category, config);
     Ok(hasher.finalize().to_hex().to_string())
@@ -2543,13 +2572,69 @@ fn update_inspect_config_fingerprint_hash(
     }
 }
 
+type ResolverConfigEntries = Vec<(String, blake3::Hash)>;
+
+/// A lazy observation shared by read-only aggregate lookups in one inspect request.
+/// Start a new observation for every request so changes to configs and resolution
+/// candidates are seen even when no source file changed.
+pub struct ResolverConfigObservation {
+    root: PathBuf,
+    entries: OnceCell<Result<ResolverConfigEntries, Arc<std::io::Error>>>,
+}
+
+impl ResolverConfigObservation {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            entries: OnceCell::new(),
+        }
+    }
+
+    fn entries(&self) -> Result<&[(String, blake3::Hash)], std::io::Error> {
+        self.entries
+            .get_or_init(|| {
+                let mut entries = Vec::new();
+                visit_resolver_config_fingerprint_entries(&self.root, |path, hash| {
+                    entries.push((path.to_owned(), hash));
+                })
+                .map(|()| entries)
+                .map_err(Arc::new)
+            })
+            .as_deref()
+            .map_err(|error| std::io::Error::new(error.kind(), Arc::clone(error)))
+    }
+}
+
 fn update_resolver_config_fingerprint_hash(
     hasher: &mut blake3::Hasher,
     project_root: &Path,
+    resolver_configs: Option<&ResolverConfigObservation>,
 ) -> Result<(), InspectCacheError> {
+    hasher.update(b"ts-js-resolver-configs\0");
+    let mut update = |path: &str, hash: blake3::Hash| {
+        hasher.update(path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(hash.as_bytes());
+        hasher.update(b"\0");
+    };
+    if let Some(observation) =
+        resolver_configs.filter(|observation| observation.root == project_root)
+    {
+        for (path, hash) in observation.entries()? {
+            update(path, *hash);
+        }
+    } else {
+        visit_resolver_config_fingerprint_entries(project_root, update)?;
+    }
+    Ok(())
+}
+
+fn visit_resolver_config_fingerprint_entries(
+    project_root: &Path,
+    mut visit: impl FnMut(&str, blake3::Hash),
+) -> std::io::Result<()> {
     let manifest_root =
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
-    hasher.update(b"ts-js-resolver-configs\0");
     for config in collect_resolver_config_dependency_files(project_root) {
         let relative_path = config
             .strip_prefix(&manifest_root)
@@ -2557,10 +2642,7 @@ fn update_resolver_config_fingerprint_hash(
             .to_string_lossy()
             .replace('\\', "/");
         let content_hash = blake3::hash(&crate::bounded_io::read(&config, None)?);
-        hasher.update(relative_path.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(content_hash.as_bytes());
-        hasher.update(b"\0");
+        visit(&relative_path, content_hash);
     }
     Ok(())
 }
@@ -2605,7 +2687,20 @@ fn collect_resolver_config_dependency_files(project_root: &Path) -> BTreeSet<Pat
     configs
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static RESOLVER_CONFIG_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn resolver_config_walk_count_for_test() -> usize {
+    RESOLVER_CONFIG_WALKS.with(std::cell::Cell::get)
+}
+
 fn walk_resolver_config_files(project_root: &Path) -> BTreeSet<PathBuf> {
+    #[cfg(any(test, feature = "test-support"))]
+    RESOLVER_CONFIG_WALKS.with(|count| count.set(count.get() + 1));
     #[cfg(any(test, feature = "test-support"))]
     let _profile = super::walk_profile::Walk::start("resolver_config_walk");
     // Prevent a disappearing child mount from making ReadDir::drop abort on ENXIO.
@@ -2951,6 +3046,43 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn resolver_config_observation_preserves_legacy_fingerprint_bytes() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let config = br#"{"extends":"./settings"}"#;
+        let settings = b"{}";
+        fs::write(root.join("tsconfig.json"), config).unwrap();
+        fs::write(root.join("settings.json"), settings).unwrap();
+
+        let legacy_bytes = |settings_path: &str| {
+            let mut bytes = b"ts-js-resolver-configs\0".to_vec();
+            bytes.extend_from_slice(settings_path.as_bytes());
+            bytes.push(0);
+            bytes.extend_from_slice(blake3::hash(settings).as_bytes());
+            bytes.extend_from_slice(b"\0tsconfig.json\0");
+            bytes.extend_from_slice(blake3::hash(config).as_bytes());
+            bytes.push(0);
+            blake3::hash(&bytes)
+        };
+        let fingerprint = |observation| {
+            let mut hasher = blake3::Hasher::new();
+            update_resolver_config_fingerprint_hash(&mut hasher, root, observation).unwrap();
+            hasher.finalize()
+        };
+
+        let first = ResolverConfigObservation::new(root.to_path_buf());
+        assert_eq!(fingerprint(Some(&first)), legacy_bytes("settings.json"));
+        assert_eq!(fingerprint(None), legacy_bytes("settings.json"));
+
+        // The resolver now picks the previously missing exact path, with the
+        // same bytes as the fallback. The path change also changes the hash.
+        fs::write(root.join("settings"), settings).unwrap();
+        let second = ResolverConfigObservation::new(root.to_path_buf());
+        assert_eq!(fingerprint(Some(&second)), legacy_bytes("settings"));
+        assert_eq!(fingerprint(None), legacy_bytes("settings"));
+    }
+
+    #[test]
     fn resolver_configs_skip_nested_linked_worktrees() {
         // tsconfig files inside a nested linked worktree belong to that
         // checkout's own scope, not this one's.
@@ -3009,6 +3141,7 @@ pub(crate) mod tests {
             &root,
             None,
             marker.unwrap_or(41),
+            None,
         )
         .unwrap();
         cache
@@ -4046,6 +4179,7 @@ pub(crate) mod tests {
                 &cache.project_root,
                 Some(&config),
                 40,
+                None,
             )
             .unwrap();
             cache
@@ -4111,6 +4245,7 @@ pub(crate) mod tests {
             &cache.project_root,
             Some(&config),
             34,
+            None,
         )
         .unwrap();
 
