@@ -17,6 +17,9 @@ pub struct InspectInventory {
     root: PathBuf,
     pub sources: Vec<PathBuf>,
     pub manifests: Vec<PathBuf>,
+    // The source-only inventory used for background job admission cannot
+    // answer entry-point discovery, even when it lists every source file.
+    pub(super) implicit_entry_points: Option<Vec<PathBuf>>,
 }
 
 #[cfg(test)]
@@ -126,6 +129,12 @@ mod tests {
             ("deep/a/b/c.py", "w = 1\n"),
             ("storage/pkg/package.json", "{}"),
             ("storage/pkg/internal.ts", "export const internal = 1;\n"),
+            ("storage/pkg/tool.config.mts", "export default {};\n"),
+            ("pkg/main.ts", "export const main = 1;\n"),
+            ("pkg/button.stories.tsx", "export const Story = {};\n"),
+            ("pkg/bin/launch.sh", "#!/bin/sh\n"),
+            ("pkg/dist/tool.config.ts", "export default {};\n"),
+            ("ignored/tool.config.ts", "export default {};\n"),
         ] {
             write(&root, path, contents);
         }
@@ -143,6 +152,22 @@ mod tests {
         let walked = InspectInventory::collect(&root, || true);
         assert_eq!(from_store.sources, walked.sources);
         assert_eq!(from_store.manifests, walked.manifests);
+        assert_eq!(
+            from_store.implicit_entry_points,
+            walked.implicit_entry_points
+        );
+        let implicit = walked.implicit_entry_points.as_ref().unwrap();
+        for kept in [
+            "storage/pkg/tool.config.mts",
+            "pkg/main.ts",
+            "pkg/button.stories.tsx",
+            "pkg/bin/launch.sh",
+        ] {
+            assert!(implicit.contains(&root.join(kept)), "{kept}");
+        }
+        for ignored in ["pkg/dist/tool.config.ts", "ignored/tool.config.ts"] {
+            assert!(!implicit.contains(&root.join(ignored)), "{ignored}");
+        }
         // The fixture exercises both sides of each rule.
         for kept in [
             "src/main.rs",
@@ -180,6 +205,38 @@ mod tests {
         let walked = InspectInventory::collect(&root, || true);
         assert!(walked.sources.contains(&root.join("src/added.rs")));
         assert_eq!(from_store.sources, walked.sources);
+    }
+
+    #[test]
+    fn published_inventory_refreshes_implicit_entry_points_after_file_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = canonicalize_normalized(temp.path());
+        write(&root, "src/index.ts", "export const value = 1;\n");
+        let fixture = crate::inspect::test_support::CheckoutFixture::open(&root, false);
+        let checkout = &fixture.checkout;
+        let resolve = || {
+            let view = checkout.view().expect("published view");
+            let inventory = Arc::new(InspectInventory::from_checkout(&root, &view).unwrap());
+            let _guard = inventory.install();
+            entry_points::resolve_entry_points(&root)
+        };
+        let path = root.join("src/tool.config.ts");
+        let before = resolve();
+        assert!(before.is_public_api_file(&root.join("src/index.ts")));
+        assert!(!before.is_liveness_root_file(&path));
+
+        write(&root, "src/tool.config.ts", "export default {};\n");
+        checkout.note_paths(std::slice::from_ref(&path));
+        let after = resolve();
+        assert!(after.is_liveness_root_file(&path));
+        assert_eq!(
+            after.executable_root_exports()[&path],
+            std::collections::BTreeSet::from(["default".to_owned()]),
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        checkout.note_paths(std::slice::from_ref(&path));
+        assert!(!resolve().is_liveness_root_file(&path));
     }
 
     /// The same comparison on a real checkout named by
@@ -315,6 +372,7 @@ pub fn for_background_job(root: &Path) -> Arc<InspectInventory> {
         root: canonicalize_normalized(root),
         sources: super::manager::scope_files(root, &scope),
         manifests: Vec::new(),
+        implicit_entry_points: None,
     })
 }
 
@@ -450,6 +508,7 @@ impl InspectInventory {
         }
         let mut sources = Vec::new();
         let mut manifests = Vec::new();
+        let mut implicit_entry_points = Vec::new();
         for record in view.current_state().paths() {
             if record.kind == aft_store::checkout::PathKind::Symlink {
                 continue;
@@ -471,7 +530,9 @@ impl InspectInventory {
             }
             let (name, directories) = components.split_last().expect("a member has a name");
             let manifest_name = matches!(*name, b"Cargo.toml" | b"package.json" | b"go.mod");
-            if manifest_name
+            let implicit_name =
+                entry_points::is_implicit_entry_point(Path::new(""), Path::new(relative.as_ref()));
+            if (manifest_name || implicit_name)
                 && !directories.iter().any(|directory| {
                     entry_points::should_skip_manifest_dir(Path::new(
                         String::from_utf8_lossy(directory).as_ref(),
@@ -479,17 +540,28 @@ impl InspectInventory {
                 })
             {
                 if let Some(path) = member_path(&normalized_root, &components) {
-                    manifests.push(path);
+                    // The lossy path above is only a prefilter; a non-UTF-8
+                    // filename may not match the entry-point rule on disk.
+                    if implicit_name
+                        && entry_points::is_implicit_entry_point(&normalized_root, &path)
+                    {
+                        implicit_entry_points.push(path.clone());
+                    }
+                    if manifest_name {
+                        manifests.push(path);
+                    }
                 }
             }
         }
         sources.sort();
         manifests.sort();
         manifests.dedup();
+        implicit_entry_points.sort();
         Ok(Self {
             root: normalized_root,
             sources,
             manifests,
+            implicit_entry_points: Some(implicit_entry_points),
         })
     }
 
@@ -499,7 +571,7 @@ impl InspectInventory {
         let _profile = super::walk_profile::Walk::start("shared_inventory");
         let normalized_root = canonicalize_normalized(root);
         let budget = Arc::new(keep_walking);
-        let (mut sources, mut manifests) = if walks_use_other_ignore_settings(root) {
+        let lists = if walks_use_other_ignore_settings(root) {
             let walk_budget = Arc::clone(&budget);
             let sources = crate::callgraph::walk_project_files_while(
                 root,
@@ -512,15 +584,24 @@ impl InspectInventory {
             )
             .collect();
             let entry_budget = Arc::clone(&budget);
-            let entries =
-                entry_points::uncached_entry_point_files_while(&normalized_root, move || {
-                    entry_budget()
-                });
+            let entries = entry_points::uncached_entry_point_files_while(
+                &normalized_root,
+                move || entry_budget(),
+                |path| {
+                    entry_points::is_entry_point_manifest(path)
+                        || entry_points::is_implicit_entry_point(&normalized_root, path)
+                },
+            );
             (
                 sources,
                 entries
-                    .into_iter()
+                    .iter()
                     .filter(|path| entry_points::is_entry_point_manifest(path))
+                    .cloned()
+                    .collect(),
+                entries
+                    .into_iter()
+                    .filter(|path| entry_points::is_implicit_entry_point(&normalized_root, path))
                     .collect(),
             )
         } else {
@@ -530,9 +611,10 @@ impl InspectInventory {
                 // inherit each policy's decision even when the union descends.
                 directories: HashMap<PathBuf, (bool, bool)>,
                 sources: Vec<PathBuf>,
-                // Retaining other files would sort the whole checkout again for
-                // each before/after file listing, but the hash only needs manifests.
+                // Keep only the candidates needed for entry-point resolution
+                // and hashing, rather than sorting the entire file list.
                 manifests: Vec<PathBuf>,
+                implicit_entry_points: Vec<PathBuf>,
             }
             let census = Arc::new(Mutex::new(Census::default()));
             let collected = Arc::clone(&census);
@@ -581,12 +663,23 @@ impl InspectInventory {
                     {
                         state.sources.push(entry.path().to_path_buf());
                     }
-                    if manifest && entry_points::is_entry_point_manifest(entry.path()) {
-                        let relative = entry
-                            .path()
-                            .strip_prefix(&walk_root)
-                            .expect("walk entry under root");
-                        state.manifests.push(entry_root.join(relative));
+                    if manifest {
+                        let is_manifest = entry_points::is_entry_point_manifest(entry.path());
+                        let is_implicit =
+                            entry_points::is_implicit_entry_point(&walk_root, entry.path());
+                        if is_manifest || is_implicit {
+                            let relative = entry
+                                .path()
+                                .strip_prefix(&walk_root)
+                                .expect("walk entry under root");
+                            let path = entry_root.join(relative);
+                            if is_implicit {
+                                state.implicit_entry_points.push(path.clone());
+                            }
+                            if is_manifest {
+                                state.manifests.push(path);
+                            }
+                        }
                     }
                 }
                 source || manifest
@@ -600,15 +693,19 @@ impl InspectInventory {
             (
                 std::mem::take(&mut state.sources),
                 std::mem::take(&mut state.manifests),
+                std::mem::take(&mut state.implicit_entry_points),
             )
         };
+        let (mut sources, mut manifests, mut implicit_entry_points) = lists;
         sources.sort();
         manifests.sort();
         manifests.dedup();
+        implicit_entry_points.sort();
         Self {
             root: normalized_root,
             sources,
             manifests,
+            implicit_entry_points: Some(implicit_entry_points),
         }
     }
 }

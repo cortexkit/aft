@@ -110,11 +110,11 @@ impl BgTask {
         let Some(remote) = state.metadata.remote.as_ref().filter(|r| r.explicit_runon) else {
             return;
         };
-        let launch = RunonLaunchState {
+        let launch = CachedRunonLaunchState {
             accepted: remote.accepted,
             progress: remote::RemoteProgress::of(remote),
-            admission_note: (!remote.accepted && !state.metadata.is_terminal())
-                .then(|| state.remote_admission_note.clone())
+            admission_progress: (!remote.accepted && !state.metadata.is_terminal())
+                .then(|| state.remote_admission_progress.clone())
                 .flatten(),
             // Before Accepted there is no command output; an accepted refusal
             // also never started. Accepted results keep the launch task handle.
@@ -226,18 +226,20 @@ impl BgTask {
             elapsed_ms: (!metadata.status.is_terminal())
                 .then(|| self.elapsed_for_metadata(metadata).as_millis() as u64),
             remote_job_id: remote_job_id(metadata),
-            remote_phase_note: state
-                .remote_admission_note
-                .as_ref()
-                .filter(|_| !metadata.is_terminal())
-                .filter(|_| metadata.child_pid.is_none())
-                .filter(|_| {
-                    metadata.remote.as_ref().is_some_and(|r| {
-                        !r.accepted && remote::RemotePhase::of(r) != remote::RemotePhase::Running
+            remote_phase_note: metadata.remote.as_ref().and_then(|remote| {
+                let now_ms = remote::admission_now_ms(Some(&self.project_root));
+                state
+                    .remote_admission_progress
+                    .as_ref()
+                    .filter(|_| {
+                        !metadata.is_terminal()
+                            && metadata.child_pid.is_none()
+                            && !remote.accepted
+                            && remote::RemotePhase::of(remote) != remote::RemotePhase::Running
                     })
-                })
-                .cloned()
-                .or_else(|| remote::remote_phase_note(metadata, unix_millis())),
+                    .map(|progress| progress.render(now_ms))
+                    .or_else(|| remote::remote_phase_note(metadata, now_ms))
+            }),
         }
     }
 
@@ -644,7 +646,7 @@ impl BgTaskRegistry {
             remote_worker_running: AtomicBool::new(false),
             terminal_render: Mutex::new(()),
             state: Mutex::new(BgTaskState {
-                remote_admission_note: None,
+                remote_admission_progress: None,
                 temp_cleanup: None,
                 temp_cleanup_retry: Default::default(),
                 removed_temp_dir: None,

@@ -12,6 +12,8 @@ use crate::protocol::{RawRequest, Response};
 
 #[cfg(unix)]
 mod host_lane;
+#[cfg(any(unix, windows))]
+pub mod run_once_check;
 
 // Foreground bash no longer has a 30s default kill cap. When `params.timeout`
 // is `None`, the spawn path passes `None` through and the registry applies
@@ -308,6 +310,10 @@ fn handle_with_preflight(
     } else {
         crate::commands::bash_remote_env::RemoteEnvPlan::default()
     };
+    // The agent's own per-call `env`, before configured values join it. A
+    // head's Run once checks these values (see `run_once_check`); the user's
+    // and the trusted project's configured values are theirs to set.
+    let request_env = params.env.clone();
     let mut applied_env = Vec::new();
     // Every configured name, including one a remote job does receive: the
     // remote request drops them all from its shell environment, so a value is
@@ -520,11 +526,7 @@ fn handle_with_preflight(
     }
 
     if let Some(blocked) = blocked_env_var(&params.env) {
-        return Response::error(
-            &req.id,
-            "blocked_env_var",
-            format!("bash env contains blocked variable: {blocked}"),
-        );
+        return blocked_env_var_refusal(&req.id, blocked);
     }
     crate::shell_env_provider::clear_request_control(&mut params.env);
 
@@ -681,33 +683,85 @@ fn handle_with_preflight(
         };
         let no_responder = crate::bash_permissions::no_shell_permission_responder();
         if params.escape_sandbox.is_some() && (no_responder || host_grant_id.is_none()) {
-            // Host questions come before escape approval, including approval
-            // from the project's program list on Unix. Without a host responder,
-            // keep safety asks but leave ordinary host-pattern approval to the
-            // escape card or, on Unix, the saved program list.
+            let check_arguments = host_grant_id.is_none() && !req.worker_session();
+            let scanner_required = no_responder
+                || params.permissions_requested
+                || ctx.config().bash_permissions
+                || params.shell.is_powershell();
+            // Check protected paths and answer file-access questions before
+            // either opening a card or matching saved programs. Without a
+            // host responder, the escape decision replaces approval of
+            // ordinary shell command patterns, not file-access checks.
             let scan = || {
-                scanner_permission_asks(
+                let mut asks = scanner_permission_asks(
                     &params,
                     ctx,
                     analysis_command,
                     analysis_workdir,
                     req.session(),
-                    no_responder,
+                    no_responder || check_arguments,
                     None,
                     crate::agent_child_env::bash_launch_locale_is_safe(None),
                     may_use_cdpath,
                     use_mxc_shell,
-                )
-            };
-            let mut asks = if no_responder {
-                let (asks, omitted) = crate::bash_permissions::scan::capture_omitted_targets(scan);
-                if let Err(response) = ctx.check_shell_escape_targets(&req.id, &asks, &omitted) {
-                    return response;
+                );
+                // A scan run only to collect arguments must not introduce
+                // ordinary shell asks on a route with those asks disabled.
+                if !scanner_required {
+                    asks.clear();
                 }
                 asks
-            } else {
-                scan()
             };
+            let scan_for_escape = || {
+                if no_responder {
+                    let (asks, omitted) =
+                        crate::bash_permissions::scan::capture_omitted_targets(scan);
+                    ctx.check_shell_escape_targets(&req.id, &asks, &omitted)?;
+                    Ok(asks)
+                } else {
+                    Ok(scan())
+                }
+            };
+            let project_root = ctx.config().project_root.clone();
+            let powershell = params.shell.is_powershell().then_some((
+                analysis_command,
+                analysis_workdir,
+                project_root.as_deref(),
+            ));
+            let (asks, arguments) = if check_arguments {
+                run_once_check::capture(powershell, scan_for_escape)
+            } else {
+                (scan_for_escape(), Default::default())
+            };
+            let mut asks = match asks {
+                Ok(asks) => asks,
+                Err(response) => return response,
+            };
+            // A shell permission answer cannot authorize a protected path, and
+            // a saved program does not either: check the whole words and the
+            // paths written inside them before asks and saved programs.
+            if let Err(response) =
+                ctx.check_shell_escape_argument_targets(&req.id, &arguments.targets)
+            {
+                return response;
+            }
+            if check_arguments {
+                if let Err(response) = run_once_check::check_written(
+                    ctx,
+                    &req.id,
+                    &params.command,
+                    &request_env,
+                    &[analysis_workdir, cwd.as_path()],
+                    arguments.written,
+                ) {
+                    return response;
+                }
+                if let Err(response) =
+                    run_once_check::refuse_unplaced(&req.id, arguments.unplaced_relative)
+                {
+                    return response;
+                }
+            }
             if let Err(response) =
                 ctx.filter_bash_outside_asks(&req.id, &mut asks, local_trusted_shell)
             {
@@ -1021,6 +1075,42 @@ fn handle_with_preflight(
         },
         None => None,
     };
+    // An approved Run once card: check the paths again now, just before the
+    // command starts, since a link may have changed while the card waited
+    // for the person. A match refuses and runs nothing.
+    #[cfg(any(unix, windows))]
+    if host_grant_id.is_some() && !req.worker_session() {
+        let project_root = ctx.config().project_root.clone();
+        let powershell = params.shell.is_powershell().then_some((
+            analysis_command,
+            analysis_workdir,
+            project_root.as_deref(),
+        ));
+        if let Err(response) = run_once_check::recheck_at_launch(
+            ctx,
+            &req.id,
+            &params.command,
+            &request_env,
+            &[analysis_workdir, spawn_workdir.as_path()],
+            powershell,
+            || {
+                scanner_permission_asks(
+                    &params,
+                    ctx,
+                    analysis_command,
+                    analysis_workdir,
+                    req.session(),
+                    true,
+                    None,
+                    crate::agent_child_env::bash_launch_locale_is_safe(None),
+                    may_use_cdpath,
+                    use_mxc_shell,
+                );
+            },
+        ) {
+            return response;
+        }
+    }
     let _local_delivery =
         crate::bash_background::secrets::local_call_scope(local_secret_call.eligible().cloned());
     let _git_context = local_secret_call.eligible().and_then(|call| {
@@ -1277,6 +1367,14 @@ fn project_env_trusted(ctx: &AppContext) -> bool {
 
 fn blocked_env_var(env: &HashMap<String, String>) -> Option<&str> {
     crate::bash_env::first_blocked_env_key(env)
+}
+
+fn blocked_env_var_refusal(id: &str, name: &str) -> Response {
+    Response::error(
+        id,
+        "blocked_env_var",
+        format!("bash env contains blocked variable: {name}"),
+    )
 }
 
 fn permissions_granted_cover(

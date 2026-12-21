@@ -1,7 +1,164 @@
-use super::{RemotePhase, RemoteTask};
+use super::RemoteTask;
 use crate::bash_background::notice_text::remote_running_duration;
-use crate::bash_background::persistence::PersistedTask;
+use crate::bash_background::persistence::{unix_millis, PersistedTask};
+#[cfg(unix)]
+use crate::exec_remote::types::Progress;
+use crate::exec_remote::types::ProgressPhase;
+#[cfg(unix)]
+use crate::lsp::manager::format_retry_delay;
 use crate::protocol::BashRemoteTiming;
+#[cfg(not(unix))]
+use aft_inspect::lsp::manager::format_retry_delay;
+use std::path::Path;
+use std::time::Duration;
+
+/// Where a remote job is, as far as its own stream has shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemotePhase {
+    /// Inputs are still being submitted; the runner has not accepted the job.
+    Submitting,
+    /// Submitted, but the runner has not supplied queue or execution evidence.
+    WaitingOnRunner,
+    /// Accepted at this queue position, and nothing has shown it started.
+    Queued { position: u32 },
+    /// The runner reported queue waiting without a queue position.
+    QueueWait {
+        elapsed_ms: u64,
+        received_at_ms: Option<u64>,
+    },
+    /// The command has started on the runner.
+    Running,
+}
+
+impl RemotePhase {
+    /// New runners report `Started`; output also proves execution for older runners.
+    pub fn of(remote: &RemoteTask) -> Self {
+        if !remote.accepted && remote.terminal.is_some() {
+            Self::Submitting
+        } else if remote.started.is_some() || remote.output_received {
+            Self::Running
+        } else if let (Some(_), Some(position)) = (remote.job_id, remote.queue_position) {
+            Self::Queued { position }
+        } else if let Some(elapsed_ms) = remote.queue_wait_ms {
+            Self::QueueWait {
+                elapsed_ms,
+                received_at_ms: remote.queue_wait_received_at_ms,
+            }
+        } else if !remote.accepted && remote.job_id.is_none() {
+            Self::Submitting
+        } else {
+            Self::WaitingOnRunner
+        }
+    }
+
+    /// A stable machine-readable name for replies.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Submitting => "submitting",
+            Self::WaitingOnRunner => "waiting_on_runner",
+            Self::Queued { .. } | Self::QueueWait { .. } => "queued",
+            Self::Running => "running",
+        }
+    }
+
+    /// The phase in words, naming the runner.
+    pub fn describe(self) -> String {
+        self.describe_at(unix_millis())
+    }
+
+    fn describe_at(self, now_ms: u64) -> String {
+        match self {
+            Self::Submitting => "submitting to ck-motor (capturing inputs; not accepted yet)".to_string(),
+            Self::WaitingOnRunner => {
+                "waiting on the runner (ck-motor has not reported a queue position or any output yet)"
+                    .to_string()
+            }
+            Self::Queued { .. } => "queued on ck-motor (no output yet)".to_string(),
+            Self::QueueWait {
+                elapsed_ms,
+                received_at_ms,
+            } => {
+                let elapsed_ms = received_at_ms.map_or(elapsed_ms, |received| {
+                    elapsed_at(elapsed_ms, received, now_ms)
+                });
+                format!("queued on the runner ({} s)", elapsed_ms / 1000)
+            }
+            Self::Running => "running on ck-motor (execution started)".to_string(),
+        }
+    }
+}
+
+fn elapsed_at(elapsed_ms: u64, received_at_ms: u64, now_ms: u64) -> u64 {
+    elapsed_ms.saturating_add(now_ms.saturating_sub(received_at_ms))
+}
+
+pub(crate) fn admission_now_ms(_root: Option<&Path>) -> u64 {
+    #[cfg(all(unix, any(test, feature = "test-support")))]
+    return super::source_cancel::runner_wall_now_ms(_root);
+    #[cfg(not(all(unix, any(test, feature = "test-support"))))]
+    unix_millis()
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteAdmissionProgress {
+    phase: ProgressPhase,
+    elapsed_ms: u64,
+    received_at_ms: u64,
+    detail: String,
+}
+
+impl RemoteAdmissionProgress {
+    #[cfg(unix)]
+    pub(super) fn from_frame(progress: &Progress, received_at_ms: u64) -> Option<Self> {
+        let phase = progress.phase();
+        if !matches!(
+            phase,
+            ProgressPhase::QueueWait
+                | ProgressPhase::Upload
+                | ProgressPhase::PlacementWait
+                | ProgressPhase::Connect
+        ) {
+            return None;
+        }
+        let detail = progress
+            .detail()
+            .filter(|_| !matches!(phase, ProgressPhase::QueueWait))
+            .map(super::admission::admission_progress_detail)
+            .unwrap_or_default();
+        Some(Self {
+            phase: phase.clone(),
+            elapsed_ms: progress.phase_elapsed_ms(),
+            received_at_ms,
+            detail,
+        })
+    }
+
+    pub(crate) fn render(&self, now_ms: u64) -> String {
+        let step = match self.phase {
+            ProgressPhase::QueueWait => {
+                return RemotePhase::QueueWait {
+                    elapsed_ms: self.elapsed_ms,
+                    received_at_ms: Some(self.received_at_ms),
+                }
+                .describe_at(now_ms);
+            }
+            ProgressPhase::Upload => "uploading its files",
+            ProgressPhase::PlacementWait => "waiting for a free build host",
+            ProgressPhase::Connect => "connecting to its build host",
+            _ => unreachable!("only admission phases have a progress note"),
+        };
+        let elapsed_ms = elapsed_at(self.elapsed_ms, self.received_at_ms, now_ms);
+        let elapsed = format_retry_delay(Duration::from_millis(elapsed_ms));
+        if self.detail.is_empty() {
+            format!("The remote job is {step} ({elapsed} so far).")
+        } else {
+            format!(
+                "The remote job is {step} ({elapsed} so far): {}.",
+                self.detail
+            )
+        }
+    }
+}
 
 fn live_remote(metadata: &PersistedTask) -> Option<&RemoteTask> {
     if metadata.is_terminal() || metadata.child_pid.is_some() {
@@ -74,7 +231,7 @@ pub(crate) fn remote_phase_note(metadata: &PersistedTask, now_ms: u64) -> Option
     if matches!(phase, RemotePhase::QueueWait { .. })
         || phase == RemotePhase::WaitingOnRunner && !remote.accepted
     {
-        return Some(phase.describe());
+        return Some(phase.describe_at(now_ms));
     }
     // The persisted task creation time includes submission as well as queueing.
     let queued_s = now_ms.saturating_sub(metadata.started_at) / 1000;

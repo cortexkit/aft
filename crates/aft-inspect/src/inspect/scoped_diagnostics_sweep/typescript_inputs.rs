@@ -280,7 +280,11 @@ mod tests {
     use super::*;
 
     fn probe() -> Probe {
-        Probe::new(Instant::now() + Duration::from_secs(5))
+        let mut probe = Probe::new(Instant::now() + Duration::from_secs(5));
+        // Production caps each pass at MAX_TIME; a loaded Windows runner can
+        // exceed it on these small trees. Tests of the time cap set it themselves.
+        probe.deadline = Instant::now() + Duration::from_secs(30);
+        probe
     }
 
     #[test]

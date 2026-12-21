@@ -1117,13 +1117,14 @@ fn trim_trailing_lines(input: &str) -> String {
         .join("\n")
 }
 
-/// Lines a byte-capped bash reply must retain even when stderr follows the
-/// test results. Names and totals are never capped; priority protection covers
-/// the first twenty distinct panic locations so backtraces cannot consume the
-/// reply. Already bounded panic sections also retain their message lines.
+/// Lines to prefer over ordinary context in a byte-capped bash reply.
 pub struct TestVerdict {
     pub required: Vec<usize>,
     pub empty_results: Vec<usize>,
+    pub failure_names: Vec<usize>,
+    pub panic_locations: Vec<usize>,
+    pub failure_details: Vec<usize>,
+    pub final_error: Option<usize>,
     /// Inclusive end of a failure summary already placed before other output.
     pub leading_failure_end: Option<usize>,
 }
@@ -1139,6 +1140,9 @@ pub fn test_verdict(lines: &[&str]) -> Option<TestVerdict> {
 
     let mut required = Vec::new();
     let mut empty_results = Vec::new();
+    let mut failure_names = Vec::new();
+    let mut panic_locations = Vec::new();
+    let mut final_error = None;
     let mut names = std::collections::HashMap::<_, [usize; 3]>::new();
     let mut locations = HashSet::new();
     let failure_headers = failure_list_headers(lines);
@@ -1165,9 +1169,17 @@ pub fn test_verdict(lines: &[&str]) -> Option<TestVerdict> {
             counts[kind] += 1;
             counts[kind] > previous
         });
-        let is_panic = (trimmed.starts_with("thread '") && trimmed.contains("panicked at"))
-            || (index > 0 && lines[index - 1].trim_end().ends_with("panicked at"));
-        let is_location = is_panic && locations.len() < 20 && locations.insert(trimmed);
+        if is_name {
+            failure_names.push(index);
+        }
+        let is_location = locations.len() < FAILURE_DETAIL_LINES
+            && panic_site(lines, index).is_some_and(|site| locations.insert(site));
+        if is_location {
+            panic_locations.push(index);
+        }
+        if is_error_diagnostic(line) {
+            final_error = Some(index);
+        }
         if trimmed.starts_with(
             "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
         ) {
@@ -1182,8 +1194,10 @@ pub fn test_verdict(lines: &[&str]) -> Option<TestVerdict> {
             required.push(index);
         }
     }
-    if let Some(bounded) = bounded_failure_verdict_lines(lines, &failure_headers, &successes) {
-        required.extend(bounded);
+    let failure_details =
+        bounded_failure_verdict_lines(lines, &failure_headers, &successes).unwrap_or_default();
+    if !failure_details.is_empty() {
+        required.extend(&failure_details);
         required.sort_unstable();
         required.dedup();
     }
@@ -1214,8 +1228,24 @@ pub fn test_verdict(lines: &[&str]) -> Option<TestVerdict> {
     Some(TestVerdict {
         required,
         empty_results,
+        failure_names,
+        panic_locations,
+        failure_details,
+        final_error,
         leading_failure_end,
     })
+}
+
+fn panic_site<'a>(lines: &[&'a str], index: usize) -> Option<&'a str> {
+    let line = lines[index].trim();
+    if line.starts_with("thread '") {
+        let (_, site) = line.rsplit_once(" panicked at ")?;
+        // Older Rust versions put the quoted message before the location.
+        return Some(site.rsplit_once("', ").map_or(site, |(_, site)| site));
+    }
+    // A panic header may end before the location, which is on the next line.
+    let previous = lines.get(index.checked_sub(1)?)?.trim();
+    (previous.starts_with("thread '") && previous.ends_with(" panicked at")).then_some(line)
 }
 
 fn bounded_failure_verdict_lines(
