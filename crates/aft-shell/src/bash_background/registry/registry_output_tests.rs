@@ -1416,7 +1416,7 @@ fn cargo_verdict_failed_nextest_keeps_whole_lines_under_pressure() {
             "        FAIL [   0.004s] prefrontal-base {name}\n  stdout ───\n\n    running 1 test\n    test {name} ... FAILED\n\n    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5939 filtered out; finished in 0.01s\n\n  stderr ───\n    thread '{name}' panicked at crates\\worker\\src\\checkout.rs:{location}:9:\n    checkout did not finish\n\n"
         ));
     }
-    stderr.push_str(&format!("────────────\n{summary}\n{error}\n"));
+    stderr.push_str(&format!("────────────\n{summary}\n{error}\nrunner finished\n"));
     let dir = tempfile::Builder::new()
         .prefix(&"completion-artifacts-".repeat(6))
         .tempdir()
@@ -1428,7 +1428,7 @@ fn cargo_verdict_failed_nextest_keeps_whole_lines_under_pressure() {
         &stderr.replace('\n', "\r\n"),
         100,
     );
-    for line in [summary, error, "wrapper finished"] {
+    for line in [summary, error, "wrapper finished", "runner finished"] {
         assert!(completion.lines().any(|shown| shown == line), "{completion}");
     }
     assert!(!completion.contains("...<truncated "), "{completion}");
