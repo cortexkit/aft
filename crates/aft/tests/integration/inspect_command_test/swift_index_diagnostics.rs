@@ -206,10 +206,11 @@ fn swift_index_end_rejects_an_unchanged_document_pull() {
 }
 
 #[test]
-fn scoped_swift_diagnostics_without_index_progress_keep_file_freshness() {
+fn scoped_swift_diagnostics_without_index_progress_wait_then_use_legacy_report() {
     let (_temp, root) = fixture_project();
     let test = swift_package(&root);
-    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
+    let budget_ms = 1_500;
+    let ctx = configured_context_with_diagnostics_timeout(&root, budget_ms);
     use_fake_sourcekit(&ctx);
     ctx.lsp()
         .set_extra_env("AFT_FAKE_LSP_SWIFT_SYNCHRONIZE", "unsupported");
@@ -218,9 +219,15 @@ fn scoped_swift_diagnostics_without_index_progress_keep_file_freshness() {
     assert_eq!(initial["inspect_terminal"], "fresh", "{initial:#}");
     signal_progress(&ctx, &test, 3, 0);
     edit_dependency(&ctx, &root);
+    let started = std::time::Instant::now();
     let reply = inspect_test(&ctx);
     assert_eq!(reply["inspect_terminal"], "fresh", "{reply:#}");
     assert_eq!(reply["complete"], true, "{reply:#}");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= std::time::Duration::from_millis(budget_ms),
+        "legacy diagnostics returned before the index wait expired: {elapsed:?}"
+    );
 }
 
 fn open_indexed_sourcekit(ctx: &AppContext, test: &Path, mode: &str) {
@@ -304,6 +311,9 @@ fn scoped_swift_diagnostics_synchronize_timeout_does_not_prevent_later_recovery(
     let test = swift_package(&root);
     let ctx = configured_context_with_diagnostics_timeout(&root, 1_500);
     open_indexed_sourcekit(&ctx, &test, "silent_once");
+    // Wait for the hover reply so the earlier didOpen diagnostic cannot
+    // arrive during the unanswered workspace/synchronize request.
+    signal_progress(&ctx, &test, 3, 0);
 
     edit_dependency(&ctx, &root);
     let started = std::time::Instant::now();

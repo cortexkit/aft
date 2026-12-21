@@ -188,6 +188,25 @@ mod tests {
     }
 
     #[test]
+    fn sourcekit_legacy_reports_wait_even_without_previous_index_progress() {
+        let mut index = IndexProgress::default();
+        assert_eq!(index.certificate(), Some(0));
+
+        index.note_change(1);
+        assert_eq!(index.begin_synchronization(), Some(1));
+        index.end_synchronization(1);
+        index.synchronization_unsupported();
+        assert_eq!(index.legacy_wait_generation(), Some(1));
+        assert_eq!(index.certificate(), None);
+
+        assert!(index.allow_legacy_report(1));
+        assert_eq!(index.certificate(), Some(1));
+        index.note_change(2);
+        assert_eq!(index.legacy_wait_generation(), Some(2));
+        assert_eq!(index.begin_synchronization(), None);
+    }
+
+    #[test]
     fn sourcekit_legacy_reports_wait_for_progress_once_it_begins() {
         use Transition::*;
         let token = Value::String("indexing.fixture".into());

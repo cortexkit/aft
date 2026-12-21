@@ -1480,12 +1480,7 @@ pub(crate) fn main() -> io::Result<()> {
                             write_json_message(&mut writer, &json!({"jsonrpc": "2.0", "id": id,
                                 "error": {"code": -32601, "message": "method not found"}}))?;
                         }
-                        Some("silent_once") if swift_synchronize_requests == 1 => {
-                            // The process remains responsive even though this
-                            // request never completes.
-                            write_notification(&mut writer, &Notification::new("window/logMessage",
-                                Some(json!({"type": 4, "message": "waiting for the index"}))))?;
-                        }
+                        Some("silent_once") if swift_synchronize_requests == 1 => {}
                         Some("ready" | "silent_once") => {
                             assert_eq!(params.as_ref().and_then(|params| params["index"].as_bool()), Some(true));
                             swift_index_updated = swift_dependency_changed;
@@ -2045,10 +2040,12 @@ pub(crate) fn main() -> io::Result<()> {
                             write_request(&mut writer, 22_001, "workspace/diagnostic/refresh", json!(null))?;
                         }
                     }
-                    write_notification(
-                        &mut writer,
-                        &Notification::new("custom/watchedFilesChanged", params),
-                    )?;
+                    if swift_synchronize.as_deref() != Some("silent_once") {
+                        write_notification(
+                            &mut writer,
+                            &Notification::new("custom/watchedFilesChanged", params),
+                        )?;
+                    }
                 }
                 "textDocument/didOpen" => {
                     if swift_index_fixture {
