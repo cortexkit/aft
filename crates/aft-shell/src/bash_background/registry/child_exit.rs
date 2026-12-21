@@ -1,6 +1,10 @@
 //! Child reaping, exit-marker finalization, and I/O handle release.
 
 use super::*;
+use crate::local_secret::scrub::PipeDrain;
+
+pub(super) const PIPE_DRAIN_EXPIRED: &str =
+    "Piped output may be incomplete: output drain deadline expired before EOF";
 
 /// Closes a finished task's pre-opened I/O handles: the pinned session, task,
 /// `io` and `control` directories plus the stdout, stderr, exit and
@@ -18,7 +22,7 @@ use super::*;
 /// path-based writes when the handles are gone.
 ///
 /// The handles are taken under the state lock and closed after it is released.
-pub(super) fn release_terminal_io_handles(task: &BgTask) -> bool {
+pub(in crate::bash_background) fn release_terminal_io_handles(task: &BgTask) -> bool {
     let (handles, runtime_released) = match task.lock_state() {
         Ok(mut state) if state.metadata.status.is_terminal() => {
             let runtime_released = matches!(
@@ -364,13 +368,15 @@ impl BgTaskRegistry {
     ) -> Result<(), String> {
         // A marker only proves the leader exited. Its pipes may still carry
         // teardown output, and the final scrubber tail belongs in the reply.
-        if !self
+        let pipe_gap = match self
             .inner
             .local_secret_masks
             .poll_pipe_drain(&task.task_id, super::super::process::TERMINATE_GRACE)
         {
-            return Ok(());
-        }
+            PipeDrain::Pending => return Ok(()),
+            PipeDrain::Complete => None,
+            PipeDrain::Expired => Some(PIPE_DRAIN_EXPIRED),
+        };
         #[cfg(any(windows, test, feature = "test-support"))]
         let output_incomplete = match self.poll_windows_pty_output_drain(task)? {
             PtyOutputDrainPoll::Pending => return Ok(()),
@@ -379,6 +385,7 @@ impl BgTaskRegistry {
         };
         #[cfg(not(any(windows, test, feature = "test-support")))]
         let output_incomplete = self.pty_capture_gap(task);
+        let output_incomplete = pipe_gap.or(output_incomplete);
         // The PTY runtime leaves the task under the lock and is dropped after
         // it is released: dropping it closes the pseudoterminal, which on
         // Windows can wait for conhost, and that must not hold the state lock.

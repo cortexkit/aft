@@ -19,6 +19,14 @@ struct PipeReaders {
     remaining: std::sync::atomic::AtomicUsize,
     stop: AtomicBool,
     deadline: OnceLock<Instant>,
+    expired: AtomicBool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PipeDrain {
+    Pending,
+    Complete,
+    Expired,
 }
 
 struct Session {
@@ -234,37 +242,48 @@ impl Sessions {
         }
     }
 
-    pub(crate) fn pipes_done(&self, task_id: &str) -> bool {
-        self.poll_pipes(task_id, None)
+    #[cfg(test)]
+    pub(crate) fn has_pipe_capture(&self, task_id: &str) -> bool {
+        self.pipes.lock().unwrap().contains_key(task_id)
     }
 
-    /// Begin draining once, then poll for both scrubber tails. Success is also
-    /// reported after a bounded settle allowance if a reader stalls writing.
-    pub(crate) fn poll_pipe_drain(&self, task_id: &str, grace: Duration) -> bool {
-        self.poll_pipes(task_id, Some(grace))
-    }
-
-    fn poll_pipes(&self, task_id: &str, grace: Option<Duration>) -> bool {
+    /// Begin draining once, then poll for both readers to flush. Keep the
+    /// result until the task records its exit so concurrent polls all see expiry.
+    pub(crate) fn poll_pipe_drain(&self, task_id: &str, grace: Duration) -> PipeDrain {
         const READER_SETTLE: Duration = Duration::from_secs(1);
-        let mut pipes = self.pipes.lock().unwrap();
-        if let Some(readers) = pipes.get(task_id) {
-            if readers.remaining.load(Ordering::Acquire) != 0 {
-                let Some(grace) = grace else { return false };
-                let deadline = *readers.deadline.get_or_init(|| Instant::now() + grace);
-                if Instant::now() < deadline + READER_SETTLE {
-                    return false;
-                }
-                readers.stop.store(true, Ordering::Release);
+        let pipes = self.pipes.lock().unwrap();
+        let Some(readers) = pipes.get(task_id) else {
+            return PipeDrain::Complete;
+        };
+        if readers.remaining.load(Ordering::Acquire) != 0 {
+            let deadline = *readers.deadline.get_or_init(|| Instant::now() + grace);
+            if Instant::now() < deadline + READER_SETTLE {
+                return PipeDrain::Pending;
+            }
+            readers.expired.store(true, Ordering::Release);
+            if !readers.stop.swap(true, Ordering::AcqRel) {
                 crate::slog_warn!("output mask reader did not settle before drain deadline");
             }
         }
-        pipes.remove(task_id);
-        true
+        if readers.expired.load(Ordering::Acquire) {
+            PipeDrain::Expired
+        } else {
+            PipeDrain::Complete
+        }
     }
 
-    pub(crate) fn finish_pipe_drain(&self, task_id: &str, grace: Duration) {
-        while !self.poll_pipe_drain(task_id, grace) {
-            std::thread::sleep(Duration::from_millis(10));
+    pub(crate) fn finish_pipe_drain(&self, task_id: &str, grace: Duration) -> PipeDrain {
+        loop {
+            match self.poll_pipe_drain(task_id, grace) {
+                PipeDrain::Pending => std::thread::sleep(Duration::from_millis(10)),
+                outcome => return outcome,
+            }
+        }
+    }
+
+    pub(crate) fn retire_pipe_capture(&self, task_id: &str) {
+        if let Some(readers) = self.pipes.lock().unwrap().remove(task_id) {
+            readers.stop.store(true, Ordering::Release);
         }
     }
 
@@ -283,6 +302,7 @@ impl Sessions {
             remaining: std::sync::atomic::AtomicUsize::new(2),
             stop: AtomicBool::new(false),
             deadline: OnceLock::new(),
+            expired: AtomicBool::new(false),
         });
         let out_sink = self
             .task_sink(session_id, task_id)
@@ -383,13 +403,15 @@ fn start_pipe_reader(
             let mut chunk = zeroize::Zeroizing::new([0u8; 8192]);
             let result = (|| -> io::Result<()> {
                 loop {
-                    if readers.stop.load(Ordering::Acquire)
-                        || sink.ended()
-                        || readers
-                            .deadline
-                            .get()
-                            .is_some_and(|deadline| Instant::now() >= *deadline)
+                    if readers.stop.load(Ordering::Acquire) || sink.ended() {
+                        break;
+                    }
+                    if readers
+                        .deadline
+                        .get()
+                        .is_some_and(|deadline| Instant::now() >= *deadline)
                     {
+                        readers.expired.store(true, Ordering::Release);
                         break;
                     }
                     if !pipe_readable(&input)? {
@@ -674,11 +696,10 @@ mod tests {
             writer.write_all(b" tail").unwrap();
         }
         drop((out, err));
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(6);
-        while !sessions.pipes_done("task") {
-            assert!(std::time::Instant::now() < until);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        assert_eq!(
+            sessions.finish_pipe_drain("task", Duration::from_secs(6)),
+            PipeDrain::Complete
+        );
         use std::io::{Seek, SeekFrom};
         for file in [&mut stdout, &mut stderr] {
             file.seek(SeekFrom::Start(0)).unwrap();
@@ -777,13 +798,22 @@ mod pipe_lifetime_tests {
             .unwrap();
         writer.write_all(b"drain-password").unwrap();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !sessions.poll_pipe_drain(
-            "held-pipe",
-            crate::bash_background::process::TERMINATE_GRACE,
-        ) {
+        let grace = crate::bash_background::process::TERMINATE_GRACE;
+        let outcome = loop {
+            let outcome = sessions.poll_pipe_drain("held-pipe", grace);
+            if outcome != PipeDrain::Pending {
+                break outcome;
+            }
             assert!(std::time::Instant::now() < until);
             std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        };
+        assert_eq!(outcome, PipeDrain::Expired);
+        assert_eq!(
+            sessions.poll_pipe_drain("held-pipe", grace),
+            PipeDrain::Expired
+        );
+        sessions.retire_pipe_capture("held-pipe");
+        assert!(!sessions.has_pipe_capture("held-pipe"));
         file.seek(SeekFrom::Start(0)).unwrap();
         let mut out = vec![];
         file.read_to_end(&mut out).unwrap();

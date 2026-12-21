@@ -21,7 +21,7 @@ mod wake_sessions;
 mod watch_delivery;
 use artifact_access::canonical_artifact_root;
 use child_exit::reap_piped_child;
-use child_exit::release_terminal_io_handles;
+pub(super) use child_exit::release_terminal_io_handles;
 use child_exit::terminal_metadata_from_marker;
 use child_exit::ReleaseIoHandlesOnExit;
 #[cfg(test)]

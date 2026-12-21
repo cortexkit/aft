@@ -1312,7 +1312,7 @@ fn local_secret_scrub_timeout_keeps_term_tail_and_bounds_escaped_pipe_drain() {
             String::from_utf8_lossy(&fs::read(&task.paths.stderr).unwrap()).contains("TERM-ERR")
         );
         if enabled {
-            assert!(registry.inner.local_secret_masks.pipes_done(&id));
+            assert!(!registry.inner.local_secret_masks.has_pipe_capture(&id));
         }
         drop(escaped);
         registry.shutdown();

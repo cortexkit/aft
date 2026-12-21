@@ -1,6 +1,7 @@
 //! Task termination, hard-kill deadlines, and root reclaim.
 
 use super::*;
+use crate::local_secret::scrub::PipeDrain;
 
 /// How long a reader that must answer with a settled status (`bash_status`,
 /// a second kill) waits for a kill already in flight on the same task: the
@@ -605,7 +606,13 @@ impl BgTaskRegistry {
                     if pty.output_drain.is_some() && !pty.was_killed.load(Ordering::SeqCst) && !resource_kill);
                 #[cfg(not(any(windows, test, feature = "test-support")))]
                 let needs_pty_drain = false;
-                if !resource_kill && !self.inner.local_secret_masks.pipes_done(&task.task_id) {
+                let needs_pipe_drain = !resource_kill
+                    && self
+                        .inner
+                        .local_secret_masks
+                        .poll_pipe_drain(&task.task_id, super::super::process::TERMINATE_GRACE)
+                        != PipeDrain::Complete;
+                if needs_pipe_drain {
                     KillSignalPlan::DrainPipes(marker)
                 } else if needs_pty_drain {
                     #[cfg(any(windows, test, feature = "test-support"))]
@@ -910,7 +917,8 @@ impl BgTaskRegistry {
                 let child_exit_observed = verified_kill::reap_within(&mut child);
                 #[cfg(unix)]
                 let sudo_refusal = child_pid.and_then(crate::local_secret::sudo::finish_capture);
-                self.inner
+                let pipe_drain = self
+                    .inner
                     .local_secret_masks
                     .finish_pipe_drain(&task.task_id, super::super::process::TERMINATE_GRACE);
                 #[cfg(feature = "test-timing-hooks")]
@@ -977,8 +985,13 @@ impl BgTaskRegistry {
                     } else if let Some(marker) =
                         natural_exit_before_signal.filter(|_| !resource_kill)
                     {
-                        state.metadata =
-                            terminal_metadata_from_marker(state.metadata.clone(), marker, None);
+                        let expired = pipe_drain == PipeDrain::Expired;
+                        state.metadata = terminal_metadata_from_marker(
+                            state.metadata.clone(),
+                            marker,
+                            expired.then(|| child_exit::PIPE_DRAIN_EXPIRED.to_owned()),
+                        );
+                        state.metadata.output_incomplete |= expired;
                     } else {
                         let marker_written = if let Some(handles) = state.io_handles.as_mut() {
                             match handles.write(TaskArtifact::Exit, b"killed") {
