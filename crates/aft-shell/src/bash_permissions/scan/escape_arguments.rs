@@ -242,7 +242,7 @@ impl<'tree> Placements<'tree> {
         if placement.unplaced {
             // Absolute paths still resolve wherever the command runs.
             collect(None);
-            if lost && has_relative_literal(words) {
+            if lost && has_relative_argument_value(words) {
                 CAPTURE.with_borrow_mut(|state| {
                     if let Some(state) = state {
                         state.unplaced_relative = true;
@@ -464,8 +464,8 @@ fn computed_stack_arguments(head: &str, node: Node<'_>, source: &str) -> bool {
         })
 }
 
-/// Whether a literal operand (not an option) is a relative path.
-fn has_relative_literal(words: &[&str]) -> bool {
+/// Whether any operand or extracted option value needs a working folder.
+fn has_relative_argument_value(words: &[&str]) -> bool {
     let mut options = true;
     words.iter().any(|raw| {
         let Ok(Some(word)) = decode_escape_argument_word(raw) else {
@@ -475,11 +475,15 @@ fn has_relative_literal(words: &[&str]) -> bool {
             options = false;
             return false;
         }
-        !word.is_empty()
-            && !(options && word.starts_with('-'))
-            && !remote_url(&word)
-            && file_scheme(&word).is_none()
-            && resolve_bash_path(&word, None).is_none()
+        let mut values = argument_values(&word, options);
+        values.any(|value| {
+            // A whole option is not an operand, but its attached values are.
+            !(options && value == word && word.starts_with('-'))
+                && !value.is_empty()
+                && !remote_url(value)
+                && file_scheme(value).is_none()
+                && resolve_bash_path(value, None).is_none()
+        })
     })
 }
 

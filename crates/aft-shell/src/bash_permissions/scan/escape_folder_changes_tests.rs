@@ -329,6 +329,12 @@ fn bash_escape_relative_option_values_after_a_function_call_are_unplaced() {
         missed.is_empty(),
         "relative option values not reported: {missed:?}"
     );
+
+    let absolute = r#"f() { cd "$DIR"; }; f; rg -n --file=/tmp/key /tmp/ordinary.txt"#;
+    assert!(
+        !bash_report(&f, absolute, false).unplaced_relative,
+        "{absolute}"
+    );
 }
 
 /// A folder change inside a child shell moves only that child. It does not
